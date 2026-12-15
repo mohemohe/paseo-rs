@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"project.suggestions.response","payload":{"requestId":"rpc-4","suggestions":[{"rootPath":"/repo","displayName":"repo","sessionCount":3,"providerIds":["claude"],"lastActivityAt":"2026-01-01T00:00:00.000Z"}],"providerErrors":[]}}}

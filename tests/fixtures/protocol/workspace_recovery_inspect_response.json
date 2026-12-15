@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"workspace.recovery.inspect.response","payload":{"requestId":"rpc-22","state":{"kind":"recoverable","workspaceId":"wks_0123456789abcdef","workspaceName":"repo","action":"unarchive","branch":null}}}}

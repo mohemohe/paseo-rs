@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"paseo_worktree_archive_request","requestId":"rpc-21","workspaceId":"wks_0123456789abcdef","scope":"workspace","force":false,"deleteWorktreeFromDisk":false}}

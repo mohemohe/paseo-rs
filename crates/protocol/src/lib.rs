@@ -13,6 +13,14 @@
 mod macros;
 
 pub mod agent;
+pub mod branch_queries;
+pub mod paseo_worktree;
+pub mod project_add;
+pub mod project_config;
+pub mod workspace_recovery;
+pub mod workspace_scripts;
+pub mod workspace_setup;
+
 pub mod checkout;
 pub mod events;
 pub mod file_explorer;
@@ -28,6 +36,14 @@ pub mod validated;
 pub mod workspace;
 
 pub use agent::*;
+pub use branch_queries::*;
+pub use paseo_worktree::*;
+pub use project_add::*;
+pub use project_config::*;
+pub use workspace_recovery::*;
+pub use workspace_scripts::*;
+pub use workspace_setup::*;
+
 pub use checkout::*;
 pub use events::*;
 pub use file_explorer::*;

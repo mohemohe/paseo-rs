@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"branch_suggestions_response","payload":{"requestId":"rpc-2","branches":["main"],"branchDetails":[{"name":"main","committerDate":1735690000,"hasLocal":true,"localAhead":1}],"error":null}}}

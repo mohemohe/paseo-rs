@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"workspace.recovery.restore.response","payload":{"requestId":"rpc-23","workspaceId":"wks_0123456789abcdef","accepted":true,"error":null}}}

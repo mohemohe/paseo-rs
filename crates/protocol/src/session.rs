@@ -1,15 +1,22 @@
 //! Session and WebSocket envelopes plus codec entry points.
 
 use crate::agent::*;
+use crate::branch_queries::*;
 use crate::checkout::*;
 use crate::events::*;
 use crate::forge::CheckoutPrStatusPayload;
 use crate::json::{OptionalNullable, RequiredNullable, parse_wire_json};
+use crate::paseo_worktree::*;
 use crate::plugin::*;
+use crate::project_add::*;
+use crate::project_config::*;
 use crate::timeline::*;
 use crate::usage::*;
 use crate::validated::{MaxUtf16String, NonEmptyString, TrimmedNonEmptyString};
 use crate::workspace::*;
+use crate::workspace_recovery::*;
+use crate::workspace_scripts::*;
+use crate::workspace_setup::*;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
@@ -545,6 +552,52 @@ pub enum SessionInboundMessage {
     LegacyAgentCreate(Box<AgentCreateRequest>),
     #[serde(rename = "agent.create.request")]
     AgentCreate(Box<AgentCreateRequest>),
+    #[serde(rename = "validate_branch_request")]
+    ValidateBranch(Box<ValidateBranchRequestPayload>),
+    #[serde(rename = "branch_suggestions_request")]
+    BranchSuggestions(Box<BranchSuggestionsRequestPayload>),
+    #[serde(rename = "directory_suggestions_request")]
+    DirectorySuggestions(Box<DirectorySuggestionsRequestPayload>),
+    #[serde(rename = "project.suggestions.request")]
+    ProjectSuggestions(Box<ProjectSuggestionsRequestPayload>),
+    #[serde(rename = "open_project_request")]
+    OpenProject(Box<OpenProjectRequestPayload>),
+    #[serde(rename = "project.add.request")]
+    ProjectAdd(Box<ProjectAddRequestPayload>),
+    #[serde(rename = "project.create_directory.request")]
+    ProjectCreateDirectory(Box<ProjectCreateDirectoryRequestPayload>),
+    #[serde(rename = "workspace.github.search_repositories.request")]
+    WorkspaceGithubSearchRepositories(Box<WorkspaceGithubSearchRepositoriesRequestPayload>),
+    #[serde(rename = "project.github.clone.request")]
+    ProjectGithubClone(Box<ProjectGithubCloneRequestPayload>),
+    #[serde(rename = "read_project_config_request")]
+    ReadProjectConfig(Box<ReadProjectConfigRequestPayload>),
+    #[serde(rename = "write_project_config_request")]
+    WriteProjectConfig(Box<WriteProjectConfigRequestPayload>),
+    #[serde(rename = "workspace_setup_status_request")]
+    WorkspaceSetupStatus(Box<WorkspaceSetupStatusRequestPayload>),
+    #[serde(rename = "workspace.setup.subscribe.request")]
+    WorkspaceSetupSubscribe(Box<WorkspaceSetupSubscribeRequestPayload>),
+    #[serde(rename = "workspace.setup.run.request")]
+    WorkspaceSetupRun(Box<WorkspaceSetupRunRequestPayload>),
+    #[serde(rename = "workspace.script.list.request")]
+    WorkspaceScriptList(Box<WorkspaceScriptListRequestPayload>),
+    #[serde(rename = "workspace.script.start.request")]
+    WorkspaceScriptStart(Box<WorkspaceScriptStartRequestPayload>),
+    #[serde(rename = "workspace.script.stop.request")]
+    WorkspaceScriptStop(Box<WorkspaceScriptStopRequestPayload>),
+    #[serde(rename = "start_workspace_script_request")]
+    StartWorkspaceScript(Box<StartWorkspaceScriptRequestPayload>),
+    #[serde(rename = "paseo_worktree_list_request")]
+    PaseoWorktreeList(Box<PaseoWorktreeListRequestPayload>),
+    #[serde(rename = "create_paseo_worktree_request")]
+    CreatePaseoWorktree(Box<CreatePaseoWorktreeRequestPayload>),
+    #[serde(rename = "paseo_worktree_archive_request")]
+    PaseoWorktreeArchive(Box<PaseoWorktreeArchiveRequestPayload>),
+    #[serde(rename = "workspace.recovery.inspect.request")]
+    WorkspaceRecoveryInspect(Box<WorkspaceRecoveryInspectRequestPayload>),
+    #[serde(rename = "workspace.recovery.restore.request")]
+    WorkspaceRecoveryRestore(Box<WorkspaceRecoveryRestoreRequestPayload>),
     #[serde(rename = "workspace.create.request")]
     WorkspaceCreate(Box<WorkspaceCreateRequestPayload>),
     #[serde(rename = "fetch_agent_history_request")]
@@ -932,6 +985,106 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "agent.create.response")]
     AgentCreateResponse {
         payload: Box<AgentCreateResponsePayload>,
+    },
+    #[serde(rename = "validate_branch_response")]
+    ValidateBranchResponse {
+        payload: Box<ValidateBranchResponsePayload>,
+    },
+    #[serde(rename = "branch_suggestions_response")]
+    BranchSuggestionsResponse {
+        payload: Box<BranchSuggestionsResponsePayload>,
+    },
+    #[serde(rename = "directory_suggestions_response")]
+    DirectorySuggestionsResponse {
+        payload: Box<DirectorySuggestionsResponsePayload>,
+    },
+    #[serde(rename = "project.suggestions.response")]
+    ProjectSuggestionsResponse {
+        payload: Box<ProjectSuggestionsResponsePayload>,
+    },
+    #[serde(rename = "open_project_response")]
+    OpenProjectResponse {
+        payload: Box<OpenProjectResponsePayload>,
+    },
+    #[serde(rename = "project.add.response")]
+    ProjectAddResponse {
+        payload: Box<ProjectAddResponsePayload>,
+    },
+    #[serde(rename = "project.create_directory.response")]
+    ProjectCreateDirectoryResponse {
+        payload: Box<ProjectCreateDirectoryResponsePayload>,
+    },
+    #[serde(rename = "workspace.github.search_repositories.response")]
+    WorkspaceGithubSearchRepositoriesResponse {
+        payload: Box<WorkspaceGithubSearchRepositoriesResponsePayload>,
+    },
+    #[serde(rename = "project.github.clone.response")]
+    ProjectGithubCloneResponse {
+        payload: Box<ProjectGithubCloneResponsePayload>,
+    },
+    #[serde(rename = "read_project_config_response")]
+    ReadProjectConfigResponse {
+        payload: Box<ReadProjectConfigResponsePayload>,
+    },
+    #[serde(rename = "write_project_config_response")]
+    WriteProjectConfigResponse {
+        payload: Box<WriteProjectConfigResponsePayload>,
+    },
+    #[serde(rename = "workspace_setup_status_response")]
+    WorkspaceSetupStatusResponse {
+        payload: Box<WorkspaceSetupStatusResponsePayload>,
+    },
+    #[serde(rename = "workspace.setup.subscribe.response")]
+    WorkspaceSetupSubscribeResponse {
+        payload: Box<WorkspaceSetupSubscribeResponsePayload>,
+    },
+    #[serde(rename = "workspace.setup.run.response")]
+    WorkspaceSetupRunResponse {
+        payload: Box<WorkspaceSetupRunResponsePayload>,
+    },
+    #[serde(rename = "workspace.script.list.response")]
+    WorkspaceScriptListResponse {
+        payload: Box<WorkspaceScriptListResponsePayload>,
+    },
+    #[serde(rename = "workspace.script.start.response")]
+    WorkspaceScriptStartResponse {
+        payload: Box<WorkspaceScriptStartResponsePayload>,
+    },
+    #[serde(rename = "workspace.script.stop.response")]
+    WorkspaceScriptStopResponse {
+        payload: Box<WorkspaceScriptStopResponsePayload>,
+    },
+    #[serde(rename = "start_workspace_script_response")]
+    StartWorkspaceScriptResponse {
+        payload: Box<StartWorkspaceScriptResponsePayload>,
+    },
+    #[serde(rename = "paseo_worktree_list_response")]
+    PaseoWorktreeListResponse {
+        payload: Box<PaseoWorktreeListResponsePayload>,
+    },
+    #[serde(rename = "create_paseo_worktree_response")]
+    CreatePaseoWorktreeResponse {
+        payload: Box<CreatePaseoWorktreeResponsePayload>,
+    },
+    #[serde(rename = "paseo_worktree_archive_response")]
+    PaseoWorktreeArchiveResponse {
+        payload: Box<PaseoWorktreeArchiveResponsePayload>,
+    },
+    #[serde(rename = "workspace.recovery.inspect.response")]
+    WorkspaceRecoveryInspectResponse {
+        payload: Box<WorkspaceRecoveryInspectResponsePayload>,
+    },
+    #[serde(rename = "workspace.recovery.restore.response")]
+    WorkspaceRecoveryRestoreResponse {
+        payload: Box<WorkspaceRecoveryRestoreResponsePayload>,
+    },
+    #[serde(rename = "workspace_setup_progress")]
+    WorkspaceSetupProgress {
+        payload: Box<WorkspaceSetupProgressPayload>,
+    },
+    #[serde(rename = "script_status_update")]
+    ScriptStatusUpdate {
+        payload: Box<ScriptStatusUpdatePayload>,
     },
     #[serde(rename = "workspace.create.response")]
     WorkspaceCreateResponse {
@@ -3416,6 +3569,29 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                         | "subscription.release.request"
                         | "create_agent_request"
                         | "agent.create.request"
+                        | "validate_branch_request"
+                        | "branch_suggestions_request"
+                        | "directory_suggestions_request"
+                        | "project.suggestions.request"
+                        | "open_project_request"
+                        | "project.add.request"
+                        | "project.create_directory.request"
+                        | "workspace.github.search_repositories.request"
+                        | "project.github.clone.request"
+                        | "read_project_config_request"
+                        | "write_project_config_request"
+                        | "workspace_setup_status_request"
+                        | "workspace.setup.subscribe.request"
+                        | "workspace.setup.run.request"
+                        | "workspace.script.list.request"
+                        | "workspace.script.start.request"
+                        | "workspace.script.stop.request"
+                        | "start_workspace_script_request"
+                        | "paseo_worktree_list_request"
+                        | "create_paseo_worktree_request"
+                        | "paseo_worktree_archive_request"
+                        | "workspace.recovery.inspect.request"
+                        | "workspace.recovery.restore.request"
                         | "workspace.create.request"
                         | "fetch_agent_history_request"
                         | "fetch_agents_request"
@@ -3541,6 +3717,31 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "activity_log"
                     | "subscription.release.response"
                     | "agent.create.response"
+                    | "validate_branch_response"
+                    | "branch_suggestions_response"
+                    | "directory_suggestions_response"
+                    | "project.suggestions.response"
+                    | "open_project_response"
+                    | "project.add.response"
+                    | "project.create_directory.response"
+                    | "workspace.github.search_repositories.response"
+                    | "project.github.clone.response"
+                    | "read_project_config_response"
+                    | "write_project_config_response"
+                    | "workspace_setup_status_response"
+                    | "workspace.setup.subscribe.response"
+                    | "workspace.setup.run.response"
+                    | "workspace.script.list.response"
+                    | "workspace.script.start.response"
+                    | "workspace.script.stop.response"
+                    | "start_workspace_script_response"
+                    | "paseo_worktree_list_response"
+                    | "create_paseo_worktree_response"
+                    | "paseo_worktree_archive_response"
+                    | "workspace.recovery.inspect.response"
+                    | "workspace.recovery.restore.response"
+                    | "workspace_setup_progress"
+                    | "script_status_update"
                     | "workspace.create.response"
                     | "fetch_agent_response"
                     | "fetch_agent_history_response"
@@ -3924,6 +4125,31 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::CancelAgent { request_id, .. } => request_id.as_deref(),
         SessionInboundMessage::LegacyAgentCreate(payload)
         | SessionInboundMessage::AgentCreate(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ValidateBranch(payload) => Some(&payload.request_id),
+        SessionInboundMessage::BranchSuggestions(payload) => Some(&payload.request_id),
+        SessionInboundMessage::DirectorySuggestions(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ProjectSuggestions(payload) => Some(&payload.request_id),
+        SessionInboundMessage::OpenProject(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ProjectAdd(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ProjectCreateDirectory(payload) => Some(&payload.request_id),
+        SessionInboundMessage::WorkspaceGithubSearchRepositories(payload) => {
+            Some(&payload.request_id)
+        }
+        SessionInboundMessage::ProjectGithubClone(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ReadProjectConfig(payload) => Some(&payload.request_id),
+        SessionInboundMessage::WriteProjectConfig(payload) => Some(&payload.request_id),
+        SessionInboundMessage::WorkspaceSetupStatus(payload) => Some(&payload.request_id),
+        SessionInboundMessage::WorkspaceSetupSubscribe(payload) => Some(&payload.request_id),
+        SessionInboundMessage::WorkspaceSetupRun(payload) => Some(&payload.request_id),
+        SessionInboundMessage::WorkspaceScriptList(payload) => Some(&payload.request_id),
+        SessionInboundMessage::WorkspaceScriptStart(payload) => Some(&payload.request_id),
+        SessionInboundMessage::WorkspaceScriptStop(payload) => Some(&payload.request_id),
+        SessionInboundMessage::StartWorkspaceScript(payload) => Some(&payload.request_id),
+        SessionInboundMessage::PaseoWorktreeList(payload) => Some(&payload.request_id),
+        SessionInboundMessage::CreatePaseoWorktree(payload) => Some(&payload.request_id),
+        SessionInboundMessage::PaseoWorktreeArchive(payload) => Some(&payload.request_id),
+        SessionInboundMessage::WorkspaceRecoveryInspect(payload) => Some(&payload.request_id),
+        SessionInboundMessage::WorkspaceRecoveryRestore(payload) => Some(&payload.request_id),
         SessionInboundMessage::WorkspaceCreate(payload) => Some(&payload.request_id),
         SessionInboundMessage::FetchAgentHistory(payload) => Some(&payload.request_id),
         SessionInboundMessage::FetchAgents(payload) => Some(&payload.request_id),

@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"workspace.github.search_repositories.request","requestId":"rpc-8","query":"repo","limit":5}}

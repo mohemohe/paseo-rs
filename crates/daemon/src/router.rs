@@ -794,7 +794,12 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::AgentPermissionResponse { .. } => {
             InboundPermissionRequirement::Any(WORKSPACE_WRITE_PERMISSION)
         }
-        SessionInboundMessage::WorkspaceCreate(_) => {
+        SessionInboundMessage::OpenProject(_)
+        | SessionInboundMessage::ProjectAdd(_)
+        | SessionInboundMessage::ProjectCreateDirectory(_)
+        | SessionInboundMessage::ProjectGithubClone(_)
+        | SessionInboundMessage::CreatePaseoWorktree(_)
+        | SessionInboundMessage::WorkspaceCreate(_) => {
             InboundPermissionRequirement::Any(WORKSPACE_MANAGE_PERMISSION)
         }
         SessionInboundMessage::RestartServer { .. }
@@ -813,7 +818,9 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::PluginRemove(_) => {
             InboundPermissionRequirement::Any(DAEMON_MANAGE_PERMISSION)
         }
-        SessionInboundMessage::WorkspaceTitleSet { .. }
+        SessionInboundMessage::PaseoWorktreeArchive(_)
+        | SessionInboundMessage::WorkspaceRecoveryRestore(_)
+        | SessionInboundMessage::WorkspaceTitleSet { .. }
         | SessionInboundMessage::ArchiveWorkspace { .. }
         | SessionInboundMessage::WorkspaceArchiveUndo { .. } => {
             InboundPermissionRequirement::Any(&[
@@ -838,7 +845,18 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::UsageListReports(_) => {
             InboundPermissionRequirement::Any(DAEMON_READ_PERMISSION)
         }
-        SessionInboundMessage::FileExplorer(_)
+        SessionInboundMessage::ValidateBranch(_)
+        | SessionInboundMessage::BranchSuggestions(_)
+        | SessionInboundMessage::DirectorySuggestions(_)
+        | SessionInboundMessage::ProjectSuggestions(_)
+        | SessionInboundMessage::WorkspaceGithubSearchRepositories(_)
+        | SessionInboundMessage::ReadProjectConfig(_)
+        | SessionInboundMessage::WorkspaceSetupStatus(_)
+        | SessionInboundMessage::WorkspaceSetupSubscribe(_)
+        | SessionInboundMessage::WorkspaceScriptList(_)
+        | SessionInboundMessage::PaseoWorktreeList(_)
+        | SessionInboundMessage::WorkspaceRecoveryInspect(_)
+        | SessionInboundMessage::FileExplorer(_)
         | SessionInboundMessage::CreationSubscribe(_)
         | SessionInboundMessage::ProjectIconGet(_)
         | SessionInboundMessage::ProjectIcon(_)
@@ -850,7 +868,12 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::CheckoutPrStatus { .. } => {
             InboundPermissionRequirement::Any(WORKSPACE_READ_PERMISSION)
         }
-        SessionInboundMessage::CheckoutCommit(_)
+        SessionInboundMessage::WriteProjectConfig(_)
+        | SessionInboundMessage::WorkspaceSetupRun(_)
+        | SessionInboundMessage::WorkspaceScriptStart(_)
+        | SessionInboundMessage::WorkspaceScriptStop(_)
+        | SessionInboundMessage::StartWorkspaceScript(_)
+        | SessionInboundMessage::CheckoutCommit(_)
         | SessionInboundMessage::CheckoutSwitchBranch(_)
         | SessionInboundMessage::StashSave(_)
         | SessionInboundMessage::StashPop(_)
@@ -900,6 +923,31 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::SubscriptionRelease { .. } => "subscription.release.request",
         SessionInboundMessage::LegacyAgentCreate(_) => "create_agent_request",
         SessionInboundMessage::AgentCreate(_) => "agent.create.request",
+        SessionInboundMessage::ValidateBranch(_) => "validate_branch_request",
+        SessionInboundMessage::BranchSuggestions(_) => "branch_suggestions_request",
+        SessionInboundMessage::DirectorySuggestions(_) => "directory_suggestions_request",
+        SessionInboundMessage::ProjectSuggestions(_) => "project.suggestions.request",
+        SessionInboundMessage::OpenProject(_) => "open_project_request",
+        SessionInboundMessage::ProjectAdd(_) => "project.add.request",
+        SessionInboundMessage::ProjectCreateDirectory(_) => "project.create_directory.request",
+        SessionInboundMessage::WorkspaceGithubSearchRepositories(_) => {
+            "workspace.github.search_repositories.request"
+        }
+        SessionInboundMessage::ProjectGithubClone(_) => "project.github.clone.request",
+        SessionInboundMessage::ReadProjectConfig(_) => "read_project_config_request",
+        SessionInboundMessage::WriteProjectConfig(_) => "write_project_config_request",
+        SessionInboundMessage::WorkspaceSetupStatus(_) => "workspace_setup_status_request",
+        SessionInboundMessage::WorkspaceSetupSubscribe(_) => "workspace.setup.subscribe.request",
+        SessionInboundMessage::WorkspaceSetupRun(_) => "workspace.setup.run.request",
+        SessionInboundMessage::WorkspaceScriptList(_) => "workspace.script.list.request",
+        SessionInboundMessage::WorkspaceScriptStart(_) => "workspace.script.start.request",
+        SessionInboundMessage::WorkspaceScriptStop(_) => "workspace.script.stop.request",
+        SessionInboundMessage::StartWorkspaceScript(_) => "start_workspace_script_request",
+        SessionInboundMessage::PaseoWorktreeList(_) => "paseo_worktree_list_request",
+        SessionInboundMessage::CreatePaseoWorktree(_) => "create_paseo_worktree_request",
+        SessionInboundMessage::PaseoWorktreeArchive(_) => "paseo_worktree_archive_request",
+        SessionInboundMessage::WorkspaceRecoveryInspect(_) => "workspace.recovery.inspect.request",
+        SessionInboundMessage::WorkspaceRecoveryRestore(_) => "workspace.recovery.restore.request",
         SessionInboundMessage::WorkspaceCreate(_) => "workspace.create.request",
         SessionInboundMessage::FetchAgentHistory(_) => "fetch_agent_history_request",
         SessionInboundMessage::FetchAgents(_) => "fetch_agents_request",
@@ -1263,6 +1311,138 @@ pub(crate) async fn dispatch(
                         response,
                     },
                 )
+                .await;
+        }
+        SessionInboundMessage::ValidateBranch(payload) => {
+            services
+                .workspace
+                .handle_validate_branch(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::BranchSuggestions(payload) => {
+            services
+                .workspace
+                .handle_branch_suggestions(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::DirectorySuggestions(payload) => {
+            services
+                .workspace
+                .handle_directory_suggestions(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::ProjectSuggestions(payload) => {
+            services
+                .workspace
+                .handle_project_suggestions(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::OpenProject(payload) => {
+            services.workspace.handle_open_project(&ctx, *payload).await;
+        }
+        SessionInboundMessage::ProjectAdd(payload) => {
+            services.workspace.handle_project_add(&ctx, *payload).await;
+        }
+        SessionInboundMessage::ProjectCreateDirectory(payload) => {
+            services
+                .workspace
+                .handle_project_create_directory(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::WorkspaceGithubSearchRepositories(payload) => {
+            services
+                .workspace
+                .handle_workspace_github_search_repositories(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::ProjectGithubClone(payload) => {
+            services
+                .workspace
+                .handle_project_github_clone(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::ReadProjectConfig(payload) => {
+            services
+                .workspace
+                .handle_read_project_config(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::WriteProjectConfig(payload) => {
+            services
+                .workspace
+                .handle_write_project_config(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::WorkspaceSetupStatus(payload) => {
+            services
+                .workspace
+                .handle_workspace_setup_status(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::WorkspaceSetupSubscribe(payload) => {
+            services
+                .workspace
+                .handle_workspace_setup_subscribe(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::WorkspaceSetupRun(payload) => {
+            services
+                .workspace
+                .handle_workspace_setup_run(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::WorkspaceScriptList(payload) => {
+            services
+                .workspace
+                .handle_workspace_script_list(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::WorkspaceScriptStart(payload) => {
+            services
+                .workspace
+                .handle_workspace_script_start(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::WorkspaceScriptStop(payload) => {
+            services
+                .workspace
+                .handle_workspace_script_stop(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::StartWorkspaceScript(payload) => {
+            services
+                .workspace
+                .handle_start_workspace_script(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::PaseoWorktreeList(payload) => {
+            services
+                .workspace
+                .handle_paseo_worktree_list(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::CreatePaseoWorktree(payload) => {
+            services
+                .workspace
+                .handle_create_paseo_worktree(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::PaseoWorktreeArchive(payload) => {
+            services
+                .workspace
+                .handle_paseo_worktree_archive(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::WorkspaceRecoveryInspect(payload) => {
+            services
+                .workspace
+                .handle_workspace_recovery_inspect(&ctx, *payload)
+                .await;
+        }
+        SessionInboundMessage::WorkspaceRecoveryRestore(payload) => {
+            services
+                .workspace
+                .handle_workspace_recovery_restore(&ctx, *payload)
                 .await;
         }
         SessionInboundMessage::WorkspaceCreate(payload) => {

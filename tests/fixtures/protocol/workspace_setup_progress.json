@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"workspace_setup_progress","payload":{"subscriptionId":"sub1","workspaceId":"wks_0123456789abcdef","status":"running","detail":{"type":"worktree_setup","worktreePath":"/repo","branchName":"main","log":"installing","commands":[{"index":1,"command":"npm ci","cwd":"/repo","log":"installing","status":"running","exitCode":null}]},"error":null}}}

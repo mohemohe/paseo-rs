@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"paseo_worktree_list_response","payload":{"requestId":"rpc-19","worktrees":[{"worktreePath":"/repo/feature","createdAt":"2026-01-01T00:00:00.000Z","branchName":"feature","head":null}],"error":null}}}

@@ -12,15 +12,24 @@ mod actions;
 mod archive;
 mod backing;
 mod base_branch;
+mod branch_queries;
 mod canonical;
 mod creation;
 mod cursor;
 mod describe;
 mod labels;
+mod paseo_worktree;
 #[path = "project.rs"]
 mod project;
+#[path = "project_add.rs"]
+mod project_add;
+#[path = "project_config.rs"]
+mod project_config;
+mod recovery;
 pub(crate) mod remote;
 mod runtime;
+mod scripts;
+mod setup;
 pub(crate) mod worktree;
 
 use super::SharedRegistries;

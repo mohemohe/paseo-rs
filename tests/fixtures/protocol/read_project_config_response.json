@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"read_project_config_response","payload":{"requestId":"rpc-10","repoRoot":"/repo","ok":true,"config":{"worktree":{"setup":["npm ci"],"extra":true},"scripts":{"dev":{"command":"npm start"}},"future":{"enabled":true}},"revision":{"mtimeMs":1735690000.123,"size":128},"hasUncommittedWorktreeSetupChanges":true}}}

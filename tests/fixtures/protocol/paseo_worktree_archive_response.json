@@ -1,0 +1,1 @@
+{"type":"session","message":{"type":"paseo_worktree_archive_response","payload":{"requestId":"rpc-21","success":true,"removedAgents":["agent1"],"removedDirectory":false,"directoryLeftBehind":{"path":"/repo","reason":"dirty"},"error":null}}}
