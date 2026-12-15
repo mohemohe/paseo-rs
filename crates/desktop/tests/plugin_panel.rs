@@ -1,6 +1,9 @@
 //! Integration coverage for live plugin workspace panels. The test uses an in-process daemon
 //! in a temporary home, port zero, bounded waits, and no Rune window or real `~/.paseo`.
 
+#[path = "../../../tests/support/paths.rs"]
+mod test_paths;
+
 use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -119,7 +122,7 @@ fn test_identity() -> ClientIdentity {
 }
 
 fn local_plugin_fixture() -> PathBuf {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let path = test_paths::manifest_dir()
         .join("../../tests/fixtures/upstream/plugin-examples/local-plugin");
     assert!(path.is_dir(), "local-plugin fixture should exist");
     path

@@ -198,3 +198,7 @@ mod offline_daemon;
 mod sidebar_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../../tests/support/paths.rs"]
+mod test_paths;

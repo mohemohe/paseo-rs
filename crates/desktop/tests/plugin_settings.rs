@@ -2,6 +2,9 @@
 //! temporary daemon homes, port zero, and bounded waits; no agent process or real `~/.paseo`
 //! is involved.
 
+#[path = "../../../tests/support/paths.rs"]
+mod test_paths;
+
 use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -118,7 +121,7 @@ fn test_identity() -> ClientIdentity {
 }
 
 fn local_plugin_fixture() -> PathBuf {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let path = test_paths::manifest_dir()
         .join("../../tests/fixtures/upstream/plugin-examples/local-plugin");
     assert!(path.is_dir(), "local-plugin fixture should exist");
     path

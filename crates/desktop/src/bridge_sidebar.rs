@@ -1465,11 +1465,9 @@ mod tests {
     use crate::sidebar_model::CheckSummary;
 
     fn fixture(name: &str) -> String {
-        let path = format!(
-            "{}/../../tests/fixtures/protocol/{name}",
-            env!("CARGO_MANIFEST_DIR")
-        );
-        std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path}: {error}"))
+        let path =
+            crate::test_paths::manifest_dir().join(format!("../../tests/fixtures/protocol/{name}"));
+        std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
     }
 
     fn session_frame(frame: &str) -> SessionOutboundMessage {

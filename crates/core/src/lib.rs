@@ -78,3 +78,7 @@ pub use timeline::{
     TimelineSeqRange, TimelineWindow, create_sqlite_timeline_backend,
 };
 pub use utf16_json::{IntoUtf16Text, LosslessJson, Utf16Text};
+
+#[cfg(test)]
+#[path = "../../../tests/support/paths.rs"]
+mod test_paths;

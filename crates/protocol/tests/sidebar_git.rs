@@ -1,15 +1,16 @@
 //! Sidebar, git, GitHub and usage wire types against upstream-shaped frames
 //! (`tests/fixtures/protocol`, see PROVENANCE.md).
 
+#[path = "../../../tests/support/paths.rs"]
+mod test_paths;
+
 use paseo_protocol::*;
 use serde_json::{Value, json};
 
 fn fixture(name: &str) -> String {
-    let path = format!(
-        "{}/../../tests/fixtures/protocol/{name}",
-        env!("CARGO_MANIFEST_DIR")
-    );
-    std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("failed to read {path}: {error}"))
+    let path = test_paths::manifest_dir().join(format!("../../tests/fixtures/protocol/{name}"));
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()))
 }
 
 /// JSON numbers compared by value: `f64` wire fields re-serialize `11` as `11.0`.

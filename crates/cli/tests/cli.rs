@@ -1,3 +1,8 @@
+#[path = "support/binary.rs"]
+mod binary;
+#[path = "../../../tests/support/paths.rs"]
+mod test_paths;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -23,7 +28,7 @@ fn write_plugins_enabled_config(home: &TempDir) {
 }
 
 fn local_plugin_fixture() -> PathBuf {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let path = test_paths::manifest_dir()
         .join("../../tests/fixtures/upstream/plugin-examples/local-plugin");
     assert!(path.is_dir(), "local-plugin fixture should exist");
     path
@@ -46,7 +51,7 @@ fn copy_directory(source: &Path, destination: &Path) {
 }
 
 fn base_cli_command() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_paseo-rs"));
+    let mut command = Command::new(binary::paseo_rs());
     command
         .env_remove("PASEO_HOME")
         .env_remove("PASEO_HOST")

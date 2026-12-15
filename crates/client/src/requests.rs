@@ -808,10 +808,9 @@ mod tests {
                 ),
             ),
         ] {
-            let path = format!(
-                "{}/../../tests/fixtures/protocol/{action}_request.json",
-                env!("CARGO_MANIFEST_DIR")
-            );
+            let path = crate::test_paths::manifest_dir().join(format!(
+                "../../tests/fixtures/protocol/{action}_request.json"
+            ));
             let expected: Value =
                 serde_json::from_str(&std::fs::read_to_string(path).expect(action)).unwrap();
             assert_eq!(wire(message), expected["message"], "{action}");

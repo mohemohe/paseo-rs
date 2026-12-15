@@ -37,3 +37,7 @@ pub use target::{
     normalize_host_target, read_running_lock, resolve_connection_target,
     resolve_connection_target_with_env, resolve_home, running_daemon_listen, select_daemon_target,
 };
+
+#[cfg(test)]
+#[path = "../../../tests/support/paths.rs"]
+mod test_paths;

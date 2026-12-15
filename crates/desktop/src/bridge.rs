@@ -8104,10 +8104,8 @@ mod sidebar_projection_tests {
     }
 
     fn git_runtime_descriptor() -> Value {
-        let path = format!(
-            "{}/../../tests/fixtures/protocol/workspace_update_git_runtime.json",
-            env!("CARGO_MANIFEST_DIR")
-        );
+        let path = crate::test_paths::manifest_dir()
+            .join("../../tests/fixtures/protocol/workspace_update_git_runtime.json");
         let frame: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         frame["message"]["payload"]["workspace"].clone()
     }
@@ -8233,12 +8231,10 @@ mod sidebar_projection_tests {
     }
 
     fn protocol_fixture(name: &str) -> SessionOutboundMessage {
-        let path = format!(
-            "{}/../../tests/fixtures/protocol/{name}",
-            env!("CARGO_MANIFEST_DIR")
-        );
-        let frame =
-            std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path}: {error}"));
+        let path =
+            crate::test_paths::manifest_dir().join(format!("../../tests/fixtures/protocol/{name}"));
+        let frame = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
         match paseo_protocol::decode_ws_outbound(&frame).expect("frame decodes") {
             paseo_protocol::WSOutboundMessage::Session { message } => message,
             other => panic!("expected a session frame, got {other:?}"),
