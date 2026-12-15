@@ -71,6 +71,11 @@ impl ClaudeUsageBackend for NoClaudeLogin {
 fn offline_integrations(home: &TempDir) -> DaemonIntegrations {
     DaemonIntegrations {
         gh_program: home.path().join("missing-gh"),
+        ssh_program: home.path().join("missing-ssh"),
+        glab_program: home.path().join("missing-glab"),
+        commit_message_generator: std::sync::Arc::new(
+            paseo_daemon::integrations::OfflineCommitMessageGenerator,
+        ),
         git_poll_interval: Duration::from_secs(60),
         claude_usage: std::sync::Arc::new(NoClaudeLogin),
     }

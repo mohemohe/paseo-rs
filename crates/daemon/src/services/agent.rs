@@ -957,6 +957,7 @@ impl AgentService {
                 .to_owned(),
             request.fields.images.take().unwrap_or_default(),
             request.attachments.take().unwrap_or_default(),
+            true,
         )
         .await?;
         if let Some(id) = request
