@@ -828,11 +828,13 @@ fn required_permission_for_inbound(
         SessionInboundMessage::ProjectList { .. } => {
             InboundPermissionRequirement::Any(WORKSPACE_READ_OR_HUB_EXECUTE)
         }
-        SessionInboundMessage::ProviderUsageList { .. }
+        SessionInboundMessage::Diagnostics { .. }
+        | SessionInboundMessage::ProviderUsageList { .. }
         | SessionInboundMessage::UsageListReports(_) => {
             InboundPermissionRequirement::Any(DAEMON_READ_PERMISSION)
         }
-        SessionInboundMessage::FileExplorer(_)
+        SessionInboundMessage::DirectorySuggestions(_)
+        | SessionInboundMessage::FileExplorer(_)
         | SessionInboundMessage::CreationSubscribe(_)
         | SessionInboundMessage::ProjectIconGet(_)
         | SessionInboundMessage::ProjectIcon(_)
@@ -995,6 +997,8 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         }
         SessionInboundMessage::ListProviderModels(_) => "list_provider_models_request",
         SessionInboundMessage::ListProviderModes(_) => "list_provider_modes_request",
+        SessionInboundMessage::Diagnostics { .. } => "diagnostics.request",
+        SessionInboundMessage::DirectorySuggestions(_) => "directory_suggestions_request",
         SessionInboundMessage::FileExplorer(_) => "file_explorer_request",
         SessionInboundMessage::FileUpload(_) => "file.upload.request",
     }
@@ -1828,6 +1832,25 @@ pub(crate) async fn dispatch(
                 .agent
                 .handle(&ctx, AgentRequest::ListModes(payload))
                 .await;
+        }
+        SessionInboundMessage::Diagnostics { request_id } => {
+            let diagnostic = services.diagnostics().await;
+            ctx.send_session(SessionOutboundMessage::DiagnosticsResponse {
+                payload: Box::new(paseo_protocol::DiagnosticsResponsePayload {
+                    request_id,
+                    diagnostic,
+                    extra: Default::default(),
+                }),
+            })
+            .await;
+        }
+        SessionInboundMessage::DirectorySuggestions(request) => {
+            let payload =
+                crate::services::suggestions::handle(services.paseo_home.clone(), *request).await;
+            ctx.send_session(SessionOutboundMessage::DirectorySuggestionsResponse {
+                payload: Box::new(payload),
+            })
+            .await;
         }
         SessionInboundMessage::FileExplorer(request) => {
             let payload =
