@@ -54,6 +54,8 @@ async function main() {
     const lazy = await pending;
     assert.equal(lazy, await entry.lazyAgain());
     assert.equal(lazy.default(), 1);
+    await assert.rejects(entry.broken(), /evaluation failed/);
+    await assert.rejects(entry.broken(), /evaluation failed/);
 
     const setup = evaluate(process.argv[3]).default;
     const stop = setup({

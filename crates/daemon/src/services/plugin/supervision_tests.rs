@@ -98,6 +98,19 @@ async fn busy(controller: &PluginRuntimeController) -> tokio::task::JoinHandle<I
 }
 
 #[tokio::test]
+async fn dropping_controller_reaps_busy_child_without_shutdown() {
+    let controller = controller();
+    let pid = start_busy(&controller).await;
+    let call = busy(&controller).await;
+    // Release the task's controller clone while JS is still executing.
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+    assert!(signal(pid, "-0"));
+    drop(controller);
+    wait_until(|| !signal(pid, "-0")).await;
+}
+
+#[tokio::test]
 async fn killed_child_logs_before_rejecting_pending_then_serves_rpc_again() {
     let controller = controller();
     let pid = start_busy(&controller).await;

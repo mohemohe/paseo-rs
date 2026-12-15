@@ -1,6 +1,49 @@
 use super::*;
 
 #[test]
+fn host_exits_on_stdin_eof_while_js_is_busy() {
+    let compiled = compile_source(
+        r#"
+        export default function contribute() {
+          console.log("busy");
+          const end = Date.now() + 15000;
+          function slice() {
+            for (let i = 0; i < 100000 && Date.now() < end; i++) {}
+          }
+          while (Date.now() < end) slice();
+          return () => {};
+        }
+        "#,
+    );
+    let bundle = RuntimePluginBundle::from_compiled(&compiled).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_paseo-plugin-host"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    write_host_command(
+        &mut stdin,
+        &PluginHostCommand::initialize("local-example", bundle),
+    );
+    assert!(matches!(
+        read_host_event(&mut stdout),
+        PluginHostEvent::Log { entry } if entry.message == "busy"
+    ));
+    drop(stdin);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("orphaned plugin host survived stdin EOF");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
 fn host_streams_each_awaited_push_before_the_handler_resumes() {
     let compiled = compile_source(
         r#"

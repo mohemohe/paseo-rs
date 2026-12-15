@@ -2,10 +2,15 @@
 // run on the same Boa thread as handler invocation and release.
 ((handler, input, context, emit, closed) => {
   let aborted = false;
+  let reason;
   let cleanup;
   const listeners = new Set();
   const signal = {
     get aborted() { return aborted; },
+    get reason() { return reason; },
+    throwIfAborted() {
+      if (aborted) throw reason;
+    },
     onabort: null,
     addEventListener(type, callback) {
       if (type === "abort" && !aborted && callback) listeners.add(callback);
@@ -23,8 +28,13 @@
     }
   }
 
-  function release() {
+  function release(abortReason) {
     if (aborted) return;
+    reason = abortReason;
+    if (reason === undefined) {
+      reason = new Error("This operation was aborted");
+      reason.name = "AbortError";
+    }
     aborted = true;
     const event = { type: "abort", target: signal, currentTarget: signal };
     if (signal.onabort) listeners.add(signal.onabort);

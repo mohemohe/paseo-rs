@@ -21,6 +21,7 @@ type QueuedEvent = (PluginHostEvent, Option<OwnedSemaphorePermit>);
 pub(super) struct Events {
     tx: mpsc::Sender<QueuedEvent>,
     budget: Arc<Semaphore>,
+    byte_limit: usize,
 }
 
 impl Events {
@@ -30,6 +31,7 @@ impl Events {
             Self {
                 tx,
                 budget: Arc::new(Semaphore::new(bytes)),
+                byte_limit: bytes,
             },
             rx,
         )
@@ -52,7 +54,15 @@ impl Events {
             PluginOutput::Binary(bytes) => bytes.len(),
             PluginOutput::Json(value) => serde_json::to_vec(value).map_or(usize::MAX, |v| v.len()),
         };
-        if self.tx.capacity() > 1
+        // The byte limit bounds backlog. A single event can exceed it,
+        // consuming the entire budget until dequeued.
+        let capacity = self.tx.capacity();
+        let bytes = if capacity == self.tx.max_capacity() {
+            bytes.min(self.byte_limit)
+        } else {
+            bytes
+        };
+        if capacity > 1
             && let Ok(size) = u32::try_from(bytes)
             && let Ok(permit) = self.budget.clone().try_acquire_many_owned(size)
         {
@@ -162,9 +172,9 @@ async fn deliver_subscription(
             _ = disconnect.wait_for(|closed| *closed) => return,
             event = events.recv() => event,
         };
-        let (event, _permit) = match message {
-            Some((PluginHostEvent::SubscriptionEvent { event, .. }, permit)) => (event, permit),
-            Some((PluginHostEvent::SubscriptionClosed { error, .. }, _)) => break error,
+        let event = match message.map(|(event, _permit)| event) {
+            Some(PluginHostEvent::SubscriptionEvent { event, .. }) => event,
+            Some(PluginHostEvent::SubscriptionClosed { error, .. }) => break error,
             // The supervisor drops all routes when a child exits. They must
             // never follow it into the next generation.
             _ => break Some(format!("Plugin process exited: {plugin_id}")),
@@ -181,9 +191,8 @@ async fn deliver_subscription(
                     .await
             }
             PluginOutput::Binary(bytes) => {
-                if !ctx.supports_plugin_binary_payloads() {
-                    break Some("This connection cannot carry binary plugin events".into());
-                }
+                // v0.20.3 gates invoke results on plugin_binary_payloads.
+                // Subscription events only require a binary transport.
                 match encode_plugin_event_frame(&ids.response_id, &bytes) {
                     Ok(frame) => outbound.send_binary(frame).await,
                     Err(error) => break Some(error.to_owned()),
@@ -202,4 +211,35 @@ async fn deliver_subscription(
             }),
         })
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_event_is_allowed_only_on_an_empty_queue() {
+        let (sink, mut events) = Events::channel(2);
+        let push = |bytes| {
+            sink.send(PluginHostEvent::SubscriptionEvent {
+                subscription_id: 1,
+                event: PluginOutput::Binary(vec![0; bytes]),
+            })
+        };
+        push(3).unwrap();
+        assert!(matches!(
+            events.try_recv().unwrap().0,
+            PluginHostEvent::SubscriptionEvent { .. }
+        ));
+        push(3).unwrap();
+        assert!(push(1).is_err());
+        assert!(matches!(
+            events.try_recv().unwrap().0,
+            PluginHostEvent::SubscriptionEvent { .. }
+        ));
+        assert!(matches!(
+            events.try_recv().unwrap().0,
+            PluginHostEvent::SubscriptionClosed { .. }
+        ));
+    }
 }

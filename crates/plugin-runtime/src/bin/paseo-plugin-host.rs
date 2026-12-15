@@ -5,7 +5,9 @@ use paseo_plugin_runtime::{
     PluginRuntime,
 };
 use std::io::{self, BufRead, BufWriter, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::Duration;
 
 fn main() {
     std::process::exit(run());
@@ -14,10 +16,24 @@ fn main() {
 fn run() -> i32 {
     let stdout = io::stdout();
     let writer = Arc::new(Mutex::new(stdout));
-    let stdin = io::stdin();
-    let mut lines = stdin.lock().lines();
+    // Keep reading even while JS blocks initialization, dispatch, or shutdown.
+    // An abruptly terminated parent cannot run the supervisor's kill-on-drop.
+    let (sender, lines) = mpsc::channel();
+    thread::spawn(move || {
+        for line in io::stdin().lock().lines() {
+            let failed = line.is_err();
+            if sender.send(line).is_err() || failed {
+                break;
+            }
+        }
+        drop(sender);
+        // Allow pipelined commands (including Shutdown) to drain on clean EOF,
+        // but bound the lifetime of an orphan even if JS never returns.
+        thread::sleep(Duration::from_secs(2));
+        std::process::exit(1);
+    });
 
-    let Some(first_line) = lines.next() else {
+    let Ok(first_line) = lines.recv() else {
         write_event(
             &writer,
             &PluginHostEvent::Error {

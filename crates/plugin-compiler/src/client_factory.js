@@ -8,7 +8,12 @@ function __require(path) {
     const mod = { exports: {} };
     __cache[path] = mod;
     Object.defineProperty(mod.exports, "__esModule", { value: true });
-    init(mod, mod.exports, __require);
+    try {
+        init(mod, mod.exports, __require);
+    } catch (error) {
+        delete __cache[path];
+        throw error;
+    }
     return mod.exports;
 }
 

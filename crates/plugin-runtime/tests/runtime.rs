@@ -226,6 +226,52 @@ fn ticks_accepts_only_integer_count_and_pushes_ordered_json_or_bytes() {
 }
 
 #[test]
+fn subscription_abort_signal_exposes_the_same_reason_to_listeners_and_cleanup() {
+    let runtime = PluginRuntime::start(&compile_source(
+        r#"
+        import { defineRpc, defineSubscription } from "@getpaseo/plugin";
+        import { z } from "zod";
+        export default function contribute(server) {
+          const results = [];
+          server.handle(defineSubscription({
+            name: "watch", input: z.void(), event: z.string()
+          }), (_, { signal }) => {
+            signal.throwIfAborted();
+            results.push(!signal.aborted && signal.reason === undefined);
+            const removed = () => results.push(false);
+            signal.addEventListener("abort", removed);
+            signal.removeEventListener("abort", removed);
+            signal.addEventListener("abort", function(event) {
+              results.push(this === signal && signal.aborted && event.target === signal);
+            });
+            signal.onabort = () => {
+              results.push(signal.reason instanceof Error && signal.reason.name === "AbortError");
+            };
+            return () => {
+              try { signal.throwIfAborted(); }
+              catch (error) { results.push(error === signal.reason); }
+            };
+          });
+          server.handle(defineRpc({
+            name: "results", input: z.void(), output: z.unknown()
+          }), () => results);
+          return () => {};
+        }
+        "#,
+    ))
+    .unwrap();
+    runtime
+        .subscribe(1, "watch", None, Arc::new(|_| {}))
+        .unwrap();
+    runtime.release(1).unwrap();
+    runtime.release(1).unwrap();
+    assert_eq!(
+        runtime.invoke("results", None).unwrap(),
+        Some(json!([true, true, true, true]))
+    );
+}
+
+#[test]
 fn subscriptions_validate_pushes_abort_and_clean_up_pending_setup() {
     let runtime = PluginRuntime::start(&compile_source(
         r#"
@@ -1306,6 +1352,51 @@ fn cyclic_output_is_a_structured_transport_error() {
 }
 
 #[test]
+fn rpc_and_subscription_setup_resume_after_timers() {
+    let runtime = PluginRuntime::start(&compile_source(
+        r#"
+        import { defineRpc, defineSubscription } from "@getpaseo/plugin";
+        import { z } from "zod";
+        export default function contribute(server) {
+          const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+          server.handle(defineSubscription({name:"stream", input:z.void(), event:z.number()}),
+            async (_, {push}) => {
+              await delay(5);
+              await push(42);
+              return () => {};
+            });
+          server.handle(defineRpc({name:"wait", input:z.void(), output:z.number()}), async () => {
+            await delay(10);
+            await delay(10);
+            return 1;
+          });
+          return () => {};
+        }
+        "#,
+    ))
+    .unwrap();
+    let (tx, rx) = channel();
+    runtime
+        .subscribe(
+            1,
+            "stream",
+            None,
+            Arc::new(move |event| tx.send(event.clone()).unwrap()),
+        )
+        .unwrap();
+    assert_eq!(runtime.invoke("wait", None).unwrap(), Some(json!(1)));
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        PluginHostEvent::SubscriptionEvent {
+            subscription_id: 1,
+            event: PluginOutput::Json(Some(json!(42)))
+        }
+    );
+    runtime.release(1).unwrap();
+    runtime.shutdown().unwrap();
+}
+
+#[test]
 fn never_settling_handler_promise_fails_instead_of_hanging() {
     let compiled = compile_source(
         r#"
@@ -1735,10 +1826,11 @@ fn plugin_host_process_acknowledges_before_events_and_aborts_on_release() {
         const stats = defineRpc({ name: "stats", input: z.object({}), output: bytes });
         export default function contribute(server) {
           let aborted = 0, cleaned = 0;
-          server.handle(stream, (input, { push, signal }) => {
+          server.handle(stream, async (input, { push, signal }) => {
             signal.addEventListener("abort", () => { if (signal.aborted) aborted++; });
             void push(input === undefined ? "early" : "unexpected");
-            void push(new Uint8Array([0, 127, 255]));
+            await new Promise(resolve => setTimeout(resolve, 10));
+            await push(new Uint8Array([0, 127, 255]));
             return () => { cleaned++; };
           });
           server.handle(stats, async () => new Uint8Array([0, aborted, cleaned, 255]));
@@ -1765,6 +1857,12 @@ fn plugin_host_process_acknowledges_before_events_and_aborts_on_release() {
             method: "stream".into(),
             input: None,
         },
+    ] {
+        write_host_command(&mut stdin, &command);
+    }
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut events: Vec<_> = (0..5).map(|_| read_host_event(&mut stdout)).collect();
+    for command in [
         PluginHostCommand::Release { subscription_id: 2 },
         PluginHostCommand::Invoke {
             request_id: 3,
@@ -1776,13 +1874,8 @@ fn plugin_host_process_acknowledges_before_events_and_aborts_on_release() {
         write_host_command(&mut stdin, &command);
     }
     drop(stdin);
-    let output = child.wait_with_output().expect("wait for plugin host");
-    assert!(output.status.success(), "{output:?}");
-    let events: Vec<PluginHostEvent> = std::str::from_utf8(&output.stdout)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    events.extend((0..2).map(|_| read_host_event(&mut stdout)));
+    assert!(child.wait().unwrap().success());
     assert!(matches!(
         events.first(),
         Some(PluginHostEvent::Ready { .. })
@@ -1855,7 +1948,7 @@ fn plugin_host_process_initialize_invoke_log_result_and_shutdown() {
         });
         export default function contribute(server) {
           server.handle(incrementRpc, async (input) => {
-            await Promise.resolve();
+            await new Promise(resolve => setTimeout(resolve, 50));
             console.info("handler finished");
             return { value: input.value + 1, handledBy: "plugin subprocess" };
           });

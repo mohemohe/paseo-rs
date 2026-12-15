@@ -1231,6 +1231,7 @@ fn interop_factory() -> String {
             export { current as counter };
             export * as state from './client/barrel';
             export const lazy = () => import('./client/lazy');
+            export const broken = () => import('./client/broken');
             export const lazyAgain = () => import(`./client/lazy.ts`);
             export default function setup(client) {
                 const before = current;
@@ -1267,6 +1268,10 @@ fn interop_factory() -> String {
         "#,
         ),
         ("client/empty.ts", "export default class { value = 3; }"),
+        (
+            "client/broken.ts",
+            "export const partial = true; throw new Error('evaluation failed');",
+        ),
         (
             "client/example.ts",
             "export default class Example { value = 4; }",

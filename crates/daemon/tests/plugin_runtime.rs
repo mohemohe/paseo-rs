@@ -683,9 +683,12 @@ async fn subscribe_ack_precedes_early_pushes_and_failed_setup_discards_them() {
         SessionOutboundMessage::PluginRpcEvent {payload}
         if payload.subscription_id == id && payload.event.as_value() == Some(&json!("mixed"))
     ));
+    let frame =
+        paseo_protocol::binary_frames::encode_plugin_event_frame(&id, &[1, 0, 254]).unwrap();
+    assert_eq!(receive_message(&mut client).await, Message::binary(frame));
     assert!(matches!(receive_session_message(&mut client).await,
-        SessionOutboundMessage::PluginRpcClosed {payload}
-        if payload.subscription_id == id && payload.error.as_deref() == Some("This connection cannot carry binary plugin events")
+        SessionOutboundMessage::PluginRpcEvent {payload}
+        if payload.subscription_id == id && payload.event.as_value() == Some(&json!("ready"))
     ));
     shutdown_cleanly(handle).await;
 }

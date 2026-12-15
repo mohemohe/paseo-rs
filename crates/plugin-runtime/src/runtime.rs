@@ -652,14 +652,9 @@ impl PluginWorker {
                 })
             })?;
 
-        let method_for_rejection = method.to_owned();
-        let settled = settle_maybe_promise(
-            result,
-            &mut self.context,
-            &self.executor,
-            "rpc invocation",
-            move |message| rpc_handler_error(&method_for_rejection, message),
-        )?;
+        let settled = self.settle_maybe_promise(result, "rpc invocation", |message| {
+            rpc_handler_error(method, message)
+        })?;
         let serialization_result = serialize_transport(settled, "output", &mut self.context)
             .map_err(|error| serialization_error_as_plugin(method, error));
         let drain_result = drain_serialization_jobs(&mut self.context, &self.executor);
@@ -669,6 +664,44 @@ impl PluginWorker {
             (_, Err(job_error)) => Err(job_error),
             (Err(serialization_error), Ok(())) => Err(serialization_error),
             (Ok(output), Ok(())) => Ok(output),
+        }
+    }
+
+    fn settle_maybe_promise(
+        &mut self,
+        value: JsValue,
+        phase: &str,
+        rejection_error: impl FnOnce(String) -> PluginError,
+    ) -> Result<JsValue, PluginError> {
+        pump_jobs(&mut self.context, &self.executor, phase)?;
+        let Some(promise) = value
+            .as_object()
+            .and_then(|obj| JsPromise::from_object(obj).ok())
+        else {
+            return Ok(value);
+        };
+        loop {
+            match promise.state() {
+                PromiseState::Fulfilled(value) => return Ok(value),
+                PromiseState::Rejected(reason) => {
+                    return Err(rejection_error(describe_js_value(
+                        &reason,
+                        &mut self.context,
+                    )));
+                }
+                PromiseState::Pending => {
+                    // Each callback also drains its microtasks. The supervisor enforces
+                    // the deadline even if the plugin keeps scheduling more timers.
+                    let Some(delay) = self.next_timer_delay() else {
+                        return Err(PluginError::job(
+                            phase,
+                            "promise remained pending after the explicit job queue became idle",
+                        ));
+                    };
+                    thread::sleep(delay);
+                    self.fire_due_timer();
+                }
+            }
         }
     }
 
@@ -704,14 +737,9 @@ impl PluginWorker {
             });
         let cleanup_error = match result {
             Err(error) => Some(error),
-            Ok(value) => settle_maybe_promise(
-                value,
-                &mut self.context,
-                &self.executor,
-                "cleanup",
-                |message| PluginError::Cleanup { message },
-            )
-            .err(),
+            Ok(value) => self
+                .settle_maybe_promise(value, "cleanup", |message| PluginError::Cleanup { message })
+                .err(),
         };
 
         if let Some(error) = &cleanup_error {
@@ -1662,30 +1690,6 @@ fn load_link_evaluate(
             message: "module evaluation promise remained pending after the job queue became idle"
                 .to_owned(),
         }),
-    }
-}
-
-fn settle_maybe_promise(
-    value: JsValue,
-    context: &mut Context,
-    executor: &Rc<PluginJobExecutor>,
-    phase: &str,
-    rejection_error: impl FnOnce(String) -> PluginError,
-) -> Result<JsValue, PluginError> {
-    pump_jobs(context, executor, phase)?;
-    let Some(object) = value.as_object() else {
-        return Ok(value);
-    };
-    let Ok(promise) = JsPromise::from_object(object) else {
-        return Ok(value);
-    };
-    match promise.state() {
-        PromiseState::Fulfilled(value) => Ok(value),
-        PromiseState::Rejected(reason) => Err(rejection_error(describe_js_value(&reason, context))),
-        PromiseState::Pending => Err(PluginError::job(
-            phase,
-            "promise remained pending after the explicit job queue became idle",
-        )),
     }
 }
 
