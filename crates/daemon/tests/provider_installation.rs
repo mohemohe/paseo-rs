@@ -408,13 +408,29 @@ async fn diagnostic_inspection_and_cached_channel_checks() {
     let selected = shell.unwrap_or("/bin/sh");
     // Set the daemon shell without changing the environment of concurrent tests.
     if std::env::var_os("PASEO_TEST_DIAGNOSTIC_CHILD").is_none() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let login = root.join("login");
+        fs::create_dir(&login).unwrap();
+        write_launcher(&root.join("claude"));
+        write_launcher(&login.join("claude"));
+        for profile in [".zprofile", ".bash_profile"] {
+            fs::write(
+                root.join(profile),
+                "export PATH=\"$HOME/login:/usr/bin:/bin\"\n",
+            )
+            .unwrap();
+        }
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "diagnostic_inspection_and_cached_channel_checks",
                 "--nocapture",
             ])
-            .env("PASEO_TEST_DIAGNOSTIC_CHILD", "1")
+            .env("PASEO_TEST_DIAGNOSTIC_CHILD", root)
+            .env("HOME", root)
+            .env("ZDOTDIR", root)
+            .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
             .env("SHELL", selected)
             .status()
             .unwrap();
@@ -453,7 +469,7 @@ async fn diagnostic_inspection_and_cached_channel_checks() {
         )),
         "{report}"
     );
-    let executable = home.join("claude").display().to_string();
+    let root = std::env::var("PASEO_TEST_DIAGNOSTIC_CHILD").unwrap();
     let name = Path::new(selected).file_name().unwrap().to_str().unwrap();
     let mut rows = report.lines();
     assert!(
@@ -467,11 +483,11 @@ async fn diagnostic_inspection_and_cached_channel_checks() {
     let which = rows
         .find_map(|row| row.strip_prefix("  which -a claude: "))
         .expect(report);
-    assert_eq!(which, executable, "{report}");
+    assert_eq!(which, format!("{root}/claude"), "{report}");
     let label = format!("  {name} -lc type -a claude: ");
     let typed = rows.find_map(|row| row.strip_prefix(&label)).expect(report);
     if shell.is_some() {
-        assert!(typed.contains(&executable), "{report}");
+        assert!(typed.contains(&format!("{root}/login/claude")), "{report}");
     } else {
         eprintln!("No /bin/zsh or /bin/bash available, omitting type -a output assertion");
     }

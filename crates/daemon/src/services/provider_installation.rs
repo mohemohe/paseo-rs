@@ -477,20 +477,8 @@ impl ProviderInstallationService {
         #[cfg(unix)]
         let lookup = {
             // Probe the known name even for overrides. Never interpolate the configured command.
-            let lookup_path = config
-                .env
-                .as_ref()
-                .and_then(|env| env.get("PATH"))
-                .map(String::as_str);
-            let (matches, which) =
-                command_probe("/usr/bin/which", ["-a", "claude"], lookup_path).await;
-            // Login profiles may reset PATH. Apply an explicit override after startup.
-            let script = if lookup_path.is_some() {
-                r#"PATH="$PASEO_LOOKUP_PATH"; type -a 'claude'"#
-            } else {
-                "type -a 'claude'"
-            };
-            let (_, typed) = command_probe(&shell, ["-lc", script], lookup_path).await;
+            let (matches, which) = command_probe("/usr/bin/which", ["-a", "claude"]).await;
+            let (_, typed) = command_probe(&shell, ["-lc", "type -a 'claude'"]).await;
             let name = Path::new(&shell)
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -719,11 +707,7 @@ fn signal_name(status: ExitStatus) -> String {
 
 /// Return stdout separately so PATH matches can reuse the bounded which probe.
 #[cfg(unix)]
-async fn command_probe(
-    program: &str,
-    args: [&str; 2],
-    lookup_path: Option<&str>,
-) -> (String, String) {
+async fn command_probe(program: &str, args: [&str; 2]) -> (String, String) {
     use std::os::unix::process::ExitStatusExt;
 
     async fn read(
@@ -756,9 +740,6 @@ async fn command_probe(
     }
 
     let mut command = tokio::process::Command::new(program);
-    if let Some(path) = lookup_path {
-        command.env("PATH", path).env("PASEO_LOOKUP_PATH", path);
-    }
     let mut child = match command
         .args(args)
         .stdin(Stdio::null())
