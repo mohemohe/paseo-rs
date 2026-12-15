@@ -1,8 +1,10 @@
+use base64::{engine::general_purpose::STANDARD, write::EncoderWriter};
 use paseo_plugin_runtime::{
     InvocationDispatcher, PLUGIN_HOST_PROTOCOL, PluginError, PluginHostCommand, PluginHostEvent,
-    PluginHostEventSink, PluginInvocationExecutor, PluginLogSink, PluginLogStore, PluginRuntime,
+    PluginHostEventSink, PluginInvocationExecutor, PluginLogSink, PluginLogStore, PluginOutput,
+    PluginRuntime,
 };
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, BufWriter, Write};
 use std::sync::{Arc, Mutex};
 
 fn main() {
@@ -155,6 +157,22 @@ fn run() -> i32 {
                 method,
                 input,
             } => invocations.submit(request_id, method, input),
+            PluginHostCommand::Subscribe {
+                request_id,
+                method,
+                input,
+            } => subscribe(&runtime, &writer, request_id, &method, input),
+            PluginHostCommand::Release { subscription_id } => {
+                if let Err(error) = runtime.release(subscription_id) {
+                    write_event(
+                        &writer,
+                        &PluginHostEvent::Error {
+                            request_id: None,
+                            error,
+                        },
+                    );
+                }
+            }
             PluginHostCommand::Shutdown { request_id } => {
                 shutdown_request = Some(request_id);
                 break;
@@ -186,6 +204,39 @@ fn run() -> i32 {
     0
 }
 
+fn subscribe(
+    runtime: &PluginRuntime,
+    writer: &Arc<Mutex<io::Stdout>>,
+    request_id: u64,
+    method: &str,
+    input: Option<serde_json::Value>,
+) {
+    // The worker acknowledges successful setup before pumping push jobs.
+    // Synchronous writes apply pipe backpressure to the producer itself.
+    let sink: Arc<PluginHostEventSink> = {
+        let writer = Arc::clone(writer);
+        Arc::new(move |event| write_event(&writer, event))
+    };
+    let ack_writer = Arc::clone(writer);
+    if let Err(error) = runtime.subscribe_with_ack(request_id, method, input, sink, move || {
+        write_event(
+            &ack_writer,
+            &PluginHostEvent::Result {
+                request_id,
+                output: Some(serde_json::Value::Null),
+            },
+        );
+    }) {
+        write_event(
+            writer,
+            &PluginHostEvent::Error {
+                request_id: Some(request_id),
+                error,
+            },
+        );
+    }
+}
+
 fn write_protocol_error(writer: &Arc<Mutex<io::Stdout>>, message: &str) {
     write_event(
         writer,
@@ -197,17 +248,61 @@ fn write_protocol_error(writer: &Arc<Mutex<io::Stdout>>, message: &str) {
 }
 
 fn write_event(writer: &Arc<Mutex<io::Stdout>>, event: &PluginHostEvent) {
-    let line = match serde_json::to_string(event) {
-        Ok(line) => line,
-        Err(error) => {
-            eprintln!("failed to serialize plugin-host event: {error}");
-            return;
-        }
-    };
     let mut writer = writer
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Err(error) = writeln!(writer, "{line}").and_then(|_| writer.flush()) {
+    if let Err(error) = write_frame(&mut *writer, event) {
+        // A truncated frame cannot be recovered on this JSON-lines pipe.
+        // Exit so the supervisor closes all outstanding requests.
         eprintln!("failed to write plugin-host event: {error}");
+        std::process::exit(1);
+    }
+}
+
+// There is no pending push queue. Bound staging independently of stream and
+// payload size, including binary events larger than the buffer.
+const OUTPUT_BUFFER_BYTES: usize = 64 * 1024;
+
+fn write_frame(writer: impl Write, event: &PluginHostEvent) -> io::Result<()> {
+    let mut out = BufWriter::with_capacity(OUTPUT_BUFFER_BYTES, writer);
+    if let PluginHostEvent::SubscriptionEvent {
+        subscription_id,
+        event: PluginOutput::Binary(bytes),
+    } = event
+    {
+        // PluginOutput's ordinary serde implementation allocates the entire
+        // base64 string. Stream the same JSON envelope in chunks instead.
+        write!(
+            out,
+            r#"{{"type":"subscriptionEvent","subscription_id":{subscription_id},"bytes":""#
+        )?;
+        let mut encoder = EncoderWriter::new(&mut out, &STANDARD);
+        encoder.write_all(bytes)?;
+        encoder.finish()?.write_all(b"\"}")?;
+    } else {
+        serde_json::to_writer(&mut out, event)?;
+    }
+    out.write_all(b"\n")?;
+    out.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streamed_binary_frames_match_the_protocol() {
+        for size in [0, 1, 2, 3, 256 * 1024] {
+            let event = PluginHostEvent::SubscriptionEvent {
+                subscription_id: u64::MAX,
+                event: PluginOutput::Binary(vec![255; size]),
+            };
+            let mut frame = Vec::new();
+            write_frame(&mut frame, &event).unwrap();
+            assert_eq!(
+                frame,
+                format!("{}\n", serde_json::to_string(&event).unwrap()).as_bytes()
+            );
+        }
     }
 }

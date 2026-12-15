@@ -5,18 +5,20 @@ use crate::host::{
 use crate::jobs::PluginJobExecutor;
 use crate::loader::PluginModuleLoader;
 use crate::{
-    PluginError, PluginLogEntry, PluginLogSink, PluginLogStore, RpcMethodDescriptor,
-    RuntimePluginBundle,
+    PluginError, PluginHostEventSink, PluginLogEntry, PluginLogSink, PluginLogStore, PluginOutput,
+    PluginSchemaShape, RpcMethodDescriptor, RuntimePluginBundle,
 };
 use boa_engine::builtins::promise::PromiseState;
+use boa_engine::builtins::typed_array::TypedArray;
 use boa_engine::error::{EngineError, RuntimeLimitError};
 use boa_engine::job::JobExecutor;
-use boa_engine::object::builtins::{JsFunction, JsPromise};
+use boa_engine::object::builtins::{JsFunction, JsPromise, JsUint8Array};
 use boa_engine::string::CodePoint;
 use boa_engine::{
     Context, JsBigInt, JsError, JsNativeError, JsObject, JsString, JsValue, js_string,
 };
 use paseo_plugin_compiler::CompiledPlugin;
+use paseo_protocol::binary_frames::MAX_PLUGIN_PAYLOAD_BYTES;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -25,6 +27,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+
+mod subscriptions;
+mod timers;
 
 /// Maximum loop iterations that one Boa call frame in a plugin may execute.
 ///
@@ -82,7 +87,19 @@ enum ControlMessage {
     Invoke {
         method: String,
         input: Option<Value>,
-        respond: Sender<Result<Option<Value>, PluginError>>,
+        respond: Sender<Result<PluginOutput, PluginError>>,
+    },
+    Subscribe {
+        subscription_id: u64,
+        method: String,
+        input: Option<Value>,
+        sink: Arc<PluginHostEventSink>,
+        ack: Box<dyn FnOnce() + Send>,
+        respond: Sender<Result<(), PluginError>>,
+    },
+    Release {
+        subscription_id: u64,
+        respond: Option<Sender<Result<(), PluginError>>>,
     },
     Shutdown {
         respond: Sender<Result<PluginShutdownReport, PluginError>>,
@@ -216,27 +233,102 @@ impl PluginRuntime {
     /// Invokes a registered server RPC. The input is validated inside the
     /// plugin worker before the JavaScript handler is called. The returned
     /// output is raw handler output for caller-side validation.
-    pub fn invoke(&self, method: &str, input: Value) -> Result<Option<Value>, PluginError> {
-        let (respond, response) = channel();
-        {
-            let _control = self
-                .control_lock
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !self.accepting_control.load(Ordering::SeqCst) {
-                return Err(PluginError::transport("plugin runtime is stopping"));
-            }
-            self.commands
-                .send(ControlMessage::Invoke {
-                    method: method.to_owned(),
-                    input: Some(input),
-                    respond,
-                })
-                .map_err(|_| PluginError::transport("plugin runtime is stopped"))?;
+    pub fn invoke(
+        &self,
+        method: &str,
+        input: impl Into<Option<Value>>,
+    ) -> Result<Option<Value>, PluginError> {
+        match self.invoke_output(method, input.into())? {
+            PluginOutput::Json(value) => Ok(value),
+            PluginOutput::Binary(_) => Err(PluginError::rpc_transport(
+                method,
+                "use invoke_output to receive binary output",
+            )),
         }
+    }
+
+    /// Invokes an RPC, preserving top-level Uint8Array views as bytes.
+    pub fn invoke_output(
+        &self,
+        method: &str,
+        input: Option<Value>,
+    ) -> Result<PluginOutput, PluginError> {
+        self.request(|respond| ControlMessage::Invoke {
+            method: method.to_owned(),
+            input,
+            respond,
+        })
+    }
+
+    /// Start a subscription. The sink runs on the worker thread and can
+    /// receive events before this call returns. It must not block on the worker.
+    pub fn subscribe(
+        &self,
+        subscription_id: u64,
+        method: &str,
+        input: Option<Value>,
+        sink: Arc<PluginHostEventSink>,
+    ) -> Result<(), PluginError> {
+        self.subscribe_with_ack(subscription_id, method, input, sink, || {})
+    }
+
+    /// Acknowledge successful synchronous setup on the worker before any push jobs run.
+    pub fn subscribe_with_ack(
+        &self,
+        subscription_id: u64,
+        method: &str,
+        input: Option<Value>,
+        sink: Arc<PluginHostEventSink>,
+        ack: impl FnOnce() + Send + 'static,
+    ) -> Result<(), PluginError> {
+        self.request(|respond| ControlMessage::Subscribe {
+            ack: Box::new(ack),
+            subscription_id,
+            method: method.to_owned(),
+            input,
+            sink,
+            respond,
+        })
+    }
+
+    /// Abort the subscription and run any registered cleanup.
+    pub fn release(&self, subscription_id: u64) -> Result<(), PluginError> {
+        self.request(|respond| ControlMessage::Release {
+            subscription_id,
+            respond: Some(respond),
+        })
+    }
+
+    /// Enqueue release without waiting for JS, for use from a client's Drop.
+    pub fn request_release(&self, subscription_id: u64) {
+        let _ = self.enqueue(ControlMessage::Release {
+            subscription_id,
+            respond: None,
+        });
+    }
+
+    fn request<T>(
+        &self,
+        command: impl FnOnce(Sender<Result<T, PluginError>>) -> ControlMessage,
+    ) -> Result<T, PluginError> {
+        let (respond, response) = channel();
+        self.enqueue(command(respond))?;
         response
             .recv()
-            .map_err(|_| PluginError::transport("plugin runtime stopped during RPC invocation"))?
+            .map_err(|_| PluginError::transport("plugin runtime stopped during request"))?
+    }
+
+    fn enqueue(&self, command: ControlMessage) -> Result<(), PluginError> {
+        let _control = self
+            .control_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !self.accepting_control.load(Ordering::SeqCst) {
+            return Err(PluginError::transport("plugin runtime is stopping"));
+        }
+        self.commands
+            .send(command)
+            .map_err(|_| PluginError::transport("plugin runtime is stopped"))
     }
 
     /// Gracefully shuts the runtime down. Cleanup is invoked at most once;
@@ -347,7 +439,21 @@ fn worker_main(
         return;
     }
 
-    for command in commands {
+    loop {
+        let command = match worker.next_timer_delay() {
+            Some(delay) => match commands.recv_timeout(delay) {
+                Ok(command) => command,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    worker.fire_due_timer();
+                    continue;
+                }
+                Err(_) => break,
+            },
+            None => match commands.recv() {
+                Ok(command) => command,
+                Err(_) => break,
+            },
+        };
         match command {
             ControlMessage::Invoke {
                 method,
@@ -356,10 +462,41 @@ fn worker_main(
             } => {
                 let _ = respond.send(worker.invoke(&method, input));
             }
+            ControlMessage::Subscribe {
+                subscription_id,
+                method,
+                input,
+                sink,
+                ack,
+                respond,
+            } => {
+                worker.timers.borrow_mut().owner = Some(subscription_id);
+                let result = worker.subscribe(subscription_id, &method, input, sink, ack);
+                worker.timers.borrow_mut().owner = None;
+                worker.cancel_inactive_timers(subscription_id);
+                let _ = respond.send(result);
+            }
+            ControlMessage::Release {
+                subscription_id,
+                respond,
+            } => {
+                let result = worker.release(subscription_id, None);
+                if let Some(respond) = respond {
+                    let _ = respond.send(result);
+                }
+            }
             ControlMessage::Shutdown { respond } => {
+                worker.timers.borrow_mut().clear();
                 let _ = respond.send(worker.shutdown());
                 break;
             }
+        }
+        // A continuously nonempty command channel must not starve timers.
+        if worker
+            .next_timer_delay()
+            .is_some_and(|delay| delay.is_zero())
+        {
+            worker.fire_due_timer();
         }
     }
 }
@@ -368,7 +505,8 @@ struct PluginWorker {
     context: Context,
     executor: Rc<PluginJobExecutor>,
     state: HostStateHandle,
-    json_traversal: JsonTraversalIntrinsics,
+    subscriptions: subscriptions::Subscriptions,
+    timers: timers::Timers,
 }
 
 impl PluginWorker {
@@ -390,6 +528,9 @@ impl PluginWorker {
             limits.set_stack_size_limit(PLUGIN_STACK_SIZE_LIMIT);
         }
         let json_traversal = capture_json_traversal_intrinsics(&mut context)?;
+        context.insert_data(Rc::new(json_traversal));
+        let timers = timers::install(&mut context)?;
+        let subscriptions = subscriptions::Subscriptions::new(&mut context)?;
 
         let state = HostStateHandle(Rc::new(std::cell::RefCell::new(PluginHostState::new(
             bundle.plugin_id,
@@ -414,7 +555,8 @@ impl PluginWorker {
             context,
             executor,
             state,
-            json_traversal,
+            timers,
+            subscriptions,
         })
     }
 
@@ -422,7 +564,7 @@ impl PluginWorker {
         self.state.0.borrow().method_descriptors()
     }
 
-    fn invoke(&mut self, method: &str, input: Option<Value>) -> Result<Option<Value>, PluginError> {
+    fn invoke(&mut self, method: &str, input: Option<Value>) -> Result<PluginOutput, PluginError> {
         let result = self.invoke_inner(method, input);
         if result.is_err() {
             self.executor.clear();
@@ -448,35 +590,55 @@ impl PluginWorker {
         result
     }
 
-    fn invoke_inner(
+    fn prepare_handler(
         &mut self,
         method: &str,
         input: Option<Value>,
-    ) -> Result<Option<Value>, PluginError> {
-        let (input_shape, handler) = {
+        subscription: bool,
+    ) -> Result<(JsFunction, JsValue, PluginSchemaShape), PluginError> {
+        let (input_shape, handler, output) = {
             let state = self.state.0.borrow();
-            let Some(registration) = state.registrations.get(method) else {
+            let Some(registration) = state
+                .registrations
+                .get(method)
+                .filter(|r| r.subscription == subscription)
+            else {
                 return Err(PluginError::RpcUnknownMethod {
                     method: method.to_owned(),
                 });
             };
-            (registration.input.clone(), registration.handler.clone())
+            (
+                registration.input.clone(),
+                registration.handler.clone(),
+                registration.output.clone(),
+            )
         };
 
-        let input = input.unwrap_or(Value::Null);
-        let normalized =
-            input_shape
-                .validate(&input)
-                .map_err(|message| PluginError::RpcInputValidation {
-                    method: method.to_owned(),
-                    message,
-                })?;
-        let input_js = JsValue::from_json(&normalized, &mut self.context).map_err(|error| {
-            PluginError::RpcSchema {
+        let normalized = input_shape
+            .validate_input(input.as_ref())
+            .map_err(|message| PluginError::RpcInputValidation {
                 method: method.to_owned(),
-                message: format!("failed to convert validated input to JavaScript: {error}"),
-            }
-        })?;
+                message,
+            })?;
+        let input_js = match normalized {
+            None => JsValue::undefined(),
+            Some(Value::Null) => JsValue::null(),
+            Some(value) => JsValue::from_json(&value, &mut self.context).map_err(|error| {
+                PluginError::RpcSchema {
+                    method: method.to_owned(),
+                    message: format!("failed to convert validated input to JavaScript: {error}"),
+                }
+            })?,
+        };
+        Ok((handler, input_js, output))
+    }
+
+    fn invoke_inner(
+        &mut self,
+        method: &str,
+        input: Option<Value>,
+    ) -> Result<PluginOutput, PluginError> {
+        let (handler, input_js, _) = self.prepare_handler(method, input, false)?;
         let handler_context = create_handler_context(&mut self.context);
         let result = handler
             .call(
@@ -498,9 +660,8 @@ impl PluginWorker {
             "rpc invocation",
             move |message| rpc_handler_error(&method_for_rejection, message),
         )?;
-        let serialization_result =
-            serialize_json_transport(settled, &self.json_traversal, &mut self.context)
-                .map_err(|error| serialization_error_as_plugin(method, error));
+        let serialization_result = serialize_transport(settled, "output", &mut self.context)
+            .map_err(|error| serialization_error_as_plugin(method, error));
         let drain_result = drain_serialization_jobs(&mut self.context, &self.executor);
 
         match (serialization_result, drain_result) {
@@ -512,6 +673,7 @@ impl PluginWorker {
     }
 
     fn shutdown(&mut self) -> Result<PluginShutdownReport, PluginError> {
+        self.release_all();
         let cleanup = {
             let mut state = self.state.0.borrow_mut();
             if state.cleanup_invoked {
@@ -761,6 +923,7 @@ impl ContainerFrame {
 }
 
 struct BoundedJsonSerializer<'a> {
+    label: &'static str,
     intrinsics: &'a JsonTraversalIntrinsics,
     active_objects: HashSet<JsObject>,
     frames: Vec<ContainerFrame>,
@@ -768,8 +931,9 @@ struct BoundedJsonSerializer<'a> {
 }
 
 impl<'a> BoundedJsonSerializer<'a> {
-    fn new(intrinsics: &'a JsonTraversalIntrinsics) -> Self {
+    fn new(label: &'static str, intrinsics: &'a JsonTraversalIntrinsics) -> Self {
         Self {
+            label,
             intrinsics,
             active_objects: HashSet::new(),
             frames: Vec::new(),
@@ -986,6 +1150,36 @@ impl<'a> BoundedJsonSerializer<'a> {
         Ok(result)
     }
 
+    fn reject_typed_array(&self, value: &JsValue) -> Result<(), JsonSerializationError> {
+        let Some(object) = value.as_object().filter(|object| object.is::<TypedArray>()) else {
+            return Ok(());
+        };
+        let mut path = self.label.to_owned();
+        for frame in &self.frames {
+            match frame {
+                ContainerFrame::Array { next_index, .. } => {
+                    path.push_str(&format!("[{}]", next_index - 1))
+                }
+                ContainerFrame::Object {
+                    pending_key: Some(key),
+                    ..
+                } => {
+                    path.push('.');
+                    path.push_str(&key.to_std_string_escaped());
+                }
+                _ => {}
+            }
+        }
+        let kind = if JsUint8Array::from_object(object).is_ok() {
+            "Uint8Array"
+        } else {
+            "typed array"
+        };
+        Err(json_type_error(format!(
+            "{path} is a {kind}. Bytes cross the wire only as the whole value: send the Uint8Array itself, or encode it into the value."
+        )))
+    }
+
     fn resolve_value(
         &self,
         initial: JsValue,
@@ -994,9 +1188,11 @@ impl<'a> BoundedJsonSerializer<'a> {
     ) -> Result<ResolvedJsonValue, JsonSerializationError> {
         let mut value = initial;
         if value.is_object() || value.is_bigint() {
+            self.reject_typed_array(&value)?;
             let to_json = self.get_to_json_property(&value, context)?;
             if let Some(callable) = to_json.as_callable() {
                 value = callable.call(&value, &[key.clone().into()], context)?;
+                self.reject_typed_array(&value)?;
             }
         }
 
@@ -1208,12 +1404,30 @@ fn add_json_size(used: &mut usize, bytes: usize) -> Result<(), JsonSerialization
     Ok(())
 }
 
-fn serialize_json_transport(
+fn serialize_transport(
     value: JsValue,
-    intrinsics: &JsonTraversalIntrinsics,
+    label: &'static str,
     context: &mut Context,
-) -> Result<Option<Value>, JsonSerializationError> {
-    BoundedJsonSerializer::new(intrinsics).serialize(value, context)
+) -> Result<PluginOutput, JsonSerializationError> {
+    if let Some(object) = value.as_object()
+        && object.is::<TypedArray>()
+        && let Ok(bytes) = JsUint8Array::from_object(object)
+    {
+        let len = bytes.byte_length(context)?;
+        if len > MAX_PLUGIN_PAYLOAD_BYTES {
+            return Err(json_type_error(format!(
+                "{label} is {len} bytes; one value carries at most {MAX_PLUGIN_PAYLOAD_BYTES} bytes"
+            )));
+        }
+        return Ok(PluginOutput::Binary(bytes.to_vec(context)?));
+    }
+    let intrinsics = context
+        .get_data::<Rc<JsonTraversalIntrinsics>>()
+        .cloned()
+        .ok_or_else(|| json_type_error("missing JSON intrinsics"))?;
+    BoundedJsonSerializer::new(label, &intrinsics)
+        .serialize(value, context)
+        .map(PluginOutput::Json)
 }
 
 fn serialization_error_as_plugin(method: &str, error: JsonSerializationError) -> PluginError {

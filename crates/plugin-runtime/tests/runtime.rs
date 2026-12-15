@@ -2,7 +2,7 @@ use paseo_plugin_compiler::compile_directory;
 use paseo_plugin_runtime::{
     InvocationDispatcher, MAX_CONCURRENT_INVOCATIONS, PLUGIN_JSON_DEPTH_LIMIT,
     PLUGIN_JSON_SERIALIZED_SIZE_LIMIT, PluginError, PluginHostCommand, PluginHostEvent,
-    PluginHostEventSink, PluginInvocationExecutor, PluginLogStream, PluginRuntime,
+    PluginHostEventSink, PluginInvocationExecutor, PluginLogStream, PluginOutput, PluginRuntime,
     RuntimeCompiledModule, RuntimeModuleGraph, RuntimeModuleSpecifier, RuntimePluginBundle,
 };
 use serde_json::{Value, json};
@@ -107,8 +107,14 @@ impl GatedInvoker {
 }
 
 impl PluginInvocationExecutor for GatedInvoker {
-    fn invoke(&self, method: &str, input: Value) -> Result<Option<Value>, PluginError> {
+    fn invoke_output(
+        &self,
+        method: &str,
+        input: Option<Value>,
+    ) -> Result<PluginOutput, PluginError> {
         let request_id = input
+            .as_ref()
+            .unwrap()
             .get("id")
             .and_then(Value::as_u64)
             .expect("gated invocation input must contain an integer id");
@@ -125,8 +131,210 @@ impl PluginInvocationExecutor for GatedInvoker {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
         drop(open);
-        self.runtime.invoke(method, input)
+        self.runtime.invoke_output(method, input)
     }
+}
+
+#[test]
+fn binary_output_preserves_view_and_rejects_nested_bytes() {
+    let runtime = PluginRuntime::start(&compile_source(
+        r#"
+        import { defineRpc } from "@getpaseo/plugin";
+        import { z } from "zod";
+        export default function contribute(server) {
+          const bytes = new Uint8Array([9, 0, 255, 8]).subarray(1, 3);
+          const input = z.object({});
+          server.handle(defineRpc({ name: "bytes", input, output: z.instanceof(Uint8Array) }), async () => bytes);
+          server.handle(defineRpc({ name: "nested", input, output: z.unknown() }), () => ({ items: [{ bytes }] }));
+          return () => {};
+        }
+        "#,
+    )).unwrap();
+    assert_eq!(
+        runtime.invoke_output("bytes", Some(json!({}))).unwrap(),
+        PluginOutput::Binary(vec![0, 255])
+    );
+    let error = runtime
+        .invoke_output("nested", Some(json!({})))
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("output.items[0].bytes is a Uint8Array"),
+        "{error}"
+    );
+}
+
+#[test]
+fn ticks_accepts_only_integer_count_and_pushes_ordered_json_or_bytes() {
+    let runtime = PluginRuntime::start(&compile_source(
+        r#"
+        import { defineRpc, defineSubscription } from "@getpaseo/plugin";
+        import { z } from "zod";
+        const ticks = defineSubscription({
+          name: "ticks",
+          input: z.object({ count: z.number().int(), bytes: z.boolean() }),
+          event: z.union([z.instanceof(Uint8Array), z.object({ n: z.number() })]),
+        });
+        export default function contribute(server) {
+          let starts = 0;
+          server.handle(ticks, ({ count, bytes }, { push }) => {
+            starts++;
+            for (let n = 0; n < count; n++) void push(bytes ? new Uint8Array([n, n + 1]) : { n });
+          });
+          server.handle(defineRpc({ name: "starts", input: z.void(), output: z.any() }), () => starts);
+          return () => {};
+        }
+        "#,
+    )).unwrap();
+    let (tx, rx) = channel();
+    let sink: Arc<PluginHostEventSink> = Arc::new(move |event| tx.send(event.clone()).unwrap());
+    let ticks = |id, count, bytes| {
+        runtime.subscribe(
+            id,
+            "ticks",
+            Some(json!({ "count": count, "bytes": bytes })),
+            sink.clone(),
+        )
+    };
+    assert!(matches!(
+        ticks(1, 1.5, false),
+        Err(PluginError::RpcInputValidation { .. })
+    ));
+    ticks(2, 2.0, false).unwrap();
+    ticks(3, 2.0, true).unwrap();
+    for (subscription_id, event) in [
+        (2, PluginOutput::Json(Some(json!({"n":0})))),
+        (2, PluginOutput::Json(Some(json!({"n":1})))),
+        (3, PluginOutput::Binary(vec![0, 1])),
+        (3, PluginOutput::Binary(vec![1, 2])),
+    ] {
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            PluginHostEvent::SubscriptionEvent {
+                subscription_id,
+                event
+            }
+        );
+    }
+    assert_eq!(runtime.invoke("starts", None).unwrap(), Some(json!(2)));
+    assert!(matches!(
+        runtime.invoke("starts", Value::Null),
+        Err(PluginError::RpcInputValidation { .. })
+    ));
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn subscriptions_validate_pushes_abort_and_clean_up_pending_setup() {
+    let runtime = PluginRuntime::start(&compile_source(
+        r#"
+        import { defineRpc, defineSubscription } from "@getpaseo/plugin";
+        import { z } from "zod";
+        export default function contribute(server) {
+          const input = z.string().nullish();
+          let aborted = 0, cleaned = 0, emit, finish;
+          server.handle(defineSubscription({
+            name: "watch", input, event: z.union([z.string(), z.instanceof(Uint8Array)])
+          }), (mode, { push, signal }) => {
+            signal.addEventListener("abort", () => { if (signal.aborted) aborted++; });
+            if (mode === "invalid") return push(1);
+            if (mode === "nested") return push({ data: new Uint8Array(1) });
+            void push(String(mode));
+            if (mode === "throw") throw new Error("setup refused");
+            emit = push;
+            return () => { cleaned++; };
+          });
+          server.subscribe(defineRpc({ name: "delayed", input, event: z.string() }), async () => {
+            await new Promise(resolve => { finish = resolve; });
+            return () => { cleaned++; };
+          });
+          server.handle(defineRpc({ name: "stats", input, output: z.unknown() }), (cmd) => {
+            if (cmd === "emit") void emit(new Uint8Array([1, 2]));
+            if (cmd === "finish") finish();
+            return { aborted, cleaned };
+          });
+          return () => console.log("counts", aborted, cleaned);
+        }
+        "#,
+    ))
+    .unwrap();
+    let (tx, rx) = channel();
+    let sink: Arc<PluginHostEventSink> = Arc::new(move |event| tx.send(event.clone()).unwrap());
+    let watch = |id, input| runtime.subscribe(id, "watch", input, sink.clone());
+    assert!(matches!(
+        watch(1, Some(json!(1))),
+        Err(PluginError::RpcInputValidation { .. })
+    ));
+    let error = watch(2, Some(json!("throw"))).unwrap_err();
+    assert!(error.to_string().contains("setup refused"), "{error}");
+    assert!(rx.try_recv().is_err());
+    for (mode, expected) in [
+        ("invalid", "union"),
+        ("nested", "event.data is a Uint8Array"),
+    ] {
+        watch(3, Some(json!(mode))).unwrap();
+        let PluginHostEvent::SubscriptionClosed {
+            subscription_id: 3,
+            error: Some(error),
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("invalid event should reject push and close subscription")
+        };
+        assert!(error.contains(expected), "{error}");
+    }
+    watch(4, None).unwrap();
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        PluginHostEvent::SubscriptionEvent {
+            subscription_id: 4,
+            event: PluginOutput::Json(Some(json!("undefined")))
+        }
+    );
+    runtime.invoke("stats", json!("emit")).unwrap();
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        PluginHostEvent::SubscriptionEvent {
+            subscription_id: 4,
+            event: PluginOutput::Binary(vec![1, 2])
+        }
+    );
+    runtime.release(4).unwrap();
+    runtime.release(4).unwrap();
+    assert_eq!(
+        runtime.invoke("stats", json!("emit")).unwrap(),
+        Some(json!({"aborted":4,"cleaned":1}))
+    );
+    assert!(rx.try_recv().is_err());
+    runtime.subscribe(5, "delayed", None, sink.clone()).unwrap();
+    runtime.request_release(5);
+    runtime.invoke("stats", json!("finish")).unwrap();
+    assert_eq!(
+        runtime.invoke("stats", None).unwrap(),
+        Some(json!({"aborted":4,"cleaned":2}))
+    );
+    watch(6, Some(Value::Null)).unwrap();
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        PluginHostEvent::SubscriptionEvent {
+            subscription_id: 6,
+            event: PluginOutput::Json(Some(json!("null")))
+        }
+    );
+    runtime.shutdown().unwrap();
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        PluginHostEvent::SubscriptionClosed {
+            subscription_id: 6,
+            error: Some("Plugin stopped: local-example".into())
+        }
+    );
+    assert!(
+        runtime
+            .logs()
+            .iter()
+            .any(|entry| entry.message.contains("counts 5 3"))
+    );
 }
 
 #[test]
@@ -597,6 +805,63 @@ fn getter_based_output_uses_javascript_json_serialization_semantics() {
             "nested": { "text": "computed" }
         })
     );
+    let _ = runtime.shutdown();
+}
+
+#[test]
+fn rpc_input_presence_survives_host_protocol_and_validation() {
+    let compiled = compile_source(
+        r#"
+        import { defineRpc } from "@getpaseo/plugin";
+        import { z } from "zod";
+        export default function contribute(server) {
+          const register = (name, input) => server.handle(
+            defineRpc({name, input, output: z.string()}),
+            value => value === null ? "null" : typeof value
+          );
+          register("inspect", z.string().nullish());
+          register("required", z.object({}));
+          register("optional", z.number().optional());
+          register("nullable", z.string().nullable());
+          return () => {};
+        }
+    "#,
+    );
+    let runtime = PluginRuntime::start(&compiled).unwrap();
+    for (input, expected) in [
+        (None, "undefined"),
+        (Some(Value::Null), "null"),
+        (Some(json!("ok")), "string"),
+    ] {
+        let command = PluginHostCommand::Invoke {
+            request_id: 1,
+            method: "inspect".into(),
+            input: input.clone(),
+        };
+        let wire = serde_json::to_value(command).unwrap();
+        assert_eq!(wire.get("input"), input.as_ref());
+        let PluginHostCommand::Invoke { method, input, .. } = serde_json::from_value(wire).unwrap()
+        else {
+            panic!("expected invoke")
+        };
+        assert_eq!(
+            runtime.invoke(&method, input).unwrap(),
+            Some(json!(expected))
+        );
+    }
+    for method in ["required", "nullable"] {
+        assert!(
+            matches!(runtime.invoke(method, None), Err(PluginError::RpcInputValidation {message, ..}) if message.contains("undefined"))
+        );
+    }
+    assert_eq!(
+        runtime.invoke("optional", None).unwrap(),
+        Some(json!("undefined"))
+    );
+    assert!(matches!(
+        runtime.invoke("optional", Value::Null),
+        Err(PluginError::RpcInputValidation { .. })
+    ));
     let _ = runtime.shutdown();
 }
 
@@ -1458,6 +1723,126 @@ fn dispatcher_holds_cap_and_reaps_handles_before_shutdown() {
 }
 
 #[test]
+fn plugin_host_process_acknowledges_before_events_and_aborts_on_release() {
+    let compiled = compile_source(
+        r#"
+        import { defineRpc, defineSubscription } from "@getpaseo/plugin";
+        import { z } from "zod";
+        const bytes = z.instanceof(Uint8Array);
+        const stream = defineSubscription({
+          name: "stream", input: z.number().optional(), event: z.union([z.string(), bytes])
+        });
+        const stats = defineRpc({ name: "stats", input: z.object({}), output: bytes });
+        export default function contribute(server) {
+          let aborted = 0, cleaned = 0;
+          server.handle(stream, (input, { push, signal }) => {
+            signal.addEventListener("abort", () => { if (signal.aborted) aborted++; });
+            void push(input === undefined ? "early" : "unexpected");
+            void push(new Uint8Array([0, 127, 255]));
+            return () => { cleaned++; };
+          });
+          server.handle(stats, async () => new Uint8Array([0, aborted, cleaned, 255]));
+          return () => {};
+        }
+        "#,
+    );
+    let bundle = RuntimePluginBundle::from_compiled(&compiled).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_paseo-plugin-host"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn plugin host process");
+    let mut stdin = child.stdin.take().unwrap();
+    for command in [
+        PluginHostCommand::initialize("local-example", bundle),
+        PluginHostCommand::Subscribe {
+            request_id: 1,
+            method: "stream".into(),
+            input: Some(Value::Null),
+        },
+        PluginHostCommand::Subscribe {
+            request_id: 2,
+            method: "stream".into(),
+            input: None,
+        },
+        PluginHostCommand::Release { subscription_id: 2 },
+        PluginHostCommand::Invoke {
+            request_id: 3,
+            method: "stats".into(),
+            input: Some(json!({})),
+        },
+        PluginHostCommand::Shutdown { request_id: 4 },
+    ] {
+        write_host_command(&mut stdin, &command);
+    }
+    drop(stdin);
+    let output = child.wait_with_output().expect("wait for plugin host");
+    assert!(output.status.success(), "{output:?}");
+    let events: Vec<PluginHostEvent> = std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(matches!(
+        events.first(),
+        Some(PluginHostEvent::Ready { .. })
+    ));
+    assert!(matches!(
+        events.get(1),
+        Some(PluginHostEvent::Error {
+            request_id: Some(1),
+            error: PluginError::RpcInputValidation { .. }
+        })
+    ));
+    assert_eq!(
+        &events[2..],
+        [
+            PluginHostEvent::Result {
+                request_id: 2,
+                output: Some(Value::Null),
+            },
+            PluginHostEvent::SubscriptionEvent {
+                subscription_id: 2,
+                event: PluginOutput::Json(Some(json!("early"))),
+            },
+            PluginHostEvent::SubscriptionEvent {
+                subscription_id: 2,
+                event: PluginOutput::Binary(vec![0, 127, 255]),
+            },
+            PluginHostEvent::BinaryResult {
+                request_id: 3,
+                output: vec![0, 1, 1, 255],
+            },
+            PluginHostEvent::ShutdownComplete {
+                request_id: 4,
+                cleanup_error: None,
+            },
+        ]
+    );
+}
+
+#[test]
+fn plugin_host_subscription_payloads_round_trip_without_extra_json_depth() {
+    for event in [
+        PluginOutput::Json(None),
+        PluginOutput::Json(Some(Value::Null)),
+        PluginOutput::Json(Some(json!({"bytes":"not base64"}))),
+        PluginOutput::Json(Some(nested_json(PLUGIN_JSON_DEPTH_LIMIT))),
+        PluginOutput::Binary(vec![]),
+    ] {
+        let message = PluginHostEvent::SubscriptionEvent {
+            subscription_id: 9,
+            event,
+        };
+        let line = serde_json::to_string(&message).unwrap();
+        assert_eq!(
+            serde_json::from_str::<PluginHostEvent>(&line).unwrap(),
+            message
+        );
+    }
+}
+
+#[test]
 fn plugin_host_process_initialize_invoke_log_result_and_shutdown() {
     let compiled = compile_source(
         r#"
@@ -1662,7 +2047,7 @@ fn plugin_host_process_depth_boundary_result_is_decodable_and_overdeep_is_struct
                 panic!("unexpected shutdown completion {request_id}: {cleanup_error:?}")
             }
             PluginHostEvent::Log { .. } => {}
-            PluginHostEvent::Ready { .. } => panic!("duplicate host ready event"),
+            other => panic!("unexpected host event during framed depth test: {other:?}"),
         }
     }
 
@@ -1968,4 +2353,143 @@ fn wire_protocol_values_are_owned_and_serializable() {
     let encoded = serde_json::to_string(&shutdown).expect("serialize shutdown event");
     let decoded: PluginHostEvent = serde_json::from_str(&encoded).expect("decode shutdown event");
     assert_eq!(decoded, shutdown);
+}
+
+#[test]
+fn dynamic_import_is_lazy_and_reuses_the_namespace() {
+    use std::fs;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    fs::create_dir(root.join("server")).unwrap();
+    fs::write(
+        root.join("paseo-plugin.json"),
+        r#"{"id":"local-example","requirements":{"paseo":">=0.8.0"}}"#,
+    )
+    .unwrap();
+    fs::write(root.join("index.server.ts"), r#"
+        import { defineRpc } from "@getpaseo/plugin";
+        import { z } from "zod";
+        import { load } from "./server/main";
+        export default function contribute(server) {
+          server.handle(defineRpc({name:"load", input:z.object({}), output:z.unknown()}), async () => load());
+          return () => {};
+        }
+    "#).unwrap();
+    fs::write(
+        root.join("server/main.ts"),
+        r#"
+        export async function load() {
+          const before = globalThis.loads || 0;
+          const first = await import("./lazy");
+          const second = await import(`./lazy`);
+          return [before, first.value, globalThis.loads, first === second].join(":");
+        }
+    "#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("server/lazy.ts"),
+        "globalThis.loads = (globalThis.loads || 0) + 1; export const value = 42;",
+    )
+    .unwrap();
+    let compiled = compile_directory(root, None).unwrap();
+    let runtime = PluginRuntime::start(&compiled).unwrap();
+    for expected in ["0:42:1:true", "1:42:1:true"] {
+        assert_eq!(
+            runtime.invoke("load", json!({})).unwrap(),
+            Some(json!(expected))
+        );
+    }
+}
+
+#[test]
+fn dynamic_import_rejects_on_evaluation_error() {
+    let mut bundle = manual_bundle_with_imports(
+        r#"
+        const reason = await import("./broken").then(
+          () => "unexpected success",
+          error => error.message
+        );
+        export default function contribute() {
+          if (reason !== "lazy failure") throw new Error("unexpected result: " + reason);
+          return () => {};
+        }
+        "#,
+        BTreeMap::from([(
+            "./broken".to_owned(),
+            RuntimeModuleSpecifier::Local("server/broken.ts".to_owned()),
+        )]),
+    );
+    bundle.server.modules.insert(
+        "server/broken.ts".to_owned(),
+        RuntimeCompiledModule {
+            source: "throw new Error('lazy failure');".to_owned(),
+            resolved_imports: BTreeMap::new(),
+            hash: "broken".to_owned(),
+        },
+    );
+    PluginRuntime::start_bundle(bundle).unwrap();
+}
+
+#[path = "support/host_stream.rs"]
+mod host_stream;
+
+#[test]
+fn media_intervals_run_while_idle_and_stop_on_release() {
+    let runtime = PluginRuntime::start(&compile_source(
+        r#"
+        import { defineRpc, defineSubscription } from "@getpaseo/plugin";
+        import { z } from "zod";
+        export default function contribute(server) {
+          let ticks = 0, aborted = false;
+          server.handle(defineSubscription({
+            name: "frames", input: z.void(), event: z.instanceof(Uint8Array)
+          }), (_, { push, signal }) => {
+            const cancelled = setTimeout(() => ticks = -100, 1);
+            clearTimeout(cancelled);
+            setTimeout((start) => {
+              let n = start;
+              const video = setInterval(() => {
+                queueMicrotask(() => push(new Uint8Array([n++])));
+              }, 10);
+              signal.addEventListener("abort", () => {
+                aborted = true;
+                clearInterval(video);
+              });
+              setInterval(() => ticks++, 2);
+            }, 1, 1);
+          });
+          server.handle(defineRpc({name:"stats", input:z.void(), output:z.any()}),
+            () => ({ticks, aborted}));
+          return () => {};
+        }
+        "#,
+    ))
+    .unwrap();
+    let (tx, rx) = channel();
+    runtime
+        .subscribe(
+            7,
+            "frames",
+            None,
+            Arc::new(move |event| tx.send(event.clone()).unwrap()),
+        )
+        .unwrap();
+    for n in 1..=3 {
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            PluginHostEvent::SubscriptionEvent {
+                subscription_id: 7,
+                event: PluginOutput::Binary(vec![n])
+            }
+        );
+    }
+    runtime.release(7).unwrap();
+    let stats = runtime.invoke("stats", None).unwrap().unwrap();
+    assert_eq!(stats["aborted"], true);
+    assert!(stats["ticks"].as_i64().unwrap() > 0);
+    while rx.try_recv().is_ok() {}
+    thread::sleep(Duration::from_millis(40));
+    assert_eq!(runtime.invoke("stats", None).unwrap(), Some(stats));
+    assert!(rx.try_recv().is_err());
 }
