@@ -42,7 +42,8 @@ pub(crate) const DESKTOP_SHORTCUTS: &[ShortcutGroup] = &[
     },
 ];
 pub(super) fn shortcuts_page(state: &State, t: &Theme) -> El {
-    let mut content = page("settings-shortcuts", "ショートカット", None, t).children(
+    let lang = state.settings.lang();
+    let mut content = page("settings-shortcuts", tr(lang, "ショートカット"), None, t).children(
         DESKTOP_SHORTCUTS.iter().map(|group| {
             let key = format!("settings-shortcuts-{}", group.slug);
             let rows = group
@@ -56,10 +57,14 @@ pub(super) fn shortcuts_page(state: &State, t: &Theme) -> El {
                             SendShortcut::ModEnter => &["⌘", "↵"],
                         },
                     };
-                    shortcut_row(label, keys.iter().copied().map(String::from), t)
+                    shortcut_row(tr(lang, label), keys.iter().copied().map(String::from), t)
                 })
                 .collect();
-            section(key.clone(), group.title, t).child(card(format!("{key}-card"), rows, t))
+            section(key.clone(), tr(lang, group.title), t).child(card(
+                format!("{key}-card"),
+                rows,
+                t,
+            ))
         }),
     );
     if cfg!(target_os = "macos") {
@@ -67,14 +72,14 @@ pub(super) fn shortcuts_page(state: &State, t: &Theme) -> El {
             .iter()
             .map(|binding| {
                 shortcut_row(
-                    binding.label,
+                    tr(lang, binding.label),
                     binding.chord.keycaps_on(rune::KeyPlatform::Mac),
                     t,
                 )
             })
             .collect();
         content = content.child(
-            section("settings-shortcuts-panes", "タブ＆ペイン", t).child(card(
+            section("settings-shortcuts-panes", tr(lang, "タブ＆ペイン"), t).child(card(
                 "settings-shortcuts-panes-card",
                 rows,
                 t,

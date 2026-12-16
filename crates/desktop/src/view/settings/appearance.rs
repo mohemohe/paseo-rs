@@ -1,4 +1,5 @@
 use super::{card, page, section, setting_row};
+use crate::i18n::{Lang, tr, trf};
 use crate::preferences::{AppSettings, ContentWidth, SyntaxThemeId, sanitize_font_family};
 use crate::state::{
     AppearanceDrafts, State, ThemePreference, set_theme_preference, update_settings,
@@ -67,35 +68,36 @@ pub(super) fn appearance_page(
     kit: &Kit,
     layer: &mut Vec<El>,
 ) -> El {
+    let lang = state.settings.lang();
     let effective = if state.theme_preference.is_dark(system_dark) {
-        "ダーク"
+        tr(lang, "ダーク")
     } else {
-        "ライト"
+        tr(lang, "ライト")
     };
     let hint = match state.theme_preference {
-        ThemePreference::System => format!("システムの外観に従います（現在: {effective}）"),
-        _ => format!("{effective}テーマで表示します"),
+        ThemePreference::System => trf(lang, "システムの外観に従います（現在: {0}）", &[effective]),
+        _ => trf(lang, "{0}テーマで表示します", &[effective]),
     };
     let themes = segments(
         "settings-theme",
-        "テーマ",
+        tr(lang, "テーマ"),
         state.theme_preference,
         [
-            (ThemePreference::System, "system", "システム"),
-            (ThemePreference::Light, "light", "ライト"),
-            (ThemePreference::Dark, "dark", "ダーク"),
+            (ThemePreference::System, "system", tr(lang, "システム")),
+            (ThemePreference::Light, "light", tr(lang, "ライト")),
+            (ThemePreference::Dark, "dark", tr(lang, "ダーク")),
         ],
         set_theme_preference,
         t,
     );
     let widths = segments(
         "settings-content-width",
-        "コンテンツ幅",
+        tr(lang, "コンテンツ幅"),
         state.settings.content_width,
         [
-            (ContentWidth::Default, "default", "標準"),
-            (ContentWidth::Wide, "wide", "ワイド"),
-            (ContentWidth::Full, "full", "全幅"),
+            (ContentWidth::Default, "default", tr(lang, "標準")),
+            (ContentWidth::Wide, "wide", tr(lang, "ワイド")),
+            (ContentWidth::Full, "full", tr(lang, "全幅")),
         ],
         |state, width| update_settings(state, |s| s.content_width = width),
         t,
@@ -107,38 +109,42 @@ pub(super) fn appearance_page(
             t,
         ))
     };
-    page("settings-appearance", "外観", None, t)
+    page("settings-appearance", tr(lang, "外観"), None, t)
         .child(group(
             "theme",
-            "テーマ",
-            vec![setting_row("テーマ", Some(hint), Some(themes), t)],
+            tr(lang, "テーマ"),
+            vec![setting_row(tr(lang, "テーマ"), Some(hint), Some(themes), t)],
         ))
         .child(group(
             "fonts",
-            "フォント",
-            font_rows(&state.appearance_drafts, t, kit),
+            tr(lang, "フォント"),
+            font_rows(lang, &state.appearance_drafts, t, kit),
         ))
         .child(group(
             "layout",
-            "レイアウト",
+            tr(lang, "レイアウト"),
             vec![setting_row(
-                "コンテンツ幅",
-                Some("チャット、入力欄、Markdown プレビューの幅".into()),
+                tr(lang, "コンテンツ幅"),
+                Some(tr(lang, "チャット、入力欄、Markdown プレビューの幅").into()),
                 Some(widths),
                 t,
             )],
         ))
         .child(group(
             "syntax",
-            "構文ハイライト",
+            tr(lang, "構文ハイライト"),
             vec![setting_row(
-                "ハイライトテーマ",
-                Some("コード用の色、アプリのテーマとは独立しています".into()),
+                tr(lang, "ハイライトテーマ"),
+                Some(tr(lang, "コード用の色、アプリのテーマとは独立しています").into()),
                 Some(syntax_menu(state, t, kit, layer)),
                 t,
             )],
         ))
-        .child(group("preview", "プレビュー", vec![preview(t, kit)]))
+        .child(group(
+            "preview",
+            tr(lang, "プレビュー"),
+            vec![preview(lang, t, kit)],
+        ))
 }
 
 /// Keep Rune's last accepted value at the saved size until Enter or blur.
@@ -190,7 +196,7 @@ impl NumberFieldCodec for FontSizeCodec {
     }
 }
 
-fn font_rows(d: &AppearanceDrafts, t: &Theme, kit: &Kit) -> Vec<El> {
+fn font_rows(lang: Lang, d: &AppearanceDrafts, t: &Theme, kit: &Kit) -> Vec<El> {
     let size = |key: &'static str,
                 label: &'static str,
                 hint: &str,
@@ -217,8 +223,8 @@ fn font_rows(d: &AppearanceDrafts, t: &Theme, kit: &Kit) -> Vec<El> {
         setting_row(label, Some(hint.into()), Some(field), t)
     };
     let family = TextInput::new(&d.family)
-        .label("コードフォントファミリー")
-        .placeholder("システムデフォルト")
+        .label(tr(lang, "コードフォントファミリー"))
+        .placeholder(tr(lang, "システムデフォルト"))
         .width(Some(210.0))
         .text_style(type_scale::base())
         .on_edit(|s: &mut State| &mut s.appearance_drafts.family)
@@ -231,8 +237,8 @@ fn font_rows(d: &AppearanceDrafts, t: &Theme, kit: &Kit) -> Vec<El> {
         .key("settings-code-font");
     let ui = size(
         "settings-ui-size",
-        "インターフェースサイズ",
-        "ナビゲーション、コントロール、ラベルに使用されます",
+        tr(lang, "インターフェースサイズ"),
+        tr(lang, "ナビゲーション、コントロール、ラベルに使用されます"),
         10..=21,
         &d.ui,
         |d| &mut d.ui,
@@ -240,23 +246,26 @@ fn font_rows(d: &AppearanceDrafts, t: &Theme, kit: &Kit) -> Vec<El> {
     );
     let content = size(
         "settings-content-size",
-        "コンテンツサイズ",
-        "チャットテキストとレンダリングされた Markdown に使用されます",
+        tr(lang, "コンテンツサイズ"),
+        tr(
+            lang,
+            "チャットテキストとレンダリングされた Markdown に使用されます",
+        ),
         10..=21,
         &d.content,
         |d| &mut d.content,
         |s| &mut s.content_font_size,
     );
     let family = setting_row(
-        "コードフォント",
-        Some("コード、差分、ターミナル出力で使用されます。システムデフォルトにするには空のままにしてください".into()),
+        tr(lang, "コードフォント"),
+        Some(tr(lang, "コード、差分、ターミナル出力で使用されます。システムデフォルトにするには空のままにしてください").into()),
         Some(family),
         t,
     );
     let code = size(
         "settings-code-size",
-        "コードサイズ",
-        "コード、差分、ターミナル出力に使用されます",
+        tr(lang, "コードサイズ"),
+        tr(lang, "コード、差分、ターミナル出力に使用されます"),
         9..=22,
         &d.code,
         |d| &mut d.code,
@@ -285,13 +294,14 @@ fn commit_family(state: &mut State, tx: &mut Tx) {
 }
 
 fn syntax_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
+    let lang = state.settings.lang();
     let current = state.settings.syntax_theme;
     let open = state.appearance_drafts.syntax_open;
     let trigger = row()
         .key("settings-syntax-trigger")
         .role("button")
         .focusable(true)
-        .label(format!("ハイライトテーマ: {}", current.label()))
+        .label(trf(lang, "ハイライトテーマ: {0}", &[current.label()]))
         .center_y()
         .gap(12.0)
         .px(12.0)
@@ -307,7 +317,7 @@ fn syntax_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
         .child(icon(&crate::icons::CHEVRON_DOWN, 16.0).color(t.foreground_muted))
         .on_press(move |s: &mut State| s.appearance_drafts.syntax_open = !open);
     let mut menu = Menu::new("settings-syntax-menu")
-        .label("ハイライトテーマ")
+        .label(tr(lang, "ハイライトテーマ"))
         .trigger(trigger)
         .open(open)
         .min_width(160.0);
@@ -326,7 +336,7 @@ fn syntax_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
         .build(kit, layer)
 }
 
-fn preview(t: &Theme, kit: &Kit) -> El {
+fn preview(lang: Lang, t: &Theme, kit: &Kit) -> El {
     let (code_bg, code_fg) = theme::code_colors(t, t.surface0);
     let palette = theme::preview_syntax(t, kit);
     let lines = [
@@ -364,13 +374,16 @@ fn preview(t: &Theme, kit: &Kit) -> El {
         .padding(16.0)
         .gap(12.0)
         .child(
-            text("コンテンツとコードのプレビュー")
+            text(tr(lang, "コンテンツとコードのプレビュー"))
                 .font(type_scale::base())
                 .color(t.foreground),
         )
         .child(
-            Markdown::new("**価格の表示**を更新しました。金額は小数点以下 2 桁で表示されます。")
-                .render(&theme::markdown_style(t, kit)),
+            Markdown::new(tr(
+                lang,
+                "**価格の表示**を更新しました。金額は小数点以下 2 桁で表示されます。",
+            ))
+            .render(&theme::markdown_style(t, kit)),
         )
         .child(diff)
 }

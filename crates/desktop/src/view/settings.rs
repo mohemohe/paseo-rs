@@ -20,6 +20,7 @@ mod usage;
 use rune::{Color, El, Icon, ScrollSpec, col, el, icon, row, text};
 
 use super::{Chrome, error_banner};
+use crate::i18n::{Lang, tr, trf};
 use crate::icons;
 use crate::plugin_view::contribution_lines;
 use crate::sidebar_layout::{Grouping, Sort};
@@ -42,13 +43,14 @@ pub(super) fn settings_page(
     kit: &rune_kit::Kit,
     layer: &mut Vec<El>,
 ) -> El {
+    let lang = state.settings.lang();
     let content = match state.settings_section {
-        SettingsSection::General => general::general_page(t),
+        SettingsSection::General => general::general_page(state, t),
         SettingsSection::Sidebar => sidebar_page(state, t),
         SettingsSection::Chat => chat::chat_page(state, t),
         SettingsSection::Notifications => notifications::notifications_page(state, t),
         SettingsSection::Shortcuts => shortcuts::shortcuts_page(state, t),
-        SettingsSection::About => about::about_page(t),
+        SettingsSection::About => about::about_page(state, t),
         SettingsSection::Appearance => {
             appearance::appearance_page(state, t, system_dark, kit, layer)
         }
@@ -58,13 +60,18 @@ pub(super) fn settings_page(
             None,
             t,
         )
-        .child(remote_placeholder("このホストはオフラインです", t)),
+        .child(remote_placeholder(
+            tr(lang, "このホストはオフラインです"),
+            t,
+        )),
         SettingsSection::Providers => providers::providers_page(state, t, kit, layer),
         SettingsSection::Projects if state.managed_host.is_some() => {
-            page("settings-projects", "プロジェクト", None, t).child(remote_unavailable(t))
+            page("settings-projects", tr(lang, "プロジェクト"), None, t)
+                .child(remote_unavailable_for(lang, t))
         }
         SettingsSection::Usage if state.managed_host.is_some() => {
-            page("settings-usage", "使用状況", None, t).child(remote_unavailable(t))
+            page("settings-usage", tr(lang, "使用状況"), None, t)
+                .child(remote_unavailable_for(lang, t))
         }
         SettingsSection::Projects => projects::projects_page(state, t),
         SettingsSection::Usage => usage::usage_page(state, t),
@@ -103,7 +110,7 @@ pub(super) fn settings_page(
     row()
         .key("settings-page")
         .role("region")
-        .label("Settings")
+        .label(tr(lang, "設定"))
         .w_full()
         .h_full()
         .child(settings_sidebar(state, t, chrome, kit, layer))
@@ -117,10 +124,11 @@ fn settings_sidebar(
     kit: &rune_kit::Kit,
     layer: &mut Vec<El>,
 ) -> El {
+    let lang = state.settings.lang();
     col()
         .key("settings-sidebar")
         .role("navigation")
-        .label("Settings sections")
+        .label(tr(lang, "設定項目"))
         .w(metrics::SIDEBAR_WIDTH)
         .h_full()
         .fill(t.surface_sidebar)
@@ -146,7 +154,7 @@ fn settings_sidebar(
                     row()
                         .key("settings-back")
                         .role("button")
-                        .label("戻る")
+                        .label(tr(lang, "戻る"))
                         .focusable(true)
                         .w_full()
                         .h(28.0_f32.max(type_scale::base().line_height))
@@ -157,7 +165,7 @@ fn settings_sidebar(
                         .hover_fill(t.surface_sidebar_hover)
                         .child(icon(&icons::ARROW_LEFT, metrics::ICON_MD).color(t.foreground_muted))
                         .child(
-                            text("戻る")
+                            text(tr(lang, "戻る"))
                                 .font(type_scale::base())
                                 .color(t.foreground_muted),
                         )
@@ -168,7 +176,7 @@ fn settings_sidebar(
             col()
                 .key("settings-sections")
                 .role("listbox")
-                .label("Settings sections")
+                .label(tr(lang, "設定項目"))
                 .w_full()
                 .grow(1.0)
                 .shrink()
@@ -176,42 +184,70 @@ fn settings_sidebar(
                 .scroll(ScrollSpec::default())
                 .child(nav_group(
                     "settings-group-app",
-                    "このデバイス",
+                    tr(lang, "このデバイス"),
                     None,
                     &[
-                        (SettingsSection::General, "一般", &icons::SETTINGS),
-                        (SettingsSection::Appearance, "外観", &icons::PALETTE),
-                        (SettingsSection::Sidebar, "サイドバー", &icons::PANEL_LEFT),
+                        (SettingsSection::General, tr(lang, "一般"), &icons::SETTINGS),
+                        (
+                            SettingsSection::Appearance,
+                            tr(lang, "外観"),
+                            &icons::PALETTE,
+                        ),
+                        (
+                            SettingsSection::Sidebar,
+                            tr(lang, "サイドバー"),
+                            &icons::PANEL_LEFT,
+                        ),
                         (
                             SettingsSection::Chat,
-                            "チャットとペイン",
+                            tr(lang, "チャットとペイン"),
                             &icons::MESSAGE_CIRCLE,
                         ),
                         (
                             SettingsSection::Shortcuts,
-                            "ショートカット",
+                            tr(lang, "ショートカット"),
                             &icons::SQUARE_TERMINAL,
                         ),
-                        (SettingsSection::Notifications, "通知", &icons::CIRCLE_ALERT),
-                        (SettingsSection::About, "アプリ情報", &icons::INFO),
+                        (
+                            SettingsSection::Notifications,
+                            tr(lang, "通知"),
+                            &icons::CIRCLE_ALERT,
+                        ),
+                        (SettingsSection::About, tr(lang, "アプリ情報"), &icons::INFO),
                     ],
                     state.settings_section,
                     t,
                 ))
                 .child(nav_group(
                     "settings-group-host",
-                    "ホスト",
+                    tr(lang, "ホスト"),
                     Some(host::header(state, t, kit, layer)),
                     &[
-                        (SettingsSection::Providers, "プロバイダー", &icons::BOT),
+                        (
+                            SettingsSection::Providers,
+                            tr(lang, "プロバイダー"),
+                            &icons::BOT,
+                        ),
                         (
                             SettingsSection::Projects,
-                            "プロジェクト",
+                            tr(lang, "プロジェクト"),
                             &icons::FOLDER_OPEN,
                         ),
-                        (SettingsSection::Usage, "使用状況", &icons::CIRCLE_GAUGE),
-                        (SettingsSection::Plugins, "プラグイン", &icons::BLOCKS),
-                        (SettingsSection::Daemon, "デーモン", &icons::SERVER),
+                        (
+                            SettingsSection::Usage,
+                            tr(lang, "使用状況"),
+                            &icons::CIRCLE_GAUGE,
+                        ),
+                        (
+                            SettingsSection::Plugins,
+                            tr(lang, "プラグイン"),
+                            &icons::BLOCKS,
+                        ),
+                        (
+                            SettingsSection::Daemon,
+                            tr(lang, "デーモン"),
+                            &icons::SERVER,
+                        ),
                     ],
                     state.settings_section,
                     t,
@@ -416,6 +452,7 @@ pub(crate) fn sidebar_sorts(grouping: Grouping) -> &'static [(Sort, &'static str
 }
 
 fn sidebar_choices<T: Copy + Eq + 'static>(
+    lang: Lang,
     key: &str,
     label: &str,
     current: T,
@@ -432,6 +469,7 @@ fn sidebar_choices<T: Copy + Eq + 'static>(
         .radius(8.0)
         .fill(t.surface2)
         .children(options.iter().map(|&(value, slug, title)| {
+            let title = tr(lang, title);
             let selected = current == value;
             el().key(format!("{key}-{slug}"))
                 .role("radio")
@@ -467,10 +505,12 @@ fn sidebar_choices<T: Copy + Eq + 'static>(
 }
 
 fn sidebar_page(state: &State, t: &Theme) -> El {
+    let lang = state.settings.lang();
     let layout = &state.sidebar_layout;
     let mut rows = vec![sidebar_choices(
+        lang,
         "settings-sidebar-grouping",
-        "グループ化",
+        tr(lang, "グループ化"),
         layout.grouping,
         SIDEBAR_GROUPINGS,
         State::set_sidebar_grouping,
@@ -479,15 +519,16 @@ fn sidebar_page(state: &State, t: &Theme) -> El {
     let sorts = sidebar_sorts(layout.grouping);
     if !sorts.is_empty() {
         rows.push(sidebar_choices(
+            lang,
             "settings-sidebar-sort",
-            "並び順",
+            tr(lang, "並び順"),
             layout.effective_sort(),
             sorts,
             State::set_sidebar_sort,
             t,
         ));
     }
-    let label = "バックグラウンドを表示";
+    let label = tr(lang, "バックグラウンドを表示");
     let background = switch(
         "settings-sidebar-background",
         label,
@@ -500,7 +541,7 @@ fn sidebar_page(state: &State, t: &Theme) -> El {
     let reset = el()
         .key("settings-sidebar-reset-width")
         .role("button")
-        .label("サイドバーの幅をリセット")
+        .label(tr(lang, "サイドバーの幅をリセット"))
         .focusable(true)
         .min_h(28.0)
         .px(12.0)
@@ -509,25 +550,35 @@ fn sidebar_page(state: &State, t: &Theme) -> El {
         .fill(t.surface2)
         .hover_fill(t.surface_hover)
         .child(
-            text("リセット")
+            text(tr(lang, "リセット"))
                 .font(type_scale::sm_medium())
                 .color(t.foreground),
         )
         .on_press(|state: &mut State| state.set_sidebar_width(metrics::SIDEBAR_WIDTH));
     rows.push(setting_row(
-        "サイドバーの幅",
+        tr(lang, "サイドバーの幅"),
         Some(format!("{} pt", layout.width.round())),
         Some(reset),
         t,
     ));
 
-    use crate::preferences::{SidebarChecksDisplay as Checks, SidebarWorkspaceTrailing as Trailing, WorkspaceTitleSource as Title};
+    use crate::preferences::{
+        SidebarChecksDisplay as Checks, SidebarWorkspaceTrailing as Trailing,
+        WorkspaceTitleSource as Title,
+    };
     use crate::state::update_settings;
     let settings = &state.settings;
     rows.push(sidebar_choices(
-        "settings-sidebar-title", "Title", settings.workspace_title_source,
-        &[(Title::Title, "title", "Title"), (Title::Branch, "branch", "Branch name")],
-        |state, value| update_settings(state, |s| s.workspace_title_source = value), t,
+        lang,
+        "settings-sidebar-title",
+        "Title",
+        settings.workspace_title_source,
+        &[
+            (Title::Title, "title", "Title"),
+            (Title::Branch, "branch", "Branch name"),
+        ],
+        |state, value| update_settings(state, |s| s.workspace_title_source = value),
+        t,
     ));
     type Item = fn(&mut crate::preferences::SidebarRowItems) -> &mut bool;
     let items: [(&str, &str, Item); 6] = [
@@ -541,41 +592,61 @@ fn sidebar_page(state: &State, t: &Theme) -> El {
     let mut current = settings.sidebar_row_items;
     for (key, label, item) in items {
         let enabled = *item(&mut current);
-        let control = switch(format!("settings-sidebar-{key}"), label, enabled, false, t, move |state| {
-            update_settings(state, |s| *item(&mut s.sidebar_row_items) = !enabled);
-        });
+        let control = switch(
+            format!("settings-sidebar-{key}"),
+            label,
+            enabled,
+            false,
+            t,
+            move |state| {
+                update_settings(state, |s| *item(&mut s.sidebar_row_items) = !enabled);
+            },
+        );
         rows.push(setting_row(label, None, Some(control), t));
     }
     rows.push(sidebar_choices(
-        "settings-sidebar-checks", "Checks", settings.sidebar_checks_display,
+        lang,
+        "settings-sidebar-checks",
+        "Checks",
+        settings.sidebar_checks_display,
         &[
             (Checks::IconAndText, "iconAndText", "Icon and text"),
             (Checks::Icon, "icon", "Icon only"),
             (Checks::None, "none", "Hidden"),
         ],
-        |state, value| update_settings(state, |s| s.sidebar_checks_display = value), t,
+        |state, value| update_settings(state, |s| s.sidebar_checks_display = value),
+        t,
     ));
     for (choice, key, label) in [
         (Trailing::Timestamp, "timestamp", "Last activity"),
         (Trailing::Diff, "diff", "Diff stats"),
     ] {
         let enabled = settings.sidebar_workspace_trailing == choice;
-        let control = switch(format!("settings-sidebar-{key}"), label, enabled, false, t, move |state| {
-            update_settings(state, |s| {
-                s.sidebar_workspace_trailing = if enabled { Trailing::None } else { choice };
-            });
-        });
+        let control = switch(
+            format!("settings-sidebar-{key}"),
+            label,
+            enabled,
+            false,
+            t,
+            move |state| {
+                update_settings(state, |s| {
+                    s.sidebar_workspace_trailing = if enabled { Trailing::None } else { choice };
+                });
+            },
+        );
         rows.push(setting_row(label, None, Some(control), t));
     }
 
-    page("settings-sidebar-page", "サイドバー", None, t)
-        .child(section("settings-sidebar-display", "表示", t).child(card(
-            "settings-sidebar-display-card",
-            rows,
-            t,
-        )))
+    page("settings-sidebar-page", tr(lang, "サイドバー"), None, t)
         .child(
-            section("settings-sidebar-footer", "フッター", t).child(card(
+            section("settings-sidebar-display", tr(lang, "表示"), t).child(card(
+                "settings-sidebar-display-card",
+                rows,
+                t,
+            )),
+        )
+        .child(
+            section("settings-sidebar-footer", tr(lang, "フッター"), t).child(card(
                 "settings-sidebar-footer-card",
                 sidebar_footer_rows(state, t),
                 t,
@@ -586,6 +657,7 @@ fn sidebar_page(state: &State, t: &Theme) -> El {
 // Usage is the sole default footer row. Keep the fixed icon strip out of this
 // list and leave stored plugin entries in their original slots when moving rows.
 fn sidebar_footer_rows(state: &State, t: &Theme) -> Vec<El> {
+    let lang = state.settings.lang();
     let mut items = state.settings.sidebar_footer_items.clone();
     if !items.iter().any(|item| item.key == "usage") {
         items.push(crate::preferences::SidebarFooterItem {
@@ -610,20 +682,30 @@ fn sidebar_footer_rows(state: &State, t: &Theme) -> Vec<El> {
         let key = item.key.as_str();
         let usage = key == "usage";
         let (label, visible) = if usage {
-            ("使用状況", state.settings.usage_in_sidebar())
+            (tr(lang, "使用状況"), state.settings.usage_in_sidebar())
         } else {
             (key, item.visible)
         };
         let mut controls = row().center_y().gap(8.0);
         for (direction, title, glyph, target) in [
-            ("up", "上に移動", &icons::CHEVRON_UP, index.checked_sub(1)),
-            ("down", "下に移動", &icons::CHEVRON_DOWN, Some(index + 1)),
+            (
+                "up",
+                tr(lang, "上に移動"),
+                &icons::CHEVRON_UP,
+                index.checked_sub(1),
+            ),
+            (
+                "down",
+                tr(lang, "下に移動"),
+                &icons::CHEVRON_DOWN,
+                Some(index + 1),
+            ),
         ] {
             let destination = target.and_then(|i| positions.get(i)).copied();
             let button = el()
                 .key(format!("sidebar-nav-move-{direction}-{key}"))
                 .role("button")
-                .label(format!("{label}を{title}"))
+                .label(trf(lang, "{0}を{1}", &[label, title]))
                 .help(title)
                 .disabled(destination.is_none())
                 .focusable(destination.is_some())
@@ -672,7 +754,11 @@ fn sidebar_footer_rows(state: &State, t: &Theme) -> Vec<El> {
 }
 
 fn remote_unavailable(t: &Theme) -> El {
-    remote_placeholder("リモートホストではまだ利用できません", t)
+    remote_unavailable_for(Lang::Ja, t)
+}
+
+fn remote_unavailable_for(lang: Lang, t: &Theme) -> El {
+    remote_placeholder(tr(lang, "リモートホストではまだ利用できません"), t)
 }
 
 fn remote_placeholder(message: &str, t: &Theme) -> El {
@@ -680,18 +766,23 @@ fn remote_placeholder(message: &str, t: &Theme) -> El {
 }
 
 fn plugins_page(state: &State, t: &Theme, kit: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
+    let lang = state.settings.lang();
     let mut page = page(
         "plugin-panel",
-        "プラグイン",
-        Some("プラグインはホストとアプリ内で分離されずに実行されます。信頼できるコードのみインストールしてください。"),
+        tr(lang, "プラグイン"),
+        Some(tr(lang, "プラグインはホストとアプリ内で分離されずに実行されます。信頼できるコードのみインストールしてください。")),
         t,
     )
-    .label("Plugin settings");
+    .label(tr(lang, "プラグイン設定"));
 
     if state.managed_host.is_some() {
         return page.child(gallery::remote_controls(state, t)).child(
-            section("plugin-remote-list", "インストール済みプラグインとギャラリー", t)
-                .child(remote_unavailable(t)),
+            section(
+                "plugin-remote-list",
+                tr(lang, "インストール済みプラグインとギャラリー"),
+                t,
+            )
+            .child(remote_unavailable_for(lang, t)),
         );
     }
 
@@ -700,7 +791,7 @@ fn plugins_page(state: &State, t: &Theme, kit: &rune_kit::Kit, layer: &mut Vec<E
             col()
                 .key("plugin-host-offline")
                 .role("alert")
-                .label("プラグインホストはオフラインです")
+                .label(tr(lang, "プラグインホストはオフラインです"))
                 .w_full()
                 .mb(24.0)
                 .padding(16.0)
@@ -708,16 +799,19 @@ fn plugins_page(state: &State, t: &Theme, kit: &rune_kit::Kit, layer: &mut Vec<E
                 .radius(8.0)
                 .fill(t.status_warning_tint)
                 .child(
-                    text("プラグインホストはオフラインです")
+                    text(tr(lang, "プラグインホストはオフラインです"))
                         .font(type_scale::base_medium())
                         .color(t.foreground),
                 )
                 .child(
-                    text("プラグインを管理するにはホストに再接続してください。")
-                        .font(type_scale::sm())
-                        .color(t.foreground_muted)
-                        .w_full()
-                        .wrap(),
+                    text(tr(
+                        lang,
+                        "プラグインを管理するにはホストに再接続してください。",
+                    ))
+                    .font(type_scale::sm())
+                    .color(t.foreground_muted)
+                    .w_full()
+                    .wrap(),
                 ),
         );
     }
@@ -743,29 +837,21 @@ fn plugins_page(state: &State, t: &Theme, kit: &rune_kit::Kit, layer: &mut Vec<E
             if is_selected {
                 selected = Some(plugin);
             }
-            plugin_row(
-                plugin,
-                compatibility_error(state, plugin),
-                is_selected,
-                state.plugin_actions.get(&plugin.id),
-                state.live_mode,
-                state.is_connected() && !state.plugin_busy,
-                t,
-            )
+            plugin_row(state, plugin, is_selected, t)
         })
         .collect();
     let mut installed = col()
         .key("plugin-list-section")
         .role("tabpanel")
-        .label("Installed")
+        .label(tr(lang, "インストール済み"))
         .w_full()
         .mb(24.0);
     if rows.is_empty() {
         installed.push_child(
             text(if state.plugins.is_empty() {
-                "設定済みプラグインはありません"
+                tr(lang, "設定済みプラグインはありません")
             } else {
-                "一致するプラグインはありません"
+                tr(lang, "一致するプラグインはありません")
             })
             .key("plugin-list-empty")
             .font(type_scale::base())
@@ -777,7 +863,7 @@ fn plugins_page(state: &State, t: &Theme, kit: &rune_kit::Kit, layer: &mut Vec<E
         installed.push_child(
             card("plugin-list", rows, t)
                 .role("list")
-                .label("インストール済みプラグイン"),
+                .label(tr(lang, "インストール済みプラグイン")),
         );
     }
     page.push_child(installed);
@@ -787,11 +873,11 @@ fn plugins_page(state: &State, t: &Theme, kit: &rune_kit::Kit, layer: &mut Vec<E
     page
 }
 
-fn status_label(status: PluginStatus) -> &'static str {
+fn status_label(lang: Lang, status: PluginStatus) -> &'static str {
     match status {
-        PluginStatus::Running => "実行中",
-        PluginStatus::Disabled => "無効",
-        PluginStatus::Failed => "失敗",
+        PluginStatus::Running => tr(lang, "実行中"),
+        PluginStatus::Disabled => tr(lang, "無効"),
+        PluginStatus::Failed => tr(lang, "失敗"),
     }
 }
 
@@ -833,15 +919,12 @@ fn compatibility_error<'a>(state: &'a State, plugin: &PluginInstallation) -> Opt
 
 /// Upstream `PluginRow`: tile, name with a 失敗 badge, the source (or the error) and the
 /// operation status, then the reload button and the enable switch.
-fn plugin_row(
-    plugin: &PluginInstallation,
-    compatibility_error: Option<&String>,
-    selected: bool,
-    operation: Option<&PluginActionState>,
-    live_mode: bool,
-    connected: bool,
-    t: &Theme,
-) -> El {
+fn plugin_row(state: &State, plugin: &PluginInstallation, selected: bool, t: &Theme) -> El {
+    let lang = state.settings.lang();
+    let compatibility_error = compatibility_error(state, plugin);
+    let operation = state.plugin_actions.get(&plugin.id);
+    let connected = state.is_connected() && !state.plugin_busy;
+    let live_mode = state.live_mode;
     let select_id = plugin.id.clone();
     let display_title = if plugin.version.is_empty() {
         plugin.title.clone()
@@ -865,7 +948,7 @@ fn plugin_row(
             text(if compatibility_error.is_some() {
                 "Failed"
             } else {
-                "失敗"
+                tr(lang, "失敗")
             })
             .key(format!("plugin-failed-{}", plugin.id))
             .font(type_scale::sm_medium())
@@ -886,7 +969,7 @@ fn plugin_row(
             text(error.clone())
                 .key(format!("plugin-error-{}", plugin.id))
                 .role("alert")
-                .label(format!("Last error: {error}"))
+                .label(trf(lang, "最後のエラー: {0}", &[error]))
                 .font(type_scale::sm())
                 .color(t.status_danger)
                 .w_full()
@@ -901,12 +984,12 @@ fn plugin_row(
         ),
     };
     if let Some(operation) = operation {
-        let (status_text, status_color) = operation_status(plugin, operation, t);
+        let (status_text, status_color) = operation_status(lang, plugin, operation, t);
         text_column.push_child(
             text(status_text.clone())
                 .key(format!("plugin-operation-{}", plugin.id))
                 .role("status")
-                .label(format!("Plugin operation status: {status_text}"))
+                .label(trf(lang, "プラグインの操作状況: {0}", &[&status_text]))
                 .font(type_scale::sm())
                 .color(status_color)
                 .w_full()
@@ -917,7 +1000,7 @@ fn plugin_row(
     row()
         .key(format!("plugin-card-{}", plugin.id))
         .role("group")
-        .label(format!("Plugin {}", plugin.title))
+        .label(trf(lang, "プラグイン {0}", &[&plugin.title]))
         .w_full()
         .pr(16.0)
         .gap(12.0)
@@ -946,11 +1029,12 @@ fn plugin_row(
                 .child(text_column)
                 .on_press(move |state: &mut State| select_plugin(state, &select_id)),
         )
-        .child(reload_button(plugin, live_mode, controls_disabled, t))
-        .child(plugin_switch(plugin, controls_disabled, t))
+        .child(reload_button(lang, plugin, live_mode, controls_disabled, t))
+        .child(plugin_switch(lang, plugin, controls_disabled, t))
 }
 
 fn operation_status(
+    lang: Lang,
     plugin: &PluginInstallation,
     operation: &PluginActionState,
     t: &Theme,
@@ -959,31 +1043,35 @@ fn operation_status(
     match &operation.status {
         PluginActionStatus::InFlight => (
             match operation.action {
-                PluginActionKind::Enable => "有効化中…",
-                PluginActionKind::Disable => "無効化中…",
-                PluginActionKind::Reload => "再読み込み中…",
+                PluginActionKind::Enable => tr(lang, "有効化中…"),
+                PluginActionKind::Disable => tr(lang, "無効化中…"),
+                PluginActionKind::Reload => tr(lang, "再読み込み中…"),
             }
             .to_owned(),
             t.status_warning,
         ),
         PluginActionStatus::Succeeded => (
             match operation.action {
-                PluginActionKind::Enable => format!("{name} を有効にしました"),
-                PluginActionKind::Disable => format!("{name} を無効にしました"),
-                PluginActionKind::Reload => format!("{name} を再読み込みしました"),
+                PluginActionKind::Enable => trf(lang, "{0} を有効にしました", &[name]),
+                PluginActionKind::Disable => trf(lang, "{0} を無効にしました", &[name]),
+                PluginActionKind::Reload => trf(lang, "{0} を再読み込みしました", &[name]),
             },
             t.status_success,
         ),
         PluginActionStatus::Failed { code, message } => {
             let action = match operation.action {
-                PluginActionKind::Enable => "有効化",
-                PluginActionKind::Disable => "無効化",
-                PluginActionKind::Reload => "再読み込み",
+                PluginActionKind::Enable => tr(lang, "有効化"),
+                PluginActionKind::Disable => tr(lang, "無効化"),
+                PluginActionKind::Reload => tr(lang, "再読み込み"),
             };
             (
                 match code {
-                    Some(code) => format!("{action}に失敗しました: {code}: {message}"),
-                    None => format!("{action}に失敗しました: {message}"),
+                    Some(code) => trf(
+                        lang,
+                        "{0}に失敗しました: {1}: {2}",
+                        &[action, code, message],
+                    ),
+                    None => trf(lang, "{0}に失敗しました: {1}", &[action, message]),
                 },
                 t.status_danger,
             )
@@ -992,10 +1080,16 @@ fn operation_status(
 }
 
 /// The row's reload control (upstream puts 再読み込み in the plugin's action menu).
-fn reload_button(plugin: &PluginInstallation, live_mode: bool, disabled: bool, t: &Theme) -> El {
+fn reload_button(
+    lang: Lang,
+    plugin: &PluginInstallation,
+    live_mode: bool,
+    disabled: bool,
+    t: &Theme,
+) -> El {
     let reload_id = plugin.id.clone();
     let label = if live_mode {
-        format!("Reload {}", plugin.title)
+        trf(lang, "{0} を再読み込み", &[&plugin.title])
     } else {
         format!("Reload {} (mock)", plugin.title)
     };
@@ -1003,7 +1097,7 @@ fn reload_button(plugin: &PluginInstallation, live_mode: bool, disabled: bool, t
         .key(format!("plugin-reload-{}", plugin.id))
         .role("button")
         .label(label)
-        .help("再読み込み")
+        .help(tr(lang, "再読み込み"))
         .disabled(disabled)
         .focusable(!disabled)
         .size(metrics::HEADER_BUTTON, metrics::HEADER_BUTTON)
@@ -1021,15 +1115,15 @@ fn reload_button(plugin: &PluginInstallation, live_mode: bool, disabled: bool, t
 }
 
 /// The enable switch (upstream's `Switch`), which toggles without opening the plugin.
-fn plugin_switch(plugin: &PluginInstallation, disabled: bool, t: &Theme) -> El {
+fn plugin_switch(lang: Lang, plugin: &PluginInstallation, disabled: bool, t: &Theme) -> El {
     let toggle_id = plugin.id.clone();
     switch(
         format!("plugin-toggle-{}", plugin.id),
-        format!(
-            "{} {}",
-            if plugin.enabled { "Disable" } else { "Enable" },
-            plugin.title
-        ),
+        if plugin.enabled {
+            trf(lang, "{0} を無効化", &[&plugin.title])
+        } else {
+            trf(lang, "{0} を有効化", &[&plugin.title])
+        },
         plugin.enabled,
         disabled,
         t,
@@ -1145,6 +1239,7 @@ fn plugin_settings_content(state: &State, plugin: &PluginInstallation, t: &Theme
 }
 
 fn plugin_detail(state: &State, plugin: &PluginInstallation, t: &Theme) -> El {
+    let lang = state.settings.lang();
     let mut header = row()
         .w_full()
         .gap(12.0)
@@ -1179,14 +1274,18 @@ fn plugin_detail(state: &State, plugin: &PluginInstallation, t: &Theme) -> El {
     }
     let mut details = vec![
         setting_row(
-            "ステータス",
+            tr(lang, "ステータス"),
             None,
             Some(value_text(
                 format!("plugin-status-{}", plugin.id),
                 format!(
                     "{} · {}",
-                    status_label(plugin.status),
-                    if plugin.enabled { "有効" } else { "無効" }
+                    status_label(lang, plugin.status),
+                    if plugin.enabled {
+                        tr(lang, "有効")
+                    } else {
+                        tr(lang, "無効")
+                    }
                 ),
                 t,
             )),
@@ -1208,7 +1307,7 @@ fn plugin_detail(state: &State, plugin: &PluginInstallation, t: &Theme) -> El {
     }
     if !plugin.version.is_empty() {
         details.push(setting_row(
-            "バージョン",
+            tr(lang, "バージョン"),
             None,
             Some(value_text(
                 format!("plugin-version-{}", plugin.id),
@@ -1219,7 +1318,7 @@ fn plugin_detail(state: &State, plugin: &PluginInstallation, t: &Theme) -> El {
         ));
     }
     details.push(setting_row(
-        "ソース",
+        tr(lang, "ソース"),
         None,
         Some(value_text(
             format!("plugin-source-{}", plugin.id),
@@ -1235,12 +1334,16 @@ fn plugin_detail(state: &State, plugin: &PluginInstallation, t: &Theme) -> El {
                 .w_full()
                 .padding(16.0)
                 .gap(4.0)
-                .child(text("エラー").font(type_scale::base()).color(t.foreground))
+                .child(
+                    text(tr(lang, "エラー"))
+                        .font(type_scale::base())
+                        .color(t.foreground),
+                )
                 .child(
                     text(error.clone())
                         .key(format!("plugin-detail-error-{}", plugin.id))
                         .role("alert")
-                        .label(format!("Last error: {error}"))
+                        .label(trf(lang, "最後のエラー: {0}", &[error]))
                         .font(type_scale::code())
                         .color(t.status_danger)
                         .w_full()
@@ -1254,7 +1357,7 @@ fn plugin_detail(state: &State, plugin: &PluginInstallation, t: &Theme) -> El {
             .padding(16.0)
             .gap(4.0)
             .child(
-                text("インストール先")
+                text(tr(lang, "インストール先"))
                     .font(type_scale::base())
                     .color(t.foreground),
             )
@@ -1271,21 +1374,22 @@ fn plugin_detail(state: &State, plugin: &PluginInstallation, t: &Theme) -> El {
     col()
         .key(format!("plugin-detail-{}", plugin.id))
         .role("group")
-        .label(format!("{} の詳細", plugin.title))
+        .label(trf(lang, "{0} の詳細", &[&plugin.title]))
         .w_full()
         .child(header)
         .children(plugin_settings_content(state, plugin, t))
         .child(
-            section(format!("plugin-details-section-{}", plugin.id), "詳細", t).child(card(
-                format!("plugin-details-{}", plugin.id),
-                details,
+            section(
+                format!("plugin-details-section-{}", plugin.id),
+                tr(lang, "詳細"),
                 t,
-            )),
+            )
+            .child(card(format!("plugin-details-{}", plugin.id), details, t)),
         )
         .child(
             section(
                 format!("plugin-runtime-section-{}", plugin.id),
-                "クライアントランタイム",
+                tr(lang, "クライアントランタイム"),
                 t,
             )
             .child(card(
@@ -1296,7 +1400,7 @@ fn plugin_detail(state: &State, plugin: &PluginInstallation, t: &Theme) -> El {
         )
         .children(client_console(state, plugin, t))
         .child(
-            section("plugin-logs-section", "最近のログ", t)
+            section("plugin-logs-section", tr(lang, "最近のログ"), t)
                 .child(plugin_logs_panel(state, plugin, t)),
         )
 }
@@ -1304,16 +1408,17 @@ fn plugin_detail(state: &State, plugin: &PluginInstallation, t: &Theme) -> El {
 /// The plugin's live client runtime: its workspace panels (opened as tabs from the tab bar's "+"
 /// menu), its client error and diagnostics, and its other contributions.
 fn runtime_rows(state: &State, plugin: &PluginInstallation, t: &Theme) -> Vec<El> {
+    let lang = state.settings.lang();
     let key = |name: &str| format!("plugin-runtime-{name}-{}", plugin.id);
     if !state.live_mode {
         let panels = if plugin.id == MOCK_COUNTER_PLUGIN_ID {
-            format!("{MOCK_COUNTER_PANEL_TITLE}（モック）")
+            trf(lang, "{0}（モック）", &[MOCK_COUNTER_PANEL_TITLE])
         } else {
-            "なし".to_owned()
+            tr(lang, "なし").to_owned()
         };
         return vec![setting_row(
-            "ワークスペースパネル",
-            Some("タブバーの「+」から開きます".to_owned()),
+            tr(lang, "ワークスペースパネル"),
+            Some(tr(lang, "タブバーの「+」から開きます").to_owned()),
             Some(value_text(key("panels"), panels, t)),
             t,
         )];
@@ -1324,10 +1429,13 @@ fn runtime_rows(state: &State, plugin: &PluginInstallation, t: &Theme) -> Vec<El
         .find(|runtime| runtime.plugin_id == plugin.id)
     else {
         return vec![setting_row(
-            "クライアントランタイムは起動していません",
+            tr(lang, "クライアントランタイムは起動していません"),
             Some(
-                "このデバイスで許可され、ホストと個別の設定がともに有効なときに起動します"
-                    .to_owned(),
+                tr(
+                    lang,
+                    "このデバイスで許可され、ホストと個別の設定がともに有効なときに起動します",
+                )
+                .to_owned(),
             ),
             None,
             t,
@@ -1345,13 +1453,13 @@ fn runtime_rows(state: &State, plugin: &PluginInstallation, t: &Theme) -> Vec<El
         }
     }
     let panels = if panel_titles.is_empty() {
-        "なし".to_owned()
+        tr(lang, "なし").to_owned()
     } else {
-        panel_titles.join("、")
+        panel_titles.join(tr(lang, "、"))
     };
     let mut rows = vec![setting_row(
-        "ワークスペースパネル",
-        Some("タブバーの「+」から開きます".to_owned()),
+        tr(lang, "ワークスペースパネル"),
+        Some(tr(lang, "タブバーの「+」から開きます").to_owned()),
         Some(value_text(key("panels"), panels, t)),
         t,
     )];
@@ -1469,10 +1577,11 @@ fn client_console(state: &State, plugin: &PluginInstallation, t: &Theme) -> Opti
 }
 
 fn plugin_logs_panel(state: &State, plugin: &PluginInstallation, t: &Theme) -> El {
+    let lang = state.settings.lang();
     let mut panel = col()
         .key("plugin-logs-panel")
         .role("group")
-        .label(format!("Plugin logs · {}", plugin.title))
+        .label(trf(lang, "プラグインログ · {0}", &[&plugin.title]))
         .w_full()
         .padding(16.0)
         .gap(8.0)
@@ -1487,7 +1596,7 @@ fn plugin_logs_panel(state: &State, plugin: &PluginInstallation, t: &Theme) -> E
             PluginLogRequestState::Loading => {
                 loading = true;
                 panel.push_child(
-                    text("ログを読み込み中…")
+                    text(tr(lang, "ログを読み込み中…"))
                         .key(format!("plugin-logs-loading-{}", plugin.id))
                         .role("status")
                         .font(type_scale::sm())
@@ -1499,8 +1608,12 @@ fn plugin_logs_panel(state: &State, plugin: &PluginInstallation, t: &Theme) -> E
             PluginLogRequestState::Failed { code, message } => {
                 failed = true;
                 let message = match code {
-                    Some(code) => format!("ログを読み込めませんでした: {code}: {message}"),
-                    None => format!("ログを読み込めませんでした: {message}"),
+                    Some(code) => trf(
+                        lang,
+                        "ログを読み込めませんでした: {0}: {1}",
+                        &[code, message],
+                    ),
+                    None => trf(lang, "ログを読み込めませんでした: {0}", &[message]),
                 };
                 panel.push_child(
                     text(message)
@@ -1518,7 +1631,7 @@ fn plugin_logs_panel(state: &State, plugin: &PluginInstallation, t: &Theme) -> E
     if let Some(entries) = state.plugin_logs.get(&plugin.id) {
         if entries.is_empty() && !loading && !failed {
             panel.push_child(
-                text("最近のログはありません")
+                text(tr(lang, "最近のログはありません"))
                     .key(format!("plugin-logs-empty-{}", plugin.id))
                     .font(type_scale::sm())
                     .color(t.foreground_muted)
@@ -1550,12 +1663,18 @@ fn plugin_logs_panel(state: &State, plugin: &PluginInstallation, t: &Theme) -> E
         let (key, message) = if state.live_mode {
             (
                 format!("plugin-logs-unrequested-{}", plugin.id),
-                "ログはまだ読み込まれていません。一覧でプラグインを選択すると読み込みます",
+                tr(
+                    lang,
+                    "ログはまだ読み込まれていません。一覧でプラグインを選択すると読み込みます",
+                ),
             )
         } else {
             (
                 format!("plugin-logs-unavailable-{}", plugin.id),
-                "モックデータでは、プラグインのログはデーモンに接続したときにだけ読み込まれます",
+                tr(
+                    lang,
+                    "モックデータでは、プラグインのログはデーモンに接続したときにだけ読み込まれます",
+                ),
             )
         };
         panel.push_child(

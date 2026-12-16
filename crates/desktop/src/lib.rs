@@ -22,6 +22,7 @@ mod editors;
 mod explorer;
 mod file_links;
 mod find;
+pub mod i18n;
 pub mod icons;
 mod import_session;
 mod import_session_view;

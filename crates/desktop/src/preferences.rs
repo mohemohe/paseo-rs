@@ -231,7 +231,13 @@ impl PreferenceStore {
     }
     pub fn set_app_settings(&mut self, settings: &AppSettings) {
         let mut value = self.get(APP_SETTINGS_KEY).cloned().unwrap_or_default();
-        merge(&mut value, settings.to_json());
+        let mut patch = settings.to_json();
+        // A fresh defaults object must not overwrite a language already on disk.
+        // An explicit selection of "system" is a real change and must be saved.
+        if !settings.language_explicit && settings.language == "system" {
+            patch.as_object_mut().unwrap().remove("language");
+        }
+        merge(&mut value, patch);
         self.set(APP_SETTINGS_KEY, value);
     }
 
@@ -755,6 +761,8 @@ impl UsagePrefs {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppSettings {
+    pub language: String,
+    language_explicit: bool,
     pub theme: ThemeSetting,
     pub ui_base_font_size: f32,
     pub content_font_size: f32,
@@ -783,8 +791,20 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    pub(crate) fn set_language(&mut self, language: &str) {
+        self.language = language.to_owned();
+        self.language_explicit = true;
+    }
+
+    /// Effective display language, including the system and snapshot defaults.
+    pub fn lang(&self) -> crate::i18n::Lang {
+        crate::i18n::resolve(&self.language)
+    }
+
     fn parse(v: &Value) -> Self {
         let mut settings = Self {
+            language_explicit: v["language"].is_string(),
+            language: v["language"].as_str().unwrap_or("system").to_owned(),
             theme: ThemeSetting::parse(&v["theme"]),
             ui_base_font_size: v["uiBaseFontSize"].as_f64().unwrap_or(14.) as f32,
             content_font_size: v["contentFontSize"].as_f64().unwrap_or(15.) as f32,
@@ -814,6 +834,7 @@ impl AppSettings {
 
     fn to_json(&self) -> Value {
         json!({
+            "language": self.language,
             "theme": self.theme.as_str(),
             "uiBaseFontSize": self.ui_base_font_size as u32,
             "contentFontSize": self.content_font_size as u32,
@@ -1188,6 +1209,19 @@ mod tests {
         assert_eq!(s.usage.display_as, UsageDisplay::Remaining);
         assert_eq!(s.usage.pins, None);
     }
+    #[test]
+    fn language_round_trip() {
+        let mut store = PreferenceStore::in_memory();
+        assert_eq!(store.app_settings().language, "system");
+        for language in ["en", "ja", "future", "system"] {
+            let mut settings = store.app_settings();
+            settings.language = language.into();
+            store.set_app_settings(&settings);
+            assert_eq!(store.get(APP_SETTINGS_KEY).unwrap()["language"], language);
+            assert_eq!(store.app_settings().language, language);
+        }
+    }
+
     #[test]
     fn preserves_unknown_fields() {
         let mut p = PreferenceStore::in_memory();

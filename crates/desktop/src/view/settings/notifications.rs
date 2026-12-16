@@ -3,8 +3,9 @@ use crate::preferences::NotificationEvents;
 use crate::state::update_settings;
 
 pub(super) fn notifications_page(state: &State, t: &Theme) -> El {
+    let lang = state.settings.lang();
     let prefs = &state.settings.notifications;
-    let label = "通知を有効にする";
+    let label = tr(lang, "通知を有効にする");
     let master = switch(
         "settings-notifications-enabled",
         label,
@@ -38,38 +39,83 @@ pub(super) fn notifications_page(state: &State, t: &Theme) -> El {
         setting_row(label, Some(hint.into()), Some(control), t)
     };
     let events = &prefs.events;
-    page("settings-notifications", "通知", None, t)
+    let plugins_label = tr(lang, "プラグイン通知");
+    let plugins = switch(
+        "settings-notifications-plugins-enabled",
+        plugins_label,
+        prefs.plugins.enabled,
+        !prefs.enabled,
+        t,
+        |state| {
+            update_settings(state, |s| {
+                s.notifications.plugins.enabled = !s.notifications.plugins.enabled
+            })
+        },
+    );
+    page("settings-notifications", tr(lang, "通知"), None, t)
         .child(card(
             "settings-notifications-card",
             vec![setting_row(label, None, Some(master), t)],
             t,
         ))
         .child(
-            section("settings-notification-events", "イベント", t).child(card(
+            section("settings-notification-events", tr(lang, "イベント"), t).child(card(
                 "settings-notification-events-card",
                 vec![
                     event(
                         "agent-permission",
-                        "エージェントが権限を要求",
-                        "承認、プラン、質問",
+                        tr(lang, "エージェントが権限を要求"),
+                        tr(lang, "承認、プラン、質問"),
                         |e| &mut e.agent_permission,
                         events.agent_permission,
                     ),
                     event(
                         "agent-error",
-                        "エージェントのエラー",
-                        "エージェントがエラーで停止したとき",
+                        tr(lang, "エージェントのエラー"),
+                        tr(lang, "エージェントがエラーで停止したとき"),
                         |e| &mut e.agent_error,
                         events.agent_error,
                     ),
                     event(
                         "agent-finished",
-                        "エージェントが完了",
-                        "エージェントがターンを完了したとき",
+                        tr(lang, "エージェントが完了"),
+                        tr(lang, "エージェントがターンを完了したとき"),
                         |e| &mut e.agent_finished,
                         events.agent_finished,
                     ),
+                    event(
+                        "terminal-needs-input",
+                        tr(lang, "ターミナルが入力を待機"),
+                        tr(lang, "ターミナルコマンドが入力を待っているとき"),
+                        |e| &mut e.terminal_needs_input,
+                        events.terminal_needs_input,
+                    ),
+                    event(
+                        "terminal-finished",
+                        tr(lang, "ターミナルが完了"),
+                        tr(lang, "ターミナルコマンドが完了したとき"),
+                        |e| &mut e.terminal_finished,
+                        events.terminal_finished,
+                    ),
                 ],
+                t,
+            )),
+        )
+        .child(
+            section("settings-notification-plugins", tr(lang, "プラグイン"), t).child(card(
+                "settings-notification-plugins-card",
+                vec![setting_row(
+                    plugins_label,
+                    Some(
+                        tr(
+                            lang,
+                            "インストール済みプラグインによる通知の送信を許可します",
+                        )
+                        .into(),
+                    ),
+                    Some(plugins),
+                    t,
+                )],
                 t,
             )),
         )
@@ -78,6 +124,35 @@ pub(super) fn notifications_page(state: &State, t: &Theme) -> El {
 mod tests {
     use super::*;
     use rune::{Env, Runtime};
+    #[test]
+    fn terminal_and_plugin_toggles_persist() {
+        let mut state = State::default();
+        state.settings.notifications.enabled = true;
+        let before = state.settings.notifications.clone();
+        let mut rt = Runtime::new(state, crate::view, (1280., 1100.), Env::new(true, 1.));
+        rt.frame(0.);
+        rt.click("sidebar-settings");
+        rt.click("settings-nav-notifications");
+        for slug in [
+            "terminal-needs-input",
+            "terminal-finished",
+            "plugins-enabled",
+        ] {
+            rt.click(&format!("settings-notifications-{slug}"));
+        }
+        let saved = rt.state.prefs.app_settings().notifications;
+        assert_ne!(
+            saved.events.terminal_needs_input,
+            before.events.terminal_needs_input
+        );
+        assert_ne!(
+            saved.events.terminal_finished,
+            before.events.terminal_finished
+        );
+        assert_ne!(saved.plugins.enabled, before.plugins.enabled);
+        assert_eq!(saved.plugins.muted, before.plugins.muted);
+    }
+
     #[test]
     fn settings_master_disables_events_without_resetting() {
         let mut state = State::default();
