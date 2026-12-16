@@ -92,8 +92,8 @@ impl State {
             .is_some_and(|commands| commands.send(command).is_ok())
         {
             self.visible_error = Some(VisibleError {
-                title: FAILED_TO_SEND.into(),
-                message: "The daemon bridge is not available".into(),
+                title: tr(self.settings.lang(), FAILED_TO_SEND).into(),
+                message: tr(self.settings.lang(), "デーモンブリッジを利用できません").into(),
             });
         }
     }
@@ -145,7 +145,7 @@ impl State {
             .find(|ws| ws.agents.iter().any(|agent| agent.id == agent_id))
         else {
             self.visible_error = Some(VisibleError {
-                title: FAILED_TO_SEND.into(),
+                title: tr(self.settings.lang(), FAILED_TO_SEND).into(),
                 message: item.text,
             });
             return;

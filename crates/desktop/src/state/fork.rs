@@ -3,6 +3,7 @@
 
 use super::{AgentConfig, BridgeCommand, State, VisibleError};
 use crate::composer;
+use crate::i18n::tr;
 use crate::timeline::{self, StreamItem};
 use paseo_protocol::TextAttachment;
 
@@ -28,7 +29,7 @@ pub(crate) fn fork_turn(state: &mut State, key: &str, target: ForkTarget) {
         return;
     }
     let Some(agent) = state.selected_agent() else {
-        state.fork_error(MISSING_WORKSPACE);
+        state.fork_error(tr(state.settings.lang(), MISSING_WORKSPACE));
         return;
     };
     // Resolve the clicked footer again so a stale menu can't fork a different turn.
@@ -62,7 +63,7 @@ pub(crate) fn fork_turn(state: &mut State, key: &str, target: ForkTarget) {
             .as_ref()
             .is_some_and(|commands| commands.send(command).is_ok())
     {
-        state.fork_error(DISCONNECTED);
+        state.fork_error(tr(state.settings.lang(), DISCONNECTED));
         return;
     }
     state.pending_fork = Some(PendingFork {
@@ -77,7 +78,7 @@ impl State {
     fn fork_error(&mut self, message: &str) {
         self.turn_overlay.dismiss();
         self.visible_error = Some(VisibleError {
-            title: FORK_FAILED.to_owned(),
+            title: tr(self.settings.lang(), FORK_FAILED).to_owned(),
             message: if message == FORK_FAILED {
                 String::new()
             } else {
@@ -88,7 +89,7 @@ impl State {
 
     pub(crate) fn fail_pending_fork(&mut self) {
         if self.pending_fork.take().is_some() {
-            self.fork_error(DISCONNECTED);
+            self.fork_error(tr(self.settings.lang(), DISCONNECTED));
         }
     }
 
@@ -107,7 +108,7 @@ impl State {
         match result {
             Err(error) => self.fork_error(&error),
             Ok(_) if !self.workspaces.iter().any(|ws| ws.id == fork.workspace_id) => {
-                self.fork_error(MISSING_WORKSPACE)
+                self.fork_error(tr(self.settings.lang(), MISSING_WORKSPACE))
             }
             Ok(attachment) => composer::open_fork_draft(
                 self,

@@ -2196,7 +2196,7 @@ fn help_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
 /// opens Settings on デーモン.
 pub(super) fn connection_status(state: &State, t: &Theme) -> El {
     let lang = state.settings.lang();
-    let label = state.connection.label();
+    let label = state.connection.label(lang);
     let dot = match state.connection {
         ConnectionStatus::Connected { .. } => t.status_dot_success,
         ConnectionStatus::Connecting { .. } => t.status_dot_warning,

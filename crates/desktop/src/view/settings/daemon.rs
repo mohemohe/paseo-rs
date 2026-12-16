@@ -72,7 +72,7 @@ pub(super) fn daemon_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<E
                                 .label(if remote.is_some() {
                                     status.to_owned()
                                 } else {
-                                    state.connection.label()
+                                    state.connection.label(lang)
                                 })
                                 .gap(6.0)
                                 .center_y()

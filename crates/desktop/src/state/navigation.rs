@@ -3,6 +3,7 @@
 
 use super::{ActiveTab, ConnectionStatus, Page, State, TimelineKind, TimelineLoad, TimelinePage};
 use crate::bridge::{BridgeCommand, TimelineWindow};
+use crate::i18n::tr;
 use crate::{composer, timeline};
 use paseo_protocol::{AgentTimelineCursor as Cursor, AgentTimelineListPromptsResponsePayload};
 use rune::Tx;
@@ -355,8 +356,12 @@ impl State {
             self.find.reveal_failed();
         } else {
             self.visible_error = Some(super::VisibleError {
-                title: "エージェントの履歴を更新できませんでした。".into(),
-                message: "再試行してください。".into(),
+                title: tr(
+                    self.settings.lang(),
+                    "エージェントの履歴を更新できませんでした。",
+                )
+                .into(),
+                message: tr(self.settings.lang(), "再試行してください。").into(),
             });
         }
     }

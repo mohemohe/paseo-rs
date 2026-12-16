@@ -2214,7 +2214,7 @@ fn settings_sections_show_device_and_host_pages_and_the_theme_choice_applies() {
     assert_eq!(status.role, "status");
     assert_eq!(
         status.label.as_deref(),
-        Some("Connected · local mock endpoint")
+        Some("接続済み · local mock endpoint")
     );
     assert_eq!(
         text_of(&rt, "settings-connection-endpoint").as_deref(),
@@ -2830,7 +2830,7 @@ fn disconnected_and_error_scene_shows_banner_and_blocks_submission_without_daemo
         connection
             .label
             .as_deref()
-            .is_some_and(|label| label.starts_with("Disconnected ·"))
+            .is_some_and(|label| label.starts_with("切断 ·"))
     );
     assert!(rt.find("visible-error").is_some());
 

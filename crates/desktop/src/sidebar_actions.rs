@@ -30,12 +30,13 @@ pub(crate) fn send_workspace_action(state: &State, action: WorkspaceAction) -> b
 }
 
 fn bridge_unavailable(state: &mut State, title: &'static str) {
+    let lang = state.settings.lang();
     state.visible_error = Some(VisibleError {
-        title: tr(state.settings.lang(), title).to_owned(),
+        title: tr(lang, title).to_owned(),
         message: if state.is_connected() {
-            "The daemon bridge is not available".to_owned()
+            tr(lang, "デーモンブリッジを利用できません").to_owned()
         } else {
-            "The desktop is not connected to the daemon".to_owned()
+            tr(lang, "デスクトップアプリがデーモンに接続されていません").to_owned()
         },
     });
 }
@@ -1459,7 +1460,7 @@ pub(crate) fn open_in_editor(state: &mut State) {
             .push(MockOutgoingAction::OpenInEditorRequested { editor_id, path });
         return;
     }
-    match editors::launch(&editor_id, &path) {
+    match editors::launch(state.settings.lang(), &editor_id, &path) {
         Ok(result) => state.pending_editors.push(result),
         Err(message) => show_editor_error(state, message),
     }
@@ -1476,11 +1477,12 @@ pub(crate) fn poll_editor_launches(state: &mut State) -> bool {
     use std::sync::mpsc::TryRecvError;
 
     let mut errors = Vec::new();
+    let lang = state.settings.lang();
     state.pending_editors.retain(|result| {
         match result.try_recv() {
             Err(TryRecvError::Empty) => return true,
             Err(TryRecvError::Disconnected) => {
-                errors.push("Editor launch worker disconnected".to_owned())
+                errors.push(tr(lang, "エディタ起動ワーカーとの接続が切れました").to_owned())
             }
             Ok(Err(message)) => errors.push(message),
             Ok(Ok(())) => {}
@@ -1520,7 +1522,7 @@ pub(crate) fn open_help_link(state: &mut State, url: &str) {
             });
         return;
     }
-    if let Err(message) = editors::open_url(url) {
+    if let Err(message) = editors::open_url(state.settings.lang(), url) {
         state.visible_error = Some(VisibleError {
             title: tr(state.settings.lang(), "リンクを開けませんでした").to_owned(),
             message,
@@ -1572,7 +1574,7 @@ pub(crate) fn open_timeline_link(state: &mut State, target: &str) {
                 });
             return;
         }
-        if let Err(message) = editors::open_url(target) {
+        if let Err(message) = editors::open_url(state.settings.lang(), target) {
             state.visible_error = Some(VisibleError {
                 title: tr(state.settings.lang(), "リンクを開けませんでした").to_owned(),
                 message,
@@ -1602,7 +1604,12 @@ pub(crate) fn open_timeline_file(state: &mut State, path: String) {
         .as_deref()
         .and_then(|p| p.to_str())
         .unwrap_or(&path);
-    if let Err(message) = editors::open_file(editor_id.as_deref(), workspace, target) {
+    if let Err(message) = editors::open_file(
+        state.settings.lang(),
+        editor_id.as_deref(),
+        workspace,
+        target,
+    ) {
         state.visible_error = Some(VisibleError {
             title: tr(state.settings.lang(), "ファイルを開けませんでした").to_owned(),
             message,

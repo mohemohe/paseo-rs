@@ -716,8 +716,13 @@ pub(crate) fn run_command(state: &mut State, result: &CommandResult, tx: &mut Tx
                 });
                 if !sent {
                     state.visible_error = Some(crate::state::VisibleError {
-                        title: "Plugin action not sent".into(),
-                        message: "The daemon bridge is not available".into(),
+                        title: tr(
+                            state.settings.lang(),
+                            "プラグインの操作要求を送信できませんでした",
+                        )
+                        .into(),
+                        message: tr(state.settings.lang(), "デーモンブリッジを利用できません")
+                            .into(),
                     });
                 }
             }

@@ -136,7 +136,9 @@ fn dispatch(state: &mut State) {
         .as_ref()
         .is_some_and(|c| c.send(BridgeCommand::SearchAttachments(search)).is_ok())
     {
-        r.results = Some(Err("ホストが接続されていません".into()));
+        r.results = Some(Err(
+            tr(state.settings.lang(), "ホストが接続されていません").into()
+        ));
         r.pending = None;
     }
 }
