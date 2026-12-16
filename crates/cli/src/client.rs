@@ -123,6 +123,18 @@ impl Liveness {
     }
 }
 
+pub fn cli_identity() -> paseo_client::ClientIdentity {
+    let mut identity = paseo_client::ClientIdentity::new(
+        paseo_protocol::ClientType::Cli,
+        "cli",
+        env!("CARGO_PKG_VERSION"),
+        "cli-client-id",
+    );
+    identity.password =
+        crate::home::env_var_raw("PASEO_PASSWORD").filter(|value| !value.is_empty());
+    identity
+}
+
 pub struct DaemonClient {
     inner: paseo_client::DaemonClient,
 }
@@ -133,14 +145,7 @@ impl DaemonClient {
         client_home: &Path,
         timeout_duration: Duration,
     ) -> Result<Self, ClientError> {
-        let mut identity = paseo_client::ClientIdentity::new(
-            paseo_protocol::ClientType::Cli,
-            "cli",
-            env!("CARGO_PKG_VERSION"),
-            "cli-client-id",
-        );
-        identity.password =
-            crate::home::env_var_raw("PASEO_PASSWORD").filter(|value| !value.is_empty());
+        let identity = cli_identity();
         paseo_client::DaemonClient::connect(listen, client_home, timeout_duration, &identity)
             .await
             .map(|inner| Self { inner })

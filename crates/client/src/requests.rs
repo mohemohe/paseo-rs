@@ -1076,6 +1076,34 @@ pub fn providers_snapshot_request_with_if_none_match(
 }
 
 impl crate::DaemonClient {
+    pub fn daemon_auth_password_set_request(
+        request_id: &str,
+        password: Option<String>,
+        current_password: Option<String>,
+    ) -> SessionInboundMessage {
+        SessionInboundMessage::DaemonAuthPasswordSetRequest(Box::new(
+            paseo_protocol::DaemonAuthPasswordSetRequest {
+                request_id: request_id.to_owned(),
+                password: password.into(),
+                current_password,
+            },
+        ))
+    }
+
+    pub fn daemon_clients_list_request(
+        request_id: &str,
+        include_internal: bool,
+    ) -> SessionInboundMessage {
+        SessionInboundMessage::DaemonClientsListRequest(Box::new(
+            paseo_protocol::DaemonClientsListRequest {
+                request_id: request_id.to_owned(),
+                observe: None,
+                include_internal: Some(include_internal),
+            },
+        ))
+    }
+
+
     /// `provider_diagnostic_request` (upstream `getProviderDiagnostic`).
     pub fn provider_diagnostic_request(request_id: &str, provider: &str) -> SessionInboundMessage {
         SessionInboundMessage::ProviderDiagnostic(Box::new(ProviderDiagnosticRequestPayload {

@@ -10,6 +10,7 @@ pub mod agent_support;
 pub mod daemon;
 mod daemon_config;
 mod daemon_lifecycle;
+mod daemon_password;
 pub mod permit;
 pub mod plugin;
 mod plugin_scaffold;

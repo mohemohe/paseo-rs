@@ -60,6 +60,16 @@ pub fn command() -> Command {
         .subcommand(super::daemon_lifecycle::stop_command())
         .subcommand(Command::new("status").about("Observe the selected daemon"))
         .subcommand(super::daemon_config::command())
+        .subcommand(
+            Command::new("set-password")
+                .about("Set, change, or remove the daemon password")
+                .arg(
+                    Arg::new("remove")
+                        .long("remove")
+                        .action(ArgAction::SetTrue)
+                        .help("Remove the daemon password"),
+                ),
+        )
         .subcommand(Command::new("reload").about("Reload config.json without restarting"))
 }
 
@@ -70,6 +80,9 @@ pub async fn run(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(
         Some(("stop", args)) => super::daemon_lifecycle::stop(args, global).await,
         Some(("status", _)) => status(global).await,
         Some(("config", args)) => super::daemon_config::run(args, global).await,
+        Some(("set-password", args)) => {
+            super::daemon_password::run(args.get_flag("remove"), global).await
+        }
         Some(("reload", _)) => super::daemon_config::reload(global).await,
         _ => Err(CliError::unknown("unknown daemon subcommand")),
     }

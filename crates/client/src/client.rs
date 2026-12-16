@@ -1128,6 +1128,41 @@ impl DaemonClient {
         server_feature(&self.server_info, PROVIDER_USAGE_LIST_FEATURE)
     }
 
+    /// Set the live password, or remove it with `None`.
+    pub async fn set_daemon_password(
+        &mut self,
+        password: Option<String>,
+        current_password: Option<String>,
+    ) -> Result<paseo_protocol::DaemonAuthPasswordSetResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = Self::daemon_auth_password_set_request(&request_id, password, current_password);
+        let SessionOutboundMessage::DaemonAuthPasswordSetResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected daemon.auth.password.set.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    /// Fetch a snapshot without subscribing to subsequent changes.
+    pub async fn list_daemon_clients(
+        &mut self,
+        include_internal: bool,
+    ) -> Result<paseo_protocol::DaemonClientsListResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = Self::daemon_clients_list_request(&request_id, include_internal);
+        let SessionOutboundMessage::DaemonClientsListResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected daemon.clients.list.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
     pub fn supports_daemon_self_update(&self) -> bool {
         server_feature(&self.server_info, DAEMON_SELF_UPDATE_FEATURE)
     }
