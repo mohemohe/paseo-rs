@@ -3,7 +3,9 @@ use std::collections::BTreeMap;
 
 use crate::State;
 use crate::autocomplete::score;
-use crate::composer::{ControlTarget, ControlsView, ModelChoice, ProviderCatalog, provider_label};
+use crate::composer::{
+    ControlTarget, ControlsView, ModelChoice, ProviderCatalog, profile_summary, provider_label,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ModelRow {
@@ -34,7 +36,7 @@ pub(crate) fn can_switch(state: &State, view: &ControlsView) -> bool {
             .compose
             .drafts
             .get(key)
-            .is_none_or(|draft| draft.fork.is_none()),
+            .is_none_or(|draft| !draft.is_fork()),
     }
 }
 
@@ -55,7 +57,46 @@ fn providers<'a>(
 }
 
 pub(crate) fn has_models(state: &State, view: &ControlsView) -> bool {
-    providers(state, view).next().is_some()
+    providers(state, view).next().is_some() || has_profiles(state, view)
+}
+
+pub(crate) fn has_profiles(state: &State, view: &ControlsView) -> bool {
+    can_switch(state, view) && state.compose.applicable_profiles().next().is_some()
+}
+
+pub(crate) struct ProfileRow {
+    pub id: String,
+    pub name: String,
+    pub summary: String,
+    pub provider: String,
+    pub icon: Option<String>,
+    pub color: Option<String>,
+}
+
+pub(crate) fn profile_rows(state: &State, view: &ControlsView, query: &str) -> Vec<ProfileRow> {
+    if !can_switch(state, view) {
+        return Vec::new();
+    }
+    let query = query.trim().to_lowercase();
+    state
+        .compose
+        .applicable_profiles()
+        .filter_map(|(profile, catalog)| {
+            let name = profile.name.trim();
+            let lower = name.to_lowercase();
+            query
+                .split_whitespace()
+                .all(|token| score(token, &lower).is_some())
+                .then(|| ProfileRow {
+                    id: profile.id.clone(),
+                    name: name.to_owned(),
+                    provider: catalog.provider.clone(),
+                    icon: profile.icon.clone(),
+                    color: profile.color.clone(),
+                    summary: profile_summary(view.lang, profile, catalog),
+                })
+        })
+        .collect()
 }
 
 // Upstream scoreTextFields takes the best field per token. Every token must match.
@@ -206,6 +247,24 @@ pub(crate) fn rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_rows_keep_appearance_and_fallback_provider() {
+        let mut state = State::default();
+        crate::state::open_new_agent_tab(&mut state);
+        state.compose.profiles = serde_json::from_value(serde_json::json!([
+            {"id":"a","name":"Build","provider":"claude","icon":"rocket","color":"violet"},
+            {"id":"b","name":"Review","provider":" claude "}
+        ]))
+        .unwrap();
+        let view = crate::composer::controls_view(&state).unwrap();
+        let rows = profile_rows(&state, &view, "");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].icon.as_deref(), Some("rocket"));
+        assert_eq!(rows[0].color.as_deref(), Some("violet"));
+        assert_eq!(rows[1].provider, "claude");
+        assert!(rows[1].icon.is_none() && rows[1].color.is_none());
+    }
 
     fn partition_ids(shown: &[&str]) -> (Vec<String>, Vec<String>, bool) {
         let entry = serde_json::from_value(serde_json::json!({

@@ -54,7 +54,9 @@ async fn pairing(
 ) -> Result<Option<DaemonGetPairingOfferResponsePayload>, String> {
     match client.daemon_pairing_offer().await {
         Ok(offer) => Ok(Some(offer)),
-        Err(ClientError::Rpc { code: Some(code), .. }) if code == "mvp_unsupported" => Ok(None),
+        Err(ClientError::Rpc {
+            code: Some(code), ..
+        }) if code == "mvp_unsupported" => Ok(None),
         Err(error) => Err(connected_host_error(lang.get(), error)),
     }
 }
@@ -69,6 +71,21 @@ pub(super) async fn fetch(
         Ok(client) => client,
         Err(message) => return failed(events, waker, server_id, message),
     };
+    let info = client.server_info();
+    let supported = info
+        .features
+        .as_ref()
+        .and_then(|f| f.daemon_password_management)
+        == Some(true);
+    emit(
+        events,
+        waker,
+        BridgeEvent::HostPasswordStatus {
+            server_id: server_id.clone(),
+            configured: supported.then_some(info.password_configured.unwrap_or(false)),
+            managed_by_env: info.password_managed_by_env.unwrap_or(false),
+        },
+    );
     let status = host_settings::status(&connector.lang, &mut client).await;
     emit(
         events,
@@ -108,4 +125,25 @@ pub(super) async fn set_tailscale(
     }
     .await;
     event(&server_id, DevicePart::Changed(enabled, result))
+}
+
+pub(super) async fn set_password(
+    connector: &ComposerConnector,
+    server_id: String,
+    password: Option<String>,
+    current_password: Option<String>,
+) -> BridgeEvent {
+    let result = async {
+        let response = host_client(connector, &server_id)
+            .await?
+            .set_daemon_password(password, current_password)
+            .await
+            .map_err(|e| connected_host_error(connector.lang.get(), e))?;
+        Ok((
+            response.password_configured,
+            response.disconnected_session_count,
+        ))
+    }
+    .await;
+    BridgeEvent::HostDaemonPassword { server_id, result }
 }

@@ -102,6 +102,7 @@ async fn fake_claude_thinking_and_metrics_reach_the_desktop_through_our_daemon()
         model: Some("claude-opus-5-5".into()),
         mode_id: None,
         thinking_option_id: Some("high".into()),
+        system_prompt: None,
         options: BTreeMap::new(),
         prompt: String::new(),
         images: vec![],

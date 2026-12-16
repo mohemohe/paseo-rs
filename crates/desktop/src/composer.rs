@@ -7,10 +7,12 @@
 //! "新しいエージェント" tab, or a workspace without agents) keeps its choices until the first
 //! message creates the agent with them.
 
+mod profiles;
 pub(crate) mod queue;
 mod resources;
 pub mod search;
 
+pub(crate) use profiles::{apply_profile, profile_summary, update_profiles};
 pub use resources::PluginAttachmentItem;
 pub(crate) use resources::{attach_forge, attach_plugin};
 
@@ -196,6 +198,9 @@ impl NewWorkspaceForm {
 /// Submission data for a seeded draft. Removing history keeps the destination and settings.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ForkSetup {
+    /// A fresh workspace uses this form too. Only an actual fork pins its source provider,
+    /// even after the user removes the history attachment.
+    pub from_agent: bool,
     /// The source agent's checkout status survives a fork in the same workspace.
     pub source_is_git: Option<bool>,
     pub provider: String,
@@ -525,7 +530,8 @@ pub struct NewAgentRequest {
     pub model: Option<String>,
     pub mode_id: Option<String>,
     pub thinking_option_id: Option<String>,
-    pub options: BTreeMap<String, bool>,
+    pub system_prompt: Option<String>,
+    pub options: ProviderOptions,
     pub prompt: String,
     pub images: Vec<ComposerImage>,
     pub attachments: Vec<AgentAttachment>,
@@ -541,7 +547,7 @@ impl std::fmt::Debug for NewAgentRequest {
             .field("model", &self.model)
             .field("mode_id", &self.mode_id)
             .field("thinking_option_id", &self.thinking_option_id)
-            .field("options", &self.options)
+            .field("option_count", &self.options.len())
             .field("prompt", &"<redacted>")
             .field("images", &self.images.len())
             .field("attachments", &self.attachments.len())
@@ -608,6 +614,8 @@ pub struct DraftConfig {
     pub model: Option<String>,
     pub thinking_option_id: Option<String>,
     pub mode_id: Option<String>,
+    pub profile_system_prompt: Option<String>,
+    pub profile_options: serde_json::Map<String, serde_json::Value>,
     /// Toggle values the user set; the others keep their defaults.
     pub options: BTreeMap<String, bool>,
     /// The toggle controls the draft's model offers.
@@ -675,6 +683,7 @@ pub(crate) fn open_fork_draft(
             .filter_map(|(key, value)| value.as_bool().map(|v| (key.clone(), v)))
             .collect(),
         fork: Some(Box::new(ForkSetup {
+            from_agent: true,
             source_is_git,
             provider: config.provider,
             cwd,
@@ -698,6 +707,7 @@ pub(crate) fn open_workspace_form(state: &mut State) {
     let workspace_id = workspace.id.clone();
     let draft = DraftConfig {
         fork: Some(Box::new(ForkSetup {
+            from_agent: false,
             source_is_git: None,
             provider: PROVIDER_CLAUDE.to_owned(),
             cwd: project.root_path.clone(),
@@ -1210,6 +1220,7 @@ pub(crate) enum Density {
 
 /// Everything the composer keeps besides its text.
 pub struct ComposerStore {
+    pub(crate) profiles: Vec<paseo_core::config::AgentProfile>,
     pub(crate) fullscreen: bool,
     /// An accepted interrupt stays pending until the directory reports the agent stopped.
     pub(crate) cancelling: HashSet<String>,
@@ -1274,6 +1285,7 @@ impl Default for ComposerStore {
     fn default() -> Self {
         let (picked_sender, picked) = std::sync::mpsc::channel();
         Self {
+            profiles: Vec::new(),
             toolbar_density: None,
             picker: Default::default(),
             fullscreen: false,
@@ -1875,7 +1887,7 @@ pub(crate) fn controls_view(state: &State) -> Option<ControlsView> {
             resolve_thinking(model, &[draft.thinking_option_id.as_deref().or(effort)]);
         // A fork may name an alias or an effort the current catalogue no longer lists.
         // Keep the source choice until the user explicitly changes it.
-        if draft.fork.is_some() {
+        if draft.is_fork() {
             if draft.model.is_some() {
                 model_id.clone_from(&draft.model);
             }
@@ -1921,6 +1933,7 @@ pub(crate) fn controls_view(state: &State) -> Option<ControlsView> {
                     .options
                     .get(&control.key)
                     .copied()
+                    .or_else(|| draft.profile_options.get(&control.key)?.as_bool())
                     .unwrap_or(control.value),
                 ..control.clone()
             })
@@ -2090,22 +2103,11 @@ pub fn select_draft_model(state: &mut State, provider: &str, model: &str) {
         return;
     };
     if view.provider != provider {
-        if state
-            .compose
-            .drafts
-            .get(&key)
-            .is_some_and(|d| d.fork.is_some())
-        {
+        let draft = state.compose.drafts.entry(key).or_default();
+        if draft.is_fork() {
             return;
         }
-        state.compose.drafts.insert(
-            key,
-            DraftConfig {
-                provider: Some(provider.to_owned()),
-                defaults: state.prefs.create_agent_preferences().clone(),
-                ..Default::default()
-            },
-        );
+        draft.reset_provider(provider, state.prefs.create_agent_preferences());
     }
     apply_change(state, ConfigChange::Model(Some(model.to_owned())));
 }
@@ -2165,9 +2167,11 @@ pub(crate) fn apply_change(state: &mut State, change: ConfigChange) {
             draft.provider = Some(view.provider.clone());
             match change {
                 ConfigChange::Model(model) => {
-                    if draft.fork.is_none() {
+                    if !draft.is_fork() {
                         draft.defaults = state.prefs.create_agent_preferences().clone();
                     }
+                    draft.profile_system_prompt = None;
+                    draft.profile_options.clear();
                     draft.thinking_option_id = None;
                     draft.model = model;
                 }
@@ -2751,6 +2755,7 @@ fn retry_draft_controls(state: &mut State, seconds: f64, tx: &mut Tx) {
 
 /// The connection dropped: nothing in flight will be answered.
 pub(crate) fn fail_in_flight(state: &mut State, reason: &str) {
+    state.compose.profiles.clear();
     state.compose.cancelling.clear();
     state.compose.completion = Default::default();
     state
@@ -3718,11 +3723,8 @@ fn create_agent(
     let Some(view) = controls_view(state) else {
         return;
     };
-    let fork = state
-        .compose
-        .drafts
-        .get(&key)
-        .and_then(|draft| draft.fork.clone());
+    let draft = state.compose.drafts.get(&key);
+    let fork = draft.and_then(|draft| draft.fork.clone());
     let Some(cwd) = fork.as_ref().map(|fork| fork.cwd.clone()).or_else(|| {
         state
             .workspaces
@@ -3732,21 +3734,6 @@ fn create_agent(
     }) else {
         return;
     };
-    let options: BTreeMap<String, bool> = state
-        .compose
-        .drafts
-        .get(&key)
-        .map(|draft| {
-            draft
-                .options
-                .iter()
-                .filter(|(option, _)| {
-                    fork.is_some() || view.toggles.iter().any(|toggle| &toggle.key == *option)
-                })
-                .map(|(option, value)| (option.clone(), *value))
-                .collect()
-        })
-        .unwrap_or_default();
     let mut request = NewAgentRequest {
         provider: view.provider.clone(),
         workspace_id: key.workspace_id.clone(),
@@ -3756,7 +3743,10 @@ fn create_agent(
         model: view.model_id.clone(),
         mode_id: view.mode_id.clone(),
         thinking_option_id: view.thinking_id.clone(),
-        options,
+        system_prompt: draft.and_then(|draft| draft.profile_system_prompt.clone()),
+        options: draft
+            .map(|d| d.creation_options(&view.toggles))
+            .unwrap_or_default(),
         prompt,
         images,
         attachments,
@@ -3867,6 +3857,7 @@ fn creation_fingerprint(
     request.model.hash(&mut hasher);
     request.mode_id.hash(&mut hasher);
     request.thinking_option_id.hash(&mut hasher);
+    request.system_prompt.hash(&mut hasher);
     request.options.hash(&mut hasher);
     request.prompt.hash(&mut hasher);
     attachment_ids.hash(&mut hasher);
@@ -3918,6 +3909,7 @@ fn create_mock_agent(
         config: AgentConfig {
             provider: request.provider.clone(),
             cwd: request.cwd.clone(),
+            options: request.options.clone(),
             model: request.model.clone(),
             runtime_model: None,
             thinking_option_id: request.thinking_option_id.clone(),
@@ -4079,7 +4071,7 @@ pub(crate) fn agent_create_failed(
     }
     state.visible_error = Some(VisibleError {
         title: tr(state.settings.lang(), FAILED_TO_CREATE_AGENT).to_owned(),
-        message,
+        message: tr(state.settings.lang(), &message).to_owned(),
     });
 }
 

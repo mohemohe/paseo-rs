@@ -1,6 +1,7 @@
 //! Shared gallery toolbar, registry listings and plugin management actions.
 use super::*;
-use crate::state::PluginTab;
+use crate::bridge::BridgeCommand;
+use crate::state::{PluginTab, send_host_command};
 use crate::view::action_button;
 use rune_kit::{Dialog, Kit, SegmentedControl, TextInput};
 
@@ -113,17 +114,107 @@ fn global_toggle(state: &State, enabled: bool, disabled: bool, t: &Theme) -> El 
     )
 }
 
+fn remote_idle(state: &State) -> bool {
+    state.settings_online() && !state.remote_settings.busy && !state.remote_settings.plugin_pending
+}
+
+fn remote_ready(state: &State) -> bool {
+    remote_idle(state) && state.remote_settings.plugins_enabled.is_some()
+}
+
+fn send_remote(state: &mut State, command: impl FnOnce(String) -> BridgeCommand) {
+    let Some(server_id) = state.managed_host.clone().filter(|_| remote_ready(state)) else {
+        return;
+    };
+    let sent = send_host_command(state, command(server_id));
+    state.remote_settings.plugin_pending = sent;
+    state.remote_settings.plugin_confirm_remove = None;
+    state.remote_settings.plugin_error =
+        (!sent).then(|| tr(state.settings.lang(), "ホストが利用できません").into());
+}
+
+fn install_source(state: &mut State) {
+    let source = state.remote_settings.plugin_source.text.trim().to_owned();
+    if !source.is_empty() && remote_ready(state) {
+        if let Err(error) = crate::bridge::host_plugins::install_source(
+            state.settings.lang(),
+            &source,
+            state.settings_supports("pluginSourceInstallation"),
+        ) {
+            state.remote_settings.plugin_error = Some(error);
+            return;
+        }
+        send_remote(state, |server_id| BridgeCommand::HostPluginInstallSource {
+            server_id,
+            source,
+        });
+    }
+}
+
+fn source_card(state: &State, t: &Theme) -> El {
+    let settings = &state.remote_settings;
+    let lang = state.settings.lang();
+    let ready = remote_ready(state);
+    let label = tr(lang, "ソースからインストール");
+    let input = TextInput::new(&settings.plugin_source)
+        .label(label)
+        .placeholder(if state.settings_supports("pluginSourceInstallation") {
+            tr(
+                lang,
+                "オーナー/スラッグ、ディレクトリ、Git URL、または npm パッケージ",
+            )
+        } else {
+            tr(lang, "ホスト上のディレクトリパス")
+        })
+        .on_edit(|s: &mut State| &mut s.remote_settings.plugin_source)
+        .build(&crate::theme::kit(t.dark))
+        .key("plugin-source")
+        .disabled(!ready)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0);
+    let install = tr(lang, "インストール");
+    let button = action_button(
+        "plugin-source-install",
+        install,
+        install,
+        ready && !settings.plugin_source.text.trim().is_empty(),
+        t.surface3,
+        t.foreground,
+        |s, _| install_source(s),
+    );
+    let mut body = col().w_full().padding(16.0).gap(8.0)
+        .child(text(label).font(type_scale::base()).color(t.foreground))
+        .child(row().w_full().center_y().gap(8.0).child(input).child(button))
+        .child(text(tr(lang, "プラグインはサンドボックス化されていません。信頼できるコードのみインストールしてください。")).key("plugin-remote-note").w_full().wrap().font(type_scale::sm()).color(t.foreground_muted));
+    if settings.plugins_enabled == Some(false) {
+        body.push_child(text(tr(lang, "プラグインはサンドボックス化されていません。インストールするとプラグインもオンになります。")).w_full().wrap().font(type_scale::sm()).color(t.foreground_muted));
+    }
+    if let Some(error) = &settings.plugin_error {
+        body.push_child(message_row(
+            "plugin-operation-error".into(),
+            error.clone(),
+            t.status_danger,
+            true,
+        ));
+    }
+    if let Some(error) = &settings.plugin_preview_error {
+        body.push_child(message_row(
+            "plugin-preview-error".into(),
+            error.clone(),
+            t.status_danger,
+            true,
+        ));
+    }
+    card("plugin-install-source", vec![body], t)
+}
+
 pub(super) fn remote_controls(state: &State, t: &Theme) -> El {
     let lang = state.settings.lang();
     let settings = &state.remote_settings;
     let mut controls = col().w_full().gap(16.0).mb(24.0);
     if let Some(enabled) = settings.plugins_enabled {
-        controls.push_child(global_toggle(
-            state,
-            enabled,
-            settings.busy || !state.settings_online(),
-            t,
-        ));
+        controls.push_child(global_toggle(state, enabled, !remote_idle(state), t));
     } else if settings.busy {
         controls.push_child(value_text(
             "plugin-global-loading",
@@ -139,11 +230,51 @@ pub(super) fn remote_controls(state: &State, t: &Theme) -> El {
             true,
         ));
     }
-    controls
+    controls.child(source_card(state, t))
+}
+
+fn available_update<'a>(
+    state: &'a State,
+    id: &str,
+) -> Option<&'a paseo_protocol::PluginUpdatePreview> {
+    state
+        .remote_settings
+        .plugin_updates
+        .get(id)
+        .filter(|preview| preview.outcome == paseo_protocol::PluginUpdatePreviewOutcome::Update)
+}
+
+fn update_button(
+    state: &State,
+    key: String,
+    label: &str,
+    proposals: Vec<serde_json::Value>,
+    t: &Theme,
+) -> El {
+    let host = state.managed_host.clone();
+    action_button(
+        key,
+        label,
+        label,
+        remote_ready(state)
+            && !state.remote_settings.plugin_preview_pending
+            && !proposals.is_empty(),
+        t.surface3,
+        t.foreground,
+        move |s, _| {
+            if s.managed_host == host && !s.remote_settings.plugin_preview_pending {
+                send_remote(s, |server_id| BridgeCommand::HostPluginUpdateApply {
+                    server_id,
+                    proposals: proposals.clone(),
+                });
+            }
+        },
+    )
 }
 
 pub(super) fn remote_installed(state: &State, t: &Theme) -> El {
     let lang = state.settings.lang();
+    let mut content = col().w_full();
     let list = match &state.remote_settings.data.plugins {
         None => value_text(
             "plugin-list-loading",
@@ -163,25 +294,125 @@ pub(super) fn remote_installed(state: &State, t: &Theme) -> El {
             t,
         ),
         Some(Ok(plugins)) => {
-            let rows = plugins
-                .iter()
-                .map(|p| plugin_row(state, p, false, t))
-                .collect();
+            let mut updates = Vec::new();
+            let mut proposals = Vec::new();
+            let mut rows = Vec::new();
+            for p in plugins {
+                let row = col()
+                    .w_full()
+                    .child(plugin_row(state, p, false, t))
+                    .child(remote_actions(state, p, t));
+                if let Some(preview) = available_update(state, &p.id) {
+                    updates.push(row);
+                    proposals.extend(preview.proposal.clone());
+                } else {
+                    rows.push(row);
+                }
+            }
+            if !updates.is_empty() {
+                content.push_child(
+                    section("plugin-updates", tr(lang, "アップデート一覧"), t)
+                        .child(update_button(
+                            state,
+                            "plugin-updates-all".into(),
+                            tr(lang, "すべてアップデート"),
+                            proposals,
+                            t,
+                        ))
+                        .child(card("plugin-update-list", updates, t).role("list")),
+                );
+            }
+            if rows.is_empty() {
+                return content.key("plugin-remote-list");
+            }
             card("plugin-list", rows, t)
                 .role("list")
                 .label(tr(lang, "インストール済みプラグイン"))
         }
     };
-    section("plugin-remote-list", tr(lang, "インストール済み"), t)
-        .child(value_text(
-            "plugin-remote-note",
-            tr(
+    content.child(section("plugin-remote-list", tr(lang, "インストール済み"), t).child(list))
+}
+
+fn remote_actions(state: &State, plugin: &PluginInstallation, t: &Theme) -> El {
+    let lang = state.settings.lang();
+    let ready = remote_ready(state);
+    let mut actions = row()
+        .w_full()
+        .center_y()
+        .flex_wrap()
+        .gap(8.0)
+        .px(16.0)
+        .mb(12.0);
+    let id = plugin.id.clone();
+    let confirming = state.remote_settings.plugin_confirm_remove.as_ref() == Some(&id);
+    if confirming {
+        actions.push_child(
+            text(trf(
                 lang,
-                "ここではリモートホストの個別のプラグインを管理できません。",
-            ),
+                "{0} をアンインストールしますか？",
+                &[&plugin.title],
+            ))
+            .font(type_scale::base())
+            .color(t.foreground),
+        );
+    } else if let Some(preview) = available_update(state, &id) {
+        if let Some(target) = &preview.target {
+            let label = target["version"]
+                .as_str()
+                .or_else(|| target["commit"].as_str().and_then(|commit| commit.get(..7)));
+            if let Some(label) = label {
+                actions.push_child(
+                    text(format!("→ {label}"))
+                        .font(type_scale::sm())
+                        .color(t.foreground_muted),
+                );
+            }
+        }
+        actions.push_child(update_button(
+            state,
+            format!("plugin-update-{id}"),
+            tr(lang, "アップデート"),
+            preview.proposal.iter().cloned().collect(),
             t,
-        ))
-        .child(list)
+        ));
+    }
+    let label = tr(lang, "アンインストール");
+    let key = if confirming {
+        "plugin-confirm-remove"
+    } else {
+        "plugin-remove"
+    };
+    actions.push_child(action_button(
+        format!("{key}-{id}"),
+        label,
+        label,
+        ready,
+        t.status_danger_tint,
+        t.status_danger,
+        move |s, _| {
+            if confirming {
+                send_remote(s, |server_id| BridgeCommand::HostPluginRemove {
+                    server_id,
+                    plugin_id: id.clone(),
+                });
+            } else {
+                s.remote_settings.plugin_confirm_remove = Some(id.clone());
+            }
+        },
+    ));
+    if confirming {
+        let cancel = tr(lang, "キャンセル");
+        actions.push_child(action_button(
+            format!("plugin-cancel-remove-{}", plugin.id),
+            cancel,
+            cancel,
+            ready,
+            t.surface3,
+            t.foreground,
+            |s, _| s.remote_settings.plugin_confirm_remove = None,
+        ));
+    }
+    actions
 }
 
 pub(super) fn remote_row(lang: Lang, plugin: &PluginInstallation, title: El, t: &Theme) -> El {
@@ -437,7 +668,7 @@ mod tests {
     use crate::state::Page;
 
     #[test]
-    fn remote_installed_plugins_are_read_only_and_ignore_local_gallery_state() {
+    fn remote_installed_plugins_target_selected_host_and_ignore_local_gallery_state() {
         let mut state = State::default();
         state.page = Page::Settings;
         state.settings_section = SettingsSection::Plugins;
@@ -446,6 +677,17 @@ mod tests {
         state.plugin_tab = PluginTab::Discover;
         state.remote_settings.plugins_enabled = Some(true);
         let local = state.plugins.clone();
+        let target = state.managed_host.clone().unwrap();
+        let (commands, requests) = std::sync::mpsc::channel();
+        let next_command = || {
+            requests
+                .try_iter()
+                .find(|command| !matches!(command, BridgeCommand::Heartbeat(_)))
+        };
+        let (events, incoming) = std::sync::mpsc::channel();
+        state.bridge_commands = Some(commands);
+        state.bridge_events = Some(incoming);
+        state.live_mode = true;
         let mut rt =
             rune::Runtime::new(state, crate::view, (1280., 800.), rune::Env::new(true, 1.));
         rt.frame(0.);
@@ -454,6 +696,7 @@ mod tests {
             s.remote_settings.data.plugins = Some(Ok(vec![PluginInstallation {
                 id: "remote".into(),
                 title: "Remote example".into(),
+                source: "git · example · .".into(),
                 version: "2.1.0".into(),
                 enabled: false,
                 status: PluginStatus::Disabled,
@@ -475,13 +718,235 @@ mod tests {
             "plugin-select-remote",
             "plugin-toggle-remote",
             "plugin-reload-remote",
-            "plugin-remove-remote",
             "plugin-tabs",
             "plugin-discover",
             "plugin-install-folder",
         ] {
             assert!(rt.find(key).is_none(), "{key}");
         }
+        assert!(rt.find("plugin-update-remote").is_none());
+        let proposal = serde_json::json!({"id":"remote","future":{"unchanged":true}});
+        let preview = |id: &str, outcome: &str, proposal: &serde_json::Value| {
+            serde_json::from_value::<paseo_protocol::PluginUpdatePreview>(serde_json::json!({
+                "id":id,"outcome":outcome,"proposal":proposal,"links":[],
+                "target":{"kind":"npm","version":"3.0.0"}
+            }))
+            .unwrap()
+        };
+        events
+            .send(crate::bridge::BridgeEvent::HostPluginUpdatePreview {
+                server_id: target.clone(),
+                result: Err("preview failed".into()),
+            })
+            .unwrap();
+        rt.update(|s, tx| {
+            crate::live::poll(s, 0., tx);
+        });
+        rt.frame(0.);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|el| el.text.as_deref() == Some("preview failed"))
+        );
+        let receive = |server_id: String, plugins| {
+            events
+                .send(crate::bridge::BridgeEvent::HostPluginUpdatePreview {
+                    server_id,
+                    result: Ok(plugins),
+                })
+                .unwrap();
+        };
+        receive(
+            target.clone(),
+            vec![preview("remote", "current", &proposal)],
+        );
+        receive("other".into(), vec![preview("remote", "update", &proposal)]);
+        rt.update(|s, tx| {
+            crate::live::poll(s, 0., tx);
+        });
+        rt.frame(0.);
+        assert!(rt.state.remote_settings.plugin_preview_error.is_none());
+        assert!(rt.find("plugin-update-remote").is_none());
+        receive(target.clone(), vec![preview("remote", "update", &proposal)]);
+        rt.update(|s, tx| {
+            crate::live::poll(s, 0., tx);
+        });
+        rt.frame(0.);
+        assert!(rt.find("plugin-update-remote").is_some());
+        assert!(rt.find("plugin-updates").is_some());
+        assert!(rt.find("plugin-remove-remote").is_some());
+        rt.update(|s, _| s.remote_settings.plugin_source = rune::TextEdit::new("  "));
+        rt.frame(0.);
+        rt.click("plugin-source-install");
+        assert!(next_command().is_none());
+        rt.update(|s, _| s.remote_settings.plugin_source = rune::TextEdit::new("  owner/slug  "));
+        rt.update(|s, _| s.remote_settings.plugins_enabled = None);
+        rt.frame(0.);
+        rt.click("plugin-source-install");
+        assert!(next_command().is_none());
+        rt.update(|s, _| {
+            s.remote_settings.plugins_enabled = Some(false);
+            s.remote_settings.plugin_preview_pending = true;
+        });
+        rt.frame(0.);
+        rt.click("plugin-update-remote");
+        rt.click("plugin-source-install");
+        assert!(next_command().is_none());
+        assert!(rt.state.remote_settings.plugin_error.is_some());
+        assert!(!rt.state.remote_settings.plugin_pending);
+        rt.update(|s, _| {
+            s.remote_settings.plugins_enabled = Some(true);
+            s.remote_settings
+                .info
+                .get_or_insert_default()
+                .features
+                .insert("pluginSourceInstallation".into());
+        });
+        rt.frame(0.);
+        rt.click("plugin-source-install");
+        assert!(
+            matches!(next_command(), Some(BridgeCommand::HostPluginInstallSource {server_id, source}) if server_id == target && source == "owner/slug")
+        );
+        rt.frame(0.);
+        assert!(rt.state.remote_settings.plugin_pending);
+        for key in [
+            "plugin-update-remote",
+            "plugin-remove-remote",
+            "plugin-source-install",
+        ] {
+            rt.click(key);
+        }
+        assert!(next_command().is_none());
+        assert!(rt.state.remote_settings.plugin_confirm_remove.is_none());
+        let finish = |server_id: String, result| {
+            events
+                .send(crate::bridge::BridgeEvent::HostPluginOperation { server_id, result })
+                .unwrap()
+        };
+        finish("other".into(), Ok(()));
+        rt.update(|s, tx| {
+            crate::live::poll(s, 0., tx);
+        });
+        assert!(rt.state.remote_settings.plugin_pending);
+        finish(target.clone(), Err("install failed".into()));
+        rt.update(|s, tx| {
+            crate::live::poll(s, 0., tx);
+        });
+        rt.frame(0.);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|el| el.text.as_deref() == Some("install failed"))
+        );
+        rt.update(|s, _| s.remote_settings.plugin_preview_pending = false);
+        rt.frame(0.);
+        rt.click("plugin-update-remote");
+        assert!(
+            matches!(next_command(), Some(BridgeCommand::HostPluginUpdateApply {server_id, proposals}) if server_id == target && proposals == vec![proposal.clone()])
+        );
+        let snapshot = rt.state.remote_settings.data.clone();
+        events
+            .send(crate::bridge::BridgeEvent::HostPluginUpdateApplied {
+                server_id: target.clone(),
+                result: Ok(vec![
+                    serde_json::from_value(serde_json::json!({
+                        "id":"remote","outcome":"error","error":"update failed"
+                    }))
+                    .unwrap(),
+                ]),
+            })
+            .unwrap();
+        rt.update(|s, tx| {
+            crate::live::poll(s, 0., tx);
+        });
+        assert!(
+            matches!(next_command(), Some(BridgeCommand::FetchHostRemoteData {server_id}) if server_id == target)
+        );
+        events
+            .send(crate::bridge::BridgeEvent::HostRemoteData {
+                server_id: target.clone(),
+                data: Box::new(snapshot),
+            })
+            .unwrap();
+        rt.update(|s, tx| {
+            crate::live::poll(s, 0., tx);
+        });
+        assert!(
+            matches!(next_command(), Some(BridgeCommand::HostPluginUpdatePreview {server_id}) if server_id == target)
+        );
+        rt.frame(0.);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|el| el.text.as_deref() == Some("update failed"))
+        );
+        let second = serde_json::json!({"id":"second","extra":[1,2]});
+        receive(
+            target.clone(),
+            vec![
+                preview("remote", "update", &proposal),
+                preview("second", "update", &second),
+            ],
+        );
+        rt.update(|s, tx| {
+            crate::live::poll(s, 0., tx);
+            let plugins = s
+                .remote_settings
+                .data
+                .plugins
+                .as_mut()
+                .unwrap()
+                .as_mut()
+                .unwrap();
+            plugins.push(PluginInstallation {
+                id: "second".into(),
+                ..plugins[0].clone()
+            });
+        });
+        rt.frame(0.);
+        rt.click("plugin-updates-all");
+        assert!(
+            matches!(next_command(), Some(BridgeCommand::HostPluginUpdateApply {server_id, proposals}) if server_id == target && proposals == vec![proposal,second])
+        );
+        events
+            .send(crate::bridge::BridgeEvent::HostPluginUpdateApplied {
+                server_id: target.clone(),
+                result: Ok(Vec::new()),
+            })
+            .unwrap();
+        rt.update(|s, tx| {
+            crate::live::poll(s, 0., tx);
+        });
+        assert!(
+            matches!(next_command(), Some(BridgeCommand::FetchHostRemoteData {server_id}) if server_id == target)
+        );
+        rt.update(|s, _| {
+            s.remote_settings.data.plugins = Some(Ok(vec![PluginInstallation {
+                id: "remote".into(),
+                ..local[0].clone()
+            }]))
+        });
+        rt.update(|s, _| s.remote_settings.plugin_preview_pending = true);
+        rt.frame(0.);
+        rt.click("plugin-remove-remote");
+        rt.frame(0.);
+        assert!(next_command().is_none());
+        rt.click("plugin-cancel-remove-remote");
+        rt.frame(0.);
+        assert!(rt.find("plugin-confirm-remove-remote").is_none());
+        rt.click("plugin-remove-remote");
+        rt.frame(0.);
+        rt.click("plugin-confirm-remove-remote");
+        assert!(
+            matches!(next_command(), Some(BridgeCommand::HostPluginRemove {server_id,plugin_id}) if server_id == target && plugin_id == "remote")
+        );
+        finish(target.clone(), Ok(()));
+        rt.update(|s, tx| {
+            crate::live::poll(s, 0., tx);
+        });
+        assert!(
+            matches!(next_command(), Some(BridgeCommand::FetchHostRemoteData{server_id}) if server_id==target)
+        );
         rt.update(|s, _| s.remote_settings.data.plugins = Some(Err("list failed".into())));
         rt.frame(0.);
         assert!(rt.find("plugin-list-error").is_some());

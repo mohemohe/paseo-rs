@@ -1244,6 +1244,46 @@ fn attach_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
     .build(kit, layer)
 }
 
+fn profile_option(
+    key: String,
+    profile: crate::model_browser::ProfileRow,
+    active: bool,
+    t: &Theme,
+) -> El {
+    let mut button = row()
+        .key(key)
+        .role("option")
+        .label(format!("{} · {}", profile.name, profile.summary))
+        .w_full()
+        .h(48.)
+        .px(10.)
+        .gap(8.)
+        .center_y()
+        .radius(6.)
+        .hover_fill(t.surface2)
+        .on_press(move |s: &mut State| composer::apply_profile(s, &profile.id));
+    if active {
+        button = button.fill(t.surface2);
+    }
+    button.child(
+        col()
+            .grow(1.)
+            .shrink()
+            .child(
+                text(profile.name)
+                    .truncate()
+                    .font(type_scale::base())
+                    .color(t.foreground),
+            )
+            .child(
+                text(profile.summary)
+                    .truncate()
+                    .font(type_scale::sm())
+                    .color(t.foreground_muted),
+            ),
+    )
+}
+
 fn model_menu(
     state: &State,
     view: &ControlsView,

@@ -73,6 +73,16 @@ use crate::timeline::{
 };
 
 mod host_devices;
+mod host_profiles;
+pub(crate) type HostControlsResult = Result<
+    (
+        Vec<paseo_protocol::AgentOptionControl>,
+        paseo_protocol::ProviderOptions,
+    ),
+    String,
+>;
+pub(crate) mod host_plugins;
+mod host_projects;
 mod host_remote_data;
 mod host_settings;
 mod schedule_host;
@@ -570,13 +580,57 @@ pub enum BridgeCommand {
         server_id: String,
         registration_id: String,
     },
+    HostProjectRename {
+        server_id: String,
+        project_id: String,
+        custom_name: Option<String>,
+    },
+    HostProjectRemove {
+        server_id: String,
+        project_id: String,
+    },
+    HostProjectConfigRead {
+        server_id: String,
+        repo_root: String,
+    },
+    HostProjectConfigWrite {
+        server_id: String,
+        repo_root: String,
+        config: serde_json::Value,
+        expected_revision: Option<paseo_protocol::ProjectConfigRevision>,
+    },
+    HostPluginInstallSource {
+        server_id: String,
+        source: String,
+    },
+    HostPluginRemove {
+        server_id: String,
+        plugin_id: String,
+    },
+    HostPluginUpdatePreview {
+        server_id: String,
+    },
+    HostPluginUpdateApply {
+        server_id: String,
+        proposals: Vec<serde_json::Value>,
+    },
     FetchHostRemoteData { server_id: String },
     FetchRemoteSettings { server_id: String },
     SetHostDaemonConfig { server_id: String, patch: serde_json::Value },
+    SetHostDaemonPassword {
+        server_id: String,
+        password: Option<String>,
+        current_password: Option<String>,
+    },
     FetchHostDevices { server_id: String },
     SetHostTailscale { server_id: String, enabled: bool, confirmed: Option<bool> },
     SetRemotePluginsEnabled { server_id: String, enabled: bool },
     FetchHostProviders { server_id: String },
+    FetchHostProviderControls {
+        server_id: String,
+        request_id: String,
+        draft_config: paseo_protocol::ProviderDraftConfig,
+    },
     RefreshHostProvider { server_id: String, provider: String },
     PatchHostProviders {
         server_id: String,
@@ -962,12 +1016,24 @@ impl std::fmt::Debug for BridgeCommand {
                 .finish(),
             Self::UpdateDaemon { .. } => formatter.write_str("UpdateDaemon"),
             Self::SetHostDaemonConfig { .. } => formatter.write_str("SetHostDaemonConfig"),
+            Self::SetHostDaemonPassword { .. } => formatter.write_str("SetHostDaemonPassword"),
             Self::FetchHostDevices { .. } => formatter.write_str("FetchHostDevices"),
             Self::SetHostTailscale { .. } => formatter.write_str("SetHostTailscale"),
+            Self::HostProjectRename { .. } => formatter.write_str("HostProjectRename"),
+            Self::HostProjectRemove { .. } => formatter.write_str("HostProjectRemove"),
+            Self::HostProjectConfigRead { .. } => formatter.write_str("HostProjectConfigRead"),
+            Self::HostProjectConfigWrite { .. } => formatter.write_str("HostProjectConfigWrite"),
+            Self::HostPluginInstallSource { .. } => formatter.write_str("HostPluginInstallSource"),
+            Self::HostPluginRemove { .. } => formatter.write_str("HostPluginRemove"),
+            Self::HostPluginUpdatePreview { .. } => formatter.write_str("HostPluginUpdatePreview"),
+            Self::HostPluginUpdateApply { .. } => formatter.write_str("HostPluginUpdateApply"),
             Self::FetchHostRemoteData { .. } => formatter.write_str("FetchHostRemoteData"),
             Self::FetchRemoteSettings { .. } => formatter.write_str("FetchRemoteSettings"),
             Self::SetRemotePluginsEnabled { .. } => formatter.write_str("SetRemotePluginsEnabled"),
             Self::FetchHostProviders { .. } => formatter.write_str("FetchHostProviders"),
+            Self::FetchHostProviderControls { .. } => {
+                formatter.write_str("FetchHostProviderControls")
+            }
             Self::RefreshHostProvider { .. } => formatter.write_str("RefreshHostProvider"),
             Self::AddConnectedHost { .. } => formatter.write_str("AddConnectedHost"),
             Self::UpdateConnectedHost { .. } => formatter.write_str("UpdateConnectedHost"),
@@ -2049,8 +2115,51 @@ pub enum BridgeEvent {
     DaemonRestart { server_id: String, result: Result<(), String> },
     DaemonUpdateProgress { server_id: String, phase: paseo_protocol::DaemonUpdatePhase },
     DaemonUpdate { server_id: String, result: Result<String, String> },
+    HostProjectChanged {
+        server_id: String,
+        project_id: String,
+        removed: bool,
+        result: Result<(), String>,
+    },
+    HostProjectConfig {
+        server_id: String,
+        repo_root: String,
+        result: Result<
+            (
+                serde_json::Value,
+                Option<paseo_protocol::ProjectConfigRevision>,
+            ),
+            String,
+        >,
+    },
+    HostPluginUpdatePreview {
+        server_id: String,
+        result: Result<Vec<paseo_protocol::PluginUpdatePreview>, String>,
+    },
+    HostPluginUpdateApplied {
+        server_id: String,
+        result: Result<Vec<paseo_protocol::PluginUpdateApply>, String>,
+    },
+    HostPluginOperation {
+        server_id: String,
+        result: Result<(), String>,
+    },
     HostRemoteData { server_id: String, data: Box<crate::state::host_remote_data::HostRemoteData> },
     HostDaemonConfig { server_id: String, result: Result<Value, String> },
+    HostProviderControls {
+        server_id: String,
+        request_id: String,
+        result: HostControlsResult,
+    },
+    HostPasswordStatus {
+        server_id: String,
+        configured: Option<bool>,
+        managed_by_env: bool,
+    },
+    HostDaemonPassword {
+        server_id: String,
+        result: Result<(bool, u64), String>,
+    },
     HostDevices { server_id: String, part: crate::state::DevicePart },
     ManagerConfigChanged { server_id: String, config: Value },
     RemoteSettings {
@@ -4585,10 +4694,23 @@ fn drain_disconnected_commands(
             Ok(
                 command @ (BridgeCommand::RestartDaemon { .. }
                 | BridgeCommand::UpdateDaemon { .. }
-                | BridgeCommand::SetHostDaemonConfig { .. } | BridgeCommand::FetchHostRemoteData { .. } | BridgeCommand::FetchRemoteSettings { .. }
-                | BridgeCommand::FetchHostDevices { .. } | BridgeCommand::SetHostTailscale { .. }
+                | BridgeCommand::HostProjectRename { .. }
+                | BridgeCommand::HostProjectRemove { .. }
+                | BridgeCommand::HostProjectConfigRead { .. }
+                | BridgeCommand::HostProjectConfigWrite { .. }
+                | BridgeCommand::HostPluginInstallSource { .. }
+                | BridgeCommand::HostPluginRemove { .. }
+                | BridgeCommand::HostPluginUpdatePreview { .. }
+                | BridgeCommand::HostPluginUpdateApply { .. }
+                | BridgeCommand::SetHostDaemonConfig { .. }
+                | BridgeCommand::FetchHostRemoteData { .. }
+                | BridgeCommand::FetchRemoteSettings { .. }
+                | BridgeCommand::SetHostDaemonPassword { .. }
+                | BridgeCommand::FetchHostDevices { .. }
+                | BridgeCommand::SetHostTailscale { .. }
                 | BridgeCommand::SetRemotePluginsEnabled { .. }
                 | BridgeCommand::FetchHostProviders { .. }
+                | BridgeCommand::FetchHostProviderControls { .. }
                 | BridgeCommand::RefreshHostProvider { .. }
                 | BridgeCommand::AddConnectedHost { .. }
                 | BridgeCommand::UpdateConnectedHost { .. }
@@ -4605,8 +4727,60 @@ fn drain_disconnected_commands(
                         BridgeEvent::HostDaemonConfig { server_id, result: Err(message) },
                     BridgeCommand::FetchHostDevices { server_id } =>
                         host_devices::failed(events, waker, server_id, message),
+                    BridgeCommand::SetHostDaemonPassword { server_id, .. } => {
+                        BridgeEvent::HostDaemonPassword {
+                            server_id,
+                            result: Err(message),
+                        }
+                    }
                     BridgeCommand::SetHostTailscale { server_id, enabled, .. } =>
                         BridgeEvent::HostDevices { server_id, part: crate::state::DevicePart::Changed(enabled, Err(message)) },
+                    BridgeCommand::HostProjectRename {
+                        server_id,
+                        project_id,
+                        ..
+                    }
+                    | BridgeCommand::HostProjectRemove {
+                        server_id,
+                        project_id,
+                    } => BridgeEvent::HostProjectChanged {
+                        server_id,
+                        project_id,
+                        removed: false,
+                        result: Err(message),
+                    },
+                    BridgeCommand::HostProjectConfigRead {
+                        server_id,
+                        repo_root,
+                    }
+                    | BridgeCommand::HostProjectConfigWrite {
+                        server_id,
+                        repo_root,
+                        ..
+                    } => BridgeEvent::HostProjectConfig {
+                        server_id,
+                        repo_root,
+                        result: Err(message),
+                    },
+                    BridgeCommand::HostPluginInstallSource { server_id, .. }
+                    | BridgeCommand::HostPluginRemove { server_id, .. } => {
+                        BridgeEvent::HostPluginOperation {
+                            server_id,
+                            result: Err(message),
+                        }
+                    }
+                    BridgeCommand::HostPluginUpdatePreview { server_id } => {
+                        BridgeEvent::HostPluginUpdatePreview {
+                            server_id,
+                            result: Err(message),
+                        }
+                    }
+                    BridgeCommand::HostPluginUpdateApply { server_id, .. } => {
+                        BridgeEvent::HostPluginUpdateApplied {
+                            server_id,
+                            result: Err(message),
+                        }
+                    }
                     BridgeCommand::FetchHostRemoteData { server_id } => BridgeEvent::HostRemoteData {
                         server_id,
                         data: Box::new(crate::state::host_remote_data::HostRemoteData::failed(message)),
@@ -4618,6 +4792,15 @@ fn drain_disconnected_commands(
                     | BridgeCommand::UpdateConnectedHost { server_id, .. }
                     | BridgeCommand::RemoveConnectedHost { server_id, .. } =>
                         BridgeEvent::ConnectedHostChange { server_id, result: Err(message) },
+                    BridgeCommand::FetchHostProviderControls {
+                        server_id,
+                        request_id,
+                        ..
+                    } => BridgeEvent::HostProviderControls {
+                        server_id,
+                        request_id,
+                        result: Err(message),
+                    },
                     BridgeCommand::FetchHostProviders { server_id } => BridgeEvent::HostProviders {
                         server_id, entries: Err(message.clone()), config: Err(message),
                     },
@@ -4999,6 +5182,11 @@ fn connected_host_error(lang: Lang, error: paseo_client::ClientError) -> String 
 
 async fn settings_command(connector: &ComposerConnector, command: BridgeCommand) -> BridgeEvent {
     match command {
+        BridgeCommand::SetHostDaemonPassword {
+            server_id,
+            password,
+            current_password,
+        } => host_devices::set_password(connector, server_id, password, current_password).await,
         BridgeCommand::SetHostTailscale { server_id, enabled, confirmed } =>
             host_devices::set_tailscale(connector, server_id, enabled, confirmed).await,
         BridgeCommand::SetHostDaemonConfig { server_id, patch } => {
@@ -5013,6 +5201,38 @@ async fn settings_command(connector: &ComposerConnector, command: BridgeCommand)
             }.await;
             BridgeEvent::HostDaemonConfig { server_id, result }
         }
+        command @ (BridgeCommand::HostProjectRename { .. }
+        | BridgeCommand::HostProjectRemove { .. }
+        | BridgeCommand::HostProjectConfigRead { .. }
+        | BridgeCommand::HostProjectConfigWrite { .. }) => {
+            host_projects::run(connector, command).await
+        }
+        BridgeCommand::HostPluginInstallSource { server_id, source } => {
+            host_plugins::run(
+                connector,
+                server_id,
+                host_plugins::Operation::Install(source),
+            )
+            .await
+        }
+        BridgeCommand::HostPluginRemove {
+            server_id,
+            plugin_id,
+        } => {
+            host_plugins::run(
+                connector,
+                server_id,
+                host_plugins::Operation::Remove(plugin_id),
+            )
+            .await
+        }
+        BridgeCommand::HostPluginUpdatePreview { server_id } => {
+            host_plugins::preview(connector, server_id).await
+        }
+        BridgeCommand::HostPluginUpdateApply {
+            server_id,
+            proposals,
+        } => host_plugins::apply(connector, server_id, proposals).await,
         BridgeCommand::FetchHostRemoteData { server_id } => host_remote_data::fetch(connector, server_id).await,
         BridgeCommand::FetchRemoteSettings { server_id } => {
             remote_settings(connector, server_id, None).await
@@ -5064,6 +5284,11 @@ async fn settings_command(connector: &ComposerConnector, command: BridgeCommand)
             .await;
             BridgeEvent::ConnectedHostChange { server_id, result }
         }
+        BridgeCommand::FetchHostProviderControls {
+            server_id,
+            request_id,
+            draft_config,
+        } => host_profiles::fetch(connector, server_id, request_id, draft_config).await,
         BridgeCommand::FetchHostProviders { server_id } => {
             let (entries, config) = match host_client(connector, &server_id).await {
                 Ok(mut client) => {
@@ -6173,9 +6398,12 @@ async fn run_connected(
                             emit(events, waker, BridgeEvent::DaemonRestart { server_id, result });
                         }
                         Ok(command @ (BridgeCommand::UpdateDaemon { .. } | BridgeCommand::RestartDaemon { .. }
+                            | BridgeCommand::HostProjectRename { .. } | BridgeCommand::HostProjectRemove { .. } | BridgeCommand::HostProjectConfigRead { .. } | BridgeCommand::HostProjectConfigWrite { .. }
+                            | BridgeCommand::HostPluginInstallSource { .. } | BridgeCommand::HostPluginRemove { .. } | BridgeCommand::HostPluginUpdatePreview { .. } | BridgeCommand::HostPluginUpdateApply { .. }
                             | BridgeCommand::SetHostDaemonConfig { .. } | BridgeCommand::FetchHostRemoteData { .. } | BridgeCommand::FetchRemoteSettings { .. } | BridgeCommand::SetRemotePluginsEnabled { .. }
-                            | BridgeCommand::FetchHostDevices { .. } | BridgeCommand::SetHostTailscale { .. }
+                            | BridgeCommand::SetHostDaemonPassword { .. } | BridgeCommand::FetchHostDevices { .. } | BridgeCommand::SetHostTailscale { .. }
                             | BridgeCommand::FetchHostProviders { .. }
+                            | BridgeCommand::FetchHostProviderControls { .. }
                             | BridgeCommand::AddConnectedHost { .. } | BridgeCommand::UpdateConnectedHost { .. }
                             | BridgeCommand::RemoveConnectedHost { .. }
                             | BridgeCommand::RefreshHostProvider { .. } | BridgeCommand::PatchHostProviders { .. })) => {
@@ -8060,7 +8288,7 @@ async fn control_loop(
                 provider_events(reply, generation)
             }
             ControlCommand::FetchDraftControls(query) => vec![ControlEvent::Emit(Box::new(
-                bridge_composer::fetch_draft_controls(&mut client, query).await,
+                bridge_composer::fetch_draft_controls(lang, &mut client, query).await,
             ))],
             ControlCommand::ArchiveAgents(ids) => {
                 for agent_id in ids {
@@ -8600,9 +8828,14 @@ fn plugin_error_message(lang: &LangHandle, error: paseo_client::ClientError) -> 
 async fn load_plugin_settings(lang: &LangHandle, client: &mut DaemonClient) -> Vec<ControlEvent> {
     use PluginGalleryUpdate::{Config, LoadFailed, Registry};
     let mut events = match client.get_daemon_config().await {
-        Ok(config) => vec![gallery_event(Config(Some(
-            config.plugins_enabled.unwrap_or(false),
-        )))],
+        // This manager-only read already runs on every connection, even with settings closed.
+        Ok(config) => vec![
+            gallery_event(Config(Some(config.plugins_enabled.unwrap_or(false)))),
+            ControlEvent::Emit(Box::new(BridgeEvent::ManagerConfigChanged {
+                server_id: client.server_info().server_id.as_str().to_owned(),
+                config: serde_json::to_value(config).expect("serializable daemon config"),
+            })),
+        ],
         // Older daemons reject this RPC. Leave the global switch hidden.
         Err(paseo_client::ClientError::Rpc { .. }) => vec![gallery_event(Config(None))],
         Err(error) => vec![

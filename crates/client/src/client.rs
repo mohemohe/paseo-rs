@@ -52,6 +52,7 @@ use transport::Route;
 use uuid::Uuid;
 
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const PLUGIN_SOURCE_TIMEOUT: Duration = Duration::from_secs(300);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Upstream `CLIENT_CAPS.ownedSubscriptions` hello capability.
 const OWNED_SUBSCRIPTIONS_CAPABILITY: &str = "owned_subscriptions";
@@ -2275,6 +2276,58 @@ impl DaemonClient {
         self.note_transport(result)
     }
 
+    /// Upstream-only RPCs use the session route without extending the Rust daemon's inbound API.
+    async fn plugin_update_request(
+        &mut self,
+        request_id: &str,
+        message: paseo_protocol::PluginUpdateRequest,
+    ) -> Result<SessionOutboundMessage, ClientError> {
+        let text = serde_json::json!({"type":"session","message":message}).to_string();
+        let result = self.write_logical(LogicalMessage::Text(text)).await;
+        self.note_transport(result)?;
+        self.wait_for_response(request_id, Some(PLUGIN_SOURCE_TIMEOUT))
+            .await
+    }
+
+    pub async fn preview_plugin_updates(
+        &mut self,
+    ) -> Result<Vec<paseo_protocol::PluginUpdatePreview>, ClientError> {
+        let request_id = new_request_id();
+        let message = paseo_protocol::PluginUpdateRequest::Preview {
+            request_id: request_id.clone(),
+            plugin_id: None,
+            target: None,
+        };
+        match self.plugin_update_request(&request_id, message).await? {
+            SessionOutboundMessage::PluginUpdatePreviewResponse { payload } => Ok(payload.plugins),
+            _ => Err(ClientError::protocol(
+                "expected plugin.source.update.preview.response",
+            )),
+        }
+    }
+
+    pub async fn apply_plugin_updates(
+        &mut self,
+        proposals: Vec<serde_json::Value>,
+    ) -> Result<Vec<paseo_protocol::PluginUpdateApply>, ClientError> {
+        if proposals.is_empty() {
+            return Err(ClientError::protocol(
+                "expected at least one plugin update proposal",
+            ));
+        }
+        let request_id = new_request_id();
+        let message = paseo_protocol::PluginUpdateRequest::Apply {
+            request_id: request_id.clone(),
+            proposals,
+        };
+        match self.plugin_update_request(&request_id, message).await? {
+            SessionOutboundMessage::PluginUpdateApplyResponse { payload } => Ok(payload.plugins),
+            _ => Err(ClientError::protocol(
+                "expected plugin.source.update.apply.response",
+            )),
+        }
+    }
+
     /// Send an envelope ping without starting a session RPC.
     pub async fn send_ping(&mut self) -> Result<(), ClientError> {
         let result = self.write_message(WSInboundMessage::Ping).await;
@@ -3053,7 +3106,10 @@ fn iso8601_now() -> String {
 fn response_timeout(message: &SessionInboundMessage, default: Duration) -> Option<Duration> {
     match message {
         // Upstream waits for queued checkout and teardown until the response or disconnect.
-        SessionInboundMessage::ArchiveWorkspace { .. } => None,
+        SessionInboundMessage::ArchiveWorkspace { .. }
+        | SessionInboundMessage::ProjectRemove(_) => None,
+        SessionInboundMessage::PluginSourceInstall(_)
+        | SessionInboundMessage::PluginDirectoryInstall(_) => Some(PLUGIN_SOURCE_TIMEOUT),
         // The workspace lane must wait for filesystem work that outlives a socket timeout.
         SessionInboundMessage::FsEntryDuplicate(_) | SessionInboundMessage::FsEntryDelete(_) => None,
         SessionInboundMessage::AgentForkContext { .. } => Some(Duration::from_secs(15)),
@@ -3780,6 +3836,39 @@ mod tests {
         ] {
             assert_eq!(response_timeout(&message, Duration::from_secs(5)), None);
         }
+    }
+
+    #[test]
+    fn host_settings_reply_deadlines_override_connection_timeout() {
+        let default = Duration::from_secs(5);
+        let install = SessionInboundMessage::PluginSourceInstall(Box::new(
+            paseo_protocol::PluginSourceInstallRequestPayload {
+                request_id: "r".into(),
+                source: paseo_protocol::NonEmptyString::new("example".to_owned()).unwrap(),
+                id: None,
+                r#ref: None,
+                plugin_path: None,
+            },
+        ));
+        let directory = SessionInboundMessage::PluginDirectoryInstall(Box::new(
+            paseo_protocol::PluginDirectoryInstallRequestPayload {
+                request_id: "r".into(),
+                path: paseo_protocol::NonEmptyString::new("/plugin".to_owned()).unwrap(),
+                id: None,
+            },
+        ));
+        assert_eq!(
+            response_timeout(&directory, default),
+            Some(Duration::from_secs(300))
+        );
+        assert_eq!(
+            response_timeout(&install, default),
+            Some(Duration::from_secs(300))
+        );
+        assert_eq!(
+            response_timeout(&crate::project_remove_request("r", "p"), default),
+            None
+        );
     }
 
     #[test]

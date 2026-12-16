@@ -1,5 +1,6 @@
 //! Search stays focused while the list tracks its active descendant.
 use super::*;
+use crate::agent_profile_appearance::{profile_color, profile_icon};
 use crate::model_browser::{self, ModelRow};
 use crate::view::workspace::provider_icon;
 use rune::ScrollSpec;
@@ -297,6 +298,33 @@ pub(super) fn models(
     let mut list = List::new(state, t);
     let p = &state.compose.picker;
     let query = p.query.text.trim();
+    let profiles = model_browser::profile_rows(state, view, query);
+    if !profiles.is_empty() {
+        list.heading(tr(lang, "プロファイル"), None);
+    }
+    for profile in profiles {
+        let key = format!("composer-profile-{}", profile.id);
+        let id = profile.id.clone();
+        let active = list.actions.len() == list.active;
+        let glyph = profile
+            .icon
+            .as_deref()
+            .and_then(profile_icon)
+            .unwrap_or_else(|| provider_icon(&profile.provider));
+        let tint = profile
+            .color
+            .as_deref()
+            .and_then(|key| profile_color(key, t.dark))
+            .unwrap_or(t.foreground);
+        // Reserve a leading glyph beside the existing 48 pt option's text column.
+        list.body.push_child(
+            profile_option(key.clone(), profile, active, t)
+                .pl(10. + metrics::ICON_MD + 8.)
+                .child(menu_glyph(glyph, tint).absolute(10., (48. - metrics::ICON_MD) / 2.)),
+        );
+        list.actions
+            .push((key, Rc::new(move |s| composer::apply_profile(s, &id))));
+    }
     let mut favorites = false;
     for entry in model_browser::rows(state, view, query, &p.folds) {
         match entry {
@@ -404,7 +432,7 @@ pub(super) fn models(
     }
     if !query.is_empty() && list.actions.is_empty() {
         list.heading(
-            if folded {
+            if folded || model_browser::has_profiles(state, view) {
                 tr(lang, "一致なし")
             } else {
                 tr(lang, "検索に一致するモデルがありません")
@@ -414,7 +442,9 @@ pub(super) fn models(
     }
     list.show(
         state,
-        if model_browser::can_switch(state, view) {
+        if model_browser::has_profiles(state, view) {
+            tr(lang, "モデルとプロファイルを検索...")
+        } else if model_browser::can_switch(state, view) {
             tr(lang, "すべてのモデルを検索...")
         } else {
             tr(lang, "モデルを検索...")

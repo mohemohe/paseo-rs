@@ -8,6 +8,7 @@
 //! agent, daemon, Boa, and blocking work must never move onto the Rune UI thread.
 #![forbid(unsafe_code)]
 
+mod agent_profile_appearance;
 mod autocomplete;
 pub mod bridge;
 mod bridge_composer;
@@ -38,6 +39,7 @@ mod plugin_view;
 mod preferences;
 mod project_icons;
 mod provider_catalog_cache;
+mod qr;
 mod scenes;
 pub mod schedules;
 mod shortcuts;

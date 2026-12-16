@@ -324,10 +324,31 @@ fn remote_settings_scene(state: &mut State, section: SettingsSection) {
     };
 }
 
+fn settings_agent_profiles_scene(state: &mut State) {
+    remote_settings_scene(state, SettingsSection::AgentProfiles);
+    state.remote_settings.apply_config(serde_json::json!({
+        "agentProfiles": [
+            {"id":"build","name":"Build","provider":"claude","model":"sonnet","icon":"rocket","color":"violet"},
+            {"id":"debug","name":"Debug","provider":"codex","icon":"bug","color":"red"},
+            {"id":"review","name":"Review","provider":"claude"}
+        ]
+    }));
+}
+
 fn settings_devices_scene(state: &mut State) {
     use serde_json::json;
     remote_settings_scene(state, SettingsSection::Devices);
-    state.remote_settings.apply_config(json!({"relay":{"enabled":true}}));
+    state
+        .remote_settings
+        .apply_config(json!({"relay":{"enabled":true}}));
+    state
+        .remote_settings
+        .info
+        .as_mut()
+        .unwrap()
+        .features
+        .insert("daemonPasswordManagement".into());
+    state.remote_settings.password_configured = Some(false);
     let devices = &mut state.remote_settings.devices;
     devices.tailscale = Some(serde_json::from_value(json!({
         "state":"on", "ip":"100.64.0.8", "address":"100.64.0.8:6767"
@@ -1654,6 +1675,7 @@ pub(crate) static SCENES: SceneTable = &[
     ("settings-host-picker", host_picker_scene),
     ("settings-connected-hosts", connected_hosts_scene),
     ("settings-devices", settings_devices_scene),
+    ("settings-agent-profiles", settings_agent_profiles_scene),
     ("settings-remote-daemon", |s| {
         remote_settings_scene(s, SettingsSection::Daemon);
     }),

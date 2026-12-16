@@ -450,6 +450,7 @@ async fn workspace_row_actions_reach_the_daemon_and_return_through_the_directory
         model: Some("claude-opus-5-5".into()),
         mode_id: None,
         thinking_option_id: None,
+        system_prompt: None,
         options: BTreeMap::new(),
         prompt: "Reply once".into(),
         images: vec![],
