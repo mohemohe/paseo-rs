@@ -61,7 +61,7 @@ struct Operation {
 pub(super) struct ArchiveOperations {
     pending: Mutex<HashMap<String, Operation>>,
     started: Mutex<HashMap<String, String>>,
-    checkouts: super::KeyedLocks,
+    pub(super) checkouts: super::KeyedLocks,
     creations: Mutex<Vec<(String, watch::Receiver<()>)>>,
 }
 

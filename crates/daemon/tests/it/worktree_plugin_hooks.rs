@@ -14,6 +14,14 @@ const inspect = defineRpc({name: "inspect", input: z.string(), output: z.string(
 export default function contribute(server) {
     const events = {};
     let complete;
+    function pause(stage) {
+        events.paused = stage;
+        events.attempts = (events.attempts || 0) + 1;
+        return new Promise((resolve, reject) => {
+            complete = () => resolve(undefined);
+            setTimeout(() => reject(new Error("pause timed out")), 10000);
+        });
+    }
     server.handle(inspect, path => {
         if (path) complete({type:events.restore ? "restored" : "created", path});
         return JSON.stringify(events);
@@ -21,6 +29,7 @@ export default function contribute(server) {
     server.addHook("worktree.create.before", ({request}) => {
         events.before = request;
         switch (request.branch) {
+            case "pause-before": return pause("before");
             case "rename": return {...request, branch:"renamed"};
             case "reject": throw new Error("blocked before");
             case "invalid": return {...request, repoRoot:request.path};
@@ -33,6 +42,7 @@ export default function contribute(server) {
     server.registerWorktreeManager({
         create(request) {
             events.create = request;
+            if (request.branch === "pause-manager") return pause("manager");
             if (request.branch === "reuse") {
                 return {type:"created", path: request.repoRoot + "/linked"};
             }
@@ -57,6 +67,7 @@ export default function contribute(server) {
         },
         remove(request) {
             events.remove = request;
+            if (request.branch === "pause-rollback") return pause("rollback");
             // Decline to let the daemon remove the checkout.
         }
     });
@@ -74,8 +85,7 @@ fn git(cwd: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
-async fn setup() -> (TempDir, TempDir, DaemonHandle, Client) {
-    let home = tempfile::tempdir().unwrap();
+fn init_repo() -> TempDir {
     let repo = tempfile::tempdir().unwrap();
     git(repo.path(), &["init", "-b", "main"]);
     git(
@@ -91,6 +101,12 @@ async fn setup() -> (TempDir, TempDir, DaemonHandle, Client) {
             "initial",
         ],
     );
+    repo
+}
+
+async fn setup() -> (TempDir, TempDir, DaemonHandle, Client) {
+    let home = tempfile::tempdir().unwrap();
+    let repo = init_repo();
     fs::write(
         home.path().join("config.json"),
         r#"{"version":1,"pluginsEnabled":true}"#,
@@ -135,6 +151,90 @@ async fn create(client: &mut Client, repo: &Path, slug: &str) -> Value {
             "create_paseo_worktree_response",
         )
         .await
+}
+
+async fn wait_for_plugin(client: &mut Client, key: &str, value: &str) -> Value {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let events = inspect(client, "").await;
+            if events[key] == value || events[key]["branch"] == value {
+                return events;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("plugin did not enter the callback")
+}
+
+async fn paused_creation(stage: &str) {
+    let (_home, repo, daemon, mut control) = setup().await;
+    let other = init_repo();
+    let launch = |mut client: Client| {
+        let request = json!({
+            "type":"workspace.create.request", "idempotencyKey":"same-creation",
+            "source":{"kind":"worktree","cwd":repo.path(),"worktreeSlug":format!("pause-{stage}"),
+                      "action":"branch-off","refName":"main"}
+        });
+        tokio::spawn(async move { client.request(request, "workspace.create.response").await })
+    };
+    let first = launch(Client::connect(&daemon, None).await);
+    wait_for_plugin(&mut control, "paused", stage).await;
+    let retry = launch(Client::connect(&daemon, None).await);
+    // This RPC has no creation receipt. It must wait on the checkout itself.
+    let mut legacy = Client::connect(&daemon, None).await;
+    let cwd = repo.path().to_owned();
+    let slug = format!("pause-{stage}");
+    let competing = tokio::spawn(async move { create(&mut legacy, &cwd, &slug).await });
+    let mut observer = Client::connect(&daemon, None).await;
+    let progress = tokio::time::timeout(Duration::from_secs(5), async {
+        let listed = observer
+            .request(
+                json!({"type":"fetch_workspaces_request","subscribe":{}}),
+                "fetch_workspaces_response",
+            )
+            .await;
+        assert_eq!(listed["entries"], json!([]));
+        create(&mut observer, other.path(), "independent").await
+    })
+    .await;
+    let waiting = !first.is_finished() && !retry.is_finished() && !competing.is_finished();
+    inspect(&mut control, "resume").await;
+    let independent = progress.expect("unrelated listing or creation stalled");
+    assert!(independent["error"].is_null(), "{independent}");
+    assert!(waiting, "all callers must wait for the callback");
+    let reply = first.await.unwrap();
+    let replay = retry.await.unwrap();
+    assert!(reply["error"].is_null(), "{reply}");
+    assert_eq!(reply["creation"]["phase"], "completed", "{reply}");
+    assert_eq!(reply["creation"], replay["creation"]);
+    let conflict = competing.await.unwrap();
+    assert!(
+        conflict["error"]
+            .as_str()
+            .unwrap()
+            .contains("already exists"),
+        "{conflict}"
+    );
+    assert!(conflict["workspace"].is_null());
+    assert_eq!(inspect(&mut control, "").await["attempts"], 1);
+    assert_eq!(
+        git(repo.path(), &["worktree", "list", "--porcelain"])
+            .matches("worktree ")
+            .count(),
+        2
+    );
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paused_before_hook_allows_unrelated_listing_and_creation() {
+    paused_creation("before").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paused_manager_allows_unrelated_listing_and_creation() {
+    paused_creation("manager").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -186,6 +286,68 @@ async fn hook_errors_reject_or_roll_back_the_checkout() {
     daemon.shutdown().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changed_receipt_rolls_back_without_blocking_bootstrap() {
+    let (home, repo, daemon, mut control) = setup().await;
+    let mut client = Client::connect(&daemon, None).await;
+    let target = home.path().canonicalize().unwrap().join("external");
+    let request = json!({
+        "type":"workspace.create.request", "idempotencyKey":"superseded",
+        "source":{"kind":"worktree","cwd":repo.path(),"worktreeSlug":"managed","refName":"main"}
+    });
+    let create =
+        tokio::spawn(async move { client.request(request, "workspace.create.response").await });
+    wait_for_plugin(&mut control, "create", "managed").await;
+    let receipt = fs::read_dir(home.path().join("creations"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .unwrap();
+    let mut replacement: Value = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+    replacement["snapshot"]["revision"] = json!(42);
+    fs::write(&receipt, replacement.to_string()).unwrap();
+    git(
+        repo.path(),
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "pause-rollback",
+            target.to_str().unwrap(),
+            "main",
+        ],
+    );
+    inspect(&mut control, target.to_str().unwrap()).await;
+    let events = wait_for_plugin(&mut control, "paused", "rollback").await;
+    assert_eq!(events["remove"]["reason"], "rollback");
+    let mut observer = Client::connect(&daemon, None).await;
+    let listing = tokio::time::timeout(
+        Duration::from_secs(5),
+        observer.request(
+            json!({"type":"fetch_workspaces_request","subscribe":{}}),
+            "fetch_workspaces_response",
+        ),
+    )
+    .await;
+    inspect(&mut control, "resume").await;
+    assert_eq!(
+        listing.expect("bootstrap stalled during rollback")["entries"],
+        json!([])
+    );
+    let reply = create.await.unwrap();
+    assert!(
+        reply["error"].as_str().unwrap().contains("receipt changed"),
+        "{reply}"
+    );
+    assert!(reply["workspace"].is_null());
+    assert_eq!(
+        fs::read_to_string(receipt).unwrap(),
+        replacement.to_string()
+    );
+    assert!(!target.exists());
+    daemon.shutdown().await.unwrap();
+}
+
 async fn managed_create(
     daemon: &DaemonHandle,
     client: &mut Client,
@@ -195,25 +357,19 @@ async fn managed_create(
 ) -> Value {
     let mut helper = Client::connect(daemon, None).await;
     let git_helper = async {
-        loop {
-            let events = inspect(&mut helper, "").await;
-            if events["create"]["branch"] == "managed" {
-                git(
-                    repo,
-                    &[
-                        "worktree",
-                        "add",
-                        "-b",
-                        branch,
-                        target.to_str().unwrap(),
-                        events["create"]["baseRef"].as_str().unwrap(),
-                    ],
-                );
-                inspect(&mut helper, target.to_str().unwrap()).await;
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        let events = wait_for_plugin(&mut helper, "create", "managed").await;
+        git(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                branch,
+                target.to_str().unwrap(),
+                events["create"]["baseRef"].as_str().unwrap(),
+            ],
+        );
+        inspect(&mut helper, target.to_str().unwrap()).await;
     };
     let (reply, helper_result) = tokio::join!(
         create(client, repo, "managed"),
