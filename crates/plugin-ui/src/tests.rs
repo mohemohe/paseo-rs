@@ -3750,7 +3750,7 @@ fn timeline_renderer_runtime() -> PluginUiRuntime {
                     return createElement("Pressable", {
                         accessibilityLabel: "Load",
                         onPress() { mutation.mutate(); }
-                    }, [agentId, host.id, host.label, !!theme.colors.accent, layout.compact,
+                    }, [agentId, host.id, host.label, !!theme.colors.accent, theme.colors.surface1, theme.fontSize.base, layout.compact,
                         layout.platform, timestamp.getTime(), item.type, item.kind, item.version,
                         item.data, mutation.isPending].join("|"));
                 }
@@ -3780,7 +3780,7 @@ fn timeline_renderer_metadata_and_parsed_props() {
     assert_eq!(tree.panel_id, "timeline:build/2:a");
     assert_eq!(
         texts(&tree),
-        ["agent|server|Local|true|true|web|1700000000123|plugin|build|2|OK|false"]
+        ["agent|server|Local|true|#192028|14|true|web|1700000000123|plugin|build|2|OK|false"]
     );
 }
 

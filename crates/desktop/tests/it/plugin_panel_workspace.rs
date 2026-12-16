@@ -412,6 +412,7 @@ async fn panel_updates_follow_the_active_workspace_instance() {
         bridge
             .commands
             .send(BridgeCommand::PluginWorkspaceInput {
+                theme: Default::default(),
                 host_label: "Fixture host".into(),
                 workspace_id: id.to_owned(),
                 workspace_name: name.to_owned(),

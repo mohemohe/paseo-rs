@@ -229,14 +229,35 @@ impl PanelRenderInput {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
 pub struct PanelTheme {
+    pub font_size: BTreeMap<String, u32>,
     pub colors: BTreeMap<String, String>,
 }
 
 impl Default for PanelTheme {
     fn default() -> Self {
         Self {
+            font_size: [
+                ("sm", 12),
+                ("base", 14),
+                ("lg", 16),
+                ("xl", 18),
+                ("2xl", 20),
+                ("3xl", 22),
+                ("4xl", 26),
+                ("content", 15),
+                ("code", 12),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect(),
             colors: BTreeMap::from([
+                ("surface1".to_owned(), "#192028".to_owned()),
+                ("surface2".to_owned(), "#232c36".to_owned()),
+                ("border".to_owned(), "#36414d".to_owned()),
+                ("statusSuccess".to_owned(), "#66cb9f".to_owned()),
+                ("statusWarning".to_owned(), "#c09664".to_owned()),
                 ("surface0".to_owned(), "#101418".to_owned()),
                 ("foreground".to_owned(), "#f3f6f8".to_owned()),
                 ("foregroundMuted".to_owned(), "#9aa7b2".to_owned()),

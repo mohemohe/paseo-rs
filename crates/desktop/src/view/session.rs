@@ -1684,7 +1684,7 @@ fn plugin_row(state: &State, session: SessionPane<'_>, entry: &TimelineEntry, t:
             .as_deref()
             .and_then(crate::sidebar_model::iso_millis)
             .unwrap_or_default(),
-        dark: t.dark,
+        theme: state.plugin_theme.get(),
         host_label: crate::state::host_display_label(state),
     };
     if input.version().is_none() {

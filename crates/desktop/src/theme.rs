@@ -77,6 +77,62 @@ pub fn appearance_revision() -> u64 {
     CURRENT.get().1
 }
 
+/// Snapshot the UI thread's appearance for the plugin supervisor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PluginTheme {
+    dark: bool,
+    base: u32,
+    content: u32,
+    code: u32,
+}
+
+impl Default for PluginTheme {
+    fn default() -> Self {
+        Self::new(true, Appearance::default())
+    }
+}
+
+impl PluginTheme {
+    pub(crate) fn new(dark: bool, a: Appearance) -> Self {
+        Self {
+            dark,
+            base: a.ui_base_font_size.round() as u32,
+            content: a.content_font_size.round() as u32,
+            code: a.code_font_size.round() as u32,
+        }
+    }
+
+    pub(crate) fn panel_theme(self) -> paseo_plugin_ui::PanelTheme {
+        let t = theme(self.dark);
+        let colors = [
+            ("surface0", t.surface0),
+            ("surface1", t.surface1),
+            ("surface2", t.surface2),
+            ("border", t.border),
+            ("foreground", t.foreground),
+            ("foregroundMuted", t.foreground_muted),
+            ("accent", t.accent),
+            ("accentForeground", t.accent_foreground),
+            ("statusSuccess", t.status_success),
+            ("statusWarning", t.status_warning),
+            ("statusDanger", t.status_danger),
+        ]
+        .into_iter()
+        .map(|(name, c)| (name.to_owned(), c.hex()))
+        .collect();
+        let scale = self.base as f32 / type_scale::BASE.size;
+        let mut font_size = paseo_plugin_ui::PanelTheme::default().font_size;
+        for (name, size) in &mut font_size {
+            *size = match name.as_str() {
+                "content" => self.content,
+                "code" => self.code,
+                _ => (*size as f32 * scale).round() as u32,
+            };
+        }
+        paseo_plugin_ui::PanelTheme { colors, font_size }
+    }
+}
+
 /// One appearance's colour tokens, named after upstream's semantic colours.
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {
@@ -606,6 +662,33 @@ pub mod metrics {
 mod tests {
     use super::*;
     use type_scale::*;
+
+    #[test]
+    fn timeline_and_panel_theme_follow_appearance() {
+        let appearance = Appearance {
+            ui_base_font_size: 18.,
+            content_font_size: 20.,
+            code_font_size: 16.,
+            ..Default::default()
+        };
+        for dark in [true, false] {
+            let sdk = PluginTheme::new(dark, appearance).panel_theme();
+            assert_eq!(sdk.colors.len(), 11);
+            assert_eq!(sdk.colors["surface1"], theme(dark).surface1.hex());
+            assert_eq!(sdk.colors["border"], theme(dark).border.hex());
+            assert_eq!(
+                sdk.colors["statusSuccess"],
+                theme(dark).status_success.hex()
+            );
+            assert_eq!(
+                [
+                    "sm", "base", "lg", "xl", "2xl", "3xl", "4xl", "content", "code"
+                ]
+                .map(|key| sdk.font_size[key]),
+                [15, 18, 21, 23, 26, 28, 33, 20, 16]
+            );
+        }
+    }
 
     #[test]
     fn markdown_frames_follow_both_palettes() {

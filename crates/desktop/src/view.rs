@@ -70,6 +70,10 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     theme::install_appearance(theme::Appearance::from_settings(&state.settings));
     let system_dark = cx.system_dark();
     let t = theme::theme(state.theme_preference.is_dark(system_dark));
+    let plugin_theme = theme::PluginTheme::new(t.dark, theme::appearance());
+    if state.plugin_theme.replace(plugin_theme) != plugin_theme {
+        state.notify_plugin_workspace();
+    }
     let kit = theme::kit(t.dark);
     let insets = cx.chrome_insets();
     let line = theme::type_scale::content().line_height;

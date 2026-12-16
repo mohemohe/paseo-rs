@@ -2838,7 +2838,21 @@ fn timeline_plugin_rows_request_only_visible_items_and_mount_the_cached_tree() {
             _ => None,
         })
         .expect("visible rows");
-    assert!(!rows.is_empty() && rows.len() < 100);
+    let [_, top, _, height] = rt.presented("timeline-scroll").unwrap().0;
+    let visible = (1..=100)
+        .filter(|id| {
+            rt.presented(&format!("timeline-entry-agent-claude-plugin-{id}"))
+                .is_some_and(|(rect, _)| rect[1] < top + height && rect[1] + rect[3] > top)
+        })
+        .map(|id| id.to_string())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert!(!visible.is_empty() && visible.len() < 100);
+    assert_eq!(
+        rows.keys()
+            .map(|key| key.item.clone())
+            .collect::<std::collections::BTreeSet<_>>(),
+        visible
+    );
     let middle = rows.len() / 2;
     let (key, input) = rows.into_iter().nth(middle).unwrap();
     let path = format!(

@@ -1064,6 +1064,7 @@ async fn vertical_slice_workspace_agent_interrupt_and_plugin_panel() {
     bridge
         .commands
         .send(BridgeCommand::PluginWorkspaceInput {
+            theme: Default::default(),
             host_label: "Fixture host".into(),
             open_panels: [("local-example".into(), "counter".into(), "workspace".into())].into(),
             workspace_id: workspace_id.clone(),

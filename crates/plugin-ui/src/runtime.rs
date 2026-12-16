@@ -1401,8 +1401,16 @@ fn create_panel_props(
         }
         colors.build()
     };
+    let font_size = {
+        let mut sizes = ObjectInitializer::new(context);
+        for (name, value) in &input.theme.font_size {
+            sizes.property(JsString::from(name.as_str()), *value, Attribute::all());
+        }
+        sizes.build()
+    };
     let theme = {
         let mut theme = ObjectInitializer::new(context);
+        theme.property(js_string!("fontSize"), font_size, Attribute::all());
         theme.property(js_string!("colors"), colors, Attribute::all());
         theme.build()
     };

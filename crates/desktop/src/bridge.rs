@@ -594,6 +594,7 @@ pub enum BridgeCommand {
     PluginTimelineRows(crate::state::PluginRows),
     /// Update the workspace identity supplied to plugin workspace-panel rendering.
     PluginWorkspaceInput {
+        theme: crate::theme::PluginTheme,
         host_label: String,
         workspace_id: String,
         workspace_name: String,
@@ -5304,6 +5305,7 @@ async fn run_connected(
                             }
                         }
                         Ok(BridgeCommand::PluginWorkspaceInput {
+                            theme,
                             host_label,
                             workspace_id,
                             workspace_name,
@@ -5314,6 +5316,7 @@ async fn run_connected(
                             sidebar.select_checkout(directory.workspaces.get(&workspace_id));
                             if let Some(supervisor) = &plugin_panels {
                                 supervisor.send(PluginPanelCommand::WorkspaceChanged {
+                                    theme,
                                     host_label,
                                     workspace_id,
                                     workspace_name,

@@ -121,6 +121,7 @@ pub(crate) enum PluginPanelCommand {
         workspace_ids: BTreeSet<String>,
     },
     WorkspaceChanged {
+        theme: crate::theme::PluginTheme,
         host_label: String,
         workspace_id: String,
         workspace_name: String,
@@ -219,18 +220,6 @@ impl PluginRowInput {
         key: &PluginRowKey,
         version: u64,
     ) -> paseo_plugin_ui::TimelineRenderInput {
-        let t = crate::theme::theme(self.dark);
-        let colors = [
-            ("surface0", t.surface0),
-            ("foreground", t.foreground),
-            ("foregroundMuted", t.foreground_muted),
-            ("accent", t.accent),
-            ("accentForeground", t.accent_foreground),
-            ("statusDanger", t.status_danger),
-        ]
-        .into_iter()
-        .map(|(name, c)| (name.to_owned(), c.hex()))
-        .collect();
         paseo_plugin_ui::TimelineRenderInput {
             agent_id: key.agent.clone(),
             item_id: key.item.clone(),
@@ -240,7 +229,7 @@ impl PluginRowInput {
             timestamp_ms: self.timestamp_ms,
             host_id: key.server.clone(),
             host_label: self.host_label.clone(),
-            theme: paseo_plugin_ui::PanelTheme { colors },
+            theme: self.theme.panel_theme(),
             layout: Default::default(),
             platform: "web".into(),
         }
@@ -265,6 +254,30 @@ struct RuntimeEntry {
 }
 
 impl RuntimeEntry {
+    fn apply_rendered_tree(&mut self, tree: paseo_plugin_ui::NeutralUiTree) -> bool {
+        if let Some(current) = self
+            .timeline
+            .values_mut()
+            .filter_map(|row| row.tree.as_mut())
+            .find(|old| old.instance_id == tree.instance_id && old.panel_id == tree.panel_id)
+        {
+            // Revisions identify handlers. Text-only renders can reuse them.
+            *current = Arc::new(tree);
+            return true;
+        }
+        if let Some((key, _)) = self
+            .active_panel_instances
+            .iter()
+            .find(|(_, active)| active.instance_id == tree.instance_id)
+            && let Some(panel) = self.panels.get_mut(key)
+        {
+            panel.tree = Some(tree);
+            panel.error = None;
+            return true;
+        }
+        false
+    }
+
     fn empty() -> Self {
         Self {
             bundle_hash: None,
@@ -408,6 +421,7 @@ impl SupervisorState {
                 self.replace_agents(agents);
             }
             PluginPanelCommand::WorkspaceChanged {
+                theme,
                 host_label,
                 workspace_id,
                 workspace_name,
@@ -416,6 +430,7 @@ impl SupervisorState {
                 let mut input = PanelRenderInput::new(workspace_id, workspace_name);
                 input.host_id.clone_from(&self.server_id);
                 input.host_label = host_label;
+                input.theme = theme.panel_theme();
                 if self.workspace_input.as_ref() != Some(&input) || self.open_panels != open_panels
                 {
                     self.open_panels = open_panels;
@@ -973,32 +988,8 @@ impl SupervisorState {
                         changed = true;
                     }
                     PluginUiEvent::PanelRendered { tree } => {
-                        if let Some(entry) = self.entries.get_mut(&plugin_id)
-                            && let Some(current) = entry
-                                .timeline
-                                .values_mut()
-                                .filter_map(|row| row.tree.as_mut())
-                                .find(|old| {
-                                    old.instance_id == tree.instance_id
-                                        && old.panel_id == tree.panel_id
-                                })
-                        {
-                            if current.revision < tree.revision {
-                                *current = Arc::new(tree);
-                                changed = true;
-                            }
-                            continue;
-                        }
-                        if let Some(entry) = self.entries.get_mut(&plugin_id)
-                            && let Some((key, _)) = entry
-                                .active_panel_instances
-                                .iter()
-                                .find(|(_, active)| active.instance_id == tree.instance_id)
-                            && let Some(panel) = entry.panels.get_mut(key)
-                        {
-                            panel.tree = Some(tree);
-                            panel.error = None;
-                            changed = true;
+                        if let Some(entry) = self.entries.get_mut(&plugin_id) {
+                            changed |= entry.apply_rendered_tree(tree);
                         }
                     }
                     PluginUiEvent::Diagnostic { .. } => {
@@ -1613,6 +1604,40 @@ mod tests {
     }
 
     #[test]
+    fn timeline_replaces_text_with_unchanged_handler_revision() {
+        let mut entry = RuntimeEntry::empty();
+        let key = PluginRowKey {
+            server: "server".into(),
+            agent: "alice".into(),
+            plugin: ID.into(),
+            item: "item".into(),
+        };
+        let input = PluginRowInput {
+            item: Arc::new(crate::timeline::PluginItem {
+                id: key.item.clone(),
+                plugin_id: key.plugin.clone(),
+                kind: "build".into(),
+                version: 1.into(),
+                data: Value::Null,
+            }),
+            timestamp_ms: 0,
+            theme: Default::default(),
+            host_label: "Local".into(),
+        };
+        let first = crate::scenes::live_counter_tree(7, 0, 42);
+        let next = crate::scenes::live_counter_tree(7, 1, 42);
+        entry.timeline.insert(
+            key.clone(),
+            PluginRowSnapshot {
+                input,
+                tree: Some(first.into()),
+            },
+        );
+        assert!(entry.apply_rendered_tree(next.clone()));
+        assert_eq!(entry.timeline[&key].tree.as_deref(), Some(&next));
+    }
+
+    #[test]
     fn timeline_renderer_projects_replacements_and_falls_back_for_unknown_kind() {
         let (control, _requests) = tokio_mpsc::channel(8);
         let (events, updates) = channel();
@@ -1655,7 +1680,7 @@ mod tests {
                     data: Value::from(data),
                 }),
                 timestamp_ms: 1000,
-                dark,
+                theme: crate::theme::PluginTheme::new(dark, Default::default()),
                 host_label: "Local".into(),
             };
             state.process_command(PluginPanelCommand::TimelineRows(PluginRows::from([(

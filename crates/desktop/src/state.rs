@@ -980,7 +980,7 @@ pub struct PluginRowKey {
 pub struct PluginRowInput {
     pub item: std::sync::Arc<crate::timeline::PluginItem>,
     pub timestamp_ms: i64,
-    pub dark: bool,
+    pub theme: crate::theme::PluginTheme,
     pub host_label: String,
 }
 
@@ -1341,6 +1341,7 @@ pub struct State {
     pub(crate) explorer_generation: u64,
     pub(crate) explorer_panels: BTreeMap<String, (String, String)>,
     pub(crate) plugin_rows: std::cell::RefCell<Vec<crate::view::session::PluginRow>>,
+    pub(crate) plugin_theme: std::cell::Cell<crate::theme::PluginTheme>,
     pub(crate) requested_rows: PluginRows,
     pub plugin_runtime_snapshots: Vec<PluginRuntimeSnapshot>,
     pub counter: PluginCounterState,
@@ -1713,6 +1714,7 @@ impl Default for State {
             explorer_generation: 0,
             explorer_panels: BTreeMap::new(),
             plugin_rows: Default::default(),
+            plugin_theme: Default::default(),
             requested_rows: Default::default(),
             plugin_runtime_snapshots: Vec::new(),
             counter: PluginCounterState {
@@ -2104,6 +2106,7 @@ impl State {
             open_panels.insert((plugin.clone(), screen.clone(), "settings".into()));
         }
         let _ = commands.send(BridgeCommand::PluginWorkspaceInput {
+            theme: self.plugin_theme.get(),
             host_label: host_display_label(self),
             workspace_id,
             workspace_name,

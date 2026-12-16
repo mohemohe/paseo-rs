@@ -463,7 +463,11 @@ impl State {
         if layout.focused().slots.is_empty() {
             let key = ComposerDraftKey::empty_workspace(&self.selected_workspace);
             if !self.compose.creating.contains_key(&key) && !self.pristine_draft(&key) {
-                let draft = self.compose.drafts.remove(&key);
+                let mut draft = self.compose.drafts.remove(&key);
+                if let Some(draft) = &mut draft {
+                    // A pending reply still targets the implicit workspace key.
+                    draft.controls_model = None;
+                }
                 let attachments = self.compose.attachments.remove(&key);
                 open_draft_tab(self, draft);
                 let owner = self.selected_composer_key().unwrap();
@@ -821,6 +825,26 @@ mod tests {
             s.selected_workspace_tabs(),
             [Slot::Agent(B.into()), Slot::Agent("inactive".into())]
         );
+    }
+
+    #[test]
+    fn promoted_draft_releases_pending_controls_request() {
+        let mut s = State::default();
+        let mut rows = s.workspaces.clone();
+        rows[0].agents.clear();
+        s.replace_live_workspaces(rows);
+        s.live_mode = true;
+        let old = s.selected_composer_key().unwrap();
+        let draft = s.compose.drafts.entry(old.clone()).or_default();
+        draft.model = Some("selected".into());
+        draft.controls_model = Some(draft.model.clone());
+        assert!(s.split_pane(Right));
+        assert!(s.focus_adjacent_pane(Left));
+        let new = s.selected_composer_key().unwrap();
+        assert_ne!(old, new);
+        let draft = &s.compose.drafts[&new];
+        assert_eq!(draft.model.as_deref(), Some("selected"));
+        assert_eq!(draft.controls_model, None);
     }
 
     #[test]
