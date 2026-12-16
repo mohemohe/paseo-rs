@@ -1060,6 +1060,7 @@ pub enum MockOutgoingAction {
     AddProjectRequested,
     OpenProjectWindow {
         project_id: String,
+        workspace_id: Option<String>,
     },
     CommitDiffRequested {
         cwd: String,
@@ -1291,6 +1292,11 @@ impl TimelinePage {
     }
 }
 
+pub(crate) struct ProjectWindowTarget {
+    pub project_id: String,
+    pub workspace_id: Option<String>,
+}
+
 /// Complete native UI state for the deterministic desktop MVP.
 pub struct State {
     pub(crate) forge_search: bool,
@@ -1455,7 +1461,7 @@ pub struct State {
     /// Whether workspace/agent data comes from the live daemon bridge rather than mock state.
     pub live_mode: bool,
     /// A new window's one-shot target, resolved against its own directory.
-    pub(crate) initial_project: Option<String>,
+    pub(crate) initial_project: Option<ProjectWindowTarget>,
     pub(crate) attention: crate::notifications::Attention,
     /// UI → bridge command channel required by the live desktop bridge.
     pub(crate) bridge_commands: Option<Sender<BridgeCommand>>,
@@ -1839,9 +1845,12 @@ impl Default for State {
 }
 
 impl State {
-    pub(crate) fn for_project_window(project: String) -> Self {
+    pub(crate) fn for_project_window(project_id: String, workspace_id: Option<String>) -> Self {
         Self {
-            initial_project: Some(project),
+            initial_project: Some(ProjectWindowTarget {
+                project_id,
+                workspace_id,
+            }),
             ..Self::default()
         }
     }
@@ -2620,8 +2629,20 @@ impl State {
         self.reconcile_workspace_tabs();
         let previous_workspace = self.selected_workspace.clone();
         let restoring = self.restore_layout();
-        if let Some(project) = &self.initial_project
-            && let Some(id) = crate::sidebar_layout::first_project_workspace(self, project)
+        if let Some(target) = &self.initial_project
+            && let Some(id) = target
+                .workspace_id
+                .as_ref()
+                .filter(|id| {
+                    self.workspaces.iter().any(|workspace| {
+                        workspace.id == **id
+                            && crate::sidebar_model::project_key(workspace) == target.project_id
+                    })
+                })
+                .cloned()
+                .or_else(|| {
+                    crate::sidebar_layout::first_project_workspace(self, &target.project_id)
+                })
         {
             self.selected_workspace = id;
             self.initial_project = None;

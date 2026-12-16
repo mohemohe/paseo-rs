@@ -913,7 +913,7 @@ mod host_tests {
         primary.flush_layout();
         let saved = std::fs::read(&layout).unwrap();
 
-        let mut project = State::for_project_window("proj-awayuki".into());
+        let mut project = State::for_project_window("proj-awayuki".into(), None);
         project.enter_live_mode();
         load_window_stores(&mut project, home.path(), WindowRole::Project);
         assert_eq!(project.sidebar_layout.width, 312.);
@@ -930,11 +930,18 @@ mod host_tests {
 
     #[test]
     fn sidebar_closing_project_window_disconnects_only_its_bridge() {
-        let window = || crate::project_window(crate::app(crate::spec()), "proj-awayuki".into());
+        let window =
+            || crate::project_window(crate::app(crate::spec()), "proj-awayuki".into(), None);
         let first = window();
         assert_ne!(first.key, window().key);
         let mut rt = first.app.headless_runtime((1280., 800.), Env::default());
-        assert_eq!(rt.state.initial_project.as_deref(), Some("proj-awayuki"));
+        assert_eq!(
+            rt.state
+                .initial_project
+                .as_ref()
+                .map(|target| target.project_id.as_str()),
+            Some("proj-awayuki")
+        );
         let (commands, rx) = std::sync::mpsc::channel();
         rt.state.bridge_commands = Some(commands);
         rt.request_close();

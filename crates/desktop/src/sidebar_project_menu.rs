@@ -490,14 +490,37 @@ mod tests {
             rt.state.outgoing_actions,
             [crate::state::MockOutgoingAction::OpenProjectWindow {
                 project_id: "proj-awayuki".into(),
+                workspace_id: Some("ws-plugins".into()),
             }]
         );
         assert!(rx.try_recv().is_err());
     }
 
     #[test]
+    fn project_window_respects_source_background_visibility() {
+        let mut source = State::default();
+        source.sidebar_layout.show_background = true;
+        for workspace in &mut source.workspaces {
+            workspace.background = true;
+        }
+        sidebar_actions::open_project_window(&mut source, "proj-awayuki".into());
+        let Some(crate::state::MockOutgoingAction::OpenProjectWindow {
+            project_id,
+            workspace_id,
+        }) = source.outgoing_actions.pop()
+        else {
+            panic!("expected project window");
+        };
+        let mut window = State::for_project_window(project_id, workspace_id);
+        window.enter_live_mode();
+        assert!(!window.sidebar_layout.show_background);
+        window.replace_live_workspaces(source.workspaces);
+        assert_eq!(window.selected_workspace, "ws-plugins");
+    }
+
+    #[test]
     fn project_window_waits_for_its_first_row_and_selects_only_once() {
-        let mut state = State::for_project_window("proj-awayuki".into());
+        let mut state = State::for_project_window("proj-awayuki".into(), Some("gone".into()));
         let rows = state.workspaces.clone();
         state.enter_live_mode();
         state.replace_live_workspaces(vec![]);
@@ -512,13 +535,13 @@ mod tests {
 
     #[test]
     fn project_window_pinned_only_and_empty_projects() {
-        let mut state = State::for_project_window("proj-tsukumo".into());
+        let mut state = State::for_project_window("proj-tsukumo".into(), None);
         let rows = state.workspaces.clone();
         state.enter_live_mode();
         state.replace_live_workspaces(rows.clone());
         assert_eq!(state.selected_workspace, "ws-archlinux");
 
-        let mut empty = State::for_project_window("empty".into());
+        let mut empty = State::for_project_window("empty".into(), None);
         empty.enter_live_mode();
         empty.replace_live_workspaces(rows.clone());
         assert!(empty.selected_workspace().is_none());

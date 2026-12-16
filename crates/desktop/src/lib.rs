@@ -329,11 +329,15 @@ fn live_app() -> App<State> {
     app(spec).on_quit_cleanup(Duration::from_secs(4), live::quit_cleanup)
 }
 
-fn project_window(app: App<State>, project: String) -> rune::WindowSpec<State> {
+fn project_window(
+    app: App<State>,
+    project: String,
+    workspace_id: Option<String>,
+) -> rune::WindowSpec<State> {
     static NEXT_WINDOW: AtomicUsize = AtomicUsize::new(1);
     let key = format!("project-{}", NEXT_WINDOW.fetch_add(1, Ordering::Relaxed));
     let app = app
-        .init(move || State::for_project_window(project))
+        .init(move || State::for_project_window(project, workspace_id))
         .on_close(live::disconnect_bridge);
     rune::WindowSpec::from_app(key, app)
 }

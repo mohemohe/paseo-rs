@@ -55,12 +55,20 @@ pub(crate) fn open_workspace(state: &mut State, workspace_id: &str) {
 }
 
 pub(crate) fn open_project_window(state: &mut State, project_id: String) {
+    let workspace_id = crate::sidebar_layout::first_project_workspace(state, &project_id);
     if state.live_mode {
-        rune::open_window(crate::project_window(crate::live_app(), project_id));
+        rune::open_window(crate::project_window(
+            crate::live_app(),
+            project_id,
+            workspace_id,
+        ));
     } else {
         state
             .outgoing_actions
-            .push(MockOutgoingAction::OpenProjectWindow { project_id });
+            .push(MockOutgoingAction::OpenProjectWindow {
+                project_id,
+                workspace_id,
+            });
     }
 }
 
@@ -150,10 +158,12 @@ pub(crate) fn finish_workspace_pin(state: &mut State, workspace_id: &str, error:
 }
 
 fn added_project(state: &State) -> Option<&ProjectInfo> {
-    let id = state
-        .selected_project
-        .as_ref()
-        .or(state.initial_project.as_ref())?;
+    let id = state.selected_project.as_ref().or_else(|| {
+        state
+            .initial_project
+            .as_ref()
+            .map(|target| &target.project_id)
+    })?;
     state.projects.iter().find(|p| p.id == *id)
 }
 
