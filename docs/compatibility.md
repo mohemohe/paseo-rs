@@ -134,15 +134,16 @@ The sidebar falls back to `checkout_pr_status_request` when the descriptor lacks
 
 ### Desktop browser host
 
-On macOS the live desktop registers one automation host per process on the events socket when the webview is available. It sends `browser.host.register.request` with `hostKind` set to `"desktop app"`. The wire protocol is compatible with upstream `0.20.3`. Browser tab IDs are UUID v4 strings. Layout restore migrates old numeric IDs.
+On macOS the live desktop registers one automation host per window on the events socket when the webview is available. It sends `browser.host.register.request` with `hostKind` set to `"desktop app"`. The wire protocol is compatible with upstream `0.20.3`. Browser tab IDs are UUID v4 strings. Layout restore migrates old numeric IDs.
 
-The desktop advertises `list_tabs`, `new_tab`, `snapshot`, `click`, `fill`, `wait`, `type`, `keypress`, `navigate`, `back`, `forward`, `reload`, `select`, `hover`, `drag`, `logs`, `evaluate`, `scroll` and `close_tab`.
+The desktop advertises 22 commands: `list_tabs`, `new_tab`, `snapshot`, `click`, `fill`, `wait`, `type`, `keypress`, `navigate`, `back`, `forward`, `reload`, `screenshot`, `upload`, `select`, `hover`, `drag`, `logs`, `evaluate`, `scroll`, `resize` and `close_tab`.
 
-- The host omits `screenshot`, `upload` and `resize`. They require native capture or Chrome DevTools Protocol (CDP) support. The workspace forbids `unsafe` Rust.
-- The host simulates CDP input with synthetic DOM events (`isTrusted` is false). Pages that require trusted input may ignore these events.
-- Page-level wrappers accept `alert` and dismiss `confirm` and `prompt` only while a command runs. They miss `beforeunload` and dialogs raised while a navigation loads.
+- `screenshot` captures the viewport or full page as a PNG. `upload` accepts only regular files inside the local workspace, up to 32 MiB total. `resize` sets a size until the tab closes. Visible tabs are limited to the pane size.
+- `click`, `hover`, `drag` and `keypress` use `NSEvent`. `type` uses `insertText`. If native input is unavailable or fails, the host falls back to synthetic DOM events. Scrolling remains synthetic.
+- During automation, a `WKUIDelegate` proxy captures dialogs even during navigation. It accepts `alert` and dismisses `confirm`, `prompt` and `beforeunload`.
 - A page can forge the reply to a command targeting that page.
-- All tabs share the default WKWebView data store. There are no separate browser profiles. While one window holds the host, automation cannot reach tabs in other windows.
+
+The toolbar lets users select or create a profile per tab. Each profile has a separate WKWebView data store shared by its tabs. Switching profiles recreates the webview at the current URL. The layout saves the profile locally. Older layouts and automation `new_tab` requests use `default`, which preserves existing cookies. The wire protocol does not expose profiles.
 
 ## Schedule RPCs
 
