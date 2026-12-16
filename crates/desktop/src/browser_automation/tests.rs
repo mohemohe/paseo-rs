@@ -345,8 +345,10 @@ let event;
 const history = {{forward() {{ handlers.get(event)({{type:event}}); }} }};
 (async () => {{
   window.navigation = {{canGoForward:false}};
+  event = "pagehide";
   await {script};
-  assert.equal(replies.pop().error.code, "browser_denied");
+  assert.equal(replies.length,0);
+  assert.ok(timers.splice(0).includes(3000));
   window.navigation.canGoForward = true;
   for(event of ["popstate","hashchange","pagehide"]) {{
     await {script};
@@ -377,7 +379,9 @@ const window = {
   confirm() {return true}
 };
 const console = {log() {}};
-const history = {back() {}};
+let traversed = false;
+const history = {back() {traversed = true}};
+const setTimeout = (fn, ms) => globalThis.setTimeout(fn, ms === 3000 ? 0 : ms);
 const document = {body:{innerText:"hello"}};
 const performance = {now: Date.now, getEntriesByType() {return []}};
 (async () => {
@@ -415,7 +419,7 @@ const performance = {now: Date.now, getEntriesByType() {return []}};
         (
             Back,
             json!({}),
-            "assert.equal(reply.error.code,'browser_denied');",
+            "assert.ok(traversed); assert.equal(reply.error.code,'browser_denied');",
         ),
         (
             Click,
@@ -584,7 +588,9 @@ const window = {{addEventListener(type,fn,options) {{
 window.top = window;
 const history = {{pushState(url) {{location.href=url}},replaceState(url) {{location.href=url}}}};
 {init}
-handlers.pointerdown(); now=249; handlers.pointerdown(); now=250; handlers.pointerdown();
+handlers.pointerdown({{isTrusted:false}});
+assert.equal(bodies.length,0);
+for (now of [0,249,250]) handlers.pointerdown({{isTrusted:true}});
 assert.deepEqual(bodies.splice(0),Array(2).fill(JSON.stringify({{paseoFocus:1}})));
 history.pushState("one"); history.replaceState("two"); history.replaceState("two");
 location.href="three"; handlers.popstate(); handlers.hashchange();
@@ -605,15 +611,18 @@ assert.deepEqual(bodies,["one","two","three","four"].map(href=>JSON.stringify({{
 #[test]
 fn wait_guard_and_dom_deadline() {
     let script = scripts::build("wait", Wait, &json!({"text":"ready","timeoutMs":100}), 1000);
+    let url = scripts::build("url", Wait, &json!({"url":"early","timeoutMs":100}), 1000);
+    let logs = scripts::build("logs", Logs, &json!({}), 1000);
     node(&format!(
         r#"
 const assert = require("node:assert/strict");
+const location = {{href:"https://example.org/early"}};
 let now = 0;
 Date.now = () => now;
 const replies = [], listeners = [];
 const window = {{addEventListener() {{}}, ipc:{{postMessage(s) {{replies.push(JSON.parse(s))}}}}}};
 const document = {{
-  readyState:"loading", body:{{innerText:"ready"}},
+  readyState:"loading", body:null,
   addEventListener(type,fn,options) {{
     assert.equal(type,"DOMContentLoaded");
     assert.equal(options.once,true);
@@ -621,9 +630,17 @@ const document = {{
   }}
 }};
 (async () => {{
+  await {url};
+  assert.equal(replies.pop().result.matched,"url");
   const run = () => {script};
-  const pending = run();
+  const waiting = run();
   await run();
+  assert.equal(listeners.length,0);
+  assert.equal(replies.length,0);
+  document.body = {{innerText:"ready"}};
+  await waiting;
+  assert.equal(replies.pop().result.matched,"text");
+  const pending = {logs};
   assert.equal(listeners.length,1);
   assert.equal(replies.length,0);
   now = 1001;

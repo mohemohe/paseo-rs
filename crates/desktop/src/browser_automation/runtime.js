@@ -2,7 +2,8 @@
   if (window.__PASEO_BROWSER_AUTOMATION__) return;
   if (window === window.top) {
     let lastFocus = -Infinity;
-    window.addEventListener("pointerdown", () => {
+    window.addEventListener("pointerdown", event => {
+      if (!event.isTrusted) return;
       const now = performance.now();
       if (now - lastFocus < 250) return;
       lastFocus = now;

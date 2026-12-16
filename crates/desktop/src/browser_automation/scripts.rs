@@ -44,7 +44,7 @@ const HISTORY: &str = r#"new Promise((done, reject) => {
   const events = ["popstate", "hashchange", "pagehide"];
   const available = command === "back" ? window.navigation?.canGoBack : window.navigation?.canGoForward;
   let timer;
-  if (available === false) return finish();
+  // Navigation API availability only covers same-origin entries.
   if (available !== true) timer = setTimeout(() => finish(), 3000);
   function finish(event) {
     clearTimeout(timer);
@@ -121,7 +121,7 @@ pub(super) fn build(id: &str, command: Command, args: &Value, deadline: u128) ->
       }}
       runtime.begin(callId, epochDeadline - Date.now() + 500);
       try {{
-        if (document.readyState === "loading") {{
+        if (command !== "wait" && document.readyState === "loading") {{
           await new Promise(r => document.addEventListener("DOMContentLoaded", r, {{once:true}}));
         }}
         if (Date.now() > epochDeadline) fail("browser_timeout", "Browser command timed out.");

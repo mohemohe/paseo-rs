@@ -37,6 +37,7 @@ function element(selector, left = 0) {
   inner.parentElement = element("strong");
   inner.parentElement.parentElement = target;
   target.parentElement = element("body");
+  document.documentElement = target.parentElement.parentElement = element("html");
   document.elementFromPoint = x => x < 100 ? icon : inner;
   const run = (cmd, args) => actions(cmd, args, id => ({ source, target })[id], assert.fail);
   await run("click", { ref: "source" });
@@ -44,7 +45,7 @@ function element(selector, left = 0) {
   assert.deepEqual(source.events, ["pointerenter", "mouseenter"]);
   entries.length = 0;
   await run("hover", { ref: "target" });
-  assert.deepEqual(entries, ["div", "strong", "span"].flatMap(selector =>
+  assert.deepEqual(entries, ["html", "body", "div", "strong", "span"].flatMap(selector =>
     [[selector, "pointerenter"], [selector, "mouseenter"]]));
   assert.deepEqual(inner.events, ["pointerover", "mouseover", "pointerenter", "mouseenter", "pointermove", "mousemove"]);
   await run("drag", { sourceRef: "source", targetRef: "target" });

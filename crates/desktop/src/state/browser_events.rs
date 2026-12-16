@@ -111,7 +111,7 @@ impl State {
                     && browser.update_location(href).is_some()
                 {
                     self.layout.dirty = true;
-                    if !self.browser_automation.is_idle() {
+                    if !browser.loading && !self.browser_automation.is_idle() {
                         enqueue(&mut self.browser_page_loads, id, href.into());
                     }
                 } else {

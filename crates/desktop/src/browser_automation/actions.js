@@ -133,7 +133,6 @@
     const path = [];
     for (let hit = target.hit; hit; hit = hit.parentElement) {
       path.push(hit);
-      if (hit === target.element) break;
     }
     mouse(target, "pointerover");
     mouse(target, "mouseover");

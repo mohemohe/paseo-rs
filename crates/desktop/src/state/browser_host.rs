@@ -394,7 +394,15 @@ mod tests {
                 .contains(&(id.clone(), FakeCall::LoadUrl(url.into())))
         );
         assert!(state.poll_browser_automation().is_some());
-        state.apply_browser_event(&id, WebviewEvent::PageLoadFinished(url.into()));
+        state.apply_browser_event(&id, WebviewEvent::PageLoadStarted(url.into()));
+        let startup = "https://example.org/start";
+        state.apply_browser_event(
+            &id,
+            WebviewEvent::Ipc(json!({"paseoLocation":1,"href":startup}).to_string()),
+        );
+        assert_eq!(state.browsers[&id].address.text, startup);
+        assert!(state.poll_browser_automation().is_some());
+        state.apply_browser_event(&id, WebviewEvent::PageLoadFinished(startup.into()));
         assert!(state.poll_browser_automation().is_none());
         Ok(())
     }
