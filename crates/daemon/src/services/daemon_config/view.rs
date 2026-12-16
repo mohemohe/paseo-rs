@@ -5,6 +5,16 @@ use serde_json::{Value, json};
 
 use super::{profiles, speech};
 
+impl super::DaemonConfigStore {
+    /// Use the same resolved settings (including legacy aliases) as config.get.
+    #[allow(dead_code)] // Registration is added by the agent transport.
+    pub(crate) async fn browser_tools_enabled(&self) -> bool {
+        let state = self.state.lock().await;
+        let tools = &state.view["tools"];
+        tools["enabled"] == true && tools["groups"]["browser"] == true
+    }
+}
+
 /// bootstrap.ts createInitialMutableDaemonConfig + toWireDaemonConfig.
 /// Rust has no speech environment provenance (envOverrides) or plugins.*.required.
 /// Only expose mutable settings, never the persisted auth, registry or speech keys.

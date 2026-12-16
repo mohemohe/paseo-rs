@@ -30,6 +30,7 @@ mod agent_timeline_append;
 mod agent_turns;
 mod branch_queries;
 mod browser_host;
+mod browser_tools;
 mod checkout_actions;
 mod checkout_diff_subscription;
 mod checkout_watch;
