@@ -32,6 +32,7 @@ pub mod registry;
 pub mod since;
 pub mod storage_json;
 pub mod timeline;
+pub mod tls;
 pub mod workspace_provisioning;
 
 mod serde_helpers;

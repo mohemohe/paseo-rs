@@ -97,6 +97,7 @@ impl State {
 pub(crate) struct ConnectedHostsService {
     identity: HostDirectorySelf,
     route_slots: Arc<tokio::sync::Semaphore>,
+    tls_config: Option<Arc<rustls::ClientConfig>>,
     version: Option<String>,
     path: PathBuf,
     load_failed: bool,
@@ -122,7 +123,11 @@ fn load(path: &Path) -> Result<Vec<Saved>, ()> {
 
 impl ConnectedHostsService {
     // DaemonServices is constructed on the startup blocking worker.
-    pub(crate) fn new(home: &Path, info: &ServerInfoStatusPayload) -> Arc<Self> {
+    pub(crate) fn new(
+        home: &Path,
+        info: &ServerInfoStatusPayload,
+        tls_config: Option<Arc<rustls::ClientConfig>>,
+    ) -> Arc<Self> {
         let path = home.join("hosts.json");
         let rows = load(&path);
         if rows.is_err() {
@@ -137,6 +142,7 @@ impl ConnectedHostsService {
                     .unwrap_or_else(|| info.server_id.as_str().into()),
             },
             route_slots: Arc::new(tokio::sync::Semaphore::new(128)),
+            tls_config,
             version: info.version.clone(),
             path,
             load_failed: rows.is_err(),

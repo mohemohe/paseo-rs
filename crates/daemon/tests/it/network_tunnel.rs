@@ -154,6 +154,39 @@ async fn toggle_persist_restart_and_confirm() {
         assert_eq!(saved()["daemon"]["listen"], format!("0,{address}"));
         assert_eq!(saved()["pluginsEnabled"], false);
     }
+    // A waiting extra must coexist with the Tailscale entry across reloads.
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let waiting = occupied.local_addr().unwrap().to_string();
+    for (listen, count) in [
+        (format!("0,{address},{waiting}"), 2),
+        (format!("0,{address}"), 1),
+    ] {
+        let mut config = saved();
+        config["daemon"]["listen"] = json!(listen);
+        std::fs::write(&path, config.to_string()).unwrap();
+        let result = client
+            .request(
+                json!({"type":"daemon.config.reload.request"}),
+                "daemon.config.reload.response",
+            )
+            .await;
+        assert_eq!(result["appliedPaths"], json!(["daemon.listen"]));
+        assert_eq!(result["restartRequiredPaths"], json!([]));
+        let result = client
+            .request(
+                json!({"type":"daemon.get_status.request","includeProviders":false}),
+                "daemon.get_status.response",
+            )
+            .await;
+        assert_eq!(result["tailscale"]["address"], address);
+        let extras = result["extraListeners"].as_array().unwrap();
+        assert_eq!(extras.len(), count);
+        assert_eq!(extras[0]["address"], address);
+        if count == 2 {
+            assert_eq!(extras[1], json!({"address":waiting,"state":"waiting"}));
+        }
+    }
+    drop(occupied);
     let main = daemon.local_addr();
     config.listen = main.to_string();
     daemon.shutdown().await.unwrap();
@@ -352,10 +385,15 @@ async fn destination_and_protocol_errors() {
     let (mut socket, response) = handshake(&daemon, &ticket(&mut client).await).await;
     assert_eq!(response, ready());
 
-    // A bound, non-listening socket can time out on macOS. Close it before dialing.
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let refused = listener.local_addr().unwrap().port();
-    drop(listener);
+    // A bound, non-listening socket can time out on macOS. Probe below the
+    // ephemeral range so parallel tests binding port 0 cannot take the port.
+    let refused = (19001..19006)
+        .find(|&port| {
+            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+            std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(100))
+                .is_err_and(|err| err.kind() == std::io::ErrorKind::ConnectionRefused)
+        })
+        .expect("expected a refused loopback port");
     for (id, host, port, expected) in [
         (1, "127.0.0.1", refused, CloseReason::ConnectRefused),
         (2, "169.254.169.254", 80, CloseReason::PolicyDenied),

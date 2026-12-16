@@ -73,22 +73,48 @@ fn request(uri: &str, password: Option<&str>) -> Result<Request, ClientError> {
 pub(crate) async fn open(
     endpoint: &DaemonEndpoint,
     password: Option<&str>,
-    ssh_program: Option<&Path>,
+    identity: &crate::ClientIdentity,
     config: WebSocketConfig,
 ) -> Result<DaemonWebSocket, ClientError> {
     let mut stderr = None;
     let (request, stream): (_, Box<dyn Stream>) = match &endpoint.transport {
-        DaemonTransport::Tcp { authority, path } => {
-            let request = request(&format!("ws://{authority}{path}"), password)?;
+        DaemonTransport::Tcp {
+            authority,
+            path,
+            tls,
+        } => {
+            let (scheme, default_port) = if *tls { ("wss", 443) } else { ("ws", 80) };
+            let request = request(&format!("{scheme}://{authority}{path}"), password)?;
             let address = if request.uri().port().is_none() {
-                format!("{authority}:80")
+                format!("{authority}:{default_port}")
             } else {
                 authority.clone()
             };
             let tcp = TcpStream::connect(address).await.map_err(|e| {
                 ClientError::connect(format!("cannot connect to daemon at {authority}: {e}"))
             })?;
-            (request, Box::new(tcp))
+            if *tls {
+                let host = request
+                    .uri()
+                    .host()
+                    .ok_or_else(|| ClientError::connect("missing TLS host"))?;
+                let name = paseo_core::tls::server_name(host)
+                    .map_err(|e| ClientError::connect(e.to_string()))?;
+                let tls_config = match &identity.tls_config {
+                    Some(config) => config.clone(),
+                    None => paseo_core::tls::client_config()
+                        .map_err(|e| ClientError::connect(e.to_string()))?,
+                };
+                let stream = tokio_rustls::TlsConnector::from(tls_config)
+                    .connect(name, tcp)
+                    .await
+                    .map_err(|e| {
+                        ClientError::connect(format!("TLS handshake with {authority} failed: {e}"))
+                    })?;
+                (request, Box::new(stream))
+            } else {
+                (request, Box::new(tcp))
+            }
         }
         #[cfg(unix)]
         DaemonTransport::Unix { socket_path } => {
@@ -112,19 +138,20 @@ pub(crate) async fn open(
             daemon_port,
         } => {
             let request = request(&format!("ws://127.0.0.1:{daemon_port}/ws"), password)?;
-            let mut child = Command::new(ssh_program.unwrap_or(Path::new("ssh")))
-                .args(ssh_tunnel_args(
-                    user.as_deref(),
-                    host,
-                    *ssh_port,
-                    *daemon_port,
-                ))
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()
-                .map_err(|e| ClientError::connect(format!("cannot start ssh: {e}")))?;
+            let mut child =
+                Command::new(identity.ssh_program.as_deref().unwrap_or(Path::new("ssh")))
+                    .args(ssh_tunnel_args(
+                        user.as_deref(),
+                        host,
+                        *ssh_port,
+                        *daemon_port,
+                    ))
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .map_err(|e| ClientError::connect(format!("cannot start ssh: {e}")))?;
             let stdin = child.stdin.take().expect("piped ssh stdin");
             let stdout = child.stdout.take().expect("piped ssh stdout");
             stderr = Some(tokio::spawn(stderr_tail(
