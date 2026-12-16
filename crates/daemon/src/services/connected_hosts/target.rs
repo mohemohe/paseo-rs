@@ -56,26 +56,37 @@ pub(super) fn parse(connection: &str) -> Result<Target, Error> {
     }
     let uri = address.parse::<Uri>().map_err(|_| invalid())?;
     let authority = uri.authority().ok_or_else(invalid)?;
-    let host = authority.host().to_ascii_lowercase();
+    let raw_host = authority.host();
     let port = authority.port_u16();
-    let valid_host = if host.starts_with('[') {
-        host.strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))
-            .is_some_and(|s| s.parse::<std::net::Ipv6Addr>().is_ok())
-    } else {
-        !host.is_empty()
-            && !host.starts_with(['-', '.'])
-            && host
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-    };
     if authority.as_str().contains('@')
-        || !valid_host
         || port == Some(0)
-        || (port.is_none() && (!explicit || authority.as_str().len() != host.len()))
+        || (port.is_none() && (!explicit || authority.as_str().len() != raw_host.len()))
     {
         return Err(invalid());
     }
+    let host = if raw_host.starts_with('[') {
+        let ip = raw_host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .and_then(|s| s.parse::<std::net::Ipv6Addr>().ok())
+            .ok_or_else(invalid)?;
+        // URL serializes IPv4-mapped addresses in hexadecimal.
+        if ip.to_ipv4_mapped().is_some() {
+            format!("[::ffff:{:x}:{:x}]", ip.segments()[6], ip.segments()[7])
+        } else {
+            format!("[{ip}]")
+        }
+    } else {
+        if raw_host.is_empty()
+            || raw_host.starts_with(['-', '.'])
+            || !raw_host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        {
+            return Err(invalid());
+        }
+        raw_host.to_ascii_lowercase()
+    };
     let origin = match port {
         Some(p) if p != 80 => format!("ws://{host}:{p}"),
         _ => format!("ws://{host}"),
@@ -108,10 +119,16 @@ pub(super) fn parse(connection: &str) -> Result<Target, Error> {
         url.push('?');
         url.push_str(&query.join("&"));
     }
-    let origin = if tcp {
-        format!("tcp://{host}:{}", port.ok_or_else(invalid)?)
-    } else {
+    let origin = if explicit {
         origin
+    } else {
+        // Only explicit TCP URLs canonicalize IPv6 before normalizeHostPort.
+        let endpoint = if tcp && raw_host.starts_with('[') {
+            &host
+        } else {
+            raw_host
+        };
+        format!("tcp://{endpoint}:{}", port.ok_or_else(invalid)?)
     };
     Ok(Target {
         url,
@@ -123,6 +140,25 @@ pub(super) fn parse(connection: &str) -> Result<Target, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn public_descriptions() {
+        for (raw, expected) in [
+            ("127.0.0.1:6767", "tcp://127.0.0.1:6767"),
+            ("4321", "tcp://127.0.0.1:4321"),
+            ("[::1]:4321", "tcp://[::1]:4321"),
+            ("Example.COM:00080", "tcp://Example.COM:80"),
+            (
+                "tcp://example.com:6767?password=secret",
+                "tcp://example.com:6767",
+            ),
+            ("tcp://[0:0::1]:80", "tcp://[::1]:80"),
+            ("ws://Example.COM/custom?token=secret", "ws://example.com"),
+            ("ws://[::ffff:127.0.0.1]:80/", "ws://[::ffff:7f00:1]"),
+        ] {
+            assert_eq!(parse(raw).unwrap().origin, expected, "{raw}");
+        }
+    }
+
     #[test]
     fn targets() {
         for raw in [

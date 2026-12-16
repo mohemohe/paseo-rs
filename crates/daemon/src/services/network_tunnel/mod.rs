@@ -159,12 +159,10 @@ impl Network {
             let state = self.changes.lock().await;
             let manager = &self.listeners;
             let (status, extras) = manager.describe(&net, services, ctx);
-            if state.stopped || status.locked_by.is_some() {
-                return Err::<_, String>("Tailscale listen address cannot be changed".into());
-            }
             let main = manager
                 .main
-                .ok_or("The configured main listener is a socket")?;
+                .filter(|_| !state.stopped && status.locked_by.is_none())
+                .ok_or_else(|| "Tailscale listen address cannot be changed".to_owned())?;
             let confirmation_required = !request.enabled
                 && request.confirmed != Some(true)
                 && status.disconnects_current_connection == Some(true);
@@ -193,7 +191,7 @@ impl Network {
                 }
             }
             let (tailscale, extra_listeners) = manager.describe(&net, services, ctx);
-            Ok(DaemonTailscaleSetResponsePayload {
+            Ok::<_, String>(DaemonTailscaleSetResponsePayload {
                 request_id: request.request_id.clone(),
                 confirmation_required,
                 tailscale,

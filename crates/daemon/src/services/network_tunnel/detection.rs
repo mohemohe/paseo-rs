@@ -68,8 +68,10 @@ impl Tailnet {
         let shown = current.or_else(|| configured.clone().next());
         let locked_by = if overridden {
             Some(TailscaleLockedBy::Launch)
+        } else if main.is_none() || main_endpoint.is_some() {
+            Some(TailscaleLockedBy::Main)
         } else {
-            main_endpoint.map(|_| TailscaleLockedBy::Main)
+            None
         };
         let state = if main_endpoint.is_some() || current.is_some() {
             TailscaleState::On
@@ -134,6 +136,21 @@ mod tests {
         assert!(!net.matches("100.64.1.2:80"));
         assert!(net.matches("100.64.1.3:80"));
     }
+    #[test]
+    fn socket_main_locks_tailscale() {
+        let mut net = Tailnet::default();
+        net.addresses.push("100.101.102.103".parse().unwrap());
+        let status = net.status(None, false, None, &[]);
+        assert_eq!(status.state, TailscaleState::Off);
+        assert!(status.address.0.is_none());
+        assert_eq!(status.main_is_socket, Some(true));
+        assert_eq!(status.locked_by, Some(TailscaleLockedBy::Main));
+        assert_eq!(
+            net.status(None, true, None, &[]).locked_by,
+            Some(TailscaleLockedBy::Launch)
+        );
+    }
+
     #[test]
     fn status_and_locks() {
         let main = "127.0.0.1:80".parse().unwrap();
