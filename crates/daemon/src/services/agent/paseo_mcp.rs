@@ -42,9 +42,10 @@ pub(super) async fn start(
     workspace_id: Option<&str>,
 ) -> Result<ClaudeAgentSession, ClaudeError> {
     if let Some(mcp) = inner.browser_mcp.get()
-        && mcp.config.browser_tools_enabled().await
+        && !mcp.config.claude_browser_tools().await.is_empty()
     {
         let handler = Paseo {
+            config: mcp.config.clone(),
             broker: mcp.broker.clone(),
             caller: BrowserToolCaller {
                 agent_id: agent_id.into(),
@@ -58,6 +59,7 @@ pub(super) async fn start(
 }
 
 struct Paseo {
+    config: DaemonConfigStore,
     broker: BrowserToolsBroker,
     caller: BrowserToolCaller,
 }
@@ -80,23 +82,35 @@ impl SdkMcpHandler for Paseo {
                 "notifications/initialized" => return None,
                 "ping" => json!({}),
                 "tools/list" => {
-                    let tools: Vec<_> = browser_tools::definitions().into_iter().map(|tool| json!({
+                    let tools: Vec<_> = self.config.claude_browser_tools().await.into_iter().map(|tool| json!({
                         "name":tool.name, "description":tool.description, "inputSchema":tool.input_schema
                     })).collect();
                     json!({"tools":tools})
                 }
                 "tools/call" => {
+                    let name = params["name"].as_str().unwrap_or_default();
+                    let tools = self.config.claude_browser_tools().await;
+                    if !tools.iter().any(|tool| tool.name == name) {
+                        return Some(json!({
+                            "jsonrpc":"2.0", "id":id,
+                            "error":{"code":-32602,"message":format!("Tool {name} not found")}
+                        }));
+                    }
                     let output = browser_tools::call(
                         &self.broker,
                         &self.caller,
-                        params["name"].as_str().unwrap_or_default(),
+                        name,
                         params
                             .get("arguments")
                             .cloned()
                             .unwrap_or_else(|| json!({})),
                     )
                     .await;
-                    json!({"content":output.content,"structuredContent":output.structured_content,"isError":output.is_error})
+                    let mut result = json!({"content":output.content,"isError":output.is_error});
+                    if !output.structured_content.is_null() {
+                        result["structuredContent"] = output.structured_content;
+                    }
+                    result
                 }
                 _ => {
                     return Some(

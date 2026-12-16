@@ -3112,20 +3112,7 @@ impl LiveSubscriptions {
         &mut self,
         client: &DaemonClient,
     ) -> Option<SessionInboundMessage> {
-        let info = client.server_info();
-        let supported = match info
-            .features
-            .as_ref()
-            .and_then(|f| f.get("pluginNotifications"))
-        {
-            Some(flag) => flag.as_bool() == Some(true),
-            // The bundled Rust daemon implements this feed but omits its feature flag.
-            None => {
-                info.version.as_deref() == Some(env!("CARGO_PKG_VERSION"))
-                    && setup::supports(client, "pluginSubscriptions")
-            }
-        };
-        if !self.owned || !supported {
+        if !self.owned || !setup::supports(client, "pluginNotifications") {
             return None;
         }
         let request_id = new_request_id();

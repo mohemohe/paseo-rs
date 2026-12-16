@@ -92,7 +92,12 @@ async fn validation_precedes_dispatch() {
         assert!(out.is_error, "{name}");
         assert!(out.structured_content.is_null(), "{name}");
     }
-    for url in ["file:///tmp/index.html", "devbox:99999", "dev box:8080"] {
+    for url in [
+        "file:///tmp/index.html",
+        "devbox:99999",
+        "dev box:8080",
+        "https://%zz.example/",
+    ] {
         for (name, args) in [
             ("browser_new_tab", json!({"url":url})),
             ("browser_navigate", json!({"browserId":TAB,"url":url})),
@@ -185,6 +190,8 @@ async fn round_trip(
 #[tokio::test]
 async fn normalizes_http_urls_before_dispatch() {
     for (input, url) in [
+        ("//example.com/path", "http:////example.com/path"),
+        ("HTTPS://Example.com/a b", "HTTPS://Example.com/a b"),
         ("localhost:3000", "http://localhost:3000"),
         ("devbox:8080", "http://devbox:8080"),
         ("[::1]:5173", "http://[::1]:5173"),

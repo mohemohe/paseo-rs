@@ -72,11 +72,11 @@ impl BrowserToolOutput {
 // Preserve the original spelling (including path and case) after validation.
 fn normalize_url(value: &str) -> Option<String> {
     let value = value.trim();
-    let (url, rest) = match value.split_once("://") {
-        Some((scheme, rest))
+    let url = match value.split_once("://") {
+        Some((scheme, _))
             if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") =>
         {
-            (value.to_owned(), rest)
+            value.to_owned()
         }
         Some((scheme, _))
             if scheme.starts_with(|c: char| c.is_ascii_alphabetic())
@@ -86,34 +86,10 @@ fn normalize_url(value: &str) -> Option<String> {
         {
             return None;
         }
-        _ if value.contains(char::is_whitespace) => return None,
-        _ => (format!("http://{value}"), value),
+        _ if value.is_empty() || value.contains(char::is_whitespace) => return None,
+        _ => format!("http://{value}"),
     };
-    let authority = rest.split(['/', '?', '#', '\\']).next()?;
-    let host_port = authority.rsplit('@').next()?;
-    let port = if let Some(ip) = host_port.strip_prefix('[') {
-        let (ip, suffix) = ip.split_once(']')?;
-        ip.parse::<std::net::Ipv6Addr>().ok()?;
-        suffix
-    } else {
-        let end = host_port.find(':').unwrap_or(host_port.len());
-        let (host, port) = host_port.split_at(end);
-        if host.is_empty()
-            || host
-                .chars()
-                .any(|c| c.is_control() || c.is_whitespace() || "<>[]^|".contains(c))
-        {
-            return None;
-        }
-        port
-    };
-    if !port.is_empty() && port != ":" {
-        let digits = port.strip_prefix(':')?;
-        if !digits.bytes().all(|c| c.is_ascii_digit()) {
-            return None;
-        }
-        digits.parse::<u16>().ok()?;
-    }
+    paseo_core::http_url::parse_http_url(&url).ok()?;
     Some(url)
 }
 

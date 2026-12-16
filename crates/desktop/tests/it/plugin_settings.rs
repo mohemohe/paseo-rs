@@ -299,6 +299,10 @@ async fn plugin_notification_reaches_desktop_sink() {
     ))
     .await
     .unwrap();
+    assert_eq!(
+        admin.server_info().features.as_ref().unwrap()["pluginNotifications"],
+        true
+    );
     install_local_plugin(&mut admin, &plugin_path).await;
     wait_for_local_plugin_list(&bridge.events, |p| p.status == PluginStatus::Running);
     bounded(admin.invoke_plugin_rpc_output(
