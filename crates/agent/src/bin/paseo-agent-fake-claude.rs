@@ -982,6 +982,12 @@ fn run() -> Result<(), String> {
                                 } else {
                                     json!(["queued-user-uuid"])
                                 };
+                            } else if mcp.is_some() {
+                                response["response"]["still_queued"] = Value::Array(
+                                    held.iter()
+                                        .filter_map(|prompt| prompt.get("uuid").cloned())
+                                        .collect(),
+                                );
                             }
                             if script == "interrupt-early-result" {
                                 emit_interrupted_result(

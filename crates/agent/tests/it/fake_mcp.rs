@@ -384,6 +384,7 @@ async fn interrupted_call_ignores_late_reply() {
     .await;
     let receipt = host.read("control_response").await;
     assert_eq!(receipt["response"]["request_id"], "stop");
+    assert_eq!(receipt["response"]["response"]["still_queued"], json!([]));
     assert_eq!(
         receipt["response"]["response"]["cancelled"],
         json!(["queued-a", "queued-b"])
@@ -394,5 +395,30 @@ async fn interrupted_call_ignores_late_reply() {
     host.prompt("two", json!("still here")).await;
     host.read("system").await;
     host.continuation("two").await;
+    host.finish().await;
+}
+
+#[tokio::test]
+async fn interrupted_call_reports_and_runs_retained_prompts_in_order() {
+    let (mut host, _, _) = pending("echo").await;
+    host.prompt("queued-a", json!("first")).await;
+    host.prompt("queued-b", json!("second")).await;
+    host.send(
+        json!({"type":"control_request","request_id":"stop","request":{"subtype":"interrupt","cancel_queued":false}}),
+    )
+    .await;
+    let receipt = host.read("control_response").await;
+    assert_eq!(receipt["response"]["request_id"], "stop");
+    assert_eq!(
+        receipt["response"]["response"]["still_queued"],
+        json!(["queued-a", "queued-b"])
+    );
+    let result = host.read("result").await;
+    assert_eq!(result["user_message_uuid"], "one");
+    assert_eq!(result["is_error"], true);
+    for uuid in ["queued-a", "queued-b"] {
+        host.read("system").await;
+        host.continuation(uuid).await;
+    }
     host.finish().await;
 }
