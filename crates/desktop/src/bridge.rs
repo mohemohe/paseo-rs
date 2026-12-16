@@ -3735,8 +3735,7 @@ async fn resolve_endpoint(
         },
         DaemonLaunchOptions {
             desktop_managed: true,
-            listen_override: false,
-            password_env: None,
+            ..Default::default()
         },
         options.daemon_integrations.clone(),
     )

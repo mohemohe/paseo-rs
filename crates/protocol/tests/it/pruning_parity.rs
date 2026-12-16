@@ -77,6 +77,10 @@ fn status_snapshot_skips_preserve_the_passthrough_payload() {
         {"type":"future"}
     ]);
     agent["controls"] = json!([{"type":"future"}]);
+    agent["sessionMetrics"] = json!([
+        {"label":"Cost","value":"1","tone":"future"},
+        {"label":"Time","value":"2","tone":"ok"}
+    ]);
     for status in ["agent_resumed", "agent_created", "future_status"] {
         let frame = json!({"type":"session","message":{"type":"status","payload":{
             "status":status,"agentId":"agt_1","requestId":"r","agent":agent,"extra":42
@@ -90,9 +94,26 @@ fn status_snapshot_skips_preserve_the_passthrough_payload() {
                 paths(&read.skipped),
                 [
                     "message.payload.agent.controls.0",
-                    "message.payload.agent.features.1"
+                    "message.payload.agent.features.1",
+                    "message.payload.agent.sessionMetrics.0"
                 ]
             );
+            use paseo_protocol::{KnownStatusPayload, SessionOutboundMessage, WSOutboundMessage};
+            let WSOutboundMessage::Session {
+                message: SessionOutboundMessage::OtherStatus { payload },
+            } = &read.data
+            else {
+                panic!("expected status")
+            };
+            let snapshot = match payload.known().unwrap().unwrap() {
+                KnownStatusPayload::AgentCreated(created) => created.agent,
+                KnownStatusPayload::AgentResumed(resumed) => resumed.agent,
+                _ => panic!("unexpected typed status"),
+            };
+            let metrics = snapshot.session_metrics.unwrap();
+            assert_eq!(metrics.len(), 1);
+            assert_eq!(metrics[0].label, "Time");
+            assert_eq!(serde_json::to_value(&read.data).unwrap(), frame);
         }
     }
 }

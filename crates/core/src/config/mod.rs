@@ -1,5 +1,5 @@
 mod request_policy;
-pub use request_policy::RequestPolicy;
+pub use request_policy::{RequestPolicy, RequestPolicyEnv};
 mod listen;
 mod model;
 mod normalize;

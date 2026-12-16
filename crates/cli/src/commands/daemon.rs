@@ -3,7 +3,9 @@ use std::time::Duration;
 
 use clap::{Arg, ArgAction, Command};
 use paseo_core::PidLockInfo;
-use paseo_core::config::{resolve_listen_address, resolve_managed_listen_address};
+use paseo_core::config::{
+    RequestPolicyEnv, resolve_listen_address, resolve_managed_listen_address,
+};
 use paseo_core::read_persisted_config;
 use paseo_daemon::{
     DaemonConfig as RuntimeDaemonConfig, DaemonError, DaemonLaunchOptions,
@@ -88,6 +90,25 @@ pub async fn run(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(
     }
 }
 
+fn launch_options(
+    managed: bool,
+    cli_listen: Option<&str>,
+    env: impl Fn(&str) -> Option<String>,
+) -> DaemonLaunchOptions {
+    if managed {
+        return DaemonLaunchOptions::default();
+    }
+    DaemonLaunchOptions {
+        listen_override: cli_listen.is_some() || env("PASEO_LISTEN").is_some(),
+        password_env: env("PASEO_PASSWORD"),
+        request_policy_env: RequestPolicyEnv {
+            hostnames: env("PASEO_HOSTNAMES").or_else(|| env("PASEO_ALLOWED_HOSTS")),
+            cors_origins: env("PASEO_CORS_ORIGINS"),
+        },
+        ..Default::default()
+    }
+}
+
 async fn run_foreground(
     matches: &clap::ArgMatches,
     global: &GlobalOptions,
@@ -106,16 +127,7 @@ async fn run_foreground(
     } else {
         resolve_run_listen(&home, cli_listen, env_var_raw)?
     };
-    let options = DaemonLaunchOptions {
-        listen_override: !managed
-            && (cli_listen.is_some() || env_var_raw("PASEO_LISTEN").is_some()),
-        desktop_managed: false,
-        password_env: if managed {
-            None
-        } else {
-            env_var_raw("PASEO_PASSWORD")
-        },
-    };
+    let options = launch_options(managed, cli_listen, env_var_raw);
     let shutdown = wait_for_shutdown_signal();
     tokio::pin!(shutdown);
     loop {
@@ -389,6 +401,30 @@ mod tests {
     const CONFIG_WITH_LISTEN: &str = r#"{"version":1,"daemon":{"listen":"127.0.0.1:7003"}}"#;
     const CONFIG_WITHOUT_LISTEN: &str = r#"{"version":1,"daemon":{}}"#;
     const ALL_ENV: &[(&str, &str)] = &[("PASEO_LISTEN", "127.0.0.1:7001"), ("PORT", "7002")];
+
+    #[test]
+    fn config_allowlist_overrides_are_deployment_only() {
+        let vars = env(&[
+            ("PASEO_HOSTNAMES", "primary.example"),
+            ("PASEO_ALLOWED_HOSTS", "fallback.example"),
+            ("PASEO_CORS_ORIGINS", "*"),
+        ]);
+        let managed = launch_options(true, None, &vars).request_policy_env;
+        assert!(managed.hostnames.is_none());
+        assert!(managed.cors_origins.is_none());
+        let run = launch_options(false, None, vars).request_policy_env;
+        assert_eq!(run.hostnames.as_deref(), Some("primary.example"));
+        assert_eq!(run.cors_origins.as_deref(), Some("*"));
+        let fallback = launch_options(
+            false,
+            None,
+            env(&[("PASEO_ALLOWED_HOSTS", "fallback.example")]),
+        );
+        assert_eq!(
+            fallback.request_policy_env.hostnames.as_deref(),
+            Some("fallback.example")
+        );
+    }
 
     #[test]
     fn listen_flag_has_highest_precedence() {

@@ -734,3 +734,40 @@ async fn upgrade_accepts_configured_hosts_and_origins() {
     .await;
     shutdown_cleanly(handle).await;
 }
+
+#[tokio::test]
+async fn deployment_allowlists_survive_config_reload() {
+    let home = tempfile::tempdir().unwrap();
+    let options = DaemonLaunchOptions {
+        request_policy_env: paseo_core::config::RequestPolicyEnv {
+            hostnames: Some("daemon.example".into()),
+            cors_origins: Some("https://app.example".into()),
+        },
+        ..Default::default()
+    };
+    let handle = bounded(start_daemon_with_options(daemon_config(&home), options))
+        .await
+        .unwrap();
+    let addr = handle.local_addr();
+    let mut local = connect_with_hello_message(addr, local_hello(&home)).await;
+    check_info(&receive_text(&mut local).await, false, false);
+    let check = |host: &'static str| async move {
+        check_upgrade(
+            tokio::net::TcpStream::connect(addr).await.unwrap(),
+            host,
+            Some("https://app.example"),
+            None,
+        )
+        .await;
+    };
+    check("daemon.example").await;
+    fs::write(
+        home.path().join("config.json"),
+        r#"{"daemon":{"hostnames":["saved.example"]}}"#,
+    )
+    .unwrap();
+    reload(&mut local).await;
+    check("daemon.example").await;
+    check("saved.example").await;
+    shutdown_cleanly(handle).await;
+}

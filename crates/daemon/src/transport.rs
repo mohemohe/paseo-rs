@@ -104,6 +104,7 @@ pub struct DaemonConfig {
 pub struct DaemonLaunchOptions {
     /// Deployment override from the launcher. Ignored for managed launches.
     pub password_env: Option<String>,
+    pub request_policy_env: paseo_core::config::RequestPolicyEnv,
     /// Listen came from --listen or PASEO_LISTEN.
     pub listen_override: bool,
     /// The daemon runs inside the desktop process.
@@ -569,6 +570,9 @@ async fn start_daemon_internal(
     let (main, extras) = listener::parse(&config.listen)?;
     let home = config.paseo_home.clone();
 
+    if options.desktop_managed {
+        options.request_policy_env = Default::default();
+    }
     let password_env = options
         .password_env
         .take()

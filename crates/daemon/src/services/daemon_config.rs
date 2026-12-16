@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use paseo_core::config::{
-    PersistedConfig, RequestPolicy, default_persisted_config, parse_persisted_config_str,
-    read_persisted_config_document, resolve_managed_listen_address,
+    PersistedConfig, RequestPolicy, RequestPolicyEnv, default_persisted_config,
+    parse_persisted_config_str, read_persisted_config_document, resolve_managed_listen_address,
 };
 use paseo_core::write_private_file_atomic;
 use paseo_protocol::{
@@ -40,6 +40,7 @@ pub(crate) struct DaemonConfigStore {
 struct Snapshots {
     policy: tokio::sync::watch::Sender<RequestPolicy>,
     main_tcp: Option<(String, u16)>,
+    request_policy_env: RequestPolicyEnv,
     plugins_enabled: bool,
     startup: PersistedConfig,
     last: Value,
@@ -132,6 +133,7 @@ impl DaemonConfigStore {
         let (sender, policy) = tokio::sync::watch::channel(RequestPolicy::resolve(
             &initial.persisted,
             launch.main_tcp.as_ref().map(|(h, p)| (h.as_str(), *p)),
+            &launch.options.request_policy_env,
         ));
         Self {
             policy,
@@ -139,6 +141,7 @@ impl DaemonConfigStore {
             state: Arc::new(Mutex::new(Snapshots {
                 policy: sender,
                 main_tcp: launch.main_tcp.clone(),
+                request_policy_env: launch.options.request_policy_env.clone(),
                 plugins_enabled: initial.persisted.plugins_enabled.unwrap_or(false),
                 last: json!(initial.persisted),
                 startup: initial.persisted,
@@ -394,6 +397,7 @@ impl Snapshots {
         self.policy.send_replace(RequestPolicy::resolve(
             config,
             self.main_tcp.as_ref().map(|(h, p)| (h.as_str(), *p)),
+            &self.request_policy_env,
         ));
     }
 

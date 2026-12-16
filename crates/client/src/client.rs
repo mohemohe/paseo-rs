@@ -4073,6 +4073,7 @@ mod tests {
         )
         .unwrap();
         snapshot["features"] = json!([{"type":"future"}]);
+        snapshot["sessionMetrics"] = json!([{"label":"Cost","value":"1","tone":"future"}]);
         let (listen, server) = scripted_daemon(OWNED_SERVER_INFO_FRAME, move |request| {
             let (kind, id) = request_message(request);
             let msg = &request["message"];
@@ -4180,10 +4181,11 @@ mod tests {
         let imported = client.import_agent(options).await.unwrap();
         assert_eq!(imported.id, "agt_1");
         assert!(imported.features.unwrap().is_empty());
+        assert!(imported.session_metrics.unwrap().is_empty());
         assert_eq!(
             warnings.lock().unwrap().as_slice(),
             [
-                "paseo: Skipped message elements this client does not recognize (msgType=status, skipped=message.payload.agent.features.0)"
+                "paseo: Skipped message elements this client does not recognize (msgType=status, skipped=message.payload.agent.features.0,message.payload.agent.sessionMetrics.0)"
             ]
         );
         assert!(

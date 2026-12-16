@@ -2938,12 +2938,23 @@ impl<'de> Deserialize<'de> for AgentCreateFailedStatusLiteral {
     }
 }
 
+// Status forwarding retains the raw fields. Apply the same snapshot pruning
+// as the wire reader when a caller asks for a typed status.
+fn deserialize_status_agent<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Box<AgentSnapshot>, D::Error> {
+    let mut agent = Value::deserialize(deserializer)?;
+    prune_agent_snapshot(&mut agent, &WirePath::new(), &mut Vec::new());
+    serde_json::from_value(agent).map_err(serde::de::Error::custom)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentCreatedStatusPayload {
     pub status: AgentCreatedStatusLiteral,
     pub agent_id: String,
     pub request_id: String,
+    #[serde(deserialize_with = "deserialize_status_agent")]
     pub agent: Box<AgentSnapshot>,
 }
 
@@ -2978,6 +2989,7 @@ pub struct AgentResumedStatusPayload<Size = u64> {
         skip_serializing_if = "Option::is_none"
     )]
     pub timeline_size: Option<Size>,
+    #[serde(deserialize_with = "deserialize_status_agent")]
     pub agent: Box<AgentSnapshot>,
 }
 

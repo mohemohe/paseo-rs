@@ -2,6 +2,13 @@ use super::{PersistedConfig, TrueOrStringList};
 use std::net::IpAddr;
 use url::Url;
 
+/// Deployment overrides captured by the launcher. Managed launches use the default.
+#[derive(Clone, Default)]
+pub struct RequestPolicyEnv {
+    pub hostnames: Option<String>,
+    pub cors_origins: Option<String>,
+}
+
 /// Admission settings shared by HTTP and WebSocket listeners.
 pub struct RequestPolicy {
     any_host: bool,
@@ -10,12 +17,14 @@ pub struct RequestPolicy {
 }
 
 impl RequestPolicy {
-    pub fn resolve(config: &PersistedConfig, main_tcp: Option<(&str, u16)>) -> Self {
+    pub fn resolve(
+        config: &PersistedConfig,
+        main_tcp: Option<(&str, u16)>,
+        env: &RequestPolicyEnv,
+    ) -> Self {
         let daemon = config.daemon.as_ref();
         let names = daemon.and_then(|d| d.hostnames.as_ref());
-        let env_hosts = std::env::var("PASEO_HOSTNAMES")
-            .or_else(|_| std::env::var("PASEO_ALLOWED_HOSTS"))
-            .unwrap_or_default();
+        let env_hosts = env.hostnames.as_deref().unwrap_or_default();
         let any_host = matches!(names, Some(TrueOrStringList::Bool(true)))
             || env_hosts.trim().eq_ignore_ascii_case("true");
         let persisted = match names {
@@ -32,7 +41,7 @@ impl RequestPolicy {
             .and_then(|d| d.cors.as_ref())
             .and_then(|c| c.allowed_origins.clone())
             .unwrap_or_default();
-        if let Ok(raw) = std::env::var("PASEO_CORS_ORIGINS") {
+        if let Some(raw) = &env.cors_origins {
             origins.extend(raw.split(',').map(|s| s.trim().to_owned()));
         }
         origins.push("paseo://app".into());
