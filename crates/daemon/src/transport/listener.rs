@@ -86,13 +86,20 @@ impl Listener {
                 Ok(Self::Tcp(listener, addr))
             }
             #[cfg(unix)]
-            Target::Unix(published) => {
+            Target::Unix(mut published) => {
                 use std::os::unix::fs::MetadataExt;
                 let path = match published.strip_prefix("~/") {
                     Some(rest) => std::env::home_dir()
                         .ok_or_else(|| io::Error::other("cannot resolve home directory"))?
                         .join(rest.trim_start_matches('/')),
-                    None => std::path::PathBuf::from(&published),
+                    None => {
+                        let path = std::path::absolute(&published)?;
+                        published = path
+                            .to_str()
+                            .ok_or_else(|| io::Error::other("socket path is not UTF-8"))?
+                            .to_owned();
+                        path
+                    }
                 };
                 if let Err(error) = std::fs::remove_file(&path)
                     && error.kind() != io::ErrorKind::NotFound
@@ -142,9 +149,17 @@ impl Incoming {
         tokens: &file_download::TokenStore,
     ) -> Option<Box<dyn Stream>> {
         match self {
-            Self::Tcp(stream) => Some(Box::new(file_download::route(stream, tokens).await.ok()??)),
+            Self::Tcp(stream) => Some(Box::new(
+                file_download::route(stream.into_split(), tokens)
+                    .await
+                    .ok()??,
+            )),
             #[cfg(unix)]
-            Self::Unix(stream) => Some(Box::new(stream)),
+            Self::Unix(stream) => Some(Box::new(
+                file_download::route(stream.into_split(), tokens)
+                    .await
+                    .ok()??,
+            )),
         }
     }
 }

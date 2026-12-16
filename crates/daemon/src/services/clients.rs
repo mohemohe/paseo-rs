@@ -28,9 +28,22 @@ pub(crate) struct Identity {
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
-struct Key {
+pub(crate) struct Key {
     local_credential: bool,
     client_id: String,
+}
+
+impl Key {
+    pub(crate) fn new(method: AuthMethod, client_id: &str) -> Self {
+        Self {
+            local_credential: method == AuthMethod::LocalCredential,
+            client_id: client_id.to_owned(),
+        }
+    }
+
+    pub(super) fn is_local(&self) -> bool {
+        self.local_credential
+    }
 }
 
 struct Session {
@@ -114,10 +127,7 @@ impl Registry {
         mut identity: Identity,
     ) -> Attachment {
         let method = ctx.auth_method();
-        let key = Key {
-            local_credential: method == AuthMethod::LocalCredential,
-            client_id: identity.client_id.clone(),
-        };
+        let key = Key::new(method, &identity.client_id);
         let id = ctx.connection_id();
         let mut sessions = self.sessions.lock().expect("client registry");
         let previous = sessions

@@ -3,11 +3,12 @@ use std::{fs, time::Duration};
 use futures_util::StreamExt;
 use paseo_core::auth::{bcrypt_hash, bcrypt_verify, read_local_credential};
 use paseo_daemon::{DaemonLaunchOptions, start_daemon, start_daemon_with_options};
+use paseo_protocol::frame_transport::inflate_raw;
 use paseo_protocol::{SessionOutboundMessage, WSOutboundMessage, decode_ws_outbound};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::time::timeout;
-use tokio_tungstenite::connect_async;
+use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 use super::transport::{
     ClientWebSocket, bounded, client_request, connect_with_hello, connect_with_hello_message,
@@ -69,7 +70,7 @@ fn check_info(text: &str, configured: bool, managed: bool) {
 async fn unix_socket_replaces_stale_file_and_is_removed_on_shutdown() {
     use futures_util::SinkExt;
     use tokio::net::UnixStream;
-    use tokio_tungstenite::{client_async, tungstenite::Message};
+    use tokio_tungstenite::client_async;
 
     let home = tempfile::tempdir_in("/tmp").unwrap();
     let socket = home.path().join("p.sock");
@@ -94,6 +95,16 @@ async fn unix_socket_replaces_stale_file_and_is_removed_on_shutdown() {
     assert!(!socket.exists());
 }
 
+async fn extra_listeners(client: &mut ClientWebSocket) -> Value {
+    let status = request(
+        client,
+        json!({"type":"daemon.get_status.request","requestId":"extras","includeProviders":false}),
+        "daemon.get_status.response",
+    )
+    .await;
+    status["extraListeners"].clone()
+}
+
 #[tokio::test]
 async fn wildcard_main_and_deduplicated_extra_answer_after_bind_retry() {
     let home = tempfile::tempdir().unwrap();
@@ -106,11 +117,15 @@ async fn wildcard_main_and_deduplicated_extra_answer_after_bind_retry() {
     assert!(handle.local_addr().ip().is_unspecified());
     assert_eq!(handle.listen_address(), handle.local_addr().to_string());
     assert!(handle.extra_local_addrs().is_empty());
-    drop(held);
     let mut main = handle.local_addr();
     main.set_ip(std::net::Ipv4Addr::LOCALHOST.into());
     let mut first = connect_with_hello(main).await;
     check_info(&receive_text(&mut first).await, false, false);
+    assert_eq!(
+        extra_listeners(&mut first).await,
+        json!([{"address":extra,"state":"waiting"}])
+    );
+    drop(held);
     timeout(Duration::from_secs(8), async {
         while handle.extra_local_addrs().is_empty() {
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -119,6 +134,10 @@ async fn wildcard_main_and_deduplicated_extra_answer_after_bind_retry() {
     .await
     .unwrap();
     assert_eq!(handle.extra_local_addrs(), vec![extra]);
+    assert_eq!(
+        extra_listeners(&mut first).await,
+        json!([{"address":extra,"state":"listening"}])
+    );
     let mut second = connect_with_hello(extra).await;
     check_info(&receive_text(&mut second).await, false, false);
     shutdown_cleanly(handle).await;
@@ -223,6 +242,70 @@ async fn set_password(
     .expect("password RPC timed out")
 }
 
+async fn request(client: &mut ClientWebSocket, message: Value, expected: &str) -> Value {
+    send_json(client, json!({"type":"session","message":message})).await;
+    bounded(async {
+        loop {
+            let frame: Value = serde_json::from_str(&receive_text(client).await).unwrap();
+            let reply = &frame["message"];
+            if reply["payload"]["requestId"] == message["requestId"] {
+                assert_eq!(reply["type"], expected, "{reply}");
+                return reply["payload"].clone();
+            }
+        }
+    })
+    .await
+}
+
+async fn reload(client: &mut ClientWebSocket) {
+    request(
+        client,
+        json!({"type":"daemon.config.reload.request","requestId":"reload"}),
+        "daemon.config.reload.response",
+    )
+    .await;
+}
+
+async fn assert_alive(client: &mut ClientWebSocket) {
+    request(client, json!({"type":"ping","requestId":"alive"}), "pong").await;
+}
+
+#[tokio::test]
+async fn reload_revokes_sessions_only_when_the_saved_hash_changes() {
+    let home = protected_home();
+    let handle = start_test_daemon(&home).await;
+    let addr = handle.local_addr();
+    let mut local = connect_with_hello_message(addr, local_hello(&home)).await;
+    check_info(&receive_text(&mut local).await, true, false);
+    let mut remote = connect_with_hello_message(addr, password_hello("remote", PASSWORD)).await;
+    check_info(&receive_text(&mut remote).await, true, false);
+    reload(&mut local).await;
+    assert_alive(&mut remote).await;
+
+    let mut config = persisted(&home);
+    config["daemon"]["auth"]["password"] = json!(bcrypt_hash("replacement", 4).unwrap());
+    fs::write(home.path().join("config.json"), config.to_string()).unwrap();
+    reload(&mut local).await;
+    assert_eq!(
+        receive_close(&mut remote).await,
+        (4401, "Incorrect password".into())
+    );
+    let mut old = connect_with_hello_message(addr, password_hello("old", PASSWORD)).await;
+    assert_eq!(
+        receive_close(&mut old).await,
+        (4401, "Incorrect password".into())
+    );
+    let mut new = connect_with_hello_message(addr, password_hello("new", "replacement")).await;
+    check_info(&receive_text(&mut new).await, true, false);
+
+    fs::write(home.path().join("config.json"), "{}").unwrap();
+    reload(&mut local).await;
+    assert_alive(&mut new).await;
+    let mut fresh = connect_with_hello(addr).await;
+    check_info(&receive_text(&mut fresh).await, false, false);
+    shutdown_cleanly(handle).await;
+}
+
 #[tokio::test]
 async fn environment_password_overrides_config_and_cannot_be_changed() {
     let home = protected_home();
@@ -237,6 +320,10 @@ async fn environment_password_overrides_config_and_cannot_be_changed() {
     .await
     .unwrap()
     .unwrap();
+    let mut local = connect_with_hello_message(handle.local_addr(), local_hello(&home)).await;
+    check_info(&receive_text(&mut local).await, true, true);
+    fs::write(home.path().join("config.json"), "{}").unwrap();
+    reload(&mut local).await;
     let mut client =
         connect_with_hello_message(handle.local_addr(), password_hello("env", "override")).await;
     let frame = timeout(HASH_TIMEOUT, client.next())
@@ -258,6 +345,21 @@ fn persisted(home: &TempDir) -> Value {
     serde_json::from_slice(&fs::read(home.path().join("config.json")).unwrap()).unwrap()
 }
 
+async fn check_info_update(client: &mut ClientWebSocket, subscription: &Value, configured: bool) {
+    // Only the initial handshake is plain text. The update is large enough for deflate.
+    let Message::Binary(frame) = bounded(client.next()).await.unwrap().unwrap() else {
+        panic!("expected a negotiated binary server_info update");
+    };
+    assert_eq!(&frame[..4], &[0x31, 1, 0, 7]);
+    let text = String::from_utf8(inflate_raw(&frame[4..], 64 * 1024).unwrap()).unwrap();
+    check_info(&text, configured, false);
+    let update: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        &update["message"]["payload"]["subscriptionId"],
+        subscription
+    );
+}
+
 #[tokio::test]
 async fn setting_and_removing_password_preserves_local_session() {
     let home = tempfile::tempdir().unwrap();
@@ -265,6 +367,24 @@ async fn setting_and_removing_password_preserves_local_session() {
     let addr = handle.local_addr();
     let mut local = connect_with_hello_message(addr, local_hello(&home)).await;
     check_info(&receive_text(&mut local).await, false, false);
+    let mut watcher_hello = local_hello(&home);
+    watcher_hello["clientId"] = json!("watcher");
+    watcher_hello["capabilities"] = json!({
+        "owned_subscriptions":true, "binary_chunking_v1":true, "frame_codecs":["deflate-raw"]
+    });
+    let mut watcher = connect_with_hello_message(addr, watcher_hello).await;
+    check_info(&receive_text(&mut watcher).await, false, false);
+    let sub = request(
+        &mut watcher,
+        json!({
+            "type":"session.events.set_subscription.request",
+            "requestId":"watch",
+            "events":["status.server_info"]
+        }),
+        "session.events.set_subscription.response",
+    )
+    .await;
+    assert!(sub["subscriptionId"].is_string());
     let mut other = connect_with_hello(addr).await;
     check_info(&receive_text(&mut other).await, false, false);
     let mut owner = connect_with_hello_message(addr, password_hello("owner", "unused")).await;
@@ -277,6 +397,7 @@ async fn setting_and_removing_password_preserves_local_session() {
         receive_close(&mut other).await,
         (4401, "Password required".into())
     );
+    check_info_update(&mut watcher, &sub["subscriptionId"], true).await;
     let config = persisted(&home);
     let hash = config["daemon"]["auth"]["password"].as_str().unwrap();
     assert_eq!(hash.split('$').nth(2), Some("12"));
@@ -290,6 +411,7 @@ async fn setting_and_removing_password_preserves_local_session() {
         set_password(&mut local, None, None).await,
         json!({"requestId":"change","passwordConfigured":false,"disconnectedSessionCount":0})
     );
+    check_info_update(&mut watcher, &sub["subscriptionId"], false).await;
     assert!(persisted(&home).pointer("/daemon/auth/password").is_none());
     let mut fresh = connect_with_hello(addr).await;
     check_info(&receive_text(&mut fresh).await, false, false);
@@ -328,6 +450,10 @@ async fn change_validates_current_password_and_evicts_password_session() {
         assert_eq!(error["code"], code);
         assert_eq!(error["error"], message);
     }
+    let mut sibling = connect_with_hello_message(addr, password_hello("owner", PASSWORD)).await;
+    check_info(&receive_text(&mut sibling).await, true, false);
+    let mut second = connect_with_hello_message(addr, password_hello("other", PASSWORD)).await;
+    check_info(&receive_text(&mut second).await, true, false);
     let mut other = connect_with_hello_message(addr, password_hello("other", PASSWORD)).await;
     check_info(&receive_text(&mut other).await, true, false);
     let request =
@@ -339,7 +465,9 @@ async fn change_validates_current_password_and_evicts_password_session() {
         set_password(&mut owner, Some("new"), Some(PASSWORD)).await,
         json!({"requestId":"change","passwordConfigured":true,"disconnectedSessionCount":2})
     );
-    for client in [&mut other, &mut bearer] {
+    assert_alive(&mut owner).await;
+    assert_alive(&mut sibling).await;
+    for client in [&mut other, &mut second, &mut bearer] {
         assert_eq!(
             receive_close(client).await,
             (4401, "Incorrect password".into())

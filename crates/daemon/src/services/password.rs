@@ -1,6 +1,6 @@
 //! Password admission and live mutations share a registry so a connection
 //! cannot finish authenticating against a hash that was just replaced.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -12,6 +12,7 @@ use tokio::sync::oneshot;
 use tokio::task::spawn_blocking;
 
 use super::DaemonServices;
+use super::clients::Key;
 use crate::router::SessionContext;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,7 +24,7 @@ pub(crate) enum AuthMethod {
 }
 
 struct Connection {
-    method: AuthMethod,
+    session: Key,
     evict: oneshot::Sender<&'static str>,
 }
 
@@ -35,7 +36,7 @@ struct State {
 pub(crate) struct PasswordStore {
     managed_by_env: bool,
     state: Mutex<State>,
-    mutations: Arc<tokio::sync::Mutex<()>>,
+    pub(super) mutations: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl PasswordStore {
@@ -88,18 +89,15 @@ impl PasswordStore {
     pub(crate) fn register(
         &self,
         id: u64,
-        method: AuthMethod,
+        session: Key,
         verified_hash: Option<&str>,
         evict: oneshot::Sender<&'static str>,
     ) -> bool {
         let mut state = self.state.lock().expect("password state poisoned");
-        if method != AuthMethod::LocalCredential
-            && state.hash.is_some()
-            && state.hash.as_deref() != verified_hash
-        {
+        if !session.is_local() && state.hash.is_some() && state.hash.as_deref() != verified_hash {
             return false;
         }
-        state.connections.insert(id, Connection { method, evict });
+        state.connections.insert(id, Connection { session, evict });
         true
     }
 
@@ -111,8 +109,19 @@ impl PasswordStore {
             .remove(&id);
     }
 
-    fn install(&self, hash: Option<String>, requester: u64) -> u64 {
+    pub(super) fn is_registered(&self, id: u64) -> bool {
+        self.state
+            .lock()
+            .expect("password state poisoned")
+            .connections
+            .contains_key(&id)
+    }
+
+    pub(super) fn install(&self, hash: Option<String>, requester: Option<u64>) -> Option<u64> {
         let mut state = self.state.lock().expect("password state poisoned");
+        if state.hash == hash {
+            return None;
+        }
         let reason = if state.hash.is_some() {
             "Incorrect password"
         } else {
@@ -120,15 +129,21 @@ impl PasswordStore {
         };
         state.hash = hash;
         if state.hash.is_none() {
-            return 0;
+            return Some(0);
         }
-        state
+        let exempt = requester
+            .and_then(|id| state.connections.get(&id))
+            .map(|c| c.session.clone());
+        let mut evicted = HashSet::new();
+        for (_, connection) in state
             .connections
-            .extract_if(|id, connection| {
-                *id != requester && connection.method != AuthMethod::LocalCredential
-            })
-            .map(|(_, connection)| u64::from(connection.evict.send(reason).is_ok()))
-            .sum()
+            .extract_if(|_, c| !c.session.is_local() && Some(&c.session) != exempt.as_ref())
+        {
+            if connection.evict.send(reason).is_ok() {
+                evicted.insert(connection.session);
+            }
+        }
+        Some(evicted.len() as u64)
     }
 }
 
@@ -201,7 +216,9 @@ async fn change(
     spawn_blocking(move || {
         let _guards = (mutation, gate);
         config.persist_password(hash.as_deref()).map_err(Internal)?;
-        Ok(store.install(hash, requester))
+        Ok(config
+            .install_password(hash, Some(requester))
+            .unwrap_or_default())
     })
     .await
     .map_err(|e| Internal(e.to_string()))?

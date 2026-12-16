@@ -67,3 +67,20 @@ pub use target::{
 #[cfg(test)]
 #[path = "../../../tests/support/paths.rs"]
 mod test_paths;
+
+/// Match the daemon's trimming of PASEO_PASSWORD. URI passwords are independent.
+pub fn normalize_env_password(value: Option<String>) -> Option<String> {
+    let password = value.as_deref()?.trim();
+    (!password.is_empty()).then(|| password.to_owned())
+}
+
+#[test]
+fn client_env_password_matches_daemon_trimming() {
+    for value in [None, Some(String::new()), Some(" \t\n".into())] {
+        assert_eq!(normalize_env_password(value), None);
+    }
+    assert_eq!(
+        normalize_env_password(Some("  two words\n".into())).as_deref(),
+        Some("two words")
+    );
+}

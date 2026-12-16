@@ -68,7 +68,14 @@ impl SharedRegistries {
 
 pub(crate) mod password;
 
+/// Extra listeners retry until the first successful bind, then serve until shutdown.
+pub(crate) struct ExtraListener {
+    pub(crate) address: String,
+    pub(crate) bound: std::sync::OnceLock<std::net::SocketAddr>,
+}
+
 pub(crate) struct LaunchState {
+    pub(crate) extra_listeners: Vec<Arc<ExtraListener>>,
     pub(crate) password: Arc<password::PasswordStore>,
     pub(crate) local_credential: String,
     pub(crate) options: crate::DaemonLaunchOptions,
@@ -113,6 +120,9 @@ impl DaemonServices {
     }
     pub(crate) fn bound_listen(&self) -> &str {
         &self.listen
+    }
+    pub(crate) fn extra_listeners(&self) -> &[Arc<ExtraListener>] {
+        &self.launch.extra_listeners
     }
     pub(crate) fn started_at(&self) -> &str {
         &self.launch.started_at
@@ -167,6 +177,7 @@ impl DaemonServices {
             paseo_home.clone(),
             config_gate.clone(),
             events.clone(),
+            &launch,
         );
         Self {
             password: Arc::clone(&launch.password),

@@ -1600,9 +1600,7 @@ fn desktop_identity() -> ClientIdentity {
         env!("CARGO_PKG_VERSION"),
         "desktop-client-id",
     );
-    identity.password = std::env::var("PASEO_PASSWORD")
-        .ok()
-        .filter(|value| !value.is_empty());
+    identity.password = paseo_client::normalize_env_password(std::env::var("PASEO_PASSWORD").ok());
     identity.timeline_rewind_operations = true;
     identity
 }

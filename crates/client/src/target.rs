@@ -395,7 +395,7 @@ fn parse_endpoint_with_home(
     if input.starts_with("wss://") {
         return Err(unsupported_tls());
     }
-    if input.contains(['#', '\0', '\r', '\n']) {
+    if input.contains(['\0', '\r', '\n']) {
         return Err(invalid_endpoint());
     }
     if input.starts_with('/') || input.starts_with("~/") || input.starts_with("unix://") {
@@ -413,6 +413,9 @@ fn parse_endpoint_with_home(
             password: None,
             local: true,
         });
+    }
+    if input.contains('#') {
+        return Err(invalid_endpoint());
     }
     let (scheme, rest) = input.split_once("://").unwrap_or(("", input));
     if !matches!(scheme, "" | "tcp" | "ws" | "ssh") || input.starts_with("://") {
@@ -656,9 +659,9 @@ mod tests {
     fn credentials_are_decoded_and_redacted() {
         for base in ["tcp://host:42", "ws://host/custom", "ssh://deploy@host"] {
             let endpoint =
-                parse_daemon_endpoint(&format!("{base}?pass%77ord=secret+%2B%26%3D%C3%A9"))
+                parse_daemon_endpoint(&format!("{base}?pass%77ord=+secret+%2B%26%3D%C3%A9%0A"))
                     .unwrap();
-            assert_eq!(endpoint.password.as_deref(), Some("secret +&=é"));
+            assert_eq!(endpoint.password.as_deref(), Some(" secret +&=é\n"));
             assert!(!format!("{endpoint:?}").contains("secret"));
             assert!(!format!("{:?}", endpoint.transport).contains("secret"));
         }
@@ -810,6 +813,30 @@ mod tests {
             &parse_daemon_endpoint("ssh://localhost").unwrap(),
             "6767"
         ));
+    }
+
+    #[test]
+    fn unix_paths_preserve_fragment_and_query_characters() {
+        let listen = "/tmp/paseo#dev.sock";
+        let target = normalize_host_target(listen).unwrap();
+        let endpoint = parse_daemon_endpoint(&target).unwrap();
+        assert!(endpoint_matches_published_listen(&endpoint, listen));
+        assert!(!endpoint_matches_published_listen(&endpoint, "/tmp/paseo"));
+
+        for input in [
+            "/tmp/p#dev?password=x",
+            "~/p#dev?password=x",
+            "unix:///tmp/p#dev?password=x",
+        ] {
+            let endpoint = parse_endpoint_with_home(input, || "/tmp".into()).unwrap();
+            assert_eq!(endpoint.password, None);
+            assert_eq!(
+                endpoint.transport,
+                DaemonTransport::Unix {
+                    socket_path: "/tmp/p#dev?password=x".into()
+                }
+            );
+        }
     }
 
     #[test]

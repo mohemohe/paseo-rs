@@ -32,6 +32,8 @@ pub(crate) struct DaemonConfigStore {
     state: Arc<Mutex<Snapshots>>,
     config_gate: Arc<RwLock<()>>,
     events: Arc<EventSources>,
+    password: Arc<super::password::PasswordStore>,
+    server_info: Arc<paseo_protocol::ServerInfoStatusPayload>,
 }
 
 struct Snapshots {
@@ -119,6 +121,7 @@ impl DaemonConfigStore {
         home: PathBuf,
         config_gate: Arc<RwLock<()>>,
         events: Arc<EventSources>,
+        launch: &super::LaunchState,
     ) -> Self {
         // Startup already runs on the blocking pool. As with the plugin service,
         // an unreadable config must not prevent fixing it and retrying via RPC.
@@ -133,6 +136,8 @@ impl DaemonConfigStore {
             })),
             config_gate,
             events,
+            password: launch.password.clone(),
+            server_info: launch.server_info.clone(),
         }
     }
 
@@ -181,6 +186,8 @@ impl DaemonConfigStore {
         listen_override: bool,
         plugin: &PluginService,
     ) {
+        // Match password.set lock order so a slow hash cannot overwrite a reload.
+        let _mutation = self.password.mutations.lock().await;
         self.handle(ctx, id, Operation::Reload { listen_override }, Some(plugin))
             .await;
     }
@@ -206,10 +213,12 @@ impl DaemonConfigStore {
         };
         let mut state = self.state.clone().lock_owned().await;
         let home = self.home.clone();
+        let config_store = self.clone();
         let request_id = id.clone();
         let result = tokio::task::spawn_blocking(move || {
             let doc = Document::read(&home)?;
             let mut toggle = false;
+            let mut password_changed = false;
             let (response, changed) = match op {
                 Operation::Get => (
                     Response::GetDaemonConfigResponse {
@@ -250,7 +259,22 @@ impl DaemonConfigStore {
                     toggle =
                         state.plugins_enabled != doc.persisted.plugins_enabled.unwrap_or(false);
                     let changed = state.view != doc.view;
-                    let payload = state.reload(request_id, doc, listen_override);
+                    if !config_store.password.managed_by_env() {
+                        let hash = doc
+                            .persisted
+                            .daemon
+                            .as_ref()
+                            .and_then(|daemon| daemon.auth.as_ref())
+                            .and_then(|auth| auth.password.clone());
+                        password_changed = config_store.install_password(hash, None).is_some();
+                    }
+                    let payload = state.reload(
+                        request_id,
+                        doc,
+                        listen_override,
+                        password_changed,
+                        config_store.password.managed_by_env(),
+                    );
                     (
                         Response::DaemonConfigReloadResponse {
                             payload: Box::new(payload),
@@ -284,6 +308,44 @@ impl DaemonConfigStore {
                     .await;
             }
             Err(error) => ctx.send_handler_error(id, kind, &error).await,
+        }
+    }
+
+    // Called on the blocking pool under the config gate. Revocation can cancel
+    // the reload request itself, so finish publication on this worker too.
+    pub(super) fn install_password(
+        &self,
+        hash: Option<String>,
+        requester: Option<u64>,
+    ) -> Option<u64> {
+        let count = self.password.install(hash, requester)?;
+        tokio::runtime::Handle::current().block_on(self.broadcast_server_info());
+        Some(count)
+    }
+
+    async fn broadcast_server_info(&self) {
+        let configured = self.password.configured();
+        for (ctx, tags) in self
+            .events
+            .recipients(SessionEventSubscription::StatusServerInfo)
+        {
+            if !self.password.is_registered(ctx.connection_id()) {
+                continue;
+            }
+            for tag in tags {
+                let mut payload = self.server_info.as_ref().clone();
+                payload.password_configured = Some(configured);
+                payload.permissions = ctx.effective_permissions();
+                if let Some(tag) = tag {
+                    payload
+                        .extra
+                        .insert("subscriptionId".into(), Value::String(tag));
+                }
+                ctx.send_session(Response::Status {
+                    payload: Box::new(payload),
+                })
+                .await;
+            }
         }
     }
 
@@ -346,6 +408,8 @@ impl Snapshots {
         request_id: String,
         doc: Document,
         listen_override: bool,
+        password_changed: bool,
+        password_override: bool,
     ) -> DaemonConfigReloadResponsePayload {
         let mut applied = BTreeSet::new();
         let mut restart = BTreeSet::new();
@@ -355,9 +419,14 @@ impl Snapshots {
         if self.plugins_enabled != doc.persisted.plugins_enabled.unwrap_or(false) {
             applied.insert("pluginsEnabled".to_owned());
         }
+        if password_changed {
+            applied.insert("daemon.auth.password".to_owned());
+        }
         diff(&self.last, &persisted, "", &mut paths);
         for path in paths {
-            if path == "daemon.listen" && listen_override {
+            if (path == "daemon.listen" && listen_override)
+                || (path == "daemon.auth.password" && password_override)
+            {
                 controlled.push(path);
             } else if let Some(owner) = live_owner(&path) {
                 if path == "daemon.usage.enabled"
@@ -378,7 +447,7 @@ impl Snapshots {
         for path in pending {
             if matches!(
                 path.as_str(),
-                "$schema" | "version" | "daemon.listen" | "pluginsEnabled"
+                "$schema" | "version" | "daemon.listen" | "daemon.auth.password" | "pluginsEnabled"
             ) || live_owner(&path).is_some()
             {
                 continue;

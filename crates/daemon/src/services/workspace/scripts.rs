@@ -388,6 +388,7 @@ impl WorkspaceService {
         cmd.args(["-c", &c.command])
             .current_dir(&w.cwd)
             .env_remove("BASH_ENV")
+            .env_remove("PASEO_PASSWORD")
             .env("PASEO_SOURCE_CHECKOUT_PATH", source)
             .env("PASEO_ROOT_PATH", source)
             .env("PASEO_WORKTREE_PATH", root)

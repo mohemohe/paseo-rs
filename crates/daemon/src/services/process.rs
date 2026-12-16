@@ -42,6 +42,8 @@ pub(crate) fn run_bounded<S: AsRef<OsStr>>(
     for (key, value) in envs {
         command.env(key, value);
     }
+    // This runner also launches Claude for one-shot commit messages.
+    command.env_remove("PASEO_PASSWORD");
     let output = run_bounded_capturing_output(&mut command, stdin, timeout).map_err(|error| {
         if error.kind() == io::ErrorKind::TimedOut {
             io::Error::new(

@@ -595,6 +595,10 @@ impl SessionContext {
             .collect()
     }
 
+    pub(crate) fn effective_permissions(&self) -> Option<Vec<DaemonPermission>> {
+        self.effective_permissions.get().cloned()
+    }
+
     pub(crate) fn set_effective_permissions(&self, permissions: Vec<DaemonPermission>) {
         let _ = self.effective_permissions.set(permissions);
     }
@@ -2401,7 +2405,10 @@ fn request_handler(
                     listen: RequiredNullable(Some(services.bound_listen().to_string())),
                     providers,
                     tailscale: None,
-                    extra_listeners: None,
+                    extra_listeners: Some(services.extra_listeners().iter().map(|extra| {
+                        let state = if extra.bound.get().is_some() { "listening" } else { "waiting" };
+                        serde_json::json!({"address": extra.address, "state": state})
+                    }).collect()),
                     terminal_cleanup_unconfirmed: None,
                     terminals_unavailable: None,
                     password_configured: Some(services.password.configured().into()),

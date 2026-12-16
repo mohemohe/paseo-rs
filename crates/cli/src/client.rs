@@ -131,7 +131,7 @@ pub fn cli_identity() -> paseo_client::ClientIdentity {
         "cli-client-id",
     );
     identity.password =
-        crate::home::env_var_raw("PASEO_PASSWORD").filter(|value| !value.is_empty());
+        paseo_client::normalize_env_password(crate::home::env_var_raw("PASEO_PASSWORD"));
     identity
 }
 

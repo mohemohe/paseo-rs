@@ -35,11 +35,11 @@ use crate::router::{
     DeliveryCapabilities, OUTBOUND_QUEUE_CAPACITY, OutboundFrame, OutboundSender, SessionContext,
     outbound_channel,
 };
-use crate::services::DaemonServices;
 use crate::services::file_download;
 use crate::services::password::{AuthMethod, PasswordStore};
 use crate::services::provider_installation::ProviderInstallationService;
 use crate::services::upload::ConnectionUploads;
+use crate::services::{DaemonServices, ExtraListener};
 use paseo_protocol::HelloAuth;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{self, Instant};
@@ -225,7 +225,6 @@ pub struct DaemonHandle {
     shutdown_request: watch::Sender<bool>,
     local_addr: Option<SocketAddr>,
     restart_listen: String,
-    extra_addrs: watch::Receiver<Vec<SocketAddr>>,
     runtime: Arc<DaemonRuntime>,
 }
 
@@ -274,7 +273,12 @@ impl DaemonHandle {
     }
 
     pub fn extra_local_addrs(&self) -> Vec<SocketAddr> {
-        self.extra_addrs.borrow().clone()
+        self.runtime
+            .services
+            .extra_listeners()
+            .iter()
+            .filter_map(|extra| extra.bound.get().copied())
+            .collect()
     }
 
     /// Wait until a shutdown acknowledgement has been flushed to a client.
@@ -611,6 +615,15 @@ async fn start_daemon_internal(
     info.password_managed_by_env = Some(password.managed_by_env());
     let server_info = Arc::new(info);
     let launch = crate::services::LaunchState {
+        extra_listeners: extras
+            .into_iter()
+            .map(|address| {
+                Arc::new(ExtraListener {
+                    address,
+                    bound: Default::default(),
+                })
+            })
+            .collect(),
         password,
         local_credential: std::mem::take(&mut acquisition.local_credential),
         options,
@@ -664,11 +677,10 @@ async fn start_daemon_internal(
     }
     let update_home = home.clone();
     let update_listen = services.bound_listen().to_owned();
-    let (addresses, extra_addrs) = watch::channel(Vec::new());
     let mut initial = Vec::new();
-    for extra in extras {
-        let bound = bind_extra(&extra, &addresses).await;
-        initial.push((extra, bound));
+    for extra in services.extra_listeners() {
+        let bound = bind_extra(extra).await;
+        initial.push((Arc::clone(extra), bound));
     }
     let update_server_id = acquisition.server_id.clone();
     let update_result = tokio::task::spawn_blocking(move || {
@@ -740,7 +752,6 @@ async fn start_daemon_internal(
     tasks.accept_tasks.spawn(accept(listener));
     for (extra, bound) in initial {
         let accept = accept.clone();
-        let addresses = addresses.clone();
         tasks.accept_tasks.spawn(async move {
             let mut listener = bound;
             loop {
@@ -748,7 +759,7 @@ async fn start_daemon_internal(
                     return accept(listener).await;
                 }
                 time::sleep(Duration::from_millis(2000)).await;
-                listener = bind_extra(&extra, &addresses).await;
+                listener = bind_extra(&extra).await;
             }
         });
     }
@@ -771,7 +782,6 @@ async fn start_daemon_internal(
         shutdown_request,
         local_addr,
         restart_listen,
-        extra_addrs,
         runtime,
     })
 }
@@ -816,17 +826,19 @@ fn map_pid_lock_error(error: PidLockError) -> DaemonError {
     }
 }
 
-async fn bind_extra(extra: &str, addresses: &watch::Sender<Vec<SocketAddr>>) -> Option<Listener> {
-    let (target, _) = listener::parse(extra).expect("split_listen validated the extra TCP target");
+async fn bind_extra(extra: &ExtraListener) -> Option<Listener> {
+    let (target, _) =
+        listener::parse(&extra.address).expect("split_listen validated the extra TCP target");
     match Listener::bind(target).await {
         Ok(listener) => {
             let addr = listener.address().1.expect("extras are TCP");
-            addresses.send_modify(|addrs| addrs.push(addr));
+            extra.bound.set(addr).expect("extra listener bound twice");
             Some(listener)
         }
         Err(error) => {
             eprintln!(
-                "Warning: failed to bind extra daemon listener {extra}: {error}, retrying in 2s"
+                "Warning: failed to bind extra daemon listener {}: {error}, retrying in 2s",
+                extra.address
             );
             None
         }
@@ -1778,7 +1790,7 @@ async fn handle_text_message(
             let Some((method, _)) = admission.filter(|(method, hash)| {
                 services.password.register(
                     ctx.connection_id(),
-                    *method,
+                    crate::services::clients::Key::new(*method, client_id.as_str()),
                     hash.as_deref(),
                     connection
                         .evict

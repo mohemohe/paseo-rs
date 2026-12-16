@@ -13,10 +13,7 @@ use std::{
     sync::Mutex,
     time::{Duration, Instant},
 };
-use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::TcpStream,
-};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use uuid::Uuid;
 
 struct Download {
@@ -120,35 +117,38 @@ pub(crate) async fn token(
     .await;
 }
 
-// Leave every other request untouched for tungstenite, including fragmented handshakes.
-pub(crate) async fn route(
-    mut stream: TcpStream,
+// Read only enough to classify the route, then replay the bytes for either
+// parser. Unlike TCP peek, this also works on fragmented Unix socket requests.
+pub(crate) async fn route<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    (mut reader, mut writer): (R, W),
     tokens: &TokenStore,
-) -> io::Result<Option<TcpStream>> {
+) -> io::Result<Option<impl AsyncRead + AsyncWrite + Unpin + use<R, W>>> {
     const PREFIX: &[u8] = b"GET /api/files/download";
     let mut buf = [0; PREFIX.len() + 1];
-    let mut n = stream.peek(&mut buf).await?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while n > 0 && PREFIX.starts_with(&buf[..n]) {
-        // peek remains readable while waiting for the rest of the prefix.
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        if tokio::time::Instant::now() >= deadline {
+    let mut n = 0;
+    while PREFIX.starts_with(&buf[..n]) {
+        let count = tokio::time::timeout_at(deadline, reader.read(&mut buf[n..])).await??;
+        if count == 0 {
             return Ok(None);
         }
-        n = stream.peek(&mut buf).await?;
+        n += count;
     }
-    if n != buf.len() || !buf.starts_with(PREFIX) || !matches!(buf[PREFIX.len()], b'?' | b' ') {
-        return Ok(Some(stream));
+    let download =
+        n == buf.len() && buf.starts_with(PREFIX) && matches!(buf[PREFIX.len()], b'?' | b' ');
+    let reader = io::Cursor::new(buf).take(n as u64).chain(reader);
+    if !download {
+        return Ok(Some(tokio::io::join(reader, writer)));
     }
-    let Some(token) = tokio::time::timeout_at(deadline, read_token(&mut stream)).await?? else {
-        reject(&mut stream, "400 Bad Request", "Missing download token").await?;
+    let Some(token) = tokio::time::timeout_at(deadline, read_token(reader)).await?? else {
+        reject(&mut writer, "400 Bad Request", "Missing download token").await?;
         return Ok(None);
     };
-    serve(stream, tokens, &token).await?;
+    serve(writer, tokens, &token).await?;
     Ok(None)
 }
 
-async fn read_token(stream: &mut TcpStream) -> io::Result<Option<String>> {
+async fn read_token(stream: impl AsyncRead + Unpin) -> io::Result<Option<String>> {
     let mut reader = BufReader::new(stream.take(16384));
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
@@ -212,7 +212,11 @@ fn disposition(name: &str) -> String {
     value
 }
 
-async fn reject(stream: &mut TcpStream, status: &str, message: &str) -> io::Result<()> {
+async fn reject(
+    stream: &mut (impl AsyncWrite + Unpin),
+    status: &str,
+    message: &str,
+) -> io::Result<()> {
     let body = serde_json::json!({"error":message}).to_string();
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -221,7 +225,11 @@ async fn reject(stream: &mut TcpStream, status: &str, message: &str) -> io::Resu
     stream.write_all(response.as_bytes()).await
 }
 
-async fn serve(mut stream: TcpStream, tokens: &TokenStore, token: &str) -> io::Result<()> {
+async fn serve(
+    mut stream: impl AsyncWrite + Unpin,
+    tokens: &TokenStore,
+    token: &str,
+) -> io::Result<()> {
     let Some(entry) = tokens.consume(token) else {
         return reject(&mut stream, "403 Forbidden", "Invalid or expired token").await;
     };

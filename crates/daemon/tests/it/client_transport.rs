@@ -50,8 +50,66 @@ async fn unix_socket_explicit_and_discovered_through_pid_lock() {
     };
     let target = resolve_connection_target_with_env(&instance, |_| None).unwrap();
     assert_eq!(target.client_home, home.path());
+    assert_eq!(target.listen, home.path().join("p.sock").to_str().unwrap());
     round_trip(connect(&target.listen, &home, &identity()).await.unwrap()).await;
     shutdown_cleanly(handle).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn relative_unix_socket_discovery_and_download() {
+    use super::transport::daemon_config;
+    use paseo_client::{DaemonTarget, resolve_connection_target_with_env};
+    use paseo_daemon::start_daemon;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Isolate the daemon's working directory from the other tests.
+    let work = tempfile::tempdir_in("/tmp").unwrap();
+    if !crate::isolated::in_child(
+        "client_transport::relative_unix_socket_discovery_and_download",
+        |command, home| {
+            command.current_dir(work.path()).env("HOME", home);
+        },
+    ) {
+        return;
+    }
+
+    let cwd = std::env::current_dir().unwrap();
+    let home = tempfile::tempdir_in(&cwd).unwrap();
+    fs::write(cwd.join("test.txt"), "unix download").unwrap();
+    let mut config = daemon_config(&home);
+    config.listen = "unix://p.sock".into();
+    let handle = bounded(start_daemon(config)).await.unwrap();
+    let instance = DaemonTarget::Instance {
+        home: home.path().to_owned(),
+    };
+    let target = resolve_connection_target_with_env(&instance, |_| None).unwrap();
+    assert_eq!(target.listen, cwd.join("p.sock").to_str().unwrap());
+    let mut client = connect(&target.listen, &home, &identity()).await.unwrap();
+    let reply = bounded(client.file_download_token(cwd.to_str().unwrap(), "test.txt"))
+        .await
+        .unwrap();
+    let token = reply.token.0.unwrap();
+    for status in [200, 403] {
+        let mut socket = bounded(tokio::net::UnixStream::connect(&target.listen))
+            .await
+            .unwrap();
+        let request =
+            format!("GET /api/files/download?token={token} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        bounded(socket.write_all(request.as_bytes())).await.unwrap();
+        let mut response = String::new();
+        bounded(socket.read_to_string(&mut response)).await.unwrap();
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{response}"
+        );
+        if status == 200 {
+            assert!(response.ends_with("\r\n\r\nunix download"));
+        }
+    }
+    round_trip(client).await;
+    shutdown_cleanly(handle).await;
+    assert!(!cwd.join("p.sock").exists());
 }
 
 #[tokio::test]
