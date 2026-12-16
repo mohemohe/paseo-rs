@@ -137,3 +137,22 @@ fn one_provider_message_matches_ordered_queue_rows() {
     rows.swap(0, 1);
     assert_eq!(plan_provider_history(&rows, &entries, 0), Diverged);
 }
+
+#[test]
+fn matches_full_rendered_attachment_and_empty_image_prompt() {
+    let mut rows = [row(1, "paste"), row(2, "shot")];
+    let rendered = format!("typed\n\n{}", "x".repeat(300 * 1024));
+    rows[0].row.provider_prompt_text = Some(rendered.clone());
+    rows[0].row.item["text"] = json!("typed");
+    rows[1].row.item["text"] = json!("");
+    let mut entries = [prompt("paste"), prompt("shot"), prompt("next")];
+    entries[0].item["text"] = json!(rendered);
+    entries[1].item["text"] = json!("");
+    assert_eq!(plan_provider_history(&rows, &entries[..2], 0), Unchanged);
+    assert_eq!(
+        plan_provider_history(&rows, &entries, 0),
+        Append { from: 2 }
+    );
+    entries[0].item["text"] = json!(format!("{rendered}!"));
+    assert_eq!(plan_provider_history(&rows, &entries, 0), Diverged);
+}

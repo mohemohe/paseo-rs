@@ -799,16 +799,28 @@ async fn refresh_reports_edited_prompt_without_appending() {
 
 #[tokio::test]
 async fn refresh_matches_pasted_attachment_without_changing_display_text() {
-    let mut f = Fixture::new(&fake_claude::find().expect("fake Claude"), "stream").await;
-    let (sent, events) = request(
-        &mut f.client,
-        json!({
-            "type":"send_agent_message_request","requestId":"paste","agentId":f.id,
-            "text":"typed","attachments":[{"type":"text","mimeType":"text/plain","text":" pasted "}]
-        }),
-        "send_agent_message_response",
+    let pasted = "x".repeat(300 * 1024);
+    check_attachment_refresh("typed", json!({"attachments":[{"type":"text","mimeType":"text/plain","text":format!(" {pasted} ")}]}), Some(format!("typed\n\n{pasted}"))).await;
+}
+
+#[tokio::test]
+async fn refresh_matches_image_only_prompt() {
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+    check_attachment_refresh(
+        "",
+        json!({"images":[{"data":png,"mimeType":"image/png"}]}),
+        None,
     )
     .await;
+}
+
+async fn check_attachment_refresh(text: &str, mut body: Value, rendered: Option<String>) {
+    let mut f = Fixture::new(&fake_claude::find().expect("fake Claude"), "stream").await;
+    body["type"] = json!("send_agent_message_request");
+    body["requestId"] = json!("paste");
+    body["agentId"] = json!(f.id);
+    body["text"] = json!(text);
+    let (sent, events) = request(&mut f.client, body, "send_agent_message_response").await;
     assert_eq!(sent["accepted"], true, "{sent}");
     if !events
         .iter()
@@ -837,12 +849,21 @@ async fn refresh_matches_pasted_attachment_without_changing_display_text() {
         .iter()
         .find(|r| r["item"]["type"] == "user_message")
         .unwrap();
-    assert_eq!(row["item"]["text"], "typed");
-    assert_eq!(row["providerPromptText"], "typed\n\npasted");
+    assert_eq!(row["item"]["text"], text);
+    assert_eq!(row["providerPromptText"].as_str(), rendered.as_deref());
     let (reply, _) = request(&mut f.client, refresh(&f.id), "status").await;
     assert_eq!(reply["status"], "agent_refreshed");
     assert!(reply.get("historyDiverged").is_none(), "{reply}");
     assert_eq!(f.rows(), before);
+    f.transcript(
+        agent["persistence"]["sessionId"].as_str().unwrap(),
+        &frame["message"]["content"],
+        true,
+    );
+    let (reply, _) = request(&mut f.client, refresh(&f.id), "status").await;
+    assert_eq!(reply["status"], "agent_refreshed");
+    assert!(reply.get("historyDiverged").is_none(), "{reply}");
+    assert_eq!(f.rows().len(), before.len() + 2);
     f.shutdown().await;
 }
 

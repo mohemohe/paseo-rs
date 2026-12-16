@@ -388,6 +388,9 @@ fn content_frame(mut row: Value, session_id: &str) -> Option<ClaudeInboundFrame>
         let prompt = attachment.get_mut("prompt")?.take();
         row = json!({"type":"user","uuid":attachment["source_uuid"],"message":{"content":prompt}});
     }
+    if row["type"] == "system" && row["subtype"] == "compact_boundary" {
+        return crate::ClaudeWireCodec::decode_line(&row.to_string()).ok();
+    }
     let user = match row["type"].as_str()? {
         "user" => true,
         "assistant" => false,
@@ -413,8 +416,13 @@ fn content_frame(mut row: Value, session_id: &str) -> Option<ClaudeInboundFrame>
                 }
             }
         }
+        // Live image-only submissions have an empty text prompt. Keep its
+        // identity without replaying the base64 payload or nested tool images.
+        let image_only = !synthetic(&row)
+            && !blocks.is_empty()
+            && blocks.iter().all(|block| block["type"] == "image");
         blocks.retain(|b| b["type"] == "tool_result");
-        if !parts.is_empty() {
+        if image_only || !parts.is_empty() {
             blocks.insert(0, json!({"type":"text","text":parts.join("\n\n")}));
         }
         *content = Value::Array(blocks);

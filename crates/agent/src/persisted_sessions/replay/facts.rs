@@ -1,6 +1,7 @@
 //! Parent-side evidence for Claude task declarations, launches and resumes.
 use super::*;
 use paseo_protocol::{ToolCallDetail, ToolCallStatus};
+use uuid::Uuid;
 
 #[derive(Default)]
 pub(super) struct Facts {
@@ -153,8 +154,13 @@ pub(super) struct Notification {
     status: Option<String>,
     summary: Option<String>,
     raw: Option<String>,
+    remainder: String,
     output_file: Option<String>,
 }
+
+// Each source numbers identical deliveries independently within one transcript.
+// Timeline projection folds the nth enqueue, removal and delivery by call ID.
+pub(super) type NotificationCounts = HashMap<(Uuid, String), usize>;
 
 impl Notification {
     pub(super) fn parse(row: &Value) -> Option<Self> {
@@ -181,31 +187,65 @@ impl Notification {
             }
             _ => return None,
         };
-        let tag = |name: &str| {
-            let (_, tail) = raw.split_once(&format!("<{name}>"))?;
-            let value = tail.split_once(&format!("</{name}>"))?.0.trim();
-            (!value.is_empty()).then(|| value.to_owned())
+        let structured = |key: &str| {
+            (row["type"] != "user")
+                .then(|| trimmed(&row[key]))
+                .flatten()
         };
-        let tasks = trimmed(&row["task_id"])
-            .into_iter()
-            .chain(
-                raw.split("<task-id>")
-                    .skip(1)
-                    .filter_map(|s| Some(s.split_once("</task-id>")?.0.trim().to_owned())),
-            )
-            .collect();
-        Some(Self {
-            tasks,
-            tool: trimmed(&row["tool_use_id"])
-                .or_else(|| tag("tool-use-id"))
-                .or_else(|| tag("tool_use_id")),
-            status: trimmed(&row["status"]).or_else(|| tag("status")),
-            summary: trimmed(&row["summary"]).or_else(|| tag("summary")),
-            output_file: trimmed(&row["output_file"])
-                .or_else(|| tag("output-file"))
-                .or_else(|| tag("output_file")),
-            raw: (!raw.is_empty()).then_some(raw),
-        })
+        let mut note = Self {
+            tasks: structured("task_id").into_iter().collect(),
+            tool: structured("tool_use_id"),
+            status: structured("status"),
+            summary: structured("summary"),
+            output_file: structured("output_file"),
+            raw: None,
+            remainder: String::new(),
+        };
+        // Strip only known envelope fields. Monitor events can share all
+        // structured fields and differ only in the remaining <event> body.
+        let lower = raw.to_ascii_lowercase();
+        let mut pos = 0;
+        while let Some(start) = lower[pos..].find('<').map(|i| pos + i) {
+            note.remainder.push_str(&raw[pos..start]);
+            pos = start + 1;
+            let Some((tag, _)) = lower[pos..].split_once('>') else {
+                note.remainder.push('<');
+                break;
+            };
+            let body = pos + tag.len() + 1;
+            if matches!(tag, "task-notification" | "/task-notification") {
+                pos = body;
+                continue;
+            }
+            let field = match tag {
+                "task-id" => None,
+                "tool-use-id" | "tool_use_id" => Some(&mut note.tool),
+                "status" => Some(&mut note.status),
+                "summary" => Some(&mut note.summary),
+                "output-file" | "output_file" => Some(&mut note.output_file),
+                _ => {
+                    note.remainder.push('<');
+                    continue;
+                }
+            };
+            let close = format!("</{tag}>");
+            let Some(end) = lower[body..].find(&close).map(|i| body + i) else {
+                note.remainder.push('<');
+                continue;
+            };
+            pos = end + close.len();
+            let value = raw[body..end].trim();
+            if !value.is_empty() {
+                if let Some(field) = field {
+                    field.get_or_insert_with(|| value.to_owned());
+                } else if !note.tasks.iter().any(|task| task == value) {
+                    note.tasks.push(value.to_owned());
+                }
+            }
+        }
+        note.remainder.push_str(&raw[pos..]);
+        note.raw = (!raw.is_empty()).then_some(raw);
+        Some(note)
     }
 
     fn outcome(&self, row: &Value) -> Option<Status> {
@@ -229,9 +269,33 @@ impl Notification {
         }
     }
 
-    pub(super) fn entry(self, row: &Value) -> SessionHistoryEntry {
+    fn replay_id(&self, row: &Value, counts: &mut NotificationCounts) -> String {
+        if self.tasks.is_empty() {
+            return trimmed(&row["uuid"]).unwrap_or_default();
+        }
+        let fields = json!([
+            self.tasks,
+            self.tool,
+            self.status,
+            self.summary,
+            self.output_file,
+            self.remainder.trim()
+        ]);
+        let signature = Uuid::new_v5(&Uuid::NAMESPACE_OID, fields.to_string().as_bytes());
+        let source = match row["type"].as_str() {
+            Some("queue-operation") => {
+                format!("queue-{}", row["operation"].as_str().unwrap_or_default())
+            }
+            other => other.unwrap_or_default().to_owned(),
+        };
+        let occurrence = counts.entry((signature, source)).or_default();
+        *occurrence += 1;
+        format!("{}_{occurrence}", signature.simple())
+    }
+
+    pub(super) fn entry(self, row: &Value, counts: &mut NotificationCounts) -> SessionHistoryEntry {
         let task = self.tasks.first().cloned().unwrap_or_default();
-        let id = trimmed(&row["uuid"]).unwrap_or_else(|| task.clone());
+        let id = self.replay_id(row, counts);
         let (status, error) = match self.status.as_deref() {
             Some("failed" | "error") => (
                 ToolCallStatus::Failed,

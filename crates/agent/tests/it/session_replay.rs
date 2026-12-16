@@ -387,3 +387,138 @@ fn async_launch_preserves_interruption_until_another_prompt() {
         Status::Running
     );
 }
+
+fn notification_ids(rows: &[Value]) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "../replay-session.jsonl", rows);
+    let history = PersistedSession::read_replay(dir.path(), "replay-session", None).unwrap();
+    assert_eq!(
+        history.root,
+        read_session_history(dir.path(), "replay-session", None).unwrap()
+    );
+    history
+        .root
+        .into_iter()
+        .map(|entry| {
+            let Item::ToolCall {
+                call_id,
+                name,
+                status,
+                ..
+            } = entry.item
+            else {
+                panic!("expected task notification");
+            };
+            assert_eq!(name, "task_notification");
+            assert_eq!(status, ToolCallStatus::Completed);
+            call_id
+        })
+        .collect()
+}
+
+#[test]
+fn monitor_events_and_completion_fold_only_with_their_own_delivery() {
+    let mut rows = Vec::new();
+    for body in [
+        "<event>1</event>",
+        "<event>2</event>",
+        "<event>3</event>",
+        "<event>4</event>",
+        "<status>completed</status>",
+    ] {
+        let content = format!(
+            "<task-notification><task-id>monitor-1</task-id><summary>Monitor event</summary>{body}</task-notification>"
+        );
+        rows.push(json!({"type":"queue-operation","operation":"enqueue","content":content}));
+        rows.push(
+            json!({"type":"user","uuid":format!("delivery-{}",rows.len()),
+            "origin":{"kind":"task-notification"},"message":{"role":"user","content":content}}),
+        );
+    }
+    let ids = notification_ids(&rows);
+    assert_eq!(ids.len(), rows.len());
+    for pair in ids.as_chunks::<2>().0 {
+        assert_eq!(pair[0], pair[1]);
+        assert!(pair[0].ends_with("_1"));
+    }
+    assert_eq!(
+        ids.iter().collect::<std::collections::HashSet<_>>().len(),
+        5
+    );
+}
+
+#[test]
+fn identical_notifications_count_occurrences_independently_per_source() {
+    let content = "<task-notification>\n<task-id>monitor-repeat</task-id>\n<status>completed</status>\n<summary>Monitor event</summary>\n</task-notification>";
+    let queued = json!({"type":"queue-operation","operation":"enqueue","content":content});
+    for delivery in ["user", "remove", "system"] {
+        let mut rows = vec![queued.clone(), queued.clone()];
+        for i in 1..=2 {
+            let uuid = format!("repeat-{i}");
+            rows.push(match delivery {
+                "user" => {
+                    json!({"type":"user","uuid":uuid,"message":{"role":"user","content":content}})
+                }
+                "remove" => {
+                    json!({"type":"queue-operation","operation":"remove","content":content})
+                }
+                _ => json!({"type":"system","subtype":"task_notification","uuid":uuid,
+                    "task_id":"monitor-repeat","status":"completed","summary":"Monitor event"}),
+            });
+        }
+        rows.push(queued.clone());
+        let ids = notification_ids(&rows);
+        assert_eq!(ids.len(), 5);
+        assert_eq!(ids[..2], ids[2..4], "{delivery}");
+        assert_eq!(
+            ids.iter().collect::<std::collections::HashSet<_>>().len(),
+            3
+        );
+    }
+}
+
+#[test]
+fn image_only_prompt_keeps_identity_without_image_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = json!({"type":"image","source":{"type":"base64","data":"private"}});
+    let rows = [
+        json!({"type":"user","uuid":"shot","message":{"content":[image]}}),
+        json!({"type":"user","isMeta":true,"uuid":"hidden","message":{"content":[image]}}),
+    ];
+    assert!(replay(dir.path(), &rows).is_empty());
+    let root = read_session_history(dir.path(), "replay-session", None).unwrap();
+    assert_eq!(root.len(), 1);
+    assert!(matches!(&root[0].item, Item::UserMessage {
+        text, message_id: Some(id), images: None, ..
+    } if text.is_empty() && id == "shot"));
+}
+
+#[test]
+fn replay_preserves_completed_compaction_and_skips_summary() {
+    use paseo_protocol::{CompactionStatus, CompactionTrigger};
+    let dir = tempfile::tempdir().unwrap();
+    let rows = [
+        json!({"type":"system","subtype":"compact_boundary","timestamp":EARLY,
+            "compactMetadata":{"trigger":"manual","preTokens":123}}),
+        json!({"type":"user","isCompactSummary":true,"message":{"content":"summary"}}),
+        json!({"type":"system","subtype":"compact_boundary","timestamp":LATE,
+            "compact_metadata":{"trigger":"auto","pre_tokens":456}}),
+    ];
+    assert!(replay(dir.path(), &rows).is_empty());
+    let root = read_session_history(dir.path(), "replay-session", None).unwrap();
+    assert_eq!(root.len(), 2);
+    for (entry, (time, trigger, tokens)) in root.iter().zip([
+        (EARLY, CompactionTrigger::Manual, 123.0),
+        (LATE, CompactionTrigger::Auto, 456.0),
+    ]) {
+        assert_eq!(entry.timestamp.as_deref(), Some(time));
+        assert_eq!(
+            entry.item,
+            Item::Compaction {
+                status: CompactionStatus::Completed,
+                trigger: Some(trigger),
+                pre_tokens: Some(tokens),
+            }
+        );
+    }
+}

@@ -375,7 +375,8 @@ pub(super) async fn stage_history(
                 _ => None,
             })
             .and_then(derive_initial_agent_title);
-        let entries = replay_entries(rows)?;
+        let mut entries = replay_entries(rows)?;
+        limit_replay_content(&mut entries);
         // Recheck atomically so a concurrent writer's scope (even empty) wins.
         match backend
             .import_if_absent(&scope, entries)
@@ -412,6 +413,18 @@ fn replay_entries(
     Ok(entries)
 }
 
+// Keep the original prompt for subsequent refreshes if the stored display
+// text has to be shortened, just as for a live rendered attachment.
+fn limit_replay_content(entries: &mut [TimelineEntry]) {
+    for entry in entries {
+        let prompt = (entry.item["type"] == "user_message")
+            .then(|| entry.item["text"].as_str().map(str::to_owned))
+            .flatten();
+        entry.limit_content();
+        entry.provider_prompt_text = prompt.filter(|text| entry.item["text"] != *text);
+    }
+}
+
 async fn reconcile_history(inner: &Arc<AgentServiceInner>, agent_id: &str) -> Result<bool, String> {
     use paseo_core::provider_history::{ProviderHistoryPlan, plan_provider_history};
     let record = load_agent_record(inner, agent_id).await?;
@@ -434,14 +447,12 @@ async fn reconcile_history(inner: &Arc<AgentServiceInner>, agent_id: &str) -> Re
         }
         let (history, children) = read_history(&root, &session_id, &cwd)?;
         let mut entries = replay_entries(history)?;
-        for entry in &mut entries {
-            entry.limit_content();
-        }
         let prompts = backend.prompt_rows(&scope).map_err(|e| e.to_string())?;
         match plan_provider_history(&prompts, &entries, head.active_segment_start_seq) {
             ProviderHistoryPlan::Unchanged => Ok((false, None)),
             ProviderHistoryPlan::Diverged => Ok((true, None)),
             ProviderHistoryPlan::Append { from } => {
+                limit_replay_content(&mut entries[from..]);
                 let commit = backend
                     .append(&scope, &entries[from..])
                     .map_err(|e| e.to_string())?;

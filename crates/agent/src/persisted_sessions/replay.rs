@@ -22,11 +22,20 @@ pub struct ChildHistoryEntry {
 pub(super) struct Translator {
     translator: ClaudeEventTranslator,
     seen: HashSet<String>,
+    notifications: facts::NotificationCounts,
     pub(super) entries: Vec<SessionHistoryEntry>,
 }
 
 impl Translator {
     pub(super) fn push(&mut self, row: Value, session: &str, root: bool) {
+        if let Some(note) = Notification::parse(&row) {
+            self.entries.push(note.entry(&row, &mut self.notifications));
+        } else {
+            self.push_content(row, session, root);
+        }
+    }
+
+    fn push_content(&mut self, row: Value, session: &str, root: bool) {
         if row["isCompactSummary"] == true {
             return;
         }
@@ -41,7 +50,11 @@ impl Translator {
         {
             return;
         }
-        for event in self.translator.translate_content(&frame) {
+        let events = match frame {
+            ClaudeInboundFrame::CompactBoundary { .. } => self.translator.translate_frame(&frame),
+            _ => self.translator.translate_content(&frame),
+        };
+        for event in events {
             if let AgentStreamEvent::Timeline { item, .. } = event {
                 self.entries.push(SessionHistoryEntry {
                     timestamp: timestamp.clone(),
@@ -58,11 +71,7 @@ pub(super) fn translate(
 ) -> Vec<SessionHistoryEntry> {
     let mut translator = Translator::default();
     for row in rows {
-        if let Some(note) = Notification::parse(&row) {
-            translator.entries.push(note.entry(&row));
-        } else {
-            translator.push(row, session, false);
-        }
+        translator.push(row, session, false);
     }
     translator.entries
 }
@@ -96,7 +105,10 @@ fn replay_records(file: File, mut visit: impl FnMut(Value)) -> io::Result<()> {
                 row["attachment"]["type"] == "queued_command"
                     && row["attachment"]["commandMode"] == "prompt"
             }
-            Some("system") => row["subtype"] == "task_notification",
+            Some("system") => matches!(
+                row["subtype"].as_str(),
+                Some("task_notification" | "compact_boundary")
+            ),
             Some("queue-operation") => row["content"]
                 .as_str()
                 .is_some_and(|text| text.contains("<task-notification>")),
@@ -302,13 +314,13 @@ impl Sources {
                         continue;
                     }
                     if let Some(owner) = owners.get(id) {
-                        children.push(timeline(owner, note.entry(&row)));
+                        children.push(timeline(owner, note.entry(&row, &mut root.notifications)));
                         continue;
                     }
                 }
-                root.entries.push(note.entry(&row));
+                root.entries.push(note.entry(&row, &mut root.notifications));
             } else {
-                root.push(row, session, true);
+                root.push_content(row, session, true);
             }
         }
         SessionReplay {
