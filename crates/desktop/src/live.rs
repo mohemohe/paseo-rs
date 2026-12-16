@@ -19,7 +19,8 @@ use crate::{composer, editors, sidebar_actions};
 const QUIT_WAIT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum WindowRole {
+#[doc(hidden)]
+pub enum WindowRole {
     #[default]
     Primary,
     Project,

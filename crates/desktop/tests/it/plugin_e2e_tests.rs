@@ -1,8 +1,10 @@
-use crate::{
+//! Exercise plugin RPC and reload through the desktop UI.
+
+use crate::{offline_daemon, plugin_panel::counter_plugin};
+use paseo_desktop::{
     bridge::{self, BridgeOptions},
-    offline_daemon,
-    state::{self, PluginActionStatus, State},
-    view,
+    state::{PluginActionStatus, State},
+    test_support as support, view,
 };
 use rune::{Env, Runtime};
 use std::{
@@ -10,9 +12,6 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-
-#[path = "../tests/support/counter_plugin.rs"]
-mod counter_plugin;
 
 const ID: &str = "local-example";
 
@@ -25,7 +24,7 @@ fn wait(
     let deadline = Instant::now() + counter_plugin::TEST_TIMEOUT;
     loop {
         rt.update(|state, tx| {
-            crate::live::poll(state, start.elapsed().as_secs_f64(), tx);
+            support::poll(state, start.elapsed().as_secs_f64(), tx);
         });
         rt.frame(1.0 / 60.0);
         if ready(rt) {
@@ -94,7 +93,7 @@ fn plugin_click_rpc_reload_and_click_again() {
     let (daemon, workspace, _, server) =
         executor.block_on(counter_plugin::start_counter_daemon(&home, &plugin));
     let mut state = State::default();
-    state.enter_live_mode();
+    support::enter_live_mode(&mut state);
     let handle = bridge::spawn(
         BridgeOptions {
             home: home.path().into(),
@@ -109,17 +108,16 @@ fn plugin_click_rpc_reload_and_click_again() {
         Arc::new(|| {}),
     )
     .unwrap();
-    state.bridge_commands = Some(handle.commands.clone());
-    state.bridge_events = Some(handle.events);
+    support::attach_bridge(&mut state, handle.commands.clone(), handle.events);
     let mut rt = Runtime::new(state, view, (1280.0, 800.0), Env::new(true, 1.0));
     let start = Instant::now();
     wait(&mut rt, start, "installed plugin and workspace", |rt| {
-        state::host_id(&rt.state) == Some(server.as_str())
+        support::host_id(&rt.state) == Some(server.as_str())
             && rt.state.plugins.iter().any(|p| p.id == ID)
             && rt.state.workspaces.iter().any(|w| w.id == workspace)
     });
     rt.update(|s, _| {
-        state::select_workspace(s, &workspace);
+        support::select_workspace(s, &workspace);
         s.set_plugin_approval(ID, true);
     });
     wait(&mut rt, start, "counter contribution", |rt| {
@@ -128,7 +126,7 @@ fn plugin_click_rpc_reload_and_click_again() {
             .iter()
             .any(|p| p.plugin_id == ID && p.panels.iter().any(|panel| panel.panel_id == "counter"))
     });
-    rt.update(|s, _| state::open_plugin_panel_tab(s, ID, "counter"));
+    rt.update(|s, _| support::open_plugin_panel_tab(s, ID, "counter"));
     increment(&mut rt, start);
     for key in [
         "sidebar-settings",

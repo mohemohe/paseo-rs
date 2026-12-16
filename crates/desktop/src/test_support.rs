@@ -1,0 +1,217 @@
+//! Unstable support for this crate's own integration tests.
+
+use crate::{
+    State,
+    bridge::{
+        self, BridgeCommand, BridgeEvent, BridgeHandle, BridgeOptions, BridgeWaker, ExplorerReply,
+    },
+    i18n::LangHandle,
+    state::{self, ComposerDraftKey, SettingsSection},
+};
+use paseo_client::{ClientIdentity, DaemonClient};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        mpsc::{Receiver, Sender},
+    },
+};
+
+pub use crate::{live::WindowRole, preferences::SidebarWorkspaceTrailing, state::DaemonAction};
+
+/// Maximum size accepted by the explorer's streaming download.
+pub const EXPLORER_DOWNLOAD_LIMIT: u64 = bridge::EXPLORER_DOWNLOAD_LIMIT;
+
+/// Use the desktop client identity for a direct RPC connection.
+pub fn desktop_identity() -> ClientIdentity {
+    bridge::desktop_identity()
+}
+
+/// Execute an explorer request on an existing session.
+pub async fn execute_explorer(
+    client: &mut DaemonClient,
+    command: &BridgeCommand,
+    lang: &LangHandle,
+) -> Result<ExplorerReply, String> {
+    bridge::execute_explorer(client, command, lang).await
+}
+
+/// Start a window bridge with the specified daemon ownership role.
+pub fn spawn_for_window(
+    options: BridgeOptions,
+    waker: BridgeWaker,
+    role: WindowRole,
+    lang: LangHandle,
+) -> std::io::Result<BridgeHandle> {
+    bridge::spawn_for_window(options, waker, role, lang)
+}
+
+/// Connect the runtime to an existing bridge.
+pub fn attach_bridge(
+    state: &mut State,
+    commands: Sender<BridgeCommand>,
+    events: Receiver<BridgeEvent>,
+) {
+    state.bridge_commands = Some(commands);
+    state.bridge_events = Some(events);
+}
+
+/// Process live events for one frame.
+pub fn poll(state: &mut State, seconds: f64, tx: &mut rune::Tx) -> bool {
+    crate::live::poll(state, seconds, tx)
+}
+
+/// Prepare the desktop for live data.
+pub fn enter_live_mode(state: &mut State) {
+    state.enter_live_mode()
+}
+
+/// Return the selected agent's queue notice.
+pub fn selected_notice(state: &State) -> Option<&str> {
+    crate::composer::selected_notice(state)
+}
+
+/// Return the active composer draft key.
+pub fn selected_composer_key(state: &State) -> Option<ComposerDraftKey> {
+    state.selected_composer_key()
+}
+
+/// Supply file picker results without opening a native dialog.
+pub fn set_picker(
+    state: &mut State,
+    picker: Arc<dyn Fn(bool) -> Option<Vec<PathBuf>> + Send + Sync>,
+) {
+    state.compose.picker_override = Some(picker);
+}
+
+/// Return the active host ID.
+pub fn host_id(state: &State) -> Option<&str> {
+    state::host_id(state)
+}
+
+/// Check a negotiated host feature.
+pub fn host_supports(state: &State, feature: &str) -> bool {
+    state.host_supports(feature)
+}
+
+/// Select a workspace by ID.
+pub fn select_workspace(state: &mut State, id: &str) {
+    state::select_workspace(state, id)
+}
+
+/// Open a plugin's panel in a tab.
+pub fn open_plugin_panel_tab(state: &mut State, plugin: &str, panel: &str) {
+    state::open_plugin_panel_tab(state, plugin, panel)
+}
+
+/// Dismiss onboarding and open settings.
+pub fn open_settings(state: &mut State) {
+    state.onboarding = state::Onboarding::Hidden;
+    state::open_settings(state);
+}
+
+/// Route settings to the selected host.
+pub fn select_settings_host(state: &mut State, id: Option<String>) {
+    state.select_settings_host(id)
+}
+
+/// Navigate to a settings section.
+pub fn select_settings_section(state: &mut State, section: SettingsSection) {
+    state::select_settings_section(state, section)
+}
+
+/// Read a string from the selected host's configuration.
+pub fn host_config_str<'a>(state: &'a State, pointer: &str) -> Option<&'a str> {
+    state.host_config_str(pointer)
+}
+
+/// Read a flag from the selected host's configuration.
+pub fn host_config_bool(state: &State, pointer: &str) -> Option<bool> {
+    state.host_config_bool(pointer)
+}
+
+/// Return the provider settings document.
+pub fn provider_config(state: &State) -> Option<&serde_json::Value> {
+    state.provider_settings.config.as_ref()
+}
+
+/// Return the routed server identity.
+pub fn remote_server_id(state: &State) -> Option<&str> {
+    state
+        .remote_settings
+        .info
+        .as_ref()
+        .map(|info| info.server_id.as_str())
+}
+
+/// Return the remote device status.
+pub fn devices(state: &State) -> &state::HostDevices {
+    &state.remote_settings.devices
+}
+
+/// Return the remote host's data snapshots.
+pub fn remote_data(state: &State) -> &state::host_remote_data::HostRemoteData {
+    &state.remote_settings.data
+}
+
+/// Progress and errors for the selected host's settings.
+pub struct RemoteConfig<'a> {
+    /// Whether the daemon configuration has arrived.
+    pub loaded: bool,
+    /// Whether a settings request is pending.
+    pub busy: bool,
+    /// Whether the daemon configuration is being saved.
+    pub daemon_config_saving: bool,
+    /// Latest configuration error.
+    pub daemon_config_error: Option<&'a str>,
+    /// Latest settings error.
+    pub error: Option<&'a str>,
+    /// Global plugin switch.
+    pub plugins_enabled: Option<bool>,
+}
+
+/// Read the current settings request status.
+pub fn remote_config(state: &State) -> RemoteConfig<'_> {
+    let s = &state.remote_settings;
+    RemoteConfig {
+        loaded: s.daemon_config.is_some(),
+        busy: s.busy,
+        daemon_config_saving: s.daemon_config_saving,
+        daemon_config_error: s.daemon_config_error.as_deref(),
+        error: s.error.as_deref(),
+        plugins_enabled: s.plugins_enabled,
+    }
+}
+
+/// Submit a connection through the add-host dialog.
+pub fn add_host(state: &mut State, address: String, label: &str) {
+    state::open_add_host(state);
+    state.host_management.connection = rune::TextEdit::new(address);
+    state.host_management.label = rune::TextEdit::new(label);
+    state::submit_connected_host(state);
+}
+
+/// Return the host dialog's error.
+pub fn host_error(state: &State) -> Option<&str> {
+    state.host_management.error.as_deref()
+}
+
+/// Check whether the add-host dialog is active.
+pub fn adding_host(state: &State) -> bool {
+    state.host_management.adding
+}
+
+/// Request a restart of the selected daemon.
+pub fn request_daemon_restart(state: &mut State, kill_terminals: bool) {
+    state::request_daemon_restart(state, kill_terminals)
+}
+
+/// Read the current daemon operation.
+pub fn daemon_action(state: &State) -> &DaemonAction {
+    &state.daemon_action
+}
+
+/// Apply a daemon configuration patch to the selected host.
+pub fn set_host_daemon_config(state: &mut State, patch: serde_json::Value) {
+    state.set_host_daemon_config(patch)
+}

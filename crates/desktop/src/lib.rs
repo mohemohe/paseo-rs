@@ -53,6 +53,8 @@ mod sidebar_project_menu;
 mod sidebar_rows;
 pub mod state;
 mod tab_menu;
+#[doc(hidden)]
+pub mod test_support;
 pub mod theme;
 pub mod timeline;
 mod tracks;
@@ -466,13 +468,6 @@ fn project_window(
     rune::WindowSpec::from_app(key, app)
 }
 
-#[cfg(test)]
-mod live_e2e_tests;
-#[cfg(test)]
-#[path = "../tests/support/offline_daemon.rs"]
-mod offline_daemon;
-#[cfg(test)]
-mod plugin_e2e_tests;
 #[cfg(test)]
 mod sidebar_tests;
 #[cfg(test)]

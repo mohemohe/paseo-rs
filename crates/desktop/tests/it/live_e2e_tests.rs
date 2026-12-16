@@ -21,16 +21,15 @@ use paseo_protocol::{
 use rune::{ClipboardContent, ClipboardImage, Env, Key, KeyEvent, Runtime};
 use serde_json::{Value, json};
 
-use crate::bridge::{self, BridgeOptions};
-use crate::state::{AgentStatus, ConnectionStatus, State};
-use crate::timeline::TimelineKind;
-use crate::view;
+use paseo_desktop::bridge::{self, BridgeOptions};
+use paseo_desktop::state::{AgentStatus, ConnectionStatus, State};
+use paseo_desktop::timeline::TimelineKind;
+use paseo_desktop::view;
 
-use crate::offline_daemon;
+use crate::{fake_claude, interop, offline_daemon};
+use paseo_desktop::test_support as support;
 
 const WAIT: Duration = Duration::from_secs(20);
-#[path = "../tests/support/interop.rs"]
-mod interop;
 
 /// A 1x1 PNG.
 const PNG: [u8; 70] = [
@@ -42,7 +41,7 @@ const PNG: [u8; 70] = [
 ];
 
 /// The reply our daemon's fake streams for every turn after the interrupted one.
-const MARKDOWN_REPLY: &str = include_str!("../tests/fixtures/live_markdown_reply.md");
+const MARKDOWN_REPLY: &str = include_str!("../fixtures/live_markdown_reply.md");
 
 fn git(dir: &Path, args: &[&str]) -> bool {
     Command::new("git")
@@ -285,7 +284,7 @@ fn create_workspace(
 fn pump(rt: &mut Runtime<State>, started: Instant) {
     let seconds = started.elapsed().as_secs_f64();
     rt.update(|state, tx| {
-        crate::live::poll(state, seconds, tx);
+        support::poll(state, seconds, tx);
     });
     rt.frame(1.0 / 60.0);
 }
@@ -319,7 +318,7 @@ fn pump_until(
                     .catalogue("claude")
                     .map(|catalog| catalog.models.len()),
                 &rt.state.compose.drafts,
-                crate::composer::selected_notice(&rt.state),
+                support::selected_notice(&rt.state),
             ),
             rt.state.selected_agent().map(|agent| (
                 agent.status,
@@ -467,7 +466,7 @@ fn send_attachments(
     prompt: &str,
     names: &[&str],
 ) {
-    let key = rt.state.selected_composer_key().unwrap();
+    let key = support::selected_composer_key(&rt.state).unwrap();
     pump_until(rt, started, &format!("ready chips for {prompt}"), |rt| {
         let Some(items) = rt.state.compose.attachments.get(&key) else {
             return false;
@@ -521,10 +520,13 @@ fn check_attachments(rt: &mut Runtime<State>, started: Instant, backend: &Backen
     std::fs::write(&extra, "extra").unwrap();
 
     let (cancel, cancelled) = std::sync::mpsc::channel();
-    rt.state.compose.picker_override = Some(Arc::new(move |_| {
-        cancel.send(()).unwrap();
-        None
-    }));
+    support::set_picker(
+        &mut rt.state,
+        Arc::new(move |_| {
+            cancel.send(()).unwrap();
+            None
+        }),
+    );
     pick(rt, started, "composer-attach", "composer-attach-file");
     cancelled.recv_timeout(WAIT).expect("picker cancellation");
     pump(rt, started);
@@ -544,10 +546,13 @@ fn check_attachments(rt: &mut Runtime<State>, started: Instant, backend: &Backen
             "notes.txt",
         ),
     ] {
-        rt.state.compose.picker_override = Some(Arc::new(move |images_only| {
-            assert_eq!(images_only, item == "composer-attach-image");
-            Some(vec![path.clone()])
-        }));
+        support::set_picker(
+            &mut rt.state,
+            Arc::new(move |images_only| {
+                assert_eq!(images_only, item == "composer-attach-image");
+                Some(vec![path.clone()])
+            }),
+        );
         pick(rt, started, "composer-attach", item);
         send_attachments(rt, started, backend, prompt, &[name]);
     }
@@ -587,10 +592,10 @@ fn check_attachments(rt: &mut Runtime<State>, started: Instant, backend: &Backen
 fn run_scenario(backend: &Backend) -> String {
     let workspace_id = backend.workspace_id.clone();
     let mut state = State::default();
-    state.enter_live_mode();
+    support::enter_live_mode(&mut state);
     // Exercise the optional sidebar git details asserted below.
     state.settings.sidebar_row_items.branch = true;
-    state.settings.sidebar_workspace_trailing = crate::preferences::SidebarWorkspaceTrailing::Diff;
+    state.settings.sidebar_workspace_trailing = support::SidebarWorkspaceTrailing::Diff;
     let handle = bridge::spawn(
         BridgeOptions {
             home: backend.home.clone(),
@@ -607,8 +612,7 @@ fn run_scenario(backend: &Backend) -> String {
     )
     .expect("bridge thread should start");
     let commands = handle.commands.clone();
-    state.bridge_commands = Some(handle.commands);
-    state.bridge_events = Some(handle.events);
+    support::attach_bridge(&mut state, handle.commands, handle.events);
     let done = handle.done;
     let mut rt = Runtime::new(state, view, (1280.0, 800.0), Env::new(true, 1.0));
     let started = Instant::now();
@@ -645,11 +649,7 @@ fn run_scenario(backend: &Backend) -> String {
     pump_until(&mut rt, started, "the draft's controls", |rt| {
         rt.find("composer-model").is_some() && rt.find("composer-toggle-fast_mode").is_some()
     });
-    assert!(
-        rt.state
-            .selected_composer_key()
-            .is_some_and(|key| key.is_draft())
-    );
+    assert!(support::selected_composer_key(&rt.state).is_some_and(|key| key.is_draft()));
 
     // The draft's controls, then the first message creates the agent with them.
     pick(
@@ -677,10 +677,7 @@ fn run_scenario(backend: &Backend) -> String {
     rt.key(KeyEvent::from(Key::Enter));
     pump_until(&mut rt, started, "the created agent's tab", |rt| {
         !rt.state.selected_agent.is_empty()
-            && rt
-                .state
-                .selected_composer_key()
-                .is_some_and(|key| !key.is_draft())
+            && support::selected_composer_key(&rt.state).is_some_and(|key| !key.is_draft())
     });
     let agent_id = rt.state.selected_agent.clone();
     assert!(rt.find(&format!("tab-{agent_id}")).is_some());
@@ -909,7 +906,7 @@ fn run_scenario(backend: &Backend) -> String {
     pump_until(&mut rt, started, "fork draft with chat history", |rt| {
         rt.find("composer-chat-history-attachment-pill").is_some()
     });
-    let draft = rt.state.selected_composer_key().unwrap();
+    let draft = support::selected_composer_key(&rt.state).unwrap();
     assert!(draft.is_draft());
     let fork = rt.state.compose.drafts[&draft].fork.as_ref().unwrap();
     let history = &fork.history.as_ref().unwrap().text;
@@ -945,14 +942,13 @@ fn manager_host_profiles_and_tools_round_trip() {
         let started = Instant::now();
         rt.set_viewport((1280., 1400.), 1.);
         rt.update(|s, _| {
-            s.onboarding = crate::state::Onboarding::Hidden;
-            crate::state::open_settings(s);
+            support::open_settings(s);
         });
         rt.frame(0.);
         let ready = |rt: &Runtime<State>| {
-            let settings = &rt.state.remote_settings;
+            let settings = support::remote_config(&rt.state);
             assert_eq!(settings.daemon_config_error, None);
-            settings.daemon_config.is_some() && !settings.busy && !settings.daemon_config_saving
+            settings.loaded && !settings.busy && !settings.daemon_config_saving
         };
         rt.click("settings-nav-agent-profiles");
         pump_until(rt, started, "profile providers", |rt| {
@@ -963,7 +959,8 @@ fn manager_host_profiles_and_tools_round_trip() {
         rt.paste("Reviewer");
         rt.click("agent-profile-save");
         pump_until(rt, started, "agent profile", |rt| {
-            ready(rt) && rt.state.host_config_str("/agentProfiles/0/name") == Some("Reviewer")
+            ready(rt)
+                && support::host_config_str(&rt.state, "/agentProfiles/0/name") == Some("Reviewer")
         });
 
         rt.click("settings-nav-terminals");
@@ -975,25 +972,27 @@ fn manager_host_profiles_and_tools_round_trip() {
         rt.paste("sh");
         rt.click("terminal-profile-save");
         pump_until(rt, started, "terminal profile", |rt| {
-            ready(rt) && rt.state.host_config_str("/terminalProfiles/4/command") == Some("sh")
+            ready(rt)
+                && support::host_config_str(&rt.state, "/terminalProfiles/4/command") == Some("sh")
         });
 
         rt.click("settings-nav-tools");
         pump_until(rt, started, "tool groups", ready);
         assert_eq!(
-            rt.state.host_config_bool("/tools/groups/schedules"),
+            support::host_config_bool(&rt.state, "/tools/groups/schedules"),
             Some(true)
         );
         rt.click("settings-tools-schedules");
         pump_until(rt, started, "updated tool groups", |rt| {
-            ready(rt) && rt.state.host_config_bool("/tools/groups/schedules") == Some(false)
+            ready(rt)
+                && support::host_config_bool(&rt.state, "/tools/groups/schedules") == Some(false)
         });
         assert_eq!(
-            rt.state.host_config_str("/agentProfiles/0/name"),
+            support::host_config_str(&rt.state, "/agentProfiles/0/name"),
             Some("Reviewer")
         );
         assert_eq!(
-            rt.state.host_config_str("/terminalProfiles/4/name"),
+            support::host_config_str(&rt.state, "/terminalProfiles/4/name"),
             Some("Shell")
         );
     });
@@ -1004,17 +1003,19 @@ fn manager_devices_status_clients_and_unsupported_pairing() {
     with_connected_hosts(|rt, _, _, _| {
         let started = Instant::now();
         rt.update(|s, _| {
-            s.onboarding = crate::state::Onboarding::Hidden;
-            crate::state::open_settings(s);
-            crate::state::select_settings_section(s, crate::state::SettingsSection::Devices);
+            support::open_settings(s);
+            support::select_settings_section(s, paseo_desktop::state::SettingsSection::Devices);
         });
         pump_until(rt, started, "manager devices", |rt| {
-            let devices = &rt.state.remote_settings.devices;
+            let devices = support::devices(&rt.state);
             assert_eq!(devices.status_error, None);
             assert_eq!(devices.clients_error, None);
             assert_eq!(devices.pairing_error, None);
             devices.tailscale.is_some()
-                && devices.clients.iter().any(|client| client.is_current_session)
+                && devices
+                    .clients
+                    .iter()
+                    .any(|client| client.is_current_session)
                 && devices.unsupported
         });
     });
@@ -1025,34 +1026,38 @@ fn manager_daemon_config_round_trip() {
     with_connected_hosts(|rt, tokio, _, home| {
         let started = Instant::now();
         rt.update(|s, _| {
-            s.onboarding = crate::state::Onboarding::Hidden;
-            crate::state::open_settings(s);
-            crate::state::select_settings_section(s, crate::state::SettingsSection::Daemon);
+            support::open_settings(s);
+            support::select_settings_section(s, paseo_desktop::state::SettingsSection::Daemon);
         });
         pump_until(rt, started, "manager config", |rt| {
-            assert_eq!(rt.state.remote_settings.daemon_config_error, None);
-            rt.state.host_config_bool("/resumeOnStartup") == Some(false)
-                && !rt.state.remote_settings.busy
+            assert_eq!(support::remote_config(&rt.state).daemon_config_error, None);
+            support::host_config_bool(&rt.state, "/resumeOnStartup") == Some(false)
+                && !support::remote_config(&rt.state).busy
         });
         rt.update(|s, _| {
-            s.set_host_daemon_config(json!({"resumeOnStartup": true, "resumePrompt": "続けて"}));
+            support::set_host_daemon_config(
+                s,
+                json!({"resumeOnStartup": true, "resumePrompt": "続けて"}),
+            );
         });
-        assert!(rt.state.remote_settings.daemon_config_saving);
+        assert!(support::remote_config(&rt.state).daemon_config_saving);
         pump_until(rt, started, "manager config saved", |rt| {
-            assert_eq!(rt.state.remote_settings.daemon_config_error, None);
-            !rt.state.remote_settings.daemon_config_saving
-                && rt.state.host_config_bool("/resumeOnStartup") == Some(true)
-                && rt.state.host_config_str("/resumePrompt") == Some("続けて")
+            assert_eq!(support::remote_config(&rt.state).daemon_config_error, None);
+            !support::remote_config(&rt.state).daemon_config_saving
+                && support::host_config_bool(&rt.state, "/resumeOnStartup") == Some(true)
+                && support::host_config_str(&rt.state, "/resumePrompt") == Some("続けて")
         });
         let ConnectionStatus::Connected { endpoint } = &rt.state.connection else {
             panic!("manager disconnected");
         };
         let mut client = tokio.block_on(test_client(endpoint, home));
-        tokio.block_on(client.set_daemon_config(
-            serde_json::from_value(json!({"resumePrompt": "外部変更"})).unwrap(),
-        )).unwrap();
+        tokio
+            .block_on(client.set_daemon_config(
+                serde_json::from_value(json!({"resumePrompt": "外部変更"})).unwrap(),
+            ))
+            .unwrap();
         pump_until(rt, started, "manager config notification", |rt| {
-            rt.state.host_config_str("/resumePrompt") == Some("外部変更")
+            support::host_config_str(&rt.state, "/resumePrompt") == Some("外部変更")
         });
     });
 }
@@ -1066,15 +1071,14 @@ fn connected_hosts_routes_remote_settings_data() {
         create_workspace(tokio, &endpoint, home, &checkout);
         let id = rt.state.connected_hosts[0].server_id.0.clone().unwrap();
         rt.update(|s, _| {
-            s.onboarding = crate::state::Onboarding::Hidden;
-            crate::state::open_settings(s);
-            s.select_settings_host(Some(id.clone()));
-            crate::state::select_settings_section(s, crate::state::SettingsSection::Projects);
+            support::open_settings(s);
+            support::select_settings_host(s, Some(id.clone()));
+            support::select_settings_section(s, paseo_desktop::state::SettingsSection::Projects);
         });
         pump_until(rt, Instant::now(), "remote settings snapshot", |rt| {
-            rt.state.remote_settings.data.projects.is_some()
+            support::remote_data(&rt.state).projects.is_some()
         });
-        let data = &rt.state.remote_settings.data;
+        let data = support::remote_data(&rt.state);
         let projects = data.projects.as_ref().unwrap().as_ref().unwrap();
         assert_eq!(projects.len(), 1);
         assert!(projects[0].root_path.ends_with("remote-checkout"));
@@ -1111,43 +1115,42 @@ fn connected_hosts_routes_provider_settings_and_plugin_toggle() {
 
         let started = Instant::now();
         rt.update(|s, _| {
-            s.onboarding = crate::state::Onboarding::Hidden;
-            crate::state::open_settings(s);
-            s.select_settings_host(Some(id.clone()));
+            support::open_settings(s);
+            support::select_settings_host(s, Some(id.clone()));
         });
         rt.frame(0.);
         rt.click("settings-nav-providers");
         assert_eq!(
             rt.state.settings_section,
-            crate::state::SettingsSection::Providers
+            paseo_desktop::state::SettingsSection::Providers
         );
         pump_until(rt, started, "routed provider catalogue", |rt| {
-            assert_eq!(rt.state.remote_settings.error, None);
-            rt.state.host_providers.is_some() && rt.state.remote_settings.info.is_some()
+            assert_eq!(support::remote_config(&rt.state).error, None);
+            rt.state.host_providers.is_some() && support::remote_server_id(&rt.state).is_some()
         });
         let entries = rt.state.host_providers.as_ref().unwrap().as_ref().unwrap();
         assert!(entries.iter().any(|entry| entry.id == "claude"
             && entry.label == "Remote Claude"
             && entry.enabled == Some(false)));
         assert_eq!(
-            rt.state.provider_settings.config.as_ref().unwrap()["claude"]["label"],
+            support::provider_config(&rt.state).unwrap()["claude"]["label"],
             "Remote Claude"
         );
-        assert_eq!(
-            rt.state.remote_settings.info.as_ref().unwrap().server_id,
-            id
-        );
+        assert_eq!(support::remote_server_id(&rt.state).unwrap(), id);
         rt.click("settings-nav-plugins");
         pump_until(rt, started, "routed plugin settings", |rt| {
-            !rt.state.remote_settings.busy && rt.find("plugin-global-toggle").is_some()
+            !support::remote_config(&rt.state).busy && rt.find("plugin-global-toggle").is_some()
         });
         assert!(rt.find("plugin-remote-note").is_some());
         assert!(rt.find("plugin-tabs").is_none());
-        assert_eq!(rt.state.remote_settings.plugins_enabled, Some(false));
+        assert_eq!(
+            support::remote_config(&rt.state).plugins_enabled,
+            Some(false)
+        );
         rt.click("plugin-global-toggle");
         pump_until(rt, started, "routed plugin change", |rt| {
-            assert_eq!(rt.state.remote_settings.error, None);
-            rt.state.remote_settings.plugins_enabled == Some(true)
+            assert_eq!(support::remote_config(&rt.state).error, None);
+            support::remote_config(&rt.state).plugins_enabled == Some(true)
         });
         assert_eq!(
             tokio
@@ -1211,23 +1214,19 @@ fn with_connected_manager(address: String, check: impl FnOnce(&mut Runtime<State
     )
     .unwrap();
     let mut state = State::default();
-    state.enter_live_mode();
-    state.bridge_commands = Some(handle.commands.clone());
-    state.bridge_events = Some(handle.events);
+    support::enter_live_mode(&mut state);
+    support::attach_bridge(&mut state, handle.commands.clone(), handle.events);
     let mut rt = Runtime::new(state, view, (1280.0, 800.0), Env::new(true, 1.0));
     let started = Instant::now();
     pump_until(&mut rt, started, "connected hosts support", |rt| {
-        rt.state.is_connected() && rt.state.host_supports("connectedHosts")
+        rt.state.is_connected() && support::host_supports(&rt.state, "connectedHosts")
     });
     rt.update(|state, _| {
-        crate::state::open_add_host(state);
-        state.host_management.connection = rune::TextEdit::new(address);
-        state.host_management.label = rune::TextEdit::new("Second daemon");
-        crate::state::submit_connected_host(state);
+        support::add_host(state, address, "Second daemon");
     });
     pump_until(&mut rt, started, "second daemon online", |rt| {
-        assert_eq!(rt.state.host_management.error, None);
-        !rt.state.host_management.adding
+        assert_eq!(support::host_error(&rt.state), None);
+        !support::adding_host(&rt.state)
             && rt.state.connected_hosts.iter().any(|host| {
                 host.label.0.as_deref() == Some("Second daemon")
                     && host.server_id.0.is_some()
@@ -1289,21 +1288,21 @@ fn connected_hosts_restarts_remote_worker() {
     with_connected_manager(address.clone(), |rt, _| {
         let id = rt.state.connected_hosts[0].server_id.0.clone().unwrap();
         rt.update(|s, _| {
-            s.select_settings_host(Some(id.clone()));
-            crate::state::request_daemon_restart(s, false);
+            support::select_settings_host(s, Some(id.clone()));
+            support::request_daemon_restart(s, false);
         });
         assert!(child.wait().unwrap().success());
         pump(rt, started);
         assert_eq!(
-            rt.state.daemon_action,
-            crate::state::DaemonAction::Restarting(id.clone())
+            *support::daemon_action(&rt.state),
+            support::DaemonAction::Restarting(id.clone())
         );
         let replacement = tokio.block_on(start_test_host(home.path(), address));
         pump_until(rt, started, "remote PID replacement", |rt| {
-            if let crate::state::DaemonAction::Error(message) = &rt.state.daemon_action {
+            if let support::DaemonAction::Error(message) = support::daemon_action(&rt.state) {
                 panic!("{message}");
             }
-            rt.state.daemon_action == crate::state::DaemonAction::Restarted
+            *support::daemon_action(&rt.state) == support::DaemonAction::Restarted
         });
         assert_eq!(rt.state.managed_host.as_ref(), Some(&id));
         assert!(rt.state.is_connected());
@@ -1318,7 +1317,7 @@ fn connected_hosts_restarts_remote_worker() {
 
 #[test]
 fn live_desktop_drives_our_daemon_from_sidebar_to_markdown_reply() {
-    let Some(fake_claude) = interop::fake_claude_path() else {
+    let Some(fake_claude) = fake_claude::find().ok() else {
         eprintln!("skipping live e2e test: paseo-agent-fake-claude is not built");
         return;
     };
