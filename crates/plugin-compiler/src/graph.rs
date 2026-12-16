@@ -6,12 +6,12 @@ use std::{
 
 use crate::{
     manifest::read_manifest,
-    transform::{RequestedImport, transform_module},
+    transform::{RequestedImport, TransformedModule, transform_module},
     types::{
-        BoundaryViolation, CompileError, CompiledModule, CompiledPlugin, InvalidEntryError,
-        IoError, JSX_IMPORT_SOURCE, JSX_RUNTIME_SPECIFIER, MissingEntryError, ModuleGraph,
-        ModuleLocation, ModuleSpecifier, PluginId, PluginManifest, SourceSpan, UnsupportedModule,
-        UnsupportedModuleKind,
+        BoundaryViolation, CompileError, CompiledModule, CompiledPlugin, ContentHash,
+        InvalidEntryError, IoError, JSX_IMPORT_SOURCE, JSX_RUNTIME_SPECIFIER, MissingEntryError,
+        ModuleGraph, ModuleLocation, ModuleSpecifier, PluginId, PluginManifest, SourceSpan,
+        UnsupportedModule, UnsupportedModuleKind,
     },
 };
 
@@ -337,7 +337,11 @@ impl GraphCompiler {
                 message: error.to_string(),
             })
         })?;
-        let transformed = transform_module(&absolute_path, key, &source)?;
+        let transformed = if extension_of(key) == Some("svg") {
+            svg_module(&source)
+        } else {
+            transform_module(&absolute_path, key, &source)?
+        };
         self.diagnostics.extend(transformed.diagnostics);
         if transformed.has_default_export {
             self.default_exports.insert(key.to_owned());
@@ -546,15 +550,18 @@ impl GraphCompiler {
         let authored_location = location_for_key(&base);
         boundary_check(importer, importer_location, &base, authored_location, span)?;
 
-        if let Some(extension) = extension_of(&base)
-            && !SUPPORTED_EXTENSIONS.contains(&extension)
-        {
+        // Probing must not select SVGs, even through a .ts symlink.
+        let explicit_svg = extension_of(&base) == Some("svg");
+        let unsupported = |extension: &str| {
+            !(SUPPORTED_EXTENSIONS.contains(&extension) || (explicit_svg && extension == "svg"))
+        };
+        if extension_of(&base).is_some_and(unsupported) {
             return Err(CompileError::UnsupportedModule(self.unsupported(
                 importer,
                 specifier,
                 span,
                 UnsupportedModuleKind::UnsupportedExtension,
-                "only .ts, .tsx, .js, and .jsx relative modules are supported",
+                "only .ts, .tsx, .js, .jsx, and explicit .svg relative imports are supported",
             )));
         }
 
@@ -602,15 +609,13 @@ impl GraphCompiler {
                         reason,
                     })
                 })?;
-                if extension_of(&key)
-                    .is_some_and(|extension| !SUPPORTED_EXTENSIONS.contains(&extension))
-                {
+                if extension_of(&key).is_some_and(unsupported) {
                     return Err(CompileError::UnsupportedModule(self.unsupported(
                         importer,
                         specifier,
                         span,
                         UnsupportedModuleKind::UnsupportedExtension,
-                        "only .ts, .tsx, .js, and .jsx relative modules are supported",
+                        "only .ts, .tsx, .js, .jsx, and explicit .svg relative imports are supported",
                     )));
                 }
                 return Ok(key);
@@ -641,6 +646,20 @@ fn is_relative_specifier(specifier: &str) -> bool {
         || specifier == ".."
         || specifier.starts_with("./")
         || specifier.starts_with("../")
+}
+
+fn svg_module(source: &str) -> TransformedModule {
+    let literal = serde_json::to_string(source).expect("strings serialize to JSON");
+    let source = format!("export default {literal};");
+    TransformedModule {
+        hash: ContentHash::sha256(source.as_bytes()),
+        source,
+        requested_imports: Vec::new(),
+        output_specifiers: Vec::new(),
+        unsupported_syntax: Vec::new(),
+        diagnostics: Vec::new(),
+        has_default_export: true,
+    }
 }
 
 fn extension_of(path: &str) -> Option<&str> {
@@ -776,4 +795,19 @@ fn unsupported_host_kind(location: ModuleLocation, specifier: &str) -> Unsupport
         return UnsupportedModuleKind::ClientOnly;
     }
     UnsupportedModuleKind::UnknownNpm
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn plugin_compiler_svg_treats_script_text_as_data() {
+        let module = super::svg_module(r#"<svg><script>import("x")</script></svg>"#);
+        assert!(module.has_default_export);
+        assert!(module.requested_imports.is_empty());
+        assert!(module.output_specifiers.is_empty());
+        assert_eq!(
+            module.source,
+            r#"export default "<svg><script>import(\"x\")</script></svg>";"#
+        );
+    }
 }
