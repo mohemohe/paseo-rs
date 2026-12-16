@@ -28,6 +28,82 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
 
+/// Client-only request for upstream hosts. The Rust daemon does not accept this RPC.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type")]
+pub enum PluginUpdateRequest {
+    #[serde(
+        rename = "plugin.source.update.preview.request",
+        rename_all = "camelCase"
+    )]
+    Preview {
+        request_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        plugin_id: Option<crate::PluginId>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        target: Option<Value>,
+    },
+    #[serde(
+        rename = "plugin.source.update.apply.request",
+        rename_all = "camelCase"
+    )]
+    Apply {
+        request_id: String,
+        proposals: Vec<Value>,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginUpdateResponse<T> {
+    pub request_id: String,
+    pub plugins: Vec<T>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum PluginUpdatePreviewOutcome {
+    Update,
+    Current,
+    InstalledNewer,
+    Local,
+    Error,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginUpdatePreview {
+    pub id: crate::PluginId,
+    pub outcome: PluginUpdatePreviewOutcome,
+    pub links: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proposal: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum PluginUpdateApplyOutcome {
+    Updated,
+    Error,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginUpdateApply {
+    pub id: crate::PluginId,
+    pub outcome: PluginUpdateApplyOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
 pub const WS_PROTOCOL_VERSION: i64 = 1;
 pub const PLUGIN_REGISTRY_FEATURE: &str = "pluginRegistry";
 pub const PLUGIN_REGISTRY_SCORECARDS_FEATURE: &str = "pluginRegistryScorecards";
@@ -2189,6 +2265,14 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "plugin.directory.inspect.response")]
     PluginDirectoryInspectResponse {
         payload: Box<PluginDirectoryInspectResponsePayload>,
+    },
+    #[serde(rename = "plugin.source.update.preview.response")]
+    PluginUpdatePreviewResponse {
+        payload: Box<PluginUpdateResponse<PluginUpdatePreview>>,
+    },
+    #[serde(rename = "plugin.source.update.apply.response")]
+    PluginUpdateApplyResponse {
+        payload: Box<PluginUpdateResponse<PluginUpdateApply>>,
     },
     #[serde(rename = "plugin.source.install.response")]
     PluginSourceInstallResponse {
@@ -5331,6 +5415,8 @@ pub fn read_ws_outbound(text: &str) -> WireDecodeResult<WireRead<WSOutboundMessa
                     | "plugin.logs.get.response"
                     | "plugin.directory.install.response"
                     | "plugin.directory.inspect.response"
+                    | "plugin.source.update.preview.response"
+                    | "plugin.source.update.apply.response"
                     | "plugin.source.install.response"
                     | "plugin.rpc.invoke.response"
                     | "plugin.rpc.subscribe.response"
@@ -5939,6 +6025,47 @@ pub struct MutableDaemonConfigPatch {
 mod daemon_ops {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn plugin_source_update_wire() {
+        let request = PluginUpdateRequest::Preview {
+            request_id: "r".into(),
+            plugin_id: None,
+            target: None,
+        };
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            json!({"type":"plugin.source.update.preview.request","requestId":"r"})
+        );
+        let target = json!({"kind":"git","commit":"a".repeat(40)});
+        let identity = json!({"kind":"git","remote":"https://example.org/p","pluginPath":"."});
+        let proposal = json!({"id":"example","expected":{"identity":identity,
+            "installationRoot":"/plugins/example","revision":"b".repeat(40)},
+            "target":target,"future":true});
+        let preview = json!({"type":"plugin.source.update.preview.response","payload":{
+            "requestId":"r","plugins":[{"id":"example","outcome":"update","links":[],
+            "current":{"identity":identity},"target":target,"proposal":proposal}]
+        }});
+        let message: SessionOutboundMessage = serde_json::from_value(preview.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&message).unwrap(), preview);
+        let SessionOutboundMessage::PluginUpdatePreviewResponse { payload } = message else {
+            panic!("expected preview");
+        };
+        let request = PluginUpdateRequest::Apply {
+            request_id: "a".into(),
+            proposals: vec![payload.plugins[0].proposal.clone().unwrap()],
+        };
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            json!({"type":"plugin.source.update.apply.request","requestId":"a","proposals":[proposal]})
+        );
+        let response = json!({"type":"plugin.source.update.apply.response","payload":{
+            "requestId":"a","plugins":[{"id":"example","outcome":"updated","plugin":{"future":1},"warning":"restart"},
+            {"id":"other","outcome":"error","error":"failed"}]
+        }});
+        let message: SessionOutboundMessage = serde_json::from_value(response.clone()).unwrap();
+        assert_eq!(serde_json::to_value(message).unwrap(), response);
+    }
 
     #[test]
     fn requests_round_trip() {
