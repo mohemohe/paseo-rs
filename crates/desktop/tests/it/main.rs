@@ -10,7 +10,7 @@ mod offline_daemon;
 mod png_decode;
 #[path = "../support/rune_gpu.rs"]
 mod rune_gpu;
-#[path = "../../../../tests/support/paths.rs"]
+#[path = "../support/paths.rs"]
 mod test_paths;
 
 mod bridge;

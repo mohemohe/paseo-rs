@@ -248,7 +248,7 @@ async fn unrecognized_daemon_frames_do_not_disconnect_the_bridge() {
 
     let bridge: BridgeHandle = bridge::spawn(
         BridgeOptions {
-            daemon_integrations: offline_daemon::integrations(),
+            daemon_launcher: offline_daemon::launcher(),
             home: bridge_home.path().to_path_buf(),
             auto_start_daemon: false,
             connect_timeout: Duration::from_secs(2),

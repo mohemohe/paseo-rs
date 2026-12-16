@@ -14,6 +14,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::composer::search::{Items, Search};
+use crate::daemon_host::{self, DaemonLauncher, DaemonStartError, DaemonStartRequest, OwnedDaemon};
 use paseo_client::{
     ClientIdentity, DaemonClient, daemon_not_running, new_request_id, normalize_host_target,
     read_running_lock, resolve_home,
@@ -21,10 +22,6 @@ use paseo_client::{
 use paseo_core::{
     TIMELINE_SCHEMA, TimelineFetchDirection, TimelineFetchOptions, TimelineScope,
     create_sqlite_timeline_backend, open_paseo_database, read_persisted_config,
-};
-use paseo_daemon::{
-    DaemonConfig, DaemonError, DaemonHandle, DaemonIntegrations, DaemonLaunchOptions,
-    start_daemon_with_integrations_and_options,
 };
 use paseo_plugin_ui::{
     HostCallError, HostCompletion, PluginAgent, RpcEventSink, RpcInvocation, RpcOutput,
@@ -2394,9 +2391,8 @@ pub struct BridgeOptions {
     /// them. Tests against a daemon they did not start turn this off, so the host never
     /// fetches the user's real Claude usage.
     pub usage_reports: bool,
-    /// What a daemon the bridge starts itself uses for GitHub and usage reports. Tests replace
-    /// them so no test reaches the user's `gh` or Claude login.
-    pub daemon_integrations: DaemonIntegrations,
+    /// Starts the in-app daemon with the host's integrations.
+    pub daemon_launcher: Arc<dyn DaemonLauncher>,
 }
 
 impl BridgeOptions {
@@ -2424,7 +2420,7 @@ impl Default for BridgeOptions {
             reconnect_max: Duration::from_secs(5),
             daemon_shutdown_timeout: Duration::from_secs(2),
             usage_reports: true,
-            daemon_integrations: DaemonIntegrations::default(),
+            daemon_launcher: daemon_host::default_launcher(),
         }
     }
 }
@@ -4156,7 +4152,7 @@ struct ReconnectState {
 
 #[derive(Default)]
 struct DaemonLifecycle {
-    owned: Option<DaemonHandle>,
+    owned: Option<Box<dyn OwnedDaemon>>,
     restart_listen: Option<String>,
     suppress_start_until: Option<time::Instant>,
 }
@@ -4844,18 +4840,13 @@ async fn resolve_endpoint(
         Some(listen) => listen.clone(),
         None => configured_listen(lang.get(), &options.home).map_err(ConnectFailure::startup)?,
     };
-    match start_daemon_with_integrations_and_options(
-        DaemonConfig {
+    match options
+        .daemon_launcher
+        .start(DaemonStartRequest {
             paseo_home: options.home.clone(),
             listen: listen.clone(),
-        },
-        DaemonLaunchOptions {
-            desktop_managed: true,
-            ..Default::default()
-        },
-        options.daemon_integrations.clone(),
-    )
-    .await
+        })
+        .await
     {
         Ok(handle) => {
             let endpoint = handle.listen_address();
@@ -4863,7 +4854,7 @@ async fn resolve_endpoint(
             daemon.restart_listen = None;
             Ok(endpoint)
         }
-        Err(DaemonError::AlreadyRunning) => {
+        Err(DaemonStartError::AlreadyRunning) => {
             match wait_for_published_listen(lang, home, options.connect_timeout).await {
                 Ok(Some(listen)) => Ok(listen),
                 Ok(None) => Err(ConnectFailure::unreachable(tr(
@@ -4873,7 +4864,7 @@ async fn resolve_endpoint(
                 Err(message) => Err(ConnectFailure::unreachable(message)),
             }
         }
-        Err(error) => Err(ConnectFailure::startup(error.to_string())),
+        Err(DaemonStartError::Failed(message)) => Err(ConnectFailure::startup(message)),
     }
 }
 

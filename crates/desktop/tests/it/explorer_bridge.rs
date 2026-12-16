@@ -37,7 +37,7 @@ async fn explorer_round_trip() {
             home: home.path().into(),
             auto_start_daemon: false,
             usage_reports: false,
-            daemon_integrations: offline_daemon::integrations(),
+            daemon_launcher: offline_daemon::launcher(),
             connect_timeout: Duration::from_secs(2),
             reconnect_initial: Duration::from_millis(50),
             reconnect_max: Duration::from_millis(200),

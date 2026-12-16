@@ -82,7 +82,7 @@ fn sidebar_project_bridge_shares_the_managed_daemon_without_owning_it() {
     let connect = |role| {
         let bridge = spawn_for_window(
             BridgeOptions {
-                daemon_integrations: offline_daemon::integrations(),
+                daemon_launcher: offline_daemon::launcher(),
                 usage_reports: false,
                 ..BridgeOptions::for_home(home.path(), true)
             },
@@ -124,7 +124,7 @@ fn desktop_owned_daemon_restarts_on_same_endpoint() {
     .unwrap();
     let bridge = spawn(
         BridgeOptions {
-            daemon_integrations: offline_daemon::integrations(),
+            daemon_launcher: offline_daemon::launcher(),
             usage_reports: false,
             ..BridgeOptions::for_home(home.path(), true)
         },

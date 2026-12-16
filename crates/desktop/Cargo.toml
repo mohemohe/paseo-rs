@@ -5,20 +5,16 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
+autotests = false
 
 [lib]
 name = "paseo_desktop"
 path = "src/lib.rs"
 
-[[bin]]
-name = "paseo-desktop"
-path = "src/main.rs"
-
 [dependencies]
 base64 = "0.23"
 paseo-client = { version = "0.1.0", path = "../client" }
 paseo-core = { version = "0.1.0", path = "../core" }
-paseo-daemon = { version = "0.1.0", path = "../daemon" }
 paseo-plugin-compiler = { version = "0.1.0", path = "../plugin-compiler" }
 paseo-plugin-runtime = { version = "0.1.0", path = "../plugin-runtime" }
 paseo-plugin-ui = { version = "0.1.0", path = "../plugin-ui" }
@@ -46,5 +42,4 @@ workspace = true
 
 [dev-dependencies]
 rcgen = { workspace = true }
-rune = { workspace = true, features = ["tooling"] }
 tempfile = "3"

@@ -6,7 +6,7 @@ mod daemon;
 mod fake_claude;
 #[path = "../../../desktop/tests/support/upstream.rs"]
 mod interop;
-#[path = "../../../desktop/tests/support/offline_daemon.rs"]
+#[path = "../../../desktop/tests/support/offline_integrations.rs"]
 mod offline_daemon;
 #[path = "../../../../tests/support/paths.rs"]
 mod test_paths;

@@ -4156,7 +4156,6 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "paseo-client",
  "paseo-core",
- "paseo-daemon",
  "paseo-plugin-compiler",
  "paseo-plugin-runtime",
  "paseo-plugin-ui",
@@ -4175,6 +4174,23 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
+]
+
+[[package]]
+name = "paseo-desktop-app"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "paseo-client",
+ "paseo-core",
+ "paseo-daemon",
+ "paseo-desktop",
+ "paseo-plugin-ui",
+ "paseo-protocol",
+ "rune",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

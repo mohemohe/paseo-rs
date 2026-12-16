@@ -17,6 +17,7 @@ mod command_center;
 pub mod commit;
 mod completion;
 pub mod composer;
+pub mod daemon_host;
 mod diagnostics;
 mod editors;
 mod explorer;
@@ -365,24 +366,18 @@ fn load_shell_env(args: &[String]) {
     ) {
         return;
     }
+    let Some(hooks) = daemon_host::installed().and_then(|host| host.shell_env) else {
+        return;
+    };
     let result = std::thread::Builder::new()
         .name("login-shell".into())
-        .spawn(|| {
+        .spawn(move || {
             let exe = std::env::current_exe()
                 .ok()?
                 .into_os_string()
                 .into_string()
                 .ok()?;
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .ok()?;
-            runtime
-                .block_on(paseo_daemon::DaemonIntegrations::load_shell_env(vec![
-                    exe,
-                    ENV_DUMP_FLAG.into(),
-                ]))
-                .ok()
+            (hooks.load)(vec![exe, ENV_DUMP_FLAG.into()]).then_some(())
         })
         .ok()
         .and_then(|thread| thread.join().ok().flatten());
@@ -393,15 +388,21 @@ fn load_shell_env(args: &[String]) {
 
 /// Starts the real Rune application. The bridge hooks are deliberately absent from
 /// [`spec`] so headless scenes and tests cannot start network or daemon work.
-pub fn start(args: impl IntoIterator<Item = String>) -> Result<(), String> {
+pub fn start_with(
+    args: impl IntoIterator<Item = String>,
+    host: daemon_host::DesktopHost,
+) -> Result<(), String> {
     let args: Vec<_> = args.into_iter().collect();
     if let [flag, marker] = args.as_slice()
         && flag == ENV_DUMP_FLAG
     {
-        paseo_daemon::DaemonIntegrations::print_shell_env(marker);
+        if let Some(hooks) = host.shell_env {
+            (hooks.print)(marker);
+        }
         return Ok(());
     }
     let (home, rune_args) = home_override_from_args(args)?;
+    daemon_host::install(host)?;
     HOME_OVERRIDE
         .set(home)
         .map_err(|_| "desktop already started")?;

@@ -21,7 +21,7 @@ Before running daemon, CLI, or desktop tests with server plugins, build the work
 
 ## Integration tests
 
-Each crate with integration tests has one target, `tests/it/main.rs`. Register new test files there with `mod` and load shared helpers once at the root. To run one module, use `--test it -- <module>::`, for example `--test it -- agent_attention::` for the daemon.
+Each crate with integration tests has one target, `tests/it/main.rs`. The `paseo-desktop-app` package builds `crates/desktop/tests/it/main.rs`. Register new test files there with `mod` and load shared helpers once at the root. To run one module, use `--test it -- <module>::`, for example `--test it -- agent_attention::` for the daemon.
 
 Tests in a crate run concurrently in the same process. Use child-only environment overrides and temporary directories. The config mode test changes the process umask, the provider diagnostic needs a login shell with a custom home, and rendering a headless scene fixes timestamp formatting for the rest of the process. These tests use `tests/support/isolated.rs` to run in child processes of the same test binary.
 
@@ -38,7 +38,7 @@ Tests must never read or write the developer's real `~/.paseo`.
 - Never write to `tests/fixtures/upstream/**`. Tests that install the plugin fixture copy `tests/fixtures/upstream/plugin-examples/local-plugin` into a temporary directory first.
 - Tests never use the real `claude` binary or a paid API. Tests exercise explicit permission answers and automatic decisions under a configured tool policy against the fake CLI.
 - `crates/cli/tests/it/daemon_lifecycle.rs` launches the real managed child with Claude disabled, a temporary home and a conflicting `PASEO_LISTEN`. It checks that the saved listener wins.
-- Tests that inject a daemon or desktop bridge backend use offline integrations, so they never reach the developer's forge logins, the Claude Code Keychain item or credentials file, or the network: `paseo_daemon::start_daemon_with_integrations` (or `BridgeOptions::daemon_integrations`) with fake or nonexistent `gh`, `glab` and SSH programs and a `ClaudeUsageBackend` with no login or with fake credentials and canned OAuth profile and usage responses, as `crates/desktop/tests/support/offline_daemon.rs` and `crates/daemon/tests/it/sidebar_git.rs` do. `start_daemon` and `BridgeOptions::default` (and `for_home`) use the real integrations. A bridge connected to a daemon it did not start (the upstream interop test) sets `BridgeOptions::usage_reports` to `false`, so that daemon is never asked for usage reports, which would read the user's Claude login.
+- Tests that inject a daemon or desktop bridge backend use offline integrations, so they never reach the developer's forge logins, the Claude Code Keychain item or credentials file, or the network: `paseo_daemon::start_daemon_with_integrations` (or `BridgeOptions::daemon_launcher`) with fake or nonexistent `gh`, `glab` and SSH programs and a `ClaudeUsageBackend` with no login or with fake credentials and canned OAuth profile and usage responses, as `crates/desktop/tests/support/offline_daemon.rs` and `crates/daemon/tests/it/sidebar_git.rs` do. `start_daemon` uses real integrations. Default bridge options use the installed host launcher and cannot start a daemon without one. A bridge connected to a daemon it did not start (the upstream interop test) sets `BridgeOptions::usage_reports` to `false`, so that daemon is never asked for usage reports, which would read the user's Claude login.
 
 For reload regressions, see `crates/cli/tests/it/daemon_config.rs` and `crates/daemon/tests/it/daemon_config_rpc.rs`. Check the first save on a fresh home, malformed listener rejection and repeated reloads. Pending restart paths should repeat until reverted or restarted. A live `pluginsEnabled` change should appear once. See `crates/daemon/tests/it/plugin_management.rs` for the restart check after plugin operations.
 
@@ -122,22 +122,22 @@ The fake implements only the scripted cases the tests need. Running against a re
 List them:
 
 ```sh
-cargo run -p paseo-desktop -- --list-scenes
+cargo run -p paseo-desktop-app -- --list-scenes
 ```
 
 Write a scene's element tree as JSON:
 
 ```sh
-cargo run -p paseo-desktop -- --scene default --tree /tmp/paseo-tree.json
+cargo run -p paseo-desktop-app -- --scene default --tree /tmp/paseo-tree.json
 ```
 
 Render a scene to a PNG without opening a window:
 
 ```sh
-cargo run -p paseo-desktop -- --scene pending-permission --snap /tmp/paseo-permission.png
+cargo run -p paseo-desktop-app -- --scene pending-permission --snap /tmp/paseo-permission.png
 ```
 
-These flags belong to Rune, not to `paseo-desktop`. `cargo run -p paseo-desktop -- --help` prints Rune's full tooling flag list (for example `--size`, `--theme`, `--at`, `--script`, `--frames`, `--out`, `--video`, `--strip`, `--tree-at`). The pinned Rune revision enables these flags in debug builds. Desktop tests also enable Rune's `tooling` feature through a dev-dependency. Ordinary release builds exclude that dev-dependency and ship without headless flags.
+These flags belong to Rune, not to `paseo-desktop`. `cargo run -p paseo-desktop-app -- --help` prints Rune's full tooling flag list (for example `--size`, `--theme`, `--at`, `--script`, `--frames`, `--out`, `--video`, `--strip`, `--tree-at`). The pinned Rune revision enables these flags in debug builds. Desktop tests also enable Rune's `tooling` feature through a dev-dependency. Ordinary release builds exclude that dev-dependency and ship without headless flags.
 
 
 The `commit-dialog` scene shows file selection on a host advertising `checkoutCommitPaths`. Git success captions expire after one second in both headless and live runs.

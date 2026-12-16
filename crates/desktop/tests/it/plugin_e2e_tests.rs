@@ -103,7 +103,7 @@ fn plugin_click_rpc_reload_and_click_again() {
             reconnect_max: Duration::from_millis(200),
             daemon_shutdown_timeout: Duration::from_secs(1),
             usage_reports: false,
-            daemon_integrations: offline_daemon::integrations(),
+            daemon_launcher: offline_daemon::launcher(),
         },
         Arc::new(|| {}),
     )
