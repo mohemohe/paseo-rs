@@ -6,6 +6,7 @@ use rune::{PointerPress, Tx};
 
 use crate::bridge::{BridgeCommand, WorkspaceAction};
 use crate::i18n::{Lang, tr, trf};
+use crate::preferences::ServiceUrlBehavior;
 use crate::sidebar_model::{self, ProjectInfo};
 use crate::state::{
     AgentStatus, GitAction, GitActionState, GitActionStatus, GitRequest, GitSummary, HistoryEntry,
@@ -1528,6 +1529,41 @@ pub(crate) fn open_help_link(state: &mut State, url: &str) {
             message,
         });
     }
+}
+
+pub(crate) struct ServiceUrlPrompt {
+    pub url: String,
+    pub remember: bool,
+}
+
+pub(crate) fn open_service_url(state: &mut State, tx: &mut Tx, url: &str) {
+    route_service_url(state, tx, url, state.settings.service_url_behavior);
+}
+
+fn route_service_url(state: &mut State, tx: &mut Tx, url: &str, behavior: ServiceUrlBehavior) {
+    if state.selected_workspace().is_none() {
+        return open_plugin_link(state, tx, url);
+    }
+    match behavior {
+        ServiceUrlBehavior::Ask => {
+            state.service_url_prompt = Some(ServiceUrlPrompt {
+                url: url.to_owned(),
+                remember: false,
+            });
+        }
+        ServiceUrlBehavior::InApp => state.open_browser_tab(Some(url.to_owned())),
+        ServiceUrlBehavior::External => open_plugin_link(state, tx, url),
+    }
+}
+
+pub(crate) fn choose_service_url(state: &mut State, tx: &mut Tx, choice: ServiceUrlBehavior) {
+    let Some(prompt) = state.service_url_prompt.take() else {
+        return;
+    };
+    if prompt.remember {
+        crate::state::update_settings(state, |s| s.service_url_behavior = choice);
+    }
+    route_service_url(state, tx, &prompt.url, choice);
 }
 
 /// Plugin links allow HTTP as well as HTTPS. Rune's system opener also accepts

@@ -1,5 +1,5 @@
 use super::*;
-use crate::preferences::{SendBehavior, SendShortcut, TurnDisplayMode};
+use crate::preferences::{SendBehavior, SendShortcut, ServiceUrlBehavior, TurnDisplayMode};
 use crate::state::update_settings;
 
 pub(super) fn segments<T: Copy + Eq + 'static, const N: usize>(
@@ -152,6 +152,23 @@ pub(super) fn chat_page(state: &State, t: &Theme) -> El {
         t,
         |state| update_settings(state, |s| s.chat_outline_enabled = !s.chat_outline_enabled),
     );
+    let service_label = tr(lang, "スクリプトのサービスURLをクリックしたとき");
+    let service_urls = segments(
+        "settings-service-url",
+        service_label,
+        s.service_url_behavior,
+        [
+            (ServiceUrlBehavior::Ask, "ask", tr(lang, "確認する")),
+            (ServiceUrlBehavior::InApp, "in-app", tr(lang, "Paseoで")),
+            (
+                ServiceUrlBehavior::External,
+                "external",
+                tr(lang, "外部ブラウザ"),
+            ),
+        ],
+        |state, value| update_settings(state, |s| s.service_url_behavior = value),
+        t,
+    );
     page("settings-chat", tr(lang, "チャットとペイン"), None, t)
         .child(section("settings-sending", tr(lang, "送信"), t).child(card(
             "settings-sending-card",
@@ -190,6 +207,11 @@ pub(super) fn chat_page(state: &State, t: &Theme) -> El {
                 t,
             )),
         )
+        .child(section("settings-open-location", tr(lang, "開く場所"), t).child(card(
+            "settings-open-location-card",
+            vec![setting_row(service_label, None, Some(service_urls), t)],
+            t,
+        )))
 }
 
 #[cfg(test)]
@@ -217,6 +239,11 @@ mod tests {
             assert_eq!(rt.state.settings.turn_display_mode, mode);
             assert_eq!(rt.state.prefs.app_settings().turn_display_mode, mode);
         }
+        rt.click("settings-service-url-in-app");
+        assert_eq!(
+            rt.state.prefs.app_settings().service_url_behavior,
+            ServiceUrlBehavior::InApp
+        );
         rt.click("settings-chat-outline");
         assert!(!rt.state.settings.chat_outline_enabled);
         assert!(!rt.state.prefs.app_settings().chat_outline_enabled);

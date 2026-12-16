@@ -32,11 +32,7 @@ impl BrowserState {
             .unwrap_or_else(|| "ブラウザ".to_owned())
     }
 
-    pub fn commit(&mut self) -> bool {
-        self.commit_in(crate::i18n::resolve("auto"))
-    }
-
-    fn commit_in(&mut self, lang: Lang) -> bool {
+    pub(crate) fn commit_in(&mut self, lang: Lang) -> bool {
         let url = normalize_address_bar_input(&self.address.text);
         if url.is_empty() {
             return false;

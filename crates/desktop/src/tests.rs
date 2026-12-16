@@ -1007,6 +1007,65 @@ fn epoch_reset_keeps_new_epoch_live_rows_and_merges_history_before_them() {
 }
 
 #[test]
+fn workspace_scripts_service_url_choices() {
+    use crate::preferences::ServiceUrlBehavior::*;
+    let app = spec();
+    let (_, apply) = app
+        .scenes
+        .iter()
+        .find(|s| s.0 == "workspace-scripts")
+        .unwrap();
+    for (initial, choice, remember) in [
+        (External, External, false),
+        (InApp, InApp, false),
+        (Ask, InApp, false),
+        (Ask, External, false),
+        (Ask, InApp, true),
+        (Ask, External, true),
+    ] {
+        let mut state = State::default();
+        apply(&mut state);
+        state.settings.service_url_behavior = initial;
+        state.connection = crate::state::ConnectionStatus::Connected {
+            endpoint: "192.168.1.5:6767".into(),
+        };
+        let mut rt = runtime(state);
+        rt.frame(0.);
+        rt.click("workspace-service-open-api");
+        rt.frame(0.);
+        assert_eq!(rt.find("service-url-in-app").is_some(), initial == Ask);
+        if initial == Ask {
+            assert!(rt.state.browsers.is_empty());
+            assert!(rt.state.outgoing_actions.is_empty());
+            if remember {
+                rt.click("service-url-remember");
+            }
+            rt.click(if choice == InApp {
+                "service-url-in-app"
+            } else {
+                "service-url-external"
+            });
+            assert_eq!(
+                rt.state.prefs.app_settings().service_url_behavior,
+                if remember { choice } else { Ask }
+            );
+        }
+        assert!(rt.state.service_url_prompt.is_none());
+        let url = "http://192.168.1.5:8080";
+        if choice == InApp {
+            assert_eq!(rt.state.browsers.values().next().unwrap().url, url);
+            assert!(rt.state.outgoing_actions.is_empty());
+        } else {
+            assert!(rt.state.browsers.is_empty());
+            assert_eq!(
+                rt.state.outgoing_actions,
+                vec![MockOutgoingAction::ExternalUrlRequested { url: url.into() }]
+            );
+        }
+    }
+}
+
+#[test]
 fn workspace_scripts_open_remote_service_in_system_browser() {
     let mut state = State::default();
     let app = spec();
@@ -1020,6 +1079,7 @@ fn workspace_scripts_open_remote_service_in_system_browser() {
         endpoint: "192.168.1.5:6767".into(),
     };
     state.live_mode = true;
+    state.settings.service_url_behavior = crate::preferences::ServiceUrlBehavior::External;
     let mut rt = runtime(state);
     rt.frame(0.0);
     rt.click("workspace-service-open-api");

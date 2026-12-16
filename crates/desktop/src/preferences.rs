@@ -540,6 +540,7 @@ impl SidebarRowItems {
 setting_enum!(ThemeSetting, Auto, Auto => "auto", Light => "light", Dark => "dark");
 setting_enum!(ContentWidth, Default, Default => "default", Wide => "wide", Full => "full");
 setting_enum!(SendShortcut, Enter, Enter => "enter", ModEnter => "mod-enter");
+setting_enum!(ServiceUrlBehavior, Ask, Ask => "ask", InApp => "in-app", External => "external");
 setting_enum!(SendBehavior, Steer, Interrupt => "interrupt", Steer => "steer", Queue => "queue");
 setting_enum!(pub(crate) TurnDisplayMode, CollapseTurns,
     CollapseTurns => "collapseTurns", All => "full", CollapseToolCalls => "collapseToolCalls");
@@ -794,6 +795,7 @@ pub struct AppSettings {
     pub content_width: ContentWidth,
     pub syntax_theme: SyntaxThemeId,
     pub send_shortcut: SendShortcut,
+    pub service_url_behavior: ServiceUrlBehavior,
     pub send_behavior: SendBehavior,
     pub(crate) turn_display_mode: TurnDisplayMode,
     pub chat_outline_enabled: bool,
@@ -836,6 +838,7 @@ impl AppSettings {
             content_width: ContentWidth::parse(&v["contentWidth"]),
             syntax_theme: SyntaxThemeId::parse(&v["syntaxTheme"]),
             send_shortcut: SendShortcut::parse(&v["sendShortcut"]),
+            service_url_behavior: ServiceUrlBehavior::parse(&v["serviceUrlBehavior"]),
             send_behavior: SendBehavior::parse(&v["sendBehavior"]),
             turn_display_mode: TurnDisplayMode::parse(&v["chatDisplay"]),
             chat_outline_enabled: v["chatOutlineEnabled"].as_bool().unwrap_or(true),
@@ -866,6 +869,7 @@ impl AppSettings {
             "contentWidth": self.content_width.as_str(),
             "syntaxTheme": self.syntax_theme.as_str(),
             "sendShortcut": self.send_shortcut.as_str(),
+            "serviceUrlBehavior": self.service_url_behavior.as_str(),
             "sendBehavior": self.send_behavior.as_str(),
             "chatDisplay": self.turn_display_mode.as_str(),
             "chatOutlineEnabled": self.chat_outline_enabled,
@@ -1252,6 +1256,22 @@ mod tests {
         assert_eq!(s.usage.display_as, UsageDisplay::Remaining);
         assert_eq!(s.usage.pins, None);
     }
+    #[test]
+    fn service_url_behavior_round_trip() {
+        use ServiceUrlBehavior::*;
+        let mut store = PreferenceStore::in_memory();
+        assert_eq!(store.app_settings().service_url_behavior, Ask);
+        store.set(APP_SETTINGS_KEY, json!({"serviceUrlBehavior":"unknown"}));
+        assert_eq!(store.app_settings().service_url_behavior, Ask);
+        for (choice, key) in [(InApp, "in-app"), (External, "external"), (Ask, "ask")] {
+            let mut settings = store.app_settings();
+            settings.service_url_behavior = choice;
+            store.set_app_settings(&settings);
+            assert_eq!(store.get(APP_SETTINGS_KEY).unwrap()["serviceUrlBehavior"], key);
+            assert_eq!(store.app_settings().service_url_behavior, choice);
+        }
+    }
+
     #[test]
     fn language_round_trip() {
         let mut store = PreferenceStore::in_memory();

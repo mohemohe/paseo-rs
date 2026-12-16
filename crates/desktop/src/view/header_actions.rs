@@ -371,6 +371,61 @@ fn script_link(script: &WorkspaceScript, endpoint: Option<&str>) -> Option<Strin
     ))
 }
 
+fn service_url_dialog(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
+    let lang = state.settings.lang();
+    if let Some(prompt) = &state.service_url_prompt {
+        use crate::preferences::ServiceUrlBehavior;
+        use crate::sidebar_actions::choose_service_url;
+        let external = tr(lang, "外部ブラウザ");
+        let internal = tr(lang, "Paseoで");
+        rune_kit::Dialog::new("service-url-dialog", tr(lang, "サービスURLを開く"))
+            .open(true)
+            .width(480.)
+            .fit()
+            .child(
+                text(trf(lang, "{0}を開きますか？", &[&prompt.url]))
+                    .w_full()
+                    .wrap()
+                    .color(t.foreground),
+            )
+            .child(
+                rune_kit::Checkbox::new(prompt.remember)
+                    .label(tr(lang, "次回から確認しない"))
+                    .on_toggle(|s: &mut State| {
+                        if let Some(prompt) = &mut s.service_url_prompt {
+                            prompt.remember = !prompt.remember;
+                        }
+                    })
+                    .build(kit)
+                    .key("service-url-remember"),
+            )
+            .footer(
+                row()
+                    .gap(8.)
+                    .child(super::action_button(
+                        "service-url-external",
+                        external,
+                        external,
+                        true,
+                        t.surface3,
+                        t.foreground,
+                        |s, tx| choose_service_url(s, tx, ServiceUrlBehavior::External),
+                    ))
+                    .child(super::action_button(
+                        "service-url-in-app",
+                        internal,
+                        internal,
+                        true,
+                        t.accent,
+                        t.accent_foreground,
+                        |s, tx| choose_service_url(s, tx, ServiceUrlBehavior::InApp),
+                    )),
+            )
+            .on_close(|s: &mut State| s.service_url_prompt = None)
+            .build(kit, layer);
+    }
+}
+
 pub(super) fn scripts_button(
     state: &State,
     t: &Theme,
@@ -379,6 +434,7 @@ pub(super) fn scripts_button(
 ) -> Option<El> {
     let lang = state.settings.lang();
     use crate::bridge::SetupCommand;
+    service_url_dialog(state, t, kit, layer);
     let scripts = state.workspace_scripts()?;
     let open = state.open_menu == Some(ShellMenu::Scripts);
     let (running, tone) = scripts_summary(scripts);
@@ -458,7 +514,7 @@ pub(super) fn scripts_button(
                     .lead(icon(&icons::EXTERNAL_LINK, metrics::ICON_MD).color(t.foreground_muted))
                     .on_select_tx(move |s: &mut State, tx| {
                         set_open_menu(s, None);
-                        crate::sidebar_actions::open_plugin_link(s, tx, &url);
+                        crate::sidebar_actions::open_service_url(s, tx, &url);
                     }),
             );
         }

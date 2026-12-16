@@ -1473,6 +1473,7 @@ pub struct State {
     /// Workspace, pane (when split), source and drop target during a tab drag.
     pub(crate) tab_drag: Option<(String, Option<u64>, WorkspaceTabSlot, WorkspaceTabSlot)>,
     pub(crate) browsers: BTreeMap<String, crate::browser::BrowserState>,
+    pub(crate) service_url_prompt: Option<crate::sidebar_actions::ServiceUrlPrompt>,
     next_browser_id: u64,
     /// Split tree and focused pane for each workspace.
     pub workspace_tabs: BTreeMap<String, WorkspaceLayout>,
@@ -1871,6 +1872,7 @@ impl Default for State {
             layout: Default::default(),
             tab_drag: None,
             browsers: BTreeMap::new(),
+            service_url_prompt: None,
             next_browser_id: 0,
             workspace_tabs: BTreeMap::new(),
             active_tab: ActiveTab::Agent,
@@ -5224,7 +5226,7 @@ impl State {
 
     pub(crate) fn commit_browser_address(&mut self, id: &str) {
         if let Some(browser) = self.browsers.get_mut(id)
-            && browser.commit()
+            && browser.commit_in(self.settings.lang())
         {
             self.layout.dirty = true;
         }
