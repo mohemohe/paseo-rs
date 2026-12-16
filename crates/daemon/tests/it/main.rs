@@ -21,6 +21,7 @@ mod agent_config;
 mod agent_creation_lifecycle;
 mod agent_directory_sync;
 mod agent_fork_metrics;
+mod agent_hello;
 mod agent_import;
 mod agent_lifecycle;
 mod agent_ops;

@@ -2040,6 +2040,7 @@ async fn handle_text_message(
                 return false;
             }
             connection.decoder = FrameDecoder::new(config);
+            services.agent.register_agent_event_connection(ctx).await;
             if !ctx.owned_subscriptions()
                 && ctx.has_any_permission(&[DaemonPermission::WorkspaceWrite])
                 && let Some(value) = capabilities

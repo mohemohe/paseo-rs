@@ -517,6 +517,7 @@ struct AgentStreamObserver {
 }
 
 struct AgentEventConnection {
+    implicit: ImplicitAgentDelivery,
     outbound: OutboundSender,
     permission_access: AgentPermissionEventAccess,
 }
@@ -755,8 +756,12 @@ impl AgentService {
             .map_err(|e| e.to_string())
     }
 
-    pub(crate) async fn handle(&self, ctx: &SessionContext, message: AgentRequest) {
+    pub(crate) async fn register_agent_event_connection(&self, ctx: &SessionContext) {
         register_agent_event_connection(self.inner.clone(), ctx).await;
+    }
+
+    pub(crate) async fn handle(&self, ctx: &SessionContext, message: AgentRequest) {
+        self.register_agent_event_connection(ctx).await;
         match message {
             AgentRequest::Create(payload) => {
                 self.handle_create(ctx, *payload, AgentCreateReplyKind::Modern)
@@ -3107,14 +3112,15 @@ async fn register_agent_observer(
     });
 }
 
-/// Registers the source for implicit permission broadcasts of every agent (legacy sources
-/// without `explicit_event_subscriptions` only).
+/// Legacy sources opt out of permission events and timeline streams independently.
 async fn register_agent_event_connection(inner: Arc<AgentServiceInner>, ctx: &SessionContext) {
-    if !ctx.receives_implicit_agent_events() {
+    let implicit = implicit_agent_delivery(ctx);
+    if !implicit.events && !implicit.streams {
         return;
     }
     let connection_id = ctx.connection_id();
     let connection = AgentEventConnection {
+        implicit,
         outbound: ctx.outbound(),
         permission_access: agent_permission_event_access(ctx),
     };
@@ -6795,7 +6801,7 @@ async fn broadcast_session_message(
 ) {
     let recipients = {
         let state = inner.state.lock().await;
-        implicit_agent_stream_recipients(&state, agent_id, &HashSet::new())
+        implicit_agent_stream_recipients(&state, agent_id, &HashSet::new(), false)
     };
     if recipients.is_empty() {
         return;
@@ -6842,7 +6848,7 @@ async fn timeline_recipients(
         }
     }
     recipients.extend(implicit_agent_stream_recipients(
-        &state, agent_id, &delivered,
+        &state, agent_id, &delivered, true,
     ));
     recipients
 }
@@ -6978,7 +6984,9 @@ fn agent_permission_event_recipients(
 ) -> Vec<OutboundSender> {
     let mut by_connection: HashMap<u64, OutboundSender> = HashMap::new();
     for (connection_id, connection) in &state.agent_event_connections {
-        if agent_permission_event_allowed(connection.permission_access, message) {
+        if connection.implicit.events
+            && agent_permission_event_allowed(connection.permission_access, message)
+        {
             by_connection.insert(*connection_id, connection.outbound.clone());
         }
     }
@@ -7014,6 +7022,7 @@ fn implicit_agent_stream_recipients(
     state: &AgentServiceState,
     agent_id: &str,
     delivered: &HashSet<u64>,
+    include_idle_sources: bool,
 ) -> Vec<TimelineRecipient> {
     let internal = state.live.get(agent_id).is_some_and(|live| live.internal);
     let mut by_connection: HashMap<u64, TimelineRecipient> = HashMap::new();
@@ -7034,11 +7043,21 @@ fn implicit_agent_stream_recipients(
         }
     }
     if !internal {
-        // Upstream legacy clients receive agent streams without an explicit
-        // selective timeline subscription. Directory subscribers are the only
-        // subscription-capable connections modeled by this MVP slice, so they
-        // stand in for that legacy fan-out; exact-id observers above remain
-        // the selective path and are also the only recipients for internal agents.
+        // Only agent_stream reaches idle sources. Keep agent_status observer-scoped.
+        if include_idle_sources {
+            for (id, source) in &state.agent_event_connections {
+                if source.implicit.streams && source.permission_access.request {
+                    by_connection
+                        .entry(*id)
+                        .or_insert_with(|| TimelineRecipient {
+                            outbound: source.outbound.clone(),
+                            subscription_id: None,
+                            applies_rewinds: source.implicit.applies_rewinds,
+                            plugin_items: source.implicit.plugin_items,
+                        });
+                }
+            }
+        }
         for subscriber in state.subscribers.values() {
             if subscriber.implicit.streams && subscriber.permission_access.request {
                 by_connection
