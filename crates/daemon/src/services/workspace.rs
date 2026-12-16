@@ -160,6 +160,7 @@ struct WorkspaceServiceInner {
     directory: Arc<DirectorySync>,
     creations: CreationStore,
     scripts: scripts::Scripts,
+    bound_host: Option<std::net::IpAddr>,
     setups: setup::Setups,
     /// Acquired before operation_lock and held through embedded agent launch.
     receipt_locks: KeyedLocks,
@@ -249,16 +250,27 @@ impl From<worktree::WorktreeError> for CreateError {
 }
 
 impl WorkspaceService {
+    #[cfg(test)]
     pub(crate) fn new(
         paseo_home: PathBuf,
         registries: &SharedRegistries,
         git: GitRuntimeService,
+    ) -> Self {
+        Self::new_with_listener(paseo_home, registries, git, None)
+    }
+
+    pub(super) fn new_with_listener(
+        paseo_home: PathBuf,
+        registries: &SharedRegistries,
+        git: GitRuntimeService,
+        bound_host: Option<std::net::IpAddr>,
     ) -> Self {
         let service = Self {
             agents: None,
             inner: Arc::new(WorkspaceServiceInner {
                 naming_launch: Default::default(),
                 scripts: scripts::Scripts::default(),
+                bound_host,
                 setups: setup::Setups::default(),
                 creations: CreationStore::new(&paseo_home),
                 receipt_locks: KeyedLocks::default(),

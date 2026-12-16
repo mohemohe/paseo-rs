@@ -263,25 +263,16 @@ fn worktree_port(root: &Path) -> Option<u16> {
         .ok()
 }
 
-fn service_host(listen: &str) -> &'static str {
-    let Ok(entries) = paseo_core::split_listen(listen) else {
-        return "127.0.0.1";
-    };
-    if let Some(entry) = entries.first()
-        && let Ok(paseo_core::ListenTarget::Tcp { host, .. }) =
-            paseo_core::parse_listen_string(entry)
-        && !matches!(
-            host.trim().to_ascii_lowercase().as_str(),
-            "" | "localhost" | "127.0.0.1" | "::1" | "[::1]"
-        )
-    {
-        return "0.0.0.0";
+fn service_host(host: Option<std::net::IpAddr>) -> &'static str {
+    if host.is_some_and(|ip| !ip.is_loopback()) {
+        "0.0.0.0"
+    } else {
+        "127.0.0.1"
     }
-    "127.0.0.1"
 }
 
-fn service_env(cmd: &mut Command, plan: &Plan, name: &str, listen: &str) {
-    cmd.env("HOST", service_host(listen));
+fn service_env(cmd: &mut Command, plan: &Plan, name: &str, host: Option<std::net::IpAddr>) {
+    cmd.env("HOST", service_host(host));
     for (peer, port) in &plan.ports {
         let key = env_name(peer);
         let url = format!("http://localhost:{port}");
@@ -404,6 +395,17 @@ impl WorkspaceService {
             .ok_or_else(|| format!("Script '{name}' is not configured in paseo.json"))?;
         let root = w.worktree_root.as_deref().unwrap_or(&w.cwd);
         let source = w.main_repo_root.as_deref().unwrap_or(root);
+        let cwd = w.cwd.clone();
+        let live_branch =
+            tokio::task::spawn_blocking(move || super::worktree::current_branch(Path::new(&cwd)))
+                .await
+                .map_err(|e| e.to_string())?
+                .ok()
+                .flatten();
+        let branch = live_branch
+            .as_deref()
+            .or(w.branch.as_deref())
+            .unwrap_or_default();
         let mut cmd = Command::new("bash");
         cmd.args(["-c", &c.command])
             .current_dir(&w.cwd)
@@ -412,7 +414,7 @@ impl WorkspaceService {
             .env("PASEO_SOURCE_CHECKOUT_PATH", source)
             .env("PASEO_ROOT_PATH", source)
             .env("PASEO_WORKTREE_PATH", root)
-            .env("PASEO_BRANCH_NAME", w.branch.as_deref().unwrap_or_default())
+            .env("PASEO_BRANCH_NAME", branch)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -442,11 +444,6 @@ impl WorkspaceService {
         let plan = if let Some(previous) = previous {
             let daemon = paseo_core::read_persisted_config(&self.inner.paseo_home, false)
                 .map_err(|e| e.to_string())?;
-            let listen = paseo_core::config::resolve_listen_address(
-                None,
-                |key| std::env::var(key).ok(),
-                &daemon,
-            );
             let allocator = Allocator {
                 policy: config
                     .worktree
@@ -455,10 +452,10 @@ impl WorkspaceService {
                     .or_else(|| daemon.worktrees.as_ref()?.service_ports.as_ref()),
                 cwd: &w.cwd,
                 workspace_id: id,
-                branch: w.branch.as_deref().unwrap_or_default(),
+                branch,
             };
             let plan = scripts.registry.plan(previous, &config, &allocator).await?;
-            service_env(&mut cmd, &plan, name, &listen);
+            service_env(&mut cmd, &plan, name, self.inner.bound_host);
             Some(plan)
         } else {
             None
@@ -473,7 +470,8 @@ impl WorkspaceService {
             ));
         }
         let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-        let service_port = plan.map(|plan| {
+        let service_port = plan.map(|mut plan| {
+            plan.running.insert(name.into());
             let port = plan.ports[name];
             state.plans.insert(id.into(), plan);
             port
@@ -532,9 +530,16 @@ impl WorkspaceService {
 mod tests {
     #[test]
     fn service_host_selection() {
-        for listen in ["", "localhost:6767", "127.0.0.1:6767", "[::1]:6767"] {
-            assert_eq!(super::service_host(listen), "127.0.0.1");
+        assert_eq!(super::service_host(None), "127.0.0.1");
+        for host in ["127.0.0.1", "127.0.0.2", "::1"] {
+            assert_eq!(
+                super::service_host(Some(host.parse().unwrap())),
+                "127.0.0.1"
+            );
         }
-        assert_eq!(super::service_host("0.0.0.0:6767"), "0.0.0.0");
+        assert_eq!(
+            super::service_host(Some("0.0.0.0".parse().unwrap())),
+            "0.0.0.0"
+        );
     }
 }

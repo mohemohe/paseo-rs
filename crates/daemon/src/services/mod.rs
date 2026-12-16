@@ -159,7 +159,13 @@ impl DaemonServices {
             Arc::clone(&integrations.claude_usage),
             Arc::clone(&events),
         );
-        let mut workspace = WorkspaceService::new(paseo_home.clone(), &registries, git);
+        // Transport publishes the main listener's local_addr, or a Unix socket path.
+        let bound_host = listen
+            .parse::<std::net::SocketAddr>()
+            .ok()
+            .map(|addr| addr.ip());
+        let mut workspace =
+            WorkspaceService::new_with_listener(paseo_home.clone(), &registries, git, bound_host);
         let agent = AgentService::new(
             paseo_home.clone(),
             &registries,

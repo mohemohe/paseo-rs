@@ -45,10 +45,16 @@ impl Fixture {
         git(&seed, &["config", "user.email", "test@example.invalid"]);
         fs::write(
             seed.join("paseo.json"),
-            r#"{"worktree":{"setup":"echo ready > setup-marker"},"scripts":{"check":{"command":"touch script-marker"}}}"#,
+            r#"{"worktree":{"setup":"echo ready > setup-marker","servicePorts":{"portScript":"./pick"}},"scripts":{"check":{"type":"service","command":"touch script-marker"}}}"#,
         )
         .unwrap();
-        git(&seed, &["add", "paseo.json"]);
+        fs::write(
+            seed.join("pick"),
+            "#!/bin/sh\ntouch port-marker\necho 32123\n",
+        )
+        .unwrap();
+        fs::set_permissions(seed.join("pick"), fs::Permissions::from_mode(0o755)).unwrap();
+        git(&seed, &["add", "paseo.json", "pick"]);
         git(&seed, &["commit", "-m", "base"]);
         git(dir, &["clone", "--bare", "seed", "widgets.git"]);
         git(dir, &["clone", "widgets.git", "repo"]);
@@ -277,6 +283,15 @@ async fn fork_checkout_blocks_automation_until_approved_after_restart() {
         script["error"],
         "Scripts are blocked for PR #7 from Dev/widgets. Run setup to allow them."
     );
+    let legacy = client
+        .request(
+            json!({"type":"start_workspace_script_request","workspaceId":id,"scriptName":"check"}),
+            "start_workspace_script_response",
+        )
+        .await;
+    assert_eq!(legacy["error"], script["error"]);
+    assert!(path.join("pick").exists());
+    assert!(!path.join("port-marker").exists());
     assert!(!path.join("script-marker").exists());
     assert!(!path.join("setup-marker").exists());
 

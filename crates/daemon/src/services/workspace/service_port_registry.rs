@@ -13,11 +13,14 @@ pub(super) struct Registry(Mutex<HashMap<u16, Weak<()>>>);
 #[derive(Default, Clone)]
 pub(super) struct Plan {
     pub ports: HashMap<String, u16>,
+    pub running: HashSet<String>,
+    policy: Option<paseo_core::config::ServicePortAllocation>,
     leases: HashMap<String, Arc<()>>,
 }
 
 impl Plan {
     pub fn release(&mut self, name: &str) {
+        self.running.remove(name);
         self.ports.remove(name);
         self.leases.remove(name);
     }
@@ -93,15 +96,44 @@ impl Registry {
         if !collisions.is_empty() {
             return Err(collisions.join("; "));
         }
-        let mut reserved: HashSet<_> = plan.ports.values().copied().collect();
+        // Keep live ports pinned. Reuse an idle dynamic reservation only if
+        // the policy is unchanged and no explicit declaration takes its port.
+        let mut reserved = HashSet::new();
         for &name in &services {
-            if !plan.ports.contains_key(name)
-                && let Some(port) = configured_port(&config.scripts[name])
+            if let Some(port) = configured_port(&config.scripts[name])
+                && !reserved.insert(port)
             {
-                if !reserved.insert(port) {
-                    return Err(format!("Service '{name}' has a duplicate port {port}"));
-                }
-                plan.ports.insert(name.clone(), port);
+                return Err(format!("Service '{name}' has a duplicate port {port}"));
+            }
+        }
+        for name in &plan.running {
+            let port = plan.ports[name];
+            if config
+                .scripts
+                .get(name)
+                .filter(|c| c.service)
+                .and_then(configured_port)
+                != Some(port)
+                && !reserved.insert(port)
+            {
+                return Err(format!("Service '{name}' has a duplicate port {port}"));
+            }
+        }
+        plan.ports.retain(|name, port| {
+            plan.running.contains(name)
+                || (plan.policy.as_ref() == a.policy
+                    && plan.leases.contains_key(name)
+                    && config
+                        .scripts
+                        .get(name)
+                        .is_some_and(|c| c.service && configured_port(c).is_none())
+                    && reserved.insert(*port))
+        });
+        plan.leases.retain(|name, _| plan.ports.contains_key(name));
+        plan.policy = a.policy.cloned();
+        for &name in &services {
+            if let Some(port) = configured_port(&config.scripts[name]) {
+                plan.ports.entry(name.clone()).or_insert(port);
             }
         }
         for name in services {
