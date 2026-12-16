@@ -1,0 +1,328 @@
+//! Real local pull refs, with only GitHub's metadata API replaced.
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use crate::workspace_rpc::{Client, offline};
+use paseo_daemon::{DaemonHandle, start_daemon_with_integrations};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+fn git(cwd: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(cwd)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git {args:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+struct Fixture {
+    root: TempDir,
+    repo: PathBuf,
+    tip: String,
+    daemon: DaemonHandle,
+    client: Client,
+}
+
+impl Fixture {
+    async fn new(fork: bool) -> Self {
+        Self::with_command(fork, None).await
+    }
+
+    async fn with_command(fork: bool, command: Option<PathBuf>) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        git(dir, &["init", "-b", "main", "seed"]);
+        let seed = dir.join("seed");
+        git(&seed, &["config", "user.name", "Test"]);
+        git(&seed, &["config", "user.email", "test@example.invalid"]);
+        fs::write(
+            seed.join("paseo.json"),
+            r#"{"worktree":{"setup":"echo ready > setup-marker"}}"#,
+        )
+        .unwrap();
+        git(&seed, &["add", "paseo.json"]);
+        git(&seed, &["commit", "-m", "base"]);
+        git(dir, &["clone", "--bare", "seed", "widgets.git"]);
+        git(dir, &["clone", "widgets.git", "repo"]);
+        // The source clone knows only main. The PR commit must be fetched.
+        git(&seed, &["commit", "--allow-empty", "-m", "PR head"]);
+        let tip = git(&seed, &["rev-parse", "HEAD"]);
+        let origin = dir.join("widgets.git");
+        git(&origin, &["fetch", "../seed", "HEAD:refs/pull/7/head"]);
+        if !fork {
+            git(&origin, &["update-ref", "refs/heads/feature", &tip]);
+        }
+        let repo = dir.join("repo");
+        git(&repo, &["config", "core.hooksPath", "/dev/null"]);
+        let (config, mut integrations) = offline(&dir.join("home"));
+        if let Some(command) = command {
+            fs::create_dir_all(&config.paseo_home).unwrap();
+            fs::write(
+                config.paseo_home.join("config.json"),
+                json!({
+                    "agents":{"providers":{"claude":{"command":[command]}}}
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        let response = json!({"data":{"repository":{"pullRequest":{
+            "number":7,"headRefName":"feature","baseRefName":"main",
+            "isCrossRepository":fork,
+            "headRepositoryOwner":{"login":if fork {"Dev"} else {"Acme"}},
+            "headRepository":{"url":origin}
+        }}}});
+        integrations.gh_program = dir.join("gh");
+        let script = format!(
+            r#"#!/bin/sh
+echo "$*" >> "$(dirname "$0")/argv"
+case "$1 $2" in
+ "repo view") echo '{{"owner":{{"login":"Acme"}},"name":"widgets","defaultBranchRef":{{"name":"main"}}}}';;
+ "api graphql") echo '{response}';;
+ "api --hostname") exit 0;;
+ *) exit 1;;
+esac
+"#
+        );
+        fs::write(&integrations.gh_program, script).unwrap();
+        fs::set_permissions(&integrations.gh_program, fs::Permissions::from_mode(0o755)).unwrap();
+        let daemon = start_daemon_with_integrations(config, integrations)
+            .await
+            .unwrap();
+        let client = Client::connect(&daemon, None).await;
+        Self {
+            root,
+            repo,
+            tip,
+            daemon,
+            client,
+        }
+    }
+
+    async fn create(&mut self, mut source: Value) -> Value {
+        source["kind"] = json!("worktree");
+        source["cwd"] = json!(self.repo);
+        self.client
+            .request(
+                json!({"type":"workspace.create.request","source":source}),
+                "workspace.create.response",
+            )
+            .await
+    }
+
+    fn check_head(&self, reply: &Value, branch: &str) -> PathBuf {
+        assert_eq!(reply["error"], Value::Null, "{reply}");
+        let path = PathBuf::from(reply["workspace"]["workspaceDirectory"].as_str().unwrap());
+        assert_eq!(git(&path, &["rev-parse", "HEAD"]), self.tip);
+        assert_eq!(git(&path, &["branch", "--show-current"]), branch);
+        let argv = fs::read_to_string(self.root.path().join("argv")).unwrap();
+        assert!(
+            argv.contains("repo view")
+                && argv.contains("api graphql")
+                && argv.contains("-F number=7"),
+            "{argv}"
+        );
+        assert!(!argv.contains("pr checkout"));
+        path
+    }
+
+    async fn check_fork(&mut self, reply: &Value, branch: &str) {
+        let path = self.check_head(reply, branch);
+        let meta = metadata(&path);
+        assert_eq!(
+            meta["changeRequestLookupTarget"],
+            json!({"headRef":"feature","localBranchName":branch,"changeRequestNumber":7,"headRepositoryOwner":"Dev"})
+        );
+        let expected = json!({"kind":"change_request","forge":"github","number":7,"headRepository":"Dev/widgets"});
+        assert_eq!(meta["untrustedSource"], expected);
+        let id = &reply["workspace"]["id"];
+        let records: Vec<Value> = serde_json::from_slice(
+            &fs::read(self.root.path().join("home/projects/workspaces.json")).unwrap(),
+        )
+        .unwrap();
+        let record = records.iter().find(|r| r["workspaceId"] == *id).unwrap();
+        assert_eq!(record["untrustedSource"], expected);
+        assert_eq!(
+            git(&path, &["config", &format!("branch.{branch}.pushRemote")]),
+            "paseo-pr-7"
+        );
+        assert_eq!(
+            git(&path, &["config", "remote.paseo-pr-7.push"]),
+            "HEAD:refs/heads/feature"
+        );
+        // The creation response can precede automatic setup. A started setup
+        // retains a snapshot even after its command finishes.
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let status = self
+            .client
+            .request(
+                json!({"type":"workspace_setup_status_request","workspaceId":id}),
+                "workspace_setup_status_response",
+            )
+            .await;
+        assert_eq!(status["snapshot"], Value::Null, "{status}");
+        assert!(!path.join("setup-marker").exists());
+    }
+}
+
+fn metadata(path: &Path) -> Value {
+    let dir = git(path, &["rev-parse", "--absolute-git-dir"]);
+    serde_json::from_slice(&fs::read(Path::new(&dir).join("paseo/worktree.json")).unwrap()).unwrap()
+}
+
+fn source() -> Value {
+    json!({"kind":"change_request","forge":"github","number":7})
+}
+
+#[tokio::test]
+async fn checkout_source_takes_precedence_and_tracks_head() {
+    let mut f = Fixture::new(false).await;
+    f.client
+        .request(
+            json!({"type":"session.events.set_subscription.request","events":["workspace_setup_progress"]}),
+            "session.events.set_subscription.response",
+        )
+        .await;
+    let reply = f
+        .create(json!({"action":"checkout","checkoutSource":source(),"githubPrNumber":99}))
+        .await;
+    let path = f.check_head(&reply, "feature");
+    assert_eq!(
+        git(&path, &["rev-parse", "--abbrev-ref", "@{upstream}"]),
+        "origin/feature"
+    );
+    let meta = metadata(&path);
+    assert_eq!(
+        meta["changeRequestLookupTarget"],
+        json!({"headRef":"feature","localBranchName":"feature","changeRequestNumber":7})
+    );
+    assert!(meta.get("untrustedSource").is_none());
+    assert!(meta.get("firstAgentBranchAutoName").is_none());
+    loop {
+        let event = f.client.event("workspace_setup_progress").await;
+        if event["status"] != "running" {
+            assert_eq!(event["status"], "completed", "{event}");
+            break;
+        }
+    }
+    assert!(path.join("setup-marker").exists());
+    f.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn legacy_number_implies_checkout() {
+    let mut f = Fixture::new(false).await;
+    let reply = f.create(json!({"githubPrNumber":7})).await;
+    f.check_head(&reply, "feature");
+    f.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn fork_checkout_skips_setup() {
+    let mut f = Fixture::new(true).await;
+    let reply = f.create(json!({"checkoutSource":source()})).await;
+    f.check_fork(&reply, "dev/feature").await;
+    f.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn paseo_request_handles_fork_prefix_collision_and_skips_setup() {
+    let mut f = Fixture::new(true).await;
+    git(&f.repo, &["branch", "dev"]);
+    let reply = f
+        .client
+        .request(
+            json!({
+                "type":"create_paseo_worktree_request","cwd":f.repo,
+                "action":"checkout","checkoutSource":source()
+            }),
+            "create_paseo_worktree_response",
+        )
+        .await;
+    f.check_fork(&reply, "dev-1/feature").await;
+    f.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn branch_off_uses_fetched_pull_ref() {
+    let mut f = Fixture::new(false).await;
+    let reply = f
+        .create(json!({"action":"branch-off","branchName":"stacked","checkoutSource":source()}))
+        .await;
+    f.check_head(&reply, "stacked");
+    assert_eq!(
+        git(&f.repo, &["rev-parse", "refs/paseo/change-requests/7"]),
+        f.tip
+    );
+    f.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn explicit_checkout_requires_a_target() {
+    let mut f = Fixture::new(false).await;
+    let reply = f.create(json!({"action":"checkout"})).await;
+    assert_eq!(
+        reply["error"], r#"action "checkout" requires refName or checkoutSource"#,
+        "{reply}"
+    );
+    assert!(reply["workspace"].is_null());
+    f.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn agent_checkout_pr_uses_resolved_worktree() {
+    let fake = crate::fake_claude::find().expect("fake Claude binary");
+    let mut f = Fixture::with_command(false, Some(fake)).await;
+    let reply = f
+        .client
+        .request(
+            json!({
+                "type":"agent.create.request",
+                "config":{"cwd":f.repo,"provider":"claude"},
+                "worktree":{"mode":"checkout-pr","prNumber":7}
+            }),
+            "agent.create.response",
+        )
+        .await;
+    assert_eq!(reply["error"], Value::Null, "{reply}");
+    let cwd = Path::new(reply["agent"]["cwd"].as_str().unwrap());
+    assert_eq!(git(cwd, &["branch", "--show-current"]), "feature");
+    assert_eq!(git(cwd, &["rev-parse", "HEAD"]), f.tip);
+    f.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn forge_errors_precede_pr_lookup() {
+    let mut f = Fixture::new(false).await;
+    let reply = f
+        .create(json!({"checkoutSource":{"kind":"change_request","forge":"gitlab","number":7}}))
+        .await;
+    assert_eq!(
+        reply["error"], "Checkout from change request is not supported for gitlab yet",
+        "{reply}"
+    );
+    git(
+        &f.repo,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://gitlab.com/Acme/widgets.git",
+        ],
+    );
+    let reply = f.create(json!({"checkoutSource":source()})).await;
+    assert_eq!(
+        reply["error"], "Checkout source is for github, but this workspace resolved to gitlab",
+        "{reply}"
+    );
+    assert!(!f.root.path().join("argv").exists());
+    f.daemon.shutdown().await.unwrap();
+}

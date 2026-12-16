@@ -74,8 +74,6 @@ use describe::{apply_git_snapshot, describe_workspace_record};
 
 /// Upstream `delivery.begin("workspaces", ...)` family (also the legacy slot).
 const WORKSPACES_SUBSCRIPTION_FAMILY: &str = "workspaces";
-const MVP_UNSUPPORTED_CODE: &str = "mvp_unsupported";
-const MVP_UNSUPPORTED_MESSAGE: &str = "not supported by paseo-rs MVP";
 
 pub(crate) enum WorkspaceRequest {
     Create(Box<WorkspaceCreateRequestPayload>, AgentService),
@@ -947,7 +945,22 @@ pub(crate) struct WorkspaceUpdatePublisher {
 }
 
 impl WorkspaceUpdatePublisher {
+    pub(crate) fn git_runtime(&self) -> &GitRuntimeService {
+        &self.inner.git
+    }
+
+    async fn workspace_is_untrusted(&self, workspace_id: &str) -> bool {
+        let registry = self.inner.workspaces.clone();
+        let id = workspace_id.to_owned();
+        // Only start setup automatically when the registry confirms the source is trusted.
+        !matches!(tokio::task::spawn_blocking(move || registry.get(&id)).await,
+            Ok(Ok(Some(record))) if record.untrusted_source.is_none())
+    }
+
     pub(crate) async fn schedule_worktree_setup(&self, workspace_id: &str) {
+        if self.workspace_is_untrusted(workspace_id).await {
+            return;
+        }
         let service = WorkspaceService {
             agents: None,
             inner: self.inner.clone(),
@@ -1057,15 +1070,6 @@ fn validate_create_request(payload: &WorkspaceCreateRequestPayload) -> Option<Cr
         return Some(CreateError::invalid(
             "Public internal workspaces were removed; use background workspace creation.",
         ));
-    }
-    if let WorkspaceCreateSource::Worktree {
-        checkout_source,
-        github_pr_number,
-        ..
-    } = &payload.source
-        && (checkout_source.is_some() || github_pr_number.is_some())
-    {
-        return Some(worktree::change_request_unsupported().into());
     }
     None
 }
@@ -1705,7 +1709,11 @@ fn provision_worktree_source(
         ref_name: ref_name.clone().map(String::from),
         base_branch: base_branch.clone(),
         branch_name: branch_name.clone().map(String::from),
-        change_request: checkout_source.is_some() || github_pr_number.is_some(),
+        change_request: worktree::ChangeRequest::from_source(
+            &inner.git,
+            checkout_source.as_ref(),
+            *github_pr_number,
+        ),
         workspace_id: workspace_id.to_owned(),
         title: workspace_title(payload),
         metadata: payload.metadata.clone(),

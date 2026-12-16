@@ -4,6 +4,7 @@ use super::{
     snapshot::GitCli,
 };
 use crate::services::workspace::remote::parse_git_remote_location;
+use paseo_core::workspace_provisioning::{ChangeRequestCheckoutTarget, CheckoutRef};
 use serde_json::Value;
 
 const QUERY: &str = "
@@ -27,26 +28,57 @@ query PullRequestCheckoutTarget($owner: String!, $name: String!, $number: Int!) 
 const NO_REPO: &str = "Unable to resolve GitHub repository for pull request checkout";
 const NO_PR: &str = "Pull request not found";
 
-/// Everything worktree creation needs to check out a GitHub PR.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChangeRequestCheckoutTarget {
-    pub forge: String,
-    pub number: u64,
-    pub base_ref: String,
-    pub head_ref: String,
-    pub head_repository_owner: Option<String>,
-    /// Present for untrusted forks, even when the head repository was deleted.
-    pub head_repository: Option<String>,
-    pub is_cross_repository: bool,
-    pub local_branch_name: String,
-    pub checkout_refs: Vec<CheckoutRef>,
-    pub push_remote_url: Option<String>,
-    pub track_origin_head: bool,
-}
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CheckoutRef {
-    pub remote_name: Option<String>,
-    pub remote_ref: String,
+impl super::GitRuntimeService {
+    // Runs on the creation worker alongside the other blocking Git commands.
+    pub(crate) fn resolve_worktree_pr(
+        &self,
+        cwd: &std::path::Path,
+        forge: Option<&str>,
+        number: u64,
+        supplied: Option<&str>,
+    ) -> Result<ChangeRequestCheckoutTarget, String> {
+        use super::forge::{ForgeTarget, forge_target};
+        let url = GitCli::new(cwd)
+            .stdout(&["remote", "get-url", "origin"])
+            .unwrap_or_default();
+        let inner = &self.inner;
+        let target = inner.resolver.resolve(
+            &url,
+            forge_target(Some(&url)),
+            &inner.gh_program,
+            &inner.glab_program,
+            &inner.ssh_program,
+            cwd,
+        );
+        let resolved = match &target {
+            ForgeTarget::GitHub { .. } => Some("github"),
+            ForgeTarget::GitLab { .. } => Some("gitlab"),
+            _ => None,
+        };
+        let forge = forge.filter(|v| !v.is_empty());
+        if let (Some(source), Some(workspace)) = (forge, resolved)
+            && source != workspace
+        {
+            return Err(format!(
+                "Checkout source is for {source}, but this workspace resolved to {workspace}"
+            ));
+        }
+        let forge = resolved.or(forge).unwrap_or("github");
+        if forge != "github" {
+            return Err(format!(
+                "Checkout from change request is not supported for {forge} yet"
+            ));
+        }
+        let gh = GhCli {
+            host: match &target {
+                ForgeTarget::GitHub { web_host } => web_host,
+                _ => "github.com",
+            },
+            program: &inner.gh_program,
+            cwd,
+        };
+        resolve_github_change_request_checkout(&gh, number, supplied).map_err(|e| e.message())
+    }
 }
 
 fn error(message: &str) -> GhError {
@@ -132,31 +164,7 @@ fn repository(owner: Option<&str>, url: Option<&str>) -> String {
 }
 
 /// The injected CLI carries the repository root in its cwd.
-pub(crate) async fn resolve_github_change_request_checkout(
-    gh: &GhCli<'_>,
-    number: u64,
-    supplied_ref_name: Option<&str>,
-) -> Result<ChangeRequestCheckoutTarget, GhError> {
-    let host = gh.host.to_owned();
-    let program = gh.program.to_owned();
-    let cwd = gh.cwd.to_owned();
-    let supplied = supplied_ref_name.map(str::to_owned);
-    tokio::task::spawn_blocking(move || {
-        resolve(
-            &GhCli {
-                host: &host,
-                program: &program,
-                cwd: &cwd,
-            },
-            number,
-            supplied.as_deref(),
-        )
-    })
-    .await
-    .map_err(|e| error(&e.to_string()))?
-}
-
-fn resolve(
+pub(crate) fn resolve_github_change_request_checkout(
     gh: &GhCli<'_>,
     number: u64,
     supplied: Option<&str>,
@@ -248,7 +256,7 @@ mod tests {
     use serde_json::json;
     use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 
-    async fn run(
+    fn run(
         pr: Value,
         supplied: Option<&str>,
         config: &str,
@@ -291,7 +299,7 @@ esac
             program,
             cwd,
         };
-        let result = resolve_github_change_request_checkout(&gh, 42, supplied).await;
+        let result = resolve_github_change_request_checkout(&gh, 42, supplied);
         (result, fs::read_to_string(cwd.join("argv")).unwrap())
     }
 
@@ -299,9 +307,9 @@ esac
         json!({"number":42,"baseRefName":"main","headRefName":"feature","isCrossRepository":false,"headRepositoryOwner":{"login":"Acme"}})
     }
 
-    #[tokio::test]
-    async fn same_repository() {
-        let (result, argv) = run(pr(), None, "").await;
+    #[test]
+    fn same_repository() {
+        let (result, argv) = run(pr(), None, "");
         let target = result.unwrap();
         assert_eq!(target.base_ref, "main");
         assert_eq!(target.local_branch_name, "feature");
@@ -322,8 +330,8 @@ esac
         );
     }
 
-    #[tokio::test]
-    async fn fork_is_untrusted() {
+    #[test]
+    fn fork_is_untrusted() {
         let mut value = pr();
         value["isCrossRepository"] = json!(true);
         value["headRepositoryOwner"] = json!({"login":"Dev"});
@@ -340,7 +348,6 @@ esac
  url = https://github.com/Acme/widgets
 "#,
         )
-        .await
         .0
         .unwrap();
         assert!(target.is_cross_repository && !target.track_origin_head);
@@ -361,20 +368,20 @@ esac
         );
     }
 
-    #[tokio::test]
-    async fn supplied_ref_wins() {
-        let target = run(pr(), Some(" override "), "").await.0.unwrap();
+    #[test]
+    fn supplied_ref_wins() {
+        let target = run(pr(), Some(" override "), "").0.unwrap();
         assert_eq!(target.head_ref, "override");
         assert_eq!(target.local_branch_name, "override");
     }
 
-    #[tokio::test]
-    async fn deleted_fork_falls_back_to_view() {
+    #[test]
+    fn deleted_fork_falls_back_to_view() {
         let mut value = pr();
         value["isCrossRepository"] = json!(true);
         value["headRepositoryOwner"] = Value::Null;
         value["headRefName"] = json!(" ");
-        let (result, argv) = run(value, Some(" "), "").await;
+        let (result, argv) = run(value, Some(" "), "");
         let target = result.unwrap();
         assert_eq!(target.local_branch_name, "pr-42/from-view");
         assert_eq!(
@@ -384,9 +391,9 @@ esac
         assert!(argv.ends_with("pr view 42 --json number,title,url,state,body,labels,baseRefName,headRefName,updatedAt\n"));
     }
 
-    #[tokio::test]
-    async fn missing_pr() {
-        let (result, argv) = run(Value::Null, None, "").await;
+    #[test]
+    fn missing_pr() {
+        let (result, argv) = run(Value::Null, None, "");
         assert_eq!(result.unwrap_err().message(), "Pull request not found");
         assert!(!argv.contains("pr view"));
     }

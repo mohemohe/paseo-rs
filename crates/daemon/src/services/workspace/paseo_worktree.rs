@@ -143,8 +143,11 @@ impl WorkspaceService {
                     worktree_slug: request.worktree_slug,
                     action: request.action,
                     ref_name: request.ref_name.map(String::from),
-                    change_request: request.checkout_source.is_some()
-                        || request.github_pr_number.is_some(),
+                    change_request: worktree::ChangeRequest::from_source(
+                        &inner.git,
+                        request.checkout_source.as_ref(),
+                        request.github_pr_number.map(|n| n.0),
+                    ),
                     workspace_id: super::generate_workspace_id(),
                     base_branch: None,
                     branch_name: None,
@@ -200,9 +203,9 @@ impl WorkspaceService {
             self.update_publisher()
                 .schedule_naming(&descriptor.id, super::naming::Seed::context(&context), true)
                 .await;
-            if let Err(error) = self.start_setup(&descriptor.id).await {
-                eprintln!("Failed to start workspace setup: {error}");
-            }
+            self.update_publisher()
+                .schedule_worktree_setup(&descriptor.id)
+                .await;
         }
     }
 

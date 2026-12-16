@@ -1,11 +1,10 @@
-//! Worktree-backed workspace provisioning: the local-git subset of upstream
+//! Worktree-backed workspace provisioning: upstream
 //! `createPaseoWorktree` (packages/server/src/server/paseo-worktree-service.ts:79) and
 //! `createWorktreeCore` (packages/server/src/server/worktree-core.ts:95).
 //!
 //! The worktree itself is created by `paseo_core::workspace_provisioning::create_paseo_worktree`
 //! at `<worktrees.root>/<project hash>/<slug>` (default root `$PASEO_HOME/worktrees`), then registered as a
-//! Paseo-owned `worktree` workspace. Change-request (pull request) sources need a forge and a
-//! remote fetch, and are rejected as unsupported before any git work starts.
+//! Paseo-owned `worktree` workspace.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
@@ -27,7 +26,7 @@ use paseo_core::workspace_provisioning::{
 };
 use paseo_protocol::{EntityMetadata, WorktreeAction};
 
-use super::{MVP_UNSUPPORTED_CODE, MVP_UNSUPPORTED_MESSAGE, derive_project_key_for_checkout};
+use super::{GitRuntimeService, derive_project_key_for_checkout};
 use crate::router::iso8601_utc_now;
 
 /// Upstream `WorktreeWireErrorCode` (packages/server/src/server/worktree-errors.ts:4).
@@ -52,7 +51,7 @@ pub(crate) struct WorktreeRequest {
     pub base_branch: Option<String>,
     pub branch_name: Option<String>,
     /// The request names a change request (`checkoutSource` / `githubPrNumber`).
-    pub change_request: bool,
+    pub change_request: Option<ChangeRequest>,
     pub workspace_id: String,
     pub title: Option<String>,
     pub metadata: Option<EntityMetadata>,
@@ -88,12 +87,24 @@ pub(crate) struct ProvisionedWorktree {
     worktree_root: PathBuf,
 }
 
-/// The request names a change request, which the MVP does not check out.
-pub(crate) fn change_request_unsupported() -> WorktreeError {
-    WorktreeError::new(
-        format!("change-request worktree checkout is {MVP_UNSUPPORTED_MESSAGE}"),
-        MVP_UNSUPPORTED_CODE,
-    )
+pub(crate) struct ChangeRequest {
+    git: GitRuntimeService,
+    forge: Option<String>,
+    number: u64,
+}
+
+impl ChangeRequest {
+    pub(crate) fn from_source(
+        git: &GitRuntimeService,
+        source: Option<&paseo_protocol::ChangeRequestCheckoutSource>,
+        legacy: Option<u64>,
+    ) -> Option<Self> {
+        Some(Self {
+            git: git.clone(),
+            forge: source.and_then(|source| source.forge.clone()),
+            number: source.map(|source| source.number).or(legacy)?,
+        })
+    }
 }
 
 pub(crate) fn is_owned_checkout(path: &str, home: &Path, root: Option<&str>) -> bool {
@@ -122,9 +133,6 @@ pub(crate) fn provision_worktree_workspace(
     workspaces: &WorkspaceRegistry,
     request: &WorktreeRequest,
 ) -> Result<ProvisionedWorktree, WorktreeError> {
-    if request.change_request {
-        return Err(change_request_unsupported());
-    }
     let source_cwd = resolve_source_cwd(projects, request)?;
     let git = GitClient {
         runner: SystemProcessRunner,
@@ -213,7 +221,7 @@ fn resolve_source_cwd(
     if let Some(cwd) = request.cwd.as_deref().filter(|cwd| !cwd.is_empty()) {
         return Ok(PathBuf::from(super::resolve_directory_path(cwd)));
     }
-    let Some(project_id) = request.project_id.as_deref() else {
+    let Some(project_id) = request.project_id.as_deref().filter(|id| !id.is_empty()) else {
         return Err(WorktreeError::new(
             "cwd or projectId is required for a worktree-backed workspace",
             SOURCE_REQUIRED_CODE,
@@ -235,8 +243,7 @@ fn resolve_source_cwd(
 }
 
 /// Upstream `toIntentInput` + `resolveWorktreeCreationIntent` + slug selection
-/// (worktree-core.ts:100-135, 192-224; resolve-worktree-creation-intent.ts:95-165) for sources
-/// without a change request.
+/// (worktree-core.ts:100-135, 192-224; resolve-worktree-creation-intent.ts:95-165).
 fn resolve_creation_intent(
     repo_root: &Path,
     request: &WorktreeRequest,
@@ -247,6 +254,37 @@ fn resolve_creation_intent(
         .filter(|slug| !slug.is_empty())
         .map(normalize_worktree_slug)
         .transpose()?;
+
+    let target = request
+        .change_request
+        .as_ref()
+        .map(|pr| {
+            pr.git
+                .resolve_worktree_pr(
+                    repo_root,
+                    pr.forge.as_deref(),
+                    pr.number,
+                    request.ref_name.as_deref(),
+                )
+                .map(Box::new)
+                .map_err(WorktreeError::unknown)
+        })
+        .transpose()?;
+    if request.action != Some(WorktreeAction::BranchOff)
+        && let Some(target) = target
+    {
+        let slug = match requested_slug {
+            Some(slug) => slug,
+            None => normalize_worktree_slug(&target.local_branch_name)?,
+        };
+        return Ok((
+            slug,
+            WorktreeSource::ChangeRequest {
+                target,
+                branch_off: None,
+            },
+        ));
+    }
 
     if request.action == Some(WorktreeAction::Checkout) {
         let branch_name = request
@@ -282,6 +320,15 @@ fn resolve_creation_intent(
         Some(slug) => slug,
         None => normalize_worktree_slug(&branch_name)?,
     };
+    if let Some(target) = target {
+        return Ok((
+            slug,
+            WorktreeSource::ChangeRequest {
+                target,
+                branch_off: Some(branch_name),
+            },
+        ));
+    }
     // A supplied base, even a blank one, is validated by the core; only an omitted one defaults.
     let base_ref = match request.ref_name.clone().or(request.base_branch.clone()) {
         Some(base) => base,
@@ -445,7 +492,10 @@ fn register_worktree_workspace(
     repo_root: &str,
     created: &paseo_core::workspace_provisioning::CreatedWorktree,
 ) -> Result<(WorkspaceRecord, ProjectRecord), WorktreeError> {
-    if request.action != Some(WorktreeAction::Checkout) && request.branch_name.is_none() {
+    if request.branch_name.is_none()
+        && (request.action == Some(WorktreeAction::BranchOff)
+            || (request.action.is_none() && request.change_request.is_none()))
+    {
         paseo_core::workspace_provisioning::write_first_agent_branch_auto_name_pending(
             &created.worktree_root,
             &created.branch_name,
@@ -473,6 +523,7 @@ fn register_worktree_workspace(
     );
     record.workspace_id = request.workspace_id.clone();
     record.branch = branch;
+    record.untrusted_source = created.untrusted_source.clone();
     record.worktree_root = Some(created.worktree_root.to_string_lossy().into_owned());
     record.base_branch = created.base_ref.clone();
     record.is_paseo_owned_worktree = true;
@@ -881,7 +932,7 @@ mod tests {
             ref_name: None,
             base_branch: None,
             branch_name: None,
-            change_request: false,
+            change_request: None,
             workspace_id: paseo_core::registry::generate_workspace_id(),
             title: None,
             metadata: None,
@@ -1289,7 +1340,7 @@ mod tests {
             ref_name: Some("  ".to_owned()),
             base_branch: None,
             branch_name: None,
-            change_request: false,
+            change_request: None,
             workspace_id: "wks_0000000000000000".to_owned(),
             title: None,
             metadata: None,

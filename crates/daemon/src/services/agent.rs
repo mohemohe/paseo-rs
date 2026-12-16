@@ -4574,12 +4574,6 @@ fn validate_public_create(request: &AgentCreateRequest) -> Result<(), String> {
     if request.worktree_name.is_some() || request.git.is_some() {
         return Err("Legacy git/worktreeName agent placement was removed. Use createWorkspace({ source, agent, idempotencyKey }) to create a workspace with an agent, or create the workspace first and pass workspaceId.".into());
     }
-    if matches!(
-        request.worktree,
-        Some(CreateAgentWorktreeTarget::CheckoutPr { .. })
-    ) {
-        return Err(workspace_worktree::change_request_unsupported().message);
-    }
     // The v0.20.3 Claude adapter accepts outputSchema without applying it.
     if let Some(options) = config::fold_feature_values(
         request.fields.config.feature_values.as_ref(),
@@ -4703,17 +4697,24 @@ async fn provision_agent_worktree(
             WorktreeAction::BranchOff,
             Some(new_branch.into_string()),
             base.map(NonEmptyString::into_string),
-            false,
+            None,
         ),
         CreateAgentWorktreeTarget::CheckoutBranch { branch } => (
             WorktreeAction::Checkout,
             None,
             Some(branch.into_string()),
-            false,
+            None,
         ),
-        CreateAgentWorktreeTarget::CheckoutPr { .. } => {
-            (WorktreeAction::Checkout, None, None, true)
-        }
+        CreateAgentWorktreeTarget::CheckoutPr { pr_number } => (
+            WorktreeAction::Checkout,
+            None,
+            None,
+            workspace_worktree::ChangeRequest::from_source(
+                inner.workspace_updates.git_runtime(),
+                None,
+                Some(pr_number),
+            ),
+        ),
     };
     let background = request.fields.background;
     let mut worktree_request = workspace_worktree::WorktreeRequest {
