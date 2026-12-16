@@ -779,22 +779,28 @@ impl WorkspaceService {
     ) -> Result<Outcome, String> {
         let workspace = self.record(id, true).await?;
         let archived_at = workspace.archived_at.as_option().cloned();
-        let mut recreated_head = None;
+        let mut recreated = None;
         if archived_at.is_some() {
             let inner = Arc::clone(&self.inner);
-            recreated_head = tokio::task::spawn_blocking(move || {
+            recreated = tokio::task::spawn_blocking(move || {
                 let project = inner
                     .projects
                     .get(&workspace.project_id)
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| format!("Unknown project: {}", workspace.project_id))?;
-                let head = if action == ArchiveAction::Recover {
-                    backing::recover(&inner.paseo_home, &workspace, &project.root_path)
-                } else {
-                    backing::restore(&inner.paseo_home, &workspace, &project.root_path)
-                        .map(|_| None)
-                }
-                .map_err(|e| e.to_string())?;
+                let checkout =
+                    if action == ArchiveAction::Recover || !Path::new(&workspace.cwd).is_dir() {
+                        backing::recover(
+                            &inner.paseo_home,
+                            &inner.workspaces,
+                            &workspace,
+                            &project.root_path,
+                        )
+                    } else {
+                        backing::restore(&inner.paseo_home, &workspace, &project.root_path)
+                            .map(|_| None)
+                    }
+                    .map_err(|e| e.to_string())?;
                 if project.archived_at.as_option().is_some() {
                     inner
                         .projects
@@ -804,7 +810,7 @@ impl WorkspaceService {
                         })
                         .map_err(|e| e.to_string())?;
                 }
-                Ok::<_, String>(head)
+                Ok::<_, String>(checkout)
             })
             .await
             .map_err(|e| e.to_string())??;
@@ -820,14 +826,36 @@ impl WorkspaceService {
             let registry = self.inner.workspaces.clone();
             let key = id.to_owned();
             tokio::task::spawn_blocking(move || {
-                registry.update_with(&key, |current| {
-                    if let Some(head) = recreated_head {
+                let result = registry.update_with(&key, |current| {
+                    if let Some(record) = &recreated {
+                        current.worktree_manager_plugin_id =
+                            record.worktree_manager_plugin_id.clone();
+                        current.worktree_root = record.worktree_root.clone();
+                    }
+                    if let Some(head) = recreated.as_ref().and_then(|r| r.head.clone()) {
                         current.branch = head.strip_prefix("refs/heads/").map(str::to_owned);
                         current.head = Some(head);
                     }
                     current.archived_at = None.into();
                     current.updated_at = iso8601_utc_now();
-                })
+                })?;
+                if let Some(record) = recreated {
+                    let root = backing::checkout_identity(&record);
+                    for sibling in registry.list_all()? {
+                        if sibling.workspace_id != key
+                            && backing::checkout_identity(&sibling) == root
+                            && sibling.worktree_manager_plugin_id
+                                != record.worktree_manager_plugin_id
+                        {
+                            registry.update_with(&sibling.workspace_id, |current| {
+                                current.worktree_manager_plugin_id =
+                                    record.worktree_manager_plugin_id.clone();
+                                current.updated_at = iso8601_utc_now();
+                            })?;
+                        }
+                    }
+                }
+                Ok::<_, std::io::Error>(result)
             })
             .await
             .map_err(|e| e.to_string())?

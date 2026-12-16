@@ -169,7 +169,7 @@ impl<R: ProcessRunner> GitClient<R> {
     /// remote-tracking base ref stands for into that ref, with a bounded, non-interactive fetch.
     /// Local branches, tags, commits, and refs of remotes that are no longer configured are left
     /// alone, and a failed fetch keeps the cached ref usable.
-    fn refresh_remote_base_ref(&self, repo_cwd: &Path, reference: &str) -> io::Result<()> {
+    pub fn refresh_remote_base_ref(&self, repo_cwd: &Path, reference: &str) -> io::Result<()> {
         let Some(name) = reference.strip_prefix("refs/remotes/") else {
             return Ok(());
         };
@@ -1988,7 +1988,7 @@ pub fn write_paseo_worktree_metadata(
     write_worktree_metadata(worktree_root, base_ref_name, base_ref, None, None, None)
 }
 
-fn write_worktree_metadata(
+pub fn write_worktree_metadata(
     worktree_root: &Path,
     base_ref_name: &str,
     base_ref: Option<&str>,
@@ -2142,10 +2142,9 @@ pub struct WorktreeManagerSnapshot {
     pub base_ref: Option<String>,
 }
 
-pub fn snapshot_worktree_manager<R: ProcessRunner>(
+pub fn snapshot_worktree_restore<R: ProcessRunner>(
     git: &GitClient<R>,
     repo_root: &Path,
-    source: &WorktreeSource,
 ) -> io::Result<WorktreeManagerSnapshot> {
     // NUL delimiters keep every path exact, including newlines and Git-quoted names.
     let existing = git
@@ -2154,6 +2153,20 @@ pub fn snapshot_worktree_manager<R: ProcessRunner>(
         .filter_map(|field| field.strip_prefix("worktree "))
         .map(normalize_path_for_identity)
         .collect();
+    Ok(WorktreeManagerSnapshot {
+        existing,
+        serving_remote: None,
+        head_sha: None,
+        base_ref: None,
+    })
+}
+
+pub fn snapshot_worktree_manager<R: ProcessRunner>(
+    git: &GitClient<R>,
+    repo_root: &Path,
+    source: &WorktreeSource,
+) -> io::Result<WorktreeManagerSnapshot> {
+    let snapshot = snapshot_worktree_restore(git, repo_root)?;
     let mut serving_remote = None;
     let mut head_sha = None;
     let base_ref = match source {
@@ -2183,14 +2196,14 @@ pub fn snapshot_worktree_manager<R: ProcessRunner>(
     };
     Ok(WorktreeManagerSnapshot {
         serving_remote,
-        existing,
         head_sha,
         base_ref,
+        ..snapshot
     })
 }
 
 impl WorktreeManagerSnapshot {
-    fn verify_root<R: ProcessRunner>(
+    pub fn verify_root<R: ProcessRunner>(
         &self,
         git: &GitClient<R>,
         repo_root: &Path,

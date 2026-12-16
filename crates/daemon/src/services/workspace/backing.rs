@@ -20,8 +20,8 @@ use paseo_core::bounded_command::run_bounded_capturing_output;
 use paseo_core::paths::normalize_path_for_identity;
 use paseo_core::registry::{RegistryRecord, WorkspaceKind, WorkspaceRecord, WorkspaceRegistry};
 use paseo_core::workspace_provisioning::{
-    read_paseo_worktree_metadata_in_git_dir, validate_new_worktree_path,
-    write_paseo_worktree_metadata,
+    self as provisioning, GitClient, SystemProcessRunner, read_paseo_worktree_metadata_in_git_dir,
+    validate_new_worktree_path, write_paseo_worktree_metadata,
 };
 use paseo_protocol::ArchiveWorkspaceDirectoryLeftBehind;
 
@@ -90,19 +90,183 @@ fn recover_remote_branch(repo: &Path, refs: &RefSnapshot, branch: &str) -> io::R
     Ok(true)
 }
 
-/// Recovery accepts a surviving directory. Undo retains its stricter identity checks.
+fn legacy_root(home: &Path, cwd: &str) -> Option<String> {
+    let configured = crate::services::worktrees_root(home);
+    Path::new(cwd)
+        .ancestors()
+        .filter_map(Path::to_str)
+        .take_while(|path| {
+            provisioning::is_paseo_owned_worktree_path(path, home, configured.as_deref())
+        })
+        .last()
+        .map(str::to_owned)
+}
+
+pub(super) fn checkout_identity(record: &WorkspaceRecord) -> String {
+    normalize_path_for_identity(record.worktree_root.as_deref().unwrap_or(&record.cwd))
+}
+
+fn manager_restore(
+    home: &Path,
+    repo: &Path,
+    workspace: &WorkspaceRecord,
+    refs: &RefSnapshot,
+    registry: &WorkspaceRegistry,
+) -> io::Result<bool> {
+    use serde_json::json;
+    let (Some(id), Some(path)) = (
+        workspace.worktree_manager_plugin_id.as_deref(),
+        workspace.worktree_root.as_deref(),
+    ) else {
+        return Ok(false);
+    };
+    let Some(restore) = crate::services::plugin::worktree_plugins(home)
+        .and_then(|plugins| plugins.worktree_restorer(id))
+    else {
+        return Ok(false);
+    };
+    let client = GitClient {
+        runner: SystemProcessRunner,
+    };
+    let Ok(snapshot) = provisioning::snapshot_worktree_restore(&client, repo) else {
+        return Ok(false);
+    };
+    let expected = crate::services::plugin::validate_worktree_path(Path::new(path), repo, false)
+        .map_err(io::Error::other)?;
+    let saved = workspace.base_branch.as_deref();
+    let mut base = saved.and_then(|b| provisioning::resolve_plugin_base_ref(&client, repo, b).ok());
+    let mut generated = None;
+    let branch = super::recovery::branch(workspace);
+    let target = if let Some(branch) = branch {
+        if base.is_none() {
+            base = workspace.base_branch.clone();
+        }
+        json!({"type":"branch", "branch":branch})
+    } else {
+        if base.is_none() {
+            base = repository_default_base_ref(refs, repo)?;
+        }
+        let reference = base
+            .as_deref()
+            .ok_or_else(|| io::Error::other("Missing worktree base"))?;
+        client.refresh_remote_base_ref(repo, reference)?;
+        if let Some(commit) = &workspace.head {
+            json!({"type":"commit", "commit":commit})
+        } else {
+            generated = Some(format!(
+                "restored/{:.8}",
+                uuid::Uuid::new_v4().simple().to_string()
+            ));
+            json!({"type":"from-base", "branch":generated, "baseRef":reference})
+        }
+    };
+    let identity = checkout_identity(workspace);
+    let untrusted = workspace.untrusted_source.is_some()
+        || registry
+            .list_all()?
+            .iter()
+            .any(|r| r.untrusted_source.is_some() && checkout_identity(r) == identity);
+    let Some(returned) = restore(
+        json!({"repoRoot":repo,"path":path,"target":target,"baseRef":base,"untrusted":untrusted}),
+    )
+    .map_err(io::Error::other)?
+    else {
+        return Ok(false);
+    };
+    let root = crate::services::plugin::validate_worktree_path(Path::new(&returned), repo, true)
+        .map_err(io::Error::other)?;
+    snapshot.verify_root(&client, repo, &root, id)?;
+    // Only a newly registered checkout of this repository may be removed.
+    let validate = || {
+        if root != expected {
+            return Err(io::Error::other(format!(
+                "Plugin {id} restored worktree to {}, expected {path}",
+                root.display()
+            )));
+        }
+        let expected_head = branch
+            .or(generated.as_deref())
+            .map(|b| format!("refs/heads/{b}"))
+            .or_else(|| workspace.head.clone());
+        if head(workspace) != expected_head {
+            return Err(io::Error::other(format!(
+                "Plugin {id} restored the wrong HEAD, expected {expected_head:?}"
+            )));
+        }
+        if generated.is_some()
+            && let Some(reference) = &base
+            && git(&root, &["rev-parse", "HEAD"])?
+                != git(
+                    repo,
+                    &["rev-parse", "--verify", &format!("{reference}^{{commit}}")],
+                )?
+        {
+            return Err(io::Error::other("Restored branch does not match base"));
+        }
+        let cwd = Path::new(&workspace.cwd);
+        if !cwd.is_dir() || !cwd.canonicalize()?.starts_with(&root) {
+            return Err(io::Error::other(
+                "Selected project directory is missing from the restored worktree",
+            ));
+        }
+        let name = base
+            .as_deref()
+            .map(branch_name_from_ref)
+            .unwrap_or_else(|| branch.unwrap_or("restored").to_owned());
+        provisioning::write_worktree_metadata(
+            &root,
+            &name,
+            base.as_deref(),
+            None,
+            Some(id),
+            workspace.untrusted_source.as_ref(),
+        )
+    };
+    if let Err(error) = validate() {
+        let actual = git(&root, &["branch", "--show-current"]).ok();
+        if let Err(failure) = super::worktree::rollback_checkout(
+            home,
+            repo,
+            &root,
+            Some(id),
+            actual.as_deref().map(str::trim).filter(|b| !b.is_empty()),
+            untrusted,
+        ) {
+            return Err(io::Error::other(format!(
+                "{error} (rollback failed: {failure})"
+            )));
+        }
+        return Err(error);
+    }
+    Ok(true)
+}
+
 pub(super) fn recover(
     paseo_home: &Path,
+    registry: &WorkspaceRegistry,
     workspace: &WorkspaceRecord,
     project_root: &str,
-) -> io::Result<Option<String>> {
+) -> io::Result<Option<WorkspaceRecord>> {
     if Path::new(&workspace.cwd).is_dir() {
         return Ok(None);
     }
     let repo = Path::new(workspace.main_repo_root.as_deref().unwrap_or(project_root));
     let mut target = workspace.clone();
     let refs = RefSnapshot::read(repo)?;
-    if let Some(branch) = super::recovery::branch(workspace)
+    let _ = git(repo, &["worktree", "prune"]);
+    if target.kind == WorkspaceKind::Worktree {
+        if target.worktree_root.is_none() {
+            target.worktree_root = legacy_root(paseo_home, &target.cwd);
+        }
+        target.head = target.head.filter(|h| !h.is_empty());
+        target.branch = target.branch.filter(|b| !b.is_empty());
+        if manager_restore(paseo_home, repo, &target, &refs, registry)? {
+            target.head = head(&target);
+            return Ok(Some(target));
+        }
+    }
+    target.worktree_manager_plugin_id = None;
+    if let Some(branch) = super::recovery::branch(&target)
         && !refs.refs.contains(&format!("refs/heads/{branch}"))
         && !recover_remote_branch(repo, &refs, branch)?
     {
@@ -126,9 +290,9 @@ pub(super) fn recover(
     {
         target.base_branch = None;
     }
-    let _ = git(repo, &["worktree", "prune"]);
     restore_checkout(paseo_home, &target, project_root, true)?;
-    Ok(head(&target))
+    target.head = head(&target);
+    Ok(Some(target))
 }
 
 /// Recreate the original checkout before publishing any unarchived record.

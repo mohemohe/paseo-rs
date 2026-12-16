@@ -43,6 +43,7 @@ pub(crate) fn worktree_plugins(home: &Path) -> Option<Arc<PluginRuntimeControlle
 pub(in crate::services::plugin) enum WorktreeCall {
     Hook(&'static str),
     Create,
+    Restore,
     Remove,
 }
 
@@ -51,6 +52,7 @@ impl WorktreeCall {
         match self {
             Self::Hook(name) => name,
             Self::Create => "worktree.create",
+            Self::Restore => "worktree.restore",
             Self::Remove => "worktree.remove",
         }
     }
@@ -59,6 +61,7 @@ impl WorktreeCall {
         match self {
             Self::Hook(name) => caps.hooks.iter().any(|hook| hook == name),
             Self::Create => caps.worktree_manager.as_ref().is_some_and(|m| m.create),
+            Self::Restore => caps.worktree_manager.as_ref().is_some_and(|m| m.restore),
             Self::Remove => caps.worktree_manager.as_ref().is_some_and(|m| m.remove),
         }
     }
@@ -90,6 +93,11 @@ impl Worker {
                 WorktreeCall::Create => {
                     runtime.invoke_worktree_manager(WorktreeManagerMethod::Create, payload, timeout)
                 }
+                WorktreeCall::Restore => runtime.invoke_worktree_manager(
+                    WorktreeManagerMethod::Restore,
+                    payload,
+                    timeout,
+                ),
                 WorktreeCall::Remove => {
                     runtime.invoke_worktree_manager(WorktreeManagerMethod::Remove, payload, timeout)
                 }
@@ -188,6 +196,33 @@ impl PluginRuntimeController {
             }
         }
         Ok(None)
+    }
+
+    pub(crate) fn worktree_restorer<'a>(
+        &self,
+        id: &'a str,
+    ) -> Option<impl FnOnce(Value) -> Result<Option<String>, String> + use<'a>> {
+        let call = WorktreeCall::Restore;
+        let worker = {
+            let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+            let PluginRuntimeState::Running(plugin) = states.get(id)? else {
+                return None;
+            };
+            plugin.runtime.clone()?
+        };
+        call.supported(&worker.capabilities())
+            .then_some(move |request| {
+                match worker.worktree_call(id, call, request, MANAGER_TIMEOUT)? {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(result)
+                        if result["type"] == "restored"
+                            && result["path"].as_str().is_some_and(|p| !p.is_empty()) =>
+                    {
+                        Ok(result["path"].as_str().map(str::to_owned))
+                    }
+                    Some(_) => Err(call.failure(id, "Invalid worktree.restore result")),
+                }
+            })
     }
 
     pub(crate) fn try_worktree_managers_remove(

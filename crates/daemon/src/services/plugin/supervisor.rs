@@ -241,6 +241,10 @@ impl Process {
                     request_id,
                     payload,
                 },
+                WorktreeCall::Restore => PluginHostCommand::WorktreeRestore {
+                    request_id,
+                    payload,
+                },
                 WorktreeCall::Remove => PluginHostCommand::WorktreeRemove {
                     request_id,
                     payload,

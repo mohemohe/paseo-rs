@@ -540,7 +540,7 @@ fn with_rollback(mut error: WorktreeError, result: io::Result<()>) -> WorktreeEr
     error
 }
 
-fn rollback_checkout(
+pub(super) fn rollback_checkout(
     home: &Path,
     repo: &Path,
     root: &Path,

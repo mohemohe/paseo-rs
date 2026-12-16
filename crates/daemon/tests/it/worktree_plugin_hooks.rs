@@ -15,7 +15,7 @@ export default function contribute(server) {
     const events = {};
     let complete;
     server.handle(inspect, path => {
-        if (path) complete({type:"created", path});
+        if (path) complete({type:events.restore ? "restored" : "created", path});
         return JSON.stringify(events);
     });
     server.addHook("worktree.create.before", ({request}) => {
@@ -42,6 +42,18 @@ export default function contribute(server) {
                     setTimeout(() => reject(new Error("git helper timed out")), 10000);
                 });
             }
+        },
+        restore(request) {
+            events.restore = request;
+            switch (request.target.branch) {
+                case "decline": return null;
+                case "throw": throw new Error("restore failed");
+                case "invalid": return {type:"created", path:request.path};
+            }
+            return new Promise((resolve, reject) => {
+                complete = resolve;
+                setTimeout(() => reject(new Error("git helper timed out")), 10000);
+            });
         },
         remove(request) {
             events.remove = request;
@@ -339,4 +351,138 @@ async fn manager_cannot_adopt_or_roll_back_an_existing_checkout() {
     let events = inspect(&mut client, "").await;
     assert!(events.get("after").is_none() && events.get("remove").is_none());
     daemon.shutdown().await.unwrap();
+}
+
+async fn check_restore(branch: &str, undo: bool) {
+    use paseo_core::registry::{RegistryPaths, WorkspaceRegistry};
+    let (home, repo, daemon, mut client) = setup().await;
+    let target = home.path().canonicalize().unwrap().join("external");
+    let managed = managed_create(&daemon, &mut client, repo.path(), &target, branch).await;
+    assert!(managed["error"].is_null(), "{managed}");
+    let id = &managed["workspace"]["id"];
+    let expected_target = if branch == "detached" {
+        git(&target, &["checkout", "--detach"]);
+        json!({"type":"commit", "commit":git(&target, &["rev-parse", "HEAD"])})
+    } else {
+        json!({"type":"branch","branch":branch})
+    };
+    let archive = client
+        .request(
+            json!({"type":"archive_workspace_request","workspaceId":id}),
+            "archive_workspace_response",
+        )
+        .await;
+    assert_eq!(archive["removedDirectory"], true, "{archive}");
+    let mut helper = Client::connect(&daemon, None).await;
+    let git_helper = async {
+        if !matches!(branch, "actual" | "wrong" | "detached") {
+            return;
+        }
+        loop {
+            let events = inspect(&mut helper, "").await;
+            if events["restore"].is_object() {
+                let path = target.to_str().unwrap();
+                if matches!(branch, "wrong" | "detached") {
+                    git(repo.path(), &["worktree", "add", "--detach", path, "main"]);
+                } else {
+                    git(repo.path(), &["worktree", "add", path, branch]);
+                }
+                inspect(&mut helper, path).await;
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let method = if undo {
+        "workspace.archive.undo"
+    } else {
+        "workspace.recovery.restore"
+    };
+    let response_type = format!("{method}.response");
+    let (reply, result) = tokio::join!(
+        client.request(
+            json!({"type":format!("{method}.request"),"workspaceId":id}),
+            &response_type
+        ),
+        tokio::time::timeout(Duration::from_secs(10), git_helper)
+    );
+    result.unwrap();
+    let events = inspect(&mut client, "").await;
+    assert_eq!(
+        events["restore"],
+        json!({"repoRoot":repo.path().canonicalize().unwrap(),"path":target,"target":expected_target,"baseRef":"refs/heads/main","untrusted":false}),
+        "{reply}"
+    );
+    let success = matches!(branch, "actual" | "decline" | "detached");
+    assert_eq!(reply["accepted"], success, "{reply}");
+    let persisted = WorkspaceRegistry::new(RegistryPaths::new(home.path()).workspaces_file)
+        .get(id.as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted.archived_at.as_option().is_some(), !success);
+    assert_eq!(
+        persisted.worktree_manager_plugin_id.as_deref(),
+        (branch != "decline").then_some("worktree-test")
+    );
+    assert_eq!(target.exists(), success);
+    if success {
+        assert_eq!(
+            git(&target, &["branch", "--show-current"]),
+            expected_target["branch"].as_str().unwrap_or_default()
+        );
+        if branch == "detached" {
+            assert_eq!(
+                git(&target, &["rev-parse", "HEAD"]),
+                expected_target["commit"]
+            );
+        }
+        let admin = git(&target, &["rev-parse", "--absolute-git-dir"]);
+        let meta: Value = serde_json::from_slice(
+            &fs::read(Path::new(&admin).join("paseo/worktree.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            meta["worktreeManagerPluginId"],
+            json!(persisted.worktree_manager_plugin_id)
+        );
+    } else if branch == "wrong" {
+        assert_eq!(events["remove"]["reason"], "rollback");
+    } else if branch == "throw" {
+        assert!(
+            reply["error"].as_str().unwrap().contains("restore failed"),
+            "{reply}"
+        );
+    }
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_adopts_manager_checkout() {
+    check_restore("actual", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_adopts_detached_commit() {
+    check_restore("detached", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_falls_back_on_decline_and_clears_manager() {
+    check_restore("decline", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_falls_back_on_decline_and_clears_manager() {
+    check_restore("decline", true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_keeps_archive_on_manager_error_or_invalid_response() {
+    check_restore("throw", false).await;
+    check_restore("invalid", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_rolls_back_wrong_manager_head() {
+    check_restore("wrong", false).await;
 }
