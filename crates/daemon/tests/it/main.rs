@@ -9,6 +9,8 @@ mod isolated;
 mod offline_daemon;
 #[path = "../support/plugin_activity.rs"]
 mod plugin_activity;
+#[path = "../support/ports.rs"]
+mod ports;
 #[path = "../../../../tests/support/paths.rs"]
 mod test_paths;
 #[path = "../support/workspace_rpc.rs"]

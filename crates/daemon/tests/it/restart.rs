@@ -49,7 +49,7 @@ async fn update_is_unsupported_and_restart_ack_precedes_owner_shutdown() {
             offline_integrations(&home),
         )
     };
-    let handle = start("0".to_owned()).await.unwrap();
+    let handle = start(crate::ports::reserved_addr().to_string()).await.unwrap();
     let addr = handle.local_addr();
     let (client, _) = connect_async(format!("ws://{addr}/ws")).await.unwrap();
     let owner = async move {

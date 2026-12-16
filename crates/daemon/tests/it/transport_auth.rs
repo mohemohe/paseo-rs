@@ -128,9 +128,8 @@ async fn extra_listeners(client: &mut ClientWebSocket) -> Value {
 #[tokio::test]
 async fn wildcard_main_and_deduplicated_extra_answer_after_bind_retry() {
     let home = tempfile::tempdir().unwrap();
-    // Extra listeners require nonzero ports. Reserve an ephemeral one through startup.
-    let held = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let extra = held.local_addr().unwrap();
+    let extra = crate::ports::reserved_addr();
+    let held = tokio::net::TcpListener::bind(extra).await.unwrap();
     let mut config = daemon_config(&home);
     config.listen = format!("0.0.0.0:0,{extra},{extra}");
     let handle = bounded(start_daemon(config)).await.unwrap();

@@ -134,6 +134,7 @@ async fn toggle_persist_restart_and_confirm() {
         detected_ip: Some("::1".parse().unwrap()),
         ..Default::default()
     });
+    config.listen = crate::ports::reserved_addr().to_string();
     let daemon = start_daemon_with_integrations(config.clone(), integrations.clone())
         .await
         .unwrap();
@@ -684,11 +685,7 @@ async fn both_tunnel_paths_block_configured_extra_listener() {
 
     let home = tempfile::tempdir().unwrap();
     let (mut config, mut integrations) = offline(home.path());
-    let extra = TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let extra = crate::ports::reserved_addr();
     config.listen = format!("0,{extra},{extra}");
     let fake = Arc::new(FakeTunnelProvider::new(
         "demo",
