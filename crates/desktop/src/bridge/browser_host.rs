@@ -9,17 +9,37 @@ use paseo_protocol::{
     BrowserHostCapability, BrowserHostRegisterResponsePayload, SessionInboundMessage,
 };
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-#[derive(Default)]
 pub(super) struct BrowserHost {
     pub(super) enabled: bool,
-    instance_id: Option<String>,
+    instance_id: String,
+    label: String,
     registering: Option<String>,
     subscription: Option<String>,
     pending: HashSet<String>,
 }
 
+impl Default for BrowserHost {
+    fn default() -> Self {
+        static NEXT_WINDOW: AtomicU64 = AtomicU64::new(1);
+        Self::new(&NEXT_WINDOW)
+    }
+}
+
 impl BrowserHost {
+    fn new(next_window: &AtomicU64) -> Self {
+        let number = next_window.fetch_add(1, Ordering::Relaxed);
+        Self {
+            enabled: false,
+            instance_id: new_request_id(),
+            label: window_label("Paseo desktop", number),
+            registering: None,
+            subscription: None,
+            pending: HashSet::new(),
+        }
+    }
+
     pub(super) fn connect(&mut self) -> Option<SessionInboundMessage> {
         // Only the host identity and UI capability survive a reconnect.
         self.pending.clear();
@@ -35,8 +55,8 @@ impl BrowserHost {
             &request_id,
             BrowserHostCapability {
                 host_kind: "desktop app".into(),
-                label: Some("Paseo desktop".into()),
-                instance_id: Some(self.instance_id.get_or_insert_with(new_request_id).clone()),
+                label: Some(self.label.clone()),
+                instance_id: Some(self.instance_id.clone()),
                 supported_commands: SUPPORTED_COMMANDS.to_vec(),
             },
         )
@@ -105,6 +125,13 @@ impl BrowserHost {
     }
 }
 
+fn window_label(base: &str, number: u64) -> String {
+    let suffix = format!(" · Window {number}");
+    let mut label: String = base.chars().take(160 - suffix.chars().count()).collect();
+    label.push_str(&suffix);
+    label
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,7 +139,12 @@ mod tests {
 
     #[test]
     fn registration_and_reconnect() {
-        let mut host = BrowserHost::default();
+        let counter = AtomicU64::new(1);
+        let mut host = BrowserHost::new(&counter);
+        let mut other = BrowserHost::new(&counter);
+        let second = json!(other.set_enabled(true).unwrap());
+        assert_eq!(second["label"], "Paseo desktop · Window 2");
+        paseo_protocol::UuidString::new(second["instanceId"].as_str().unwrap()).unwrap();
         assert!(host.connect().is_none());
         let first = json!(host.set_enabled(true).unwrap());
         assert!(host.set_enabled(true).is_none());
@@ -123,13 +155,22 @@ mod tests {
             first,
             json!({
                 "type": "browser.host.register.request", "requestId": first["requestId"],
-                "hostKind": "desktop app", "label": "Paseo desktop", "instanceId": id,
+                "hostKind": "desktop app", "label": "Paseo desktop · Window 1", "instanceId": id,
                 "supportedCommands": SUPPORTED_COMMANDS,
             })
         );
+        assert_ne!(first["instanceId"], second["instanceId"]);
         let next = json!(host.connect().unwrap());
+        assert_eq!(first["label"], next["label"]);
         assert_eq!(first["instanceId"], next["instanceId"]);
         assert_ne!(first["requestId"], next["requestId"]);
+    }
+
+    #[test]
+    fn long_label_preserves_window_number() {
+        let label = window_label(&"界".repeat(160), 123);
+        assert_eq!(label.chars().count(), 160);
+        assert!(label.ends_with(" · Window 123"));
     }
 
     #[test]

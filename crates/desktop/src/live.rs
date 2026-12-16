@@ -4,7 +4,6 @@
 //! app startup path, drains already-produced bridge events in `AppSpec::poll`, and hands bounded
 //! quit cleanup to a waiter thread.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rune::{QuitCleanup, Tx, Waker};
@@ -104,48 +103,36 @@ pub(crate) fn setup(state: &mut State, waker: Waker) {
     }
 }
 
-// The claim also drops if a window is torn down before its release update runs.
-pub(crate) struct BrowserHostClaim<'a>(&'a AtomicBool);
-
-impl<'a> BrowserHostClaim<'a> {
-    fn acquire(flag: &'a AtomicBool) -> Option<Self> {
-        flag.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .ok()
-            .map(|_| Self(flag))
-    }
-}
-
-impl Drop for BrowserHostClaim<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
 pub(crate) fn sync_browser_host(state: &mut State) {
-    static CLAIMED: AtomicBool = AtomicBool::new(false);
-    if !state.browser_webview_available {
-        state.browser_host_claim = None;
-    }
     if cfg!(target_os = "macos")
         && state.live_mode
         && let Some(commands) = &state.bridge_commands
     {
-        if state.browser_webview_available && state.browser_host_claim.is_none() {
-            state.browser_host_claim = BrowserHostClaim::acquire(&CLAIMED);
-        }
         let _ = commands.send(BridgeCommand::SetBrowserHost(
-            state.browser_host_claim.is_some(),
+            state.browser_webview_available,
         ));
     }
 }
 
+#[cfg(target_os = "macos")]
 #[test]
-fn browser_host_claim_is_exclusive_until_release() {
-    let flag = AtomicBool::new(false);
-    let first = BrowserHostClaim::acquire(&flag).unwrap();
-    assert!(BrowserHostClaim::acquire(&flag).is_none());
-    drop(first);
-    assert!(BrowserHostClaim::acquire(&flag).is_some());
+fn browser_host_availability_is_per_window() {
+    let window = || {
+        let mut state = State::default();
+        let (commands, receiver) = std::sync::mpsc::channel();
+        state.live_mode = true;
+        state.bridge_commands = Some(commands);
+        state.browser_webview_available = true;
+        sync_browser_host(&mut state);
+        assert!(matches!(receiver.try_recv(), Ok(BridgeCommand::SetBrowserHost(true))));
+        (state, receiver)
+    };
+    let (mut first, commands) = window();
+    let (_second, other_commands) = window();
+    first.browser_webview_available = false;
+    sync_browser_host(&mut first);
+    assert!(matches!(commands.try_recv(), Ok(BridgeCommand::SetBrowserHost(false))));
+    assert!(other_commands.try_recv().is_err());
 }
 
 /// `AppSpec::poll` hook. It only drains nonblocking in-memory channels and therefore never
