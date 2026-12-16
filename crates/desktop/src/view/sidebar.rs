@@ -9,6 +9,7 @@ use rune::{
 use rune_kit::{Kit, Menu, MenuItem, Placement, Popover, context_menu};
 
 use super::{Chrome, icon_button};
+use crate::i18n::{Lang, tr, trf};
 use crate::preferences::{
     SidebarChecksDisplay as Checks, SidebarWorkspaceTrailing as Trailing, UsageDisplay, UsagePin,
     WorkspaceTitleSource,
@@ -63,15 +64,15 @@ pub(super) fn sidebar(
             workspace_list(state, t, kit, layer),
         ))
         .child(footer(state, t, kit, layer))
-        .child(resize_handle(width, t))
+        .child(resize_handle(width, t, state.settings.lang()))
 }
 
-fn resize_handle(width: f32, t: &Theme) -> El {
+fn resize_handle(width: f32, t: &Theme, lang: Lang) -> El {
     let window = State::sidebar_window_width();
     el().key("sidebar-resize")
         .role("separator")
-        .label("サイドバーの幅を変更")
-        .help("ドラッグで幅を変更、ダブルクリックでリセット")
+        .label(tr(lang, "サイドバーの幅を変更"))
+        .help(tr(lang, "ドラッグで幅を変更、ダブルクリックでリセット"))
         .pin(None, Some(0.0), Some(0.0), Some(0.0))
         .w(5.0)
         .hit()
@@ -98,10 +99,11 @@ fn separator(t: &Theme) -> El {
 
 /// The sidebar toggle next to the traffic lights (upstream `WindowSidebarMenuToggle`).
 pub(super) fn sidebar_toggle(state: &State, t: &Theme) -> El {
+    let lang = state.settings.lang();
     let label = if state.sidebar_open {
-        "サイドバーを閉じる"
+        tr(lang, "サイドバーを閉じる")
     } else {
-        "サイドバーを開く"
+        tr(lang, "サイドバーを開く")
     };
     icon_button(
         "sidebar-toggle",
@@ -112,8 +114,8 @@ pub(super) fn sidebar_toggle(state: &State, t: &Theme) -> El {
         t.foreground_extra_muted,
         t,
     )
-    .help("サイドバーを切り替え")
-    .help_keys(["⌘", "B"])
+    .help(tr(lang, "サイドバーを切り替え"))
+    .help_keys(crate::shortcuts::caps(crate::shortcuts::SIDEBAR, state))
     .expanded(state.sidebar_open)
     .on_press(toggle_sidebar)
 }
@@ -177,6 +179,7 @@ fn nav_row(key: &str, glyph: &'static Icon, label: &str, active: bool, t: &Theme
 }
 
 fn nav_rows(state: &State, t: &Theme) -> El {
+    let lang = state.settings.lang();
     let creating = state.creating_workspace.is_some();
     // Worktrees already open the picker on the main action.
     let checkout = state
@@ -186,7 +189,7 @@ fn nav_rows(state: &State, t: &Theme) -> El {
             icon_button(
                 "sidebar-new-workspace-checkout",
                 &icons::GIT_BRANCH,
-                "分離方法",
+                tr(lang, "分離方法"),
                 20.0,
                 metrics::ICON_SM,
                 t.foreground_muted,
@@ -201,38 +204,38 @@ fn nav_rows(state: &State, t: &Theme) -> El {
         "sidebar-new-workspace",
         &icons::PLUS,
         if creating {
-            "作成中..."
+            tr(lang, "作成中...")
         } else {
-            "新しいワークスペース"
+            tr(lang, "新しいワークスペース")
         },
         false,
         t,
     )
     .disabled(creating)
-    .help("新しいワークスペース")
-    .help_keys(["⌘", "N"])
+    .help(tr(lang, "新しいワークスペース"))
+    .help_keys(crate::shortcuts::caps(crate::shortcuts::NEW_WORKSPACE, state))
     .children(checkout)
-    .child(shortcut_chord("⌘N", t))
+    .children(crate::shortcuts::binding(crate::shortcuts::NEW_WORKSPACE).keys(&state.prefs).map(|keys| shortcut_chord(&keys, t)))
     .on_press(sidebar_actions::new_workspace);
     let history = nav_row(
         "sidebar-history",
         &icons::ROTATE_CCW_CLOCK,
-        "履歴",
+        tr(lang, "履歴"),
         state.page == Page::History,
         t,
     )
     .expanded(state.page == Page::History)
     .on_press(open_history);
-    let search = nav_row("sidebar-search", &icons::SEARCH, "検索", false, t)
-        .help("検索")
-        .help_keys(["⌘", "K"])
+    let search = nav_row("sidebar-search", &icons::SEARCH, tr(lang, "検索"), false, t)
+        .help(tr(lang, "検索"))
+        .help_keys(crate::shortcuts::caps(crate::shortcuts::COMMAND_CENTER, state))
         .expanded(state.command_center.is_some())
-        .child(shortcut_chord("⌘K", t))
+        .children(crate::shortcuts::binding(crate::shortcuts::COMMAND_CENTER).keys(&state.prefs).map(|keys| shortcut_chord(&keys, t)))
         .on_press(toggle_command_center);
     let schedules = nav_row(
         "sidebar-schedules",
         &icons::CALENDAR_CLOCK,
-        "スケジュール",
+        tr(lang, "スケジュール"),
         state.page == Page::Schedules,
         t,
     )
@@ -267,13 +270,14 @@ fn shortcut_chord(chord: &str, t: &Theme) -> El {
 }
 
 fn display_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
+    let lang = state.settings.lang();
     let layout = &state.sidebar_layout;
     let open = state.open_menu == Some(ShellMenu::SidebarDisplay);
     let trigger = el()
         .key("sidebar-display")
         .role("button")
-        .label("表示設定")
-        .help("表示設定")
+        .label(tr(lang, "表示設定"))
+        .help(tr(lang, "表示設定"))
         .expanded(open)
         .focusable(true)
         .size(24., 24.)
@@ -285,14 +289,14 @@ fn display_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El 
             set_open_menu(s, (!open).then_some(ShellMenu::SidebarDisplay))
         });
     let mut menu = Menu::new("sidebar-display-menu")
-        .label("表示設定")
+        .label(tr(lang, "表示設定"))
         .trigger(trigger)
         .open(open)
         .min_width(236.)
-        .group_label("グループ化");
+        .group_label(tr(lang, "グループ化"));
     for &(value, slug, label) in super::settings::SIDEBAR_GROUPINGS {
         menu = menu.item(
-            MenuItem::new(label)
+            MenuItem::new(tr(lang, label))
                 .key(format!("sidebar-grouping-{slug}"))
                 .checked(layout.grouping == value)
                 .on_select(move |s: &mut State| {
@@ -303,10 +307,10 @@ fn display_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El 
     }
     let sorts = super::settings::sidebar_sorts(layout.grouping);
     if !sorts.is_empty() {
-        menu = menu.separator().group_label("並び順");
+        menu = menu.separator().group_label(tr(lang, "並び順"));
         for &(value, slug, label) in sorts {
             menu = menu.item(
-                MenuItem::new(label)
+                MenuItem::new(tr(lang, label))
                     .key(format!("sidebar-sort-{slug}"))
                     .checked(layout.effective_sort() == value)
                     .on_select(move |s: &mut State| {
@@ -318,7 +322,7 @@ fn display_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El 
     }
     menu.separator()
         .item(
-            MenuItem::new("バックグラウンドを表示")
+            MenuItem::new(tr(lang, "バックグラウンドを表示"))
                 .key("sidebar-show-background")
                 .checked(layout.show_background)
                 .on_select(|s: &mut State| {
@@ -369,6 +373,7 @@ fn section_header(
 }
 
 fn workspace_list(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
+    let lang = state.settings.lang();
     let mut list = col()
         .key("workspace-agent-list")
         .role("listbox")
@@ -395,7 +400,7 @@ fn workspace_list(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> E
                     section_header(
                         state,
                         "sidebar-pinned-header",
-                        "固定済み",
+                        tr(lang, "固定済み"),
                         Section::Pinned,
                         t,
                     )
@@ -426,8 +431,8 @@ fn workspace_list(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> E
             }
             Header::Status(_) | Header::Unowned => {
                 let (key, title) = match block.header {
-                    Header::Status(bucket) => bucket.header(),
-                    _ => ("no-project", "プロジェクトなし"),
+                    Header::Status(bucket) => bucket.header(lang),
+                    _ => ("no-project", tr(lang, "プロジェクトなし")),
                 };
                 list.push_child(section_header(
                     state,
@@ -461,6 +466,103 @@ fn workspace_list(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> E
         .pb(16.0)
         .scroll(ScrollSpec::default())
         .child(list)
+        .children(recently_archived(state, t))
+}
+
+// Keep the preview outside the active listbox and its menu and drag targets.
+fn recently_archived(state: &State, t: &Theme) -> Option<El> {
+    if state.sidebar_archived.is_empty() {
+        return None;
+    }
+    let lang = state.settings.lang();
+    let section = Section::Status("recently-archived");
+    let collapsed = state.sidebar_layout.collapsed.contains(&section);
+    let mut group = col().key("sidebar-archived").w_full().child(section_header(
+        state,
+        "sidebar-archived-header",
+        tr(lang, "最近アーカイブ"),
+        section,
+        t,
+    ));
+    if collapsed {
+        return Some(group);
+    }
+
+    let pending = &state.history_controls.recovery.restoring;
+    for ws in &state.sidebar_archived {
+        let id = ws.workspace_id.clone();
+        let label = if pending.as_ref().is_some_and(|(target, _)| target == &id) {
+            tr(lang, "アーカイブを解除中")
+        } else {
+            tr(lang, "アーカイブを解除")
+        };
+        let restore = move |state: &mut State| sidebar_actions::recover_workspace(state, &id);
+        let button = icon_button(
+            format!("sidebar-unarchive-{}", ws.workspace_id),
+            &icons::ROTATE_CCW_CLOCK,
+            label,
+            22.,
+            metrics::ICON_SM,
+            t.foreground_muted,
+            t,
+        )
+        .disabled(pending.is_some())
+        .group_opacity(0., 1.)
+        .on_press(restore.clone());
+        let titles = col()
+            .grow(1.)
+            .shrink()
+            .min_w(0.)
+            .child(
+                text(ws.name.clone())
+                    .font(type_scale::base())
+                    .color(t.foreground)
+                    .truncate(),
+            )
+            .child(
+                text(ws.project_name.clone())
+                    .font(type_scale::sm())
+                    .color(t.foreground_muted)
+                    .truncate(),
+            );
+        group.push_child(
+            row()
+                .key(format!("sidebar-archived-{}", ws.workspace_id))
+                .role("button")
+                .label(format!("{}, {}", ws.name, ws.project_name))
+                .help(label)
+                .focusable(true)
+                .disabled(pending.is_some())
+                .w_full()
+                .px(8.)
+                .py(4.)
+                .gap(8.)
+                .center_y()
+                .radius(8.)
+                .hover_group()
+                .hover_fill(t.surface_sidebar_hover)
+                .press_fill(t.surface_sidebar_selected)
+                .child(icon(&icons::ARCHIVE, metrics::ICON_SM).color(t.foreground_muted))
+                .child(titles)
+                .child(button)
+                .on_press(restore),
+        );
+    }
+    Some(
+        group.child(
+            nav_row(
+                "sidebar-show-all-archived",
+                &icons::CHEVRON_RIGHT,
+                tr(lang, "アーカイブ済みをすべて表示"),
+                false,
+                t,
+            )
+            .on_press(|state: &mut State| {
+                state.history_controls.query = rune::TextEdit::new("");
+                open_history(state);
+            }),
+        ),
+    )
 }
 
 /// What every row of the list draws with.
@@ -518,6 +620,7 @@ fn push_group_rows(
     layer: &mut Vec<El>,
 ) {
     let (state, t) = (cx.state, cx.t);
+    let lang = state.settings.lang();
     if let Some(workspace) = visibility.leading {
         list.push_child(workspace_row(cx, workspace, group, false, layer));
     }
@@ -533,9 +636,9 @@ fn push_group_rows(
         let expanded = state.expanded_groups.contains(group_key);
         let key = group_key.to_owned();
         let label = if expanded {
-            "表示を減らす"
+            tr(lang, "表示を減らす")
         } else {
-            "さらに表示"
+            tr(lang, "さらに表示")
         };
         // Upstream `SidebarGroupToggleRow`: a workspace row's geometry, with the chevron in the
         // status slot so the label sits on the titles' rail.
@@ -594,9 +697,10 @@ fn row_context_menu(
     kit: &Kit,
     layer: &mut Vec<El>,
 ) -> El {
+    let lang = state.settings.lang();
     let point = target.as_ref().map(|(_, point)| *point);
-    let menu =
-        context_menu("workspace-context-menu", list, point).label("ワークスペースアクション");
+    let menu = context_menu("workspace-context-menu", list, point)
+        .label(tr(lang, "ワークスペースアクション"));
     let menu = match target.and_then(|(id, _)| state.workspaces.iter().find(|w| w.id == id)) {
         Some(workspace) => sidebar_rows::menu(state, menu, workspace, t, kit),
         None => menu,
@@ -631,6 +735,7 @@ fn project_block(
     layer: &mut Vec<El>,
 ) -> El {
     let (state, t, kit) = (cx.state, cx.t, cx.kit);
+    let lang = state.settings.lang();
     let section = Section::Project(group.avatar_key.clone());
     let collapsed = state.sidebar_layout.collapsed.contains(&section);
     let project_id = group.key.clone();
@@ -638,8 +743,8 @@ fn project_block(
     let add = el()
         .key(format!("project-{}-new-workspace", group.key))
         .role("button")
-        .label(format!("{}の新しいワークスペースを作成", group.name))
-        .help("新しいワークスペース")
+        .label(trf(lang, "{0}の新しいワークスペースを作成", &[&group.name]))
+        .help(tr(lang, "新しいワークスペース"))
         .focusable(true)
         .size(24.0, 24.0)
         .center()
@@ -669,7 +774,7 @@ fn project_block(
         .child(
             el().key(format!("project-collapse-{}", group.key))
                 .role("button")
-                .label(format!("{}を開閉", group.name))
+                .label(trf(lang, "{0}を開閉", &[&group.name]))
                 .expanded(!collapsed)
                 .focusable(true)
                 .size(16., 20.)
@@ -690,17 +795,15 @@ fn project_block(
                     .unwrap_or_else(|| project_avatar(&group.avatar_key, &group.name)),
             ),
         )
-        .child(
-            editor.unwrap_or_else(|| {
-                text(group.name.clone())
-                    .font(type_scale::base())
-                    .color(t.foreground_muted)
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .truncate()
-            }),
-        )
+        .child(editor.unwrap_or_else(|| {
+            text(group.name.clone())
+                .font(type_scale::base())
+                .color(t.foreground_muted)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .truncate()
+        }))
         .child(
             row()
                 .mr(-6.0)
@@ -722,7 +825,7 @@ fn project_block(
     }
     if !collapsed {
         if group.workspaces.is_empty() {
-            block.push_child(ghost_row(group, t));
+            block.push_child(ghost_row(group, t, lang));
         } else {
             push_group_rows(&mut block, cx, visibility, RowGroup::Project(group), layer);
         }
@@ -731,13 +834,13 @@ fn project_block(
 }
 
 /// Upstream's `NewWorkspaceGhostRow`, shown for a project without workspaces.
-fn ghost_row(group: &ProjectGroup<'_>, t: &Theme) -> El {
+fn ghost_row(group: &ProjectGroup<'_>, t: &Theme, lang: Lang) -> El {
     let project_id = group.key.clone();
     let root_path = group.root_path.clone();
     row()
         .key(format!("project-{}-ghost-new-workspace", group.key))
         .role("button")
-        .label(format!("{}の新しいワークスペースを作成", group.name))
+        .label(trf(lang, "{0}の新しいワークスペースを作成", &[&group.name]))
         .focusable(true)
         .hover_group()
         .w_full()
@@ -756,7 +859,7 @@ fn ghost_row(group: &ProjectGroup<'_>, t: &Theme) -> El {
                 .group_color(t.foreground),
         )
         .child(
-            text("新しいワークスペース")
+            text(tr(lang, "新しいワークスペース"))
                 .font(type_scale::base())
                 .color(t.foreground_muted)
                 .group_color(t.foreground),
@@ -836,6 +939,7 @@ fn meta_separator(t: &Theme) -> El {
 /// The meta line: branch, pull request and checks, separated by dots (upstream
 /// `WorkspaceMetaRow`). `None` when it has nothing to show.
 fn meta_row(state: &State, workspace: &Workspace, t: &Theme) -> Option<El> {
+    let lang = state.settings.lang();
     let mut items: Vec<El> = Vec::new();
     let prefs = state.settings.sidebar_row_items;
     if let Some(branch) = workspace.branch.as_ref().filter(|_| prefs.branch) {
@@ -856,9 +960,13 @@ fn meta_row(state: &State, workspace: &Workspace, t: &Theme) -> Option<El> {
         );
     }
     if prefs.project && !workspace.project_name.is_empty() {
-        items.push(meta_text(workspace.project_name.clone(), t.foreground_muted)
-            .key(format!("workspace-{}-project", workspace.id))
-            .shrink().min_w(0.0).truncate());
+        items.push(
+            meta_text(workspace.project_name.clone(), t.foreground_muted)
+                .key(format!("workspace-{}-project", workspace.id))
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        );
     }
     if let Some(pull_request) = &workspace.pull_request {
         if prefs.change_request {
@@ -871,7 +979,7 @@ fn meta_row(state: &State, workspace: &Workspace, t: &Theme) -> Option<El> {
                 .number
                 .map(|number| number.to_string())
                 .unwrap_or_default();
-            let label = format!("{number}{}", pull_request.state.badge_suffix());
+            let label = format!("{number}{}", pull_request.state.badge_suffix(lang));
             let url = pull_request.url.clone();
             items.push(
                 row()
@@ -886,9 +994,10 @@ fn meta_row(state: &State, workspace: &Workspace, t: &Theme) -> Option<El> {
                             sidebar_actions::open_help_link(state, &url);
                         }
                     })
-                    .label(format!(
-                        "プルリクエスト {number} {}",
-                        pull_request.state.label(pull_request.draft)
+                    .label(trf(
+                        lang,
+                        "プルリクエスト {0} {1}",
+                        &[&number, pull_request.state.label(pull_request.draft, lang)],
                     ))
                     .gap(3.0)
                     .center_y()
@@ -907,12 +1016,14 @@ fn meta_row(state: &State, workspace: &Workspace, t: &Theme) -> Option<El> {
                 row()
                     .key(format!("workspace-{}-checks", workspace.id))
                     .role("text")
-                    .label(checks.a11y_label())
+                    .label(checks.a11y_label(lang))
                     .gap(3.0)
                     .center_y()
                     .child(icon(glyph, metrics::ICON_XS).color(color))
-                    .children((display == Checks::IconAndText)
-                        .then(|| meta_text(checks.label().to_owned(), color))),
+                    .children(
+                        (display == Checks::IconAndText)
+                            .then(|| meta_text(checks.label(lang).to_owned(), color)),
+                    ),
             );
         }
     }
@@ -963,6 +1074,7 @@ fn workspace_row(
     layer: &mut Vec<El>,
 ) -> El {
     let (state, t, kit) = (cx.state, cx.t, cx.kit);
+    let lang = state.settings.lang();
     let pinned = matches!(group, RowGroup::Pins);
     let selecting = archive::selecting(state);
     let selected = if selecting {
@@ -988,7 +1100,7 @@ fn workspace_row(
     }.to_owned();
     let mut a11y = format!("{title}, {}", workspace.project_name);
     if bucket != StatusBucket::Done {
-        a11y.push_str(&format!(", {}", bucket.label()));
+        a11y.push_str(&format!(", {}", bucket.label(lang)));
     }
 
     let status_key = format!("workspace-{}-status", workspace.id);
@@ -1090,9 +1202,10 @@ fn workspace_row(
             row()
                 .key(format!("workspace-{}-diff", workspace.id))
                 .role("text")
-                .label(format!(
-                    "追加 {} 行、削除 {} 行",
-                    diff.additions, diff.deletions
+                .label(trf(
+                    lang,
+                    "追加 {0} 行、削除 {1} 行",
+                    &[&diff.additions.to_string(), &diff.deletions.to_string()],
                 ))
                 .h(20.0_f32.max(type_scale::sm().line_height))
                 .gap(4.0)
@@ -1155,7 +1268,7 @@ fn workspace_row(
     if busy {
         return entry.child(
             el().key(format!("workspace-{}-archiving", workspace.id))
-                .label("アーカイブ中...")
+                .label(tr(lang, "アーカイブ中..."))
                 .pin(None, Some(8.0), Some(8.0), None)
                 .size(22.0, 20.0)
                 .center()
@@ -1209,6 +1322,7 @@ fn row_menu_button(
     kit: &Kit,
     layer: &mut Vec<El>,
 ) -> El {
+    let lang = state.settings.lang();
     let open = state
         .row_menu
         .as_ref()
@@ -1218,7 +1332,7 @@ fn row_menu_button(
     let button = icon_button(
         format!("workspace-{}-archive", workspace.id),
         &icons::ARCHIVE,
-        "ワークスペースをアーカイブ",
+        tr(lang, "ワークスペースをアーカイブ"),
         18.0,
         metrics::ICON_SM,
         t.foreground_muted,
@@ -1228,7 +1342,7 @@ fn row_menu_button(
     let trigger = el()
         .key(format!("workspace-{}-menu-button", workspace.id))
         .role("button")
-        .label("ワークスペースアクション")
+        .label(tr(lang, "ワークスペースアクション"))
         .focusable(true)
         .size(18.0, 18.0)
         .center()
@@ -1248,7 +1362,7 @@ fn row_menu_button(
             }
         });
     let menu = Menu::new(format!("workspace-{}-menu", workspace.id))
-        .label("ワークスペースアクション")
+        .label(tr(lang, "ワークスペースアクション"))
         .trigger(trigger)
         .open(open)
         .placement(Placement::BottomEnd);
@@ -1403,10 +1517,11 @@ fn push_usage_source(
 
 /// The footer's usage row (upstream `UsageSidebarItem`). Hidden when no report has a window.
 fn usage_row(state: &State, t: &Theme) -> Option<El> {
+    let lang = state.settings.lang();
     if !state.settings.usage_in_sidebar() {
         return None;
     }
-    let sources = pinned_usage(&state.usage_reports, &state.settings.usage);
+    let sources = pinned_usage(&state.usage_reports, &state.settings.usage, lang);
     if sources.is_empty() {
         return None;
     }
@@ -1423,7 +1538,7 @@ fn usage_row(state: &State, t: &Theme) -> Option<El> {
     let mut line = row()
         .key("sidebar-usage-row")
         .role("button")
-        .label(format!("使用状況: {summary}"))
+        .label(trf(lang, "使用状況: {0}", &[&summary]))
         .focusable(true)
         .w_full()
         .min_h(28.0)
@@ -1495,15 +1610,15 @@ fn usage_row(state: &State, t: &Theme) -> Option<El> {
     Some(line)
 }
 
-fn usage_pin_button(key: String, pin: UsagePin, pins: &[UsagePin], t: &Theme) -> El {
+fn usage_pin_button(lang: Lang, key: String, pin: UsagePin, pins: &[UsagePin], t: &Theme) -> El {
     let pinned = pins.contains(&pin);
     icon_button(
         key,
         if pinned { &icons::PIN_OFF } else { &icons::PIN },
         if pinned {
-            "ピン留めを解除"
+            tr(lang, "ピン留めを解除")
         } else {
-            "ピン留め"
+            tr(lang, "ピン留め")
         },
         22.,
         metrics::ICON_XS,
@@ -1546,6 +1661,7 @@ fn usage_pair(label: String, value: String, color: Color, t: &Theme) -> El {
 }
 
 fn usage_metric(
+    lang: Lang,
     header: El,
     percent: Option<f64>,
     tone: UsageTone,
@@ -1557,7 +1673,7 @@ fn usage_metric(
     if let Some(pct) = percent {
         item.push_child(meter(pct, tone_color(tone, t), t).w_full());
     }
-    if let Some(label) = reset.and_then(|r| usage_reset_label(r, now)) {
+    if let Some(label) = reset.and_then(|r| usage_reset_label(r, now, lang)) {
         item.push_child(
             text(label)
                 .font(type_scale::sm())
@@ -1568,6 +1684,7 @@ fn usage_metric(
 }
 
 fn usage_report_detail(
+    lang: Lang,
     report: &UsageReportView,
     display: UsageDisplay,
     pins: &[UsagePin],
@@ -1625,18 +1742,20 @@ fn usage_report_detail(
         let pct = window.display_percent(display);
         let value = pct
             .map(|p| match display {
-                UsageDisplay::Used => format!("{} 使用済み", format_pct(p)),
-                UsageDisplay::Remaining => format!("残り {}", format_pct(p)),
+                UsageDisplay::Used => trf(lang, "{0} 使用済み", &[&format_pct(p)]),
+                UsageDisplay::Remaining => trf(lang, "残り {0}", &[&format_pct(p)]),
             })
             .unwrap_or_else(|| "—".into());
         let header =
-            usage_pair(window.display_label(), value, t.foreground, t).child(usage_pin_button(
+            usage_pair(window.display_label(lang), value, t.foreground, t).child(usage_pin_button(
+                lang,
                 format!("usage-pin-{}-{}", report.id, window.id),
                 report.window_pin(&window.id),
                 pins,
                 t,
             ));
         detail.push_child(usage_metric(
+            lang,
             header,
             pct,
             window.effective_tone(),
@@ -1647,18 +1766,20 @@ fn usage_report_detail(
     }
     for balance in &report.balances {
         let header = usage_pair(
-            balance.display_label(),
-            balance.amount(false).unwrap_or_else(|| "—".into()),
+            balance.display_label(lang),
+            balance.amount(false, lang).unwrap_or_else(|| "—".into()),
             t.foreground,
             t,
         )
         .child(usage_pin_button(
+            lang,
             format!("usage-balance-pin-{}-{}", report.id, balance.id),
             report.balance_pin(&balance.id),
             pins,
             t,
         ));
         detail.push_child(usage_metric(
+            lang,
             header,
             balance.used_pct(),
             balance.tone.unwrap_or_default(),
@@ -1683,15 +1804,16 @@ fn usage_report_detail(
 }
 
 fn usage_options(state: &State, t: &Theme) -> El {
+    let lang = state.settings.lang();
     let mut options = row().w_full().center_y().gap(6.).child(
-        text("割合")
+        text(tr(lang, "割合"))
             .font(type_scale::sm())
             .color(t.foreground)
             .grow(1.),
     );
     for (key, label, mode) in [
-        ("usage-used", "使用済み", UsageDisplay::Used),
-        ("usage-remaining", "残り", UsageDisplay::Remaining),
+        ("usage-used", tr(lang, "使用済み"), UsageDisplay::Used),
+        ("usage-remaining", tr(lang, "残り"), UsageDisplay::Remaining),
     ] {
         let selected = state.settings.usage.display_as == mode;
         options.push_child(
@@ -1720,7 +1842,7 @@ fn usage_options(state: &State, t: &Theme) -> El {
         );
     }
     let visible = state.settings.usage_in_sidebar();
-    let label = "サイドバーに概要を表示";
+    let label = tr(lang, "サイドバーに概要を表示");
     col().w_full().gap(6.).child(options).child(
         row()
             .key("usage-show-sidebar")
@@ -1757,6 +1879,7 @@ fn usage_options(state: &State, t: &Theme) -> El {
 }
 
 fn usage_details(state: &State, t: &Theme) -> El {
+    let lang = state.settings.lang();
     // Leave room above the trigger for the surface padding, gutter and screen edge.
     let available = rune::memo::layout_with("sidebar-footer-icons", |r| r[1]).unwrap_or(520.);
     let mut body = col()
@@ -1769,7 +1892,7 @@ fn usage_details(state: &State, t: &Theme) -> El {
                 .w_full()
                 .center_y()
                 .child(
-                    text("使用状況")
+                    text(tr(lang, "使用状況"))
                         .font(type_scale::base_medium())
                         .color(t.foreground)
                         .grow(1.0),
@@ -1778,7 +1901,7 @@ fn usage_details(state: &State, t: &Theme) -> El {
                     icon_button(
                         "usage-refresh",
                         &icons::ROTATE_CW,
-                        "更新",
+                        tr(lang, "更新"),
                         24.0,
                         metrics::ICON_SM,
                         t.foreground_muted,
@@ -1790,7 +1913,7 @@ fn usage_details(state: &State, t: &Theme) -> El {
     body.push_child(usage_options(state, t));
     if let Some(error) = &state.usage_error {
         body.push_child(
-            text(format!("使用状況を更新できません: {error}"))
+            text(trf(lang, "使用状況を更新できません: {0}", &[error]))
                 .key("usage-error")
                 .font(type_scale::sm())
                 .color(t.status_danger)
@@ -1806,9 +1929,9 @@ fn usage_details(state: &State, t: &Theme) -> El {
     if reports.peek().is_none() {
         body.push_child(
             text(if state.usage_reports.is_empty() {
-                "使用状況データがありません"
+                tr(lang, "使用状況データがありません")
             } else {
-                "表示中の使用量ソースはありません"
+                tr(lang, "表示中の使用量ソースはありません")
             })
             .font(type_scale::sm())
             .color(t.foreground_muted),
@@ -1823,6 +1946,7 @@ fn usage_details(state: &State, t: &Theme) -> El {
     let mut list = col().w_full().gap(14.);
     for report in reports {
         list.push_child(usage_report_detail(
+            lang,
             report,
             state.settings.usage.display_as,
             &pins,
@@ -1863,11 +1987,12 @@ fn footer_button(key: &str, glyph: &'static Icon, label: &str, size: f32, t: &Th
 /// The footer: the usage row over a separator, then upstream's icon line (add project, usage
 /// and hosts on the left; help and settings on the right).
 fn footer(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
+    let lang = state.settings.lang();
     let usage_open = state.open_menu == Some(ShellMenu::Usage);
     let add_project = footer_button(
         "sidebar-add-project",
         &icons::FOLDER_PLUS,
-        "プロジェクトを追加",
+        tr(lang, "プロジェクトを追加"),
         metrics::ICON_MD,
         t,
     )
@@ -1875,14 +2000,14 @@ fn footer(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
     let usage_button = footer_button(
         "sidebar-usage",
         &icons::CIRCLE_GAUGE,
-        "使用状況",
+        tr(lang, "使用状況"),
         metrics::ICON_MD,
         t,
     )
     .expanded(usage_open)
     .on_press(toggle_usage_popover);
     let usage = Popover::new("usage-popover")
-        .label("使用状況")
+        .label(tr(lang, "使用状況"))
         .trigger(usage_button)
         .open(usage_open)
         .placement(Placement::TopStart)
@@ -1913,7 +2038,7 @@ fn footer(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
             footer_button(
                 "sidebar-settings",
                 &icons::SETTINGS,
-                "設定",
+                tr(lang, "設定"),
                 metrics::ICON_MD,
                 t,
             )
@@ -1942,11 +2067,12 @@ fn footer(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
 /// and version. Upstream's ヘルプ section (keyboard shortcuts, 新着情報, 診断を実行) and the hosts'
 /// daemon versions are not offered (see docs/known-limitations.md).
 fn help_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
+    let lang = state.settings.lang();
     let open = state.open_menu == Some(ShellMenu::Help);
     let trigger = footer_button(
         "sidebar-help",
         &icons::CIRCLE_HELP,
-        "ヘルプとサポート",
+        tr(lang, "ヘルプとサポート"),
         metrics::ICON_MD,
         t,
     )
@@ -1971,14 +2097,14 @@ fn help_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
                 .color(t.foreground_muted),
         );
     let mut menu = Menu::new("sidebar-help-menu")
-        .label("ヘルプとサポート")
+        .label(tr(lang, "ヘルプとサポート"))
         .trigger(trigger)
         .open(open)
         .placement(Placement::TopEnd)
         .min_width(280.0)
-        .group_label("ヘルプ")
+        .group_label(tr(lang, "ヘルプ"))
         .item(
-            MenuItem::new("キーボードショートカット")
+            MenuItem::new(tr(lang, "キーボードショートカット"))
                 .key("sidebar-help-shortcuts")
                 .icon(&icons::KEYBOARD)
                 .on_select(|state: &mut State| {
@@ -1987,7 +2113,7 @@ fn help_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
                 }),
         )
         .item(
-            MenuItem::new("新着情報")
+            MenuItem::new(tr(lang, "新着情報"))
                 .key("sidebar-help-changelog")
                 .icon(&icons::GIFT)
                 .on_select(|state: &mut State| {
@@ -1995,7 +2121,7 @@ fn help_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
                 }),
         )
         .item(
-            MenuItem::new("診断を実行")
+            MenuItem::new(tr(lang, "診断を実行"))
                 .key("sidebar-help-diagnostics")
                 .icon(&icons::ACTIVITY)
                 .on_select(|state: &mut State| {
@@ -2004,7 +2130,7 @@ fn help_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
                 }),
         )
         .separator()
-        .group_label("問題を報告")
+        .group_label(tr(lang, "問題を報告"))
         .item(
             MenuItem::new("Discord")
                 .key("sidebar-help-discord")
@@ -2014,7 +2140,7 @@ fn help_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
                 }),
         )
         .item(
-            MenuItem::new("GitHub Issueを作成")
+            MenuItem::new(tr(lang, "GitHub Issueを作成"))
                 .key("sidebar-help-github")
                 .icon(&icons::GITHUB)
                 .on_select(|state: &mut State| {
@@ -2049,6 +2175,7 @@ fn help_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
 /// endpoint (or the reason it is down). As upstream's hosts button opens host management, it
 /// opens Settings on デーモン.
 pub(super) fn connection_status(state: &State, t: &Theme) -> El {
+    let lang = state.settings.lang();
     let label = state.connection.label();
     let dot = match state.connection {
         ConnectionStatus::Connected { .. } => t.status_dot_success,
@@ -2057,7 +2184,7 @@ pub(super) fn connection_status(state: &State, t: &Theme) -> El {
     };
     el().key("sidebar-hosts")
         .role("button")
-        .label("ホスト")
+        .label(tr(lang, "ホスト"))
         .help(crate::state::host_display_label(state))
         .focusable(true)
         .size(metrics::TOOLBAR_BUTTON, metrics::TOOLBAR_BUTTON)
@@ -2091,7 +2218,8 @@ pub(super) fn connection_status(state: &State, t: &Theme) -> El {
 #[test]
 fn usage_footer_layout_uses_rendered_text_width() {
     let state = State::default();
-    let mut sources = pinned_usage(&state.usage_reports, &state.settings.usage);
+    let lang = state.settings.lang();
+    let mut sources = pinned_usage(&state.usage_reports, &state.settings.usage, lang);
     sources.truncate(1);
     sources[0].values.truncate(1);
     let value = &mut sources[0].values[0];

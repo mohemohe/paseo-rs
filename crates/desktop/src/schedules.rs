@@ -3,6 +3,7 @@ use crate::{
     State,
     bridge::BridgeCommand,
     composer,
+    i18n::{Lang, tr},
     sidebar_model::iso_millis,
     state::{Page, custom_host_label, host_display_label, host_id, send_host_command},
 };
@@ -132,6 +133,10 @@ pub fn product(row: &ScheduleSummary) -> &'static str {
 }
 
 pub fn row_title(row: &ScheduleSummary) -> &str {
+    row_title_in(Lang::En, row)
+}
+
+pub(crate) fn row_title_in(lang: Lang, row: &ScheduleSummary) -> &str {
     let title = match &row.target {
         ScheduleTarget::NewAgent { config } => match &config.title {
             OptionalNullable::Value(value) => Some(value.as_str()),
@@ -148,9 +153,9 @@ pub fn row_title(row: &ScheduleSummary) -> &str {
         .map(str::trim)
         .find(|s| !s.is_empty())
         .unwrap_or(if matches!(row.target, ScheduleTarget::Agent { .. }) {
-            "Untitled heartbeat"
+            tr(lang, "無題のハートビート")
         } else {
-            "Untitled schedule"
+            tr(lang, "無題のスケジュール")
         })
 }
 
@@ -166,12 +171,12 @@ pub fn resolve_target(
                 .and_then(|h| h.agents.as_ref())
                 .and_then(|a| a.get(agent_id))
             else {
-                return ("Agent unavailable".into(), None);
+                return (tr(state.settings.lang(), "エージェントが利用できません").into(), None);
             };
             let title = title.trim();
             (
                 (if title.is_empty() {
-                    "Untitled agent"
+                    tr(state.settings.lang(), "無題のエージェント")
                 } else {
                     title
                 })
@@ -495,7 +500,8 @@ impl State {
 
     fn send_schedule(&mut self, server_id: &str, request: Request) {
         if self.schedules.hosts.get(server_id).is_some_and(|h| !h.online()) {
-            self.schedules_received(server_id, request, Err("Host is offline".into()));
+            let error = tr(self.settings.lang(), "ホストがオフラインです");
+            self.schedules_received(server_id, request, Err(error.into()));
         } else if !send_host_command(
             self,
             BridgeCommand::Schedule(server_id.into(), request.clone()),
@@ -838,7 +844,7 @@ impl State {
         }
         let server_id = form.server_id.clone();
         if !self.schedules.hosts.contains_key(&server_id) {
-            form.error = Some("Choose a host".into());
+            form.error = Some(tr(self.settings.lang(), "ホストを選択してください").into());
             return;
         }
         match form.request() {
@@ -1639,6 +1645,7 @@ mod tests {
     fn heartbeat_resolves_only_on_its_host() {
         let mut state = primary_state();
         let row = summary(json!({"type":"agent","agentId":"a"}));
+        state.settings.set_language("en");
         assert_eq!(product_name(&row), "Heartbeat");
         for (id, title, provider, expected) in [
             ("primary", "  ", "claude", "Untitled agent"),
@@ -1859,7 +1866,8 @@ mod tests {
     }
     #[test]
     fn titles_targets_and_cadences() {
-        let state = primary_state();
+        let mut state = primary_state();
+        state.settings.set_language("ja");
         let mut row = summary(
             json!({"type":"new-agent","config":{"provider":"claude","cwd":"/home/alice/repo","title":" Project "}}),
         );
@@ -1872,12 +1880,13 @@ mod tests {
         };
         assert_eq!(
             resolve_target(&state, "primary", &row).0,
-            "Agent unavailable"
+            "エージェントが利用できません"
         );
         row.prompt = " \n Run tests \n More".into();
         assert_eq!(row_title(&row), "Run tests");
         row.prompt.clear();
         assert_eq!(row_title(&row), "Untitled heartbeat");
+        assert_eq!(row_title_in(Lang::Ja, &row), "無題のハートビート");
         assert_eq!(cadence_label(&row.cadence), "Daily at 9:00");
         assert_eq!(
             cadence_label(&ScheduleCadence::Every { every_ms: 120_000 }),

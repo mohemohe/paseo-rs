@@ -26,17 +26,17 @@ pub(super) fn selected_label(state: &State) -> String {
     )
 }
 
-pub(super) fn status_label(status: HostStatus) -> &'static str {
+pub(super) fn status_label(lang: Lang, status: HostStatus) -> &'static str {
     match status {
-        HostStatus::Online => "オンライン",
-        HostStatus::Offline => "オフライン",
-        HostStatus::Error => "エラー",
-        HostStatus::Connecting => "接続中",
-        HostStatus::Disabled => "無効",
+        HostStatus::Online => tr(lang, "オンライン"),
+        HostStatus::Offline => tr(lang, "オフライン"),
+        HostStatus::Error => tr(lang, "エラー"),
+        HostStatus::Connecting => tr(lang, "接続中"),
+        HostStatus::Disabled => tr(lang, "無効"),
     }
 }
 
-fn dot(status: HostStatus, t: &Theme) -> El {
+fn dot(lang: Lang, status: HostStatus, t: &Theme) -> El {
     let color = match status {
         HostStatus::Online => t.status_dot_success,
         HostStatus::Connecting => t.status_dot_warning,
@@ -44,7 +44,7 @@ fn dot(status: HostStatus, t: &Theme) -> El {
         HostStatus::Disabled => t.foreground_muted,
     };
     el().role("status")
-        .label(status_label(status))
+        .label(status_label(lang, status))
         .size(7., 7.)
         .radius(3.5)
         .fill(color)
@@ -64,6 +64,7 @@ fn picker_row(t: &Theme) -> El {
 }
 
 fn option(state: &State, host: Option<&ConnectedHost>, local_status: HostStatus, t: &Theme) -> El {
+    let lang = state.settings.lang();
     let id = host.and_then(|h| h.server_id.0.clone());
     let status = host.map_or(local_status, |h| h.status);
     let label = host.map_or_else(
@@ -73,8 +74,8 @@ fn option(state: &State, host: Option<&ConnectedHost>, local_status: HostStatus,
     let key = host.map_or("self", |h| h.registration_id.as_str());
     let mut item = picker_row(t)
         .key(format!("settings-host-option-{key}"))
-        .label(format!("{label} · {}", status_label(status)))
-        .child(dot(status, t))
+        .label(format!("{label} · {}", status_label(lang, status)))
+        .child(dot(lang, status, t))
         .child(
             text(label)
                 .font(type_scale::base_medium())
@@ -89,7 +90,7 @@ fn option(state: &State, host: Option<&ConnectedHost>, local_status: HostStatus,
     }
     if host.is_some() && status != HostStatus::Online {
         item = item.child(
-            text(status_label(status))
+            text(status_label(lang, status))
                 .font(type_scale::sm())
                 .color(t.foreground_muted),
         );
@@ -100,6 +101,7 @@ fn option(state: &State, host: Option<&ConnectedHost>, local_status: HostStatus,
 }
 
 pub(super) fn header(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
+    let lang = state.settings.lang();
     let local_status = match state.connection {
         ConnectionStatus::Connected { .. } => HostStatus::Online,
         ConnectionStatus::Connecting { .. } => HostStatus::Connecting,
@@ -110,6 +112,7 @@ pub(super) fn header(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -
         Some(h) => (
             remote_label(state, h).to_owned(),
             dot(
+                lang,
                 if state.is_connected() {
                     h.status
                 } else {
@@ -126,7 +129,7 @@ pub(super) fn header(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -
         ),
         None => (
             host_display_label(state),
-            dot(local_status, t).label(state.connection.label()),
+            dot(lang, local_status, t).label(state.connection.label()),
             state
                 .server_info
                 .as_ref()
@@ -165,7 +168,7 @@ pub(super) fn header(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -
     let open = state.host_management.picker_open;
     let trigger = trigger
         .role("button")
-        .label(format!("ホストを切り替え · {label}"))
+        .label(trf(lang, "ホストを切り替え · {0}", &[&label]))
         .expanded(open)
         .focusable(true)
         .radius(6.)
@@ -173,7 +176,7 @@ pub(super) fn header(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -
         .child(icon(&icons::CHEVRON_DOWN, 14.).color(t.foreground_muted))
         .on_press(move |s: &mut State| s.host_management.picker_open = !open);
     let mut picker = Popover::new("settings-host-picker")
-        .label("ホストを切り替え")
+        .label(tr(lang, "ホストを切り替え"))
         .trigger(trigger)
         .open(open)
         .placement(Placement::BottomStart)
@@ -195,11 +198,11 @@ pub(super) fn header(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -
         picker = picker.child(hosts).child(
             picker_row(t)
                 .key("settings-add-host")
-                .label("ホストを追加")
+                .label(tr(lang, "ホストを追加"))
                 .disabled(state.host_management.pending)
                 .child(icon(&icons::PLUS, 14.).color(t.foreground_muted))
                 .child(
-                    text("ホストを追加")
+                    text(tr(lang, "ホストを追加"))
                         .font(type_scale::base())
                         .color(t.foreground),
                 )

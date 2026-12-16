@@ -2087,7 +2087,10 @@ mod tests {
             Some(75.)
         );
         let b = &report.balances[0];
-        assert_eq!(b.amount(false).as_deref(), Some("$12.34 / $20.00"));
+        assert_eq!(
+            b.amount(false, crate::i18n::Lang::Ja).as_deref(),
+            Some("$12.34 / $20.00")
+        );
         assert!((b.used_pct().unwrap() - 61.7).abs() < 1e-6);
         assert_eq!(b.tone, Some(UsageTone::Warning));
         assert_eq!(report.details[0].value, "Max");

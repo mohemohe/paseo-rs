@@ -1,4 +1,5 @@
 //! Tab actions keep identities across reordering and directory updates.
+use crate::i18n::{Lang, tr, trf};
 use crate::shortcuts::{PANE_BINDINGS, PaneAction};
 use crate::state::{
     ActiveTab, AgentSession, ComposerDraftKey, State, WorkspaceTab, WorkspaceTabSlot as Slot,
@@ -70,6 +71,7 @@ fn agent<'a>(s: &'a State, id: &str) -> Option<&'a AgentSession> {
 }
 
 fn send(s: &mut State, command: BridgeCommand) -> bool {
+    let lang = s.settings.lang();
     if !s.live_mode
         || (s.is_connected()
             && s.bridge_commands
@@ -78,7 +80,7 @@ fn send(s: &mut State, command: BridgeCommand) -> bool {
     {
         return true;
     }
-    toast(s, "ホストが接続されていません");
+    toast(s, tr(lang, "ホストが接続されていません"));
     false
 }
 
@@ -93,6 +95,7 @@ struct CloseWarning {
 }
 
 fn close_warning(s: &State, tabs: &[Slot]) -> Option<CloseWarning> {
+    let lang = s.settings.lang();
     let dirty_files: Vec<_> = tabs
         .iter()
         .filter_map(|tab| match tab {
@@ -133,43 +136,63 @@ fn close_warning(s: &State, tabs: &[Slot]) -> Option<CloseWarning> {
         .filter(|tab| matches!(tab, Slot::Agent(_)))
         .count();
     let mut message = String::new();
+    let mut append = |part: &str| {
+        if lang == Lang::En && !message.is_empty() {
+            message.push(' ');
+        }
+        message.push_str(part);
+    };
     if agents > 0 {
-        message.push_str(&format!("{agents}件のエージェントをアーカイブします。"));
+        append(&trf(
+            lang,
+            "{0}件のエージェントをアーカイブします。",
+            &[&agents.to_string()],
+        ));
         if running {
-            message.push_str("実行中のエージェントは停止します。");
+            append(tr(lang, "実行中のエージェントは停止します。"));
         }
     }
     if modified > 0 {
         if tabs.len() == 1 {
-            message.push_str("このタブには未保存の変更があります。閉じると下書きの本文と添付ファイルが破棄されます。");
+            append(tr(
+                lang,
+                "このタブには未保存の変更があります。閉じると下書きの本文と添付ファイルが破棄されます。",
+            ));
         } else {
-            message.push_str(&format!(
-                "{modified} 個のタブに未保存の変更があります。閉じると下書きの本文と添付ファイルが破棄されます。"
+            append(&trf(
+                lang,
+                "{0} 個のタブに未保存の変更があります。閉じると下書きの本文と添付ファイルが破棄されます。",
+                &[&modified.to_string()],
             ));
         }
     }
     if let [path] = dirty_files.as_slice() {
-        message.push_str(&format!(
-            "「{path}」には未保存の変更があります。閉じると下書きが破棄されます。"
+        append(&trf(
+            lang,
+            "「{0}」には未保存の変更があります。閉じると下書きが破棄されます。",
+            &[path],
         ));
     } else if !dirty_files.is_empty() {
-        message.push_str(&format!(
-            "{} 件のファイルの未保存の変更が破棄されます（{}）。",
-            dirty_files.len(),
-            dirty_files.join("、")
+        append(&trf(
+            lang,
+            "{0} 件のファイルの未保存の変更が破棄されます（{1}）。",
+            &[
+                &dirty_files.len().to_string(),
+                &dirty_files.join(tr(lang, "、")),
+            ],
         ));
     }
     Some(CloseWarning {
         title: if running {
-            "実行中のエージェントをアーカイブしますか？"
+            tr(lang, "実行中のエージェントをアーカイブしますか？")
         } else {
-            "未保存の変更"
+            tr(lang, "未保存の変更")
         },
         message,
         action: if modified > 0 || !dirty_files.is_empty() {
-            "保存せずに閉じる"
+            tr(lang, "保存せずに閉じる")
         } else {
-            "アーカイブ"
+            tr(lang, "アーカイブ")
         },
     })
 }
@@ -377,20 +400,24 @@ fn confirm_quit(s: &mut State, tx: &mut Tx) {
 pub(crate) fn quit_dialog(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
     if let Some(QuitConfirmation::App(count) | QuitConfirmation::Window(count)) = s.quit_confirmation
     {
+        let lang = s.settings.lang();
         let warning = CloseWarning {
-            title: "未保存の変更",
-            message: format!(
-                "{count} 個のタブに未保存の変更があります。閉じると下書きが破棄されます。"
+            title: tr(lang, "未保存の変更"),
+            message: trf(
+                lang,
+                "{0} 個のタブに未保存の変更があります。閉じると下書きが破棄されます。",
+                &[&count.to_string()],
             ),
-            action: "保存せずに閉じる",
+            action: tr(lang, "保存せずに閉じる"),
         };
-        confirmation_dialog(&warning, true, t, kit, layer);
+        confirmation_dialog(&warning, true, lang, t, kit, layer);
     }
 }
 
 fn confirmation_dialog(
     warning: &CloseWarning,
     quit: bool,
+    lang: Lang,
     t: &Theme,
     kit: &Kit,
     layer: &mut Vec<El>,
@@ -413,8 +440,8 @@ fn confirmation_dialog(
             .gap(8.)
             .child(action_button(
                 "tab-cancel",
-                "キャンセル",
-                "キャンセル",
+                tr(lang, "キャンセル"),
+                tr(lang, "キャンセル"),
                 true,
                 t.surface3,
                 t.foreground,
@@ -443,22 +470,23 @@ fn confirmation_dialog(
 }
 
 pub(crate) fn dialogs(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
+    let lang = s.settings.lang();
     if let Some((ws, _, warning)) = &s.tab_actions.confirm
         && ws == &s.selected_workspace
     {
-        confirmation_dialog(warning, false, t, kit, layer);
+        confirmation_dialog(warning, false, lang, t, kit, layer);
     }
     if let Some((ws, _)) = &s.tab_actions.rename
         && ws == &s.selected_workspace
     {
-        Dialog::new("tab-rename-dialog", "エージェントの名前を変更")
+        Dialog::new("tab-rename-dialog", tr(lang, "エージェントの名前を変更"))
             .open(true)
             .width(400.)
             .fit()
             .child(
                 TextInput::new(&s.tab_actions.input)
                     .autofocus()
-                    .label("エージェントの名前を変更")
+                    .label(tr(lang, "エージェントの名前を変更"))
                     .on_edit(|s: &mut State| &mut s.tab_actions.input)
                     .on_key(|s: &mut State, e, _| {
                         if e.key == Key::Escape {
@@ -474,8 +502,8 @@ pub(crate) fn dialogs(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
             )
             .footer(action_button(
                 "tab-save",
-                "名前を変更",
-                "名前を変更",
+                tr(lang, "名前を変更"),
+                tr(lang, "名前を変更"),
                 true,
                 t.surface_selected,
                 t.foreground,
@@ -495,20 +523,21 @@ pub(crate) fn wrap(
     pane: Option<u64>,
     focused: bool,
 ) -> El {
+    let lang = s.settings.lang();
     if focused {
         dialogs(s, t, kit, layer);
     }
     let target = s.tab_actions.menu.as_ref().filter(|(ws, slot, _)| {
         focused && ws == &s.selected_workspace && s.selected_workspace_tabs().contains(slot)
     });
-    let mut menu =
-        context_menu(pane_key(pane, "tab-menu"), rail, target.map(|v| v.2)).label("タブアクション");
+    let mut menu = context_menu(pane_key(pane, "tab-menu"), rail, target.map(|v| v.2))
+        .label(tr(lang, "タブアクション"));
     if let Some((ws, slot, _)) = target {
         if let Slot::Agent(id) = slot {
             for (key, label) in [
-                ("resume", "再開コマンドをコピー"),
-                ("id", "エージェントIDをコピー"),
-                ("rename", "名前を変更"),
+                ("resume", tr(lang, "再開コマンドをコピー")),
+                ("id", tr(lang, "エージェントIDをコピー")),
+                ("rename", tr(lang, "名前を変更")),
             ] {
                 let id = id.clone();
                 let ws = ws.clone();
@@ -524,7 +553,7 @@ pub(crate) fn wrap(
                             match key {
                                 "id" => {
                                     tx.copy(id.clone());
-                                    toast(s, "エージェントIDをコピーしました");
+                                    toast(s, tr(lang, "エージェントIDをコピーしました"));
                                 }
                                 "resume" => {
                                     if let Some(cmd) = a
@@ -533,9 +562,9 @@ pub(crate) fn wrap(
                                         .and_then(|sid| resume_command(&a.provider, sid))
                                     {
                                         tx.copy(cmd);
-                                        toast(s, "再開コマンドをコピーしました");
+                                        toast(s, tr(lang, "再開コマンドをコピーしました"));
                                     } else {
-                                        toast(s, "再開コマンドを取得できません");
+                                        toast(s, tr(lang, "再開コマンドを取得できません"));
                                     }
                                 }
                                 _ => {
@@ -557,7 +586,7 @@ pub(crate) fn wrap(
             _ => false,
         }) {
             menu = menu.item(
-                MenuItem::new(binding.label)
+                MenuItem::new(tr(lang, binding.label))
                     .key(pane_key(pane, &format!("tab-menu-{}", binding.id)))
                     .on_select(move |s: &mut State| {
                         s.tab_actions.menu = None;
@@ -567,10 +596,10 @@ pub(crate) fn wrap(
         }
         menu = menu.separator();
         for (key, label, scope) in [
-            ("left", "左のタブを閉じる", Scope::Left),
-            ("right", "右のタブを閉じる", Scope::Right),
-            ("others", "他のタブを閉じる", Scope::Others),
-            ("close", "閉じる", Scope::Single),
+            ("left", tr(lang, "左のタブを閉じる"), Scope::Left),
+            ("right", tr(lang, "右のタブを閉じる"), Scope::Right),
+            ("others", tr(lang, "他のタブを閉じる"), Scope::Others),
+            ("close", tr(lang, "閉じる"), Scope::Single),
         ] {
             if matches!(scope, Scope::Single) {
                 menu = menu.separator();

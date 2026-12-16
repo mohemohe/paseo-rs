@@ -1,4 +1,5 @@
 use super::{action_button, icon_button};
+use crate::i18n::tr;
 use crate::preferences::ONBOARDING_KEY;
 use crate::state::{Onboarding, State, request_host_providers};
 use crate::theme::{Theme, type_scale};
@@ -29,22 +30,26 @@ fn providers(state: &mut State) {
 
 pub(super) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
     use Onboarding::*;
+    let lang = state.settings.lang();
     let step = state.onboarding;
     let (title, description, content) = match step {
         Pending | Hidden => return,
         Appearance => (
-            "Paseo へようこそ",
-            "まずは外観を選びましょう",
+            tr(lang, "Paseo へようこそ"),
+            tr(lang, "まずは外観を選びましょう"),
             theme_picker(state, t),
         ),
         Providers => (
-            "プロバイダー",
-            "Paseo はこのコンピューターにインストール済みのエージェント CLI を使います",
+            tr(lang, "プロバイダー"),
+            tr(
+                lang,
+                "Paseo はこのコンピューターにインストール済みのエージェント CLI を使います",
+            ),
             provider_list(state, t),
         ),
         Projects => (
-            "プロジェクトを追加",
-            "エージェントにどこで作業させますか",
+            tr(lang, "プロジェクトを追加"),
+            tr(lang, "エージェントにどこで作業させますか"),
             project_list(state, t),
         ),
     };
@@ -57,9 +62,9 @@ pub(super) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
         .child(text("Paseo").font(type_scale::xl()).color(t.foreground))
         .children(
             [
-                (Appearance, "外観"),
-                (Providers, "プロバイダー"),
-                (Projects, "プロジェクト"),
+                (Appearance, tr(lang, "外観")),
+                (Providers, tr(lang, "プロバイダー")),
+                (Projects, tr(lang, "プロジェクト")),
             ]
             .into_iter()
             .map(|(item, label)| {
@@ -101,7 +106,7 @@ pub(super) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
                     icon_button(
                         "onboarding-close",
                         &crate::icons::X,
-                        "閉じる",
+                        tr(lang, "閉じる"),
                         28.0,
                         16.0,
                         t.foreground_muted,
@@ -127,9 +132,9 @@ pub(super) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
                 .child(content),
         );
     let next = if step == Projects {
-        "完了"
+        tr(lang, "完了")
     } else {
-        "続ける"
+        tr(lang, "続ける")
     };
     let footer = row()
         .w_full()
@@ -137,8 +142,8 @@ pub(super) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
         .padding(12.0)
         .child(action_button(
             "onboarding-skip",
-            "セットアップをスキップ",
-            "セットアップをスキップ",
+            tr(lang, "セットアップをスキップ"),
+            tr(lang, "セットアップをスキップ"),
             true,
             Color::TRANSPARENT,
             t.foreground_muted,
@@ -148,8 +153,8 @@ pub(super) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
         .children((step != Appearance).then(|| {
             action_button(
                 "onboarding-back",
-                "戻る",
-                "戻る",
+                tr(lang, "戻る"),
+                tr(lang, "戻る"),
                 true,
                 t.surface2,
                 t.foreground,
@@ -183,20 +188,21 @@ pub(super) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
 }
 
 fn theme_picker(state: &State, t: &Theme) -> El {
+    let lang = state.settings.lang();
     use crate::state::{ThemePreference::*, set_theme_preference};
     row()
         .key("onboarding-theme")
         .role("radiogroup")
-        .label("テーマ")
+        .label(tr(lang, "テーマ"))
         .padding(2.0)
         .gap(2.0)
         .radius(8.0)
         .fill(t.surface2)
         .children(
             [
-                (System, "system", "システム"),
-                (Light, "light", "ライト"),
-                (Dark, "dark", "ダーク"),
+                (System, "system", tr(lang, "システム")),
+                (Light, "light", tr(lang, "ライト")),
+                (Dark, "dark", tr(lang, "ダーク")),
             ]
             .into_iter()
             .map(|(choice, key, label)| {
@@ -247,18 +253,19 @@ fn entry(label: &str, detail: &str, t: &Theme) -> El {
 }
 
 fn provider_list(state: &State, t: &Theme) -> El {
+    let lang = state.settings.lang();
     let list = col().key("onboarding-providers").w_full().gap(6.0);
     let message = match &state.host_providers {
-        None => "読み込み中…",
+        None => tr(lang, "読み込み中…"),
         Some(Err(error)) => error.as_str(),
-        Some(Ok(items)) if items.is_empty() => "プロバイダーが見つかりません",
+        Some(Ok(items)) if items.is_empty() => tr(lang, "プロバイダーが見つかりません"),
         Some(Ok(items)) => {
             return list.children(items.iter().map(|p| {
                 let status = match p.status.as_str() {
-                    "ready" => "利用可能",
-                    "loading" => "読み込み中",
-                    "error" => "エラー",
-                    _ => "利用不可",
+                    "ready" => tr(lang, "利用可能"),
+                    "loading" => tr(lang, "読み込み中"),
+                    "error" => tr(lang, "エラー"),
+                    _ => tr(lang, "利用不可"),
                 };
                 entry(&p.label, status, t)
             }));
@@ -273,20 +280,26 @@ fn provider_list(state: &State, t: &Theme) -> El {
 }
 
 fn project_list(state: &State, t: &Theme) -> El {
+    let lang = state.settings.lang();
     col()
         .key("onboarding-projects")
         .w_full()
         .gap(6.0)
         .child(action_button(
             "onboarding-add",
-            "プロジェクトを追加",
-            "プロジェクトを追加",
+            tr(lang, "プロジェクトを追加"),
+            tr(lang, "プロジェクトを追加"),
             true,
             t.surface2,
             t.foreground,
             |state, _| crate::sidebar_actions::add_project(state),
         ))
-        .children(state.projects.iter().map(|p| entry(&p.name, "追加済み", t)))
+        .children(
+            state
+                .projects
+                .iter()
+                .map(|p| entry(&p.name, tr(lang, "追加済み"), t)),
+        )
 }
 #[cfg(test)]
 mod tests {

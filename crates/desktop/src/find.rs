@@ -2,6 +2,7 @@
 //! within it is resolved against the same rendered text used to draw its marks.
 
 use crate::bridge::BridgeCommand;
+use crate::i18n::{Lang, tr};
 use crate::state::{State, TimelineEntry, TimelineKind};
 use crate::view::session::highlights;
 use paseo_protocol::{
@@ -85,13 +86,13 @@ impl Find {
         self.phase == Phase::Ready && !self.hits.is_empty()
     }
 
-    pub fn status(&self) -> String {
+    pub fn status(&self, lang: Lang) -> String {
         match self.phase {
             Phase::Idle => String::new(),
-            Phase::Debouncing(_) | Phase::Searching(_) => "検索中…".into(),
-            Phase::Loading => "読み込み中…".into(),
-            Phase::Failed(_) => "失敗".into(),
-            Phase::Ready if self.hits.is_empty() => "一致なし".into(),
+            Phase::Debouncing(_) | Phase::Searching(_) => tr(lang, "検索中…").into(),
+            Phase::Loading => tr(lang, "読み込み中…").into(),
+            Phase::Failed(_) => tr(lang, "失敗").into(),
+            Phase::Ready if self.hits.is_empty() => tr(lang, "一致なし").into(),
             Phase::Ready => {
                 let before: usize = self.hits[..self.index].iter().map(|h| h.count).sum();
                 let total: usize = self.hits.iter().map(|h| h.count).sum();
@@ -100,17 +101,20 @@ impl Find {
         }
     }
 
-    pub fn failure(&self) -> Option<&'static str> {
+    pub fn failure(&self, lang: Lang) -> Option<&'static str> {
         match self.phase {
-            Phase::Failed(Failure::Connection) => Some(
+            Phase::Failed(Failure::Connection) => Some(tr(
+                lang,
                 "このチャットを検索できませんでした。ホストへの接続を確認して再試行してください。",
-            ),
-            Phase::Failed(Failure::History) => {
-                Some("検索中にチャットが変更されました。もう一度検索してください。")
-            }
-            Phase::Failed(Failure::Reveal) => {
-                Some("この一致を表示できませんでした。再試行してください。")
-            }
+            )),
+            Phase::Failed(Failure::History) => Some(tr(
+                lang,
+                "検索中にチャットが変更されました。もう一度検索してください。",
+            )),
+            Phase::Failed(Failure::Reveal) => Some(tr(
+                lang,
+                "この一致を表示できませんでした。再試行してください。",
+            )),
             _ => None,
         }
     }
@@ -549,7 +553,7 @@ mod tests {
         let (mut rt, sent) = setup();
         let id = request(&sent, None);
         rt.update(|s, tx| s.finish_search(ID, id, Ok(None), tx));
-        assert_eq!(rt.state.find.status(), "1 / 3");
+        assert_eq!(rt.state.find.status(Lang::Ja), "1 / 3");
         for (previous, expected) in [
             (true, 3),
             (false, 1),
@@ -559,7 +563,7 @@ mod tests {
             (true, 1),
         ] {
             rt.update(|s, tx| s.step_find(previous, tx));
-            assert_eq!(rt.state.find.status(), format!("{expected} / 3"));
+            assert_eq!(rt.state.find.status(Lang::Ja), format!("{expected} / 3"));
         }
         assert!(sent.try_recv().is_err());
     }
@@ -570,18 +574,18 @@ mod tests {
             let (mut rt, sent) = setup();
             let id = request(&sent, None);
             rt.update(|s, tx| s.finish_search(ID, id, Ok(Some(result(1, Some(1)))), tx));
-            assert_eq!(rt.state.find.status(), "1 / 2");
+            assert_eq!(rt.state.find.status(Lang::Ja), "1 / 2");
             if !backwards {
                 rt.update(|s, tx| s.step_find(false, tx));
-                assert_eq!(rt.state.find.status(), "2 / 2");
+                assert_eq!(rt.state.find.status(Lang::Ja), "2 / 2");
             }
             assert!(sent.try_recv().is_err());
             rt.update(|s, tx| s.step_find(backwards, tx));
             let next = request(&sent, Some(1));
             rt.update(|s, tx| s.finish_search(ID, next, Ok(Some(result(2, None))), tx));
-            assert_eq!(rt.state.find.status(), "3 / 3");
+            assert_eq!(rt.state.find.status(Lang::Ja), "3 / 3");
             rt.update(|s, tx| s.step_find(false, tx));
-            assert_eq!(rt.state.find.status(), "1 / 3");
+            assert_eq!(rt.state.find.status(Lang::Ja), "1 / 3");
         }
     }
 
@@ -593,7 +597,7 @@ mod tests {
             s.find_query_changed(tx);
             s.search_page();
             s.finish_search(ID, old, Ok(Some(result(1, None))), tx);
-            assert_eq!(s.find.status(), "検索中…");
+            assert_eq!(s.find.status(Lang::Ja), "検索中…");
             let id = request(&sent, None);
             s.finish_search(ID, id, Err("History changed; search again".into()), tx);
             assert!(matches!(s.find.phase, Phase::Debouncing(_)));
@@ -602,19 +606,19 @@ mod tests {
             let mut stale = result(1, None);
             stale.epoch = "obsolete".into();
             s.finish_search(ID, id, Ok(Some(stale)), tx);
-            assert!(s.find.failure().unwrap().contains("変更"));
+            assert!(s.find.failure(Lang::Ja).unwrap().contains("変更"));
             s.retry_find(tx);
             s.search_page();
             let id = request(&sent, None);
             s.finish_search(ID, id, Err("offline".into()), tx);
-            assert!(s.find.failure().unwrap().contains("接続"));
+            assert!(s.find.failure(Lang::Ja).unwrap().contains("接続"));
             s.retry_find(tx);
             s.search_page();
             let id = request(&sent, None);
             let mut empty = result(1, None);
             empty.locations.clear();
             s.finish_search(ID, id, Ok(Some(empty)), tx);
-            assert_eq!(s.find.status(), "一致なし");
+            assert_eq!(s.find.status(Lang::Ja), "一致なし");
             assert!(!s.find.can_navigate());
         });
     }

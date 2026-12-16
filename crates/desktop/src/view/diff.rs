@@ -1,12 +1,14 @@
 //! Unified working-tree diff shared with the Changes list.
 use crate::{
     State, icons,
+    i18n::{Lang, tr},
     theme::{Theme, type_scale},
 };
 use paseo_protocol::checkout::{DiffFileStatus, DiffHunk, DiffLineType, ParsedDiffFile};
 use rune::{El, ScrollSpec, col, icon, row, text};
 
 pub(super) fn panel(state: &State, t: &Theme) -> El {
+    let lang = state.settings.lang();
     let mut document = col()
         .key(format!("working-diff-{}", state.selected_workspace))
         .grow(1.)
@@ -15,35 +17,35 @@ pub(super) fn panel(state: &State, t: &Theme) -> El {
         .w_full()
         .scroll(ScrollSpec::default());
     let Some(model) = state.explorer_model() else {
-        return document.child(message("変更を読み込み中...", t));
+        return document.child(message(tr(lang, "変更を読み込み中..."), t));
     };
     if model.diff_too_large {
         document.push_child(message(
-            "差分が大きすぎるため、すべての変更を表示できません。",
+            tr(lang, "この差分は大きすぎるためプレビューできません"),
             t,
         ));
     }
     let files = match &model.changes {
-        None => return document.child(message("変更を読み込み中...", t)),
-        Some(Err(error)) => return document.child(message(error, t)),
+        None => return document.child(message(tr(lang, "変更を読み込み中..."), t)),
+        Some(Err(error)) => return document.child(message(tr(lang, error), t)),
         Some(Ok(files)) => files,
     };
     if files.is_empty() && !model.diff_too_large {
-        return document.child(message("表示する変更はありません", t));
+        return document.child(message(tr(lang, "表示する変更はありません"), t));
     }
     for file in files {
         let collapsed = model.collapsed_diffs.contains(&file.path);
-        document.push_child(header(file, collapsed, t));
+        document.push_child(header(lang, file, collapsed, t));
         if collapsed {
             continue;
         }
         match file.status {
             Some(DiffFileStatus::Binary) => {
-                document.push_child(message("バイナリファイル", t));
+                document.push_child(message(tr(lang, "バイナリファイル"), t));
             }
             Some(DiffFileStatus::TooLarge) => {
                 document.push_child(message(
-                    "ファイルが大きすぎるため、差分を表示できません。",
+                    tr(lang, "差分が大きすぎて表示できません"),
                     t,
                 ));
             }
@@ -65,20 +67,20 @@ fn message(label: &str, t: &Theme) -> El {
         .wrap()
 }
 
-fn header(file: &ParsedDiffFile, collapsed: bool, t: &Theme) -> El {
+fn header(lang: Lang, file: &ParsedDiffFile, collapsed: bool, t: &Theme) -> El {
     let path = file.path.clone();
     let title = match &file.old_path {
         Some(old) => format!("{old} → {path}"),
         None => path.clone(),
     };
     let (status, color) = if file.is_deleted {
-        ("削除", t.diff_deletion)
+        (tr(lang, "削除"), t.diff_deletion)
     } else if file.is_new {
-        ("新規", t.diff_addition)
+        (tr(lang, "新規"), t.diff_addition)
     } else if file.old_path.is_some() {
-        ("名前変更", t.foreground_muted)
+        (tr(lang, "名前変更"), t.foreground_muted)
     } else {
-        ("変更", t.foreground_muted)
+        (tr(lang, "変更"), t.foreground_muted)
     };
     let chevron = if collapsed {
         &icons::CHEVRON_RIGHT

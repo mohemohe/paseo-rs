@@ -210,6 +210,12 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.support.connected(&info);
                 crate::state::apply_server_info(state, info);
                 state.reconcile_schedules(false);
+                if state.page == crate::state::Page::Settings
+                    && state.settings_section == crate::state::SettingsSection::Daemon
+                    && state.managed_host.is_none()
+                {
+                    state.refresh_settings_host();
+                }
                 // The sheet may have opened during the initial handshake or a reconnect.
                 if state.support.dialog == Some(crate::diagnostics::Dialog::Diagnostics) {
                     crate::diagnostics::collect(state);
@@ -280,19 +286,49 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     };
                 }
             }
-            BridgeEvent::RemoteSettings { server_id, info, plugins_enabled } => {
-                if state.managed_host.as_ref() == Some(&server_id) {
+            BridgeEvent::ManagerConfigChanged { server_id, config } => {
+                if state.managed_host.is_none() && state.settings_target_server_id() == Some(&server_id) {
+                    state.remote_settings.apply_config(config);
+                }
+            }
+            BridgeEvent::HostDevices { server_id, part } => state.apply_device_part(server_id, part),
+            BridgeEvent::HostRemoteData { server_id, data } => {
+                if state.managed_host.as_ref() == Some(&server_id) && state.settings_online() {
+                    state.remote_settings.data = data.localized(state.settings.lang());
+                }
+            }
+            BridgeEvent::HostDaemonConfig { server_id, result } => {
+                if state.settings_target_server_id() == Some(&server_id) {
+                    let settings = &mut state.remote_settings;
+                    settings.daemon_config_saving = false;
+                    match result {
+                        Ok(config) => {
+                            settings.apply_config(config);
+                            if std::mem::take(&mut settings.devices.relay_pending) {
+                                state.fetch_host_devices();
+                            }
+                        }
+                        Err(error) => settings.daemon_config_error = Some(error),
+                    }
+                }
+            }
+            BridgeEvent::RemoteSettings { server_id, info, config } => {
+                if state.settings_target_server_id() == Some(&server_id) {
                     let settings = &mut state.remote_settings;
                     settings.busy = false;
                     if info.is_some() {
                         settings.info = info;
                     }
-                    match plugins_enabled {
-                        Ok(enabled) => {
-                            settings.plugins_enabled = Some(enabled);
+                    match config {
+                        Ok(config) => {
+                            settings.apply_config(config);
                             settings.error = None;
                         }
-                        Err(error) => settings.error = Some(error),
+                        Err(error) => {
+                            settings.daemon_config = None;
+                            settings.daemon_config_error = Some(error.clone());
+                            settings.error = Some(error);
+                        }
                     }
                 }
             }
@@ -367,7 +403,20 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     state.confirm_restart = false;
                 }
                 if connected {
-                    if state.page == crate::state::Page::Settings && state.managed_host.is_some() {
+                    use crate::state::SettingsSection;
+                    if state.page == crate::state::Page::Settings
+                        && state.settings_section == SettingsSection::Providers
+                    {
+                        crate::state::refresh_host_providers(state);
+                    } else if state.page == crate::state::Page::Settings
+                        && (state.settings_section.uses_daemon_config()
+                            || matches!(
+                                state.settings_section,
+                                SettingsSection::Projects
+                                    | SettingsSection::Usage
+                                    | SettingsSection::Plugins
+                            ))
+                    {
                         state.refresh_settings_host();
                     }
                     if state.page == crate::state::Page::Schedules {
@@ -1101,6 +1150,71 @@ mod host_tests {
     }
 
     #[test]
+    fn connected_refreshes_open_manager_daemon_settings() {
+        let (events, incoming) = std::sync::mpsc::channel();
+        let (commands, requests) = std::sync::mpsc::channel();
+        let mut state = State::default();
+        state.live_mode = true;
+        state.page = crate::state::Page::Settings;
+        state.settings_section = crate::state::SettingsSection::Daemon;
+        state.connection = ConnectionStatus::Connecting { endpoint: "local".into() };
+        state.bridge_events = Some(incoming);
+        state.bridge_commands = Some(commands);
+        let mut rt = Runtime::new(state, crate::view, (1280., 800.), Env::new(true, 1.));
+        events.send(BridgeEvent::ServerInfo(ServerInfoView {
+            server_id: "manager".into(),
+            ..Default::default()
+        })).unwrap();
+        events.send(BridgeEvent::ConnectionChanged(ConnectionStatus::Connected {
+            endpoint: "local".into(),
+        })).unwrap();
+        rt.update(|state, tx| {
+            poll(state, 0.0, tx);
+        });
+        assert!(requests.try_iter().any(|command| matches!(
+            command, BridgeCommand::FetchRemoteSettings { server_id } if server_id == "manager"
+        )));
+        assert!(rt.state.remote_settings.daemon_config_error.is_none());
+    }
+
+    #[test]
+    fn connected_refreshes_providers_without_losing_model_draft() {
+        let (events, incoming) = std::sync::mpsc::channel();
+        let (commands, requests) = std::sync::mpsc::channel();
+        let mut state = State::default();
+        request_host_providers(&mut state);
+        state.live_mode = true;
+        state.page = crate::state::Page::Settings;
+        state.settings_section = crate::state::SettingsSection::Providers;
+        state.connection = ConnectionStatus::Connecting { endpoint: "local".into() };
+        state.bridge_events = Some(incoming);
+        state.bridge_commands = Some(commands);
+        state.server_info = Some(ServerInfoView {
+            server_id: "manager".into(),
+            ..Default::default()
+        });
+        state.provider_settings.select(Some("claude".into()));
+        state.provider_settings.model_id = rune::TextEdit::new("studio/preview");
+        state.provider_settings.model_label = rune::TextEdit::new("Preview");
+        let mut rt = Runtime::new(state, crate::view, (1280., 800.), Env::new(true, 1.));
+        events.send(BridgeEvent::ConnectionChanged(ConnectionStatus::Connected {
+            endpoint: "local".into(),
+        })).unwrap();
+        rt.update(|state, tx| {
+            poll(state, 0.0, tx);
+        });
+        assert!(requests.try_iter().any(|command| matches!(
+            command, BridgeCommand::FetchHostProviders { server_id } if server_id == "manager"
+        )));
+        let providers = rt.state.host_providers.as_ref().unwrap().as_ref().unwrap();
+        assert!(providers.iter().any(|provider| provider.id == "claude"));
+        let editor = &rt.state.provider_settings;
+        assert_eq!(editor.selected.as_deref(), Some("claude"));
+        assert_eq!(editor.model_id.text, "studio/preview");
+        assert_eq!(editor.model_label.text, "Preview");
+    }
+
+    #[test]
     fn daemon_update_waits_for_same_host_and_installed_version() {
         use paseo_protocol::DaemonUpdatePhase;
         let (events, incoming) = std::sync::mpsc::channel();
@@ -1210,7 +1324,7 @@ mod host_tests {
         assert!(rt.state.provider_settings.config.is_none());
         deliver(&mut rt, response("server"));
         assert_eq!(rt.state.host_providers, Some(snapshot));
-        rt.update(|state, _| request_daemon_restart(state));
+        rt.update(|state, _| request_daemon_restart(state, false));
         deliver(&mut rt, BridgeEvent::ServerInfo(info.clone()));
         assert!(matches!(
             rt.state.daemon_action,
@@ -1224,7 +1338,7 @@ mod host_tests {
         deliver(&mut rt, BridgeEvent::ServerInfo(info));
         assert_eq!(rt.state.daemon_action, DaemonAction::Restarted);
 
-        rt.update(|state, _| request_daemon_restart(state));
+        rt.update(|state, _| request_daemon_restart(state, false));
         deliver(
             &mut rt,
             BridgeEvent::ServerInfo(ServerInfoView {

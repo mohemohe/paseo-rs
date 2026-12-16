@@ -21,6 +21,7 @@ use rune_kit::{CodeFrame, Highlight, Markdown};
 mod permission;
 use crate::composer::{self, Creation, PendingRow};
 use crate::file_links;
+use crate::i18n::{Lang, tr, trf};
 use crate::icons;
 use crate::sidebar_actions::open_timeline_link;
 use crate::sidebar_model::iso_millis;
@@ -80,6 +81,7 @@ pub(super) fn session_content(
     focused: bool,
     pane_id: Option<u64>,
 ) -> El {
+    let lang = state.settings.lang();
     let child = state.child_timeline().filter(|_| focused);
     let viewport_rect = rune::Live::new([0.0; 4]);
     let before = state.plugin_rows.borrow().len();
@@ -181,7 +183,7 @@ pub(super) fn session_content(
             .on_escape(|state: &mut State, _| state.close_child());
     }
     if focused && matches!(status, TimelineLoad::Failed | TimelineLoad::Retrying) {
-        pane.push_child(history_error(status == TimelineLoad::Retrying, t));
+        pane.push_child(history_error(lang, status == TimelineLoad::Retrying, t));
     }
     let mut viewport = col()
         .key(format!("timeline-viewport-{}", agent.id))
@@ -200,7 +202,7 @@ pub(super) fn session_content(
                 .center()
                 .child(history_spinner(
                     session.key("agent-initial-fill"),
-                    "エージェントの履歴を読み込み中",
+                    tr(lang, "エージェントの履歴を読み込み中"),
                     t,
                 )),
         );
@@ -210,7 +212,7 @@ pub(super) fn session_content(
             el().key(session.key("scroll-to-bottom-button"))
                 .pin(None, None, None, Some(16.0))
                 .role("button")
-                .label("下にスクロール")
+                .label(tr(lang, "下にスクロール"))
                 .focusable(true)
                 .size(48.0, 48.0)
                 .center()
@@ -226,7 +228,7 @@ pub(super) fn session_content(
     }
     let mut viewport = outline::attach(viewport, state, agent, t);
     if state.find.open_for(&agent.id) {
-        viewport.push_child(find_panel::panel(&state.find, t));
+        viewport.push_child(find_panel::panel(&state.find, lang, t));
     }
     pane.push_child(viewport);
     if let Some(cards) = permission::cards(state, t) {
@@ -255,13 +257,13 @@ fn history_spinner(key: String, label: &'static str, t: &Theme) -> El {
         )
 }
 
-fn history_error(retrying: bool, t: &Theme) -> El {
+fn history_error(lang: Lang, retrying: bool, t: &Theme) -> El {
     let label = if retrying {
-        "再試行しています…"
+        tr(lang, "再試行しています…")
     } else {
-        "再試行"
+        tr(lang, "再試行")
     };
-    let message = "エージェントの履歴を更新できませんでした。";
+    let message = tr(lang, "エージェントの履歴を更新できませんでした。");
     super::content_width(
         row()
             .key("agent-timeline-sync-error")
@@ -303,6 +305,7 @@ fn timeline_entries(
     layer: &mut Vec<El>,
     mut layout: Option<&mut TimelineLayout>,
 ) -> (El, Vec<(String, String)>) {
+    let lang = state.settings.lang();
     let child = session.child;
     let (items, pending) = match child {
         Some(child) => (
@@ -370,7 +373,7 @@ fn timeline_entries(
                 .center()
                 .child(history_spinner(
                     session.key("timeline-loading-older"),
-                    "過去の履歴を読み込み中",
+                    tr(lang, "過去の履歴を読み込み中"),
                     t,
                 )),
         );
@@ -421,9 +424,9 @@ fn timeline_entries(
                 gaps.next();
                 let page = &state.timeline_pages[&agent.id];
                 let label = if page.older_request.is_some() {
-                    "読み込み中…"
+                    tr(lang, "読み込み中…")
                 } else {
-                    "履歴をさらに読み込む"
+                    tr(lang, "履歴をさらに読み込む")
                 };
                 entries.push_child(row().w_full().center().mt(12.0).child(super::action_button(
                     format!("timeline-load-gap-{cursor}"),
@@ -542,7 +545,7 @@ fn push_pending_rows(
                 .label(format!("You: {body}"))
                 .w_full()
                 .pt(gap)
-                .child(user_bubble(None, &body, attachments, ("", None), t)),
+                .child(user_bubble(state, None, &body, attachments, ("", None), t)),
         );
         gap = 4.0;
     }
@@ -552,7 +555,8 @@ fn push_pending_rows(
 /// nearly square, holding the message's images and files (`media`) above its text. A message
 /// with neither text nor anything listed reads as an attachment, never as an empty bubble.
 fn user_bubble(
-    sent: Option<(&State, &str, String)>,
+    state: &State,
+    sent: Option<(&str, String)>,
     body: &str,
     media: Vec<El>,
     (query, active): (&str, Option<usize>),
@@ -568,7 +572,7 @@ fn user_bubble(
     let mut content = col();
     if media.is_empty() && !has_text {
         content.push_child(
-            text(SENT_ATTACHMENT)
+            text(tr(state.settings.lang(), SENT_ATTACHMENT))
                 .font(type_scale::content())
                 .color(t.foreground_muted),
         );
@@ -591,7 +595,7 @@ fn user_bubble(
                 .selectable(true),
         );
     }
-    if let Some((state, id, body_key)) = sent {
+    if let Some((id, body_key)) = sent {
         prompt_preview::append(&mut bubble, content, state, id, body_key, t);
     } else {
         bubble.push_child(content);
@@ -615,7 +619,7 @@ pub(super) fn pending_prompt(state: &State, creation: &Creation, t: &Theme) -> E
     )
     .px(8.0)
     .py(16.0)
-    .child(user_bubble(None, &body, attachments, ("", None), t))
+    .child(user_bubble(state, None, &body, attachments, ("", None), t))
 }
 
 /// A stable name for a stream item, from the row it starts with.
@@ -750,7 +754,7 @@ fn peer_sender(state: &State, entry: &TimelineEntry) -> Option<String> {
             .as_deref()
             .filter(|name| !name.trim().is_empty()))
         .unwrap_or(sender.id.as_str());
-    Some(format!("{name} から送信"))
+    Some(trf(state.settings.lang(), "{0} から送信", &[name]))
 }
 
 /// Upstream `UserMessage`: the prompt's images and text in its bubble, over a trailing row that
@@ -763,6 +767,7 @@ fn user_message(
     layer: &mut Vec<El>,
     focused: bool,
 ) -> El {
+    let lang = state.settings.lang();
     let live_mode = state.live_mode;
     let mut trailing = row()
         .key(format!("timeline-entry-{}-trailing", entry.id))
@@ -786,20 +791,22 @@ fn user_message(
         .enumerate()
         .map(|(index, image)| {
             let path = image.path.clone();
-            super::composer::image_thumbnail(state.compose.message_thumbnails.get(&image.path), t)
-                .key(format!("timeline-entry-{}-image-{index}", entry.id))
-                .role("button")
-                .focusable(true)
-                .label(image.file_name.clone())
-                .on_press(move |state: &mut State| {
-                    composer::open_message_image(state, path.clone())
-                })
+            super::composer::image_thumbnail(
+                lang,
+                state.compose.message_thumbnails.get(&image.path),
+                t,
+            )
+            .key(format!("timeline-entry-{}-image-{index}", entry.id))
+            .role("button")
+            .focusable(true)
+            .label(image.file_name.clone())
+            .on_press(move |state: &mut State| composer::open_message_image(state, path.clone()))
         })
         .collect();
     trailing.push_child(message_copy_button(
         state,
         format!("timeline-entry-{}-copy", entry.id),
-        "メッセージをコピー",
+        tr(lang, "メッセージをコピー"),
         &entry.body,
         t,
     ));
@@ -830,7 +837,8 @@ fn user_message(
     }
     message
         .child(user_bubble(
-            Some((state, &entry.id, body_key)),
+            state,
+            Some((&entry.id, body_key)),
             &entry.body,
             images,
             state.find_marks(entry),
@@ -863,11 +871,12 @@ fn assistant_message(
 ) -> El {
     let workspace = state.selected_workspace().map(|w| w.path.clone());
     let key = format!("timeline-entry-{}", entry.id);
+    let lang = state.settings.lang();
     let reply_id = body_digest(&key);
     let controls = markdown::version(state, reply_id);
     let (query, active) = state.find_marks(entry);
     let version = (
-        controls,
+        (controls, lang == Lang::En),
         (body_digest(query), active),
         rune_kit::math::version(&key),
         workspace.clone(),
@@ -909,9 +918,14 @@ fn assistant_message(
                 .link_help(move |target| file_links::file_link_help(workspace.as_deref(), target))
                 .code_link(t.accent_bright, file_links::inline_code_target)
                 .text_links(0_u8, file_links::prose_links)
-                .code_frame(move |card, frame| code_card(card, frame, &reply, ink, hover))
-                .code_frame_key((t.dark, theme::appearance_revision(), &entry.id));
-            let markdown = markdown::frames(markdown, reply_id, controls, *t);
+                .code_frame(move |card, frame| code_card(card, frame, &reply, ink, hover, lang))
+                .code_frame_key((
+                    lang == Lang::En,
+                    t.dark,
+                    theme::appearance_revision(),
+                    &entry.id,
+                ));
+            let markdown = markdown::frames(markdown, reply_id, controls, lang, *t);
             let markdown = render_reply(markdown, t, &kit, (&entry.body, query, active));
             col()
                 .role("article")
@@ -1008,7 +1022,14 @@ fn dracula_light_diff_context_keeps_prose_separate() {
 
 /// A fenced code block with upstream's `BlockCopyButton`: a copy icon at its top right that
 /// shows while the block is hovered.
-fn code_card(card: El, frame: &CodeFrame<'_>, reply: &str, ink: Color, hover: Color) -> El {
+fn code_card(
+    card: El,
+    frame: &CodeFrame<'_>,
+    reply: &str,
+    ink: Color,
+    hover: Color,
+    lang: Lang,
+) -> El {
     let source = frame.source.trim_end_matches('\n').to_owned();
     col()
         .key(format!("code-{reply}-{}", frame.index))
@@ -1018,8 +1039,8 @@ fn code_card(card: El, frame: &CodeFrame<'_>, reply: &str, ink: Color, hover: Co
         .child(
             el().key(format!("code-copy-{reply}-{}", frame.index))
                 .role("button")
-                .label("コードをコピー")
-                .help("コピー")
+                .label(tr(lang, "コードをコピー"))
+                .help(tr(lang, "コピー"))
                 .focusable(true)
                 .size(24.0, 24.0)
                 .center()
@@ -1421,8 +1442,8 @@ fn tool_row(
         header.push_child(
             el().key(format!("{key}-open-file"))
                 .role("button")
-                .label("ファイルを開く")
-                .help("ファイルを開く")
+                .label(tr(state.settings.lang(), "ファイルを開く"))
+                .help(tr(state.settings.lang(), "ファイルを開く"))
                 .focusable(true)
                 .size(22.0, 22.0)
                 .center()
@@ -1554,17 +1575,32 @@ fn work_detail(entry: &TimelineEntry, display_body: &str, max_height: f32, t: &T
 fn todo_row(state: &State, entry: &TimelineEntry, t: &Theme) -> El {
     use paseo_protocol::TodoStatus;
     let expanded = state.timeline_expanded.contains(&entry.id);
-    let glyph = match entry.title.as_str() {
-        "開始" => &icons::CIRCLE_DOT,
-        "完了" => &icons::CHECK,
-        "追加" => &icons::PLUS,
-        _ => &icons::SQUARE_CHECK_BIG,
+    // timeline::fold stores task activity titles in Japanese, independently of the display language.
+    let lang = state.settings.lang();
+    let activity = |en: &str| {
+        if lang == Lang::En {
+            en.to_owned()
+        } else {
+            entry.title.clone()
+        }
+    };
+    let (glyph, title) = match entry.title.as_str() {
+        "開始" => (&icons::CIRCLE_DOT, activity("Started")),
+        "完了" => (&icons::CHECK, activity("Completed")),
+        "追加" => (&icons::PLUS, activity("Added")),
+        title => (
+            &icons::SQUARE_CHECK_BIG,
+            match title.strip_suffix("件のタスクを作成") {
+                Some(count) => trf(lang, "{0}件のタスクを作成", &[count]),
+                None => title.to_owned(),
+            },
+        ),
     };
     let header = work_header(
         &entry.id,
         None,
         glyph,
-        entry.title.clone(),
+        title,
         (!entry.body.is_empty()).then(|| entry.body.clone()),
         WorkState {
             expanded,
@@ -1583,7 +1619,7 @@ fn todo_row(state: &State, entry: &TimelineEntry, t: &Theme) -> El {
         let mut details = col().w_full().padding(8.0).gap(4.0);
         if entry.todos.is_empty() {
             details.push_child(
-                text("タスクがまだありません。")
+                text(tr(state.settings.lang(), "タスクがまだありません。"))
                     .font(type_scale::base())
                     .color(t.foreground_muted),
             );
@@ -1858,7 +1894,11 @@ fn message_copy_button(
     super::icon_button(
         key,
         if done { &icons::CHECK } else { &icons::COPY },
-        if done { "コピーしました" } else { label },
+        if done {
+            tr(state.settings.lang(), "コピーしました")
+        } else {
+            label
+        },
         24.0,
         metrics::ICON_SM,
         t.foreground_muted,
@@ -1875,6 +1915,7 @@ fn turn_footer(
     layer: &mut Vec<El>,
     session: SessionPane<'_>,
 ) -> El {
+    let lang = state.settings.lang();
     let mut content = row()
         .key(footer.key.clone())
         .role("group")
@@ -1887,7 +1928,7 @@ fn turn_footer(
             message_copy_button(
                 state,
                 format!("{}-copy", footer.key),
-                "ターンをコピー",
+                tr(lang, "ターンをコピー"),
                 copy,
                 t,
             )
@@ -1917,9 +1958,9 @@ fn turn_footer(
             // Keep the hit area fixed while the completion timestamp replaces the duration.
             row()
                 .hover_group()
-                .label(format!("作業時間 {duration}, {time}"))
+                .label(trf(lang, "作業時間 {0}, {1}", &[duration, &time]))
                 .child(
-                    timing(format!("作業時間 {duration}"))
+                    timing(trf(lang, "作業時間 {0}", &[duration]))
                         .key(key)
                         .group_opacity(1.0, 0.0),
                 )

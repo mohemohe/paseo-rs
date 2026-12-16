@@ -4,13 +4,14 @@ use rune::{Color, El, col, el, icon, row, text};
 use rune_kit::TextInput;
 
 use crate::find::Find;
+use crate::i18n::{Lang, tr};
 use crate::theme::{self, Theme, metrics, type_scale};
 use crate::{State, icons};
 
-pub(super) fn panel(find: &Find, t: &Theme) -> El {
+pub(super) fn panel(find: &Find, lang: Lang, t: &Theme) -> El {
     let mut field = TextInput::new(&find.input)
-        .placeholder("ペイン内を検索")
-        .label("ペイン内を検索")
+        .placeholder(tr(lang, "ペイン内を検索"))
+        .label(tr(lang, "ペイン内を検索"))
         .plain()
         .text_style(type_scale::sm())
         .height(28.0)
@@ -19,10 +20,10 @@ pub(super) fn panel(find: &Find, t: &Theme) -> El {
         .on_edit(|state: &mut State| &mut state.find.input)
         .on_change(State::find_query_changed)
         .trailing(
-            text(find.status())
+            text(find.status(lang))
                 .key("timeline-find-status")
                 .role("status")
-                .label("検索結果")
+                .label(tr(lang, "検索結果"))
                 .font(type_scale::sm())
                 .color(t.foreground_muted),
         )
@@ -75,27 +76,27 @@ pub(super) fn panel(find: &Find, t: &Theme) -> El {
         .shadow(4.0, blur, Color::BLACK.alpha(alpha))
         .child(field)
         .child(
-            button("timeline-find-previous", "前の一致", up, enabled)
+            button("timeline-find-previous", tr(lang, "前の一致"), up, enabled)
                 .on_press_tx(|state: &mut State, tx| state.step_find(true, tx)),
         )
         .child(
-            button("timeline-find-next", "次の一致", down, enabled)
+            button("timeline-find-next", tr(lang, "次の一致"), down, enabled)
                 .on_press_tx(|state: &mut State, tx| state.step_find(false, tx)),
         )
         .child(
-            button("timeline-find-close", "検索を閉じる", close, true)
+            button("timeline-find-close", tr(lang, "検索を閉じる"), close, true)
                 .on_press_tx(State::close_find),
         );
 
     let mut panel = col()
         .key("timeline-find")
         .role("search")
-        .label("検索")
+        .label(tr(lang, "検索"))
         .pin(None, Some(8.0), Some(12.0), None)
         .w_full()
         .max_w(340.0)
         .child(controls);
-    if let Some(message) = find.failure() {
+    if let Some(message) = find.failure(lang) {
         panel.push_child(
             row()
                 .w_full()
@@ -115,14 +116,18 @@ pub(super) fn panel(find: &Find, t: &Theme) -> El {
                 .child(
                     el().key("timeline-find-retry")
                         .role("button")
-                        .label("再試行")
+                        .label(tr(lang, "再試行"))
                         .focusable(true)
                         .center()
                         .h(28.0)
                         .px(8.0)
                         .radius(6.0)
                         .hover_fill(t.interaction_highlight)
-                        .child(text("再試行").font(type_scale::sm()).color(t.foreground))
+                        .child(
+                            text(tr(lang, "再試行"))
+                                .font(type_scale::sm())
+                                .color(t.foreground),
+                        )
                         .on_press_tx(State::retry_find),
                 ),
         );

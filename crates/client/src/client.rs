@@ -1532,9 +1532,17 @@ impl DaemonClient {
         &mut self,
         reason: Option<String>,
     ) -> Result<RestartRequestedAck, ClientError> {
+        self.restart_server_with(reason, None).await
+    }
+
+    pub async fn restart_server_with(
+        &mut self,
+        reason: Option<String>,
+        kill_terminals: Option<bool>,
+    ) -> Result<RestartRequestedAck, ClientError> {
         let request_id = new_request_id();
         let reason = reason.filter(|reason| !reason.trim().is_empty());
-        let message = crate::restart_server_request(&request_id, reason, None);
+        let message = crate::restart_server_request(&request_id, reason, kill_terminals);
         if let SessionOutboundMessage::OtherStatus { payload } =
             self.request(message, &request_id).await?
             && let Some(ack) = payload.restart_requested()
@@ -1855,6 +1863,37 @@ impl DaemonClient {
         else {
             return Err(ClientError::protocol(
                 "expected network.tunnel.create_ticket.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    pub async fn daemon_pairing_offer(
+        &mut self,
+    ) -> Result<paseo_protocol::DaemonGetPairingOfferResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::daemon_pairing_offer_request(&request_id);
+        let SessionOutboundMessage::DaemonGetPairingOfferResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected daemon.get_pairing_offer.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    pub async fn daemon_status(
+        &mut self,
+        include_providers: bool,
+    ) -> Result<paseo_protocol::DaemonGetStatusResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::daemon_status_request(&request_id, include_providers);
+        let SessionOutboundMessage::DaemonGetStatusResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected daemon.get_status.response from daemon",
             ));
         };
         Ok(*payload)

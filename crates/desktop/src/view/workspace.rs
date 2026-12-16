@@ -14,6 +14,7 @@ use rune_kit::{Kit, Menu, MenuEntry, MenuItem, Placement, TextInput};
 use super::sidebar::{connection_status, sidebar_toggle};
 use super::{Chrome, error_banner, header_actions, icon_button, pane_key, session};
 use crate::composer::{NewWorkspaceForm, WorkspaceIsolation, choose_workspace_isolation};
+use crate::i18n::{Lang, tr, trf};
 use crate::icons;
 use crate::import_session::{self, ImportSessionSource};
 use crate::plugin_view::{PluginPalette, plugin_panel_tab};
@@ -31,6 +32,7 @@ pub(super) fn main_pane(
     chrome: Chrome,
     layer: &mut Vec<El>,
 ) -> El {
+    let lang = state.settings.lang();
     let mut pane = col()
         .key("main-pane")
         .grow(1.0)
@@ -50,7 +52,7 @@ pub(super) fn main_pane(
     if !state.focus_mode() {
         pane.push_child(header(state, t, kit, chrome, layer));
     } else if !show_tabs {
-        pane.push_child(focus_bar(t));
+        pane.push_child(focus_bar(t, lang));
     }
     let Some(workspace) = state.selected_workspace() else {
         if let Some(error) = &state.visible_error {
@@ -59,7 +61,7 @@ pub(super) fn main_pane(
         return pane.child(empty_state(
             None,
             "empty-session",
-            "ワークスペースが選択されていません",
+            tr(lang, "ワークスペースが選択されていません"),
             t,
         ));
     };
@@ -152,7 +154,15 @@ impl WorkspaceView<'_> {
                     .items_stretch();
                 for (i, (child, size)) in children.iter().zip(sizes).enumerate() {
                     if i > 0 {
-                        group.push_child(divider(*id, i - 1, horizontal, sizes, extent, self.t));
+                        group.push_child(divider(
+                            self.state.settings.lang(),
+                            *id,
+                            i - 1,
+                            horizontal,
+                            sizes,
+                            extent,
+                            self.t,
+                        ));
                     }
                     group.push_child(self.node(child, focus, layer).grow(*size as f32));
                 }
@@ -169,12 +179,13 @@ impl WorkspaceView<'_> {
             chrome,
             workspace,
         } = *self;
+        let lang = state.settings.lang();
         let id = pane.map(|p| p.id);
         let selected = pane.and_then(|p| p.selected.as_ref());
         let other = if focused {
             match &state.active_tab {
                 ActiveTab::Agent if state.compose.pending_selection.is_some() => {
-                    return empty_state(id, "pending-agent", CREATING_AGENT, t);
+                    return empty_state(id, "pending-agent", tr(lang, CREATING_AGENT), t);
                 }
                 ActiveTab::Agent => {
                     return match state.selected_agent() {
@@ -185,7 +196,7 @@ impl WorkspaceView<'_> {
                             state,
                             id,
                             "empty-session",
-                            "このワークスペースにはエージェントがありません",
+                            tr(lang, "このワークスペースにはエージェントがありません"),
                             t,
                             chrome,
                             layer,
@@ -200,13 +211,13 @@ impl WorkspaceView<'_> {
                     if let Some(agent) = workspace.agents.iter().find(|a| a.id == *agent_id) {
                         return session::session_content(state, agent, t, chrome, layer, false, id);
                     }
-                    return empty_state(id, "pending-agent", CREATING_AGENT, t);
+                    return empty_state(id, "pending-agent", tr(lang, CREATING_AGENT), t);
                 }
                 Some(WorkspaceTabSlot::PendingAgent(_)) => {
-                    return empty_state(id, "pending-agent", CREATING_AGENT, t);
+                    return empty_state(id, "pending-agent", tr(lang, CREATING_AGENT), t);
                 }
                 Some(WorkspaceTabSlot::Other(tab)) => tab,
-                None => return empty_state(id, "empty-session", NEW_AGENT, t),
+                None => return empty_state(id, "empty-session", tr(lang, NEW_AGENT), t),
             }
         };
         match other {
@@ -214,16 +225,24 @@ impl WorkspaceView<'_> {
                 state,
                 id,
                 "new-workspace-form",
-                NEW_WORKSPACE,
+                tr(lang, NEW_WORKSPACE),
                 t,
                 chrome,
                 layer,
             ),
-            WorkspaceTab::NewAgent { .. } if focused => {
-                draft_pane(state, id, "new-agent-title", NEW_AGENT, t, chrome, layer)
+            WorkspaceTab::NewAgent { .. } if focused => draft_pane(
+                state,
+                id,
+                "new-agent-title",
+                tr(lang, NEW_AGENT),
+                t,
+                chrome,
+                layer,
+            ),
+            WorkspaceTab::NewWorkspace { .. } => {
+                empty_state(id, "draft", tr(lang, NEW_WORKSPACE), t)
             }
-            WorkspaceTab::NewWorkspace { .. } => empty_state(id, "draft", NEW_WORKSPACE, t),
-            WorkspaceTab::NewAgent { .. } => empty_state(id, "draft", NEW_AGENT, t),
+            WorkspaceTab::NewAgent { .. } => empty_state(id, "draft", tr(lang, NEW_AGENT), t),
             WorkspaceTab::Setup => {
                 super::setup::panel(state, t).key(pane_key(id, "workspace-setup-panel"))
             }
@@ -241,6 +260,7 @@ impl WorkspaceView<'_> {
 const DIVIDER: f32 = 5.0;
 
 fn divider(
+    lang: Lang,
     group: u64,
     index: usize,
     horizontal: bool,
@@ -263,7 +283,7 @@ fn divider(
     handle
         .key(format!("split-divider-{group}-{index}"))
         .role("separator")
-        .label("ペインのサイズを変更")
+        .label(tr(lang, "ペインのサイズを変更"))
         .hit()
         .center()
         .hover_fill(t.interaction_highlight)
@@ -295,11 +315,12 @@ fn divider(
 }
 
 fn browser_tab(state: &State, browser_id: &str, t: &Theme, kit: &Kit, id: Option<u64>) -> El {
+    let lang = state.settings.lang();
     let Some(browser) = state.browsers.get(browser_id) else {
         return empty_state(
             id,
             "browser-unavailable",
-            "ブラウザタブを復元できませんでした",
+            tr(lang, "ブラウザタブを復元できませんでした"),
             t,
         );
     };
@@ -307,8 +328,8 @@ fn browser_tab(state: &State, browser_id: &str, t: &Theme, kit: &Kit, id: Option
     let submit = edit.clone();
     let launch = edit.clone();
     let input = TextInput::new(&browser.address)
-        .label("ブラウザURL")
-        .placeholder("URLを入力")
+        .label(tr(lang, "ブラウザURL"))
+        .placeholder(tr(lang, "URLを入力"))
         .width(None)
         .text_style(type_scale::base())
         .on_edit(move |s: &mut State| &mut s.browsers.entry(edit.clone()).or_default().address)
@@ -321,7 +342,7 @@ fn browser_tab(state: &State, browser_id: &str, t: &Theme, kit: &Kit, id: Option
         .grow(1.0)
         .shrink()
         .min_w(0.0);
-    let open = "システムブラウザで開く";
+    let open = tr(lang, "システムブラウザで開く");
     let mut pane = col()
         .key(pane_key(id, "browser-tab"))
         .w_full()
@@ -358,16 +379,19 @@ fn browser_tab(state: &State, browser_id: &str, t: &Theme, kit: &Kit, id: Option
     // While editing, keep the button's actual destination visible.
     if !browser.url.is_empty() && browser.address.text != browser.url {
         pane.push_child(
-            text(format!("開くURL: {}", browser.url))
+            text(trf(lang, "開くURL: {0}", &[&browser.url]))
                 .font(type_scale::sm())
                 .color(t.foreground)
                 .truncate(),
         );
     }
     pane.child(
-        text("EnterでURLを確定します。このビルドではアプリ内でのページ表示に対応していません。")
-            .font(type_scale::sm())
-            .color(t.foreground_muted),
+        text(tr(
+            lang,
+            "EnterでURLを確定します。このビルドではアプリ内でのページ表示に対応していません。",
+        ))
+        .font(type_scale::sm())
+        .color(t.foreground_muted),
     )
 }
 
@@ -531,17 +555,18 @@ fn workspace_source(
     locked: bool,
     t: &Theme,
 ) -> El {
+    let lang = state.settings.lang();
     let project = &form.project;
     let mut fields = super::content_width(col().key("fork-workspace-source"))
         .gap(8.0)
         .pb(16.0)
         .child(
-            text(NEW_WORKSPACE)
+            text(tr(lang, NEW_WORKSPACE))
                 .font(type_scale::page_title())
                 .color(t.foreground),
         )
         .child(
-            text("プロジェクト")
+            text(tr(lang, "プロジェクト"))
                 .font(type_scale::sm_medium())
                 .color(t.foreground_muted),
         )
@@ -549,18 +574,21 @@ fn workspace_source(
     if !project.is_git {
         return fields;
     }
-    let mut choices = row().role("radiogroup").label("分離方法").gap(8.0);
+    let mut choices = row()
+        .role("radiogroup")
+        .label(tr(lang, "分離方法"))
+        .gap(8.0);
     for (choice, id, label, glyph) in [
         (
             WorkspaceIsolation::Directory,
             "new-workspace-local",
-            "プロジェクトディレクトリ",
+            tr(lang, "プロジェクトディレクトリ"),
             &icons::FOLDER,
         ),
         (
             WorkspaceIsolation::Worktree,
             "new-workspace-worktree",
-            "新しいワークツリー",
+            tr(lang, "新しいワークツリー"),
             &icons::GIT_BRANCH,
         ),
     ] {
@@ -592,7 +620,7 @@ fn workspace_source(
         );
     }
     fields.push_child(
-        text("分離方法")
+        text(tr(lang, "分離方法"))
             .font(type_scale::sm_medium())
             .color(t.foreground_muted),
     );
@@ -606,8 +634,8 @@ fn workspace_source(
             let changed = key.clone();
             fields.push_child(
                 TextInput::new(&inputs.name)
-                    .label("ブランチ名")
-                    .placeholder("ブランチ名（空欄で自動生成）")
+                    .label(tr(lang, "ブランチ名"))
+                    .placeholder(tr(lang, "ブランチ名（空欄で自動生成）"))
                     .width(None)
                     .on_edit(move |s: &mut State| {
                         &mut s.compose.branches.entry(edit.clone()).or_default().name
@@ -620,9 +648,10 @@ fn workspace_source(
             if let Some(Err(error)) = inputs.validation.get() {
                 let message =
                     if *error == format!("Branch '{}' already exists", form.worktree.branch_name) {
-                        format!(
-                            "ブランチ「{}」はすでに存在します",
-                            form.worktree.branch_name
+                        trf(
+                            lang,
+                            "ブランチ「{0}」はすでに存在します",
+                            &[&form.worktree.branch_name],
                         )
                     } else {
                         error.clone()
@@ -681,6 +710,7 @@ fn project_picker(
     t: &Theme,
     layer: &mut Vec<El>,
 ) -> El {
+    let lang = state.settings.lang();
     let project = &form.project;
     let open = state.open_menu == Some(ShellMenu::WorkspaceProject);
     let trigger = picker_trigger(
@@ -694,7 +724,7 @@ fn project_picker(
     .help(project.checkout.clone())
     .on_press(|s: &mut State| toggle_menu(s, ShellMenu::WorkspaceProject));
     let mut menu = Menu::new("new-workspace-project-menu")
-        .label("プロジェクト")
+        .label(tr(lang, "プロジェクト"))
         .trigger(trigger)
         .open(open)
         .min_width(320.0);
@@ -730,21 +760,22 @@ fn ref_picker(
     t: &Theme,
     layer: &mut Vec<El>,
 ) -> El {
+    let lang = state.settings.lang();
     let kit = crate::theme::kit(t.dark);
     let inputs = &state.compose.branches[key];
     let open = state.open_menu == Some(ShellMenu::WorkspaceRef);
     let checkout = form.worktree.checkout;
     let label = if checkout {
-        "ブランチ"
+        tr(lang, "ブランチ")
     } else {
-        "ベース"
+        tr(lang, "ベース")
     };
     let current = form
         .worktree
         .selected_ref
         .as_ref()
         .or(form.project.branch.as_ref())
-        .map_or("デフォルト", String::as_str);
+        .map_or(tr(lang, "デフォルト"), String::as_str);
     let draft = key.clone();
     let selected_pr = form.worktree.pull_request.as_ref().map(|pr| pr.0);
     let trigger = picker_trigger(
@@ -775,9 +806,9 @@ fn ref_picker(
     let edit = key.clone();
     let changed = key.clone();
     let placeholder = if inputs.pr_tab {
-        "PR を検索"
+        tr(lang, "PR を検索")
     } else {
-        "ブランチを検索"
+        tr(lang, "ブランチを検索")
     };
     let search = TextInput::new(&inputs.search)
         .label(placeholder)
@@ -791,7 +822,7 @@ fn ref_picker(
         .build(&kit)
         .key("new-workspace-ref-search");
     let mut toolbar = row().w_full().px(8.0).py(4.0).gap(4.0).center_y();
-    for (pr, label) in [(false, "ブランチ"), (true, "PR")] {
+    for (pr, label) in [(false, tr(lang, "ブランチ")), (true, "PR")] {
         let draft = key.clone();
         let active = inputs.pr_tab == pr;
         toolbar.push_child(
@@ -834,10 +865,10 @@ fn ref_picker(
     for (mode, label, hint) in [
         (
             false,
-            "新しいブランチ",
-            "ここから新しいブランチを作成します",
+            tr(lang, "新しいブランチ"),
+            tr(lang, "ここから新しいブランチを作成します"),
         ),
-        (true, "チェックアウト", "直接作業します"),
+        (true, tr(lang, "チェックアウト"), tr(lang, "直接作業します")),
     ] {
         let draft = key.clone();
         let selected = inputs.checkout == mode;
@@ -880,7 +911,7 @@ fn ref_picker(
         );
     }
     let mut menu = Menu::new("new-workspace-ref-menu")
-        .label("開始ブランチ")
+        .label(tr(lang, "開始ブランチ"))
         .placement(Placement::TopStart)
         .trigger(trigger)
         .open(open)
@@ -908,9 +939,9 @@ fn ref_picker(
             }
             result => {
                 let message = match result {
-                    None => "検索中...",
-                    Some(Err(error)) => error,
-                    _ => "一致する PR がありません。",
+                    None => tr(lang, "検索中..."),
+                    Some(Err(error)) => tr(lang, error),
+                    _ => tr(lang, "一致する PR がありません。"),
                 };
                 menu = menu.item(MenuItem::new(message.to_owned()).disabled(true));
             }
@@ -921,14 +952,16 @@ fn ref_picker(
     }
     if !checkout {
         let draft = key.clone();
-        menu = menu.item(MenuItem::new("デフォルト").on_select(move |s: &mut State| {
-            if let Some(form) = composer::workspace_form_mut(s, &draft) {
-                form.worktree.selected_ref = None;
-                form.worktree.checkout = false;
-            }
-            composer::clear_workspace_pr(s, &draft);
-            set_open_menu(s, None);
-        }));
+        menu = menu.item(
+            MenuItem::new(tr(lang, "デフォルト")).on_select(move |s: &mut State| {
+                if let Some(form) = composer::workspace_form_mut(s, &draft) {
+                    form.worktree.selected_ref = None;
+                    form.worktree.checkout = false;
+                }
+                composer::clear_workspace_pr(s, &draft);
+                set_open_menu(s, None);
+            }),
+        );
     }
     match inputs.suggestions.get() {
         Some(Ok(names)) if !names.is_empty() => {
@@ -952,7 +985,7 @@ fn ref_picker(
                 };
                 menu = menu.item(
                     MenuItem::new(if duplicate {
-                        format!("{label}（ローカル）")
+                        trf(lang, "{0}（ローカル）", &[label])
                     } else {
                         label.to_owned()
                     })
@@ -971,9 +1004,9 @@ fn ref_picker(
         }
         result => {
             let message = match result {
-                None => "検索中...",
+                None => tr(lang, "検索中..."),
                 Some(Err(error)) => error,
-                _ => "一致するブランチがありません。",
+                _ => tr(lang, "一致するブランチがありません。"),
             };
             menu = menu.item(MenuItem::new(message.to_owned()).disabled(true));
         }
@@ -984,6 +1017,7 @@ fn ref_picker(
 
 /// The 36 pt header: workspace name, its project in muted text, and the workspace menu.
 fn header(state: &State, t: &Theme, kit: &Kit, chrome: Chrome, layer: &mut Vec<El>) -> El {
+    let lang = state.settings.lang();
     let sidebar_visible = state.sidebar_visible();
     let leading = if sidebar_visible {
         12.0
@@ -1013,7 +1047,7 @@ fn header(state: &State, t: &Theme, kit: &Kit, chrome: Chrome, layer: &mut Vec<E
             icon_button(
                 "new-workspace-close",
                 &icons::X,
-                "閉じる",
+                tr(lang, "閉じる"),
                 metrics::HEADER_BUTTON,
                 metrics::ICON_MD,
                 t.foreground_muted,
@@ -1058,7 +1092,7 @@ fn header(state: &State, t: &Theme, kit: &Kit, chrome: Chrome, layer: &mut Vec<E
         let mut toggle = icon_button(
             "explorer-toggle",
             &icons::PANEL_RIGHT,
-            "サイドパネルを切り替え",
+            tr(lang, "サイドパネルを切り替え"),
             metrics::HEADER_BUTTON,
             metrics::ICON_MD,
             if state.explorer_open {
@@ -1085,6 +1119,7 @@ fn workspace_menu(
     kit: &Kit,
     layer: &mut Vec<El>,
 ) -> El {
+    let lang = state.settings.lang();
     use crate::sidebar_actions::{archived_menu, open_history_entry};
     use crate::state::HistoryState;
     let workspace_id = workspace.id.clone();
@@ -1097,7 +1132,7 @@ fn workspace_menu(
     };
     let items = match &controls.archived {
         HistoryState::Loaded(rows) if rows.is_empty() => {
-            disabled("アーカイブ済みのエージェントはありません")
+            disabled(tr(lang, "アーカイブ済みのエージェントはありません"))
         }
         HistoryState::Loaded(rows) => rows
             .iter()
@@ -1114,14 +1149,14 @@ fn workspace_menu(
             })
             .collect(),
         HistoryState::Failed(message) => disabled(message),
-        _ => disabled("読み込み中..."),
+        _ => disabled(tr(lang, "読み込み中...")),
     };
     let open = state.open_menu == Some(ShellMenu::Workspace);
     let path = workspace.path.clone();
     let trigger = icon_button(
         "workspace-menu-button",
         &icons::ELLIPSIS,
-        "ワークスペースアクション",
+        tr(lang, "ワークスペースアクション"),
         metrics::HEADER_BUTTON,
         metrics::ICON_MD,
         t.foreground_extra_muted,
@@ -1133,12 +1168,12 @@ fn workspace_menu(
         toggle_menu(state, ShellMenu::Workspace);
     });
     let mut menu = Menu::new("workspace-menu")
-        .label("ワークスペースアクション")
+        .label(tr(lang, "ワークスペースアクション"))
         .trigger(trigger)
         .open(open)
         .min_width(220.0)
         .item(
-            MenuItem::new("ワークスペースパスをコピー")
+            MenuItem::new(tr(lang, "ワークスペースパスをコピー"))
                 .key("workspace-menu-copy-path")
                 .icon(&icons::COPY)
                 .on_select_tx(move |state: &mut State, tx: &mut Tx| {
@@ -1148,7 +1183,7 @@ fn workspace_menu(
         );
     if let Some(branch) = crate::sidebar_rows::copyable_branch(workspace).map(str::to_owned) {
         menu = menu.item(
-            MenuItem::new("ブランチ名をコピー")
+            MenuItem::new(tr(lang, "ブランチ名をコピー"))
                 .key("workspace-menu-copy-branch")
                 .icon(&icons::COPY)
                 .on_select_tx(move |s: &mut State, tx| {
@@ -1167,7 +1202,7 @@ fn workspace_menu(
             }),
     );
     if state.row_actions.archived_agents_filter {
-        let mut archived = MenuItem::new("アーカイブ済みのエージェント")
+        let mut archived = MenuItem::new(tr(lang, "アーカイブ済みのエージェント"))
             .key("workspace-menu-archived")
             .icon(&icons::ARCHIVE)
             .submenu(items, expanded);
@@ -1183,14 +1218,14 @@ fn workspace_menu(
     }
     if state.show_setup(workspace) {
         menu = menu.item(
-            MenuItem::new("セットアップを表示")
+            MenuItem::new(tr(lang, "セットアップを表示"))
                 .key("workspace-header-show-setup")
                 .icon(&icons::SETTINGS)
                 .on_select(crate::state::open_setup_tab),
         );
     }
     menu.item(
-        MenuItem::new("フォーカスモードを切り替え")
+        MenuItem::new(tr(lang, "フォーカスモードを切り替え"))
             .key("workspace-menu-focus")
             .on_select(|s: &mut State| {
                 set_open_menu(s, None);
@@ -1206,18 +1241,18 @@ fn toggle_menu(state: &mut State, menu: ShellMenu) {
     set_open_menu(state, next);
 }
 
-pub(super) fn focus_bar(t: &Theme) -> El {
+pub(super) fn focus_bar(t: &Theme, lang: Lang) -> El {
     row()
         .w_full()
         .h(metrics::HEADER_HEIGHT)
         .center_y()
         .window_drag()
         .child(spacer())
-        .child(exit_focus(t))
+        .child(exit_focus(t, lang))
 }
 
-fn exit_focus(t: &Theme) -> El {
-    let label = "フォーカスモードを終了";
+fn exit_focus(t: &Theme, lang: Lang) -> El {
+    let label = tr(lang, "フォーカスモードを終了");
     el().key("focus-mode-exit")
         .role("button")
         .label(label)
@@ -1245,6 +1280,7 @@ impl WorkspaceView<'_> {
             kit,
             chrome,
         } = *self;
+        let lang = state.settings.lang();
         let pane_id = pane.map(|p| p.id);
         let slots = pane.map_or_else(|| state.selected_workspace_tabs(), |p| p.slots.as_slice());
         let selected = pane.and_then(|p| p.selected.as_ref());
@@ -1271,14 +1307,17 @@ impl WorkspaceView<'_> {
                         } else {
                             selected_here
                         };
-                        tabs.push_child(agent_tab(workspace, agent, active, focused, t, pane_id));
+                        tabs.push_child(agent_tab(
+                            lang, workspace, agent, active, focused, t, pane_id,
+                        ));
                     }
                 }
                 WorkspaceTabSlot::PendingAgent(id) => {
                     tabs.push_child(
                         tab_chip(
+                            lang,
                             pane_key(pane_id, &format!("tab-{id}")),
-                            CREATING_AGENT.to_owned(),
+                            tr(lang, CREATING_AGENT).to_owned(),
                             ChipParts {
                                 glyph: TabGlyph::Static(&icons::SQUARE_PEN),
                                 status: AgentStatus::Streaming,
@@ -1338,7 +1377,7 @@ impl WorkspaceView<'_> {
             .child(new_tab_menu(state, t, kit, layer, pane_id, focused))
             .child(spacer());
         if focused && state.focus_mode() {
-            rail.push_child(exit_focus(t));
+            rail.push_child(exit_focus(t, lang));
         }
         rail
     }
@@ -1434,12 +1473,12 @@ pub(crate) fn provider_icon(provider: &str) -> &'static Icon {
 
 /// The status a tab announces next to its title (upstream's sidebar status buckets); an idle
 /// agent announces none.
-fn status_text(status: AgentStatus) -> Option<&'static str> {
+fn status_text(lang: Lang, status: AgentStatus) -> Option<&'static str> {
     match status {
         AgentStatus::Idle => None,
-        AgentStatus::Streaming => Some("実行中"),
-        AgentStatus::WaitingForPermission => Some("入力待ち"),
-        AgentStatus::Error => Some("失敗"),
+        AgentStatus::Streaming => Some(tr(lang, "実行中")),
+        AgentStatus::WaitingForPermission => Some(tr(lang, "入力待ち")),
+        AgentStatus::Error => Some(tr(lang, "失敗")),
     }
 }
 
@@ -1457,7 +1496,11 @@ pub(super) fn running_ring(key: &str, size: f32, t: &Theme) -> El {
         .center()
         .radius(size / 2.0)
         .border(1.5, t.status_dot_running.alpha(0.3))
-        .child(el().size(dot, dot).radius(dot / 2.0).fill(t.status_dot_running))
+        .child(
+            el().size(dot, dot)
+                .radius(dot / 2.0)
+                .fill(t.status_dot_running),
+        )
         .child(
             icon(&icons::RUNNING_ARC, size)
                 .key(format!("{key}-running-arc"))
@@ -1513,6 +1556,7 @@ struct ChipParts<'a> {
 /// `surfaceSelected` while active. A closable chip shows its close control only while hovered
 /// or focused, over a fade at its trailing edge, so the title keeps the chip's whole width.
 fn tab_chip(
+    lang: Lang,
     key: String,
     label: String,
     parts: ChipParts<'_>,
@@ -1531,7 +1575,7 @@ fn tab_chip(
     } else {
         t.foreground_muted
     };
-    let accessible = match status_text(parts.status) {
+    let accessible = match status_text(lang, parts.status) {
         Some(status) => format!("{label}, {status}"),
         None => label.clone(),
     };
@@ -1619,6 +1663,7 @@ fn tab_chip(
 
 /// Closing an agent tab archives its session.
 fn agent_tab(
+    lang: Lang,
     workspace: &Workspace,
     agent: &AgentSession,
     active: bool,
@@ -1628,11 +1673,12 @@ fn agent_tab(
 ) -> El {
     let workspace_id = workspace.id.clone();
     let agent_id = agent.id.clone();
-    let help = match status_text(agent.status) {
+    let help = match status_text(lang, agent.status) {
         Some(status) => format!("{} · {} · {status}", agent.provider, agent.title),
         None => format!("{} · {}", agent.provider, agent.title),
     };
     tab_chip(
+        lang,
         pane_key(id, &format!("tab-{}", agent.id)),
         agent.title.clone(),
         ChipParts {
@@ -1640,7 +1686,7 @@ fn agent_tab(
             status: agent.status,
             close: Some((
                 WorkspaceTabSlot::Agent(agent.id.clone()),
-                format!("{}を閉じる", agent.title),
+                trf(lang, "{0}を閉じる", &[&agent.title]),
             )),
         },
         active,
@@ -1664,6 +1710,7 @@ fn other_tab(
     t: &Theme,
     id: Option<u64>,
 ) -> El {
+    let lang = state.settings.lang();
     let mut status = AgentStatus::Idle;
     let mut help = None;
     let (title, glyph) = match tab {
@@ -1676,31 +1723,42 @@ fn other_tab(
                     status = AgentStatus::Streaming;
                     // A chip holds one line: the prompt's first.
                     let prompt = creation.prompt.trim().lines().next().unwrap_or_default();
-                    let title = if prompt.is_empty() { NEW_AGENT } else { prompt };
-                    help = Some(format!("{title} · {CREATING_AGENT}"));
+                    let title = if prompt.is_empty() {
+                        tr(lang, NEW_AGENT)
+                    } else {
+                        prompt
+                    };
+                    help = Some(format!("{title} · {}", tr(lang, CREATING_AGENT)));
                     title.to_owned()
                 }
                 None if matches!(tab, WorkspaceTab::NewWorkspace { .. }) => {
-                    NEW_WORKSPACE.to_owned()
+                    tr(lang, NEW_WORKSPACE).to_owned()
                 }
-                None => NEW_AGENT.to_owned(),
+                None => tr(lang, NEW_AGENT).to_owned(),
             };
             (title, TabGlyph::Static(&icons::SQUARE_PEN))
         }
-        WorkspaceTab::WorkingDiff => ("変更".into(), TabGlyph::Static(&icons::GIT_BRANCH)),
-        WorkspaceTab::Setup => ("セットアップ".into(), TabGlyph::Static(&icons::SETTINGS)),
+        WorkspaceTab::WorkingDiff => (tr(lang, "変更").into(), TabGlyph::Static(&icons::GIT_BRANCH)),
+        WorkspaceTab::Setup => (
+            tr(lang, "セットアップ").into(),
+            TabGlyph::Static(&icons::SETTINGS),
+        ),
         WorkspaceTab::File { path } => {
             help = Some(path.clone());
             let name = path.rsplit('/').next().unwrap_or(path);
             let dirty = state.file_tab(path).is_some_and(|file| file.dirty());
-            let title = if dirty { format!("● {name}") } else { name.into() };
+            let title = if dirty {
+                format!("● {name}")
+            } else {
+                name.into()
+            };
             (title, TabGlyph::Static(&icons::FILE_TEXT))
         }
         WorkspaceTab::Browser { browser_id } => (
-            state
-                .browsers
-                .get(browser_id)
-                .map_or_else(|| "ブラウザ".to_owned(), |browser| browser.title()),
+            state.browsers.get(browser_id).map_or_else(
+                || tr(lang, "ブラウザ").to_owned(),
+                |browser| browser.title(),
+            ),
             TabGlyph::Static(&icons::GLOBE),
         ),
         WorkspaceTab::PluginPanel {
@@ -1718,6 +1776,7 @@ fn other_tab(
     };
     let select = tab.clone();
     tab_chip(
+        lang,
         pane_key(id, &tab.key()),
         title.clone(),
         ChipParts {
@@ -1725,7 +1784,7 @@ fn other_tab(
             status,
             close: Some((
                 WorkspaceTabSlot::Other(tab.clone()),
-                format!("{title}を閉じる"),
+                trf(lang, "{0}を閉じる", &[&title]),
             )),
         },
         active,
@@ -1746,11 +1805,12 @@ fn new_tab_menu(
     id: Option<u64>,
     focused: bool,
 ) -> El {
+    let lang = state.settings.lang();
     let open = focused && state.open_menu == Some(ShellMenu::NewTab);
     let trigger = icon_button(
         pane_key(id, "new-tab-button"),
         &icons::PLUS,
-        "新しいタブ",
+        tr(lang, "新しいタブ"),
         metrics::TAB_HEIGHT,
         metrics::ICON_SM,
         t.foreground_extra_muted,
@@ -1764,18 +1824,18 @@ fn new_tab_menu(
         toggle_menu(state, ShellMenu::NewTab);
     });
     let mut menu = Menu::new(pane_key(id, "new-tab-menu"))
-        .label("新しいタブ")
+        .label(tr(lang, "新しいタブ"))
         .trigger(trigger)
         .open(open)
         .min_width(200.0)
         .item(
-            MenuItem::new("エージェント")
+            MenuItem::new(tr(lang, "エージェント"))
                 .key(pane_key(id, "new-tab-agent"))
                 .icon(&icons::SQUARE_PEN)
                 .on_select(open_new_agent_tab),
         )
         .item(
-            MenuItem::new("ブラウザ")
+            MenuItem::new(tr(lang, "ブラウザ"))
                 .key(pane_key(id, "new-tab-browser"))
                 .icon(&icons::GLOBE)
                 .on_select(|s: &mut State| s.open_browser_tab(None)),
@@ -1806,4 +1866,17 @@ fn new_tab_menu(
     }
     menu.on_close(|state: &mut State| set_open_menu(state, None))
         .build(kit, layer)
+}
+
+#[test]
+fn english_workspace_header() {
+    let mut state = State::default();
+    state.settings.set_language("en");
+    let mut rt = rune::Runtime::new(state, crate::view, (1280., 800.), rune::Env::new(true, 1.));
+    rt.frame(0.);
+    let tree = rt.accessibility_tree();
+    assert!(tree.nodes.iter().any(
+        |(_, node)| node.author_id() == Some("workspace-menu-button")
+            && node.label() == Some("Workspace actions")
+    ));
 }

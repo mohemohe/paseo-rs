@@ -297,6 +297,23 @@ fn remote_settings_scene(state: &mut State, section: SettingsSection) {
     select_settings_section(state, section);
     state.remote_settings = crate::state::RemoteSettings {
         plugins_enabled: Some(true),
+        data: crate::state::host_remote_data::HostRemoteData {
+            projects: Some(Ok(vec![crate::state::host_remote_data::RemoteProject {
+                id: "remote-web".into(),
+                name: "Web dashboard".into(),
+                root_path: "/srv/projects/dashboard".into(),
+                workspace_count: Some(3),
+            }])),
+            workspaces: Some(Ok(3)),
+            agents: Some(Ok(5)),
+            plugins: Some(Ok(vec![crate::state::PluginInstallation {
+                id: "remote-dashboard".into(),
+                title: "Dashboard tools".into(),
+                version: "1.2.0".into(),
+                ..state.plugins[0].clone()
+            }])),
+            usage: Some(Ok(Vec::new())),
+        },
         info: Some(crate::state::ServerInfoView {
             server_id: state.managed_host.clone().unwrap(),
             version: Some("0.20.3".into()),
@@ -305,6 +322,31 @@ fn remote_settings_scene(state: &mut State, section: SettingsSection) {
         }),
         ..Default::default()
     };
+}
+
+fn settings_devices_scene(state: &mut State) {
+    use serde_json::json;
+    remote_settings_scene(state, SettingsSection::Devices);
+    state.remote_settings.apply_config(json!({"relay":{"enabled":true}}));
+    let devices = &mut state.remote_settings.devices;
+    devices.tailscale = Some(serde_json::from_value(json!({
+        "state":"on", "ip":"100.64.0.8", "address":"100.64.0.8:6767"
+    })).unwrap());
+    devices.pairing = Some(serde_json::from_value(json!({
+        "requestId":"scene", "url":"https://example.com/pair#demo", "relayEnabled":true
+    })).unwrap());
+    for (name, platform, kind, transport, ip) in [
+        ("Studio", "macOS", "browser", "tailscale", "100.64.0.9"),
+        ("Phone", "iOS", "mobile", "relay", "192.0.2.7"),
+        ("Laptop", "Linux", "cli", "direct", "192.0.2.9"),
+    ] {
+        devices.clients.push(serde_json::from_value(json!({
+            "sessionId":name, "principalId":name, "isCurrentSession":name == "Studio",
+            "name":name, "platform":platform, "clientType":kind, "appVersion":"0.20.3",
+            "transport":transport, "remoteIp":ip, "permissions":[],
+            "connectedAt":"2026-05-03T10:20:00Z", "socketCount":1
+        })).unwrap());
+    }
 }
 
 fn host_picker_scene(state: &mut State) {
@@ -889,6 +931,33 @@ fn sidebar_label_create(state: &mut State) {
     crate::sidebar_labels::scene(state, "ws-paseo", true);
 }
 
+fn sidebar_archived(state: &mut State) {
+    default_scene(state);
+    // Leave enough space for the entire group in the snapshot viewport.
+    state
+        .workspaces
+        .retain(|ws| ws.id == state.selected_workspace);
+    state.sidebar_archived = [
+        ("bookmarks", "awayuki-desktop", "fix/bookmarks"),
+        ("notifications", "paseo", "feat/notifications"),
+        ("keybindings", "dotfiles", "update-keybindings"),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(
+        |(index, (id, project, name))| paseo_protocol::ArchivedWorkspacePayload {
+            workspace_id: id.into(),
+            project_id: project.into(),
+            project_name: project.into(),
+            name: name.into(),
+            branch: paseo_protocol::RequiredNullable(Some(name.into())),
+            archived_at: format!("2026-12-{}T10:24:00Z", 14 - index),
+            agents: vec![],
+        },
+    )
+    .collect();
+}
+
 fn sidebar_selection(state: &mut State) {
     default_scene(state);
     crate::sidebar_labels::scene(state, "ws-paseo", false);
@@ -1429,8 +1498,12 @@ pub(crate) static SCENES: SceneTable = &[
     ("settings", settings_scene),
     ("settings-host-picker", host_picker_scene),
     ("settings-connected-hosts", connected_hosts_scene),
+    ("settings-devices", settings_devices_scene),
     ("settings-remote-daemon", |s| {
         remote_settings_scene(s, SettingsSection::Daemon);
+    }),
+    ("settings-remote-projects", |s| {
+        remote_settings_scene(s, SettingsSection::Projects);
     }),
     ("settings-remote-plugins", |s| {
         remote_settings_scene(s, SettingsSection::Plugins);
@@ -1473,6 +1546,7 @@ pub(crate) static SCENES: SceneTable = &[
     ("sidebar-row-menu", sidebar_row_menu),
     ("sidebar-label-create", sidebar_label_create),
     ("sidebar-selection", sidebar_selection),
+    ("sidebar-archived", sidebar_archived),
     ("archive-confirm", archive_confirm),
     ("commit-dialog", commit_dialog),
     ("add-project", crate::view::add_project::scene),

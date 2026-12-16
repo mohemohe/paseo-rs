@@ -1,5 +1,6 @@
 //! 検索 (⌘K). The query retains keyboard focus while the scope or highlighted row changes.
 
+use crate::i18n::{Lang, tr};
 use rune::{Color, El, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{Dialog, Kit, TextInput};
 
@@ -15,6 +16,7 @@ use crate::theme::{Theme, metrics, type_scale};
 const QUERY_KEY: &str = "command-center-query";
 
 pub(super) fn command_center(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
+    let lang = state.settings.lang();
     let Some(center) = &state.command_center else {
         return;
     };
@@ -24,11 +26,11 @@ pub(super) fn command_center(state: &State, t: &Theme, kit: &Kit, layer: &mut Ve
     let active_key = active.map(|index| results[index].key());
     let input = TextInput::new(&center.query)
         .placeholder(if center.sublist.is_some() {
-            "検索..."
+            tr(lang, "検索...")
         } else {
-            "ワークスペースとアクションを検索..."
+            tr(lang, "ワークスペースとアクションを検索...")
         })
-        .label("検索")
+        .label(tr(lang, "検索"))
         .leading_icon(&icons::SEARCH)
         .plain()
         .width(None)
@@ -42,12 +44,12 @@ pub(super) fn command_center(state: &State, t: &Theme, kit: &Kit, layer: &mut Ve
     let mut list = col()
         .key("command-center-results")
         .role("listbox")
-        .label("検索結果")
+        .label(tr(lang, "検索結果"))
         .w_full()
         .gap(2.0);
     if results.is_empty() {
         list.push_child(
-            text(center.empty_message())
+            text(center.empty_message(lang))
                 .key("command-center-empty")
                 .font(type_scale::base())
                 .color(t.foreground_muted)
@@ -61,12 +63,12 @@ pub(super) fn command_center(state: &State, t: &Theme, kit: &Kit, layer: &mut Ve
             CommandResult::Workspace { .. }
                 if center.tab == CommandTab::All && center.query.text.trim().is_empty() =>
             {
-                "最近のワークスペース"
+                tr(lang, "最近のワークスペース")
             }
-            CommandResult::Workspace { .. } => "ワークスペース",
-            CommandResult::Archived { .. } => "アーカイブ済みのワークスペース",
+            CommandResult::Workspace { .. } => tr(lang, "ワークスペース"),
+            CommandResult::Archived { .. } => tr(lang, "アーカイブ済みのワークスペース"),
             CommandResult::Action(_) if center.sublist.is_some() => "",
-            CommandResult::Action(_) => "アクション",
+            CommandResult::Action(_) => tr(lang, "アクション"),
         };
         let section = result.plugin_section().map_or((None, section), |(id, name)| (Some(id), name));
         if section != last_section {
@@ -94,12 +96,12 @@ pub(super) fn command_center(state: &State, t: &Theme, kit: &Kit, layer: &mut Ve
                 .child(input),
         )
         .child(match center.sublist {
-            Some(sublist) => text(sublist.title())
+            Some(sublist) => text(sublist.title(lang))
                 .font(type_scale::sm())
                 .color(t.foreground_muted)
                 .px(12.0)
                 .py(6.0),
-            None => tab_strip(center.tab, t),
+            None => tab_strip(center.tab, t, lang),
         })
         .child(
             col()
@@ -110,7 +112,7 @@ pub(super) fn command_center(state: &State, t: &Theme, kit: &Kit, layer: &mut Ve
                 .scroll(ScrollSpec::default())
                 .child(list),
         );
-    Dialog::new("command-center-dialog", "検索")
+    Dialog::new("command-center-dialog", tr(lang, "検索"))
         .open(true)
         .header(false)
         .width(560.0)
@@ -121,26 +123,33 @@ pub(super) fn command_center(state: &State, t: &Theme, kit: &Kit, layer: &mut Ve
         .build(kit, layer);
 }
 
-fn tab_strip(selected: CommandTab, t: &Theme) -> El {
+fn tab_strip(selected: CommandTab, t: &Theme, lang: Lang) -> El {
     let mut tabs = row()
         .key("command-center-tabs")
         .role("tablist")
-        .label("検索対象")
+        .label(tr(lang, "検索対象"))
         .w_full()
         .gap(4.0)
         .padding(6.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], t.border);
     for (tab, key, label) in [
-        (CommandTab::All, "command-center-tab-all", "すべて"),
+        (
+            CommandTab::All,
+            "command-center-tab-all",
+            match lang {
+                Lang::Ja => "すべて",
+                Lang::En => "All",
+            },
+        ),
         (
             CommandTab::Workspaces,
             "command-center-tab-workspaces",
-            "ワークスペース",
+            tr(lang, "ワークスペース"),
         ),
         (
             CommandTab::Actions,
             "command-center-tab-actions",
-            "アクション",
+            tr(lang, "アクション"),
         ),
     ] {
         let active = selected == tab;

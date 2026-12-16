@@ -1,10 +1,11 @@
 use super::{Chrome, State, Theme, action_button, icon_button, sidebar, workspace::provider_icon};
 use crate::{
+    i18n::{Lang, tr, trf},
     icons,
     schedules::{
         Badge, CadencePreset, Details, DetailsTab, Fields, FormMenu, FormMode, HostedSchedule,
         ScheduleForm, ScheduleKey, ScheduleList, Segment, cadence_label, inspect_fields,
-        log_fields, product, product_name, relative_time, resolve_target, row_title,
+        log_fields, relative_time, resolve_target, row_title_in,
     },
     theme::{kit, type_scale},
 };
@@ -14,6 +15,7 @@ use rune_kit::{Dialog, Menu, MenuItem, SegmentedControl, TextArea, TextInput};
 
 pub(crate) fn schedules_pane(s: &State, t: &Theme, chrome: Chrome) -> El {
     let mut layer = Vec::new();
+    let lang = s.settings.lang();
     let model = &s.schedules;
     let active = model.segment == Segment::Active;
     let tabs = SegmentedControl::new(&["Active", "Ended"], Some(usize::from(!active)))
@@ -75,24 +77,24 @@ pub(crate) fn schedules_pane(s: &State, t: &Theme, chrome: Chrome) -> El {
         match &host.list {
             ScheduleList::Loaded(_) => loaded = true,
             ScheduleList::Failed(_) => {
-                warnings.push(format!("{}: Could not load schedules", host.name))
+                warnings.push(trf(lang, "{0}: スケジュールを読み込めませんでした", &[&host.name]))
             }
             ScheduleList::Offline => {}
             ScheduleList::Connecting | ScheduleList::NotLoaded | ScheduleList::Loading => {
                 loading = true;
-                warnings.push(format!("{}: Still connecting", host.name));
+                warnings.push(trf(lang, "{0}: 接続中", &[&host.name]));
             }
         }
     }
     let body = if !loaded && (loading || model.hosts.is_empty()) {
-        center.child(heading("Loading..."))
+        center.child(heading(tr(lang, "読み込み中...")))
     } else if !loaded {
         center
-            .child(heading("Unable to load schedules"))
+            .child(heading(tr(lang, "スケジュールを読み込めません")))
             .child(action_button(
                 "schedules-retry",
-                "Try again",
-                "Try again",
+                tr(lang, "もう一度試す"),
+                tr(lang, "もう一度試す"),
                 true,
                 t.surface3,
                 t.foreground,
@@ -131,14 +133,15 @@ pub(crate) fn schedules_pane(s: &State, t: &Theme, chrome: Chrome) -> El {
         }
     };
     if let Some(r) = model.pending_delete.as_ref().and_then(|id| model.get(id)) {
-        Dialog::new("schedule-delete", format!("Delete {}", product(r)))
+        Dialog::new("schedule-delete", delete_label(lang, &r.target))
             .open(true)
             .fit()
             .width(440.)
             .child(
-                text(format!(
-                    "Delete \"{}\"? This cannot be undone.",
-                    row_title(r)
+                text(trf(
+                    lang,
+                    "「{0}」を削除しますか？この操作は取り消せません。",
+                    &[row_title_in(lang, r)],
                 ))
                 .wrap()
                 .w_full()
@@ -149,8 +152,8 @@ pub(crate) fn schedules_pane(s: &State, t: &Theme, chrome: Chrome) -> El {
                     .gap(8.)
                     .child(action_button(
                         "schedule-cancel-delete",
-                        "Cancel",
-                        "Cancel",
+                        tr(lang, "キャンセル"),
+                        tr(lang, "キャンセル"),
                         true,
                         t.surface3,
                         t.foreground,
@@ -158,8 +161,8 @@ pub(crate) fn schedules_pane(s: &State, t: &Theme, chrome: Chrome) -> El {
                     ))
                     .child(action_button(
                         "schedule-confirm-delete",
-                        "Delete",
-                        "Delete",
+                        tr(lang, "削除する"),
+                        tr(lang, "削除する"),
                         true,
                         t.destructive,
                         rune::Color::WHITE,
@@ -170,7 +173,7 @@ pub(crate) fn schedules_pane(s: &State, t: &Theme, chrome: Chrome) -> El {
             .build(&kit(t.dark), &mut layer);
     }
     if let Some(details) = &model.details {
-        details_dialog(details, now, t, &mut layer);
+        details_dialog(lang, details, now, t, &mut layer);
     }
     if let Some(f) = &model.form {
         form_dialog(s, f, t, &mut layer);
@@ -185,7 +188,7 @@ pub(crate) fn schedules_pane(s: &State, t: &Theme, chrome: Chrome) -> El {
         .h_full()
         .fill(t.surface0)
         .child(header)
-        .children(model.error.as_ref().map(|e| error(e, t)))
+        .children(model.error.as_ref().map(|e| error(lang, e, t)))
         .children((loaded && !warnings.is_empty()).then(|| {
             text(warnings.join("\n"))
                 .key("schedules-host-errors")
@@ -199,7 +202,19 @@ pub(crate) fn schedules_pane(s: &State, t: &Theme, chrome: Chrome) -> El {
         .children(layer)
 }
 
-fn error(message: &str, t: &Theme) -> El {
+fn delete_label(lang: Lang, target: &ScheduleTarget) -> &'static str {
+    if matches!(target, ScheduleTarget::Agent { .. }) {
+        tr(lang, "ハートビートを削除")
+    } else {
+        tr(lang, "スケジュールを削除")
+    }
+}
+
+fn error(lang: Lang, message: &str, t: &Theme) -> El {
+    let message = match message {
+        "Daemon disconnected" => tr(lang, "デーモンとの接続が切れました"),
+        _ => message,
+    };
     text(message.to_owned())
         .wrap()
         .w_full()
@@ -219,12 +234,13 @@ fn new_button(key: &str, label: &str, t: &Theme) -> El {
     )
 }
 fn host_filter(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
+    let lang = s.settings.lang();
     let model = &s.schedules;
     let selected = model.filter.as_ref().and_then(|id| model.hosts.get(id));
     let trigger = row()
         .key("schedules-host-filter-trigger")
         .role("button")
-        .label("Filter by host")
+        .label(tr(lang, "ホストで絞り込む"))
         .focusable(true)
         .h(32.)
         .px(10.)
@@ -234,7 +250,7 @@ fn host_filter(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
         .fill(t.surface1)
         .hover_fill(t.surface_hover)
         .child(
-            text(selected.map_or_else(|| "All hosts".to_owned(), |h| h.name.clone()))
+            text(selected.map_or_else(|| tr(lang, "すべてのホスト").to_owned(), |h| h.name.clone()))
                 .font(type_scale::base())
                 .color(t.foreground)
                 .max_w(150.)
@@ -249,7 +265,7 @@ fn host_filter(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
         .trigger(trigger)
         .open(model.host_filter_open)
         .min_width(190.);
-    let options = std::iter::once((None, "All hosts")).chain(
+    let options = std::iter::once((None, tr(lang, "すべてのホスト"))).chain(
         model
             .hosts
             .iter()
@@ -277,7 +293,9 @@ fn schedule_row(
     t: &Theme,
     layer: &mut Vec<El>,
 ) -> El {
+    let lang = s.settings.lang();
     let r = hosted.summary;
+    let heartbeat = matches!(r.target, ScheduleTarget::Agent { .. });
     let busy = s.schedules.busy.contains(&hosted.key);
     let badge = hosted.badge;
     let multi = s.schedules.hosts.len() > 1;
@@ -292,7 +310,7 @@ fn schedule_row(
         Badge::Paused => ("Paused", t.status_warning, t.status_warning_tint),
         Badge::Finished => ("Finished", t.foreground_muted, t.surface3),
         Badge::Expired => ("Expired", t.status_danger, t.status_danger_tint),
-        Badge::TargetGone => ("Target gone", t.status_danger, t.status_danger_tint),
+        Badge::TargetGone => (tr(lang, "対象なし"), t.status_danger, t.status_danger_tint),
     };
     let mut details = vec![
         if multi {
@@ -317,7 +335,7 @@ fn schedule_row(
     let trigger = icon_button(
         format!("schedule-kebab-{row_key}"),
         &icons::ELLIPSIS,
-        format!("{} actions", product_name(r)),
+        tr(lang, if heartbeat { "ハートビートの操作" } else { "スケジュールの操作" }),
         30.,
         16.,
         t.foreground_muted,
@@ -347,7 +365,7 @@ fn schedule_row(
         }))
         .item(item(
             "edit",
-            format!("Edit {}", product(r)),
+            tr(lang, if heartbeat { "ハートビートを編集" } else { "スケジュールを編集" }).into(),
             State::schedules_open_edit,
         ));
     if matches!(r.target, ScheduleTarget::NewAgent { .. }) {
@@ -367,7 +385,7 @@ fn schedule_row(
         .item(
             item(
                 "delete",
-                format!("Delete {}", product(r)),
+                delete_label(lang, &r.target).into(),
                 State::schedules_request_delete,
             )
             .danger(true),
@@ -378,7 +396,11 @@ fn schedule_row(
     let edit = row()
         .key(format!("schedule-row-{row_key}"))
         .role("button")
-        .label(format!("Edit {} {}", product(r), row_title(r)))
+        .label(trf(
+            lang,
+            if heartbeat { "ハートビート「{0}」を編集" } else { "スケジュール「{0}」を編集" },
+            &[row_title_in(lang, r)],
+        ))
         .focusable(!busy)
         .disabled(busy)
         .grow(1.)
@@ -400,7 +422,7 @@ fn schedule_row(
                 .min_w(0.)
                 .gap(5.)
                 .child(
-                    text(row_title(r).to_owned())
+                    text(row_title_in(lang, r).to_owned())
                         .font(type_scale::base_medium())
                         .color(t.foreground)
                         .w_full()
@@ -474,7 +496,7 @@ fn log_row(fields: &Fields, header: bool, t: &Theme) -> El {
         }))
 }
 
-fn details_dialog(details: &Details, now: i64, t: &Theme, layer: &mut Vec<El>) {
+fn details_dialog(lang: Lang, details: &Details, now: i64, t: &Theme, layer: &mut Vec<El>) {
     let k = kit(t.dark);
     let logs = details.tab == DetailsTab::Logs;
     let tabs = SegmentedControl::new(&["Inspect", "Logs"], Some(usize::from(logs)))
@@ -537,7 +559,7 @@ fn details_dialog(details: &Details, now: i64, t: &Theme, layer: &mut Vec<El>) {
     };
     let body = match &details.record {
         None => body.child(message("Loading…")),
-        Some(Err(reason)) => body.child(error(reason, t)),
+        Some(Err(reason)) => body.child(error(lang, reason, t)),
         Some(Ok(record)) if !logs => body.child(fields(inspect_fields(record, now))),
         Some(Ok(record)) if record.runs.is_empty() => body.child(message("No runs yet")),
         Some(Ok(record)) => {
@@ -605,13 +627,14 @@ fn details_dialog(details: &Details, now: i64, t: &Theme, layer: &mut Vec<El>) {
 
 fn form_dialog(s: &State, f: &ScheduleForm, t: &Theme, layer: &mut Vec<El>) {
     let k = kit(t.dark);
+    let lang = s.settings.lang();
     let create = matches!(f.mode, FormMode::Create);
     let title = if create {
         "New schedule"
     } else if f.existing_agent {
-        "Edit heartbeat"
+        tr(lang, "ハートビートを編集")
     } else {
-        "Edit schedule"
+        tr(lang, "スケジュールを編集")
     };
     let submit = if create { "Create schedule" } else { "Save" };
     let mut menus = Vec::new();
@@ -760,12 +783,12 @@ fn form_dialog(s: &State, f: &ScheduleForm, t: &Theme, layer: &mut Vec<El>) {
                 .map(|(id, h)| (id.clone(), h.name.clone()))
                 .collect();
             field(
-                "Host",
+                tr(lang, "ホスト"),
                 select(
                     FormMenu::Host,
-                    "Host",
+                    tr(lang, "ホスト"),
                     if f.server_id.is_empty() {
-                        "Select host"
+                        tr(lang, "ホストを選択")
                     } else {
                         &f.server_id
                     },
@@ -776,9 +799,10 @@ fn form_dialog(s: &State, f: &ScheduleForm, t: &Theme, layer: &mut Vec<El>) {
         let providers = s.schedules_provider_options();
         let provider = (providers.len() > 1).then(|| {
             let options = providers.into_iter().map(|p| (p.clone(), p)).collect();
+            let name = tr(lang, "プロバイダー名");
             field(
-                "Provider",
-                select(FormMenu::Provider, "Provider", &f.provider, options),
+                name,
+                select(FormMenu::Provider, name, &f.provider, options),
             )
         });
         let projects = s
@@ -928,7 +952,7 @@ fn form_dialog(s: &State, f: &ScheduleForm, t: &Theme, layer: &mut Vec<El>) {
             col()
                 .w_full()
                 .gap(8.)
-                .children(f.error.as_ref().map(|e| error(e, t)))
+                .children(f.error.as_ref().map(|e| error(lang, e, t)))
                 .child(
                     row()
                         .w_full()

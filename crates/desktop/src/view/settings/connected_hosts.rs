@@ -8,12 +8,13 @@ use paseo_protocol::ConnectedHost;
 use rune_kit::{Dialog, Kit, TextInput};
 
 pub(super) fn host_card(state: &State, t: &Theme) -> El {
+    let lang = state.settings.lang();
     let form = &state.host_management;
     let active = state.is_connected() && !form.pending;
     let mut rows: Vec<_> = state
         .connected_hosts
         .iter()
-        .map(|host| registration_row(host, active, t))
+        .map(|host| registration_row(lang, host, active, t))
         .collect();
     if !form.adding
         && form.removing.is_none()
@@ -33,22 +34,23 @@ pub(super) fn host_card(state: &State, t: &Theme) -> El {
             .justify_end()
             .child(action_button(
                 "connected-host-add",
-                "ホストを追加",
-                "ホストを追加",
+                tr(lang, "ホストを追加"),
+                tr(lang, "ホストを追加"),
                 active,
                 t.surface3,
                 t.foreground,
                 |s, _| open_add_host(s),
             )),
     );
-    section("settings-connected-hosts", "接続されているホスト", t).child(card(
-        "settings-connected-hosts-card",
-        rows,
+    section(
+        "settings-connected-hosts",
+        tr(lang, "接続されているホスト"),
         t,
-    ))
+    )
+    .child(card("settings-connected-hosts-card", rows, t))
 }
 
-fn registration_row(host: &ConnectedHost, active: bool, t: &Theme) -> El {
+fn registration_row(lang: Lang, host: &ConnectedHost, active: bool, t: &Theme) -> El {
     let label = display_label(host);
     let mut details = vec![];
     if label != host.target_description {
@@ -57,7 +59,7 @@ fn registration_row(host: &ConnectedHost, active: bool, t: &Theme) -> El {
     if let Some(id) = host.server_id.as_option() {
         details.push(id.chars().take(8).collect());
     }
-    details.push(status_label(host.status).into());
+    details.push(status_label(lang, host.status).into());
     if let Some(error) = host.error.as_option() {
         details.push(error.message.clone());
     }
@@ -65,7 +67,7 @@ fn registration_row(host: &ConnectedHost, active: bool, t: &Theme) -> El {
     let enabled = host.enabled;
     let toggle = switch(
         format!("connected-host-enabled-{id}"),
-        format!("{label} を有効にする"),
+        trf(lang, "{0} を有効にする", &[label]),
         enabled,
         !active,
         t,
@@ -74,8 +76,8 @@ fn registration_row(host: &ConnectedHost, active: bool, t: &Theme) -> El {
     let id = host.registration_id.clone();
     let remove = action_button(
         format!("connected-host-remove-{id}"),
-        "削除",
-        format!("{label} を削除"),
+        tr(lang, "削除"),
+        trf(lang, "{0} を削除", &[label]),
         active,
         t.surface3,
         t.status_danger,
@@ -100,6 +102,7 @@ fn cancel(state: &mut State) {
 }
 
 pub(super) fn dialogs(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
+    let lang = state.settings.lang();
     let form = &state.host_management;
     if !state.host_supports("connectedHosts") || (!form.adding && form.removing.is_none()) {
         return;
@@ -107,9 +110,9 @@ pub(super) fn dialogs(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
     let can_submit = state.is_connected() && !form.pending;
     let mut body = col().w_full().padding(20.0).gap(12.0);
     let title = if form.adding {
-        "ホストを追加"
+        tr(lang, "ホストを追加")
     } else {
-        "ホストを削除"
+        tr(lang, "ホストを削除")
     };
     body.push_child(
         text(title)
@@ -121,7 +124,7 @@ pub(super) fn dialogs(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
     let confirm = if form.adding {
         body.push_child(
             TextInput::new(&form.connection)
-                .label("接続先")
+                .label(tr(lang, "接続先"))
                 .placeholder("host:port")
                 .width(None)
                 .read_only(form.pending)
@@ -134,8 +137,8 @@ pub(super) fn dialogs(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
         );
         body.push_child(
             TextInput::new(&form.label)
-                .label("表示名（任意）")
-                .placeholder("表示名（任意）")
+                .label(tr(lang, "表示名（任意）"))
+                .placeholder(tr(lang, "表示名（任意）"))
                 .width(None)
                 .read_only(form.pending)
                 .on_edit(|s: &mut State| &mut s.host_management.label)
@@ -146,7 +149,7 @@ pub(super) fn dialogs(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
         );
         action_button(
             "connected-host-add-confirm",
-            "追加",
+            tr(lang, "追加"),
             title,
             can_submit && !form.connection.text.trim().is_empty(),
             t.accent,
@@ -162,9 +165,10 @@ pub(super) fn dialogs(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
             return;
         };
         body.push_child(
-            text(format!(
-                "{} を接続されているホストから削除しますか？",
-                display_label(host)
+            text(trf(
+                lang,
+                "{0} を接続されているホストから削除しますか？",
+                &[display_label(host)],
             ))
             .w_full()
             .wrap()
@@ -173,7 +177,7 @@ pub(super) fn dialogs(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
         );
         action_button(
             "connected-host-remove-confirm",
-            "削除",
+            tr(lang, "削除"),
             title,
             can_submit,
             t.destructive,
@@ -193,8 +197,8 @@ pub(super) fn dialogs(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
         .gap(8.0)
         .child(action_button(
             "connected-host-cancel",
-            "キャンセル",
-            "キャンセル",
+            tr(lang, "キャンセル"),
+            tr(lang, "キャンセル"),
             !form.pending,
             t.surface3,
             t.foreground,
