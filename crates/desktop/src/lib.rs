@@ -14,6 +14,8 @@ pub mod bridge;
 mod bridge_composer;
 mod bridge_sidebar;
 mod browser;
+pub(crate) mod browser_automation;
+pub mod browser_webview;
 mod command_center;
 pub mod commit;
 mod completion;
