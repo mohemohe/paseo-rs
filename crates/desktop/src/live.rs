@@ -404,11 +404,14 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 if connected {
                     use crate::state::SettingsSection;
                     if state.page == crate::state::Page::Settings
+                        && state.settings_section == SettingsSection::Providers
+                    {
+                        crate::state::refresh_host_providers(state);
+                    } else if state.page == crate::state::Page::Settings
                         && (state.settings_section.uses_daemon_config()
                             || matches!(
                                 state.settings_section,
-                                SettingsSection::Providers
-                                    | SettingsSection::Projects
+                                SettingsSection::Projects
                                     | SettingsSection::Usage
                                     | SettingsSection::Plugins
                             ))
@@ -1164,6 +1167,43 @@ mod host_tests {
             command, BridgeCommand::FetchRemoteSettings { server_id } if server_id == "manager"
         )));
         assert!(rt.state.remote_settings.daemon_config_error.is_none());
+    }
+
+    #[test]
+    fn connected_refreshes_providers_without_losing_model_draft() {
+        let (events, incoming) = std::sync::mpsc::channel();
+        let (commands, requests) = std::sync::mpsc::channel();
+        let mut state = State::default();
+        request_host_providers(&mut state);
+        state.live_mode = true;
+        state.page = crate::state::Page::Settings;
+        state.settings_section = crate::state::SettingsSection::Providers;
+        state.connection = ConnectionStatus::Connecting { endpoint: "local".into() };
+        state.bridge_events = Some(incoming);
+        state.bridge_commands = Some(commands);
+        state.server_info = Some(ServerInfoView {
+            server_id: "manager".into(),
+            ..Default::default()
+        });
+        state.provider_settings.select(Some("claude".into()));
+        state.provider_settings.model_id = rune::TextEdit::new("studio/preview");
+        state.provider_settings.model_label = rune::TextEdit::new("Preview");
+        let mut rt = Runtime::new(state, crate::view, (1280., 800.), Env::new(true, 1.));
+        events.send(BridgeEvent::ConnectionChanged(ConnectionStatus::Connected {
+            endpoint: "local".into(),
+        })).unwrap();
+        rt.update(|state, tx| {
+            poll(state, 0.0, tx);
+        });
+        assert!(requests.try_iter().any(|command| matches!(
+            command, BridgeCommand::FetchHostProviders { server_id } if server_id == "manager"
+        )));
+        let providers = rt.state.host_providers.as_ref().unwrap().as_ref().unwrap();
+        assert!(providers.iter().any(|provider| provider.id == "claude"));
+        let editor = &rt.state.provider_settings;
+        assert_eq!(editor.selected.as_deref(), Some("claude"));
+        assert_eq!(editor.model_id.text, "studio/preview");
+        assert_eq!(editor.model_label.text, "Preview");
     }
 
     #[test]

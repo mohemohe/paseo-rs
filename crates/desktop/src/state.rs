@@ -4803,6 +4803,19 @@ impl ProviderSettings {
 
 pub(crate) fn request_host_providers(state: &mut State) {
     state.provider_settings = ProviderSettings::default();
+    state.host_providers = None;
+    fetch_host_providers(state);
+}
+
+/// Reconnects keep the editor for the current host. Host switches reset it separately.
+pub(crate) fn refresh_host_providers(state: &mut State) {
+    if state.managed_host.is_some() {
+        state.request_remote_settings(None);
+    }
+    fetch_host_providers(state);
+}
+
+fn fetch_host_providers(state: &mut State) {
     state.host_providers = if !state.live_mode {
         state.provider_settings.config = Some(serde_json::json!({}));
         Some(Ok(vec![HostProviderView {
@@ -4820,7 +4833,8 @@ pub(crate) fn request_host_providers(state: &mut State) {
         && state.settings_online()
         && send_host_command(state, BridgeCommand::FetchHostProviders { server_id })
     {
-        None
+        // Keep the current detail rendered until the new snapshot arrives.
+        return;
     } else {
         Some(Err(tr(state.settings.lang(), "ホストが利用できません").to_owned()))
     };
