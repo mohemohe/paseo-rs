@@ -247,8 +247,13 @@ fn pane_shortcuts_route_split_focus_move_and_close() {
         rt.frame(0.);
         assert_eq!(focused(&rt.state), dest);
         press(&mut rt, cmd('W'));
+        assert_eq!(focused(&rt.state), dest);
+        rt.click("tab-cancel");
+        assert_eq!(focused(&rt.state), dest);
+        press(&mut rt, cmd('W'));
+        rt.click("tab-archive");
         assert_eq!(focused(&rt.state), source);
-        assert_eq!(rt.state.selected_workspace_tabs().len(), 2);
+        assert_eq!(rt.state.selected_workspace_tabs().len(), 1);
     }
 }
 
@@ -392,12 +397,12 @@ fn pane_shortcuts_keep_split_workspace_form_reachable() {
         s.selected_composer_mut().replace_text("keep form");
         assert!(crate::shortcuts::panes_available(s));
         assert!(crate::on_key(s, &cmd('W'), tx));
-        assert_eq!(s.selected_workspace_layout().unwrap().panes().count(), 1);
-        crate::state::select_workspace_tab(s, &form);
-        assert_eq!(s.composer.text, "keep form");
-        assert!(!crate::shortcuts::panes_available(s));
-        assert!(!crate::on_key(s, &cmd('W'), tx));
+        assert_eq!(s.selected_workspace_layout().unwrap().panes().count(), 2);
+        assert_eq!(s.active_tab, ActiveTab::Other(form));
     });
+    rt.frame(0.);
+    rt.click("tab-cancel");
+    assert_eq!(rt.state.composer.text, "keep form");
 }
 
 #[test]

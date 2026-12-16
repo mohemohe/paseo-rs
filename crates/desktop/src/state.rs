@@ -5519,6 +5519,11 @@ fn split_timeline_selection_tracks_visible_tabs_and_focus() {
         }
     );
     assert!(state.close_pane());
+    let mut rt =
+        rune::Runtime::new(state, crate::spec().view, (1280., 800.), rune::Env::default());
+    rt.frame(0.);
+    rt.click("tab-archive");
+    assert_eq!(rt.state.selected_workspace_layout().unwrap().panes().count(), 1);
     assert!(
         received
             .try_iter()

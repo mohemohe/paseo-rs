@@ -578,25 +578,24 @@ impl State {
         true
     }
 
-    /// Transfer all tabs without entering the tab archive/close workflow.
     pub fn close_pane(&mut self) -> bool {
         let Some(layout) = self.selected_workspace_layout() else {
             return false;
         };
+        if layout.panes().nth(1).is_none() {
+            return false;
+        }
         let placeholder = self.placeholder(layout.focused());
+        if placeholder.is_none() && !layout.focused().slots.is_empty() {
+            return crate::tab_menu::request_pane_close(self);
+        }
         let layout = self
             .workspace_tabs
             .get_mut(&self.selected_workspace)
             .unwrap();
-        let Some(source) = layout.remove_pane(layout.focused_pane_id) else {
-            return false;
-        };
+        layout.remove_pane(layout.focused_pane_id);
         if let Some(key) = placeholder {
             self.compose.forget_draft(&key);
-        } else {
-            let dest = layout.focused_mut();
-            dest.slots.extend(source.slots);
-            dest.repair_selection();
         }
         self.pane_changed();
         true
@@ -769,21 +768,14 @@ mod tests {
     }
 
     #[test]
-    fn close_pane_merges_without_archiving_or_losing_modified_drafts() {
-        let mut s = two_agents();
-        s.split_pane(Down);
-        let draft = s.active_tab.clone();
-        s.selected_composer_mut().replace_text("work");
+    fn close_pane_removes_placeholder_immediately_and_protects_last_pane() {
+        let mut s = State::default();
+        let original = s.selected_workspace_tabs().to_vec();
+        assert!(s.split_pane(Down));
         assert!(s.close_pane());
-        assert_eq!(s.selected_agent, A);
-        assert!(s.close_pane());
-        assert_eq!(s.selected_agent, B);
-        assert_eq!(s.selected_workspace_tabs().len(), 3);
-        assert!(s.pending_archives.is_empty());
-        assert!(s.select_workspace_tab_at(2));
-        assert_eq!(s.active_tab, draft);
-        assert_eq!(s.composer.text, "work");
+        assert_eq!(s.selected_workspace_tabs(), original);
         assert!(!s.close_pane());
+        assert_eq!(s.selected_workspace_tabs(), original);
     }
 
     #[test]
@@ -871,7 +863,7 @@ mod tests {
     }
 
     #[test]
-    fn closing_original_pane_keeps_implicit_draft_after_agent_arrives() {
+    fn cancelling_close_keeps_implicit_draft_after_agent_arrives() {
         let mut s = State::default();
         let rows = s.workspaces.clone();
         let mut empty = rows.clone();
@@ -898,6 +890,8 @@ mod tests {
             panic!()
         };
         assert!(s.close_pane());
+        assert!(s.focus_adjacent_pane(Right));
+        assert!(s.focus_adjacent_pane(Left));
         s.replace_live_workspaces(rows);
         assert!(
             s.selected_workspace_tabs()

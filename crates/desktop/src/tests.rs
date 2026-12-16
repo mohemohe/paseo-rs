@@ -1710,7 +1710,7 @@ fn split_panes_drag_targets_only_the_pressed_rail() {
 }
 
 #[test]
-fn split_panes_context_splits_empty_and_closes_without_archiving() {
+fn split_panes_context_confirms_before_archiving_agents() {
     let mut rt = tab_menu_runtime(State::default(), "tab-agent-review");
     assert!(rt.find("tab-menu-close-pane").is_none());
     rt.click("tab-menu-split-pane-right");
@@ -1735,10 +1735,19 @@ fn split_panes_context_splits_empty_and_closes_without_archiving() {
             .unwrap()
             .panes()
             .count(),
+        2
+    );
+    rt.click("tab-archive");
+    assert_eq!(
+        rt.state
+            .selected_workspace_layout()
+            .unwrap()
+            .panes()
+            .count(),
         1
     );
-    assert!(rt.find("tab-agent-claude").is_some());
-    assert!(rt.find("tab-agent-review").is_some());
+    assert!(rt.find("tab-agent-claude").is_none());
+    assert!(rt.find("tab-agent-review").is_none());
 }
 
 #[test]
