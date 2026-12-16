@@ -209,6 +209,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::ServerInfo(info) => {
                 state.support.connected(&info);
                 crate::state::apply_server_info(state, info);
+                state.reconcile_schedules(false);
                 // The sheet may have opened during the initial handshake or a reconnect.
                 if state.support.dialog == Some(crate::diagnostics::Dialog::Diagnostics) {
                     crate::diagnostics::collect(state);
@@ -449,7 +450,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::WorkspaceCreateFailed { message } => {
                 sidebar_actions::workspace_create_failed(state, message);
             }
-            BridgeEvent::Schedule(request, result) => state.schedules_received(request, result),
+            BridgeEvent::Schedule(id, request, result) => state.schedules_received(&id, request, result),
             BridgeEvent::History {
                 request_id,
                 entries,

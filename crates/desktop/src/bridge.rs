@@ -61,7 +61,7 @@ use crate::composer::{
     ProviderNotice, SendBehavior, ToggleControl, UploadedFile,
 };
 use crate::plugin_panel::{PluginPanelCommand, PluginPanelSupervisor};
-use crate::schedules::{Reply as ScheduleReply, Request as ScheduleRequest};
+use crate::schedules::{AgentDirectory, Reply as ScheduleReply, Request as ScheduleRequest};
 use crate::sidebar_model::{ProjectInfo, UsageReportView};
 use crate::state::{
     AgentSession, AgentStatus, ConnectionStatus, GitAction, GitRequest, HistoryEntry,
@@ -75,6 +75,7 @@ use crate::timeline::{
 };
 
 mod host_settings;
+mod schedule_host;
 pub(crate) use host_settings::{RestartEvidence, restart_complete};
 use host_settings::{host_client, manager_client, remote_settings, restart_host, server_info_view, update_host};
 mod queue;
@@ -447,7 +448,7 @@ impl ViewedAgents {
 pub enum BridgeCommand {
     WatchFiles(ProjectReply<FileBridgeEvent>),
     File(FileRequest),
-    Schedule(ScheduleRequest),
+    Schedule(String, ScheduleRequest),
     ExplorerChanges {
         workspace: String,
         cwd: String,
@@ -902,7 +903,7 @@ impl std::fmt::Debug for BridgeCommand {
             Self::AddProject { .. } => formatter.write_str("AddProject(..)"),
             Self::ProjectAction { .. } => formatter.write_str("ProjectAction(..)"),
             Self::RemoveProject { .. } => formatter.write_str("RemoveProject(..)"),
-            BridgeCommand::Schedule(_) => formatter.write_str("Schedule(..)"),
+            BridgeCommand::Schedule(..) => formatter.write_str("Schedule(..)"),
             Self::WatchFiles(_) => formatter.write_str("WatchFiles"),
             Self::File(_) => formatter.write_str("File(..)"),
             BridgeCommand::ExplorerList { .. }
@@ -1875,7 +1876,7 @@ pub enum BridgeEvent {
         agent_id: String,
         result: Result<AttentionClear, String>,
     },
-    Schedule(ScheduleRequest, Result<ScheduleReply, String>),
+    Schedule(String, ScheduleRequest, Result<ScheduleReply, String>),
     Explorer {
         workspace: String,
         path: String,
@@ -2531,7 +2532,10 @@ struct DirectoryState {
     agent_retry: DirectoryRetry,
     workspaces_loaded: bool,
     agents_loaded: bool,
-    agent_ids_changed: bool,
+    schedule_agents_changed: bool,
+    // Keep any additional pages out of the workspace projection.
+    schedule_agent_cursor: Option<paseo_protocol::NonEmptyString>,
+    schedule_agent_tail: Option<AgentDirectory>,
     pending_timeline: BTreeMap<String, Vec<TimelineEntry>>,
     seen_stream_positions: HashMap<String, BTreeSet<(String, u64)>>,
     next_local_timeline_seq: u64,
@@ -2578,7 +2582,9 @@ impl DirectoryState {
             agent_retry: DirectoryRetry::new(),
             workspaces_loaded: false,
             agents_loaded: false,
-            agent_ids_changed: false,
+            schedule_agents_changed: false,
+            schedule_agent_cursor: None,
+            schedule_agent_tail: None,
             pending_timeline: BTreeMap::new(),
             seen_stream_positions: HashMap::new(),
             next_local_timeline_seq: 1,
@@ -3529,7 +3535,7 @@ fn agent_failure_event(agent_id: &str, kind: ControlFailureKind, message: &str) 
 
 pub(crate) enum ControlCommand {
     File(FileRequest),
-    Schedule(ScheduleRequest),
+    Schedule(String, ScheduleRequest),
     Explorer(Box<BridgeCommand>),
     ImportSession {
         generation: u64,
@@ -4190,11 +4196,11 @@ fn drain_disconnected_commands(
                 | BridgeCommand::File(_)
                 | BridgeCommand::ExplorerChangesUnsubscribe { .. },
             ) => {}
-            Ok(BridgeCommand::Schedule(request)) => {
+            Ok(BridgeCommand::Schedule(server_id, request)) => {
                 let _ = emit(
                     events,
                     waker,
-                    BridgeEvent::Schedule(request, Err("Daemon disconnected".into())),
+                    BridgeEvent::Schedule(server_id, request, Err("Daemon disconnected".into())),
                 );
             }
             Ok(
@@ -4855,7 +4861,9 @@ async fn run_connected(
     let (composer_commands, composer_command_receiver) = tokio_mpsc::unbounded_channel();
     let checkout_connector = composer_connector.clone();
     let mut import_listings = JoinSet::new();
-    let mut schedule_runs = JoinSet::new();
+    let mut schedule_tasks = JoinSet::new();
+    let mut schedule_pages = JoinSet::new();
+    let mut schedule_directory_requested = false;
     let mut checkout_tasks = JoinSet::new();
     let composer_task = tokio::spawn(composer_loop(
         composer_client,
@@ -5032,6 +5040,19 @@ async fn run_connected(
     let mut control_events_open = true;
     let mut file_events: Option<ProjectReply<FileBridgeEvent>> = None;
     let exit = 'connected: loop {
+        if schedule_directory_requested && directory.agents_loaded {
+            schedule_directory_requested = false;
+            if directory.schedule_agent_tail.is_none()
+                && schedule_pages.is_empty()
+                && let Some(cursor) = directory.schedule_agent_cursor.clone()
+            {
+                let connector = checkout_connector.clone();
+                schedule_pages.spawn(async move {
+                    let mut client = manager_client(&connector, &connector.manager_id).await.ok()?;
+                    schedule_host::agent_pages(&mut client, Some(cursor)).await
+                });
+            }
+        }
         // request() consumes unrelated frames. Give each concurrent scan its own
         // socket, leaving control reads and the events socket's archive preflight alone.
         while let Some(request) = directory.prs.next_request() {
@@ -5367,7 +5388,16 @@ async fn run_connected(
                     Err(error) => break 'connected LoopExit::Disconnected(format!("import listing task failed: {error}")),
                 }
             }
-            Some(finished) = schedule_runs.join_next() => {
+            Some(finished) = schedule_pages.join_next() => {
+                if let Ok(Some(tail)) = finished {
+                    directory.schedule_agent_tail = Some(tail);
+                    directory.schedule_agents_changed = true;
+                    if !emit_schedule_agents(&mut directory, events, waker) {
+                        break 'connected LoopExit::Shutdown;
+                    }
+                }
+            }
+            Some(finished) = schedule_tasks.join_next() => {
                 match finished {
                     Ok(event) => {
                         if !emit(events, waker, event) {
@@ -5773,20 +5803,16 @@ async fn run_connected(
                 }
                 loop {
                     match commands.try_recv() {
-                        Ok(BridgeCommand::Schedule(ScheduleRequest::RunNow(id))) => {
-                            // Like checkout scans, a run needs its own socket while the agent works.
-                            let connector = checkout_connector.clone();
-                            schedule_runs.spawn(async move {
-                                let result = async {
-                                    let mut client = connector.connect().await?;
-                                    client.schedule_run_once(&id, Duration::from_secs(3600)).await?;
-                                    Ok(ScheduleReply::Changed)
-                                }.await.map_err(|error| client_error_parts(error).1);
-                                BridgeEvent::Schedule(ScheduleRequest::RunNow(id), result)
-                            });
-                        }
-                        Ok(BridgeCommand::Schedule(request)) => {
-                            queue_control_request(&control_commands, ControlCommand::Schedule(request), events, waker);
+                        Ok(BridgeCommand::Schedule(server_id, request)) => {
+                            if server_id == checkout_connector.manager_id
+                                && !matches!(request, ScheduleRequest::RunNow(_) | ScheduleRequest::Metadata(_))
+                            {
+                                schedule_directory_requested |= matches!(request, ScheduleRequest::List(_));
+                                queue_control_request(&control_commands, ControlCommand::Schedule(server_id, request), events, waker);
+                            } else {
+                                // A routed request or long-running agent must not hold the control socket.
+                                schedule_tasks.spawn(schedule_host::dispatch(checkout_connector.clone(), server_id, request));
+                            }
                         }
                         Ok(BridgeCommand::WatchFiles(reply)) => file_events = Some(reply),
                         Ok(BridgeCommand::File(request)) => {
@@ -6637,7 +6663,7 @@ fn queue_control_request(
     };
     const FULL: &str = "The daemon command queue is full";
     let event = match error.into_inner() {
-        ControlCommand::Schedule(request) => BridgeEvent::Schedule(request, Err(FULL.into())),
+        ControlCommand::Schedule(server_id, request) => BridgeEvent::Schedule(server_id, request, Err(FULL.into())),
         ControlCommand::Explorer(command)
             if !matches!(*command, BridgeCommand::ExplorerChangesUnsubscribe { .. }) =>
         {
@@ -7333,7 +7359,10 @@ async fn execute_schedule(
         ScheduleRequest::Delete(id) => {
             client.schedule_delete(id).await?;
         }
-        ScheduleRequest::RunNow(_) => unreachable!("runs use a dedicated connection"),
+        ScheduleRequest::RunNow(id) => {
+            client.schedule_run_once(id, Duration::from_secs(3600)).await?;
+        }
+        ScheduleRequest::Metadata(_) => return Ok(schedule_host::metadata(client).await),
         ScheduleRequest::AgentDirectory => unreachable!("directory updates are pushed"),
     }
     Ok(ScheduleReply::Changed)
@@ -7513,12 +7542,12 @@ async fn control_loop(
                 wake();
                 Vec::new()
             }
-            ControlCommand::Schedule(request) => {
+            ControlCommand::Schedule(server_id, request) => {
                 let result = execute_schedule(&mut client, &request)
                     .await
                     .map_err(|error| client_error_parts(error).1);
                 vec![ControlEvent::Emit(Box::new(BridgeEvent::Schedule(
-                    request, result,
+                    server_id, request, result,
                 )))]
             }
             ControlCommand::File(mut request) => {
@@ -9374,8 +9403,11 @@ fn process_session_message(
                     )
                 })
                 .collect();
+            directory.schedule_agent_tail = (!payload.page_info.has_more).then(AgentDirectory::new);
+            directory.schedule_agent_cursor = payload.page_info.next_cursor.into_option()
+                .and_then(|cursor| paseo_protocol::NonEmptyString::new(cursor).ok());
             directory.agents_loaded = true;
-            directory.agent_ids_changed = true;
+            directory.schedule_agents_changed = true;
             if !directory.ready() {
                 return true;
             }
@@ -9400,7 +9432,9 @@ fn process_session_message(
                         return true;
                     }
                     let agent_id = agent.id.clone();
-                    directory.agent_ids_changed |= !directory.agents.contains_key(&agent_id);
+                    directory.schedule_agents_changed |= directory.agents.get(&agent_id).is_none_or(|old| {
+                        old.snapshot.title != agent.title || old.snapshot.provider != agent.provider
+                    });
                     upsert_agent(directory, *agent, project.into_option());
                     if !directory.ready() {
                         return true;
@@ -9421,7 +9455,10 @@ fn process_session_message(
                     {
                         return true;
                     }
-                    directory.agent_ids_changed |= directory.agents.remove(&agent_id).is_some();
+                    directory.schedule_agents_changed |= directory.agents.remove(&agent_id).is_some();
+                    if let Some(tail) = &mut directory.schedule_agent_tail {
+                        directory.schedule_agents_changed |= tail.remove(&agent_id).is_some();
+                    }
                     directory.pending_timeline.remove(&agent_id);
                     directory.seen_stream_positions.remove(&agent_id);
                     return !directory.ready() || emit_directory(directory, events, waker);
@@ -9798,21 +9835,36 @@ fn emit_directory(
         directory.seen_stream_positions.remove(&agent_id);
         directory.pending_timeline.remove(&agent_id);
     }
-    // Workspace projection can omit an agent awaiting workspace placement.
-    if directory.agents_loaded && std::mem::take(&mut directory.agent_ids_changed) {
-        let ids = directory.agents.keys().cloned().collect();
-        if !emit(
-            events,
-            waker,
-            BridgeEvent::Schedule(
-                ScheduleRequest::AgentDirectory,
-                Ok(ScheduleReply::AgentDirectory(ids)),
-            ),
-        ) {
-            return false;
-        }
+    emit_schedule_agents(directory, events, waker)
+        && emit(events, waker, BridgeEvent::Directory { workspaces })
+}
+
+// Workspace projection can omit an agent awaiting workspace placement. A truncated bootstrap
+// cannot prove an agent is missing until the schedules screen has read the remaining pages.
+fn emit_schedule_agents(
+    directory: &mut DirectoryState,
+    events: &Sender<BridgeEvent>,
+    waker: &BridgeWaker,
+) -> bool {
+    let Some(tail) = &directory.schedule_agent_tail else {
+        return true;
+    };
+    if !std::mem::take(&mut directory.schedule_agents_changed) {
+        return true;
     }
-    emit(events, waker, BridgeEvent::Directory { workspaces })
+    let mut agents = tail.clone();
+    agents.extend(
+        directory.agents.values().map(|record| schedule_host::agent_entry(&record.snapshot)),
+    );
+    emit(
+        events,
+        waker,
+        BridgeEvent::Schedule(
+            directory.server_id.clone(),
+            ScheduleRequest::AgentDirectory,
+            Ok(ScheduleReply::AgentDirectory(agents)),
+        ),
+    )
 }
 
 fn projected_git(
@@ -11383,6 +11435,36 @@ mod directory_subscription_tests {
 
     fn workspace_ids(directory: &DirectoryState) -> Vec<&str> {
         directory.workspaces.keys().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn schedules_wait_for_all_primary_agent_pages_before_reporting_readiness() {
+        let mut directory = modern_directory();
+        directory.server_id = "primary".into();
+        process(&mut directory, serde_json::json!({
+            "type": "fetch_agents_response",
+            "payload": {
+                "requestId": AGENT_REQUEST,
+                "subscriptionId": "agent-subscription",
+                "entries": [],
+                "pageInfo": { "nextCursor": "next", "prevCursor": null, "hasMore": true },
+            }
+        }));
+        let (events, received) = std::sync::mpsc::channel();
+        let waker: BridgeWaker = Arc::new(|| {});
+        assert!(emit_schedule_agents(&mut directory, &events, &waker));
+        assert!(received.try_recv().is_err());
+        directory.schedule_agent_tail = Some(AgentDirectory::from([(
+            "agent".into(),
+            ("Review".into(), "codex".into()),
+        )]));
+        assert!(emit_schedule_agents(&mut directory, &events, &waker));
+        assert!(matches!(
+            received.try_recv(),
+            Ok(BridgeEvent::Schedule(server, ScheduleRequest::AgentDirectory,
+                Ok(ScheduleReply::AgentDirectory(agents))))
+                if server == "primary" && agents["agent"].1 == "codex"
+        ));
     }
 
     #[test]

@@ -1052,6 +1052,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "history",
             "schedules-empty",
             "schedules-list",
+            "schedules-mixed",
             "schedules-form",
             "schedules-ended",
             "schedules-details",

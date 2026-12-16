@@ -535,7 +535,10 @@ fn modal_dialogs_guard_workspace_shortcuts() {
     press(&mut rt, cmd('1'));
     assert_eq!(rt.state.page, Page::Schedules);
     rt.state.schedules_form_cancel();
-    rt.state.schedules_request_delete("s1");
+    rt.state.schedules_request_delete(&crate::schedules::ScheduleKey {
+        server_id: String::new(),
+        id: "s1".into(),
+    });
     press(&mut rt, cmd('1'));
     assert_eq!(rt.state.page, Page::Schedules);
     rt.state.schedules_cancel_delete();
