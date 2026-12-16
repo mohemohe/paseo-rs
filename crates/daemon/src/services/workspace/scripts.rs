@@ -378,7 +378,7 @@ impl WorkspaceService {
         // Serialize starts with exits in this workspace only. Recheck archival
         // after waiting for another start and before committing the plan.
         let _gate = scripts.gates.lock(id.to_owned()).await;
-        let w = self.script_workspace(id).await?;
+        let w = self.execution_workspace(id).await?;
         if let Some(source) = &w.untrusted_source {
             let noun = if source.forge == "gitlab" { "MR" } else { "PR" };
             return Err(format!(

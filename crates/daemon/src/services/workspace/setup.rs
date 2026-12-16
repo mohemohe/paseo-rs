@@ -155,17 +155,30 @@ fn initial_snapshot(workspace: &WorkspaceRecord) -> WorkspaceSetupSnapshot {
 }
 
 impl WorkspaceService {
-    // After restart only the registry retains the approval requirement.
+    pub(super) async fn execution_workspace(&self, id: &str) -> Result<WorkspaceRecord, String> {
+        let registry = self.inner.workspaces.clone();
+        let key = id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let Some(mut record) = registry
+                .get(&key)?
+                .filter(|w| w.archived_at.as_option().is_none())
+            else {
+                return Ok::<_, io::Error>(None);
+            };
+            record.untrusted_source = checkout_distrust(&registry, &record)?;
+            Ok(Some(record))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Workspace not found: {id}"))
+    }
+
     async fn blocked_fallback(&self, id: &str) -> Option<WorkspaceSetupSnapshot> {
         if self.inner.setups.state().snapshots.contains_key(id) {
             return None;
         }
-        let registry = self.inner.workspaces.clone();
-        let id = id.to_owned();
-        let record = tokio::task::spawn_blocking(move || registry.get(&id))
-            .await
-            .ok()?
-            .ok()??;
+        let record = self.execution_workspace(id).await.ok()?;
         record.untrusted_source.as_ref()?;
         Some(initial_snapshot(&record))
     }
@@ -373,14 +386,7 @@ impl WorkspaceService {
     }
 
     pub(super) async fn start_setup(&self, id: &str, explicit: bool) -> Result<(), String> {
-        let inner = self.inner.clone();
-        let key = id.to_owned();
-        let mut workspace = tokio::task::spawn_blocking(move || inner.workspaces.get(&key))
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?
-            .filter(|w| w.archived_at.as_option().is_none())
-            .ok_or_else(|| format!("Workspace not found: {id}"))?;
+        let mut workspace = self.execution_workspace(id).await?;
         if workspace.kind != WorkspaceKind::Worktree || !workspace.is_paseo_owned_worktree {
             return Err(format!("Active Paseo worktree not found: {id}"));
         }
@@ -407,11 +413,18 @@ impl WorkspaceService {
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
-            let mut state = self.inner.setups.state();
-            for key in cleared {
-                state.snapshots.remove(&key);
+            {
+                let mut state = self.inner.setups.state();
+                for key in &cleared {
+                    state.snapshots.remove(key);
+                }
             }
             workspace.untrusted_source = None;
+            // Empty setup runs have no status transition to publish.
+            let publisher = self.update_publisher();
+            for key in cleared {
+                publisher.publish_agent_status(&key).await;
+            }
         }
         let (cancel, mut stop) = watch::channel(false);
         let mut state = self.inner.setups.state();
@@ -442,6 +455,46 @@ impl WorkspaceService {
     }
 }
 
+// A directory workspace can refer to a subdirectory of the same linked checkout.
+fn checkout_distrust(
+    registry: &WorkspaceRegistry,
+    workspace: &WorkspaceRecord,
+) -> io::Result<Option<UntrustedWorkspaceSource>> {
+    if workspace.untrusted_source.is_some() {
+        return Ok(workspace.untrusted_source.clone());
+    }
+    let cwd = Path::new(&workspace.cwd).canonicalize()?;
+    let Some(root) = cwd.ancestors().find(|dir| dir.join(".git").exists()) else {
+        return Ok(None);
+    };
+    if root.join(".git").is_file() {
+        let admin = git_admin_dir(root)?;
+        if let Some(metadata) =
+            paseo_core::workspace_provisioning::read_paseo_worktree_metadata_in_git_dir(&admin)
+            && !metadata["untrustedSource"].is_null()
+        {
+            let link = std::fs::read_to_string(admin.join("gitdir"))?;
+            if admin.join(link.trim_end()).canonicalize()? != root.join(".git") {
+                return Err(io::Error::other("Worktree registration mismatch"));
+            }
+            return Ok(Some(serde_json::from_value(
+                metadata["untrustedSource"].clone(),
+            )?));
+        }
+    }
+    Ok(registry.list_active()?.into_iter().find_map(|record| {
+        if record.untrusted_source.is_some()
+            && Path::new(checkout(&record))
+                .canonicalize()
+                .is_ok_and(|path| path == root)
+        {
+            record.untrusted_source
+        } else {
+            None
+        }
+    }))
+}
+
 fn approve_checkout(
     registry: &WorkspaceRegistry,
     id: &str,
@@ -458,7 +511,7 @@ fn approve_checkout(
     let root = root.canonicalize()?;
     // Leave all registry gates intact if the durable metadata write fails.
     set_untrusted_source(&root, None)?;
-    let mut cleared = Vec::new();
+    let mut cleared = vec![id.to_owned()];
     let now = super::iso8601_utc_now();
     for record in records {
         if record.untrusted_source.is_some()
@@ -471,7 +524,9 @@ fn approve_checkout(
                 w.untrusted_source = None;
                 w.updated_at = now.clone();
             })?;
-            cleared.push(record.workspace_id);
+            if record.workspace_id != id {
+                cleared.push(record.workspace_id);
+            }
         }
     }
     Ok(cleared)

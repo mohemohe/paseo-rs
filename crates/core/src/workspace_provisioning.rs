@@ -532,7 +532,8 @@ pub fn has_paseo_worktree_metadata_in_git_dir(git_dir: &Path) -> bool {
     read_paseo_worktree_metadata_in_git_dir(git_dir).is_some()
 }
 
-fn read_paseo_worktree_metadata_in_git_dir(git_dir: &Path) -> Option<serde_json::Value> {
+/// Read a valid Paseo marker from a Git admin directory verified by the caller.
+pub fn read_paseo_worktree_metadata_in_git_dir(git_dir: &Path) -> Option<serde_json::Value> {
     let directory = git_dir.join("paseo");
     let path = directory.join("worktree.json");
     if !directory.symlink_metadata().is_ok_and(|m| m.is_dir())
@@ -2185,13 +2186,14 @@ impl WorktreeManagerSnapshot {
                 "Plugin {id} returned an already-existing worktree: {identity}"
             )));
         }
+        let invalid_checkout = || {
+            io::Error::other(format!(
+                "Plugin {id} did not create a Git worktree at: {identity}"
+            ))
+        };
         let root = git
             .git(path, &["rev-parse", "--show-toplevel"])
-            .map_err(|_| {
-                io::Error::other(format!(
-                    "Plugin {id} did not create a Git worktree at: {identity}"
-                ))
-            })?;
+            .map_err(|_| invalid_checkout())?;
         if normalize_path_for_identity(&root) != identity {
             return Err(io::Error::other(format!(
                 "Plugin {id} created a worktree whose root is not the returned path: {identity}"
@@ -2208,6 +2210,23 @@ impl WorktreeManagerSnapshot {
             return Err(io::Error::other(format!(
                 "Plugin {id} created a worktree outside the repository: {identity}"
             )));
+        }
+        // A copied .git file can report the expected root and common directory.
+        // Require a new registration linking back to this exact checkout.
+        let registrations = git.git(repo_root, &["worktree", "list", "--porcelain", "-z"])?;
+        let admin = fs::canonicalize(git.git(path, &["rev-parse", "--absolute-git-dir"])?)?;
+        let dot_git = Path::new(&identity).join(".git");
+        if !registrations
+            .split('\0')
+            .any(|field| field.strip_prefix("worktree ") == Some(identity.as_str()))
+            || admin.parent() != Some(&Path::new(&common).join("worktrees"))
+            || !dot_git.symlink_metadata()?.is_file()
+            || admin
+                .join(fs::read_to_string(admin.join("gitdir"))?.trim_end())
+                .canonicalize()?
+                != dot_git
+        {
+            return Err(invalid_checkout());
         }
         let main = Path::new(&common)
             .parent()

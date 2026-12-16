@@ -243,6 +243,35 @@ async fn manager_checkout_uses_actual_branch_and_delegates_archive() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn last_directory_workspace_delegates_archive_to_checkout_manager() {
+    let (home, repo, daemon, mut client) = setup().await;
+    let target = home.path().canonicalize().unwrap().join("external");
+    let managed = managed_create(&daemon, &mut client, repo.path(), &target, "actual").await;
+    assert!(managed["error"].is_null(), "{managed}");
+    let sibling = client
+        .request(
+            json!({"type":"workspace.create.request","source":{"kind":"directory","path":target}}),
+            "workspace.create.response",
+        )
+        .await;
+    assert!(sibling["error"].is_null(), "{sibling}");
+    assert_ne!(managed["workspace"]["id"], sibling["workspace"]["id"]);
+    for (reply, removed) in [(&managed, false), (&sibling, true)] {
+        let archived = client
+            .request(
+                json!({"type":"archive_workspace_request","workspaceId":reply["workspace"]["id"]}),
+                "archive_workspace_response",
+            )
+            .await;
+        assert_eq!(archived["removedDirectory"], removed, "{archived}");
+        let events = inspect(&mut client, "").await;
+        assert_eq!(events.get("remove").is_some(), removed, "{events}");
+    }
+    assert!(!target.exists());
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn after_failure_delegates_manager_rollback() {
     let (home, repo, daemon, mut client) = setup().await;
     let target = home.path().canonicalize().unwrap().join("external");
@@ -255,6 +284,34 @@ async fn after_failure_delegates_manager_rollback() {
     assert_eq!(events["remove"]["reason"], "rollback");
     assert_eq!(events["remove"]["force"], true);
     assert!(!target.exists());
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manager_cannot_adopt_or_roll_back_a_stale_git_pointer() {
+    let (_home, repo, daemon, mut client) = setup().await;
+    git(
+        repo.path(),
+        &["worktree", "add", "-b", "existing", "original", "main"],
+    );
+    let linked = repo.path().join("linked");
+    fs::create_dir(&linked).unwrap();
+    fs::copy(repo.path().join("original/.git"), linked.join(".git")).unwrap();
+    fs::write(linked.join("keep"), "local work").unwrap();
+    let reply = create(&mut client, repo.path(), "reuse").await;
+    assert!(
+        reply["error"]
+            .as_str()
+            .unwrap()
+            .contains("did not create a Git worktree at"),
+        "{reply}"
+    );
+    assert_eq!(
+        fs::read_to_string(linked.join("keep")).unwrap(),
+        "local work"
+    );
+    let events = inspect(&mut client, "").await;
+    assert!(events.get("after").is_none() && events.get("remove").is_none());
     daemon.shutdown().await.unwrap();
 }
 

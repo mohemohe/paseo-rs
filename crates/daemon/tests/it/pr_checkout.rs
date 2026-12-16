@@ -255,6 +255,87 @@ async fn legacy_number_implies_checkout() {
 }
 
 #[tokio::test]
+async fn directory_workspaces_share_the_fork_script_block() {
+    let mut f = Fixture::new(true).await;
+    let fork = f.create(json!({"checkoutSource":source()})).await;
+    f.check_fork(&fork, "dev/feature").await;
+    let root = Path::new(fork["workspace"]["workspaceDirectory"].as_str().unwrap());
+    let nested = root.join("nested");
+    fs::create_dir(&nested).unwrap();
+    fs::copy(root.join("paseo.json"), nested.join("paseo.json")).unwrap();
+    for path in [root, nested.as_path()] {
+        let directory = f.client.request(
+            json!({"type":"workspace.create.request","source":{"kind":"directory","path":path}}),
+            "workspace.create.response",
+        ).await;
+        let id = &directory["workspace"]["id"];
+        assert!(id.is_string(), "{directory}");
+        assert_ne!(*id, fork["workspace"]["id"]);
+        let script = f.client.request(
+            json!({"type":"workspace.script.start.request","workspaceId":id,"scriptName":"check"}),
+            "workspace.script.start.response",
+        ).await;
+        assert_eq!(script["error"], fork["setupSkippedReason"], "{script}");
+        assert!(!path.join("script-marker").exists());
+    }
+    f.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn approval_without_setup_commands_clears_the_subscribed_descriptor() {
+    let mut f = Fixture::new(true).await;
+    let fork = f.create(json!({"checkoutSource":source()})).await;
+    f.check_fork(&fork, "dev/feature").await;
+    let id = &fork["workspace"]["id"];
+    let root = Path::new(fork["workspace"]["workspaceDirectory"].as_str().unwrap());
+    fs::write(root.join("paseo.json"), "{}").unwrap();
+
+    // Connect after creation so only updates from approval can satisfy the assertion.
+    let mut observer = setup_client(&f.daemon, false).await;
+    let list = observer
+        .request(
+            json!({"type":"fetch_workspaces_request","subscribe":{}}),
+            "fetch_workspaces_response",
+        )
+        .await;
+    let before = list["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["id"] == *id)
+        .unwrap();
+    assert_eq!(before["setupStatus"], "blocked", "{before}");
+    observer
+        .request(
+            json!({"type":"session.events.set_subscription.request","events":["workspace_setup_progress"]}),
+            "session.events.set_subscription.response",
+        )
+        .await;
+    let run = f
+        .client
+        .request(
+            json!({"type":"workspace.setup.run.request","workspaceId":id}),
+            "workspace.setup.run.response",
+        )
+        .await;
+    assert_eq!(run["started"], true, "{run}");
+    let event = observer.event("workspace_update").await;
+    assert_eq!(event["workspace"]["id"], *id, "{event}");
+    assert!(event["workspace"]["setupStatus"].is_null(), "{event}");
+    loop {
+        let progress = observer.event("workspace_setup_progress").await;
+        if progress["status"] != "running" {
+            assert_eq!(progress["status"], "completed", "{progress}");
+            break;
+        }
+    }
+    let snapshot = setup_status(&mut f.client, id).await;
+    assert_eq!(snapshot["status"], "completed", "{snapshot}");
+    assert_eq!(snapshot["detail"]["commands"], json!([]));
+    f.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn fork_checkout_blocks_automation_until_approved_after_restart() {
     let mut f = Fixture::new(true).await;
     let reply = f.create(json!({"checkoutSource":source()})).await;

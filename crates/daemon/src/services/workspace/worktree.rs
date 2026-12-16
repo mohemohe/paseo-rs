@@ -556,6 +556,15 @@ fn rollback_checkout(
     {
         return Ok(());
     }
+    if manager.is_some() {
+        // A manager may have changed the registration during its remove hook.
+        // Never fall back to recursive deletion if Git refuses the path.
+        return git_stdout(
+            repo,
+            &["worktree", "remove", "--force", &root.to_string_lossy()],
+        )
+        .map(|_| ());
+    }
     remove_worktree(repo, root);
     Ok(())
 }
