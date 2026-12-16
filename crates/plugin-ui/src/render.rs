@@ -172,8 +172,24 @@ fn neutralize_element(
                     .to_boolean(),
             ),
         );
-        if let Some(icon) = crate::host::parse_icon(&props_object, context)? {
-            props.insert("icon".into(), serde_json::json!(icon));
+        match crate::host::parse_icon(&props_object, context) {
+            Ok(Some(icon)) => {
+                props.insert("icon".into(), serde_json::json!(icon));
+            }
+            Ok(None) => {}
+            Err(_) => {
+                let mut state = handle.0.borrow_mut();
+                if !state.warned_invalid_sidebar_icon {
+                    state.warned_invalid_sidebar_icon = true;
+                    emit_event(
+                        &state.shared,
+                        PluginUiEvent::Console {
+                            stream: ConsoleStream::Stderr,
+                            message: "SidebarRow omitted an unsupported icon".into(),
+                        },
+                    );
+                }
+            }
         }
     }
     if component == HostComponentKind::ProviderIcon {

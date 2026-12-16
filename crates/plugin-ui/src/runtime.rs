@@ -1652,16 +1652,6 @@ fn create_panel_props(
             .property(js_string!("layout"), layout, Attribute::all())
             .build());
     }
-    let navigation = input.browser_available.then(|| {
-        let mut navigation = ObjectInitializer::new(context);
-        navigation.function(
-            NativeFunction::from_copy_closure(navigation_open_browser),
-            js_string!("openBrowser"),
-            1,
-        );
-        navigation.build()
-    });
-
     use crate::host::RegistrationKind;
     if let Some(RegistrationKind::Screen | RegistrationKind::SidebarHeaderItem) = kind {
         let sidebar = kind == Some(RegistrationKind::SidebarHeaderItem);
@@ -1691,12 +1681,20 @@ fn create_panel_props(
                 );
         } else {
             props.property(js_string!("params"), route, Attribute::all());
-            if let Some(nav) = navigation {
-                props.property(js_string!("navigation"), nav, Attribute::all());
-            }
         }
         return Ok(props.build());
     }
+    // Screen navigation also requires openAgent and openWorkspace.
+    let navigation = input.browser_available.then(|| {
+        let mut navigation = ObjectInitializer::new(context);
+        navigation.function(
+            NativeFunction::from_copy_closure(navigation_open_browser),
+            js_string!("openBrowser"),
+            1,
+        );
+        navigation.build()
+    });
+
     let params = JsObject::with_object_proto(context.intrinsics());
     let agent_id = input.agent_id.as_deref().map(JsString::from);
     if let Some(id) = &agent_id {

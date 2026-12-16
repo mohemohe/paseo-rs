@@ -205,6 +205,7 @@ pub(crate) struct PluginClientHostState {
     pub runtime_generation: u64,
     pub cleanup: Option<JsFunction>,
     pub cleanup_invoked: bool,
+    pub warned_invalid_sidebar_icon: bool,
     pub warned_invalid_provider_icon: bool,
     pub registrations: BTreeMap<u64, Registration>,
     pub timeline_renderers: BTreeMap<String, TimelineRenderer>,
@@ -242,6 +243,7 @@ impl PluginClientHostState {
             runtime_generation: NEXT_RUNTIME_GENERATION.fetch_add(1, Ordering::Relaxed),
             cleanup: None,
             cleanup_invoked: false,
+            warned_invalid_sidebar_icon: false,
             warned_invalid_provider_icon: false,
             registrations: BTreeMap::new(),
             timeline_renderers: BTreeMap::new(),
@@ -1624,15 +1626,42 @@ pub(crate) fn install_window(context: &mut Context) -> JsResult<()> {
     context.register_global_property(js_string!("window"), window, Attribute::all())
 }
 
+fn is_external_http_url(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.contains('\\') {
+        return false;
+    }
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if host_port.starts_with('[') {
+        return host_port.parse::<std::net::SocketAddrV6>().is_ok()
+            || host_port
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .is_some_and(|s| s.parse::<std::net::Ipv6Addr>().is_ok());
+    }
+    let host = match host_port.split_once(':') {
+        Some((host, port)) if port.parse::<u16>().is_ok() && !port.starts_with('+') => host,
+        Some(_) => return false,
+        None => host_port,
+    };
+    !host.is_empty() && !host.contains(['[', ']', '<', '>', '^', '|'])
+}
+
 fn open_external_url(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let url = args
         .first()
         .and_then(JsValue::as_string)
-        .map(|s| s.to_std_string_escaped().trim().to_owned())
+        .map(|s| s.to_std_string_escaped())
         .unwrap_or_default();
-    if url.split_once("://").is_some_and(|(scheme, _)| {
-        scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")
-    }) {
+    if is_external_http_url(&url) {
         let handle = HostStateHandle::get(context)?;
         emit_event(
             &handle.0.borrow().shared,

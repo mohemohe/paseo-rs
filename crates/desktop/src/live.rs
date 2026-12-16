@@ -729,6 +729,11 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 }
                 composer::catalog_update(state, &server_id, *payload)
             }
+            BridgeEvent::ProviderIconsHydrated {
+                server_id, icons, ..
+            } => {
+                state.plugin_icons.replace_snapshot(&server_id, icons);
+            }
             BridgeEvent::ProvidersNotModified { generation, hash } => {
                 composer::catalog_not_modified(state, generation, hash)
             }

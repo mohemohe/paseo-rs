@@ -783,17 +783,39 @@ async fn fetch_snapshot(
     }
 }
 
+// Persisted catalogs omit SVGs. Only the matching in-memory snapshot can
+// satisfy a hash-only response.
+fn provider_condition<'a>(cached: Option<&'a str>, icons: Option<&str>) -> Option<&'a str> {
+    cached.filter(|hash| Some(*hash) == icons)
+}
+
+pub(crate) fn provider_hydration(
+    cached: Option<&str>,
+    received: Option<&str>,
+    server: &str,
+    icons: &mut std::collections::HashMap<String, String>,
+) -> Option<BridgeEvent> {
+    let hash = cached.filter(|hash| Some(*hash) == received)?;
+    Some(BridgeEvent::ProviderIconsHydrated {
+        server_id: server.to_owned(),
+        hash: hash.to_owned(),
+        icons: std::mem::take(icons),
+    })
+}
+
 pub(crate) async fn fetch_providers(
     client: &mut DaemonClient,
     cwd: Option<String>,
     generation: u64,
-    if_none_match: Option<String>,
+    cached_hash: Option<String>,
+    icon_hash: Option<&str>,
 ) -> BridgeEvent {
+    let if_none_match = provider_condition(cached_hash.as_deref(), icon_hash);
     let failed = |message| BridgeEvent::ProvidersFailed {
         generation,
         message,
     };
-    let snapshot = match fetch_snapshot(client, cwd.as_deref(), if_none_match.as_deref()).await {
+    let snapshot = match fetch_snapshot(client, cwd.as_deref(), if_none_match).await {
         Ok(snapshot) => snapshot,
         Err(error) => return failed(error),
     };
@@ -804,7 +826,7 @@ pub(crate) async fn fetch_providers(
     }
     if snapshot.not_modified == Some(true) {
         return match snapshot.snapshot_hash {
-            Some(hash) if Some(&hash) == if_none_match.as_ref() => {
+            Some(hash) if Some(hash.as_str()) == if_none_match => {
                 BridgeEvent::ProvidersNotModified { generation, hash }
             }
             _ => failed("provider snapshot hash mismatch".into()),
@@ -814,7 +836,15 @@ pub(crate) async fn fetch_providers(
         Ok(entries) => entries,
         Err(error) => return failed(error),
     };
-    let icons = crate::plugin_icons::snapshot_icons(&entries);
+    let mut icons = crate::plugin_icons::snapshot_icons(&entries);
+    if let Some(reply) = provider_hydration(
+        cached_hash.as_deref(),
+        snapshot.snapshot_hash.as_deref(),
+        client.server_info().server_id.as_str(),
+        &mut icons,
+    ) {
+        return reply;
+    }
     let (claude_disabled, entries) = match enabled_entries(entries) {
         Ok(result) => result,
         Err(error) => return failed(error),
@@ -1239,6 +1269,14 @@ mod tests {
     use super::*;
     use crate::composer::{ForkProject, NewWorkspaceForm, WorkspaceIsolation};
     use serde_json::json;
+
+    #[test]
+    fn provider_condition_requires_matching_icons() {
+        assert_eq!(provider_condition(Some("a"), Some("a")), Some("a"));
+        assert_eq!(provider_condition(Some("a"), None), None);
+        assert_eq!(provider_condition(Some("a"), Some("b")), None);
+        assert_eq!(provider_condition(None, Some("a")), None);
+    }
 
     fn draft_request(provider: &str) -> NewAgentRequest {
         NewAgentRequest {

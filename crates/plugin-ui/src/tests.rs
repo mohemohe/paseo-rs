@@ -3407,6 +3407,88 @@ fn plugin_init_scaffold_client_registers_both_greeting_contributions() {
 }
 
 #[test]
+fn plugin_sidebar_omits_component_icon_but_preserves_action() {
+    let runtime = start_synthetic(
+        r#"
+        import {createElement} from "react";
+        import {SidebarRow} from "@getpaseo/plugin/client/ui";
+        export default client => {
+            client.addScreen({id:"home", title:"Home", Component(){return null}});
+            return client.addSidebarHeaderItem({id:"link", title:"Default", Component(props){
+                if ("navigation" in props) throw Error("incomplete navigation");
+                return createElement(SidebarRow, {
+                    icon: () => null, label:"Home", active:true,
+                    onPress: () => props.openScreen({screenId:"home"})
+                });
+            }});
+        }"#,
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let tree = runtime.render_sidebar_header_item("link", input()).unwrap();
+        let NeutralNode::Element {
+            component: HostComponentKind::SidebarRow,
+            props,
+            events,
+            ..
+        } = &tree.root
+        else {
+            panic!("{tree:?}");
+        };
+        assert_eq!(props["label"], "Home");
+        assert_eq!(props["active"], true);
+        assert!(!props.contains_key("icon"));
+        runtime
+            .dispatch_ui_event(tree.revision, events["onPress"])
+            .unwrap();
+    }
+    let events = runtime.drain_events();
+    assert!(events.iter().any(|event| matches!(
+        event, PluginUiEvent::OpenScreenRequested { screen_id, .. } if screen_id == "home"
+    )));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(
+                event, PluginUiEvent::Console { message, .. } if message.contains("SidebarRow")
+            ))
+            .count(),
+        1
+    );
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn plugin_external_urls_require_http_scheme_and_host() {
+    let runtime = start_synthetic(
+        r#"
+        import {Linking} from "react-native";
+        export default client => client.addScreen({id:"links", title:"Links", Component(){
+            for (const open of [Linking.openURL, window.open]) {
+                for (const url of ["https://", "https:///path", "https://?q", "http://#x",
+                    "https://:80", "http://user@", "https://bad host", "http://bad\nhost",
+                    "javascript:alert(1)", "https://paseo.sh"]) open(url);
+            }
+            return null;
+        }})"#,
+    )
+    .unwrap();
+    runtime
+        .render_screen("links", BTreeMap::new(), input())
+        .unwrap();
+    let urls: Vec<_> = runtime
+        .drain_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            PluginUiEvent::OpenExternalUrlRequested { url } => Some(url),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(urls, ["https://paseo.sh", "https://paseo.sh"]);
+    runtime.shutdown().unwrap();
+}
+
+#[test]
 fn plugin_sidebar_multiple_rows_and_cleanup() {
     let runtime=start_synthetic(r#"
         import {createElement} from "react";
@@ -3464,7 +3546,9 @@ fn plugin_screen_params_navigation_and_titles() {
         import { Linking, Platform } from "react-native";
         export default client => client.addScreen({
             id:"details",title: p=>{if(!p.name)throw Error(); return p.name;},
-            Component({params,openScreen}){
+            Component(props){
+                if ("navigation" in props) throw Error("incomplete navigation");
+                const {params,openScreen}=props;
                 const [first]=useState(params.name);
                 for(const bad of [{screenId:"missing"},{screenId:"details",params:{n:3}},{screenId:"details",params:null},{screenId:"details",params:[]}]){
                     try {openScreen(bad)} catch(e) {if(bad.screenId==="missing" && e.message!=="Plugin screen is unavailable: missing") throw e; continue;}

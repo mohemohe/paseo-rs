@@ -2059,6 +2059,11 @@ pub enum BridgeEvent {
         catalogs: Vec<ProviderCatalog>,
         claude_disabled: bool,
     },
+    ProviderIconsHydrated {
+        server_id: String,
+        hash: String,
+        icons: HashMap<String, String>,
+    },
     ProvidersNotModified {
         generation: u64,
         hash: String,
@@ -2399,6 +2404,7 @@ impl TimelineRead {
 }
 
 struct DirectoryState {
+    provider_icon_hash: Option<String>,
     prs: crate::bridge_sidebar::SidebarPrs,
     checkouts: BTreeMap<String, CheckoutFacts>,
     workspaces: BTreeMap<String, WorkspaceDescriptor>,
@@ -2446,6 +2452,7 @@ impl DirectoryState {
         agent_subscription: DirectorySubscription,
     ) -> Self {
         Self {
+            provider_icon_hash: None,
             prs: Default::default(),
             checkouts: BTreeMap::new(),
             workspaces: BTreeMap::new(),
@@ -3458,7 +3465,8 @@ pub(crate) enum ControlCommand {
     },
     FetchProviders {
         generation: u64,
-        if_none_match: Option<String>,
+        cached_hash: Option<String>,
+        icon_hash: Option<String>,
         cwd: Option<String>,
     },
     FetchDraftControls(DraftControlsQuery),
@@ -3797,6 +3805,7 @@ fn event_stream_error(
 
 #[derive(Default)]
 struct ReconnectState {
+    provider_icon_hashes: HashMap<String, String>,
     role: crate::live::WindowRole,
     daemon: DaemonLifecycle,
     host_id: String,
@@ -4902,6 +4911,7 @@ async fn run_connected(
         }
     }
 
+    directory.provider_icon_hash = cache.provider_icon_hashes.remove(&directory.server_id);
     let mut command_tick = time::interval(UI_COMMAND_POLL);
     command_tick.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     // Wait for capacity without blocking delivery of control replies or directory updates.
@@ -5583,6 +5593,11 @@ async fn run_connected(
                         }
                     }
                     Some(ControlEvent::Emit(event)) => {
+                        match &*event {
+                            BridgeEvent::ProvidersLoaded { hash, .. } => directory.provider_icon_hash.clone_from(hash),
+                            BridgeEvent::ProviderIconsHydrated { hash, .. } => directory.provider_icon_hash = Some(hash.clone()),
+                            _ => {}
+                        }
                         if !emit(events, waker, *event) {
                             break 'connected LoopExit::Shutdown;
                         }
@@ -5948,7 +5963,7 @@ async fn run_connected(
                         Ok(BridgeCommand::FetchProviders { cwd, generation, if_none_match }) => {
                             queue_control_request(
                                 &control_commands,
-                                ControlCommand::FetchProviders { cwd, generation, if_none_match },
+                                ControlCommand::FetchProviders { cwd, generation, cached_hash: if_none_match, icon_hash: directory.provider_icon_hash.clone() },
                                 events,
                                 waker,
                             );
@@ -6390,6 +6405,11 @@ async fn run_connected(
     if let Some(search) = file_search {
         search.reply.send(Err("ホストとの接続が切れました".into()));
         waker();
+    }
+    if let Some(hash) = directory.provider_icon_hash.take() {
+        cache
+            .provider_icon_hashes
+            .insert(directory.server_id.clone(), hash);
     }
     directory.save_projects(&mut cache.projects);
     if let Some(labels) = sidebar.labels {
@@ -7201,6 +7221,21 @@ async fn execute_schedule(
     Ok(ScheduleReply::Changed)
 }
 
+fn provider_events(reply: BridgeEvent, generation: u64) -> Vec<ControlEvent> {
+    if let BridgeEvent::ProviderIconsHydrated { hash, .. } = &reply {
+        let unchanged = BridgeEvent::ProvidersNotModified {
+            generation,
+            hash: hash.clone(),
+        };
+        vec![
+            ControlEvent::Emit(Box::new(reply)),
+            ControlEvent::Emit(Box::new(unchanged)),
+        ]
+    } else {
+        vec![ControlEvent::Emit(Box::new(reply))]
+    }
+}
+
 async fn control_loop(
     mut client: DaemonClient,
     connector: ComposerConnector,
@@ -7211,9 +7246,6 @@ async fn control_loop(
     // Local ids exist before the subscribe round trip so a tab can close while
     // opening. Only the ids returned by this socket's daemon go on the wire.
     let mut file_subscriptions = HashMap::<String, String>::new();
-    // The persisted composer catalogue omits SVGs. Hydrate the in-memory
-    // provider icons once per connection before accepting hash-only replies.
-    let mut have_provider_icons = false;
     loop {
         let command = tokio::select! {
             command = commands.recv() => {
@@ -7414,13 +7446,18 @@ async fn control_loop(
             ControlCommand::FetchProviders {
                 cwd,
                 generation,
-                if_none_match,
+                cached_hash,
+                icon_hash,
             } => {
-                let condition = if have_provider_icons { if_none_match } else { None };
-                let reply =
-                    bridge_composer::fetch_providers(&mut client, cwd, generation, condition).await;
-                have_provider_icons |= matches!(reply, BridgeEvent::ProvidersLoaded { .. });
-                vec![ControlEvent::Emit(Box::new(reply))]
+                let reply = bridge_composer::fetch_providers(
+                    &mut client,
+                    cwd,
+                    generation,
+                    cached_hash,
+                    icon_hash.as_deref(),
+                )
+                .await;
+                provider_events(reply, generation)
             }
             ControlCommand::FetchDraftControls(query) => vec![ControlEvent::Emit(Box::new(
                 bridge_composer::fetch_draft_controls(&mut client, query).await,
@@ -9115,15 +9152,22 @@ fn process_session_message(
             !directory.ready() || emit_directory(directory, events, waker)
         }
         SessionOutboundMessage::ProvidersSnapshotUpdate { payload } => {
-            !live.routes_event(payload.subscription_id.as_ref())
-                || emit(
-                    events,
-                    waker,
-                    BridgeEvent::ProvidersUpdated {
-                        server_id: directory.server_id.clone(),
-                        payload,
-                    },
-                )
+            if !live.routes_event(payload.subscription_id.as_ref()) {
+                return true;
+            }
+            if payload.compact_snapshot.is_some() || !payload.entries.is_empty() {
+                directory
+                    .provider_icon_hash
+                    .clone_from(&payload.snapshot_hash);
+            }
+            emit(
+                events,
+                waker,
+                BridgeEvent::ProvidersUpdated {
+                    server_id: directory.server_id.clone(),
+                    payload,
+                },
+            )
         }
         SessionOutboundMessage::ActivityLog { payload } => {
             !live.routes_event(payload.subscription_id.as_ref())
@@ -11847,6 +11891,24 @@ mod sidebar_projection_tests {
     use super::*;
     use crate::sidebar_model::{CheckSummary, DiffStat, PrState, StatusBucket};
     use crate::state::WorkspaceKind;
+
+    #[test]
+    fn provider_hydration_updates_icons_without_reinstalling_catalog() {
+        let reply = bridge_composer::provider_hydration(
+            Some("cached"),
+            Some("cached"),
+            "host",
+            &mut HashMap::from([("provider".into(), "svg".into())]),
+        )
+        .unwrap();
+        let events = provider_events(reply, 7);
+        assert!(matches!(events.as_slice(),
+            [ControlEvent::Emit(icons), ControlEvent::Emit(unchanged)]
+            if matches!(icons.as_ref(), BridgeEvent::ProviderIconsHydrated { server_id, icons, .. }
+                if server_id == "host" && icons["provider"] == "svg")
+            && matches!(unchanged.as_ref(), BridgeEvent::ProvidersNotModified { generation: 7, hash } if hash == "cached")
+        ));
+    }
 
     #[test]
     fn diagnostics_correlates_the_ping_and_report_independently() {
