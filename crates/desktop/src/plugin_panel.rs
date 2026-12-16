@@ -265,7 +265,9 @@ impl PluginRowInput {
             host_id: key.server.clone(),
             host_label: self.host_label.clone(),
             theme: self.theme.panel_theme(),
-            layout: Default::default(),
+            layout: paseo_plugin_ui::PanelLayout {
+                compact: self.compact,
+            },
             platform: "web".into(),
         }
     }
@@ -2010,6 +2012,7 @@ mod tests {
             item: "item".into(),
         };
         let input = PluginRowInput {
+            compact: false,
             item: Arc::new(crate::timeline::PluginItem {
                 id: key.item.clone(),
                 plugin_id: key.plugin.clone(),
@@ -2295,8 +2298,8 @@ mod tests {
                 return client.addTimelineRenderer({
                     kind: "build", version: 1,
                     schema: {safeParse(data) { return {success: data !== "invalid", data}; }},
-                    Component({agentId, item, theme}) {
-                        return createElement("Text", null, agentId + ":" + item.data + theme.colors.surface0);
+                    Component({agentId, item, theme, layout}) {
+                        return createElement("Text", null, agentId + ":" + item.data + theme.colors.surface0 + ":" + layout.compact);
                     }
                 });
             }"#,
@@ -2310,8 +2313,9 @@ mod tests {
             plugin: ID.into(),
             item: "item".into(),
         };
-        let mut render = |kind: &str, data: &str, dark: bool| {
+        let mut render = |kind: &str, data: &str, dark: bool, width: f32| {
             let input = PluginRowInput {
+                compact: crate::view::is_compact(width),
                 item: Arc::new(crate::timeline::PluginItem {
                     id: key.item.clone(),
                     plugin_id: key.plugin.clone(),
@@ -2337,17 +2341,22 @@ mod tests {
                 .get(&key)
                 .and_then(|row| row.tree.clone())
         };
-        for (value, dark) in [("started", true), ("done", true), ("done", false)] {
-            let tree = render("build", value, dark).unwrap();
+        for (value, dark, width, compact) in [
+            ("started", true, 599.0, true),
+            ("done", true, 599.0, true),
+            ("done", false, 599.0, true),
+            ("done", false, 600.0, false),
+        ] {
+            let tree = render("build", value, dark, width).unwrap();
             let color = crate::theme::theme(dark).surface0.hex();
             assert!(
                 serde_json::to_string(&tree.root)
                     .unwrap()
-                    .contains(&format!("alice:{value}{color}"))
+                    .contains(&format!("alice:{value}{color}:{compact}"))
             );
         }
-        assert!(render("build", "invalid", false).is_none());
-        assert!(render("missing", "done", true).is_none());
+        assert!(render("build", "invalid", false, 600.0).is_none());
+        assert!(render("missing", "done", true, 600.0).is_none());
         state.shutdown_all_runtimes();
     }
 

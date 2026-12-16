@@ -1048,6 +1048,7 @@ pub struct PluginRowKey {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginRowInput {
+    pub compact: bool,
     pub item: std::sync::Arc<crate::timeline::PluginItem>,
     pub timestamp_ms: i64,
     pub theme: crate::theme::PluginTheme,

@@ -59,6 +59,7 @@ impl TimelineLayout {
 
 #[derive(Clone, Copy)]
 struct SessionPane<'a> {
+    compact: bool,
     id: Option<u64>,
     focused: bool,
     agent_id: &'a str,
@@ -87,6 +88,7 @@ pub(super) fn session_content(
     let viewport_rect = rune::Live::new([0.0; 4]);
     let before = state.plugin_rows.borrow().len();
     let session = SessionPane {
+        compact: super::is_compact(chrome.window_width),
         agent_id: child.map_or(&agent.id, |child| &child.id),
         cwd: &agent.config.cwd,
         viewport: &viewport_rect,
@@ -731,8 +733,13 @@ fn completion_label_includes_calendar_context() {
     assert!(calendar_label(at, at + 8 * 86_400_000).contains('年'));
 }
 
+struct PeerSender<'a> {
+    label: String,
+    target: Option<(&'a str, &'a AgentSession)>,
+}
+
 /// The desktop has one connected host. Never match a remote sender to a local namesake.
-fn peer_sender(state: &State, entry: &TimelineEntry) -> Option<String> {
+fn peer_sender<'a>(state: &'a State, entry: &TimelineEntry) -> Option<PeerSender<'a>> {
     let sender = entry.sender.as_ref()?;
     let local = sender.server_id.as_ref().is_none_or(|id| {
         state
@@ -740,24 +747,30 @@ fn peer_sender(state: &State, entry: &TimelineEntry) -> Option<String> {
             .as_ref()
             .is_some_and(|info| info.server_id == *id)
     });
-    let live = local
+    let target = local
         .then(|| {
-            state
-                .workspaces
-                .iter()
-                .flat_map(|workspace| &workspace.agents)
-                .find(|agent| agent.id == sender.id.as_str() && !agent.title_is_placeholder)
-                .map(|agent| agent.title.as_str())
+            state.workspaces.iter().find_map(|workspace| {
+                workspace
+                    .agents
+                    .iter()
+                    .find(|agent| agent.id == sender.id.as_str())
+                    .map(|agent| (workspace.id.as_str(), agent))
+            })
         })
         .flatten();
-    let name = live
+    let name = target
+        .filter(|(_, agent)| !agent.title_is_placeholder)
+        .map(|(_, agent)| agent.title.as_str())
         .filter(|name| !name.trim().is_empty())
         .or(sender
             .title
             .as_deref()
             .filter(|name| !name.trim().is_empty()))
         .unwrap_or(sender.id.as_str());
-    Some(trf(state.settings.lang(), "{0} から送信", &[name]))
+    Some(PeerSender {
+        label: trf(state.settings.lang(), "{0} から送信", &[name]),
+        target: target.filter(|(_, agent)| !state.pending_archives.contains_key(&agent.id)),
+    })
 }
 
 /// Upstream `UserMessage`: the prompt's images and text in its bubble, over a trailing row that
@@ -822,21 +835,40 @@ fn user_message(
         .role("article")
         .label(format!(
             "{}: {}",
-            sender.as_deref().unwrap_or("You"),
+            sender.as_ref().map_or("You", |peer| peer.label.as_str()),
             entry.body
         ))
         .w_full()
         .hover_group();
     if let Some(sender) = sender {
-        message.push_child(
-            row().w_full().justify_end().mb(4.0).child(
-                text(sender)
-                    .shrink()
-                    .truncate()
-                    .font(type_scale::meta())
-                    .color(t.foreground_muted),
-            ),
-        );
+        let label = text(sender.label.clone())
+            .shrink()
+            .truncate()
+            .font(type_scale::meta())
+            .color(t.foreground_muted);
+        let control = if let Some((workspace, agent)) = sender.target {
+            let workspace = workspace.to_owned();
+            let id = agent.id.clone();
+            row()
+                .key(format!("{body_key}-sender"))
+                .role("button")
+                .label(sender.label)
+                .focusable(true)
+                .shrink()
+                .center_y()
+                .gap(4.0)
+                .child(
+                    icon(super::workspace::provider_icon(&agent.provider), 16.0)
+                        .color(t.foreground_muted),
+                )
+                .child(label)
+                .on_press(move |state: &mut State| {
+                    crate::state::select_agent(state, &workspace, &id)
+                })
+        } else {
+            label
+        };
+        message.push_child(row().w_full().justify_end().mb(4.0).child(control));
     }
     message
         .child(user_bubble(
@@ -1748,6 +1780,7 @@ fn plugin_row(state: &State, session: SessionPane<'_>, entry: &TimelineEntry, t:
         item: item.id.clone(),
     };
     let input = crate::state::PluginRowInput {
+        compact: session.compact,
         item: item.clone(),
         timestamp_ms: entry
             .timestamp
@@ -2176,11 +2209,34 @@ mod tests {
     }
 
     #[test]
+    fn peer_sender_opens_known_agent_only() {
+        let mut state = State::default();
+        let messages = ["agent-review", "unknown"].map(|id| TimelineEntry {
+            id: id.into(),
+            kind: TimelineKind::User,
+            body: "Hello".into(),
+            sender: Some(serde_json::from_value(serde_json::json!({"id": id})).unwrap()),
+            ..Default::default()
+        });
+        let keys = messages
+            .each_ref()
+            .map(|entry| format!("{}-sender", prompt_preview::content_key(entry)));
+        state.agent_by_id_mut("agent-claude").unwrap().timeline = messages.into();
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find(&keys[1]).is_none());
+        assert!(rt.find("timeline-entry-unknown").is_some());
+        assert!(rt.find(&keys[0]).is_some());
+        rt.click(&keys[0]);
+        assert_eq!(rt.state.selected_agent, "agent-review");
+    }
+
+    #[test]
     fn peer_sender_prefers_same_host_live_title_then_supplied_title_then_id() {
         let mut state = State::default();
         state.server_info.get_or_insert_default().server_id = "here".into();
         let mut entry = TimelineEntry::default();
-        assert_eq!(peer_sender(&state, &entry), None);
+        assert!(peer_sender(&state, &entry).is_none());
         entry.sender = Some(
             serde_json::from_value(serde_json::json!({
                 "id": "agent-review", "title": "Original"
@@ -2189,12 +2245,16 @@ mod tests {
         );
         state.agent_by_id_mut("agent-review").unwrap().title = "Renamed".into();
         assert_eq!(
-            peer_sender(&state, &entry).as_deref(),
+            peer_sender(&state, &entry)
+                .map(|peer| peer.label)
+                .as_deref(),
             Some("Renamed から送信")
         );
         entry.sender.as_mut().unwrap().server_id = Some("here".into());
         assert_eq!(
-            peer_sender(&state, &entry).as_deref(),
+            peer_sender(&state, &entry)
+                .map(|peer| peer.label)
+                .as_deref(),
             Some("Renamed から送信")
         );
         state
@@ -2202,7 +2262,9 @@ mod tests {
             .unwrap()
             .title_is_placeholder = true;
         assert_eq!(
-            peer_sender(&state, &entry).as_deref(),
+            peer_sender(&state, &entry)
+                .map(|peer| peer.label)
+                .as_deref(),
             Some("Original から送信")
         );
         state
@@ -2211,12 +2273,16 @@ mod tests {
             .title_is_placeholder = false;
         entry.sender.as_mut().unwrap().server_id = Some("elsewhere".into());
         assert_eq!(
-            peer_sender(&state, &entry).as_deref(),
+            peer_sender(&state, &entry)
+                .map(|peer| peer.label)
+                .as_deref(),
             Some("Original から送信")
         );
         entry.sender.as_mut().unwrap().title = None;
         assert_eq!(
-            peer_sender(&state, &entry).as_deref(),
+            peer_sender(&state, &entry)
+                .map(|peer| peer.label)
+                .as_deref(),
             Some("agent-review から送信")
         );
     }

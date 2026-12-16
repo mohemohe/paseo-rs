@@ -66,6 +66,10 @@ fn apply_mono_font(state: &mut State, tx: &mut Tx) {
     state.applied_mono = Some(family.clone());
 }
 
+pub(crate) fn is_compact(width: f32) -> bool {
+    width < 600.0
+}
+
 /// Renders the complete desktop shell.
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     state.plugin_rows.borrow_mut().clear();
@@ -140,7 +144,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         && let Some(width) = cx.layout_with("composer-box", |rect| rect[2].round())
     {
         let compact = cx
-            .layout_with("paseo-root", |rect| rect[2] < 600.0)
+            .layout_with("paseo-root", |rect| is_compact(rect[2]))
             .unwrap_or(false);
         layer.push(composer::autocomplete(
             state.settings.lang(),
