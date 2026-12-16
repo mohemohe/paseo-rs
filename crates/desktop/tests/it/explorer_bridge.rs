@@ -200,6 +200,43 @@ async fn explorer_round_trip() {
     );
     assert!(listing(7).is_empty());
     assert!(!checkout.path().join("two").exists());
+    // A queued delete must follow the copy, but a listing can pass both.
+    {
+        let tree = tempfile::tempdir().unwrap();
+        let source = tree.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        for i in 0..2048 {
+            std::fs::write(source.join(i.to_string()), b"data").unwrap();
+        }
+        let cwd = tree.path().to_string_lossy().into_owned();
+        bridge.commands.send(Command::ExplorerDuplicate {
+            workspace: "test".into(),
+            cwd: cwd.clone(),
+            path: "source".into(),
+            generation: 100,
+        }).unwrap();
+        bridge.commands.send(Command::ExplorerDelete {
+            workspace: "test".into(),
+            cwd: cwd.clone(),
+            path: "source".into(),
+            generation: 101,
+        }).unwrap();
+        let reply = request(Command::ExplorerList {
+            workspace: "test".into(),
+            cwd,
+            path: ".".into(),
+            generation: 102,
+        }, 102);
+        assert!(matches!(reply, ExplorerReply::Listed(_)));
+        let ExplorerReply::Duplicated(copy) = receive(100) else {
+            panic!("expected duplicate")
+        };
+        assert_eq!(receive(101), ExplorerReply::Deleted);
+        assert!(!source.exists());
+        let copy = tree.path().join(copy);
+        assert_eq!(std::fs::read_dir(&copy).unwrap().count(), 2048);
+        assert_eq!(std::fs::read(copy.join("2047")).unwrap(), b"data");
+    }
     std::fs::create_dir(checkout.path().join("needle")).unwrap();
     std::fs::write(checkout.path().join("needle/needle.txt"), "test").unwrap();
     let ExplorerReply::Matches(matches) = request(

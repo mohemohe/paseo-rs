@@ -1142,18 +1142,31 @@ impl FileRequest {
                         FileVersion::Error { error, .. } => return Err(error),
                     }
                 }
-                let response = client
-                    .read_file(cwd, path, Some(MAX_DISPLAY_BYTES))
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if let Some(error) = response.error {
-                    if error == "File is too large to display" {
-                        return Ok(FileReply::ReadOnly(TOO_LARGE));
-                    }
-                    return Err(error);
+                let file = match client.read_file_bytes(cwd, path, Some(MAX_DISPLAY_BYTES)).await {
+                    Ok(file) => file,
+                    Err(error) => return match error.to_string().as_str() {
+                        "File is too large to display" | "file size mismatch" | "missing file content" =>
+                            Ok(FileReply::ReadOnly(TOO_LARGE)),
+                        "missing file" => Err("ファイルを読み込めませんでした。".into()),
+                        _ => Err(error.to_string()),
+                    },
+                };
+                if file.encoding != paseo_protocol::FileTransferEncoding::Utf8 {
+                    return Ok(FileReply::ReadOnly(BINARY));
                 }
-                let file = response.file.ok_or("ファイルを読み込めませんでした。")?;
-                Ok(file_content(file))
+                let Ok(text) = String::from_utf8(file.bytes) else {
+                    return Ok(FileReply::ReadOnly(BINARY));
+                };
+                Ok(file_content(paseo_protocol::FileExplorerFile {
+                    path: path.clone(),
+                    kind: "text".into(),
+                    encoding: "utf-8".into(),
+                    content: Some(text),
+                    mime_type: Some(file.mime),
+                    size: file.size,
+                    modified_at: file.modified_at,
+                    revision: file.revision,
+                }))
             }
             FileOperation::Write {
                 cwd, path, content, expected_modified_at, expected_revision,
@@ -1536,24 +1549,69 @@ async fn download_over_session(
     cwd: &str,
     path: &str,
 ) -> Result<Vec<u8>, String> {
-    use base64::prelude::*;
-    let response = client
-        .read_file(cwd, path, Some(EXPLORER_DOWNLOAD_LIMIT))
+    client
+        .read_file_bytes(cwd, path, Some(EXPLORER_DOWNLOAD_LIMIT))
         .await
-        .map_err(|e| e.to_string())?;
-    if let Some(error) = response.error {
-        return Err(error);
-    }
-    let file = response.file.ok_or("Missing file")?;
-    let bytes = match (file.encoding.as_str(), file.content) {
-        ("utf-8", Some(text)) => text.into_bytes(),
-        ("base64", Some(data)) => BASE64_STANDARD.decode(data).map_err(|e| e.to_string())?,
-        _ => return Err("The daemon did not return the file contents".into()),
+        .map(|file| file.bytes)
+        .map_err(|error| match error.to_string().as_str() {
+            "missing file" => "Missing file".into(),
+            "missing file content" | "daemon did not provide inline file bytes" => {
+                "The daemon did not return the file contents".into()
+            }
+            "file size mismatch" | "file exceeds declared size" => {
+                "File transfer incomplete or too large".into()
+            }
+            _ => error.to_string(),
+        })
+}
+
+#[tokio::test]
+async fn explorer_session_download_exceeds_inline_limit() {
+    let home = tempfile::tempdir().unwrap();
+    let checkout = tempfile::tempdir().unwrap();
+    let daemon = paseo_daemon::start_daemon_with_integrations(
+        DaemonConfig {
+            paseo_home: home.path().into(),
+            listen: "0".into(),
+        },
+        offline_daemon::integrations(),
+    )
+    .await
+    .unwrap();
+    let mut client = DaemonClient::connect(
+        &daemon.local_addr().to_string(),
+        home.path(),
+        Duration::from_secs(5),
+        &desktop_identity(),
+    )
+    .await
+    .unwrap();
+
+    // Above the daemon's 50 MiB inline cap, only the binary stream can succeed.
+    let source = checkout.path().join("source.bin");
+    std::fs::write(&source, [0xff, 0, 1]).unwrap();
+    let file = std::fs::OpenOptions::new().write(true).open(source).unwrap();
+    file.set_len(51 * 1024 * 1024).unwrap();
+    let destination = checkout.path().join("saved.bin");
+    let command = BridgeCommand::ExplorerDownload {
+        workspace: "test".into(),
+        cwd: checkout.path().to_string_lossy().into_owned(),
+        path: "source.bin".into(),
+        generation: 1,
+        destination: destination.clone(),
     };
-    if file.size > EXPLORER_DOWNLOAD_LIMIT || bytes.len() as u64 != file.size {
-        return Err("File transfer incomplete or too large".into());
-    }
-    Ok(bytes)
+    assert_eq!(execute_explorer(&mut client, &command).await, Ok(ExplorerReply::Downloaded));
+    let saved = std::fs::read(&destination).unwrap();
+    assert_eq!(saved.len(), 51 * 1024 * 1024);
+    assert_eq!(&saved[..3], &[0xff, 0, 1]);
+
+    file.set_len(EXPLORER_DOWNLOAD_LIMIT + 1).unwrap();
+    assert_eq!(
+        execute_explorer(&mut client, &command).await.unwrap_err(),
+        "File exceeds the 64 MB download limit"
+    );
+    drop(client);
+    daemon.shutdown().await.unwrap();
 }
 
 fn changes_snapshot(
@@ -7281,6 +7339,30 @@ async fn execute_schedule(
     Ok(ScheduleReply::Changed)
 }
 
+// Keep entry mutations FIFO within a workspace without tying up its control socket.
+fn spawn_entry_worker(
+    connector: ComposerConnector,
+    events: tokio_mpsc::Sender<ControlEvent>,
+) -> tokio_mpsc::Sender<Box<BridgeCommand>> {
+    let (sender, mut commands) = tokio_mpsc::channel::<Box<BridgeCommand>>(64);
+    tokio::spawn(async move {
+        while let Some(command) = commands.recv().await {
+            if events.is_closed() {
+                break;
+            }
+            let result = match connector.connect().await {
+                Ok(mut client) => execute_explorer(&mut client, &command).await,
+                Err(error) => Err(error.to_string()),
+            };
+            let event = explorer_event(*command, result);
+            if events.send(ControlEvent::Emit(Box::new(event))).await.is_err() {
+                break;
+            }
+        }
+    });
+    sender
+}
+
 async fn control_loop(
     mut client: DaemonClient,
     connector: ComposerConnector,
@@ -7292,6 +7374,7 @@ async fn control_loop(
     // opening. Only the ids returned by this socket's daemon go on the wire.
     let mut file_subscriptions = HashMap::<String, String>::new();
     let mut diffs = DiffSubscriptions::default();
+    let mut entry_workers = HashMap::new();
     loop {
         let command = tokio::select! {
             command = commands.recv() => {
@@ -7450,6 +7533,22 @@ async fn control_loop(
                 }
             }
             ControlCommand::Explorer(command) => {
+                if let BridgeCommand::ExplorerDuplicate { workspace, .. }
+                | BridgeCommand::ExplorerDelete { workspace, .. }
+                | BridgeCommand::ExplorerCreate { workspace, .. }
+                | BridgeCommand::ExplorerRename { workspace, .. } = &*command
+                {
+                    let worker = entry_workers.entry(workspace.clone()).or_insert_with(|| {
+                        spawn_entry_worker(connector.clone(), events.clone())
+                    });
+                    if let Err(error) = worker.try_send(command) {
+                        let event = explorer_event(*error.into_inner(), Err("File operation failed".into()));
+                        if events.send(ControlEvent::Emit(Box::new(event))).await.is_err() {
+                            return;
+                        }
+                    }
+                    continue;
+                }
                 if let BridgeCommand::ExplorerChangesUnsubscribe { workspace } = &*command {
                     diffs.unsubscribe(&mut client, workspace).await;
                     continue;
