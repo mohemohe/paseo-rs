@@ -28,6 +28,7 @@ use view::wire_config;
 
 #[derive(Clone)]
 pub(crate) struct DaemonConfigStore {
+    pub(super) provider_changes: Arc<tokio::sync::Notify>,
     pub(crate) policy: tokio::sync::watch::Receiver<RequestPolicy>,
     pub(super) archive_after_merge: tokio::sync::watch::Receiver<bool>,
     pub(super) idle_runtime_cleanup: tokio::sync::watch::Receiver<bool>,
@@ -147,6 +148,7 @@ impl DaemonConfigStore {
         let (cleanup, idle_runtime_cleanup) =
             tokio::sync::watch::channel(initial.view["idleRuntimeCleanup"] == true);
         Self {
+            provider_changes: Arc::default(),
             policy,
             archive_after_merge,
             idle_runtime_cleanup,
@@ -409,6 +411,9 @@ impl DaemonConfigStore {
                         return;
                     }
                     state.plugins_enabled = !state.plugins_enabled;
+                }
+                if changed || matches!(response, Response::DaemonConfigReloadResponse { .. }) {
+                    self.provider_changes.notify_one();
                 }
                 ctx.send_session(response).await;
                 if disconnect {

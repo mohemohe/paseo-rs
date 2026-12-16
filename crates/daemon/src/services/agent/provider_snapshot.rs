@@ -1,31 +1,40 @@
-//! Claude snapshots are computed synchronously on first use. Each target retains its
-//! published record, while executable probes and discovery are shared across targets.
+//! Claude targets share one host-wide catalogue and a daemon-owned refresh worker.
 use super::catalog::CatalogTarget;
 use super::*;
 use crate::services::{events::EventSources, upload::base64_encode};
 use paseo_core::config::ProviderOverride;
 use paseo_protocol::{
     CompactProviderSnapshot, GetProvidersSnapshotRequestPayload,
-    GetProvidersSnapshotResponsePayload, ProviderSnapshotEntry, ProvidersSnapshotUpdatePayload,
-    RefreshProvidersSnapshotRequestPayload, RefreshProvidersSnapshotResponsePayload,
-    SessionEventSubscription,
+    GetProvidersSnapshotResponsePayload, ProviderSnapshotEntry, ProviderStatus,
+    ProvidersSnapshotUpdatePayload, RefreshProvidersSnapshotRequestPayload,
+    RefreshProvidersSnapshotResponsePayload, SessionEventSubscription,
 };
 use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
+
+const REFRESH_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Default)]
 pub(super) struct SnapshotManager {
     state: Mutex<State>,
     events: OnceLock<Arc<EventSources>>,
+    refresh: Mutex<()>,
+    wake: Arc<Notify>,
+    worker: OnceLock<tokio::task::AbortHandle>,
 }
 
 #[derive(Default)]
 struct State {
     provider: Option<Result<ProviderOverride, String>>,
-    targets: BTreeMap<Option<String>, Arc<Record>>,
+    targets: BTreeSet<Option<String>>,
+    record: Option<Record>,
+    started: Option<Instant>,
+    invalidate: bool,
 }
 
+#[derive(Clone)]
 struct Record {
     cwd: Option<String>,
     entry: ProviderSnapshotEntry,
@@ -127,68 +136,231 @@ impl Record {
     }
 }
 
-impl AgentService {
-    pub(crate) fn bind_provider_events(&self, events: &Arc<EventSources>) {
-        self.inner.snapshots.events.get_or_init(|| events.clone());
+impl Drop for SnapshotManager {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.get() {
+            worker.abort();
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Refresh {
+    Warm,
+    Config,
+    Background,
+    Manual,
+}
+
+impl Record {
+    fn new(mut entry: ProviderSnapshotEntry) -> Self {
+        let fetched = entry.fetched_at.take();
+        let content_hash = hash(serde_json::json!(["paseo.provider-result/1", entry]));
+        entry.fetched_at = fetched;
+        Self {
+            cwd: None,
+            entry,
+            content_hash,
+            checked: Instant::now(),
+        }
     }
 
-    async fn snapshot(&self, target: CatalogTarget, force: bool) -> Arc<Record> {
-        let manager = &self.inner.snapshots;
-        let mut state = manager.state.lock().await;
-        let provider = claude_provider(&self.inner).await;
-        let changed = state.provider.as_ref().is_some_and(|old| old != &provider);
-        if force || changed {
-            self.invalidate_provider_caches().await;
-        } else if let Some(record) = state.targets.get(&target.cwd)
-            && record.checked.elapsed() < Duration::from_secs(60)
-        {
-            // Retry failed discovery on its existing one-minute cadence.
-            return record.clone();
-        }
-        let mut keys = BTreeSet::from([target.cwd.clone()]);
-        if changed || force {
-            keys.insert(None);
-            keys.extend(state.targets.keys().cloned());
-        }
-        // All Claude targets share one discovery result and refresh timestamp.
-        let mut catalogue = target
-            .entry(&self.inner, &iso8601_utc_now(), provider.clone(), false)
-            .await;
-        let fetched = catalogue.fetched_at.take();
-        let content_hash = hash(serde_json::json!(["paseo.provider-result/1", catalogue]));
-        let mut updates = Vec::new();
-        for cwd in keys {
-            let mut entry = catalogue.clone();
-            let previous = state.targets.get(&cwd);
-            entry.fetched_at = match previous {
-                Some(old) if !force && !changed && old.content_hash == content_hash => {
-                    old.entry.fetched_at.clone()
-                }
-                _ => fetched.clone(),
-            };
-            let publish = previous.map_or(force || changed, |old| {
-                old.content_hash != content_hash || old.entry.fetched_at != entry.fetched_at
-            });
-            let record = Arc::new(Record {
-                cwd: cwd.clone(),
-                entry,
-                content_hash: content_hash.clone(),
-                checked: Instant::now(),
-            });
-            if publish {
-                updates.push(record.clone());
-            }
-            state.targets.insert(cwd, record);
-        }
-        state.provider = Some(provider);
-        let record = state.targets[&target.cwd].clone();
-        drop(state);
+    async fn publish(&self, manager: &SnapshotManager, targets: BTreeSet<Option<String>>) {
         if let Some(events) = manager.events.get() {
-            for update in updates {
+            let mut update = self.clone();
+            for cwd in targets {
+                update.cwd = cwd;
                 update.announce(events).await;
             }
         }
+    }
+}
+
+impl AgentService {
+    pub(crate) fn bind_provider_events(&self, events: &Arc<EventSources>) {
+        self.inner.snapshots.events.get_or_init(|| events.clone());
+        self.start_refresh_worker(REFRESH_INTERVAL);
+    }
+
+    fn start_refresh_worker(&self, interval: Duration) {
+        let manager = &self.inner.snapshots;
+        manager.worker.get_or_init(|| {
+            let inner = Arc::downgrade(&self.inner);
+            let wake = manager.wake.clone();
+            let changes = self
+                .inner
+                .daemon_config
+                .as_ref()
+                .map(|config| config.provider_changes.clone())
+                .unwrap_or_default();
+            tokio::spawn(async move {
+                let mut timer =
+                    tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+                timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    let reason = tokio::select! {
+                        _ = timer.tick() => Refresh::Background,
+                        _ = changes.notified() => Refresh::Config,
+                        _ = wake.notified() => Refresh::Warm,
+                    };
+                    let Some(inner) = inner.upgrade() else { break };
+                    // Only active work holds the daemon alive. Teardown drains or
+                    // aborts probes alongside the other daemon-owned launches.
+                    let service = AgentService { inner };
+                    let job = service.clone();
+                    if service
+                        .run_creation_task(async move {
+                            job.refresh(None, reason, interval).await;
+                            Ok(())
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .abort_handle()
+        });
+    }
+
+    async fn snapshot(&self, target: CatalogTarget) -> Record {
+        let manager = &self.inner.snapshots;
+        let mut state = manager.state.lock().await;
+        let provider = claude_provider(&self.inner).await;
+        state.targets.insert(target.cwd.clone());
+        if state.provider.as_ref() != Some(&provider) {
+            state.invalidate = state.provider.is_some();
+            state.provider = Some(provider.clone());
+            state.record = None;
+        }
+        let mut record = if let Some(record) = &state.record {
+            record.clone()
+        } else {
+            self.initial_record(provider).await
+        };
+        record.cwd = target.cwd;
         record
+    }
+
+    async fn initial_record(&self, mut initial: Result<ProviderOverride, String>) -> Record {
+        // Reuse the catalogue's metadata projection without launching Claude.
+        let enabled = initial.as_ref().is_ok_and(|p| p.enabled != Some(false));
+        if let Ok(config) = &mut initial {
+            config.enabled = Some(false);
+        }
+        let mut entry = CatalogTarget::resolve(None)
+            .entry(&self.inner, "", initial, false)
+            .await;
+        entry.fetched_at = None;
+        if enabled {
+            entry.enabled = Some(true);
+            entry.status = ProviderStatus::Loading;
+        }
+        Record::new(entry)
+    }
+
+    async fn refresh(&self, requested: Option<CatalogTarget>, reason: Refresh, interval: Duration) {
+        let manager = &self.inner.snapshots;
+        let _probe = manager.refresh.lock().await;
+        let mut state = manager.state.lock().await;
+        if let Some(target) = requested {
+            state.targets.insert(target.cwd);
+        }
+        if state.targets.is_empty() {
+            if reason == Refresh::Manual {
+                drop(state);
+                self.invalidate_provider_caches().await;
+            }
+            return;
+        }
+        let provider = claude_provider(&self.inner).await;
+        if reason == Refresh::Background && provider.is_err() {
+            return;
+        }
+        let changed =
+            state.invalidate || state.provider.as_ref().is_some_and(|old| old != &provider);
+        if !changed {
+            match reason {
+                Refresh::Config => return,
+                Refresh::Background
+                    if provider.as_ref().is_ok_and(|p| p.enabled == Some(false)) =>
+                {
+                    return;
+                }
+                Refresh::Warm
+                    if state
+                        .record
+                        .as_ref()
+                        .is_some_and(|r| r.checked.elapsed() < Duration::from_secs(60)) =>
+                {
+                    return;
+                }
+                Refresh::Background
+                    if state.started.is_some_and(|at| {
+                        at.elapsed() < interval.saturating_sub(Duration::from_secs(1))
+                    }) =>
+                {
+                    return;
+                }
+                _ => {}
+            }
+        }
+        state.provider = Some(provider.clone());
+        state.invalidate = false;
+        if changed {
+            state.record = None;
+        }
+        if changed || matches!(reason, Refresh::Manual | Refresh::Background) {
+            state.started = Some(Instant::now());
+        }
+        let invalidated = changed.then(|| state.targets.clone());
+        drop(state);
+        if let Some(targets) = invalidated {
+            self.initial_record(provider.clone())
+                .await
+                .publish(manager, targets)
+                .await;
+        }
+        if changed || reason != Refresh::Warm {
+            self.invalidate_provider_caches().await;
+        }
+        let entry = CatalogTarget::resolve(None)
+            .entry(&self.inner, &iso8601_utc_now(), provider.clone(), false)
+            .await;
+        let background = !changed && reason != Refresh::Manual;
+        // Discovery failure still yields a ready manifest with gated models omitted.
+        let incomplete = background
+            && self
+                .inner
+                .claude_discovery
+                .lock()
+                .await
+                .values()
+                .any(|cell| cell.get().is_some_and(Result::is_err));
+        // A config commit can arrive while the process is still probing.
+        if provider != claude_provider(&self.inner).await {
+            manager.wake.notify_one();
+            return;
+        }
+        let record = Record::new(entry);
+        let mut state = manager.state.lock().await;
+        if state.provider.as_ref() != Some(&provider) || state.invalidate {
+            return;
+        }
+        if background
+            && let Some(old) = &mut state.record
+            && (old.content_hash == record.content_hash
+                || old.entry.status == ProviderStatus::Ready
+                    && (record.entry.status != ProviderStatus::Ready || incomplete))
+        {
+            old.checked = Instant::now();
+            return;
+        }
+        state.record = Some(record.clone());
+        let targets = state.targets.clone();
+        drop(state);
+        record.publish(manager, targets).await;
     }
 
     async fn invalidate_provider_caches(&self) {
@@ -198,14 +370,7 @@ impl AgentService {
     }
 
     pub(crate) async fn refresh_known_providers(&self) {
-        // Installation-only clients have no published catalogue to refresh.
-        let state = self.inner.snapshots.state.lock().await;
-        if state.targets.is_empty() {
-            self.invalidate_provider_caches().await;
-            return;
-        }
-        drop(state);
-        self.snapshot(CatalogTarget::resolve(None), true).await;
+        Box::pin(self.refresh(None, Refresh::Manual, REFRESH_INTERVAL)).await;
     }
 
     pub(super) async fn refresh_providers_snapshot(
@@ -218,8 +383,12 @@ impl AgentService {
             .as_ref()
             .is_none_or(|ids| ids.is_empty() || ids.iter().any(|p| p == "claude"))
         {
-            self.snapshot(CatalogTarget::resolve(request.cwd.as_deref()), true)
-                .await;
+            Box::pin(self.refresh(
+                Some(CatalogTarget::resolve(request.cwd.as_deref())),
+                Refresh::Manual,
+                REFRESH_INTERVAL,
+            ))
+            .await;
         }
         ctx.send_session(SessionOutboundMessage::RefreshProvidersSnapshotResponse {
             payload: Box::new(RefreshProvidersSnapshotResponsePayload {
@@ -235,9 +404,7 @@ impl AgentService {
         ctx: &SessionContext,
         request: GetProvidersSnapshotRequestPayload,
     ) {
-        let record = self
-            .snapshot(CatalogTarget::resolve(request.cwd.as_deref()), false)
-            .await;
+        let record = Box::pin(self.snapshot(CatalogTarget::resolve(request.cwd.as_deref()))).await;
         let (payload, matched) = record.project(ctx, false, request.if_none_match.as_deref());
         ctx.send_session(SessionOutboundMessage::GetProvidersSnapshotResponse {
             payload: Box::new(GetProvidersSnapshotResponsePayload {
@@ -252,5 +419,65 @@ impl AgentService {
             }),
         })
         .await;
+        if record.entry.fetched_at.is_none() || record.checked.elapsed() >= Duration::from_secs(60)
+        {
+            self.inner.snapshots.wake.notify_one();
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::super::tests::{bounded, test_inner};
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn periodic_refresh_discovers_installation_and_keeps_ready_on_failure() {
+        let home = tempfile::tempdir().unwrap();
+        let command = home.path().join("probe");
+        let config = serde_json::json!({"agents":{"providers":{"claude":{
+            "command":[command], "models":[{"id":"local","label":"Local"}],
+            "env":{"CLAUDE_CONFIG_DIR":home.path()}
+        }}}});
+        std::fs::write(home.path().join("config.json"), config.to_string()).unwrap();
+        let service = AgentService {
+            inner: test_inner(home.path(), default_agent_resumer()),
+        };
+        let target = || CatalogTarget::resolve(Some("/workspace"));
+        service
+            .refresh(Some(target()), Refresh::Manual, REFRESH_INTERVAL)
+            .await;
+        assert_eq!(
+            service.snapshot(target()).await.entry.status,
+            ProviderStatus::Unavailable
+        );
+        std::fs::write(&command, "#!/bin/sh\necho '2.1.326 (Claude Code)'\n").unwrap();
+        std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o755)).unwrap();
+        service.start_refresh_worker(Duration::from_millis(25));
+        let ready = bounded(async {
+            loop {
+                let record = service.snapshot(target()).await;
+                if record.entry.status == ProviderStatus::Ready {
+                    break record;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        std::fs::remove_file(command).unwrap();
+        let removed = Instant::now();
+        bounded(async {
+            loop {
+                let record = service.snapshot(target()).await;
+                if record.checked > removed {
+                    assert_eq!(record.entry, ready.entry);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        service.finish_creations(Duration::from_secs(1)).await;
     }
 }

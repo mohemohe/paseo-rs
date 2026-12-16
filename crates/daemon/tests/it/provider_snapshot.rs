@@ -89,10 +89,28 @@ async fn concurrent_reads_share_a_probe_and_conditionals_follow_hello() {
         }),
     )
     .await;
-    let (body, refs) = tokio::join!(
+    let (initial, other) = tokio::join!(
         snapshot(&mut embedded, None),
         snapshot(&mut references, None)
     );
+    assert!(
+        initial["compactSnapshot"]["entries"][0]["status"] == "loading"
+            || other["compactSnapshot"]["entries"][0]["status"] == "loading"
+    );
+    if initial["compactSnapshot"]["entries"][0]["status"] == "loading" {
+        let entry = &initial["compactSnapshot"]["entries"][0];
+        assert_eq!(entry["enabled"], true);
+        assert_eq!(entry["label"], "Claude");
+        assert!(entry.get("models").is_none() && entry.get("fetchedAt").is_none());
+        let update = receive(&mut embedded, UPDATE).await;
+        assert_eq!(update["compactSnapshot"]["entries"][0]["status"], "ready");
+    }
+    if other["compactSnapshot"]["entries"][0]["status"] == "loading" {
+        let update = receive(&mut references, UPDATE).await;
+        assert!(update["fetchedAt"]["claude"].is_string());
+    }
+    let body = snapshot(&mut embedded, None).await;
+    let refs = snapshot(&mut references, None).await;
     assert_eq!(body["entries"], json!([]));
     assert_eq!(body["compactSnapshot"]["entries"][0]["status"], "ready");
     assert_eq!(
@@ -232,6 +250,12 @@ fi
         }),
     )
     .await;
+    let loading = snapshot(&mut refs, None).await;
+    assert_eq!(
+        loading["compactSnapshot"]["entries"][0]["status"],
+        "loading"
+    );
+    receive(&mut refs, UPDATE).await;
     let old = snapshot(&mut refs, None).await;
     let has_opus = |entry: &Value| {
         entry["models"]
@@ -334,15 +358,10 @@ async fn first_refresh_announces_without_a_get() {
             "refresh_providers_snapshot_response",
         )
         .await;
-    let mut targets = Vec::new();
-    for _ in 0..2 {
-        let push = client.event(UPDATE).await;
-        assert_eq!(push["subscriptionId"], sub["subscriptionId"]);
-        assert_eq!(push["entries"][0]["status"], "ready");
-        targets.push(push["cwd"].clone());
-    }
-    assert!(targets.contains(&Value::Null));
-    assert!(targets.contains(&json!(home)));
+    let push = client.event(UPDATE).await;
+    assert_eq!(push["subscriptionId"], sub["subscriptionId"]);
+    assert_eq!(push["entries"][0]["status"], "ready");
+    assert_eq!(push["cwd"], json!(home));
     assert_eq!(count(home, "versions.log"), 1);
     daemon.shutdown().await.unwrap();
 }
@@ -356,7 +375,11 @@ async fn scoped_refresh_and_config_changes_rebuild_both_targets() {
     let global = json!({"type":"get_providers_snapshot_request"});
     let local = json!({"type":"get_providers_snapshot_request","cwd":home});
     let response = "get_providers_snapshot_response";
-    let before = client.request(global.clone(), response).await;
+    let mut observer = connect(&daemon, json!({})).await;
+    let initial = client.request(global.clone(), response).await;
+    assert_eq!(initial["entries"][0]["status"], "loading");
+    let before = receive(&mut observer, UPDATE).await;
+    assert_eq!(before["entries"][0]["status"], "ready");
     let workspace = client.request(local.clone(), response).await;
     assert_eq!(count(home, "versions.log"), 1);
     client
@@ -380,16 +403,26 @@ async fn scoped_refresh_and_config_changes_rebuild_both_targets() {
     settings["agents"]["providers"]["claude"]["label"] = json!("Local Claude");
     fs::write(config, settings.to_string()).unwrap();
     let mut observer = connect(&daemon, json!({})).await;
+    let mut admin = rpc::Client::connect(&daemon, None).await;
+    admin
+        .request(
+            json!({"type":"daemon.config.reload.request"}),
+            "daemon.config.reload.response",
+        )
+        .await;
+    for status in ["loading", "ready"] {
+        let mut targets = Vec::new();
+        for _ in 0..2 {
+            let update = receive(&mut observer, UPDATE).await;
+            assert_eq!(update["entries"][0]["label"], "Local Claude");
+            assert_eq!(update["entries"][0]["status"], status);
+            targets.push(update["cwd"].clone());
+        }
+        assert!(targets.contains(&Value::Null));
+        assert!(targets.contains(&json!(home)));
+    }
     let result = client.request(global, response).await;
     assert_eq!(result["entries"][0]["label"], "Local Claude");
-    let mut targets = Vec::new();
-    for _ in 0..2 {
-        let update = receive(&mut observer, UPDATE).await;
-        assert_eq!(update["entries"][0]["label"], "Local Claude");
-        targets.push(update["cwd"].clone());
-    }
-    assert!(targets.contains(&Value::Null));
-    assert!(targets.contains(&json!(home)));
     let result = client.request(local, response).await;
     assert_eq!(result["entries"][0]["label"], "Local Claude");
     assert_eq!(count(home, "versions.log"), 3);
