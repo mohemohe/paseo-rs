@@ -84,6 +84,19 @@ pub(super) fn build(id: &str, command: Command, args: &Value, deadline: u128) ->
     build_mode(id, command, args, deadline, Mode::Normal)
 }
 
+pub(super) fn input_fallback(id: &str, command: Command, args: &Value, deadline: u128) -> String {
+    let script = build(id, command, args, deadline);
+    // Clear before the deadline guard, even if the fallback arrives late.
+    if matches!(command, Command::Click | Command::Drag) {
+        format!(
+            "window.__PASEO_BROWSER_AUTOMATION__?.nativeDowns.delete({});\n{script}",
+            json!(id)
+        )
+    } else {
+        script
+    }
+}
+
 pub(super) enum Mode {
     Normal,
     Prepare,
@@ -145,7 +158,9 @@ pub(super) fn build_mode(
                 _ => unreachable!("native command"),
             };
             format!(
-                "const result = await {expression}; runtime.reply(callId, {{ok:true, result}});"
+                "const result = await {expression};
+                 if (prepare) runtime.preparePointer(callId, command, args);
+                 runtime.reply(callId, {{ok:true, result}});"
             )
         }
     };

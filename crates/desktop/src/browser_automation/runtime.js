@@ -1,10 +1,20 @@
 (() => {
   if (window.__PASEO_BROWSER_AUTOMATION__) return;
+  const nativeDowns = new Map();
   if (window === window.top) {
     let lastFocus = -Infinity;
     window.addEventListener("pointerdown", event => {
       if (!event.isTrusted) return;
       const now = performance.now();
+      // Native automation is trusted too. Consume it before throttling user clicks.
+      for (const [id, marker] of nativeDowns) {
+        if (now >= marker.until) {
+          nativeDowns.delete(id);
+          continue;
+        }
+        if (--marker.remaining === 0) nativeDowns.delete(id);
+        return;
+      }
       if (now - lastFocus < 250) return;
       lastFocus = now;
       window.ipc.postMessage(JSON.stringify({ paseoFocus: 1 }));
@@ -62,6 +72,18 @@
   }
 
   const runtime = {
+    nativeDowns,
+    preparePointer(callId, command, args) {
+      if (command !== "click" && command !== "drag") return;
+      const marker = {
+        remaining: command === "click" && args.doubleClick ? 2 : 1,
+        until: performance.now() + 1000
+      };
+      nativeDowns.set(callId, marker);
+      setTimeout(() => {
+        if (nativeDowns.get(callId) === marker) nativeDowns.delete(callId);
+      }, 1000);
+    },
     waits: new Set(),
     started: Object.create(null),
     // A synchronous result may arrive before WebKit runs the watchdog.

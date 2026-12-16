@@ -92,7 +92,9 @@ impl State {
                 self.reply_browser(reply);
             }
             WebviewEvent::Dialog(dialog) => {
-                let replies = self.browser_automation.on_dialog(id, dialog);
+                let replies =
+                    self.browser_automation
+                        .on_dialog(id, dialog, super::browser_host::now_ms());
                 self.reply_browser(replies);
             }
             WebviewEvent::PageLoadStarted(_) => {

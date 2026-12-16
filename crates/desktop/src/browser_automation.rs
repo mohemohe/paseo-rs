@@ -458,7 +458,8 @@ impl AutomationRunner {
                 None => reply.outcome = Err(unknown("Missing browser input coordinates.")),
                 Some(input) => {
                     if send(input).is_err() {
-                        let script = scripts::build(&id, pending.command, args, *epoch_deadline);
+                        let script =
+                            scripts::input_fallback(&id, pending.command, args, *epoch_deadline);
                         match evaluate(&script) {
                             Ok(()) => {
                                 pending.step = Step::Page;
@@ -562,7 +563,12 @@ impl AutomationRunner {
         })
     }
 
-    pub(crate) fn on_dialog(&mut self, browser_id: &str, dialog: NativeDialog) -> Vec<Response> {
+    pub(crate) fn on_dialog(
+        &mut self,
+        browser_id: &str,
+        dialog: NativeDialog,
+        now_ms: u64,
+    ) -> Vec<Response> {
         let cancelled = dialog.kind == BrowserDialogType::BeforeUnload
             && dialog.action == BrowserDialogAction::Dismissed;
         let event = BrowserDialogEvent {
@@ -576,6 +582,9 @@ impl AutomationRunner {
         self.finish(|_, p| {
             if p.browser_id != browser_id {
                 return None;
+            }
+            if now_ms >= p.deadline {
+                return Some(Err(timeout()));
             }
             if p.dialogs.len() < MAX_DIALOGS {
                 p.dialogs.push(event.clone());

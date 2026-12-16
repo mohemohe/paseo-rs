@@ -199,6 +199,25 @@ fn navigation_waits_for_load() {
 }
 
 #[test]
+fn expired_navigation_times_out_before_dialog_cancellation() {
+    let mut runner = AutomationRunner::default();
+    runner.start(request(Back, json!({})), 0, &mut Host::default());
+    let deadline = runner.next_deadline_ms().unwrap();
+    let dialog = NativeDialog {
+        kind: BrowserDialogType::BeforeUnload,
+        action: BrowserDialogAction::Dismissed,
+        message: "Leave?".into(),
+        default_value: None,
+        timestamp_ms: 1,
+    };
+    assert_eq!(
+        runner.on_dialog("1", dialog, deadline),
+        [response("call-42".into(), Err(timeout()))]
+    );
+    assert!(runner.is_idle());
+}
+
+#[test]
 fn pending_lifecycle() {
     let mut runner = AutomationRunner::default();
     let mut host = Host::default();
@@ -648,11 +667,32 @@ handlers.pointerdown({{isTrusted:false}});
 assert.equal(bodies.length,0);
 for (now of [0,249,250]) handlers.pointerdown({{isTrusted:true}});
 assert.deepEqual(bodies.splice(0),Array(2).fill(JSON.stringify({{paseoFocus:1}})));
+const runtime = window.__PASEO_BROWSER_AUTOMATION__;
+const down = () => handlers.pointerdown({{isTrusted:true}});
+for (const [command, count] of [["click",1],["click",2],["drag",1],["hover",0]]) {{
+  now += 300;
+  runtime.preparePointer("a",command,{{doubleClick:count===2}});
+  handlers.pointerdown({{isTrusted:false}});
+  for (let i=0;i<count;i++) down();
+  assert.equal(bodies.length,0);
+  down();
+  assert.deepEqual(bodies.splice(0),[JSON.stringify({{paseoFocus:1}})]);
+}}
+runtime.preparePointer("a","click",{{}});
+now += 1001;
+down();
+assert.equal(bodies.splice(0).length,1);
+runtime.preparePointer("a","drag",{{}});
+{fallback};
+now += 300;
+down();
+assert.equal(bodies.splice(0).length,1);
 history.pushState("one"); history.replaceState("two"); history.replaceState("two");
 location.href="three"; handlers.popstate(); handlers.hashchange();
 location.href="four"; handlers.hashchange();
 assert.deepEqual(bodies,["one","two","three","four"].map(href=>JSON.stringify({{paseoLocation:1,href}})));
-"#
+"#,
+        fallback = scripts::input_fallback("a", Drag, &json!({}), 0)
     ));
     let mut runner = AutomationRunner::default();
     runner.start(request(Back, json!({})), 0, &mut Host::default());
