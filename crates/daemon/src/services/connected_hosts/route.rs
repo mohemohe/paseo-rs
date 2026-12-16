@@ -1,0 +1,270 @@
+use super::session::{self, CHANNEL_TIMEOUT, Endpoint};
+use super::*;
+use serde_json::{Value, json};
+use tokio::time::{Instant, sleep_until};
+use tokio_tungstenite::tungstenite::Message;
+
+const OPEN: &str = "hosts.route.open.request";
+
+impl ConnectedHostsService {
+    pub(crate) async fn open_route(&self, ctx: &SessionContext, p: HostsRouteOpenRequestPayload) {
+        match self.prepare_route(ctx, &p).await {
+            Ok(route) => {
+                // The network round trip must not stall the caller's other channels.
+                tokio::spawn(route.run(p.request_id));
+            }
+            Err(e) => fail(ctx, p.request_id, OPEN, e).await,
+        }
+    }
+
+    async fn prepare_route(
+        &self,
+        ctx: &SessionContext,
+        p: &HostsRouteOpenRequestPayload,
+    ) -> Result<Route, Error> {
+        if ctx.hosts.routed() {
+            return Err(error(
+                "unsupported_capability",
+                "Connected hosts support one hop. Connect to the managing daemon to select a host.",
+            ));
+        }
+        ctx.hosts.check_limit(true)?;
+        let (_, link) = self.lookup(&p.server_id).await?;
+        let slot = self
+            .route_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| error("resource_limit", "Too many routed sessions"))?;
+        let endpoint = ctx
+            .hosts
+            .begin(ctx, &p.request_id, p.scope_id.clone(), Some(slot))?;
+        Ok(Route {
+            endpoint,
+            link,
+            server: p.server_id.clone(),
+            scope: p.scope_id.clone(),
+            manager: self.identity.server_id.clone(),
+            phase: Phase::Hello,
+        })
+    }
+}
+
+#[derive(PartialEq)]
+enum Phase {
+    Hello,
+    ServerInfo,
+    Verified,
+}
+
+struct Route {
+    endpoint: Endpoint,
+    link: Arc<LiveLink>,
+    server: String,
+    manager: String,
+    scope: String,
+    phase: Phase,
+}
+
+impl Route {
+    async fn run(mut self, request_id: String) {
+        let deadline = Instant::now() + CHANNEL_TIMEOUT;
+        let channel = Uuid::new_v4().to_string();
+        let mut disconnect = self.endpoint.ctx.disconnect_watch();
+        // Before the open response the caller only knows the scope. A scope
+        // cancellation drops the sender and cancels the pending link request.
+        let cancelled = async {
+            tokio::select! {
+                _ = disconnect.wait_for(|closed| *closed) => (),
+                _ = self.endpoint.input.recv() => (),
+            }
+        };
+        let result = self
+            .link
+            .request(
+                json!({"type":"hosts.link.open.request","channelId":channel,"flowControl":true}),
+                cancelled,
+            )
+            .await;
+        let opened = result.and_then(|mut message| {
+            let payload = message["payload"].take();
+            match message["type"].as_str() {
+                Some("hosts.link.open.response") => {
+                    serde_json::from_value::<HostsLinkOpenResponsePayload>(payload)
+                        .map_err(|_| unexpected())
+                }
+                Some("rpc_error") => Err(error(
+                    payload["code"].as_str().unwrap_or("host_offline"),
+                    payload["error"]
+                        .as_str()
+                        .unwrap_or("Could not admit host channel"),
+                )),
+                _ => Err(unexpected()),
+            }
+        });
+        let id = &self.endpoint.id;
+        let ctx = &self.endpoint.ctx;
+        let remote = match opened {
+            Ok(response) => response,
+            Err(e) => {
+                if !self.endpoint.input.is_closed() {
+                    fail(ctx, request_id, OPEN, e).await;
+                }
+                session::release(ctx, id, None).await;
+                let _ = self
+                    .send(json!({"type":"hosts.route.close.request","scopeId":channel}))
+                    .await;
+                return;
+            }
+        };
+        let response = SessionOutboundMessage::HostsRouteOpenResponse {
+            payload: Box::new(HostsRouteOpenResponsePayload {
+                request_id,
+                route_id: id.clone(),
+            }),
+        };
+        let failure = if ctx.subscription_outbound(id).send_session(response).await {
+            self.forward(&remote, deadline).await.err()
+        } else {
+            None
+        };
+        self.link.unregister(&remote.route_id);
+        session::release(&self.endpoint.ctx, &self.endpoint.id, failure).await;
+        let _ = self
+            .send(json!({"type":"hosts.route.close.request","routeId":remote.route_id}))
+            .await;
+    }
+
+    async fn send(&self, message: Value) -> Result<(), Error> {
+        self.link
+            .send_text(json!({"type":"session","message":message}).to_string())
+            .await
+    }
+
+    async fn forward(
+        &mut self,
+        remote: &HostsLinkOpenResponsePayload,
+        deadline: Instant,
+    ) -> Result<(), Error> {
+        let mut incoming = self.link.register(&remote.route_id);
+        let mut down = self.link.subscribe_down();
+        let mut disconnect = self.endpoint.ctx.disconnect_watch();
+        let mut sequence = 0u64;
+        loop {
+            tokio::select! {
+                _ = async { let _ = disconnect.wait_for(|v| *v).await; } => return Ok(()),
+                _ = async { let _ = down.wait_for(Option::is_some).await; } => {
+                    return Err(down.borrow().clone().unwrap_or_else(|| self.disconnected()));
+                }
+                _ = sleep_until(deadline), if self.phase != Phase::Verified => {
+                    return Err(error("host_offline","Host handshake timed out"));
+                }
+                frame = self.endpoint.input.recv() => {
+                    let Some(frame) = frame else { return Ok(()) };
+                    if self.endpoint.input.is_closed() { return Ok(()); }
+                    self.send_frame(&remote.route_id,frame).await?;
+                }
+                event = incoming.recv() => {
+                    let Some(event) = event else {
+                        return Err(down.borrow().clone().unwrap_or_else(|| error("resource_limit","The receiving client cannot keep up with host output")));
+                    };
+                    let frame = event?;
+                    sequence += 1;
+                    if self.phase == Phase::Verified || self.verify(&frame)? {
+                        session::output(&self.endpoint.ctx,&self.endpoint.id,frame,false).await?;
+                    }
+                    if remote.flow_control == Some(true) {
+                        self.send(json!({"type":"hosts.link.ack.request","routeId":remote.route_id,"sequence":sequence})).await?;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn send_frame(&mut self, id: &str, frame: Message) -> Result<(), Error> {
+        let frame = match self.phase {
+            Phase::Hello => self.hello(frame)?,
+            Phase::ServerInfo => {
+                return Err(error("host_offline", "Host identity has not been verified"));
+            }
+            Phase::Verified => frame,
+        };
+        match frame {
+            Message::Text(data) => self.send(json!({
+                "type":"hosts.route.frame.request", "routeId":id, "data":data.as_str(), "binary":false
+            })).await,
+            Message::Binary(bytes) => {
+                let data = encode_host_route_frame(id,&bytes)
+                    .ok_or_else(|| error("resource_limit","Host input buffer limit reached"))?;
+                self.link.send_binary(data).await
+            }
+            _ => Err(unexpected()),
+        }
+    }
+
+    fn hello(&mut self, frame: Message) -> Result<Message, Error> {
+        let invalid = || error("invalid_message", "Expected hello");
+        let Message::Text(text) = frame else {
+            return Err(invalid());
+        };
+        let mut hello: Value = serde_json::from_str(&text).map_err(|_| invalid())?;
+        if hello["type"] == "tunnel_hello"
+            && hello["ticket"].as_str().is_some_and(|t| !t.is_empty())
+        {
+            self.phase = Phase::Verified;
+            return Ok(Message::Text(text));
+        }
+        if hello["type"] != "hello" {
+            return Err(invalid());
+        }
+        let ctx = &self.endpoint.ctx;
+        let source = ctx.hosts.source();
+        hello["clientId"] = json!(session::identity(
+            "route",
+            &[&self.manager, source, &ctx.hosts.session_id(), &self.scope]
+        ));
+        hello["routed"] = json!(true);
+        hello["producer"] = json!({"serverId":self.manager,"sourceId":source});
+        hello["sessionPermissions"] = json!(ctx.host_identity().1);
+        hello.as_object_mut().unwrap().remove("auth");
+        self.phase = Phase::ServerInfo;
+        Ok(Message::text(hello.to_string()))
+    }
+
+    fn disconnected(&self) -> Error {
+        error("host_offline", format!("Host {} disconnected", self.server))
+    }
+
+    fn verify(&mut self, frame: &Message) -> Result<bool, Error> {
+        let Message::Text(text) = frame else {
+            return Err(self.disconnected());
+        };
+        let value: Value = serde_json::from_str(text).map_err(|_| self.disconnected())?;
+        if value["type"] == "hello.rejected" {
+            return Err(error(
+                "authentication_failed",
+                "Replace the host credentials",
+            ));
+        }
+        let info = &value["message"]["payload"];
+        if value["type"] != "session"
+            || value["message"]["type"] != "status"
+            || info["status"] != "server_info"
+        {
+            return Ok(false);
+        }
+        if info["serverId"] != self.server {
+            return Err(error(
+                "server_id_mismatch",
+                "Host identity changed; explicit replacement required",
+            ));
+        }
+        if info["features"]["connectedHosts"] != true {
+            return Err(error(
+                "unsupported_capability",
+                "Update the destination daemon",
+            ));
+        }
+        self.phase = Phase::Verified;
+        Ok(true)
+    }
+}

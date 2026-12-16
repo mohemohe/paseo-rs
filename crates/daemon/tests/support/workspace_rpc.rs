@@ -122,6 +122,27 @@ impl Client {
             .unwrap();
     }
 
+    pub async fn send_binary(&mut self, bytes: Vec<u8>) {
+        self.socket.send(Message::binary(bytes)).await.unwrap();
+    }
+
+    pub async fn binary(&mut self) -> Vec<u8> {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                match self.socket.next().await.unwrap().unwrap() {
+                    Message::Binary(bytes) => return bytes.to_vec(),
+                    Message::Text(text) => {
+                        let frame: Value = serde_json::from_str(&text).unwrap();
+                        self.events.push(frame["message"].clone());
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("binary frame")
+    }
+
     pub async fn request(&mut self, mut message: Value, response: &str) -> Value {
         // Workspace creation receipts use the request ID across connections.
         let id = message["requestId"]

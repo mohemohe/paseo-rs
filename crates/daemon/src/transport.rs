@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use futures_util::{SinkExt, StreamExt, stream::SplitSink};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use paseo_core::{
     ListenTarget, NativePidLockSystem, PidLockError, PidLockHeartbeat, PidLockSystem,
     PidLockUpdate, acquire_pid_lock_with, ensure_private_directory, ensure_private_file,
@@ -37,7 +37,6 @@ use crate::services::provider_installation::ProviderInstallationService;
 use crate::services::upload::ConnectionUploads;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{self, Instant};
-use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::accept_hdr_async_with_config;
 use tokio_tungstenite::tungstenite::error::CapacityError;
 use tokio_tungstenite::tungstenite::handshake::server::{
@@ -198,7 +197,7 @@ pub struct RestartRequest {
 }
 
 #[derive(Clone)]
-struct DaemonSignals {
+pub(crate) struct DaemonSignals {
     gh_program: Arc<PathBuf>,
     shutdown: watch::Receiver<bool>,
     restart: watch::Sender<Option<RestartRequest>>,
@@ -1187,8 +1186,10 @@ fn effective_permissions(
 fn encode_server_info(
     base: &ServerInfoStatusPayload,
     effective_permissions: &[DaemonPermission],
+    source_id: Option<String>,
 ) -> String {
     let mut payload = base.clone();
+    payload.source_id = source_id;
     payload.permissions = Some(effective_permissions.to_vec());
     let message = WSOutboundMessage::Session {
         message: SessionOutboundMessage::Status {
@@ -1197,9 +1198,6 @@ fn encode_server_info(
     };
     encode_ws_outbound(&message).expect("server_info is always JSON serializable")
 }
-
-type ServerWebSocket = WebSocketStream<TcpStream>;
-type ServerWriter = SplitSink<ServerWebSocket, Message>;
 
 fn websocket_config() -> WebSocketConfig {
     websocket_config_with_max_size(MAX_WEBSOCKET_MESSAGE_BYTES)
@@ -1271,7 +1269,6 @@ async fn run_connection(
     hello_timeout: Duration,
     websocket_config: WebSocketConfig,
 ) {
-    let mut shutdown_rx = signals.shutdown;
     let Ok(Some(stream)) = file_download::route(stream, &services.download_tokens).await else {
         return;
     };
@@ -1301,7 +1298,20 @@ async fn run_connection(
         Err(_) => return,
     };
 
-    let (writer, mut reader) = websocket.split();
+    let (writer, reader) = websocket.split();
+    run_session(reader, writer, server_info, services, signals, hello_timeout).await;
+}
+
+pub(crate) async fn run_session(
+    mut reader: impl Stream<Item = Result<Message, WsError>> + Unpin + Send,
+    writer: impl Sink<Message> + Unpin + Send + 'static,
+    server_info: Arc<ServerInfoStatusPayload>,
+    services: Arc<DaemonServices>,
+    signals: DaemonSignals,
+    hello_timeout: Duration,
+) {
+    let host_signals = signals.clone();
+    let mut shutdown_rx = signals.shutdown;
     let (disconnect_tx, disconnect_rx) = watch::channel(false);
     let (outbound, outbound_receiver) =
         outbound_channel(OUTBOUND_QUEUE_CAPACITY, disconnect_rx.clone());
@@ -1314,6 +1324,7 @@ async fn run_connection(
     ));
     let connection_id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
     let ctx = SessionContext::new(connection_id, outbound.clone(), disconnect_rx.clone());
+    ctx.hosts.attach(host_signals);
     let mut disconnect_watch = disconnect_rx;
     let mut connection = ConnectionState {
         gh_program: signals.gh_program,
@@ -1412,7 +1423,7 @@ async fn run_connection(
     .await;
 }
 
-/// File-transfer frames (upstream `handleBinaryFrame`): they need `workspace.write`, like the
+/// Host frames go to the owning channel. File transfers need `workspace.write`, like the
 /// `file.upload.request` they belong to, and are applied in arrival order. Other binary frames
 /// are ignored. Returns `false` when the connection is gone.
 async fn handle_binary_message(
@@ -1420,6 +1431,9 @@ async fn handle_binary_message(
     ctx: &SessionContext,
     uploads: &mut ConnectionUploads,
 ) -> bool {
+    if bytes.first() == Some(&0x30) {
+        return ctx.hosts.binary(ctx, bytes).await;
+    }
     let Some(frame) = decode_file_transfer_frame(bytes) else {
         return true;
     };
@@ -1438,7 +1452,7 @@ async fn handle_binary_message(
 }
 
 async fn outbound_writer(
-    mut writer: ServerWriter,
+    mut writer: impl Sink<Message> + Unpin,
     mut frames: mpsc::Receiver<OutboundFrame>,
     restart: watch::Sender<Option<RestartRequest>>,
     shutdown_request: watch::Sender<bool>,
@@ -1446,6 +1460,12 @@ async fn outbound_writer(
 ) {
     while let Some(frame) = frames.recv().await {
         match frame {
+            OutboundFrame::Host { message, written } => {
+                if writer.send(message).await.is_err() {
+                    break;
+                }
+                let _ = written.send(());
+            }
             OutboundFrame::Binary(bytes) => {
                 if writer.send(Message::binary(bytes)).await.is_err() {
                     break;
@@ -1567,6 +1587,8 @@ async fn handle_text_message(
             capabilities,
             auth,
             session_permissions,
+            routed,
+            producer,
             ..
         }) => {
             if connection.client.is_some() {
@@ -1617,7 +1639,8 @@ async fn handle_text_message(
             set_delivery_capabilities(ctx, capabilities.as_deref());
             let negotiated_permissions =
                 effective_permissions(server_info, session_permissions.as_deref());
-            let server_info = encode_server_info(server_info, &negotiated_permissions);
+            let source = ctx.hosts.hello(server_info, routed, producer);
+            let server_info = encode_server_info(server_info, &negotiated_permissions, source);
             ctx.set_effective_permissions(negotiated_permissions);
             // Queue server_info before a concurrent observer can send this
             // connection its initial checkout snapshot.
@@ -1701,6 +1724,11 @@ async fn handle_text_message(
                     | SessionInboundMessage::ClientHeartbeat(_)
                     | SessionInboundMessage::RegisterPushToken { .. }
                     | SessionInboundMessage::PushUnregister { .. }
+                    // Preserve ordering with binary frames and scope cancellation.
+                    | SessionInboundMessage::HostsRouteOpen(_)
+                    | SessionInboundMessage::HostsLinkOpen(_)
+                    | SessionInboundMessage::HostsRouteFrame(_)
+                    | SessionInboundMessage::HostsRouteClose(_)
             ) {
                 crate::router::dispatch(Arc::clone(services), request_ctx, message).await;
                 return true;

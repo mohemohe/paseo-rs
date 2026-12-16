@@ -35,6 +35,10 @@ const OUTBOUND_SEND_TIMEOUT: Duration = Duration::from_secs(1);
 pub(crate) enum OutboundFrame {
     Text(String),
     Binary(Vec<u8>),
+    Host {
+        message: tokio_tungstenite::tungstenite::Message,
+        written: tokio::sync::oneshot::Sender<()>,
+    },
     RestartAck(RestartRequestedAck),
     ShutdownAck(paseo_protocol::ShutdownRequestedAck),
     Close { code: u16, reason: &'static str },
@@ -62,6 +66,13 @@ impl OutboundSender {
 
     pub(crate) async fn send_binary(&self, bytes: Vec<u8>) -> bool {
         self.send_frame(OutboundFrame::Binary(bytes), false).await
+    }
+
+    // Host link acknowledgements cover the socket write, including the writer queue.
+    pub(crate) async fn send_host(&self, message: tokio_tungstenite::tungstenite::Message) -> bool {
+        let (written, done) = tokio::sync::oneshot::channel();
+        self.send_frame(OutboundFrame::Host { message, written }, false).await
+            && done.await.is_ok()
     }
 
     pub(crate) async fn send_close(&self, code: u16, reason: &'static str) -> bool {
@@ -292,6 +303,7 @@ struct OwnedStreams {
 
 #[derive(Clone)]
 pub(crate) struct SessionContext {
+    pub(crate) hosts: Arc<crate::services::connected_hosts::HostSession>,
     receipt: u64,
     connection_id: u64,
     outbound: OutboundSender,
@@ -313,6 +325,7 @@ impl SessionContext {
         disconnect: watch::Receiver<bool>,
     ) -> Self {
         Self {
+            hosts: Arc::default(),
             receipt: 0,
             connection_id,
             outbound,
@@ -328,6 +341,13 @@ impl SessionContext {
 
     pub(crate) fn set_client_id(&self, client_id: String) {
         let _ = self.client_id.set(client_id);
+    }
+
+    pub(crate) fn host_identity(&self) -> (&str, &[DaemonPermission]) {
+        (
+            self.client_id.get().expect("hello received"),
+            self.effective_permissions.get().expect("hello received"),
+        )
     }
 
     pub(crate) fn for_request(&self, receipt: u64) -> Self {
@@ -668,7 +688,8 @@ impl SessionContext {
             family,
             ids,
             release,
-            !self.owned_subscriptions(),
+            // Channels always have independent server-assigned IDs, even for legacy clients.
+            !self.owned_subscriptions() && !matches!(family, "host-link" | "host-route"),
             self.receipt,
             publish,
         )
@@ -2368,13 +2389,21 @@ fn request_handler(
         SessionInboundMessage::HostsRemove(payload) => {
             services.connected_hosts.remove(&ctx, *payload).await;
         }
-        request @ (SessionInboundMessage::HostsRouteOpen(_)
-        | SessionInboundMessage::HostsLinkOpen(_)) => {
-            send_not_implemented(&ctx, &request).await;
+        SessionInboundMessage::HostsRouteOpen(payload) => {
+            services.connected_hosts.open_route(&ctx, *payload).await;
         }
-        SessionInboundMessage::HostsRouteFrame(_)
-        | SessionInboundMessage::HostsRouteClose(_)
-        | SessionInboundMessage::HostsLinkAck(_) => {}
+        SessionInboundMessage::HostsLinkOpen(payload) => {
+            ctx.hosts.open_link(&ctx, services, *payload).await;
+        }
+        SessionInboundMessage::HostsRouteFrame(payload) => {
+            ctx.hosts.frame(&ctx, &payload.route_id, payload.data.into()).await;
+        }
+        SessionInboundMessage::HostsRouteClose(payload) => {
+            ctx.hosts.close(&ctx, *payload).await;
+        }
+        SessionInboundMessage::HostsLinkAck(payload) => {
+            ctx.hosts.ack(*payload);
+        }
         // tunnels
         SessionInboundMessage::TunnelProvidersList(payload) => {
             services.workspace.tunnels().providers_list(&ctx, payload.request_id).await;

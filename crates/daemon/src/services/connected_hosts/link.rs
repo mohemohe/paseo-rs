@@ -14,7 +14,7 @@ use tokio_tungstenite::{
 };
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
-type Handler = Arc<dyn Fn(&Message) + Send + Sync>;
+type Handler = mpsc::Sender<Result<Message, Error>>;
 
 fn offline() -> Error {
     error(
@@ -28,7 +28,7 @@ pub(crate) struct LiveLink {
     pub(super) permissions: Option<Vec<DaemonPermission>>,
     tx: mpsc::Sender<Message>,
     pending: StdMutex<HashMap<String, oneshot::Sender<Value>>>,
-    handlers: StdMutex<HashMap<Uuid, Handler>>,
+    handlers: StdMutex<HashMap<String, Handler>>,
     down: watch::Sender<Option<Error>>,
 }
 
@@ -49,7 +49,7 @@ impl LiveLink {
         self.handlers.lock().unwrap().clear();
     }
     fn receive(&self, frame: Message) {
-        if let Message::Text(text) = &frame {
+        let (id, event) = if let Message::Text(text) = &frame {
             let Ok(value) = serde_json::from_str::<Value>(text) else {
                 return;
             };
@@ -62,30 +62,54 @@ impl LiveLink {
                 let _ = waiter.send(value["message"].clone());
                 return;
             }
-        } else if !frame.is_binary() {
+            let message = &value["message"];
+            let payload = &message["payload"];
+            let Some(id) = payload["subscriptionId"].as_str() else {
+                return;
+            };
+            let event = match message["type"].as_str() {
+                Some("hosts.route.frame") if payload["binary"] == false => {
+                    let Some(data) = payload["data"].as_str() else {
+                        return;
+                    };
+                    Ok(Message::text(data.to_owned()))
+                }
+                Some("hosts.route.closed") => Err(error(
+                    payload["code"].as_str().unwrap_or("host_offline"),
+                    payload["message"]
+                        .as_str()
+                        .unwrap_or("Host transport closed"),
+                )),
+                _ => return,
+            };
+            (id.to_owned(), event)
+        } else if let Message::Binary(bytes) = frame {
+            let Some((id, data)) = decode_host_route_frame(&bytes) else {
+                return;
+            };
+            (id, Ok(Message::binary(data.to_vec())))
+        } else {
             return;
-        }
-        let handlers: Vec<_> = self.handlers.lock().unwrap().values().cloned().collect();
-        for handler in handlers {
-            handler(&frame);
+        };
+        // Never block unrelated routes behind one slow receiver.
+        let mut handlers = self.handlers.lock().unwrap();
+        if let Some(handler) = handlers.get(&id)
+            && handler.try_send(event).is_err()
+        {
+            handlers.remove(&id);
         }
     }
-}
 
-// Logical routes share this single socket. Handlers run on its reader task and
-// should enqueue work without blocking. Text frames include the session envelope.
-#[allow(dead_code)]
-impl LiveLink {
     pub(crate) fn subscribe_down(&self) -> watch::Receiver<Option<Error>> {
         self.down.subscribe()
     }
-    pub(crate) fn register(&self, handler: Handler) -> Uuid {
-        let id = Uuid::new_v4();
-        self.handlers.lock().unwrap().insert(id, handler);
-        id
+    pub(super) fn register(&self, id: &str) -> mpsc::Receiver<Result<Message, Error>> {
+        let (tx, rx) = mpsc::channel(256);
+        self.handlers.lock().unwrap().insert(id.to_owned(), tx);
+        rx
     }
-    pub(crate) fn unregister(&self, id: Uuid) {
-        self.handlers.lock().unwrap().remove(&id);
+    pub(super) fn unregister(&self, id: &str) {
+        self.handlers.lock().unwrap().remove(id);
     }
     pub(crate) async fn send_text(&self, text: String) -> Result<(), Error> {
         self.tx
@@ -100,19 +124,27 @@ impl LiveLink {
             .map_err(|_| offline())
     }
     /// Accepts and returns the inner session message, including rpc_error.
-    pub(crate) async fn request(&self, mut message: Value) -> Result<Value, Error> {
+    pub(super) async fn request(
+        &self,
+        mut message: Value,
+        cancelled: impl Future<Output = ()>,
+    ) -> Result<Value, Error> {
         let id = Uuid::new_v4().to_string();
         message["requestId"] = json!(id);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id.clone(), tx);
-        let result = timeout(Duration::from_secs(15), async {
+        let request = async {
             self.send_text(json!({"type":"session","message":message}).to_string())
                 .await?;
             rx.await.map_err(|_| offline())
-        })
-        .await;
+        };
+        let result = tokio::select! {
+            result = request => result,
+            _ = cancelled => Err(error("host_offline", "Origin session closed or its authority changed")),
+            _ = sleep(super::session::CHANNEL_TIMEOUT) => Err(error("host_offline","Host handshake timed out")),
+        };
         self.pending.lock().unwrap().remove(&id);
-        result.map_err(|_| offline())?
+        result
     }
 }
 
@@ -304,7 +336,13 @@ impl ConnectedHostsService {
                 let mut state = self.state.lock().await;
                 let Ok(index) = state.index(&id) else { return };
                 if let Some(link) = state.live.remove(&id) {
-                    link.close(failure.clone());
+                    let server = state.rows[index]
+                        .host
+                        .server_id
+                        .0
+                        .as_deref()
+                        .unwrap_or(id.as_str());
+                    link.close(error("host_offline", format!("Host {server} disconnected")));
                 }
                 let host = &mut state.rows[index].host;
                 host.status = if terminal {
@@ -341,14 +379,14 @@ mod tests {
         let (tx, mut frames) = mpsc::channel(8);
         let link = LiveLink::new(info, tx);
         let mut down = link.subscribe_down();
-        let (events, mut received) = mpsc::unbounded_channel();
-        let handler = link.register(Arc::new(move |frame| {
-            events.send(frame.clone()).unwrap();
-        }));
-        let event=Message::text(json!({"type":"session","message":{"type":"hosts.route.closed","payload":{"routeId":"r"}}}).to_string());
-        let binary = Message::binary(vec![0x30, 1]);
+        let mut received = link.register("r");
+        let event=Message::text(json!({"type":"session","message":{"type":"hosts.route.frame","payload":{"subscriptionId":"r","binary":false,"data":"inner"}}}).to_string());
+        let binary = Message::binary(encode_host_route_frame("r", &[0, 255]).unwrap());
         let (response, ()) = tokio::join!(
-            link.request(json!({"type":"hosts.link.open.request","channelId":"c"})),
+            link.request(
+                json!({"type":"hosts.link.open.request","channelId":"c"}),
+                std::future::pending()
+            ),
             async {
                 let frame = frames.recv().await.unwrap();
                 let sent: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
@@ -358,9 +396,15 @@ mod tests {
             }
         );
         assert_eq!(response.unwrap()["payload"]["routeId"], "r");
-        assert_eq!(received.try_recv().unwrap(), event);
-        assert_eq!(received.try_recv().unwrap(), binary);
-        link.unregister(handler);
+        assert_eq!(
+            received.try_recv().unwrap().unwrap(),
+            Message::text("inner")
+        );
+        assert_eq!(
+            received.try_recv().unwrap().unwrap(),
+            Message::binary(vec![0, 255])
+        );
+        link.unregister("r");
         link.receive(event);
         assert!(received.try_recv().is_err());
         link.close(offline());

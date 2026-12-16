@@ -1,5 +1,10 @@
 pub(crate) mod link;
+mod route;
+mod session;
 mod target;
+mod virtual_socket;
+
+pub(crate) use session::HostSession;
 
 use crate::router::SessionContext;
 use link::LiveLink;
@@ -91,7 +96,7 @@ impl State {
 
 pub(crate) struct ConnectedHostsService {
     identity: HostDirectorySelf,
-    source: String,
+    route_slots: Arc<tokio::sync::Semaphore>,
     version: Option<String>,
     path: PathBuf,
     load_failed: bool,
@@ -131,7 +136,7 @@ impl ConnectedHostsService {
                     .clone()
                     .unwrap_or_else(|| info.server_id.as_str().into()),
             },
-            source: info.source_id.clone().unwrap_or_default(),
+            route_slots: Arc::new(tokio::sync::Semaphore::new(128)),
             version: info.version.clone(),
             path,
             load_failed: rows.is_err(),
@@ -204,7 +209,6 @@ impl ConnectedHostsService {
         }
     }
 
-    #[allow(dead_code)] // Consumed by the logical routing service.
     pub(crate) async fn lookup(&self, id: &str) -> Result<(ConnectedHost, Arc<LiveLink>), Error> {
         let state = self.state.lock().await;
         let row = state
@@ -218,10 +222,18 @@ impl ConnectedHostsService {
                 format!("Enable host {id} before using it"),
             ));
         }
+        if row.host.status != HostStatus::Online {
+            return Err(row
+                .host
+                .error
+                .0
+                .clone()
+                .unwrap_or_else(|| error("host_offline", format!("Host {id} is offline"))));
+        }
         let link = state
             .live
             .get(&row.host.registration_id)
-            .ok_or_else(|| error("host_offline", format!("Host {id} is offline")))?;
+            .ok_or_else(|| error("host_offline", "Host is offline"))?;
         Ok((state.summary(row), link.clone()))
     }
 
@@ -309,7 +321,7 @@ impl ConnectedHostsService {
     }
 
     pub(crate) async fn add(self: &Arc<Self>, ctx: &SessionContext, p: HostsAddRequestPayload) {
-        match self.insert(p.input).await {
+        match self.insert(ctx.hosts.source(), p.input).await {
             Ok(host) => {
                 ctx.send_session(SessionOutboundMessage::HostsAddResponse {
                     payload: Box::new(HostsAddResponsePayload {
@@ -323,11 +335,15 @@ impl ConnectedHostsService {
         }
     }
 
-    async fn insert(self: &Arc<Self>, input: HostsAddInput) -> Result<ConnectedHost, Error> {
+    async fn insert(
+        self: &Arc<Self>,
+        source_id: &str,
+        input: HostsAddInput,
+    ) -> Result<ConnectedHost, Error> {
         let mut state = self.writable().await?;
         let target = target::parse(&input.connection)?;
         let source = HostSource {
-            id: self.source.clone(),
+            id: source_id.to_owned(),
             key: input
                 .source_key
                 .unwrap_or_else(|| Uuid::new_v4().to_string()),
@@ -380,7 +396,7 @@ impl ConnectedHostsService {
     }
 
     fn manages(&self, ctx: &SessionContext, row: &Saved) -> bool {
-        row.host.source.id == self.source
+        row.host.source.id == ctx.hosts.source()
             || ctx.has_any_permission(&[DaemonPermission::AccessManage])
     }
 
