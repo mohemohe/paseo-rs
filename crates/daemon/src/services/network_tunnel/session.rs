@@ -290,6 +290,7 @@ impl Channel {
 struct Session<'a> {
     out: &'a OutboundSender,
     streams: Vec<Channel>,
+    next_stream: usize,
     listeners: Listeners,
     connection: Window,
     timeouts: Timeouts,
@@ -331,6 +332,7 @@ impl<'a> Session<'a> {
         Self {
             out,
             streams: Vec::new(),
+            next_stream: 0,
             listeners,
             connection: Window::new(CONNECTION_WINDOW),
             timeouts,
@@ -363,17 +365,30 @@ impl<'a> Session<'a> {
                         _ => return Err((1002, "Expected binary tunnel frame".into())),
                     }
                 }
-                (index, event) = poll_fn(|cx| {
-                    for (i, stream) in self.streams.iter_mut().enumerate() {
-                        if let Poll::Ready(event) = stream.poll(cx, self.connection.send, &mut buffer) {
-                            return Poll::Ready((i, event));
-                        }
-                    }
-                    Poll::Pending
-                }) => self.tcp_event(index, event).await?,
+                (index, event) = poll_fn(|cx| self.poll_tcp(cx, &mut buffer)) => {
+                    self.tcp_event(index, event).await?;
+                }
             }
         }
     }
+
+    fn poll_tcp(
+        &mut self,
+        cx: &mut Context<'_>,
+        buffer: &mut [u8],
+    ) -> Poll<(usize, Result<Event, Failure>)> {
+        let len = self.streams.len();
+        for offset in 0..len {
+            let index = (self.next_stream + offset) % len;
+            if let Poll::Ready(event) = self.streams[index].poll(cx, self.connection.send, buffer) {
+                // Delay wrapping so a newly appended Open gets a turn too.
+                self.next_stream = index + 1;
+                return Poll::Ready((index, event));
+            }
+        }
+        Poll::Pending
+    }
+
     async fn consumed(&mut self, n: u32) -> SessionResult {
         if let Some(update) = self.connection.consume(n) {
             send(self.out, 0, update).await?;
@@ -382,6 +397,9 @@ impl<'a> Session<'a> {
     }
     async fn remove(&mut self, index: usize) -> SessionResult {
         let stream = self.streams.remove(index);
+        if index < self.next_stream {
+            self.next_stream -= 1;
+        }
         // Unwritten bytes no longer occupy connection receive credit.
         self.consumed(stream.upload.len() as u32).await
     }
@@ -562,6 +580,37 @@ mod tests {
             session.run(&mut input).await,
             Err((1001, "Tunnel liveness timeout".into()))
         );
+    }
+
+    #[tokio::test]
+    async fn busy_stream_yields_to_open() {
+        let (_cancel, rx) = watch::channel(false);
+        let (out, _messages) = outbound_channel(4, rx);
+        let mut session = Session::new(&out, DEFAULTS, Default::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let channel = |id| {
+            Channel::new(
+                id,
+                addr.ip().to_string(),
+                addr.port(),
+                DEFAULTS.connect,
+                Default::default(),
+            )
+        };
+        let mut busy = channel(1);
+        busy.socket = Socket::Open(TcpStream::connect(addr).await.unwrap());
+        busy.download.extend(b"abc");
+        busy.window.send = 1;
+        session.streams.push(busy);
+        let mut buffer = [0; 16];
+        assert_eq!(poll_fn(|cx| session.poll_tcp(cx, &mut buffer)).await.0, 0);
+        let mut opening = channel(2);
+        let connected = TcpStream::connect(addr).await.unwrap();
+        opening.socket = Socket::Connecting(Box::pin(async move { Ok(connected) }));
+        session.streams.push(opening);
+        assert_eq!(poll_fn(|cx| session.poll_tcp(cx, &mut buffer)).await.0, 1);
+        assert_eq!(poll_fn(|cx| session.poll_tcp(cx, &mut buffer)).await.0, 0);
     }
 
     #[tokio::test]

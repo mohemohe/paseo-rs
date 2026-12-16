@@ -149,11 +149,11 @@ impl Route {
         let mut down = self.link.subscribe_down();
         let mut disconnect = self.endpoint.ctx.disconnect_watch();
         let mut sequence = 0u64;
-        loop {
+        let failure = loop {
             tokio::select! {
                 _ = async { let _ = disconnect.wait_for(|v| *v).await; } => return Ok(()),
                 _ = async { let _ = down.wait_for(Option::is_some).await; } => {
-                    return Err(down.borrow().clone().unwrap_or_else(|| self.disconnected()));
+                    break down.borrow().clone().unwrap_or_else(|| self.disconnected());
                 }
                 _ = sleep_until(deadline), if self.phase != Phase::Verified => {
                     return Err(error("host_offline","Host handshake timed out"));
@@ -161,23 +161,34 @@ impl Route {
                 frame = self.endpoint.input.recv() => {
                     let Some(frame) = frame else { return Ok(()) };
                     if self.endpoint.input.is_closed() { return Ok(()); }
-                    self.send_frame(&remote.route_id,frame).await?;
+                    if let Err(err) = self.send_frame(&remote.route_id,frame).await { break err; }
                 }
                 event = incoming.recv() => {
                     let Some(event) = event else {
                         return Err(down.borrow().clone().unwrap_or_else(|| error("resource_limit","The receiving client cannot keep up with host output")));
                     };
-                    let frame = event?;
+                    self.forward_reply(event?).await?;
                     sequence += 1;
-                    if self.phase == Phase::Verified || self.verify(&frame)? {
-                        session::output(&self.endpoint.ctx,&self.endpoint.id,frame,false).await?;
-                    }
-                    if remote.flow_control == Some(true) {
-                        self.send(json!({"type":"hosts.link.ack.request","routeId":remote.route_id,"sequence":sequence})).await?;
+                    if remote.flow_control == Some(true) && down.borrow().is_none()
+                        && let Err(err) = self.send(json!({"type":"hosts.link.ack.request","routeId":remote.route_id,"sequence":sequence})).await {
+                        break err;
                     }
                 }
             }
+        };
+        // EOF can race both the down notification and a failed write. Deliver
+        // buffered replies in order without sending ACKs on the dead link.
+        while let Ok(event) = incoming.try_recv() {
+            self.forward_reply(event?).await?;
         }
+        Err(down.borrow().clone().unwrap_or(failure))
+    }
+
+    async fn forward_reply(&mut self, frame: Message) -> Result<(), Error> {
+        if self.phase == Phase::Verified || self.verify(&frame)? {
+            session::output(&self.endpoint.ctx, &self.endpoint.id, frame, false).await?;
+        }
+        Ok(())
     }
 
     async fn send_frame(&mut self, id: &str, frame: Message) -> Result<(), Error> {

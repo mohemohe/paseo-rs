@@ -401,7 +401,24 @@ async fn wire_hello_verification_and_forwarding_acks() {
             );
         }
     }
-    drop(ws);
+    // Flush replies and EOF together. Read directly because event() buffers
+    // unrelated events and would hide a premature route closure.
+    for id in 1..=3 {
+        ws.feed(frame(&json!({"type":"session","message":{"type":"daemon.update.response","payload":{"requestId":id.to_string()}}}))).await.unwrap();
+    }
+    ws.close(None).await.unwrap();
+    for id in 1..=3 {
+        loop {
+            let message = client.next().await;
+            if message["type"] == "hosts.route.frame" {
+                let reply: Value =
+                    serde_json::from_str(message["payload"]["data"].as_str().unwrap()).unwrap();
+                assert_eq!(reply["message"]["payload"]["requestId"], id.to_string());
+                break;
+            }
+            assert_ne!(message["type"], "hosts.route.closed");
+        }
+    }
     let closed = client.event("hosts.route.closed").await;
     assert_eq!(closed["message"], "Host pinned disconnected");
     a.shutdown().await.unwrap();
