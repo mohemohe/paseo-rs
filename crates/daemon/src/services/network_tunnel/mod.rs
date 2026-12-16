@@ -23,6 +23,20 @@ pub(crate) struct Network {
     listeners: Arc<Mutex<Manager>>,
 }
 
+#[derive(Clone, Default)]
+pub(super) struct ListenerCheck(Arc<Mutex<Manager>>);
+
+impl ListenerCheck {
+    pub(super) async fn owns(&self, host: &str, port: u16) -> std::io::Result<bool> {
+        if !self.0.lock().await.has_port(port) {
+            return Ok(false);
+        }
+        let host = host.trim_matches(['[', ']']);
+        let addresses: Vec<_> = tokio::net::lookup_host((host, port)).await?.collect();
+        Ok(self.0.lock().await.owns_destination(&addresses))
+    }
+}
+
 impl Network {
     pub(super) fn new(interfaces: Arc<dyn NetworkInterfaces>) -> Self {
         Self {
@@ -73,6 +87,10 @@ impl Network {
         }
         let mut manager = self.listeners.lock().await;
         manager.main = Some(main);
+        services
+            .workspace
+            .tunnels()
+            .set_listener_check(ListenerCheck(self.listeners.clone()));
         manager.startup = entries.join(",");
         for address in entries.into_iter().skip(1) {
             manager.add(address).await;

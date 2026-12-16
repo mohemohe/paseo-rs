@@ -169,7 +169,7 @@ impl ConnectedHostsService {
             "clientType":"cli","protocolVersion":WS_PROTOCOL_VERSION,"hostLink":true,
             "clientInfo":{"name":self.identity.label,"appKind":"daemon","platform":platform},
             "capabilities":{
-                "owned_subscriptions":true,"explicit_event_subscriptions":true,"binary_chunking_v1":true,
+                "owned_subscriptions":true,"explicit_event_subscriptions":true,
                 "hello_rejection":true,"evolvable_hello_rejection":true,
                 "plugin_binary_payloads":true,"agent_active_turn_behaviors":true,
                 "projected_subagent_timeline":true,"workspace_setup_blocked":true,

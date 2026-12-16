@@ -246,7 +246,7 @@ async fn handshake_rejection_and_identity_pin() {
         assert_eq!(hello["clientInfo"]["appKind"], "daemon");
         assert_eq!(hello["capabilities"]["owned_subscriptions"], true);
         assert_eq!(hello["capabilities"]["explicit_event_subscriptions"], true);
-        assert_eq!(hello["capabilities"]["binary_chunking_v1"], true);
+        assert!(hello["capabilities"].get("binary_chunking_v1").is_none());
         socket
             .send(Message::text(response.to_string()))
             .await

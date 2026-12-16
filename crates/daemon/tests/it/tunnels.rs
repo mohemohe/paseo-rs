@@ -151,6 +151,26 @@ async fn providers_and_observed_lifecycle() {
 }
 
 #[tokio::test]
+async fn rejects_daemon_listener_before_provider_open() {
+    let home = tempfile::tempdir().unwrap();
+    let (daemon, fake) = start_tunnels(home.path()).await;
+    let mut client = Client::connect(&daemon, Some(json!(["tunnel.manage"]))).await;
+    for host in [daemon.local_addr().ip().to_string(), "localhost".into()] {
+        let mut request = open();
+        request["host"] = json!(host);
+        request["port"] = json!(daemon.local_addr().port());
+        let error = client.request(request, "rpc_error").await;
+        assert_eq!(error["code"], "invalid_target");
+        assert_eq!(
+            error["error"],
+            "Tunnel target must not be the daemon's own listener"
+        );
+    }
+    assert!(fake.opens().is_empty());
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn open_errors_and_permissions() {
     let home = tempfile::tempdir().unwrap();
     let (daemon, fake) = start_tunnels(home.path()).await;

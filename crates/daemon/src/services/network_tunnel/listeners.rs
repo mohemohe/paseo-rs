@@ -67,20 +67,27 @@ impl Default for Manager {
     }
 }
 impl Manager {
-    pub fn owns_destination(&self, addresses: &[SocketAddr]) -> bool {
+    fn bound_addresses(&self) -> impl Iterator<Item = SocketAddr> + '_ {
         self.main
             .into_iter()
             .chain(self.active.iter().filter_map(|l| *l.bound_addr.borrow()))
-            .any(|listener| {
-                let ip = listener.ip().to_canonical();
-                addresses.iter().any(|addr| {
-                    let dest = addr.ip().to_canonical();
-                    listener.port() == addr.port()
-                        && (ip == dest
-                            || ip.is_unspecified()
-                            || (ip.is_loopback() && (dest.is_loopback() || dest.is_unspecified())))
-                })
+    }
+
+    pub fn has_port(&self, port: u16) -> bool {
+        self.bound_addresses().any(|addr| addr.port() == port)
+    }
+
+    pub fn owns_destination(&self, addresses: &[SocketAddr]) -> bool {
+        self.bound_addresses().any(|listener| {
+            let ip = listener.ip().to_canonical();
+            addresses.iter().any(|addr| {
+                let dest = addr.ip().to_canonical();
+                listener.port() == addr.port()
+                    && (ip == dest
+                        || ip.is_unspecified()
+                        || (ip.is_loopback() && (dest.is_loopback() || dest.is_unspecified())))
             })
+        })
     }
 
     pub async fn add(&mut self, address: String) {

@@ -50,30 +50,32 @@ impl TunnelService {
             // Buffer updates until the initial snapshot is in the session queue.
             let (start, ready) = tokio::sync::oneshot::channel();
             start_observer = Some(start);
+            let observers = self.0.clone();
+            let observer_id = key.clone();
             let task = tokio::spawn(async move {
-                if ready.await.is_err() {
-                    return;
-                }
-                loop {
-                    let exposure = tokio::select! {
-                        _ = disconnect.wait_for(|v| *v) => break,
-                        item = rx.recv() => match item {
-                            Some(item) => item,
-                            None => break,
+                if ready.await.is_ok() {
+                    loop {
+                        let exposure = tokio::select! {
+                            _ = disconnect.wait_for(|v| *v) => break,
+                            item = rx.recv() => match item {
+                                Some(item) => item,
+                                None => break,
+                            }
+                        };
+                        if !outbound
+                            .send_session(Out::TunnelExposureChanged {
+                                payload: Box::new(TunnelExposureChangedPayload {
+                                    subscription_id: id.clone(),
+                                    exposure,
+                                }),
+                            })
+                            .await
+                        {
+                            break;
                         }
-                    };
-                    if !outbound
-                        .send_session(Out::TunnelExposureChanged {
-                            payload: Box::new(TunnelExposureChangedPayload {
-                                subscription_id: id.clone(),
-                                exposure,
-                            }),
-                        })
-                        .await
-                    {
-                        break;
                     }
                 }
+                observers.lock().unwrap().observers.remove(&observer_id);
             });
             let state = self.0.clone();
             let release_id = key.clone();
