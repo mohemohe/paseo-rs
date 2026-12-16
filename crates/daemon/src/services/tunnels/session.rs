@@ -24,7 +24,9 @@ impl TunnelService {
         ctx: &SessionContext,
         p: TunnelExposuresListRequestPayload,
     ) {
+        let mut exposures = None;
         let mut subscription_id = None;
+        let mut start_observer = None;
         if p.observe == Some(true) {
             let ids = match ctx.begin_subscription(&p.request_id, None) {
                 Ok(ids) => ids,
@@ -45,7 +47,13 @@ impl TunnelService {
             let key = ids.id.clone();
             let (tx, mut rx) = mpsc::unbounded_channel();
             let mut disconnect = ctx.disconnect_watch();
+            // Buffer updates until the initial snapshot is in the session queue.
+            let (start, ready) = tokio::sync::oneshot::channel();
+            start_observer = Some(start);
             let task = tokio::spawn(async move {
+                if ready.await.is_err() {
+                    return;
+                }
                 loop {
                     let exposure = tokio::select! {
                         _ = disconnect.wait_for(|v| *v) => break,
@@ -79,21 +87,27 @@ impl TunnelService {
                     })
                 }),
                 || {
-                    self.0.lock().unwrap().observers.insert(key, tx);
+                    let mut state = self.0.lock().unwrap();
+                    state.observers.insert(key, tx);
+                    exposures = Some(state.list());
                 },
             );
             for release in displaced {
                 release().await;
             }
         }
-        ctx.send_session(Out::TunnelExposuresListResponse {
-            payload: Box::new(TunnelExposuresListResponsePayload {
-                request_id: p.request_id,
-                exposures: self.list(),
-                subscription_id,
-            }),
-        })
-        .await;
+        let sent = ctx
+            .send_session(Out::TunnelExposuresListResponse {
+                payload: Box::new(TunnelExposuresListResponsePayload {
+                    request_id: p.request_id,
+                    exposures: exposures.unwrap_or_else(|| self.list()),
+                    subscription_id,
+                }),
+            })
+            .await;
+        if let (true, Some(start)) = (sent, start_observer) {
+            let _ = start.send(());
+        }
     }
 
     pub(crate) async fn exposure_open(

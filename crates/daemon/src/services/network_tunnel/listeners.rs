@@ -1,12 +1,5 @@
 use paseo_protocol::{ExtraListener, ExtraListenerState};
-use std::{
-    io,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
+use std::{io, net::SocketAddr, time::Duration};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{mpsc, watch},
@@ -28,7 +21,7 @@ impl Receiver {
 }
 pub(super) struct Listener {
     address: String,
-    listening: Arc<AtomicBool>,
+    bound_addr: watch::Receiver<Option<SocketAddr>>,
     task: JoinHandle<()>,
     removed: watch::Sender<()>,
 }
@@ -36,7 +29,7 @@ impl Listener {
     pub fn status(&self) -> ExtraListener {
         ExtraListener {
             address: self.address.clone(),
-            state: if self.listening.load(Ordering::Acquire) {
+            state: if self.bound_addr.borrow().is_some() {
                 ExtraListenerState::Listening
             } else {
                 ExtraListenerState::Waiting
@@ -51,6 +44,7 @@ impl Listener {
 }
 pub(super) struct Manager {
     _main: watch::Sender<()>,
+    pub main: Option<SocketAddr>,
     pub startup: String,
     pub active: Vec<Listener>,
     pub receiver: Option<Receiver>,
@@ -62,6 +56,7 @@ impl Default for Manager {
         let (sender, queue) = mpsc::channel(32);
         let (keep_main, main) = watch::channel(());
         Self {
+            main: None,
             startup: String::new(),
             active: vec![],
             receiver: Some(Receiver { queue, main }),
@@ -72,20 +67,37 @@ impl Default for Manager {
     }
 }
 impl Manager {
+    pub fn owns_destination(&self, addresses: &[SocketAddr]) -> bool {
+        self.main
+            .into_iter()
+            .chain(self.active.iter().filter_map(|l| *l.bound_addr.borrow()))
+            .any(|listener| {
+                let ip = listener.ip().to_canonical();
+                addresses.iter().any(|addr| {
+                    let dest = addr.ip().to_canonical();
+                    listener.port() == addr.port()
+                        && (ip == dest
+                            || ip.is_unspecified()
+                            || (ip.is_loopback() && (dest.is_loopback() || dest.is_unspecified())))
+                })
+            })
+    }
+
     pub async fn add(&mut self, address: String) {
         let initial = TcpListener::bind(&address).await.ok();
-        let listening = Arc::new(AtomicBool::new(initial.is_some()));
+        let (listening, bound_addr) =
+            watch::channel(initial.as_ref().and_then(|l| l.local_addr().ok()));
         let removed = watch::channel(()).0;
         let task = tokio::spawn(serve(
             address.clone(),
             initial,
-            listening.clone(),
+            listening,
             self.sender.clone(),
             removed.subscribe(),
         ));
         self.active.push(Listener {
             address,
-            listening,
+            bound_addr,
             task,
             removed,
         });
@@ -94,13 +106,13 @@ impl Manager {
 async fn serve(
     address: String,
     mut bound: Option<TcpListener>,
-    listening: Arc<AtomicBool>,
+    listening: watch::Sender<Option<SocketAddr>>,
     sender: mpsc::Sender<Accepted>,
     mut removed: watch::Receiver<()>,
 ) {
     loop {
         if let Some(listener) = bound.take() {
-            listening.store(true, Ordering::Release);
+            listening.send_replace(listener.local_addr().ok());
             loop {
                 tokio::select! {
                     _ = removed.changed() => return,
@@ -112,7 +124,7 @@ async fn serve(
                     }
                 }
             }
-            listening.store(false, Ordering::Release);
+            listening.send_replace(None);
         }
         tokio::select! {
             _ = removed.changed() => return,
@@ -145,7 +157,11 @@ mod tests {
         })
         .await
         .unwrap();
+        assert!(manager.owns_destination(&[address]));
+        let alias = SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), address.port());
+        assert!(manager.owns_destination(&[alias]));
         manager.active.pop().unwrap().stop().await;
+        assert!(!manager.owns_destination(&[address]));
         TcpListener::bind(address).await.unwrap();
     }
 }

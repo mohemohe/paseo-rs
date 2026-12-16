@@ -32,6 +32,7 @@ async fn tickets_and_permissions() {
     let home = tempfile::tempdir().unwrap();
     let daemon = start(home.path()).await;
     let (mut client, info) = Client::connect_with_options(&daemon, None, true).await;
+    assert_eq!(info["features"]["providerShownModels"], true);
     assert_eq!(info["features"]["tailscale"], true);
     assert_eq!(info["features"]["networkTunnel"], true);
     assert_eq!(info["features"]["routedNetworkTunnel"], true);
@@ -70,7 +71,8 @@ async fn missing_interface() {
     let result = client
         .request(json!({"type":SET,"enabled":true}), "rpc_error")
         .await;
-    assert_eq!(result["error"], "Tailscale is not running");
+    assert_eq!(result["code"], "handler_error");
+    assert_eq!(result["error"], "Request failed: Tailscale is not running");
     daemon.shutdown().await.unwrap();
 }
 
@@ -132,12 +134,14 @@ async fn toggle_persist_restart_and_confirm() {
         assert_eq!(saved()["daemon"]["listen"], format!("0,{address}"));
         assert_eq!(saved()["pluginsEnabled"], false);
     }
-    config.listen = saved()["daemon"]["listen"].as_str().unwrap().into();
+    let main = daemon.local_addr();
+    config.listen = main.to_string();
     daemon.shutdown().await.unwrap();
     let daemon = start_daemon_with_integrations(config, integrations)
         .await
         .unwrap();
     let mut client = Client::connect(&daemon, None).await;
+    assert_eq!(daemon.local_addr(), main);
     let status = || json!({"type":"daemon.get_status.request","includeProviders":false});
     let result = client.request(status(), "daemon.get_status.response").await;
     assert_eq!(result["extraListeners"][0]["address"], address);
@@ -335,6 +339,24 @@ async fn destination_and_protocol_errors() {
     for (id, host, port, expected) in [
         (1, "127.0.0.1", refused, CloseReason::ConnectRefused),
         (2, "169.254.169.254", 80, CloseReason::PolicyDenied),
+        (
+            3,
+            "127.0.0.1",
+            daemon.local_addr().port(),
+            CloseReason::PolicyDenied,
+        ),
+        (
+            4,
+            "::1",
+            daemon.local_addr().port(),
+            CloseReason::PolicyDenied,
+        ),
+        (
+            5,
+            "localhost",
+            daemon.local_addr().port(),
+            CloseReason::PolicyDenied,
+        ),
     ] {
         send(
             &mut socket,

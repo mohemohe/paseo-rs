@@ -644,7 +644,7 @@ async fn start_daemon_internal(
         lock_started_at: acquisition.lock_started_at.clone(),
     });
 
-    services.network.start(&config.listen).await;
+    services.network.start(&config.listen, &services).await;
     let plugin_startup_services = Arc::clone(&services);
     drop(tokio::spawn(async move {
         plugin_startup_services.start_configured_plugins().await;
@@ -1061,6 +1061,7 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
         local_credential_auth: Some(false),
         capabilities: None,
         features: Some(BTreeMap::from([
+            ("providerShownModels".into(), Value::Bool(true)),
             ("connectedHosts".into(), Value::Bool(true)),
             ("hostMultiplexing".into(), Value::Bool(true)),
             ("networkTunnel".into(), Value::Bool(true)),

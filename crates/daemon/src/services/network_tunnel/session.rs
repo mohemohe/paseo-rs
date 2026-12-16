@@ -1,4 +1,4 @@
-use super::{Network, destination_policy};
+use super::{Network, destination_policy, listeners::Manager};
 use crate::router::OutboundSender;
 use futures_util::{Stream, StreamExt, future::BoxFuture};
 use paseo_protocol::{
@@ -13,16 +13,19 @@ use std::{
     future::poll_fn,
     io,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
     time::{Duration, SystemTime},
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpStream,
-    sync::watch,
+    sync::{Mutex, watch},
     time::{self, Instant},
 };
 use tokio_tungstenite::tungstenite::{Message, protocol::CloseFrame};
+
+type Listeners = Arc<Mutex<Manager>>;
 
 struct Timeouts {
     connect: Duration,
@@ -89,7 +92,7 @@ impl Network {
         if !out.send_text(serde_json::to_string(&ready).unwrap()).await {
             return;
         }
-        let mut session = Session::new(out, DEFAULTS);
+        let mut session = Session::new(out, DEFAULTS, self.listeners.clone());
         tokio::select! {
             _ = shutdown.changed() => {
                 out.send_close(1001, "Server shutting down").await;
@@ -125,8 +128,19 @@ fn socket_error(err: io::Error) -> Failure {
     (reason, err.to_string())
 }
 
-async fn dial(host: String, port: u16, timeout: Duration) -> Result<TcpStream, Failure> {
+async fn dial(
+    host: String,
+    port: u16,
+    timeout: Duration,
+    listeners: Listeners,
+) -> Result<TcpStream, Failure> {
     let addresses = destination_policy::resolve(&host, port).await?;
+    if listeners.lock().await.owns_destination(&addresses) {
+        return Err((
+            Reason::PolicyDenied,
+            "Daemon listener is blocked by tunnel policy".into(),
+        ));
+    }
     let deadline = Instant::now() + timeout;
     let mut last = (Reason::InternalError, "No addresses to dial".into());
     for address in addresses {
@@ -206,10 +220,10 @@ enum Event {
 }
 
 impl Channel {
-    fn new(id: u32, host: String, port: u16, timeout: Duration) -> Self {
+    fn new(id: u32, host: String, port: u16, timeout: Duration, listeners: Listeners) -> Self {
         Self {
             id,
-            socket: Socket::Connecting(Box::pin(dial(host, port, timeout))),
+            socket: Socket::Connecting(Box::pin(dial(host, port, timeout, listeners))),
             window: Window::new(STREAM_WINDOW),
             upload: VecDeque::new(),
             download: VecDeque::new(),
@@ -276,6 +290,7 @@ impl Channel {
 struct Session<'a> {
     out: &'a OutboundSender,
     streams: Vec<Channel>,
+    listeners: Listeners,
     connection: Window,
     timeouts: Timeouts,
 }
@@ -312,10 +327,11 @@ async fn reject(
 }
 
 impl<'a> Session<'a> {
-    fn new(out: &'a OutboundSender, timeouts: Timeouts) -> Self {
+    fn new(out: &'a OutboundSender, timeouts: Timeouts, listeners: Listeners) -> Self {
         Self {
             out,
             streams: Vec::new(),
+            listeners,
             connection: Window::new(CONNECTION_WINDOW),
             timeouts,
         }
@@ -446,8 +462,13 @@ impl<'a> Session<'a> {
                     )
                     .await;
                 }
-                self.streams
-                    .push(Channel::new(id, host, port, self.timeouts.connect));
+                self.streams.push(Channel::new(
+                    id,
+                    host,
+                    port,
+                    self.timeouts.connect,
+                    self.listeners.clone(),
+                ));
             }
             Close { .. } => {
                 if let Some(i) = index {
@@ -534,6 +555,7 @@ mod tests {
                 check: Duration::from_millis(5),
                 ..DEFAULTS
             },
+            Default::default(),
         );
         let mut input = futures_util::stream::pending::<Result<Message, ()>>();
         assert_eq!(
@@ -546,7 +568,7 @@ mod tests {
     async fn reserve_before_dns() {
         let (_cancel, rx) = watch::channel(false);
         let (out, mut messages) = outbound_channel(4, rx);
-        let mut session = Session::new(&out, DEFAULTS);
+        let mut session = Session::new(&out, DEFAULTS, Default::default());
         let open = |stream_id| Frame {
             stream_id,
             flags: 0,
@@ -583,7 +605,13 @@ mod tests {
         let (mut peer, _) = listener.accept().await.unwrap();
         peer.write_all(b"abcdef").await.unwrap();
         peer.shutdown().await.unwrap();
-        let mut stream = Channel::new(1, "localhost".into(), 80, DEFAULTS.connect);
+        let mut stream = Channel::new(
+            1,
+            "localhost".into(),
+            80,
+            DEFAULTS.connect,
+            Default::default(),
+        );
         stream.socket = Socket::Open(client);
         stream.window.send = 3;
         let mut buffer = [0; 16];

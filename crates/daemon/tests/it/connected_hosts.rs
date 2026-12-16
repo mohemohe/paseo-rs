@@ -176,6 +176,49 @@ async fn source_key_and_validation() {
 }
 
 #[tokio::test]
+async fn tcp_password_and_authentication_close() {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::{accept_async, tungstenite::protocol::CloseFrame};
+
+    let home = tempfile::tempdir().unwrap();
+    let a = start(home.path()).await;
+    let mut client = Client::connect(&a, None).await;
+    let sid = observe(&mut client).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let id = add(&mut client, format!("tcp://{address}?password=private")).await;
+    timeout(Duration::from_secs(10), async {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = accept_async(stream).await.unwrap();
+        let frame = socket.next().await.unwrap().unwrap();
+        let hello: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        assert_eq!(
+            hello["auth"],
+            json!({"kind":"password","password":"private"})
+        );
+        socket
+            .close(Some(CloseFrame {
+                code: 4401.into(),
+                reason: "private".into(),
+            }))
+            .await
+            .unwrap();
+    })
+    .await
+    .unwrap();
+    let rejected = wait(&mut client, &sid, &id, "error").await;
+    assert_eq!(rejected["targetDescription"], format!("tcp://{address}"));
+    assert!(!rejected.to_string().contains("private"));
+    assert_eq!(rejected["error"]["code"], "authentication_failed");
+    assert_eq!(
+        rejected["error"]["message"],
+        "Host rejected the credentials. Replace the connection credentials."
+    );
+    assert!(rejected["nextRetryAt"].is_null());
+    a.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn handshake_rejection_and_identity_pin() {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::{accept_async, tungstenite::Message};

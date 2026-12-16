@@ -242,6 +242,7 @@ impl ConnectedHostsService {
             return fail(ctx, p.request_id, "hosts.list.request", unexpected()).await;
         }
         let mut subscription_id = None;
+        let mut start_observer = None;
         let mut displaced = Vec::new();
         let state = self.state.lock().await;
         if p.observe == Some(true) {
@@ -264,7 +265,13 @@ impl ConnectedHostsService {
             let id = ids.response_id.clone();
             subscription_id = Some(id.clone());
             let service = Arc::downgrade(self);
+            // Buffer updates until the initial snapshot is in the session queue.
+            let (start, ready) = tokio::sync::oneshot::channel();
+            start_observer = Some(start);
             let task = tokio::spawn(async move {
+                if ready.await.is_err() {
+                    return;
+                }
                 loop {
                     let next = tokio::select! {
                         _ = disconnect.wait_for(|closed| *closed) => break,
@@ -310,14 +317,18 @@ impl ConnectedHostsService {
         for release in displaced {
             release().await;
         }
-        ctx.send_session(SessionOutboundMessage::HostsListResponse {
-            payload: Box::new(HostsListResponsePayload {
-                request_id: p.request_id,
-                directory,
-                subscription_id,
-            }),
-        })
-        .await;
+        let sent = ctx
+            .send_session(SessionOutboundMessage::HostsListResponse {
+                payload: Box::new(HostsListResponsePayload {
+                    request_id: p.request_id,
+                    directory,
+                    subscription_id,
+                }),
+            })
+            .await;
+        if let (true, Some(start)) = (sent, start_observer) {
+            let _ = start.send(());
+        }
     }
 
     pub(crate) async fn add(self: &Arc<Self>, ctx: &SessionContext, p: HostsAddRequestPayload) {

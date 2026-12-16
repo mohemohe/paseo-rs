@@ -1,6 +1,7 @@
 use super::*;
 use crate::router::{iso8601_utc_from_unix_ms, iso8601_utc_now, unix_time_ms};
 use futures_util::{SinkExt, StreamExt};
+use paseo_protocol::binary_frames::MAX_WEBSOCKET_MESSAGE_BYTES;
 use serde_json::{Value, json};
 use std::{sync::Mutex as StdMutex, time::Duration};
 use tokio::{
@@ -9,12 +10,19 @@ use tokio::{
     time::{sleep, timeout},
 };
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async,
-    tungstenite::{Message, client::IntoClientRequest},
+    MaybeTlsStream, WebSocketStream, connect_async_with_config,
+    tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig},
 };
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type Handler = mpsc::Sender<Result<Message, Error>>;
+
+fn authentication_failed() -> Error {
+    error(
+        "authentication_failed",
+        "Host rejected the credentials. Replace the connection credentials.",
+    )
+}
 
 fn offline() -> Error {
     error(
@@ -192,7 +200,8 @@ impl ConnectedHostsService {
     ) -> Result<(Socket, ServerInfoStatusPayload), Error> {
         let target = target::parse(connection)?;
         let mut request = target.url.into_client_request().map_err(|_| offline())?;
-        if let Some(password) = &target.password
+        if !target.tcp
+            && let Some(password) = &target.password
             && !password.is_empty()
             && password
                 .bytes()
@@ -211,19 +220,27 @@ impl ConnectedHostsService {
                     .map_err(|_| offline())?,
             );
         }
-        let (mut socket, _) = connect_async(request).await.map_err(|_| offline())?;
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES))
+            .max_frame_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES));
+        let (mut socket, _) = connect_async_with_config(request, Some(config), false)
+            .await
+            .map_err(|_| offline())?;
         socket
             .send(Message::text(self.hello(id, target.password).to_string()))
             .await
             .map_err(|_| offline())?;
         while let Some(Ok(frame)) = socket.next().await {
-            let Message::Text(text) = frame else { continue };
+            let text = match frame {
+                Message::Text(text) => text,
+                Message::Close(Some(close)) if u16::from(close.code) == 4401 => {
+                    return Err(authentication_failed());
+                }
+                _ => continue,
+            };
             let value: Value = serde_json::from_str(&text).map_err(|_| offline())?;
             if value["type"] == "hello.rejected" {
-                return Err(error(
-                    "authentication_failed",
-                    "Host rejected the credentials. Replace the connection credentials.",
-                ));
+                return Err(authentication_failed());
             }
             if value["type"] == "session"
                 && value["message"]["type"] == "status"

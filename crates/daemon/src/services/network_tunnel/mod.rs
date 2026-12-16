@@ -20,7 +20,7 @@ use tokio::sync::Mutex;
 pub(crate) struct Network {
     pub(crate) tickets: Mutex<TicketStore>,
     interfaces: Arc<dyn NetworkInterfaces>,
-    listeners: Mutex<Manager>,
+    listeners: Arc<Mutex<Manager>>,
 }
 
 impl Network {
@@ -28,7 +28,7 @@ impl Network {
         Self {
             tickets: Mutex::default(),
             interfaces,
-            listeners: Mutex::default(),
+            listeners: Arc::default(),
         }
     }
     pub(crate) async fn issue(
@@ -56,14 +56,25 @@ impl Network {
         })
         .await;
     }
-    pub(crate) async fn start(&self, listen: &str) {
+    pub(crate) async fn start(&self, listen: &str, services: &DaemonServices) {
+        let mut entries = split_listen(listen).expect("validated at launch");
+        let main = services.bound_listen();
+        // Restart callers preserve the bound main socket but omit managed extras.
+        if !services.launch_options().listen_override && listen == main.to_string() {
+            let home = services.paseo_home.clone();
+            if let Ok(Some(saved)) = tokio::task::spawn_blocking(move || {
+                let config = paseo_core::read_persisted_config(&home, false).ok()?;
+                split_listen(config.daemon?.listen.as_deref()?).ok()
+            })
+            .await
+            {
+                entries.extend(saved.into_iter().skip(1));
+            }
+        }
         let mut manager = self.listeners.lock().await;
-        manager.startup = listen.to_owned();
-        for address in split_listen(listen)
-            .expect("validated at launch")
-            .into_iter()
-            .skip(1)
-        {
+        manager.main = Some(main);
+        manager.startup = entries.join(",");
+        for address in entries.into_iter().skip(1) {
             manager.add(address).await;
         }
     }
@@ -157,16 +168,11 @@ impl Network {
                 ctx.send_session(Response::DaemonTailscaleSetResponse {
                     payload: Box::new(payload),
                 })
-                .await
+                .await;
             }
             Err(error) => {
-                ctx.send_rpc_error(
-                    request.request_id,
-                    Some("daemon.tailscale.set.request".into()),
-                    error,
-                    Some("handler_error".into()),
-                )
-                .await
+                ctx.send_handler_error(request.request_id, "daemon.tailscale.set.request", &error)
+                    .await;
             }
         };
         // Queue a close behind the response so transport drains the writer.

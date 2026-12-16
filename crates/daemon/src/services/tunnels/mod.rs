@@ -51,6 +51,14 @@ struct State {
     shutdown: bool,
 }
 
+impl State {
+    fn list(&self) -> Vec<TunnelExposure> {
+        let mut snapshots: Vec<_> = self.active.values().map(|e| e.snapshot.clone()).collect();
+        snapshots.sort_by(|a, b| (&a.created_at, &a.id).cmp(&(&b.created_at, &b.id)));
+        snapshots
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct TunnelService(Arc<Mutex<State>>);
 
@@ -123,16 +131,7 @@ impl TunnelService {
         .await
     }
     pub(crate) fn list(&self) -> Vec<TunnelExposure> {
-        let mut snapshots: Vec<_> = self
-            .0
-            .lock()
-            .unwrap()
-            .active
-            .values()
-            .map(|e| e.snapshot.clone())
-            .collect();
-        snapshots.sort_by(|a, b| (&a.created_at, &a.id).cmp(&(&b.created_at, &b.id)));
-        snapshots
+        self.0.lock().unwrap().list()
     }
     pub(crate) fn get(&self, id: &str) -> Option<TunnelExposure> {
         self.0

@@ -5,6 +5,7 @@ pub(super) struct Target {
     pub url: String,
     pub origin: String,
     pub password: Option<String>,
+    pub tcp: bool,
 }
 
 fn invalid() -> Error {
@@ -36,17 +37,19 @@ fn decode(s: &str) -> String {
 pub(super) fn parse(connection: &str) -> Result<Target, Error> {
     let raw = connection.trim();
     let explicit = raw.starts_with("ws://");
+    let tcp = raw.starts_with("tcp://");
     let address = if explicit {
         raw.to_owned()
+    } else if let Some(endpoint) = raw.strip_prefix("tcp://") {
+        format!("ws://{endpoint}")
     } else {
-        let endpoint = raw.strip_prefix("tcp://").unwrap_or(raw);
-        if endpoint.contains(['/', '?']) {
+        if raw.contains(['/', '?']) {
             return Err(invalid());
         }
         if raw.bytes().all(|b| b.is_ascii_digit()) {
             format!("ws://127.0.0.1:{raw}")
         } else {
-            format!("ws://{endpoint}")
+            format!("ws://{raw}")
         }
     };
     if address.contains('#') {
@@ -80,6 +83,7 @@ pub(super) fn parse(connection: &str) -> Result<Target, Error> {
     };
     let path = match uri.path() {
         "" | "/" => "/ws",
+        _ if tcp => return Err(invalid()),
         path => path,
     };
     let mut password = None;
@@ -91,10 +95,13 @@ pub(super) fn parse(connection: &str) -> Result<Target, Error> {
         .filter(|s| !s.is_empty())
     {
         let (key, value) = part.split_once('=').unwrap_or((part, ""));
-        if decode(key) == "password" {
-            password.get_or_insert_with(|| decode(value));
-        } else {
-            query.push(part)
+        match decode(key).as_str() {
+            "password" => {
+                password.get_or_insert_with(|| decode(value));
+            }
+            "ssl" if tcp && decode(value) == "true" => return Err(invalid()),
+            _ if tcp => (),
+            _ => query.push(part),
         }
     }
     let mut url = format!("{origin}{path}");
@@ -102,10 +109,16 @@ pub(super) fn parse(connection: &str) -> Result<Target, Error> {
         url.push('?');
         url.push_str(&query.join("&"));
     }
+    let origin = if tcp {
+        format!("tcp://{host}:{}", port.ok_or_else(invalid)?)
+    } else {
+        origin
+    };
     Ok(Target {
+        tcp,
         url,
         origin,
-        password,
+        password: password.filter(|s| !tcp || !s.is_empty()),
     })
 }
 
@@ -118,15 +131,24 @@ mod tests {
             "1234",
             "127.0.0.1:1234",
             "tcp://127.0.0.1:1234",
+            "tcp://127.0.0.1:1234/",
             "ws://127.0.0.1:1234/",
         ] {
             assert_eq!(parse(raw).unwrap().url, "ws://127.0.0.1:1234/ws");
         }
+        let tcp = parse("tcp://example:1234?password=a%2Bb+c&ssl=false&x=private").unwrap();
+        assert_eq!(tcp.url, "ws://example:1234/ws");
+        assert_eq!(tcp.origin, "tcp://example:1234");
+        assert_eq!(tcp.password.as_deref(), Some("a+b c"));
         let t = parse("ws://example:80/path?x=1&password=a%2Bb+c&z=2").unwrap();
         assert_eq!(t.url, "ws://example/path?x=1&z=2");
         assert_eq!(t.origin, "ws://example");
         assert_eq!(t.password.as_deref(), Some("a+b c"));
         for raw in [
+            "tcp://host:1234/path",
+            "tcp://host:1234/?ssl=true",
+            "tcp://host",
+            "host:1234?password=secret",
             "ws://u@host",
             "ws://host/#foo",
             "ssh://x",
