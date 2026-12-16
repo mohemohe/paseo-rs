@@ -9,6 +9,7 @@
 
 use std::cmp::Ordering;
 
+use crate::i18n::{Lang, tr, trf};
 use crate::preferences::{UsageDisplay, UsagePin, UsagePrefs};
 use crate::state::{AgentSession, AgentStatus, Workspace};
 
@@ -52,14 +53,17 @@ impl StatusBucket {
     }
 
     /// The accessible name of the row's status glyph.
-    pub fn label(self) -> &'static str {
-        match self {
+    pub fn label(self, lang: Lang) -> &'static str {
+        // These status labels differ from the onboarding action and plugin states.
+        let label = match self {
             Self::NeedsInput => "入力待ち",
-            Self::Failed => "失敗",
-            Self::Running => "実行中",
+            Self::Failed => "失敗 (状態)",
+            Self::Running => "実行中 (状態)",
             Self::Attention => "レビュー待ち",
-            Self::Done => "完了",
-        }
+            Self::Done => "完了 (状態)",
+        };
+        let translated = tr(lang, label);
+        translated.strip_suffix(" (状態)").unwrap_or(translated)
     }
 }
 
@@ -81,21 +85,21 @@ pub enum PrState {
 impl PrState {
     /// What the meta row appends after the number: nothing for an open PR (upstream
     /// `formatPrBadgeText`).
-    pub fn badge_suffix(self) -> &'static str {
+    pub fn badge_suffix(self, lang: Lang) -> &'static str {
         match self {
             Self::Open => "",
-            Self::Merged => " マージ済み",
-            Self::Closed => " クローズ済み",
+            Self::Merged => tr(lang, " マージ済み"),
+            Self::Closed => tr(lang, " クローズ済み"),
         }
     }
 
-    /// Upstream ja `workspace.git.pr.states`.
-    pub fn label(self, draft: bool) -> &'static str {
+    /// Upstream `workspace.git.pr.states`.
+    pub fn label(self, draft: bool, lang: Lang) -> &'static str {
         match self {
-            Self::Open if draft => "ドラフト",
-            Self::Open => "オープン",
-            Self::Merged => "マージ済み",
-            Self::Closed => "クローズ済み",
+            Self::Open if draft => tr(lang, "ドラフト"),
+            Self::Open => tr(lang, "オープン"),
+            Self::Merged => tr(lang, "マージ済み"),
+            Self::Closed => tr(lang, "クローズ済み"),
         }
     }
 }
@@ -109,19 +113,19 @@ pub enum CheckSummary {
 }
 
 impl CheckSummary {
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: Lang) -> &'static str {
         match self {
-            Self::Passed => "成功",
-            Self::Failed => "失敗",
-            Self::Running => "実行中",
+            Self::Passed => tr(lang, "成功"),
+            Self::Failed => tr(lang, "失敗"),
+            Self::Running => tr(lang, "実行中"),
         }
     }
 
-    pub fn a11y_label(self) -> &'static str {
+    pub fn a11y_label(self, lang: Lang) -> &'static str {
         match self {
-            Self::Passed => "チェック成功",
-            Self::Failed => "チェック失敗",
-            Self::Running => "チェック実行中",
+            Self::Passed => tr(lang, "チェック成功"),
+            Self::Failed => tr(lang, "チェック失敗"),
+            Self::Running => tr(lang, "チェック実行中"),
         }
     }
 }
@@ -732,14 +736,13 @@ impl UsageWindowView {
 }
 
 impl UsageWindowView {
-    /// Upstream `formatProviderUsageLabel` in Japanese: a standard window the source labelled in
-    /// English takes upstream's ja label; any other label stays as the source wrote it.
-    pub fn display_label(&self) -> String {
-        usage_window_label(&self.id, &self.label)
+    /// Upstream `formatProviderUsageLabel`: localize standard English window labels; any other label stays as the source wrote it.
+    pub fn display_label(&self, lang: Lang) -> String {
+        usage_window_label(&self.id, &self.label, lang)
     }
 }
 
-fn usage_window_label(id: &str, label: &str) -> String {
+fn usage_window_label(id: &str, label: &str, lang: Lang) -> String {
     const STANDARD: [(&str, &str, &str); 6] = [
         ("session", "Session", "セッション"),
         ("weekly", "Weekly", "週間"),
@@ -753,52 +756,54 @@ fn usage_window_label(id: &str, label: &str) -> String {
         id.strip_prefix("code_review:"),
         label.strip_prefix(REVIEW_PREFIX),
     ) {
-        return format!(
-            "コードレビュー · {}",
-            usage_window_label(period_id, period_label)
+        return trf(
+            lang,
+            "コードレビュー · {0}",
+            &[&usage_window_label(period_id, period_label, lang)],
         );
     }
     let id = if id == "five_hour" { "session" } else { id };
     STANDARD
         .iter()
         .find(|(standard_id, english, _)| *standard_id == id && *english == label)
-        .map_or_else(|| label.to_owned(), |(_, _, ja)| (*ja).to_owned())
+        .map_or_else(|| label.to_owned(), |(_, _, ja)| tr(lang, ja).to_owned())
 }
 
-/// Upstream `formatResetLabel` in Japanese ("2日3時間後にリセット"), at `now_ms`.
-pub fn usage_reset_label(resets_at: &str, now_ms: i64) -> Option<String> {
+/// Upstream `formatResetLabel` ("2日3時間後にリセット"), at `now_ms`.
+pub fn usage_reset_label(resets_at: &str, now_ms: i64, lang: Lang) -> Option<String> {
     const MINUTE: i64 = 60_000;
     const HOUR: i64 = 60 * MINUTE;
     const DAY: i64 = 24 * HOUR;
     let diff = iso_millis(resets_at)? - now_ms;
     if diff <= 0 {
-        return Some("まもなくリセット".to_owned());
+        return Some(tr(lang, "まもなくリセット").to_owned());
     }
     let (days, hours, minutes) = (diff / DAY, (diff % DAY) / HOUR, (diff % HOUR) / MINUTE);
-    let duration = if days == 1 && hours == 0 {
-        "24時間".to_owned()
+    let hours_text = |n: i64| trf(lang, "{0}時間", &[&n.to_string()]);
+    let minutes_text = || trf(lang, "{0}分", &[&minutes.to_string()]);
+    let mut duration = if days == 1 && hours == 0 {
+        hours_text(24)
     } else if days > 0 {
-        format!(
-            "{days}日{}",
-            if hours > 0 {
-                format!("{hours}時間")
-            } else {
-                String::new()
-            }
-        )
+        trf(lang, "{0}日", &[&days.to_string()])
     } else if hours > 0 {
-        format!(
-            "{hours}時間{}",
-            if minutes > 0 {
-                format!("{minutes}分")
-            } else {
-                String::new()
-            }
-        )
+        hours_text(hours)
     } else {
-        format!("{minutes}分")
+        minutes_text()
     };
-    Some(format!("{duration}後にリセット"))
+    let second = if days > 0 && hours > 0 {
+        Some(hours_text(hours))
+    } else if days == 0 && hours > 0 && minutes > 0 {
+        Some(minutes_text())
+    } else {
+        None
+    };
+    if let Some(second) = second {
+        if lang == Lang::En {
+            duration.push(' ');
+        }
+        duration.push_str(&second);
+    }
+    Some(trf(lang, "{0}後にリセット", &[&duration]))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -815,8 +820,8 @@ pub struct UsageBalanceView {
 }
 
 impl UsageBalanceView {
-    pub fn display_label(&self) -> String {
-        usage_window_label(&self.id, &self.label)
+    pub fn display_label(&self, lang: Lang) -> String {
+        usage_window_label(&self.id, &self.label, lang)
     }
     fn limited(&self) -> Option<(Option<f64>, f64)> {
         let limit = self.limit.filter(|l| *l > 0.)?;
@@ -829,7 +834,7 @@ impl UsageBalanceView {
         let (used, limit) = self.limited()?;
         Some((used? / limit * 100.).clamp(0., 100.))
     }
-    pub fn amount(&self, short: bool) -> Option<String> {
+    pub fn amount(&self, short: bool, lang: Lang) -> Option<String> {
         use paseo_protocol::usage::UsageBalanceUnit::*;
         let format = |n: f64| {
             if self.unit == Usd {
@@ -845,15 +850,25 @@ impl UsageBalanceView {
                 }
                 return format!("${n:.2}");
             }
-            let unit = match &self.unit {
-                Credits => "クレジット",
-                Requests => "リクエスト",
-                Tokens => "トークン",
+            let unit: &str = match &self.unit {
+                Credits => tr(lang, "クレジット"),
+                Requests => tr(lang, "リクエスト"),
+                Tokens => tr(lang, "トークン"),
                 Other(name) => name,
                 Usd => unreachable!(),
             };
             let (scale, suffix) = if short || self.unit == Tokens {
-                if n.abs() >= 1e8 {
+                if lang == Lang::En {
+                    if n.abs() >= 1e9 {
+                        (1e9, "B")
+                    } else if n.abs() >= 1e6 {
+                        (1e6, "M")
+                    } else if n.abs() >= 1e3 {
+                        (1e3, "K")
+                    } else {
+                        (1., "")
+                    }
+                } else if n.abs() >= 1e8 {
                     (1e8, "億")
                 } else if n.abs() >= 1e4 {
                     (1e4, "万")
@@ -892,7 +907,7 @@ impl UsageBalanceView {
             return Some(if short {
                 value
             } else {
-                format!("残り {value}")
+                trf(lang, "残り {0}", &[&value])
             });
         }
         self.used.map(format)
@@ -1054,7 +1069,11 @@ impl UsageReportView {
     }
 }
 
-pub fn pinned_usage(reports: &[UsageReportView], prefs: &UsagePrefs) -> Vec<PinnedUsageSource> {
+pub fn pinned_usage(
+    reports: &[UsageReportView],
+    prefs: &UsagePrefs,
+    lang: Lang,
+) -> Vec<PinnedUsageSource> {
     let pins = effective_pins(reports, prefs);
     reports
         .iter()
@@ -1070,7 +1089,10 @@ pub fn pinned_usage(reports: &[UsageReportView], prefs: &UsagePrefs) -> Vec<Pinn
                         Some(PinnedUsageValue {
                             key: format!("{}/{}", report.id, id),
                             value_text: format_pct(percent),
-                            short_label: w.short_label.clone().unwrap_or_else(|| w.display_label()),
+                            short_label: w
+                                .short_label
+                                .clone()
+                                .unwrap_or_else(|| w.display_label(lang)),
                             percent: Some(percent),
                             tone: w.effective_tone(),
                         })
@@ -1079,8 +1101,11 @@ pub fn pinned_usage(reports: &[UsageReportView], prefs: &UsagePrefs) -> Vec<Pinn
                         let b = report.balances.iter().find(|b| b.id == *id)?;
                         Some(PinnedUsageValue {
                             key: format!("{}/balance/{}", report.id, id),
-                            value_text: b.amount(true)?,
-                            short_label: b.short_label.clone().unwrap_or_else(|| b.display_label()),
+                            value_text: b.amount(true, lang)?,
+                            short_label: b
+                                .short_label
+                                .clone()
+                                .unwrap_or_else(|| b.display_label(lang)),
                             percent: None,
                             tone: b.tone.unwrap_or_default(),
                         })
@@ -1375,9 +1400,9 @@ mod tests {
         );
         assert_eq!(check_summary(&[], Some(ChecksStatus::None)), None);
         assert_eq!(check_summary(&[], None), None);
-        assert_eq!(PrState::Merged.badge_suffix(), " マージ済み");
-        assert_eq!(PrState::Open.badge_suffix(), "");
-        assert_eq!(PrState::Open.label(true), "ドラフト");
+        assert_eq!(PrState::Merged.badge_suffix(Lang::Ja), " マージ済み");
+        assert_eq!(PrState::Open.badge_suffix(Lang::Ja), "");
+        assert_eq!(PrState::Open.label(true, Lang::Ja), "ドラフト");
     }
 
     #[test]
@@ -1427,7 +1452,7 @@ mod tests {
             reports[0].window_pin("first"),
         ]);
         prefs.display_as = UsageDisplay::Remaining;
-        let sources = pinned_usage(&reports, &prefs);
+        let sources = pinned_usage(&reports, &prefs, Lang::Ja);
         assert_eq!(sources.len(), 2);
         for source in sources {
             assert_eq!(source.values[0].key, format!("{}/second", source.key));
@@ -1435,7 +1460,7 @@ mod tests {
             assert_eq!(source.values[1].key, format!("{}/first", source.key));
         }
         prefs.pins = Some(vec![]);
-        assert!(pinned_usage(&reports, &prefs).is_empty());
+        assert!(pinned_usage(&reports, &prefs, Lang::Ja).is_empty());
     }
 
     #[test]
@@ -1490,7 +1515,7 @@ mod tests {
                 ..UsageReportView::default()
             },
         ];
-        let pinned = pinned_usage(&reports, &UsagePrefs::default());
+        let pinned = pinned_usage(&reports, &UsagePrefs::default(), Lang::Ja);
         assert_eq!(pinned.len(), 2);
         let first: Vec<(&str, &str, UsageTone)> = pinned[0]
             .values
@@ -1522,19 +1547,25 @@ mod tests {
             label: label.to_owned(),
             ..UsageWindowView::default()
         };
-        assert_eq!(window("session", "Session").display_label(), "セッション");
-        assert_eq!(window("five_hour", "Session").display_label(), "セッション");
-        assert_eq!(window("weekly", "Weekly").display_label(), "週間");
         assert_eq!(
-            window("weekly", "Weekly (Opus)").display_label(),
+            window("session", "Session").display_label(Lang::Ja),
+            "セッション"
+        );
+        assert_eq!(
+            window("five_hour", "Session").display_label(Lang::Ja),
+            "セッション"
+        );
+        assert_eq!(window("weekly", "Weekly").display_label(Lang::Ja), "週間");
+        assert_eq!(
+            window("weekly", "Weekly (Opus)").display_label(Lang::Ja),
             "Weekly (Opus)"
         );
         assert_eq!(
-            window("code_review:weekly", "Code review · Weekly").display_label(),
+            window("code_review:weekly", "Code review · Weekly").display_label(Lang::Ja),
             "コードレビュー · 週間"
         );
         let now = iso_millis("2026-12-12T00:00:00Z").unwrap();
-        let reset = |iso: &str| usage_reset_label(iso, now);
+        let reset = |iso: &str| usage_reset_label(iso, now, Lang::Ja);
         assert_eq!(
             reset("2026-12-14T03:00:00Z").as_deref(),
             Some("2日3時間後にリセット")
@@ -1556,5 +1587,19 @@ mod tests {
             Some("まもなくリセット")
         );
         assert_eq!(reset("garbage"), None);
+        assert_eq!(window("weekly", "Weekly").display_label(Lang::En), "Weekly");
+        assert_eq!(
+            usage_reset_label("2026-12-14T03:00:00Z", now, Lang::En).as_deref(),
+            Some("resets in 2d 3h")
+        );
+    }
+
+    #[test]
+    fn localized_statuses_keep_sidebar_wording() {
+        assert_eq!(StatusBucket::Done.label(Lang::Ja), "完了");
+        assert_eq!(StatusBucket::Done.label(Lang::En), "Done");
+        assert_eq!(StatusBucket::Running.label(Lang::En), "Working");
+        assert_eq!(CheckSummary::Running.label(Lang::En), "running");
+        assert_eq!(PrState::Merged.badge_suffix(Lang::En), " Merged");
     }
 }

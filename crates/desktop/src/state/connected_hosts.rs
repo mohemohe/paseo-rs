@@ -34,6 +34,9 @@ pub(crate) struct RemoteSettings {
     pub daemon_config_error: Option<String>,
     pub daemon_config_saving: bool,
     pub resume_prompt: TextEdit,
+    pub append_system_prompt: TextEdit,
+    pub agent_profile: crate::view::settings::agent_profiles::AgentProfileEdit,
+    pub terminal_profile: crate::view::settings::terminals::TerminalProfileEdit,
 }
 
 impl RemoteSettings {
@@ -46,6 +49,12 @@ impl RemoteSettings {
             != Some(prompt)
         {
             self.resume_prompt = TextEdit::new(prompt);
+        }
+        let appended = config["appendSystemPrompt"].as_str().unwrap_or_default();
+        if self.daemon_config.as_ref().is_none_or(|old| {
+            old["appendSystemPrompt"].as_str().unwrap_or_default() != appended
+        }) {
+            self.append_system_prompt = TextEdit::new(appended);
         }
         self.plugins_enabled = Some(config["pluginsEnabled"].as_bool().unwrap_or(false));
         self.daemon_config = Some(config);
@@ -152,12 +161,12 @@ impl State {
     }
 
     pub(crate) fn refresh_settings_host(&mut self) {
-        if self.managed_host.is_some() || self.settings_section == SettingsSection::Daemon {
+        if self.managed_host.is_some() || self.settings_section.uses_daemon_config() {
             self.request_remote_settings(None);
         } else if self.settings_section == SettingsSection::Plugins {
             send_host_command(self, BridgeCommand::RefreshPlugins);
         }
-        if self.settings_section == SettingsSection::Providers {
+        if matches!(self.settings_section, SettingsSection::Providers | SettingsSection::AgentProfiles) {
             request_host_providers(self);
         }
     }

@@ -940,6 +940,66 @@ fn connected_hosts_observes_a_second_offline_test_daemon_going_online() {
 }
 
 #[test]
+fn manager_host_profiles_and_tools_round_trip() {
+    with_connected_hosts(|rt, _, _, _| {
+        let started = Instant::now();
+        rt.set_viewport((1280., 1400.), 1.);
+        rt.update(|s, _| {
+            s.onboarding = crate::state::Onboarding::Hidden;
+            crate::state::open_settings(s);
+        });
+        rt.frame(0.);
+        let ready = |rt: &Runtime<State>| {
+            let settings = &rt.state.remote_settings;
+            assert_eq!(settings.daemon_config_error, None);
+            settings.daemon_config.is_some() && !settings.busy && !settings.daemon_config_saving
+        };
+        rt.click("settings-nav-agent-profiles");
+        pump_until(rt, started, "profile providers", |rt| {
+            ready(rt) && matches!(&rt.state.host_providers, Some(Ok(list)) if !list.is_empty())
+        });
+        rt.click("agent-profile-add");
+        rt.click("agent-profile-name");
+        rt.paste("Reviewer");
+        rt.click("agent-profile-save");
+        pump_until(rt, started, "agent profile", |rt| {
+            ready(rt) && rt.state.host_config_str("/agentProfiles/0/name") == Some("Reviewer")
+        });
+
+        rt.click("settings-nav-terminals");
+        pump_until(rt, started, "terminal config", ready);
+        rt.click("terminal-profile-add");
+        rt.click("terminal-profile-name");
+        rt.paste("Shell");
+        rt.click("terminal-profile-command");
+        rt.paste("sh");
+        rt.click("terminal-profile-save");
+        pump_until(rt, started, "terminal profile", |rt| {
+            ready(rt) && rt.state.host_config_str("/terminalProfiles/4/command") == Some("sh")
+        });
+
+        rt.click("settings-nav-tools");
+        pump_until(rt, started, "tool groups", ready);
+        assert_eq!(
+            rt.state.host_config_bool("/tools/groups/schedules"),
+            Some(true)
+        );
+        rt.click("settings-tools-schedules");
+        pump_until(rt, started, "updated tool groups", |rt| {
+            ready(rt) && rt.state.host_config_bool("/tools/groups/schedules") == Some(false)
+        });
+        assert_eq!(
+            rt.state.host_config_str("/agentProfiles/0/name"),
+            Some("Reviewer")
+        );
+        assert_eq!(
+            rt.state.host_config_str("/terminalProfiles/4/name"),
+            Some("Shell")
+        );
+    });
+}
+
+#[test]
 fn manager_daemon_config_round_trip() {
     with_connected_hosts(|rt, tokio, _, home| {
         let started = Instant::now();

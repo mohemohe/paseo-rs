@@ -4,6 +4,7 @@
 //! management lives only here, under ホスト → プラグイン.
 
 mod about;
+pub(crate) mod agent_profiles;
 mod appearance;
 mod chat;
 mod connected_hosts;
@@ -15,7 +16,10 @@ mod notifications;
 mod projects;
 mod providers;
 pub(crate) mod shortcuts;
+pub(crate) mod terminals;
+mod tools;
 mod usage;
+mod workspaces;
 
 use rune::{Color, El, Icon, ScrollSpec, col, el, icon, row, text};
 
@@ -64,6 +68,34 @@ pub(super) fn settings_page(
             tr(lang, "このホストはオフラインです"),
             t,
         )),
+        SettingsSection::AgentProfiles => config_page(
+            state,
+            t,
+            "settings-agent-profiles",
+            tr(lang, "エージェントプロファイル"),
+            || agent_profiles::agent_profiles_page(state, t, kit, layer),
+        ),
+        SettingsSection::Tools => config_page(
+            state,
+            t,
+            "settings-tools",
+            tr(lang, "ツールとプロンプト"),
+            || tools::tools_page(state, t, kit),
+        ),
+        SettingsSection::Workspaces => config_page(
+            state,
+            t,
+            "settings-workspaces",
+            tr(lang, "ワークスペース"),
+            || workspaces::workspaces_page(state, t),
+        ),
+        SettingsSection::Terminals => config_page(
+            state,
+            t,
+            "settings-terminals",
+            tr(lang, "ターミナル"),
+            || terminals::terminals_page(state, t, kit),
+        ),
         SettingsSection::Providers => providers::providers_page(state, t, kit, layer),
         SettingsSection::Projects if state.managed_host.is_some() => {
             page("settings-projects", tr(lang, "プロジェクト"), None, t)
@@ -229,14 +261,34 @@ fn settings_sidebar(
                             &icons::BOT,
                         ),
                         (
+                            SettingsSection::AgentProfiles,
+                            tr(lang, "エージェントプロファイル"),
+                            &icons::COPY,
+                        ),
+                        (
+                            SettingsSection::Tools,
+                            tr(lang, "ツールとプロンプト"),
+                            &icons::SPARKLES,
+                        ),
+                        (
                             SettingsSection::Projects,
                             tr(lang, "プロジェクト"),
                             &icons::FOLDER_OPEN,
                         ),
                         (
+                            SettingsSection::Workspaces,
+                            tr(lang, "ワークスペース"),
+                            &icons::FOLDER_GIT_2,
+                        ),
+                        (
                             SettingsSection::Usage,
                             tr(lang, "使用状況"),
                             &icons::CIRCLE_GAUGE,
+                        ),
+                        (
+                            SettingsSection::Terminals,
+                            tr(lang, "ターミナル"),
+                            &icons::SQUARE_TERMINAL,
                         ),
                         (
                             SettingsSection::Plugins,
@@ -1688,4 +1740,142 @@ fn plugin_logs_panel(state: &State, plugin: &PluginInstallation, t: &Theme) -> E
     }
 
     panel
+}
+
+fn config_disabled(state: &State) -> bool {
+    !state.settings_online()
+        || state.remote_settings.busy
+        || state.remote_settings.daemon_config_saving
+}
+
+fn config_page(
+    state: &State,
+    t: &Theme,
+    key: &str,
+    title: &str,
+    content: impl FnOnce() -> El,
+) -> El {
+    let lang = state.settings.lang();
+    let settings = &state.remote_settings;
+    let mut page = page(key, title, None, t);
+    if let Some(error) = &settings.daemon_config_error {
+        page.push_child(message_row(
+            "settings-config-error".into(),
+            error.clone(),
+            t.status_danger,
+            true,
+        ));
+    }
+    if !state.settings_online() || settings.daemon_config.is_none() {
+        if settings.daemon_config_error.is_none() {
+            let message = if !state.settings_online() {
+                tr(
+                    lang,
+                    "エージェントを管理するにはこのホストに接続してください",
+                )
+            } else if settings.busy {
+                tr(lang, "読み込み中…")
+            } else {
+                tr(lang, "このホストではまだ利用できません")
+            };
+            page.push_child(remote_placeholder(message, t));
+        }
+        return page;
+    }
+    page.child(content())
+}
+
+fn profile_id(prefix: &str) -> String {
+    use std::hash::{BuildHasher, RandomState};
+
+    fn base36(mut value: u64) -> String {
+        let mut digits = Vec::new();
+        loop {
+            digits.push(char::from_digit((value % 36) as u32, 36).unwrap());
+            value /= 36;
+            if value == 0 {
+                return digits.into_iter().rev().collect();
+            }
+        }
+    }
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let suffix = RandomState::new().hash_one(now);
+    format!(
+        "{prefix}_{}_{}",
+        base36(now.as_millis() as u64),
+        base36(suffix)
+    )
+}
+
+#[cfg(test)]
+fn config_runtime(
+    section: SettingsSection,
+    config: serde_json::Value,
+) -> (
+    rune::Runtime<State>,
+    std::sync::mpsc::Receiver<crate::bridge::BridgeCommand>,
+) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut state = State::default();
+    state.page = crate::state::Page::Settings;
+    state.settings_section = section;
+    state.live_mode = true;
+    state.bridge_commands = Some(tx);
+    state.server_info = Some(crate::state::ServerInfoView {
+        server_id: "test-host".into(),
+        hostname: Some("desktop".into()),
+        desktop_managed: false,
+        version: Some("1.2.3".into()),
+        features: Default::default(),
+    });
+    state.remote_settings.apply_config(config);
+    let mut rt = rune::Runtime::new(state, crate::view, (1280., 1200.), rune::Env::new(true, 1.));
+    rt.frame(0.);
+    (rt, rx)
+}
+
+#[cfg(test)]
+mod host_navigation_tests {
+    use super::*;
+
+    #[test]
+    fn localized_host_sections_fetch_config_on_entry() {
+        for language in ["ja", "en"] {
+            let (mut rt, rx) = config_runtime(SettingsSection::General, serde_json::json!({}));
+            rt.update(|s, _| s.settings.language = language.into());
+            rt.frame(0.);
+            for (slug, ja, en) in [
+                (
+                    "agent-profiles",
+                    "エージェントプロファイル",
+                    "Agent profiles",
+                ),
+                ("tools", "ツールとプロンプト", "Tools & prompts"),
+                ("workspaces", "ワークスペース", "Workspaces"),
+                ("terminals", "ターミナル", "Terminals"),
+            ] {
+                let key = format!("settings-nav-{slug}");
+                let elements = rt.elements();
+                let item = elements
+                    .iter()
+                    .find(|item| item.key.as_deref() == Some(&key))
+                    .unwrap();
+                assert_eq!(
+                    item.label.as_deref(),
+                    Some(if language == "ja" { ja } else { en })
+                );
+                rt.click(&key);
+                assert!(rt.find(&format!("settings-{slug}")).is_some());
+                assert!(rx.try_iter().any(|cmd| matches!(
+                    cmd,
+                    crate::bridge::BridgeCommand::FetchRemoteSettings { .. }
+                )));
+                rt.update(|s, _| s.remote_settings.busy = false);
+                rt.frame(0.);
+            }
+        }
+    }
 }

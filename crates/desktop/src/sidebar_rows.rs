@@ -8,6 +8,7 @@ use rune::{El, Key, KeyEvent, TextEdit, Tx};
 use rune_kit::{Kit, Menu, MenuItem, TextInput};
 
 use crate::bridge::{WorkspaceAction, WorkspaceActionEvent};
+use crate::i18n::tr;
 use crate::sidebar_actions::send_workspace_action;
 use crate::sidebar_actions::{close_row_menu, set_workspace_pinned};
 use crate::sidebar_archive::{self as archive, toast};
@@ -64,6 +65,7 @@ enum Phase {
 }
 
 pub(crate) fn menu(state: &State, menu: Menu, workspace: &Workspace, t: &Theme, kit: &Kit) -> Menu {
+    let lang = state.settings.lang();
     let id = &workspace.id;
     let item =
         |key: &str, label: &str| MenuItem::new(label).key(format!("workspace-menu-{key}-{id}"));
@@ -75,17 +77,17 @@ pub(crate) fn menu(state: &State, menu: Menu, workspace: &Workspace, t: &Theme, 
         .surface_fill(t.surface1)
         .inner_border(1.0)
         .item(
-            item("copy-path", "パスをコピー")
+            item("copy-path", tr(lang, "パスをコピー"))
                 .icon(&icons::COPY)
                 .on_select_tx(move |s: &mut State, tx| {
                     close_row_menu(s);
                     if path.trim().is_empty() {
-                        toast(s, "ワークスペースパスが利用できません");
+                        toast(s, tr(lang, "ワークスペースパスが利用できません"));
                         return;
                     }
                     let path = path.trim_end_matches('/');
                     tx.copy(if path.is_empty() { "/" } else { path }.to_owned());
-                    toast(s, "パスをコピーしました");
+                    toast(s, tr(lang, "パスをコピーしました"));
                 }),
         );
     if workspace.git_project
@@ -93,7 +95,7 @@ pub(crate) fn menu(state: &State, menu: Menu, workspace: &Workspace, t: &Theme, 
     {
         let branch = branch.to_owned();
         menu = menu.item(
-            item("copy-branch", "ブランチ名をコピー")
+            item("copy-branch", tr(lang, "ブランチ名をコピー"))
                 .icon(&icons::COPY)
                 .on_select_tx(move |s: &mut State, tx| {
                     close_row_menu(s);
@@ -103,7 +105,7 @@ pub(crate) fn menu(state: &State, menu: Menu, workspace: &Workspace, t: &Theme, 
     }
     let target = id.clone();
     menu = menu.item(
-        item("rename", "ワークスペースの名前を変更")
+        item("rename", tr(lang, "ワークスペースの名前を変更"))
             .icon(&icons::PENCIL)
             .on_select_tx(move |s: &mut State, tx| begin_rename(s, &target, false, tx)),
     );
@@ -115,9 +117,9 @@ pub(crate) fn menu(state: &State, menu: Menu, workspace: &Workspace, t: &Theme, 
     if let Some(unread) = unread {
         let target = id.clone();
         let action = if unread {
-            item("mark-as-unread", "未読にする").icon(&icons::CIRCLE)
+            item("mark-as-unread", tr(lang, "未読にする")).icon(&icons::CIRCLE)
         } else {
-            item("mark-as-read", "既読にする").icon(&icons::CIRCLE_CHECK)
+            item("mark-as-read", tr(lang, "既読にする")).icon(&icons::CIRCLE_CHECK)
         };
         menu =
             menu.item(action.on_select_tx(move |s: &mut State, tx| mark(s, &target, unread, tx)));
@@ -129,9 +131,9 @@ pub(crate) fn menu(state: &State, menu: Menu, workspace: &Workspace, t: &Theme, 
             item(
                 "pin",
                 if pinned {
-                    "固定解除"
+                    tr(lang, "固定解除")
                 } else {
-                    "上部に固定"
+                    tr(lang, "上部に固定")
                 },
             )
             .icon(if pinned { &icons::PIN_OFF } else { &icons::PIN })
@@ -142,7 +144,7 @@ pub(crate) fn menu(state: &State, menu: Menu, workspace: &Workspace, t: &Theme, 
     if state.row_actions.local && !workspace.path.trim().is_empty() {
         let path = workspace.path.trim().to_owned();
         menu = menu.item(
-            item("open-folder", "Open in file manager")
+            item("open-folder", tr(lang, "Open in file manager"))
                 .icon(&icons::FOLDER_OPEN)
                 .on_select_tx(move |s: &mut State, tx| {
                     close_row_menu(s);
@@ -152,14 +154,14 @@ pub(crate) fn menu(state: &State, menu: Menu, workspace: &Workspace, t: &Theme, 
     }
     let target = id.clone();
     menu = menu.item(
-        item("select", "選択")
+        item("select", tr(lang, "選択"))
             .icon(&icons::SQUARE_CHECK_BIG)
             .on_select(move |s: &mut State| {
                 close_row_menu(s);
                 archive::press(s, &target, true);
             }),
     );
-    let mut action = item("archive", "アーカイブ").icon(&icons::ARCHIVE);
+    let mut action = item("archive", tr(lang, "アーカイブ")).icon(&icons::ARCHIVE);
     if state.selected_workspace == *id {
         action = action.shortcut("⇧⌘⌫");
     }
@@ -177,7 +179,10 @@ pub(crate) fn open_folder(s: &mut State, path: String, tx: &mut Tx) {
                 s.row_actions.finder.push(result);
                 tx.wake_after(Duration::from_millis(50));
             }
-            Err(_) => toast(s, "Couldn't open folder"),
+            Err(_) => {
+                let msg = tr(s.settings.lang(), "Couldn't open folder");
+                toast(s, msg);
+            }
         }
     }
 }
@@ -200,7 +205,8 @@ pub(crate) fn poll_finder(state: &mut State, tx: &mut Tx) -> bool {
         tx.wake_after(Duration::from_millis(50));
     }
     if failed {
-        toast(state, "Couldn't open folder");
+        let msg = tr(state.settings.lang(), "Couldn't open folder");
+        toast(state, msg);
     }
     changed || failed
 }
@@ -215,9 +221,10 @@ pub(crate) fn copyable_branch(workspace: &Workspace) -> Option<&str> {
 
 pub(crate) fn copy_branch(state: &mut State, tx: &mut Tx, branch: &str) {
     tx.copy(branch.to_owned());
+    let lang = state.settings.lang();
     handle(
         state,
-        WorkspaceActionEvent::Toast("ブランチ名をコピーしました".into()),
+        WorkspaceActionEvent::Toast(tr(lang, "ブランチ名をコピーしました").into()),
         tx,
     );
 }
@@ -281,7 +288,8 @@ fn commit(state: &mut State, id: &str) {
             title,
         },
     ) {
-        finish_rename(state, id, Some("ホストが接続されていません".to_owned()));
+        let offline = tr(state.settings.lang(), "ホストが接続されていません");
+        finish_rename(state, id, Some(offline.to_owned()));
     }
 }
 
@@ -339,7 +347,7 @@ pub(crate) fn rename_field(state: &State, row: &Workspace, t: &Theme, kit: &Kit)
     Some(
         TextInput::new(&rename.input)
             .plain()
-            .label("ワークスペースの名前を変更")
+            .label(tr(state.settings.lang(), "ワークスペースの名前を変更"))
             .placeholder(row.name.clone())
             .width(None)
             .height(20.0)
@@ -411,7 +419,8 @@ fn mark(state: &mut State, id: &str, unread: bool, tx: &mut Tx) {
         },
     ) {
         state.row_actions.reading.remove(id);
-        toast(state, "ホストが接続されていません");
+        let offline = tr(state.settings.lang(), "ホストが接続されていません");
+        toast(state, offline);
     }
 }
 

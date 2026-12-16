@@ -835,6 +835,33 @@ fn sidebar_label_create(state: &mut State) {
     crate::sidebar_labels::scene(state, "ws-paseo", true);
 }
 
+fn sidebar_archived(state: &mut State) {
+    default_scene(state);
+    // Leave enough space for the entire group in the snapshot viewport.
+    state
+        .workspaces
+        .retain(|ws| ws.id == state.selected_workspace);
+    state.sidebar_archived = [
+        ("bookmarks", "awayuki-desktop", "fix/bookmarks"),
+        ("notifications", "paseo", "feat/notifications"),
+        ("keybindings", "dotfiles", "update-keybindings"),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(
+        |(index, (id, project, name))| paseo_protocol::ArchivedWorkspacePayload {
+            workspace_id: id.into(),
+            project_id: project.into(),
+            project_name: project.into(),
+            name: name.into(),
+            branch: paseo_protocol::RequiredNullable(Some(name.into())),
+            archived_at: format!("2026-12-{}T10:24:00Z", 14 - index),
+            agents: vec![],
+        },
+    )
+    .collect();
+}
+
 fn sidebar_selection(state: &mut State) {
     default_scene(state);
     crate::sidebar_labels::scene(state, "ws-paseo", false);
@@ -1321,6 +1348,7 @@ pub(crate) static SCENES: SceneTable = &[
     ("sidebar-row-menu", sidebar_row_menu),
     ("sidebar-label-create", sidebar_label_create),
     ("sidebar-selection", sidebar_selection),
+    ("sidebar-archived", sidebar_archived),
     ("archive-confirm", archive_confirm),
     ("commit-dialog", commit_dialog),
     ("add-project", crate::view::add_project::scene),

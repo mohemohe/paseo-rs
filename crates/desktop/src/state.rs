@@ -279,8 +279,12 @@ pub enum SettingsSection {
     Notifications,
     About,
     Providers,
+    AgentProfiles,
+    Tools,
     Projects,
+    Workspaces,
     Usage,
+    Terminals,
     /// デーモン: the connection to the daemon.
     Daemon,
     /// プラグイン: installed plugins, their switches, reloads, runtime state and logs.
@@ -288,6 +292,10 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
+    pub(crate) fn uses_daemon_config(self) -> bool {
+        matches!(self, Self::Daemon | Self::AgentProfiles | Self::Tools | Self::Workspaces | Self::Terminals)
+    }
+
     pub(crate) fn slug(self) -> &'static str {
         match self {
             Self::General => "general",
@@ -298,7 +306,11 @@ impl SettingsSection {
             Self::Notifications => "notifications",
             Self::About => "about",
             Self::Providers => "providers",
+            Self::AgentProfiles => "agent-profiles",
+            Self::Tools => "tools",
             Self::Projects => "projects",
+            Self::Workspaces => "workspaces",
+            Self::Terminals => "terminals",
             Self::Usage => "usage",
             Self::Daemon => "daemon",
             Self::Plugins => "plugins",
@@ -1469,6 +1481,8 @@ pub struct State {
     next_timeline_request: u64,
     pub(crate) find: crate::find::Find,
     pub(crate) history_controls: HistoryControls,
+    pub(crate) sidebar_archived: Vec<paseo_protocol::ArchivedWorkspacePayload>,
+    pub(crate) sidebar_archive_request: Option<HistoryReply<Vec<paseo_protocol::ArchivedWorkspacePayload>>>,
     /// The 検索 overlay, while open.
     pub command_center: Option<CommandCenter>,
     pub(crate) import_session: Option<crate::import_session::ImportSession>,
@@ -1855,6 +1869,8 @@ impl Default for State {
             next_timeline_request: 0,
             find: Default::default(),
             history_controls: Default::default(),
+            sidebar_archived: Vec::new(),
+            sidebar_archive_request: None,
             command_center: None,
             import_session: None,
             import_generation: 0,
@@ -1964,6 +1980,8 @@ impl State {
         self.timeline_pages.clear();
         self.find = Default::default();
         self.history_controls = Default::default();
+        self.sidebar_archived.clear();
+        self.sidebar_archive_request = None;
         self.command_center = None;
         self.compose.reset_for_live();
     }
@@ -1995,6 +2013,8 @@ impl State {
         self.history_controls.request = None;
         self.history_controls.due = None;
         self.history_controls.recovery = Default::default();
+        self.sidebar_archived.clear();
+        self.sidebar_archive_request = None;
         self.history_controls.archived_request = None;
         self.history_controls.archived_workspace = None;
         if self.history_controls.reopening.take().is_some() {
@@ -4629,6 +4649,11 @@ pub(crate) fn apply_server_info(state: &mut State, info: ServerInfoView) {
         apply_daemon_handshake(state, &info, changed_host);
     }
     state.server_info = Some(info);
+    if changed_host || !crate::sidebar_actions::archives_supported(state) {
+        state.sidebar_archived.clear();
+        state.sidebar_archive_request = None;
+    }
+    crate::sidebar_actions::request_sidebar_archives(state);
     if changed_host {
         state.remote_settings = RemoteSettings::default();
     }
@@ -4802,7 +4827,10 @@ pub(crate) fn select_settings_section(state: &mut State, section: SettingsSectio
     state.appearance_drafts = AppearanceDrafts::from(&state.settings);
     state.reset_settings_name();
     state.pending_plugin_removal = None;
-    if section == SettingsSection::Daemon || (section == SettingsSection::Plugins && state.managed_host.is_some()) {
+    if section == SettingsSection::AgentProfiles && state.settings_section != section {
+        request_host_providers(state);
+    }
+    if section.uses_daemon_config() || (section == SettingsSection::Plugins && state.managed_host.is_some()) {
         state.request_remote_settings(None);
     } else if section == SettingsSection::Plugins
         && state.is_connected()

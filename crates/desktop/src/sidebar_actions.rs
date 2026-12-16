@@ -5,6 +5,7 @@
 use rune::{PointerPress, Tx};
 
 use crate::bridge::{BridgeCommand, WorkspaceAction};
+use crate::i18n::{Lang, tr, trf};
 use crate::sidebar_model::{self, ProjectInfo};
 use crate::state::{
     AgentStatus, GitAction, GitActionState, GitActionStatus, GitRequest, GitSummary, HistoryEntry,
@@ -28,9 +29,9 @@ pub(crate) fn send_workspace_action(state: &State, action: WorkspaceAction) -> b
     state.is_connected() && send(state, BridgeCommand::WorkspaceAction(action))
 }
 
-fn bridge_unavailable(state: &mut State, title: &str) {
+fn bridge_unavailable(state: &mut State, title: &'static str) {
     state.visible_error = Some(VisibleError {
-        title: title.to_owned(),
+        title: tr(state.settings.lang(), title).to_owned(),
         message: if state.is_connected() {
             "The daemon bridge is not available".to_owned()
         } else {
@@ -151,7 +152,7 @@ pub(crate) fn finish_workspace_pin(state: &mut State, workspace_id: &str, error:
     state.pin_pending.remove(workspace_id);
     if let Some(message) = error {
         state.visible_error = Some(VisibleError {
-            title: "ピン留めを変更できませんでした".to_owned(),
+            title: tr(state.settings.lang(), "ピン留めを変更できませんでした").to_owned(),
             message,
         });
     }
@@ -301,7 +302,7 @@ pub(crate) fn create_workspace_in_project(state: &mut State, project_id: &str, r
     let id = format!("ws-new-{}", state.mock_clock);
     let mut workspace = Workspace {
         id: id.clone(),
-        name: "新しいワークスペース".to_owned(),
+        name: tr(state.settings.lang(), "新しいワークスペース").to_owned(),
         project_id: project_id.to_owned(),
         project_root_path: root_path.to_owned(),
         path: root_path.to_owned(),
@@ -354,7 +355,11 @@ fn show_created_workspace(state: &mut State, workspace_id: &str) {
 pub(crate) fn workspace_create_failed(state: &mut State, message: String) {
     state.creating_workspace = None;
     state.visible_error = Some(VisibleError {
-        title: "ワークスペースを作成できませんでした".to_owned(),
+        title: tr(
+            state.settings.lang(),
+            "ワークスペースを作成できませんでした",
+        )
+        .to_owned(),
         message,
     });
 }
@@ -464,6 +469,21 @@ pub(crate) fn recoverable_entry<'a>(state: &State, entry: &'a HistoryEntry) -> O
     .then_some(id)
 }
 
+// ServerInfo arrives immediately before Connected on every handshake. Queue the
+// request there, using a separate reply channel so history searches cannot replace it.
+pub(crate) fn request_sidebar_archives(state: &mut State) {
+    if !state.live_mode || !archives_supported(state) {
+        return;
+    }
+    let (reply, rx) = crate::bridge::ProjectReply::channel();
+    if send(
+        state,
+        BridgeCommand::ListArchivedWorkspaces { query: None, reply },
+    ) {
+        state.sidebar_archive_request = Some(rx);
+    }
+}
+
 pub(crate) fn request_archives(state: &mut State) {
     if state.page != Page::History || !state.live_mode || !archives_supported(state) {
         return;
@@ -502,25 +522,50 @@ pub(crate) fn recover_workspace(state: &mut State, id: &str) {
         state.history_controls.reopening = None;
         state.history_controls.recovery.restoring = Some((id.to_owned(), rx));
     } else {
-        crate::sidebar_archive::toast(state, "デーモンに接続されていません");
+        crate::sidebar_archive::toast(
+            state,
+            tr(state.settings.lang(), "デーモンに接続されていません"),
+        );
     }
 }
 
 fn poll_recovery(state: &mut State) -> bool {
-    fn received<T>(rx: &std::sync::mpsc::Receiver<Result<T, String>>) -> Option<Result<T, String>> {
+    fn received<T>(
+        lang: Lang,
+        rx: &std::sync::mpsc::Receiver<Result<T, String>>,
+    ) -> Option<Result<T, String>> {
         match rx.try_recv() {
             Ok(result) => Some(result),
             Err(std::sync::mpsc::TryRecvError::Empty) => None,
-            Err(_) => Some(Err("ホストが接続されていません".into())),
+            Err(_) => Some(Err(tr(lang, "ホストが接続されていません").into())),
         }
     }
+    let lang = state.settings.lang();
     let mut changed = false;
+    if let Some(result) = state
+        .sidebar_archive_request
+        .as_ref()
+        .and_then(|rx| received(lang, rx))
+    {
+        state.sidebar_archive_request = None;
+        // A background refresh failure should neither interrupt work nor erase the last preview.
+        if let Ok(mut rows) = result {
+            rows.sort_by(|a, b| {
+                sidebar_model::iso_millis(&b.archived_at)
+                    .cmp(&sidebar_model::iso_millis(&a.archived_at))
+                    .then_with(|| a.workspace_id.cmp(&b.workspace_id))
+            });
+            rows.truncate(3);
+            state.sidebar_archived = rows;
+        }
+        changed = true;
+    }
     if let Some(result) = state
         .history_controls
         .recovery
         .list
         .as_ref()
-        .and_then(received)
+        .and_then(|rx| received(lang, rx))
     {
         state.history_controls.recovery.list = None;
         match result {
@@ -530,7 +575,7 @@ fn poll_recovery(state: &mut State) -> bool {
         changed = true;
     }
     if let Some((id, rx)) = &state.history_controls.recovery.restoring
-        && let Some(result) = received(rx)
+        && let Some(result) = received(lang, rx)
     {
         let id = id.clone();
         state.history_controls.recovery.restoring = None;
@@ -542,8 +587,16 @@ fn poll_recovery(state: &mut State) -> bool {
                     .recovery
                     .rows
                     .retain(|ws| ws.workspace_id != id);
+                state.sidebar_archived.retain(|ws| ws.workspace_id != id);
+                request_sidebar_archives(state);
                 state.history_controls.recovery.awaiting_directory = Some(id);
                 request_archives(state);
+            }
+            Err(message) if message == "ワークスペースを復元できませんでした" => {
+                crate::sidebar_archive::toast(
+                    state,
+                    tr(lang, "ワークスペースを復元できませんでした"),
+                );
             }
             Err(message) => crate::sidebar_archive::toast(state, message),
         }
@@ -609,7 +662,11 @@ fn request_history(state: &mut State) {
     let id = payload.request_id.clone();
     state.history_controls.request = Some(id.clone());
     if !state.is_connected() || !send(state, BridgeCommand::FetchHistoryPage(payload)) {
-        history_failed(state, &id, "デーモンに接続されていません".into());
+        history_failed(
+            state,
+            &id,
+            tr(state.settings.lang(), "デーモンに接続されていません").into(),
+        );
     }
 }
 
@@ -633,7 +690,11 @@ pub(crate) fn archived_menu(state: &mut State, workspace: &str, open: bool) {
     controls.archived_request = Some(id.clone());
     controls.archived = HistoryState::Loading;
     if !state.is_connected() || !send(state, BridgeCommand::FetchHistoryPage(payload)) {
-        history_failed(state, &id, "デーモンに接続されていません".into());
+        history_failed(
+            state,
+            &id,
+            tr(state.settings.lang(), "デーモンに接続されていません").into(),
+        );
     }
 }
 
@@ -652,7 +713,8 @@ fn mock_history(state: &State) -> Vec<HistoryEntry> {
                     workspace_id: Some(workspace.id.clone()),
                     title: agent.title.clone(),
                     provider: agent.provider.clone(),
-                    status_label: history_status_label(agent.status).to_owned(),
+                    status_label: history_status_label(state.settings.lang(), agent.status)
+                        .to_owned(),
                     archived: false,
                     cwd: workspace.path.clone(),
                     updated: agent.activity_at.clone(),
@@ -666,7 +728,7 @@ fn mock_history(state: &State) -> Vec<HistoryEntry> {
         workspace_id: None,
         title: "Investigate bookmarks pagination".to_owned(),
         provider: "Claude Code".to_owned(),
-        status_label: "クローズ".to_owned(),
+        status_label: tr(state.settings.lang(), "クローズ").to_owned(),
         archived: true,
         cwd: "/workspaces/awayuki-desktop".to_owned(),
         updated: "2026-12-01T08:00:00Z".to_owned(),
@@ -678,11 +740,11 @@ fn mock_history(state: &State) -> Vec<HistoryEntry> {
 }
 
 /// Upstream ja `agentList.status.*` for a desktop agent status.
-pub(crate) fn history_status_label(status: AgentStatus) -> &'static str {
+pub(crate) fn history_status_label(lang: Lang, status: AgentStatus) -> &'static str {
     match status {
-        AgentStatus::Idle => "アイドル",
-        AgentStatus::Streaming | AgentStatus::WaitingForPermission => "実行中",
-        AgentStatus::Error => "エラー",
+        AgentStatus::Idle => tr(lang, "アイドル"),
+        AgentStatus::Streaming | AgentStatus::WaitingForPermission => tr(lang, "実行中"),
+        AgentStatus::Error => tr(lang, "エラー"),
     }
 }
 
@@ -752,7 +814,7 @@ pub(crate) fn history_failed(state: &mut State, id: &str, message: String) {
         controls.request = None;
         if controls.next.is_some() {
             state.visible_error = Some(VisibleError {
-                title: "履歴を読み込めませんでした".into(),
+                title: tr(state.settings.lang(), "履歴を読み込めませんでした").into(),
                 message,
             });
         } else {
@@ -771,7 +833,7 @@ pub(crate) fn history_failed(state: &mut State, id: &str, message: String) {
         }
         controls.reopening = None;
         state.visible_error = Some(VisibleError {
-            title: "エージェントを開けませんでした".into(),
+            title: tr(state.settings.lang(), "エージェントを開けませんでした").into(),
             message,
         });
     }
@@ -793,8 +855,12 @@ fn select_listed(state: &mut State, agent_id: &str) -> bool {
 fn history_workspace_missing(state: &mut State) {
     state.history_controls.reopening = None;
     state.visible_error = Some(VisibleError {
-        title: "エージェントを開けませんでした".into(),
-        message: "このエージェントのワークスペースが見つからないため開けません".into(),
+        title: tr(state.settings.lang(), "エージェントを開けませんでした").into(),
+        message: tr(
+            state.settings.lang(),
+            "このエージェントのワークスペースが見つからないため開けません",
+        )
+        .into(),
     });
 }
 
@@ -803,8 +869,12 @@ pub(crate) fn open_history_entry(state: &mut State, agent_id: &str, archived: bo
     if !archived {
         if !select_listed(state, agent_id) {
             state.visible_error = Some(VisibleError {
-                title: "エージェントを開けませんでした".into(),
-                message: "このエージェントはサイドバーに表示されていないため開けません".into(),
+                title: tr(state.settings.lang(), "エージェントを開けませんでした").into(),
+                message: tr(
+                    state.settings.lang(),
+                    "このエージェントはサイドバーに表示されていないため開けません",
+                )
+                .into(),
             });
         }
         return;
@@ -859,15 +929,19 @@ fn restore_history_agent(state: &mut State, agent_id: &str, entry: Option<&Histo
         deadline: std::time::Instant::now() + std::time::Duration::from_secs(30),
     });
     if !sent {
-        history_failed(state, &id, "デーモンに接続されていません".into());
+        history_failed(
+            state,
+            &id,
+            tr(state.settings.lang(), "デーモンに接続されていません").into(),
+        );
     }
 }
 
 fn history_workspace_archived(state: &mut State) {
     state.history_controls.reopening = None;
     state.visible_error = Some(VisibleError {
-        title: "エージェントを開けませんでした".into(),
-        message: "このエージェントのワークスペースはアーカイブされています。ワークスペースを復元してから開いてください".into(),
+        title: tr(state.settings.lang(), "エージェントを開けませんでした").into(),
+        message: tr(state.settings.lang(), "このエージェントのワークスペースはアーカイブされています。ワークスペースを復元してから開いてください").into(),
     });
 }
 
@@ -901,7 +975,11 @@ pub(crate) fn history_workspace_restored(state: &mut State, workspace: &str, err
         history_failed(
             state,
             &id,
-            format!("ワークスペースを復元できませんでした（{message}）"),
+            trf(
+                state.settings.lang(),
+                "ワークスペースを復元できませんでした（{0}）",
+                &[message],
+            ),
         );
         return;
     }
@@ -931,7 +1009,11 @@ pub(crate) fn reconcile_history_open(state: &mut State, ack: Option<&str>) {
         let id = open.request_id.clone();
         open.phase = HistoryPhase::Refreshing;
         if !select_listed(state, &agent) && !refresh_history_agent(state, &id, &agent) {
-            history_failed(state, &id, "デーモンに接続されていません".into());
+            history_failed(
+                state,
+                &id,
+                tr(state.settings.lang(), "デーモンに接続されていません").into(),
+            );
         }
         return;
     }
@@ -1160,8 +1242,8 @@ pub(crate) fn run_git_action(state: &mut State, action: GitAction) {
     }
     if let Some(message) = git_action_unavailable(git, action) {
         state.visible_error = Some(VisibleError {
-            title: action.label().to_owned(),
-            message: message.to_owned(),
+            title: tr(state.settings.lang(), action.label()).to_owned(),
+            message: tr(state.settings.lang(), message).to_owned(),
         });
         return;
     }
@@ -1262,7 +1344,7 @@ pub(crate) fn finish_git_action(
         Some(message) => {
             state.git_actions.remove(workspace_id);
             state.visible_error = Some(VisibleError {
-                title: action.failure_title().to_owned(),
+                title: tr(state.settings.lang(), action.failure_title()).to_owned(),
                 message,
             });
         }
@@ -1375,7 +1457,7 @@ pub(crate) fn open_in_editor(state: &mut State) {
 
 fn show_editor_error(state: &mut State, message: String) {
     state.visible_error = Some(VisibleError {
-        title: "ワークスペースを開けませんでした".to_owned(),
+        title: tr(state.settings.lang(), "ワークスペースを開けませんでした").to_owned(),
         message,
     });
 }
@@ -1430,7 +1512,7 @@ pub(crate) fn open_help_link(state: &mut State, url: &str) {
     }
     if let Err(message) = editors::open_url(url) {
         state.visible_error = Some(VisibleError {
-            title: "リンクを開けませんでした".to_owned(),
+            title: tr(state.settings.lang(), "リンクを開けませんでした").to_owned(),
             message,
         });
     }
@@ -1454,7 +1536,7 @@ pub(crate) fn open_plugin_link(state: &mut State, tx: &mut Tx, url: &str) {
     }
     let report = |state: &mut State, error: rune::OpenUrlError| {
         state.visible_error = Some(VisibleError {
-            title: "リンクを開けませんでした".to_owned(),
+            title: tr(state.settings.lang(), "リンクを開けませんでした").to_owned(),
             message: error.to_string(),
         });
     };
@@ -1482,7 +1564,7 @@ pub(crate) fn open_timeline_link(state: &mut State, target: &str) {
         }
         if let Err(message) = editors::open_url(target) {
             state.visible_error = Some(VisibleError {
-                title: "リンクを開けませんでした".to_owned(),
+                title: tr(state.settings.lang(), "リンクを開けませんでした").to_owned(),
                 message,
             });
         }
@@ -1512,7 +1594,7 @@ pub(crate) fn open_timeline_file(state: &mut State, path: String) {
         .unwrap_or(&path);
     if let Err(message) = editors::open_file(editor_id.as_deref(), workspace, target) {
         state.visible_error = Some(VisibleError {
-            title: "ファイルを開けませんでした".to_owned(),
+            title: tr(state.settings.lang(), "ファイルを開けませんでした").to_owned(),
             message,
         });
     }
