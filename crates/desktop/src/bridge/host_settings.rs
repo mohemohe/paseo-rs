@@ -86,7 +86,7 @@ pub(super) async fn remote_settings(
     }
 }
 
-async fn status(client: &mut DaemonClient) -> Result<DaemonGetStatusResponsePayload, String> {
+pub(super) async fn status(client: &mut DaemonClient) -> Result<DaemonGetStatusResponsePayload, String> {
     let status = client
         .daemon_status(false)
         .await

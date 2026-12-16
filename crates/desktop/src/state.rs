@@ -27,6 +27,10 @@ use crate::sidebar_model::{
 use crate::timeline;
 
 mod connected_hosts;
+pub(crate) mod host_remote_data;
+mod host_devices;
+pub use host_devices::DevicePart;
+pub(crate) use host_devices::HostDevices;
 pub(crate) use connected_hosts::*;
 #[path = "file_tab.rs"]
 pub(crate) mod file_tab;
@@ -286,6 +290,7 @@ pub enum SettingsSection {
     Usage,
     Terminals,
     /// デーモン: the connection to the daemon.
+    Devices,
     Daemon,
     /// プラグイン: installed plugins, their switches, reloads, runtime state and logs.
     Plugins,
@@ -293,7 +298,7 @@ pub enum SettingsSection {
 
 impl SettingsSection {
     pub(crate) fn uses_daemon_config(self) -> bool {
-        matches!(self, Self::Daemon | Self::AgentProfiles | Self::Tools | Self::Workspaces | Self::Terminals)
+        matches!(self, Self::Daemon | Self::Devices | Self::AgentProfiles | Self::Tools | Self::Workspaces | Self::Terminals)
     }
 
     pub(crate) fn slug(self) -> &'static str {
@@ -312,6 +317,7 @@ impl SettingsSection {
             Self::Workspaces => "workspaces",
             Self::Terminals => "terminals",
             Self::Usage => "usage",
+            Self::Devices => "devices",
             Self::Daemon => "daemon",
             Self::Plugins => "plugins",
         }
@@ -4830,6 +4836,10 @@ pub(crate) fn select_settings_section(state: &mut State, section: SettingsSectio
     if section == SettingsSection::AgentProfiles && state.settings_section != section {
         request_host_providers(state);
     }
+    state.remote_settings.devices.confirm = None;
+    if section == SettingsSection::Devices {
+        state.fetch_host_devices();
+    }
     if section.uses_daemon_config() || (section == SettingsSection::Plugins && state.managed_host.is_some()) {
         state.request_remote_settings(None);
     } else if section == SettingsSection::Plugins
@@ -4839,6 +4849,7 @@ pub(crate) fn select_settings_section(state: &mut State, section: SettingsSectio
         let _ = commands.send(BridgeCommand::RefreshPlugins);
     }
     state.settings_section = section;
+    state.fetch_host_remote_data();
     state.sync_settings_screen();
 }
 

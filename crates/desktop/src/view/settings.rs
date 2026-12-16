@@ -9,6 +9,7 @@ mod appearance;
 mod chat;
 mod connected_hosts;
 mod daemon;
+mod devices;
 mod gallery;
 mod general;
 mod host;
@@ -97,16 +98,9 @@ pub(super) fn settings_page(
             || terminals::terminals_page(state, t, kit),
         ),
         SettingsSection::Providers => providers::providers_page(state, t, kit, layer),
-        SettingsSection::Projects if state.managed_host.is_some() => {
-            page("settings-projects", tr(lang, "プロジェクト"), None, t)
-                .child(remote_unavailable_for(lang, t))
-        }
-        SettingsSection::Usage if state.managed_host.is_some() => {
-            page("settings-usage", tr(lang, "使用状況"), None, t)
-                .child(remote_unavailable_for(lang, t))
-        }
         SettingsSection::Projects => projects::projects_page(state, t),
         SettingsSection::Usage => usage::usage_page(state, t),
+        SettingsSection::Devices => devices::devices_page(state, t, kit, layer),
         SettingsSection::Daemon => daemon::daemon_page(state, t, kit, layer),
         SettingsSection::Plugins => plugins_page(state, t, kit, layer),
     };
@@ -294,6 +288,11 @@ fn settings_sidebar(
                             SettingsSection::Plugins,
                             tr(lang, "プラグイン"),
                             &icons::BLOCKS,
+                        ),
+                        (
+                            SettingsSection::Devices,
+                            tr(lang, "デバイス"),
+                            &icons::MONITOR,
                         ),
                         (
                             SettingsSection::Daemon,
@@ -805,14 +804,6 @@ fn sidebar_footer_rows(state: &State, t: &Theme) -> Vec<El> {
     rows
 }
 
-fn remote_unavailable(t: &Theme) -> El {
-    remote_unavailable_for(Lang::Ja, t)
-}
-
-fn remote_unavailable_for(lang: Lang, t: &Theme) -> El {
-    remote_placeholder(tr(lang, "リモートホストではまだ利用できません"), t)
-}
-
 fn remote_placeholder(message: &str, t: &Theme) -> El {
     value_text("settings-remote-unavailable", message, t).role("status")
 }
@@ -828,14 +819,9 @@ fn plugins_page(state: &State, t: &Theme, kit: &rune_kit::Kit, layer: &mut Vec<E
     .label(tr(lang, "プラグイン設定"));
 
     if state.managed_host.is_some() {
-        return page.child(gallery::remote_controls(state, t)).child(
-            section(
-                "plugin-remote-list",
-                tr(lang, "インストール済みプラグインとギャラリー"),
-                t,
-            )
-            .child(remote_unavailable_for(lang, t)),
-        );
+        return page
+            .child(gallery::remote_controls(state, t))
+            .child(gallery::remote_installed(state, t));
     }
 
     if state.live_mode && !state.is_connected() {
@@ -973,8 +959,11 @@ fn compatibility_error<'a>(state: &'a State, plugin: &PluginInstallation) -> Opt
 /// operation status, then the reload button and the enable switch.
 fn plugin_row(state: &State, plugin: &PluginInstallation, selected: bool, t: &Theme) -> El {
     let lang = state.settings.lang();
-    let compatibility_error = compatibility_error(state, plugin);
-    let operation = state.plugin_actions.get(&plugin.id);
+    let (compatibility_error, operation) = if state.managed_host.is_some() {
+        (None, None)
+    } else {
+        (compatibility_error(state, plugin), state.plugin_actions.get(&plugin.id))
+    };
     let connected = state.is_connected() && !state.plugin_busy;
     let live_mode = state.live_mode;
     let select_id = plugin.id.clone();
@@ -1016,6 +1005,9 @@ fn plugin_row(state: &State, plugin: &PluginInstallation, selected: bool, t: &Th
         .min_w(0.0)
         .gap(2.0)
         .child(name_line);
+    if state.managed_host.is_some() {
+        return gallery::remote_row(lang, plugin, text_column, t);
+    }
     match error {
         Some(error) => text_column.push_child(
             text(error.clone())

@@ -24,7 +24,9 @@ impl HostManagement {
 /// Never mix routed capabilities or plugin config with the workspace runtime.
 #[derive(Default)]
 pub(crate) struct RemoteSettings {
+    pub devices: HostDevices,
     pub info: Option<ServerInfoView>,
+    pub data: host_remote_data::HostRemoteData,
     pub plugins_enabled: Option<bool>,
     pub busy: bool,
     pub error: Option<String>,
@@ -94,12 +96,14 @@ impl State {
         if self.remote_settings.daemon_config_saving || self.remote_settings.busy {
             return;
         }
+        let relay = patch.pointer("/relay/enabled").is_some();
         let sent = self.settings_online()
             && send_host_command(
                 self,
                 BridgeCommand::SetHostDaemonConfig { server_id, patch },
             );
         self.remote_settings.daemon_config_saving = sent;
+        self.remote_settings.devices.relay_pending = sent && relay;
         self.remote_settings.daemon_config_error = (!sent).then(|| "ホストが利用できません".into());
     }
 
@@ -161,11 +165,15 @@ impl State {
     }
 
     pub(crate) fn refresh_settings_host(&mut self) {
+        if self.settings_section == SettingsSection::Devices {
+            self.fetch_host_devices();
+        }
         if self.managed_host.is_some() || self.settings_section.uses_daemon_config() {
             self.request_remote_settings(None);
         } else if self.settings_section == SettingsSection::Plugins {
             send_host_command(self, BridgeCommand::RefreshPlugins);
         }
+        self.fetch_host_remote_data();
         if matches!(self.settings_section, SettingsSection::Providers | SettingsSection::AgentProfiles) {
             request_host_providers(self);
         }

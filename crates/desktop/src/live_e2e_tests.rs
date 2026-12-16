@@ -1000,6 +1000,27 @@ fn manager_host_profiles_and_tools_round_trip() {
 }
 
 #[test]
+fn manager_devices_status_clients_and_unsupported_pairing() {
+    with_connected_hosts(|rt, _, _, _| {
+        let started = Instant::now();
+        rt.update(|s, _| {
+            s.onboarding = crate::state::Onboarding::Hidden;
+            crate::state::open_settings(s);
+            crate::state::select_settings_section(s, crate::state::SettingsSection::Devices);
+        });
+        pump_until(rt, started, "manager devices", |rt| {
+            let devices = &rt.state.remote_settings.devices;
+            assert_eq!(devices.status_error, None);
+            assert_eq!(devices.clients_error, None);
+            assert_eq!(devices.pairing_error, None);
+            devices.tailscale.is_some()
+                && devices.clients.iter().any(|client| client.is_current_session)
+                && devices.unsupported
+        });
+    });
+}
+
+#[test]
 fn manager_daemon_config_round_trip() {
     with_connected_hosts(|rt, tokio, _, home| {
         let started = Instant::now();
@@ -1033,6 +1054,36 @@ fn manager_daemon_config_round_trip() {
         pump_until(rt, started, "manager config notification", |rt| {
             rt.state.host_config_str("/resumePrompt") == Some("外部変更")
         });
+    });
+}
+
+#[test]
+fn connected_hosts_routes_remote_settings_data() {
+    with_connected_hosts(|rt, tokio, remote, home| {
+        let endpoint = remote.local_addr().to_string();
+        let checkout = home.join("remote-checkout");
+        assert!(git_checkout(&checkout));
+        create_workspace(tokio, &endpoint, home, &checkout);
+        let id = rt.state.connected_hosts[0].server_id.0.clone().unwrap();
+        rt.update(|s, _| {
+            s.onboarding = crate::state::Onboarding::Hidden;
+            crate::state::open_settings(s);
+            s.select_settings_host(Some(id.clone()));
+            crate::state::select_settings_section(s, crate::state::SettingsSection::Projects);
+        });
+        pump_until(rt, Instant::now(), "remote settings snapshot", |rt| {
+            rt.state.remote_settings.data.projects.is_some()
+        });
+        let data = &rt.state.remote_settings.data;
+        let projects = data.projects.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(projects.len(), 1);
+        assert!(projects[0].root_path.ends_with("remote-checkout"));
+        assert_eq!(projects[0].workspace_count, Some(1));
+        assert_eq!(data.workspaces, Some(Ok(1)));
+        assert_eq!(data.agents, Some(Ok(0)));
+        assert!(data.plugins.as_ref().unwrap().as_ref().unwrap().is_empty());
+        data.usage.as_ref().unwrap().as_ref().unwrap();
+        assert!(rt.state.projects.is_empty());
     });
 }
 
@@ -1090,7 +1141,7 @@ fn connected_hosts_routes_provider_settings_and_plugin_toggle() {
         pump_until(rt, started, "routed plugin settings", |rt| {
             !rt.state.remote_settings.busy && rt.find("plugin-global-toggle").is_some()
         });
-        assert!(rt.find("settings-remote-unavailable").is_some());
+        assert!(rt.find("plugin-remote-note").is_some());
         assert!(rt.find("plugin-tabs").is_none());
         assert_eq!(rt.state.remote_settings.plugins_enabled, Some(false));
         rt.click("plugin-global-toggle");

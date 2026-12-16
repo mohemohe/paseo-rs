@@ -98,52 +98,48 @@ pub(super) fn daemon_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<E
         )
         .child(host_controls(state, t, kit))
         .child(agent_runtime(state, t, kit));
-    let summary = if remote.is_some() {
-        "ワークスペース・エージェント・プラグインの件数"
+    let lang = state.settings.lang();
+    let (summary, workspaces, agents, plugins) = if remote.is_some() {
+        let data = &state.remote_settings.data;
+        (
+            tr(lang, "ワークスペース・エージェント・プラグインの件数"),
+            data.workspaces.as_ref().map(|r| r.as_ref().copied()),
+            data.agents.as_ref().map(|r| r.as_ref().copied()),
+            data.plugins.as_ref().map(|r| r.as_ref().map(Vec::len)),
+        )
     } else {
-        "このホスト"
+        let agents = state
+            .visible_workspaces()
+            .flat_map(|workspace| &workspace.agents)
+            .filter(|a| state.sidebar_layout.show_background || !a.background)
+            .count();
+        (
+            tr(lang, "このホスト"),
+            Some(Ok(state.visible_workspaces().count())),
+            Some(Ok(agents)),
+            Some(Ok(state.plugins.len())),
+        )
     };
-    let content = section("settings-host-content-section", summary, t);
-    if remote.is_some() {
-        return page.child(content.child(remote_unavailable(t)));
-    }
-    let agents: usize = state
-        .visible_workspaces()
-        .flat_map(|workspace| &workspace.agents)
-        .filter(|a| state.sidebar_layout.show_background || !a.background)
-        .count();
-    page.child(content.child(card(
-        "settings-host-content-card",
-        vec![
-            setting_row(
-                "ワークスペース",
-                None,
-                Some(value_text(
-                    "settings-workspace-count",
-                    state.visible_workspaces().count().to_string(),
-                    t,
-                )),
-                t,
-            ),
-            setting_row(
-                "エージェント",
-                None,
-                Some(value_text("settings-agent-count", agents.to_string(), t)),
-                t,
-            ),
-            setting_row(
-                "プラグイン",
-                None,
-                Some(value_text(
-                    "settings-plugin-count",
-                    state.plugins.len().to_string(),
-                    t,
-                )),
-                t,
-            ),
-        ],
-        t,
-    )))
+    let rows = [
+        ("settings-workspace-count", tr(lang, "ワークスペース"), workspaces),
+        ("settings-agent-count", tr(lang, "エージェント"), agents),
+        ("settings-plugin-count", tr(lang, "プラグイン"), plugins),
+    ]
+    .into_iter()
+    .map(|(key, title, count)| {
+        let value = match count {
+            None => value_text(key, tr(lang, "読み込み中…"), t).role("status"),
+            Some(Ok(n)) => value_text(key, n.to_string(), t),
+            Some(Err(error)) => value_text(key, error.clone(), t)
+                .color(t.status_danger)
+                .role("alert")
+                .label(error.clone()),
+        };
+        setting_row(title, None, Some(value), t)
+    })
+    .collect();
+    page.child(section("settings-host-content-section", summary, t)
+        .child(card("settings-host-content-card", rows, t)))
 }
 
 fn agent_runtime(state: &State, t: &Theme, kit: &Kit) -> El {
@@ -590,6 +586,10 @@ mod tests {
         );
 
         rt.click("settings-nav-plugins");
+        let fetch_data = BridgeCommand::FetchHostRemoteData {
+            server_id: id.clone(),
+        };
+        assert_eq!(next().unwrap(), fetch_data);
         deliver(
             &mut rt,
             BridgeEvent::RemoteSettings {
@@ -617,9 +617,10 @@ mod tests {
             "settings-nav-daemon",
         ] {
             rt.click(key);
-            assert!(rt.find("settings-remote-unavailable").is_some());
+            assert_eq!(next().unwrap(), fetch_data);
+            assert!(rt.find("settings-remote-unavailable").is_none());
         }
-        assert!(rt.find("settings-workspace-count").is_none());
+        assert!(rt.find("settings-workspace-count").is_some());
         rt.update(|s, _| {
             s.host_name = rune::TextEdit::new("Remote label");
             rename_host(s);
@@ -698,6 +699,51 @@ mod tests {
         assert_eq!(rt.state.daemon_action, DaemonAction::Idle);
         assert!(rt.state.host_providers.is_none());
         assert!(rt.state.remote_settings.plugins_enabled.is_none());
+    }
+
+    #[test]
+    fn remote_counts_are_independent_and_reset_on_host_switch() {
+        use crate::bridge::BridgeEvent;
+        use crate::state::host_remote_data::HostRemoteData;
+
+        let (mut rt, rx) = connected_hosts_settings();
+        let (events, incoming) = mpsc::channel();
+        rt.update(|s, _| s.bridge_events = Some(incoming));
+        let id = rt.state.connected_hosts[0].server_id.0.clone().unwrap();
+        let manager_plugins = rt.state.plugins.clone();
+        let manager_count = rt.state.visible_workspaces().count();
+        rt.click("settings-host-header");
+        rt.click("settings-host-option-reg-online");
+        assert!(rx.try_iter().any(|cmd| cmd == BridgeCommand::FetchHostRemoteData {
+            server_id: id.clone()
+        }));
+        let deliver = |rt: &mut rune::Runtime<State>| {
+            events.send(BridgeEvent::HostRemoteData {
+                server_id: id.clone(),
+                data: Box::new(HostRemoteData {
+                    workspaces: Some(Ok(324)),
+                    agents: Some(Err("agent snapshot failed".into())),
+                    plugins: Some(Ok(vec![])),
+                    ..Default::default()
+                }),
+            }).unwrap();
+            rt.update(|s, tx| {
+                crate::live::poll(s, 0., tx);
+            });
+            rt.frame(0.);
+        };
+        deliver(&mut rt);
+        for value in ["324", "agent snapshot failed", "0"] {
+            assert!(rt.elements().iter().any(|el| el.text.as_deref() == Some(value)));
+        }
+        assert_eq!(rt.state.plugins, manager_plugins);
+        assert_eq!(rt.state.visible_workspaces().count(), manager_count);
+        rt.click("settings-host-header");
+        rt.click("settings-host-option-self");
+        assert_eq!(rt.state.remote_settings.data, HostRemoteData::default());
+        deliver(&mut rt);
+        assert_eq!(rt.state.remote_settings.data, HostRemoteData::default());
+        assert_eq!(rt.state.plugins, manager_plugins);
     }
 
     #[test]

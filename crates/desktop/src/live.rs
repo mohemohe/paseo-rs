@@ -290,12 +290,23 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     state.remote_settings.apply_config(config);
                 }
             }
+            BridgeEvent::HostDevices { server_id, part } => state.apply_device_part(server_id, part),
+            BridgeEvent::HostRemoteData { server_id, data } => {
+                if state.managed_host.as_ref() == Some(&server_id) && state.settings_online() {
+                    state.remote_settings.data = data.localized(state.settings.lang());
+                }
+            }
             BridgeEvent::HostDaemonConfig { server_id, result } => {
                 if state.settings_target_server_id() == Some(&server_id) {
                     let settings = &mut state.remote_settings;
                     settings.daemon_config_saving = false;
                     match result {
-                        Ok(config) => settings.apply_config(config),
+                        Ok(config) => {
+                            settings.apply_config(config);
+                            if std::mem::take(&mut settings.devices.relay_pending) {
+                                state.fetch_host_devices();
+                            }
+                        }
                         Err(error) => settings.daemon_config_error = Some(error),
                     }
                 }
