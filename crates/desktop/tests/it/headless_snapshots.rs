@@ -16,7 +16,7 @@
 //! On a host without a GPU adapter the snapshot test skips with one line (see
 //! `support/rune_gpu.rs`); `PASEO_REQUIRE_GPU_TESTS=1` makes that a failure instead.
 
-use crate::{rune_gpu, test_paths};
+use crate::{png_decode, rune_gpu, test_paths};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -78,17 +78,58 @@ const SCENES: [&str; 53] = [
 ];
 
 /// Scenes also rendered in the light theme, as `<scene>-light.png`.
-const LIGHT_SCENES: [&str; 5] = [
-    "schedules-list",
+const LIGHT_SCENES: [&str; 8] = [
     "default",
+    "composer-attachments",
+    "pending-permission",
+    "model-menu",
+    "schedules-list",
     "explorer-files",
     "timeline-tools",
     "settings-plugins",
 ];
 
-/// The app's window size in points, rendered at `--scale 1`.
-const WIDTH: u32 = 1280;
-const HEIGHT: u32 = 800;
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct View {
+    theme: &'static str,
+    points: (u32, u32),
+    scale: u32,
+}
+
+impl View {
+    fn pixels(self) -> (u32, u32) {
+        (self.points.0 * self.scale, self.points.1 * self.scale)
+    }
+}
+
+const DARK: View = View {
+    theme: "dark",
+    points: (1280, 800),
+    scale: 1,
+};
+const SELECTED: &[&str] = &["default", "composer-attachments"];
+
+// Each view starts with its own reference image.
+const VIEWS: &[(View, &str, &[&str])] = &[
+    (DARK, "", &SCENES),
+    (
+        View {
+            theme: "light",
+            ..DARK
+        },
+        "-light",
+        &LIGHT_SCENES,
+    ),
+    (View { scale: 2, ..DARK }, "-2x", SELECTED),
+    (
+        View {
+            points: (960, 640),
+            ..DARK
+        },
+        "-960x640",
+        SELECTED,
+    ),
+];
 
 /// A pixel differs when any channel differs by more than this.
 const CHANNEL_TOLERANCE: u8 = 16;
@@ -105,9 +146,9 @@ fn update_requested() -> bool {
     std::env::var_os(UPDATE_ENV).is_some_and(|value| value == "1")
 }
 
-/// Renders `scene` in `theme` to a PNG through Rune's `--snap` tooling and returns the file's
+/// Renders `scene` in `view` to a PNG through Rune's `--snap` tooling and returns the file's
 /// bytes under `name`. `None` (after one skip line) when the host has no GPU adapter.
-fn snap(scene: &str, theme: &str, name: &str, dir: &Path) -> Option<Vec<u8>> {
+fn snap(scene: &str, view: View, name: &str, dir: &Path) -> Option<Vec<u8>> {
     let out = dir.join(format!("{name}.png"));
     let mut args = vec![
         "--scene".to_owned(),
@@ -115,9 +156,11 @@ fn snap(scene: &str, theme: &str, name: &str, dir: &Path) -> Option<Vec<u8>> {
         "--snap".to_owned(),
         out.display().to_string(),
         "--scale".to_owned(),
-        "1".to_owned(),
+        view.scale.to_string(),
+        "--size".to_owned(),
+        format!("{}x{}", view.points.0, view.points.1),
         "--theme".to_owned(),
-        theme.to_owned(),
+        view.theme.to_owned(),
         "--chrome".to_owned(),
     ];
     if scene == "timeline-long-prompt" {
@@ -167,7 +210,7 @@ impl Decoded {
 
 fn decode(bytes: &[u8], what: &str) -> Decoded {
     let (width, height, rgba) =
-        rune::image::png_rgba_bytes(bytes).unwrap_or_else(|| panic!("{what} does not decode"));
+        png_decode::decode(bytes).unwrap_or_else(|error| panic!("{what}: {error}"));
     assert_eq!(rgba.len(), width as usize * height as usize * 4, "{what}");
     Decoded {
         width,
@@ -446,101 +489,90 @@ fn history_snapshots() {
     }
 }
 
+fn check_golden(scene: &str, bytes: &[u8], actual: &Decoded, update: bool) -> Result<(), String> {
+    let path = golden_dir().join(format!("{scene}.png"));
+    let file = path.display();
+    if update {
+        std::fs::create_dir_all(golden_dir()).expect("create golden directory");
+        return std::fs::write(&path, bytes).map_err(|error| format!("{file}: {error}"));
+    }
+    let expected = std::fs::read(&path).map_err(|error| {
+        format!("{scene}: no golden at {file} ({error}); run with {UPDATE_ENV}=1 to create it")
+    })?;
+    let golden = decode(&expected, &file.to_string());
+    if (golden.width, golden.height) != (actual.width, actual.height) {
+        return Err(format!(
+            "{scene}: size {}x{} differs from golden {}x{} (actual kept at {})",
+            actual.width,
+            actual.height,
+            golden.width,
+            golden.height,
+            keep_actual(scene, bytes).display()
+        ));
+    }
+    let diff = compare(actual, &golden);
+    if !diff.passes() {
+        return Err(format!(
+            "{scene}: raw={}, AA={}, unexplained={} compared with {file} (actual kept at {}; \
+             run with {UPDATE_ENV}=1 after an intentional UI change)",
+            diff.raw,
+            diff.explainable,
+            diff.unexplained(),
+            keep_actual(scene, bytes).display()
+        ));
+    }
+    Ok(())
+}
+
 // Rendering a scene permanently fixes the process-wide timestamp locale. Keep
 // that setting out of live desktop tests even when the GPU groups run in parallel.
 fn check_snapshots(group: &str) {
     let dir = tempfile::tempdir().expect("temporary snapshot directory");
     let update = update_requested();
     let mut failures = Vec::new();
-    let mut rendered = Vec::new();
+    for &(view, suffix, scenes) in VIEWS {
+        let mut reference = None;
+        for &scene in scenes {
+            let name = format!("{scene}{suffix}");
+            // Each group compares against default, but only the main group updates it.
+            let owner = match scene {
+                "setup-completed" | "setup-failed" | "workspace-scripts" => "setup",
+                "new-workspace-form" | "new-workspace-form-ref-picker" => "new-workspace",
+                "history" => "history",
+                _ => "main",
+            };
+            if owner != group && name != "default" {
+                continue;
+            }
+            let Some(bytes) = snap(scene, view, &name, dir.path()) else {
+                return;
+            };
+            let scene = name.as_str();
+            assert_eq!(
+                png_header_size(&bytes),
+                view.pixels(),
+                "{scene}: PNG header size"
+            );
+            let actual = decode(&bytes, scene);
+            assert_eq!((actual.width, actual.height), view.pixels(), "{scene}");
+            assert_not_blank(&actual, scene);
 
-    let renders = SCENES
-        .iter()
-        .map(|scene| (*scene, "dark", (*scene).to_owned()))
-        .chain(
-            LIGHT_SCENES
-                .iter()
-                .map(|scene| (*scene, "light", format!("{scene}-light"))),
-        );
-    for (scene, theme, name) in renders {
-        // Each group compares against default, but only the main group updates it.
-        let owner = match scene {
-            "setup-completed" | "setup-failed" | "workspace-scripts" => "setup",
-            "new-workspace-form" | "new-workspace-form-ref-picker" => "new-workspace",
-            "history" => "history",
-            _ => "main",
-        };
-        if owner != group && name != "default" {
-            continue;
-        }
-        let Some(bytes) = snap(scene, theme, &name, dir.path()) else {
-            return;
-        };
-        let scene = name.as_str();
-        assert_eq!(
-            png_header_size(&bytes),
-            (WIDTH, HEIGHT),
-            "{scene}: PNG header size"
-        );
-        let actual = decode(&bytes, scene);
-        assert_eq!((actual.width, actual.height), (WIDTH, HEIGHT), "{scene}");
-        assert_not_blank(&actual, scene);
-
-        let golden_path = golden_dir().join(format!("{scene}.png"));
-        if owner != group {
-            rendered.push((scene.to_owned(), actual));
-            continue;
-        }
-        if update {
-            std::fs::create_dir_all(golden_dir()).expect("create golden directory");
-            std::fs::write(&golden_path, &bytes)
-                .unwrap_or_else(|error| panic!("{}: {error}", golden_path.display()));
-        } else {
-            match std::fs::read(&golden_path) {
-                Err(error) => failures.push(format!(
-                    "{scene}: no golden at {} ({error}); run with {UPDATE_ENV}=1 to create it",
-                    golden_path.display()
-                )),
-                Ok(golden_bytes) => {
-                    let golden = decode(&golden_bytes, &golden_path.display().to_string());
-                    if (golden.width, golden.height) != (actual.width, actual.height) {
-                        let kept = keep_actual(scene, &bytes);
-                        failures.push(format!(
-                            "{scene}: size {}x{} differs from golden {}x{} (actual kept at {})",
-                            actual.width,
-                            actual.height,
-                            golden.width,
-                            golden.height,
-                            kept.display()
-                        ));
-                    } else {
-                        let diff = compare(&actual, &golden);
-                        if !diff.passes() {
-                            let kept = keep_actual(scene, &bytes);
-                            failures.push(format!(
-                                "{scene}: raw={}, AA={}, unexplained={} compared with {} (actual kept at {}; \
-                                 run with {UPDATE_ENV}=1 after an intentional UI change)",
-                                diff.raw, diff.explainable, diff.unexplained(),
-                                golden_path.display(),
-                                kept.display()
-                            ));
-                        }
-                    }
-                }
+            if owner == group
+                && let Err(error) = check_golden(scene, &bytes, &actual, update)
+            {
+                failures.push(error);
+            }
+            if let Some(default) = &reference {
+                assert!(
+                    compare(&actual, default).raw as f64
+                        > actual.pixels().len() as f64 * MAX_UNEXPLAINED_FRACTION,
+                    "{scene} renders the same pixels as default{suffix}"
+                );
+            } else {
+                assert_eq!(name, format!("default{suffix}"));
+                reference = Some(actual);
             }
         }
-        rendered.push((scene.to_owned(), actual));
-    }
-
-    // Different scenes must not collapse into the same picture (for example a scene that
-    // silently fails to apply and renders the default state).
-    let (_, default) = &rendered[0];
-    for (scene, image) in &rendered[1..] {
-        assert!(
-            compare(image, default).raw as f64
-                > image.pixels().len() as f64 * MAX_UNEXPLAINED_FRACTION,
-            "{scene} renders the same pixels as default"
-        );
     }
 
     assert!(
@@ -548,4 +580,46 @@ fn check_snapshots(group: &str) {
         "snapshot mismatches:\n{}",
         failures.join("\n")
     );
+}
+
+#[test]
+fn golden_dimensions() {
+    // Updates write the same files concurrently. Check those on the comparison run.
+    if update_requested() {
+        return;
+    }
+    let mut expected = std::collections::HashMap::new();
+    for &(view, suffix, scenes) in VIEWS {
+        for scene in scenes {
+            expected.insert(format!("{scene}{suffix}.png"), view.pixels());
+        }
+    }
+    expected.insert("markdown-reply.png".into(), (1280, 1140));
+    for entry in std::fs::read_dir(golden_dir()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|ext| ext != "png") {
+            continue;
+        }
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let start = std::time::Instant::now();
+        let image = decode(&bytes, name);
+        if name.ends_with("-2x.png") {
+            eprintln!("{name} decoded in {:?}", start.elapsed());
+        }
+        assert_eq!(
+            expected.remove(name),
+            Some((image.width, image.height)),
+            "{name}"
+        );
+    }
+    assert!(expected.is_empty(), "missing goldens: {expected:?}");
+}
+
+#[test]
+fn rejects_bad_crc_and_truncation() {
+    let mut bytes = std::fs::read(golden_dir().join("markdown-reply.png")).unwrap();
+    assert!(png_decode::decode(&bytes[..bytes.len() - 1]).is_err());
+    *bytes.last_mut().unwrap() ^= 1;
+    assert!(png_decode::decode(&bytes).unwrap_err().contains("CRC"));
 }

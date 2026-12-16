@@ -1015,6 +1015,8 @@ impl Retry {
     }
 }
 
+type FilePicker = Arc<dyn Fn(bool) -> Option<Vec<PathBuf>> + Send + Sync>;
+
 /// Files the native picker returned for one composer.
 struct PickedFiles {
     key: ComposerDraftKey,
@@ -1155,6 +1157,7 @@ pub struct ComposerStore {
     fetching_images: HashSet<String>,
     retry_images: HashSet<String>,
     pub(crate) image_cache: Rc<ImageCache>,
+    pub(crate) picker_override: Option<FilePicker>,
     picked_sender: Sender<PickedFiles>,
     picked: Receiver<PickedFiles>,
     pub(crate) waker: Option<Waker>,
@@ -1202,6 +1205,7 @@ impl Default for ComposerStore {
             fetching_images: HashSet::new(),
             retry_images: HashSet::new(),
             image_cache: Rc::new(ImageCache::new(Arc::new(|| {}))),
+            picker_override: None,
             picked_sender,
             picked,
             waker: None,
@@ -3156,7 +3160,8 @@ pub(crate) fn open_file_picker(state: &mut State, images_only: bool) {
     }
     let sender = state.compose.picked_sender.clone();
     let waker = state.compose.waker.clone();
-    if let Err(message) = spawn_picker(key, images_only, sender, waker) {
+    let picker = state.compose.picker_override.clone();
+    if let Err(message) = spawn_picker(key, images_only, sender, waker, picker) {
         state.visible_error = Some(VisibleError {
             title: "ファイルを選択できませんでした".to_owned(),
             message,
@@ -3164,27 +3169,36 @@ pub(crate) fn open_file_picker(state: &mut State, images_only: bool) {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn native_picker(images_only: bool) -> Option<Vec<PathBuf>> {
+    let mut dialog = rfd::FileDialog::new().set_title(if images_only {
+        "画像を追加"
+    } else {
+        "ファイルをアップロード"
+    });
+    if images_only {
+        dialog = dialog.add_filter("画像", &IMAGE_EXTENSIONS);
+    }
+    dialog.pick_files()
+}
+
 /// The macOS Open panel through rfd, off the UI thread: rfd runs the panel on the main thread
 /// and blocks only this picker thread until it closes.
-#[cfg(target_os = "macos")]
 fn spawn_picker(
     key: ComposerDraftKey,
     images_only: bool,
     sender: Sender<PickedFiles>,
     waker: Option<Waker>,
+    picker: Option<FilePicker>,
 ) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let picker = picker.unwrap_or_else(|| Arc::new(native_picker));
+    #[cfg(not(target_os = "macos"))]
+    let picker = picker.ok_or("The native file picker is only available on macOS")?;
     std::thread::Builder::new()
         .name("paseo-file-picker".to_owned())
         .spawn(move || {
-            let mut dialog = rfd::FileDialog::new().set_title(if images_only {
-                "画像を追加"
-            } else {
-                "ファイルをアップロード"
-            });
-            if images_only {
-                dialog = dialog.add_filter("画像", &IMAGE_EXTENSIONS);
-            }
-            if let Some(paths) = dialog.pick_files()
+            if let Some(paths) = picker(images_only)
                 && !paths.is_empty()
                 && sender
                     .send(PickedFiles {
@@ -3200,16 +3214,6 @@ fn spawn_picker(
         })
         .map(|_| ())
         .map_err(|error| format!("The file picker thread could not start: {error}"))
-}
-
-#[cfg(not(target_os = "macos"))]
-fn spawn_picker(
-    _key: ComposerDraftKey,
-    _images_only: bool,
-    _sender: Sender<PickedFiles>,
-    _waker: Option<Waker>,
-) -> Result<(), String> {
-    Err("The native file picker is only available on macOS".to_owned())
 }
 
 /// Live poll hook for asynchronous composer pickers. A wake alone does not

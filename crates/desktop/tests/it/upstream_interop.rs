@@ -238,7 +238,7 @@ async fn check_fake_claude_agents(
     client: &mut DaemonClient,
     workspace_id: &str,
     cwd: &Path,
-) {
+) -> [String; 3] {
     let stream_agent = create_agent(client, workspace_id, cwd, "stream", None).await;
     wait_for(
         &bridge.events,
@@ -380,6 +380,7 @@ async fn check_fake_claude_agents(
     let ack = bounded(client.detach_agent(&agent)).await.unwrap();
     assert_eq!(ack.agent_id, agent);
     assert!(ack.accepted, "{ack:?}");
+    [agent, permission_agent, stream_agent]
 }
 
 /// The daemon accepts the owned timeline and session-event subscriptions the bridge and the CLI
@@ -437,7 +438,7 @@ async fn bridge_stays_connected_to_an_upstream_daemon() {
     let Some((home, _, _)) = interop::upstream() else {
         return;
     };
-    bridge_scenario(&home).await;
+    bridge_scenario(&home, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -464,12 +465,16 @@ async fn bridge_stays_connected_to_the_rust_daemon() {
     ))
     .await
     .unwrap();
-    bridge_scenario(home.path()).await;
+    bridge_scenario(home.path(), false).await;
     bounded(daemon.shutdown()).await.unwrap();
 }
 
-async fn bridge_scenario(home: &Path) {
-    let workspace_dir = tempfile::tempdir().expect("temporary workspace directory");
+async fn bridge_scenario(home: &Path, upstream: bool) {
+    let workspace_dir = if upstream {
+        interop::scratch()
+    } else {
+        tempfile::tempdir().expect("temporary workspace directory")
+    };
     let bridge = spawn_bridge(home);
 
     // Connected, then the bootstrap directory (both directory subscriptions accepted) and the
@@ -544,13 +549,22 @@ async fn bridge_scenario(home: &Path) {
 
     check_owned_subscriptions(&mut client).await;
 
-    check_fake_claude_agents(&bridge, &mut client, &workspace_id, workspace_dir.path()).await;
+    let agents =
+        check_fake_claude_agents(&bridge, &mut client, &workspace_id, workspace_dir.path()).await;
     assert_eq!(client.unrecognized_frames(), 0);
 
     assert!(
         bridge.shutdown(BRIDGE_SHUTDOWN_TIMEOUT),
         "bridge should shut down within its bounded timeout"
     );
+    if upstream {
+        interop::cleanup(
+            &mut client,
+            &workspace_id,
+            &agents.each_ref().map(String::as_str),
+        )
+        .await;
+    }
     client.close().await;
 }
 

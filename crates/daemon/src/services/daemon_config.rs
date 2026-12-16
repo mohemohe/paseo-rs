@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use paseo_core::config::{
-    PersistedConfig, default_persisted_config, parse_persisted_config_str,
-    read_persisted_config_document, resolve_managed_listen_address,
+    PersistedConfig, RequestPolicy, RequestPolicyEnv, default_persisted_config,
+    parse_persisted_config_str, read_persisted_config_document, resolve_managed_listen_address,
 };
 use paseo_core::write_private_file_atomic;
 use paseo_protocol::{
@@ -28,13 +28,19 @@ use view::wire_config;
 
 #[derive(Clone)]
 pub(crate) struct DaemonConfigStore {
+    pub(crate) policy: tokio::sync::watch::Receiver<RequestPolicy>,
     home: PathBuf,
     state: Arc<Mutex<Snapshots>>,
     config_gate: Arc<RwLock<()>>,
     events: Arc<EventSources>,
+    password: Arc<super::password::PasswordStore>,
+    server_info: Arc<paseo_protocol::ServerInfoStatusPayload>,
 }
 
 struct Snapshots {
+    policy: tokio::sync::watch::Sender<RequestPolicy>,
+    main_tcp: Option<(String, u16)>,
+    request_policy_env: RequestPolicyEnv,
     plugins_enabled: bool,
     startup: PersistedConfig,
     last: Value,
@@ -68,6 +74,18 @@ impl Document {
             persisted: defaults,
         }
     }
+
+    fn validated_data(&self) -> Result<(String, PersistedConfig), String> {
+        let data = serde_json::to_string_pretty(&self.raw).map_err(|e| e.to_string())? + "\n";
+        let parsed = parse_persisted_config_str(&data).map_err(|e| e.to_string())?;
+        Ok((data, parsed))
+    }
+
+    fn save(home: &Path, data: String) -> Result<(), String> {
+        let file = home.join("config.json");
+        write_private_file_atomic(&file, data)
+            .map_err(|e| format!("[Config] Failed to write {}: {e}", file.display()))
+    }
 }
 
 enum Operation {
@@ -77,17 +95,53 @@ enum Operation {
 }
 
 impl DaemonConfigStore {
+    /// The caller holds the exclusive config gate on a blocking worker.
+    pub(super) fn persist_password(&self, hash: Option<&str>) -> Result<(), String> {
+        let mut state = self.state.blocking_lock();
+        let mut doc = Document::read(&self.home)?;
+        if let Some(hash) = hash {
+            doc.raw["daemon"]["auth"]["password"] = json!(hash);
+        } else if let Some(daemon) = doc.raw["daemon"].as_object_mut() {
+            // The validated daemon.auth schema has only the password field.
+            daemon.remove("auth");
+            if daemon.is_empty() {
+                doc.raw.as_object_mut().unwrap().remove("daemon");
+            }
+        }
+        let (data, parsed) = doc.validated_data()?;
+        Document::save(&self.home, data)?;
+        // Acknowledge just this live mutation for subsequent reloads.
+        let auth = parsed.daemon.and_then(|daemon| daemon.auth);
+        state.startup.daemon.get_or_insert_default().auth = auth.clone();
+        if let Some(auth) = auth {
+            state.last["daemon"]["auth"] = json!(auth);
+        } else if let Some(daemon) = state.last["daemon"].as_object_mut() {
+            daemon.remove("auth");
+        }
+        Ok(())
+    }
+
     pub(super) fn new(
         home: PathBuf,
         config_gate: Arc<RwLock<()>>,
         events: Arc<EventSources>,
+        launch: &super::LaunchState,
     ) -> Self {
         // Startup already runs on the blocking pool. As with the plugin service,
         // an unreadable config must not prevent fixing it and retrying via RPC.
         let initial = Document::read(&home).unwrap_or_else(|_| Document::missing());
+        let (sender, policy) = tokio::sync::watch::channel(RequestPolicy::resolve(
+            &initial.persisted,
+            launch.main_tcp.as_ref().map(|(h, p)| (h.as_str(), *p)),
+            &launch.options.request_policy_env,
+        ));
         Self {
+            policy,
             home,
             state: Arc::new(Mutex::new(Snapshots {
+                policy: sender,
+                main_tcp: launch.main_tcp.clone(),
+                request_policy_env: launch.options.request_policy_env.clone(),
                 plugins_enabled: initial.persisted.plugins_enabled.unwrap_or(false),
                 last: json!(initial.persisted),
                 startup: initial.persisted,
@@ -95,6 +149,8 @@ impl DaemonConfigStore {
             })),
             config_gate,
             events,
+            password: launch.password.clone(),
+            server_info: launch.server_info.clone(),
         }
     }
 
@@ -143,6 +199,8 @@ impl DaemonConfigStore {
         listen_override: bool,
         plugin: &PluginService,
     ) {
+        // Match password.set lock order so a slow hash cannot overwrite a reload.
+        let _mutation = self.password.mutations.lock().await;
         self.handle(ctx, id, Operation::Reload { listen_override }, Some(plugin))
             .await;
     }
@@ -168,10 +226,12 @@ impl DaemonConfigStore {
         };
         let mut state = self.state.clone().lock_owned().await;
         let home = self.home.clone();
+        let config_store = self.clone();
         let request_id = id.clone();
         let result = tokio::task::spawn_blocking(move || {
             let doc = Document::read(&home)?;
             let mut toggle = false;
+            let mut password_update = None;
             let (response, changed) = match op {
                 Operation::Get => (
                     Response::GetDaemonConfigResponse {
@@ -212,7 +272,24 @@ impl DaemonConfigStore {
                     toggle =
                         state.plugins_enabled != doc.persisted.plugins_enabled.unwrap_or(false);
                     let changed = state.view != doc.view;
-                    let payload = state.reload(request_id, doc, listen_override);
+                    if !config_store.password.managed_by_env() {
+                        let hash = doc
+                            .persisted
+                            .daemon
+                            .as_ref()
+                            .and_then(|daemon| daemon.auth.as_ref())
+                            .and_then(|auth| auth.password.clone());
+                        if hash != config_store.password.hash() {
+                            password_update = Some(hash);
+                        }
+                    }
+                    let payload = state.reload(
+                        request_id,
+                        doc,
+                        listen_override,
+                        password_update.is_some(),
+                        config_store.password.managed_by_env(),
+                    );
                     (
                         Response::DaemonConfigReloadResponse {
                             payload: Box::new(payload),
@@ -221,14 +298,18 @@ impl DaemonConfigStore {
                     )
                 }
             };
-            Ok((state, response, changed, toggle, gate))
+            Ok((state, response, changed, toggle, gate, password_update))
         })
         .await
         .map_err(|e| e.to_string())
         .and_then(|result| result);
         match result {
-            Ok((mut state, response, changed, toggle, _gate)) => {
+            Ok((mut state, response, changed, toggle, _gate, password_update)) => {
                 // Retain mutation order through response and notification delivery.
+                if let Some(hash) = password_update {
+                    self.password.install(hash, None);
+                    self.broadcast_server_info().await;
+                }
                 if let Some(plugin) = plugin.filter(|_| toggle) {
                     if let Err(error) = plugin.reconcile_plugins(&state.view).await {
                         ctx.send_handler_error(id, kind, &error).await;
@@ -246,6 +327,43 @@ impl DaemonConfigStore {
                     .await;
             }
             Err(error) => ctx.send_handler_error(id, kind, &error).await,
+        }
+    }
+
+    // Password.set runs on the blocking pool under the config gate.
+    pub(super) fn install_password(
+        &self,
+        hash: Option<String>,
+        requester: Option<u64>,
+    ) -> Option<u64> {
+        let count = self.password.install(hash, requester)?;
+        tokio::runtime::Handle::current().block_on(self.broadcast_server_info());
+        Some(count)
+    }
+
+    async fn broadcast_server_info(&self) {
+        let configured = self.password.configured();
+        for (ctx, tags) in self
+            .events
+            .recipients(SessionEventSubscription::StatusServerInfo)
+        {
+            if !self.password.is_registered(ctx.connection_id()) {
+                continue;
+            }
+            for tag in tags {
+                let mut payload = self.server_info.as_ref().clone();
+                payload.password_configured = Some(configured);
+                payload.permissions = ctx.effective_permissions();
+                if let Some(tag) = tag {
+                    payload
+                        .extra
+                        .insert("subscriptionId".into(), Value::String(tag));
+                }
+                ctx.send_session(Response::Status {
+                    payload: Box::new(payload),
+                })
+                .await;
+            }
         }
     }
 
@@ -275,6 +393,14 @@ impl DaemonConfigStore {
 }
 
 impl Snapshots {
+    fn update_policy(&self, config: &PersistedConfig) {
+        self.policy.send_replace(RequestPolicy::resolve(
+            config,
+            self.main_tcp.as_ref().map(|(h, p)| (h.as_str(), *p)),
+            &self.request_policy_env,
+        ));
+    }
+
     fn set(
         &mut self,
         home: &Path,
@@ -282,8 +408,7 @@ impl Snapshots {
         patch: Value,
     ) -> Result<(Value, bool), String> {
         patch::apply(&mut doc.raw, &patch, &doc.view)?;
-        let data = serde_json::to_string_pretty(&doc.raw).map_err(|e| e.to_string())? + "\n";
-        let parsed = parse_persisted_config_str(&data).map_err(|e| e.to_string())?;
+        let (data, parsed) = doc.validated_data()?;
         let next = wire_config(&parsed);
         let before = json!(doc.persisted);
         let persisted = json!(parsed);
@@ -295,9 +420,8 @@ impl Snapshots {
                 || (patch.get("agentProfiles").is_some()
                     && persisted["daemon"]["agentProfiles"] != before["daemon"]["agentProfiles"]);
         if changed || hidden_change {
-            let file = home.join("config.json");
-            write_private_file_atomic(&file, data)
-                .map_err(|e| format!("[Config] Failed to write {}: {e}", file.display()))?;
+            Document::save(home, data)?;
+            self.update_policy(&parsed);
             // Only acknowledge this patch. Concurrent edits already on disk
             // still belong in the next reload's path report.
             record_changes(&mut self.last, &before, &persisted);
@@ -311,6 +435,8 @@ impl Snapshots {
         request_id: String,
         doc: Document,
         listen_override: bool,
+        password_changed: bool,
+        password_override: bool,
     ) -> DaemonConfigReloadResponsePayload {
         let mut applied = BTreeSet::new();
         let mut restart = BTreeSet::new();
@@ -320,9 +446,14 @@ impl Snapshots {
         if self.plugins_enabled != doc.persisted.plugins_enabled.unwrap_or(false) {
             applied.insert("pluginsEnabled".to_owned());
         }
+        if password_changed {
+            applied.insert("daemon.auth.password".to_owned());
+        }
         diff(&self.last, &persisted, "", &mut paths);
         for path in paths {
-            if path == "daemon.listen" && listen_override {
+            if (path == "daemon.listen" && listen_override)
+                || (path == "daemon.auth.password" && password_override)
+            {
                 controlled.push(path);
             } else if let Some(owner) = live_owner(&path) {
                 if path == "daemon.usage.enabled"
@@ -343,7 +474,7 @@ impl Snapshots {
         for path in pending {
             if matches!(
                 path.as_str(),
-                "$schema" | "version" | "daemon.listen" | "pluginsEnabled"
+                "$schema" | "version" | "daemon.listen" | "daemon.auth.password" | "pluginsEnabled"
             ) || live_owner(&path).is_some()
             {
                 continue;
@@ -366,6 +497,7 @@ impl Snapshots {
         }
         // A compacted owner is fully live only when all its edits are.
         applied.retain(|path| !restart.contains(path));
+        self.update_policy(&doc.persisted);
         self.last = persisted;
         self.view = doc.view;
         DaemonConfigReloadResponsePayload {
@@ -379,7 +511,10 @@ impl Snapshots {
 
 fn live_owner(path: &str) -> Option<&str> {
     match path {
-        "daemon.usage.enabled" | "worktrees.root" => Some(path),
+        "daemon.hostnames"
+        | "daemon.cors.allowedOrigins"
+        | "daemon.usage.enabled"
+        | "worktrees.root" => Some(path),
         _ if belongs(path, "agents.skills.selection") => Some("agents.skills.selection"),
         _ if live_provider_field(path) => Some("agents.providers"),
         _ => None,

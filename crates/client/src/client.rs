@@ -5,12 +5,18 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::time::Duration;
 
+use crate::transport::DaemonWebSocket;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use paseo_core::{
     NativePidLockSystem, PidLockSystem, ensure_private_directory, write_new_private_file_atomic,
 };
+use paseo_protocol::HelloAuth;
 use paseo_protocol::binary_frames::{PluginFrame, decode_plugin_frame};
+use paseo_protocol::frame_transport::{
+    FrameDecoder, FrameEncoder, FrameTransportConfig, LogicalMessage, WireFrame,
+    select_frame_codec, supported_frame_codecs,
+};
 use paseo_protocol::{
     AGENT_FORK_CONTEXT_CURSOR_FEATURE, AGENT_FORK_CONTEXT_FEATURE, AGENT_MESSAGE_QUEUE_FEATURE,
     ActiveTurnBehavior, AgentCreateFailedStatusPayload, AgentIds, AgentQueuePromoteResponsePayload,
@@ -36,10 +42,9 @@ use paseo_protocol::{
 };
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
-use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
+
 use uuid::Uuid;
 
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -87,12 +92,18 @@ const LEGACY_SESSION_EVENTS: [SessionEventSubscription; 5] = [
     SessionEventSubscription::AgentPermissionResolved,
 ];
 
-type DaemonWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+pub type WarningSink = Arc<dyn Fn(&str) + Send + Sync>;
 type DaemonWriter = SplitSink<DaemonWebSocket, Message>;
 type DaemonReader = SplitStream<DaemonWebSocket>;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone)]
 pub struct ClientIdentity {
+    pub password: Option<String>,
+    #[doc(hidden)]
+    pub ssh_program: Option<std::path::PathBuf>,
+    /// Override the default codec offer, including on local connections.
+    pub frame_codecs: Option<Vec<String>>,
+    pub warning_sink: Option<WarningSink>,
     /// Hello `clientType`; upstream sends `cli` for the CLI and `browser` for the desktop app.
     pub client_type: ClientType,
     pub app_kind: String,
@@ -100,6 +111,16 @@ pub struct ClientIdentity {
     pub client_id_file_name: String,
     /// Opt in only when the consumer applies agent.timeline.rewind deltas.
     pub timeline_rewind_operations: bool,
+}
+
+impl fmt::Debug for ClientIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientIdentity")
+            .field("client_type", &self.client_type)
+            .field("app_kind", &self.app_kind)
+            .field("app_version", &self.app_version)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ClientIdentity {
@@ -115,6 +136,10 @@ impl ClientIdentity {
             app_version: app_version.into(),
             client_id_file_name: client_id_file_name.into(),
             timeline_rewind_operations: false,
+            password: None,
+            ssh_program: None,
+            frame_codecs: None,
+            warning_sink: None,
         }
     }
 }
@@ -125,6 +150,8 @@ fn client_display_name(identity: &ClientIdentity) -> String {
 
 #[derive(Debug)]
 pub enum ClientError {
+    PasswordRequired,
+    IncorrectPassword,
     Connect {
         message: String,
     },
@@ -159,7 +186,7 @@ pub enum ClientError {
 }
 
 impl ClientError {
-    fn connect(message: impl Into<String>) -> Self {
+    pub(crate) fn connect(message: impl Into<String>) -> Self {
         Self::Connect {
             message: message.into(),
         }
@@ -190,6 +217,8 @@ impl ClientError {
 impl fmt::Display for ClientError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::PasswordRequired => formatter.write_str("daemon requires a password"),
+            Self::IncorrectPassword => formatter.write_str("incorrect daemon password"),
             Self::Connect { message }
             | Self::Protocol { message }
             | Self::Timeout { message }
@@ -819,6 +848,9 @@ impl Reply {
 }
 
 pub struct DaemonClient {
+    encoder: FrameEncoder,
+    decoder: FrameDecoder,
+    warning_sink: Option<WarningSink>,
     writer: Option<DaemonWriter>,
     reader: Option<DaemonReader>,
     plugin_subscriptions: BTreeMap<String, SharedPluginQueue>,
@@ -848,35 +880,43 @@ impl DaemonClient {
         timeout_duration: Duration,
         identity: &ClientIdentity,
     ) -> Result<Self, ClientError> {
+        let endpoint = crate::parse_daemon_endpoint(listen)
+            .map_err(|error| ClientError::connect(error.to_string()))?;
         let client_id = get_or_create_client_id(client_home, identity)?;
-        let hello = upstream_hello(&client_id, identity);
+        let auth = resolve_auth(&endpoint, identity, client_home);
         timeout(
             timeout_duration,
-            Self::connect_and_hello(listen, hello, timeout_duration, identity),
+            Self::connect_and_hello(&endpoint, &client_id, auth, timeout_duration, identity),
         )
         .await
         .map_err(|_| ClientError::Timeout {
-            message: format!("timed out connecting to daemon at {listen}"),
+            message: "timed out connecting to daemon".into(),
         })?
     }
 
     async fn connect_and_hello(
-        listen: &str,
-        hello: WSInboundMessage,
+        endpoint: &crate::DaemonEndpoint,
+        client_id: &str,
+        auth: Option<HelloAuth>,
         request_timeout: Duration,
         identity: &ClientIdentity,
     ) -> Result<Self, ClientError> {
-        let url = format!("ws://{listen}/ws");
+        let password = match &auth {
+            Some(HelloAuth::Password { password }) => Some(password.as_str()),
+            _ => None,
+        };
         use paseo_protocol::binary_frames::MAX_WEBSOCKET_MESSAGE_BYTES;
         use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES))
             .max_frame_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES));
-        let (socket, _response) = connect_async_with_config(url.as_str(), Some(config), false)
-            .await
-            .map_err(|error| {
-                ClientError::connect(format!("cannot connect to daemon at {listen}: {error}"))
-            })?;
+        let password_supplied = password.is_some();
+        let authenticated = auth.is_some();
+        let socket =
+            crate::transport::open(endpoint, password, identity.ssh_program.as_deref(), config)
+                .await?;
+        let codecs = advertised_codecs(identity, endpoint.local);
+        let hello = upstream_hello(client_id, identity, auth, &codecs);
         let (mut writer, mut reader) = socket.split();
         let hello_text = encode_ws_inbound(&hello)
             .map_err(|error| ClientError::protocol(format!("failed to encode hello: {error}")))?;
@@ -897,6 +937,9 @@ impl DaemonClient {
             match message {
                 Message::Text(text) => {
                     let outbound = decode_ws_outbound(text.as_str()).map_err(|error| {
+                        if authenticated {
+                            return ClientError::protocol("invalid daemon handshake frame");
+                        }
                         ClientError::protocol(format!(
                             "invalid daemon handshake frame: {}",
                             error.message
@@ -906,7 +949,11 @@ impl DaemonClient {
                         WSOutboundMessage::Session {
                             message: SessionOutboundMessage::Status { payload },
                         } => {
+                            let frames = negotiated_frames(&payload, &codecs);
                             return Ok(Self {
+                                encoder: FrameEncoder::new(frames.clone()),
+                                decoder: FrameDecoder::new(frames),
+                                warning_sink: identity.warning_sink.clone(),
                                 writer: Some(writer),
                                 reader: Some(reader),
                                 server_info: *payload,
@@ -921,7 +968,16 @@ impl DaemonClient {
                         WSOutboundMessage::HelloRejected {
                             reason, message, ..
                         } => {
-                            let detail = message.unwrap_or_else(|| reason.into_string());
+                            match reason.as_str() {
+                                "password_required" => return Err(ClientError::PasswordRequired),
+                                "incorrect_password" => return Err(ClientError::IncorrectPassword),
+                                _ => {}
+                            }
+                            let detail = if authenticated {
+                                "authentication rejected".to_owned()
+                            } else {
+                                message.unwrap_or_else(|| reason.into_string())
+                            };
                             return Err(ClientError::connect(format!(
                                 "daemon rejected the {display_name} hello: {detail}",
                                 display_name = client_display_name(identity)
@@ -932,7 +988,22 @@ impl DaemonClient {
                     }
                 }
                 Message::Close(frame) => {
+                    if let Some(close) = &frame
+                        && u16::from(close.code) == 4401
+                    {
+                        return Err(
+                            if close.reason.eq_ignore_ascii_case("Incorrect password")
+                                || (password_supplied
+                                    && !close.reason.eq_ignore_ascii_case("Password required"))
+                            {
+                                ClientError::IncorrectPassword
+                            } else {
+                                ClientError::PasswordRequired
+                            },
+                        );
+                    }
                     let detail = frame
+                        .filter(|_| !authenticated)
                         .map(|frame| frame.reason.to_string())
                         .filter(|reason| !reason.is_empty())
                         .unwrap_or_else(|| "connection closed before server_info".to_owned());
@@ -1055,6 +1126,42 @@ impl DaemonClient {
 
     pub fn supports_provider_usage_list(&self) -> bool {
         server_feature(&self.server_info, PROVIDER_USAGE_LIST_FEATURE)
+    }
+
+    /// Set the live password, or remove it with `None`.
+    pub async fn set_daemon_password(
+        &mut self,
+        password: Option<String>,
+        current_password: Option<String>,
+    ) -> Result<paseo_protocol::DaemonAuthPasswordSetResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message =
+            Self::daemon_auth_password_set_request(&request_id, password, current_password);
+        let SessionOutboundMessage::DaemonAuthPasswordSetResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected daemon.auth.password.set.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    /// Fetch a snapshot without subscribing to subsequent changes.
+    pub async fn list_daemon_clients(
+        &mut self,
+        include_internal: bool,
+    ) -> Result<paseo_protocol::DaemonClientsListResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = Self::daemon_clients_list_request(&request_id, include_internal);
+        let SessionOutboundMessage::DaemonClientsListResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected daemon.clients.list.response from daemon",
+            ));
+        };
+        Ok(*payload)
     }
 
     pub fn supports_daemon_self_update(&self) -> bool {
@@ -1782,14 +1889,7 @@ impl DaemonClient {
         let text = encode_ws_inbound(&outbound).map_err(|error| {
             ClientError::protocol(format!("failed to encode daemon request: {error}"))
         })?;
-        let writer = self
-            .writer
-            .as_mut()
-            .ok_or_else(|| ClientError::closed("daemon connection is already closed"))?;
-        writer.send(Message::text(text)).await.map_err(|error| {
-            ClientError::connect(format!("failed to send daemon request: {error}"))
-        })?;
-        Ok(())
+        self.write_logical(LogicalMessage::Text(text)).await
     }
 
     /// Send one binary frame (a file-transfer frame) without waiting for anything.
@@ -1799,14 +1899,68 @@ impl DaemonClient {
     }
 
     async fn write_binary(&mut self, bytes: Vec<u8>) -> Result<(), ClientError> {
+        self.write_logical(LogicalMessage::Binary(bytes)).await
+    }
+
+    async fn fail_frames(&mut self, reason: &'static str) -> ClientError {
+        use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+        self.transport_lost = true;
+        self.reader.take();
+        if let Some(mut writer) = self.writer.take() {
+            let close = CloseFrame {
+                code: 4003.into(),
+                reason: reason.into(),
+            };
+            let _ = timeout(CLOSE_TIMEOUT, writer.send(Message::Close(Some(close)))).await;
+        }
+        ClientError::protocol(reason)
+    }
+
+    async fn write_logical(&mut self, message: LogicalMessage) -> Result<(), ClientError> {
+        let Ok(frames) = self.encoder.encode(message) else {
+            return Err(self.fail_frames("Transport send failed").await);
+        };
         let writer = self
             .writer
             .as_mut()
             .ok_or_else(|| ClientError::closed("daemon connection is already closed"))?;
-        writer.send(Message::binary(bytes)).await.map_err(|error| {
-            ClientError::connect(format!("failed to send daemon file frame: {error}"))
-        })?;
+        for frame in frames {
+            let message = match frame {
+                WireFrame::Text(text) => Message::text(text),
+                WireFrame::Binary(bytes) => Message::binary(bytes),
+            };
+            writer.send(message).await.map_err(|error| {
+                ClientError::connect(format!("failed to send daemon request: {error}"))
+            })?;
+        }
         Ok(())
+    }
+
+    async fn read_logical(&mut self) -> Result<Message, ClientError> {
+        loop {
+            let reader = self
+                .reader
+                .as_mut()
+                .ok_or_else(|| ClientError::closed("daemon connection is already closed"))?;
+            let incoming = reader
+                .next()
+                .await
+                .ok_or_else(|| ClientError::closed("daemon closed the connection"))?
+                .map_err(|error| {
+                    ClientError::connect(format!("failed while reading daemon frames: {error}"))
+                })?;
+            let wire = match incoming {
+                Message::Text(text) => WireFrame::Text(text.to_string()),
+                Message::Binary(bytes) => WireFrame::Binary(bytes.to_vec()),
+                control => return Ok(control),
+            };
+            match self.decoder.push(wire) {
+                Ok(None) => continue,
+                Ok(Some(LogicalMessage::Text(text))) => return Ok(Message::text(text)),
+                Ok(Some(LogicalMessage::Binary(bytes))) => return Ok(Message::binary(bytes)),
+                Err(_) => return Err(self.fail_frames("Invalid frame transport").await),
+            }
+        }
     }
 
     /// Upload a file to the daemon (upstream `uploadFile`): `file.upload.request`, then the
@@ -2194,18 +2348,9 @@ impl DaemonClient {
 
     async fn read_live_frame(&mut self) -> Result<Option<WSOutboundMessage>, ClientError> {
         let result = async {
-            let reader = self
-                .reader
-                .as_mut()
-                .ok_or_else(|| ClientError::closed("daemon connection is already closed"))?;
-            let Some(incoming) = reader.next().await else {
-                return Err(ClientError::closed("daemon closed the connection"));
-            };
-            let frame = incoming.map_err(|error| {
-                ClientError::connect(format!("failed while reading daemon frames: {error}"))
-            })?;
+            let frame = self.read_logical().await?;
             match frame {
-                Message::Text(text) => match read_ws_outbound_lenient(text.as_str()) {
+                Message::Text(text) => match self.read_outbound(text.as_str()) {
                     OutboundRead::Decoded(read) => {
                         if let WSOutboundMessage::Session {
                             message: SessionOutboundMessage::RpcError { payload },
@@ -2233,10 +2378,6 @@ impl DaemonClient {
                             });
                         }
                         self.unrecognized_frames = self.unrecognized_frames.saturating_add(1);
-                        eprintln!(
-                            "paseo: skipped a daemon message this client does not recognize ({})",
-                            unrecognized.log_type()
-                        );
                     }
                 },
                 Message::Close(frame) => {
@@ -2324,41 +2465,30 @@ impl DaemonClient {
     ) -> Result<Reply, ClientError> {
         let response = async {
             loop {
-                let reader = self
-                    .reader
-                    .as_mut()
-                    .ok_or_else(|| ClientError::closed("daemon connection is already closed"))?;
-                let Some(incoming) = reader.next().await else {
-                    return Err(ClientError::closed(
-                        "daemon closed the connection before the request completed",
-                    ));
-                };
-                let frame = incoming.map_err(|error| {
-                    ClientError::connect(format!(
-                        "failed while waiting for a daemon response: {error}"
-                    ))
-                })?;
+                let frame = self.read_logical().await?;
                 match frame {
                     Message::Text(text) => {
-                        let message = match classify_response_frame(text.as_str(), request_id)? {
-                            ResponseFrame::Matched(message) => message,
-                            ResponseFrame::Event(event) => {
-                                if self.route_plugin_event(&event, text.len()).await? {
+                        let read = self.read_outbound(text.as_str());
+                        let message =
+                            match classify_response_frame(text.as_str(), request_id, read)? {
+                                ResponseFrame::Matched(message) => message,
+                                ResponseFrame::Event(event) => {
+                                    if self.route_plugin_event(&event, text.len()).await? {
+                                        continue;
+                                    }
+                                    if let (
+                                        Some(callback),
+                                        SessionOutboundMessage::DaemonUpdateProgress { payload },
+                                    ) = (&mut on_progress, &event)
+                                    {
+                                        callback(payload.phase);
+                                    } else {
+                                        self.pending_events.push_back(event);
+                                    }
                                     continue;
                                 }
-                                if let (
-                                    Some(callback),
-                                    SessionOutboundMessage::DaemonUpdateProgress { payload },
-                                ) = (&mut on_progress, &event)
-                                {
-                                    callback(payload.phase);
-                                } else {
-                                    self.pending_events.push_back(event);
-                                }
-                                continue;
-                            }
-                            ResponseFrame::Unrelated => continue,
-                        };
+                                ResponseFrame::Unrelated => continue,
+                            };
                         if let SessionOutboundMessage::RpcError { payload } = message {
                             let payload = *payload;
                             return Err(ClientError::rpc(payload));
@@ -2491,7 +2621,11 @@ fn response_timeout(message: &SessionInboundMessage, default: Duration) -> Optio
 /// such a frame fails the pending request immediately with a protocol error
 /// instead of surfacing later as a timeout. Queue events for the session reader and
 /// skip responses to other requests.
-fn classify_response_frame(text: &str, request_id: &str) -> Result<ResponseFrame, ClientError> {
+fn classify_response_frame(
+    text: &str,
+    request_id: &str,
+    read: OutboundRead,
+) -> Result<ResponseFrame, ClientError> {
     // Same normalization as the protocol readers: upstream can send lone surrogate escapes.
     let value = paseo_protocol::json::parse_wire_json(text).map_err(|error| {
         ClientError::protocol(format!(
@@ -2518,9 +2652,13 @@ fn classify_response_frame(text: &str, request_id: &str) -> Result<ResponseFrame
     let frame_request_id = message
         .and_then(|message| message.get("payload"))
         .and_then(|payload| payload.get("requestId"));
+    let decoded = match read {
+        OutboundRead::Decoded(read) => Ok(read.data),
+        OutboundRead::Unrecognized(frame) => Err(frame.error),
+    };
     match frame_request_id {
         Some(Value::String(id)) if id == request_id => {
-            let outbound = decode_ws_outbound(text).map_err(|error| {
+            let outbound = decoded.map_err(|error| {
                 ClientError::protocol(format!(
                     "Response validation failed for {message_type}: {}",
                     error.message
@@ -2550,7 +2688,7 @@ fn classify_response_frame(text: &str, request_id: &str) -> Result<ResponseFrame
                 "pong" | "usage.list_reports.update" | "daemon.update.progress"
             ) =>
         {
-            Ok(match decode_ws_outbound(text) {
+            Ok(match decoded {
                 Ok(WSOutboundMessage::Session { message }) => ResponseFrame::Event(message),
                 _ => ResponseFrame::Unrelated,
             })
@@ -2559,13 +2697,13 @@ fn classify_response_frame(text: &str, request_id: &str) -> Result<ResponseFrame
             if message_type == "subscription.release.response"
                 && id.starts_with(OVERFLOW_RELEASE_PREFIX) =>
         {
-            Ok(match decode_ws_outbound(text) {
+            Ok(match decoded {
                 Ok(WSOutboundMessage::Session { message }) => ResponseFrame::Event(message),
                 _ => ResponseFrame::Unrelated,
             })
         }
         Some(Value::String(_)) => Ok(ResponseFrame::Unrelated),
-        _ if is_response_message_type(message_type) => match decode_ws_outbound(text) {
+        _ if is_response_message_type(message_type) => match decoded {
             Ok(_) => Ok(ResponseFrame::Unrelated),
             Err(error) => Err(ClientError::protocol(format!(
                 "daemon sent an invalid {message_type} frame without a request id while request {request_id} was pending: {}",
@@ -2725,7 +2863,120 @@ fn get_or_create_client_id(home: &Path, identity: &ClientIdentity) -> Result<Str
     }
 }
 
-fn upstream_hello(client_id: &str, identity: &ClientIdentity) -> WSInboundMessage {
+impl DaemonClient {
+    /// Report validation once, before either reader decides how to route the frame.
+    fn read_outbound(&self, text: &str) -> OutboundRead {
+        use paseo_protocol::WirePathSegment;
+
+        let result = read_ws_outbound_lenient(text);
+        let warning = match &result {
+            OutboundRead::Decoded(read) if !read.skipped.is_empty() => {
+                let value = paseo_protocol::json::parse_wire_json(text).ok();
+                let kind = value
+                    .as_ref()
+                    .and_then(|v| v.pointer("/message/type").or_else(|| v.get("type")))
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                let skipped = read
+                    .skipped
+                    .iter()
+                    .map(|path| {
+                        path.iter()
+                            .map(|segment| match segment {
+                                WirePathSegment::Key(key) => key.clone(),
+                                WirePathSegment::Index(index) => index.to_string(),
+                            })
+                            .collect::<Vec<_>>()
+                            .join(".")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!(
+                    "paseo: Skipped message elements this client does not recognize (msgType={kind}, skipped={skipped})"
+                )
+            }
+            // Invalid JSON never reaches upstream schema validation.
+            OutboundRead::Unrecognized(frame)
+                if frame.envelope_type.is_some()
+                    || paseo_protocol::json::parse_wire_json(text).is_ok() =>
+            {
+                let kind = frame
+                    .correlation
+                    .as_ref()
+                    .map(|id| id.response_type.as_str())
+                    .or(frame.envelope_type.as_deref())
+                    .unwrap_or("unknown");
+                format!(
+                    "paseo: Message validation failed (msgType={kind}, error={})",
+                    frame.error
+                )
+            }
+            _ => return result,
+        };
+        if let Some(sink) = &self.warning_sink {
+            sink(&warning);
+        } else {
+            eprintln!("{warning}");
+        }
+        result
+    }
+}
+
+fn resolve_auth(
+    endpoint: &crate::DaemonEndpoint,
+    identity: &ClientIdentity,
+    home: &Path,
+) -> Option<HelloAuth> {
+    if let Some(password) = endpoint
+        .password
+        .iter()
+        .chain(&identity.password)
+        .find(|p| !p.is_empty())
+    {
+        return Some(HelloAuth::Password {
+            password: password.clone(),
+        });
+    }
+    let listen = crate::read_running_lock(home).ok()?.listen?;
+    if !crate::endpoint_matches_published_listen(endpoint, &listen) {
+        return None;
+    }
+    paseo_core::auth::read_local_credential(home).map(|token| HelloAuth::LocalCredential { token })
+}
+
+fn advertised_codecs(identity: &ClientIdentity, local: bool) -> Vec<String> {
+    supported_frame_codecs()
+        .iter()
+        .filter(|codec| {
+            identity
+                .frame_codecs
+                .as_ref()
+                .map_or(!local, |list| list.iter().any(|v| v == **codec))
+        })
+        .map(|codec| (*codec).to_owned())
+        .collect()
+}
+
+fn negotiated_frames(info: &ServerInfoStatusPayload, offered: &[String]) -> FrameTransportConfig {
+    let Some(features) = &info.features else {
+        return FrameTransportConfig::plain();
+    };
+    FrameTransportConfig {
+        chunking: features.binary_chunking_v1 == Some(true),
+        codec: select_frame_codec(
+            features.frame_codecs.as_deref().unwrap_or_default(),
+            offered,
+        ),
+        ..FrameTransportConfig::plain()
+    }
+}
+
+fn upstream_hello(
+    client_id: &str,
+    identity: &ClientIdentity,
+    auth: Option<HelloAuth>,
+    codecs: &[String],
+) -> WSInboundMessage {
     WSInboundMessage::Hello {
         session_permissions: None,
         routed: None,
@@ -2739,10 +2990,10 @@ fn upstream_hello(client_id: &str, identity: &ClientIdentity) -> WSInboundMessag
         }),
         client_type: identity.client_type,
         protocol_version: WS_PROTOCOL_VERSION,
-        auth: None,
+        auth,
         app_version: Some(identity.app_version.clone()),
         client_info: Some(Box::new(client_info(identity))),
-        capabilities: Some(Box::new(default_capabilities(identity))),
+        capabilities: Some(Box::new(default_capabilities(identity, codecs))),
     }
 }
 
@@ -2797,7 +3048,7 @@ fn os_name() -> Option<&'static str> {
     }
 }
 
-fn default_capabilities(identity: &ClientIdentity) -> HelloCapabilities {
+fn default_capabilities(identity: &ClientIdentity, codecs: &[String]) -> HelloCapabilities {
     let mut extra = BTreeMap::new();
     for key in [
         "plugin_binary_payloads",
@@ -2832,7 +3083,8 @@ fn default_capabilities(identity: &ClientIdentity) -> HelloCapabilities {
         timeline_provider_switches: Some(true),
         background_agents: Some(true),
         browser_host: None,
-        frame_codecs: None,
+        binary_chunking_v1: Some(true),
+        frame_codecs: (!codecs.is_empty()).then(|| codecs.to_vec()),
         extra,
     }
 }
@@ -2841,8 +3093,191 @@ fn default_capabilities(identity: &ClientIdentity) -> HelloCapabilities {
 mod tests {
     use super::*;
 
+    type FakeSocket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+    async fn framed_pair(compression: bool) -> (DaemonClient, FakeSocket) {
+        use paseo_protocol::frame_transport::DEFAULT_FRAME_BYTES;
+        use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+        let home = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen = listener.local_addr().unwrap().to_string();
+        let mut identity = ClientIdentity::new(ClientType::Cli, "cli", "1.0.0", "cli-client-id");
+        if compression {
+            identity.frame_codecs = Some(vec!["deflate-raw".to_owned()]);
+        }
+        let accept = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let config = WebSocketConfig::default().max_frame_size(Some(DEFAULT_FRAME_BYTES));
+            let mut socket = tokio_tungstenite::accept_async_with_config(stream, Some(config))
+                .await
+                .unwrap();
+            let hello = socket.next().await.unwrap().unwrap().into_text().unwrap();
+            let hello: Value = serde_json::from_str(&hello).unwrap();
+            assert_eq!(hello["capabilities"]["binary_chunking_v1"], true);
+            if compression {
+                assert_eq!(
+                    hello["capabilities"]["frame_codecs"],
+                    serde_json::json!(["deflate-raw"])
+                );
+            }
+            let mut info: Value = serde_json::from_str(&SERVER_INFO_FRAME).unwrap();
+            info["message"]["payload"]["features"] = serde_json::json!({
+                "binaryChunkingV1": true, "frameCodecs": ["deflate-raw"]
+            });
+            socket.send(Message::text(info.to_string())).await.unwrap();
+            socket
+        };
+        let (client, socket) = tokio::join!(
+            DaemonClient::connect(&listen, home.path(), TEST_TIMEOUT, &identity),
+            accept
+        );
+        (client.unwrap(), socket)
+    }
+
+    #[tokio::test]
+    async fn negotiated_frames_reassemble_pending_reply_and_decompress_next_event() {
+        use paseo_protocol::frame_transport::{
+            FrameEncoder, FrameTransportConfig, LogicalMessage, WireFrame,
+        };
+        let (mut client, mut socket) = framed_pair(true).await;
+        let encoder = FrameEncoder::new(FrameTransportConfig {
+            chunking: true,
+            codec: Some("deflate-raw".to_owned()),
+            max_frame_bytes: 48,
+            ..FrameTransportConfig::plain()
+        });
+        let serve = async {
+            assert!(matches!(socket.next().await, Some(Ok(Message::Text(_)))));
+            let event = format!("{}{}", ACTIVITY_LOG_FRAME.trim(), " ".repeat(4096));
+            for (text, compressed) in [(pong(REQUEST_ID), false), (event, true)] {
+                let frames = encoder.encode(LogicalMessage::Text(text)).unwrap();
+                assert!(frames.len() > 1);
+                for frame in frames {
+                    let WireFrame::Binary(bytes) = frame else {
+                        panic!("expected envelope")
+                    };
+                    assert_eq!(bytes[3] & 4 != 0, compressed);
+                    socket.send(Message::binary(bytes)).await.unwrap();
+                }
+            }
+        };
+        let (reply, ()) = tokio::join!(client.request(ping(), REQUEST_ID), serve);
+        assert!(matches!(
+            reply.unwrap(),
+            SessionOutboundMessage::Pong { .. }
+        ));
+        assert!(matches!(
+            next_event(&mut client).await,
+            SessionOutboundMessage::ActivityLog { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn large_client_request_uses_negotiated_chunking_at_default_budget() {
+        use paseo_protocol::frame_transport::DEFAULT_FRAME_BYTES;
+        let (mut client, mut socket) = framed_pair(false).await;
+        let request = SessionInboundMessage::Ping {
+            request_id: "a".repeat(DEFAULT_FRAME_BYTES),
+            client_sent_at: None,
+        };
+        let receive = async {
+            for flags in [1, 2] {
+                let Message::Binary(bytes) = socket.next().await.unwrap().unwrap() else {
+                    panic!("expected binary chunk")
+                };
+                assert_eq!(&bytes[..4], &[0x31, 1, 0, flags]);
+                if flags == 1 {
+                    assert_eq!(bytes.len(), DEFAULT_FRAME_BYTES);
+                }
+            }
+        };
+        let (sent, ()) = timeout(TEST_TIMEOUT, async {
+            tokio::join!(client.send(request), receive)
+        })
+        .await
+        .unwrap();
+        sent.unwrap();
+    }
+
+    #[tokio::test]
+    async fn encoder_failure_closes_with_send_failure() {
+        let (mut client, mut socket) = framed_pair(false).await;
+        client.encoder = FrameEncoder::new(FrameTransportConfig {
+            max_message_bytes: 1,
+            ..FrameTransportConfig::plain()
+        });
+        assert!(matches!(
+            client.send_binary(vec![0, 1]).await,
+            Err(ClientError::Protocol { .. })
+        ));
+        let Some(Ok(Message::Close(Some(close)))) =
+            timeout(TEST_TIMEOUT, socket.next()).await.unwrap()
+        else {
+            panic!("expected close frame");
+        };
+        assert_eq!(u16::from(close.code), 4003);
+        assert_eq!(close.reason.as_str(), "Transport send failed");
+    }
+
+    #[tokio::test]
+    async fn invalid_frame_envelope_fails_pending_request_and_closes_transport() {
+        let (mut client, mut socket) = framed_pair(false).await;
+        socket
+            .send(Message::binary(vec![0x31, 1, 0]))
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.request(ping(), REQUEST_ID).await,
+            Err(ClientError::Protocol { .. })
+        ));
+        assert!(matches!(socket.next().await, Some(Ok(Message::Text(_)))));
+        let Some(Ok(Message::Close(Some(close)))) =
+            timeout(TEST_TIMEOUT, socket.next()).await.unwrap()
+        else {
+            panic!("expected close frame")
+        };
+        assert_eq!(u16::from(close.code), 4003);
+        assert_eq!(close.reason.as_str(), "Invalid frame transport");
+    }
+
+    #[test]
+    fn hello_auth_and_remote_capabilities() {
+        let mut identity = ClientIdentity::new(ClientType::Cli, "cli", "1", "id");
+        identity.password = Some("caller-secret".into());
+        assert!(!format!("{identity:?}").contains("caller-secret"));
+        let endpoint =
+            crate::parse_daemon_endpoint("tcp://example.invalid:1234?password=query").unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let hello = |auth| {
+            serde_json::to_value(upstream_hello(
+                "id",
+                &identity,
+                auth,
+                &advertised_codecs(&identity, endpoint.local),
+            ))
+            .unwrap()
+        };
+        let password = hello(resolve_auth(&endpoint, &identity, home.path()));
+        assert_eq!(
+            password["auth"],
+            serde_json::json!({"kind":"password","password":"query"})
+        );
+        assert_eq!(
+            password["capabilities"]["frame_codecs"],
+            serde_json::json!(["deflate-raw"])
+        );
+        let local = hello(Some(HelloAuth::LocalCredential {
+            token: "token".into(),
+        }));
+        assert_eq!(
+            local["auth"],
+            serde_json::json!({"kind":"localCredential","token":"token"})
+        );
+        assert!(advertised_codecs(&identity, true).is_empty());
+    }
     fn hello_json(identity: &ClientIdentity) -> serde_json::Value {
-        serde_json::to_value(upstream_hello("client-1", identity)).expect("hello serializes")
+        serde_json::to_value(upstream_hello("client-1", identity, None, &[]))
+            .expect("hello serializes")
     }
 
     #[test]
@@ -3330,8 +3765,9 @@ mod tests {
     fn hello_advertises_only_supported_binary_capabilities() {
         let identity = ClientIdentity::new(ClientType::Cli, "cli", "1.0.0", "cli-client-id");
         let capabilities = hello_json(&identity)["capabilities"].clone();
+        assert_eq!(capabilities["binary_chunking_v1"], true);
         for absent in [
-            "binary_chunking_v1",
+            "frame_codecs",
             "terminal_chunked_replay",
             "timeline_rewind_operations",
         ] {
@@ -3655,7 +4091,7 @@ mod tests {
     async fn enhanced_session_requests_correlate_and_preserve_events_and_errors() {
         use serde_json::json;
         let home = tempfile::tempdir().unwrap();
-        let snapshot: Value = serde_json::from_str(
+        let mut snapshot: Value = serde_json::from_str(
             &fs::read_to_string(
                 crate::test_paths::manifest_dir()
                     .join("../../tests/fixtures/protocol/agent_snapshot.json"),
@@ -3663,6 +4099,8 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
+        snapshot["features"] = json!([{"type":"future"}]);
+        snapshot["sessionMetrics"] = json!([{"label":"Cost","value":"1","tone":"future"}]);
         let (listen, server) = scripted_daemon(OWNED_SERVER_INFO_FRAME, move |request| {
             let (kind, id) = request_message(request);
             let msg = &request["message"];
@@ -3710,7 +4148,12 @@ mod tests {
             };
             vec![session_frame(reply)]
         }).await;
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let captured = warnings.clone();
         let mut client = connect_fake(&listen, home.path()).await;
+        client.warning_sink = Some(Arc::new(move |line| {
+            captured.lock().unwrap().push(line.to_owned());
+        }));
         client.register_push_token("t", None).await.unwrap();
         client
             .send_client_heartbeat(ClientHeartbeatPayload {
@@ -3762,7 +4205,16 @@ mod tests {
             provider_handle_id: Some("s".into()),
             ..Default::default()
         };
-        assert_eq!(client.import_agent(options).await.unwrap().id, "agt_1");
+        let imported = client.import_agent(options).await.unwrap();
+        assert_eq!(imported.id, "agt_1");
+        assert!(imported.features.unwrap().is_empty());
+        assert!(imported.session_metrics.unwrap().is_empty());
+        assert_eq!(
+            warnings.lock().unwrap().as_slice(),
+            [
+                "paseo: Skipped message elements this client does not recognize (msgType=status, skipped=message.payload.agent.features.0,message.payload.agent.sessionMetrics.0)"
+            ]
+        );
         assert!(
             matches!(client.import_agent(Default::default()).await,Err(ClientError::Protocol{message}) if message=="already imported")
         );
@@ -4071,6 +4523,51 @@ mod tests {
         assert_ne!(ack.request_id, archived.request_id);
         client.close().await;
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn both_readers_report_validation_failures_and_skipped_elements_once() {
+        for pending in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let frames = vec![
+                session_frame(serde_json::json!({"type":"future.event","payload":{}})),
+                session_frame(
+                    serde_json::json!({"type":"daemon.clients.changed","payload":{
+                        "subscriptionId":"sub","sessions":[{"transport":"future"},{"transport":"future"}]
+                    }}),
+                ),
+                pong(REQUEST_ID),
+            ];
+            let (listen, server) = fake_daemon(frames).await;
+            let warnings = Arc::new(Mutex::new(Vec::new()));
+            let captured = warnings.clone();
+            let mut identity =
+                ClientIdentity::new(ClientType::Cli, "cli", "1.0.0", "cli-client-id");
+            identity.warning_sink = Some(Arc::new(move |line| {
+                captured.lock().unwrap().push(line.to_owned());
+            }));
+            let mut client = DaemonClient::connect(&listen, home.path(), TEST_TIMEOUT, &identity)
+                .await
+                .unwrap();
+            if pending {
+                client.request(ping(), REQUEST_ID).await.unwrap();
+            } else {
+                client.send(ping()).await.unwrap();
+            }
+            timeout(TEST_TIMEOUT, client.next_session_message())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                warnings.lock().unwrap().as_slice(),
+                [
+                    "paseo: Message validation failed (msgType=session, error=unknown message variant `future.event`)",
+                    "paseo: Skipped message elements this client does not recognize (msgType=daemon.clients.changed, skipped=message.payload.sessions.0,message.payload.sessions.1)",
+                ]
+            );
+            client.close().await;
+            server.await.unwrap();
+        }
     }
 
     #[tokio::test]

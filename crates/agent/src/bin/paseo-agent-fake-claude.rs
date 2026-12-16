@@ -28,6 +28,7 @@ const IMAGE_MEDIA_TYPES: [&str; 4] = ["image/jpeg", "image/png", "image/gif", "i
 /// Session configuration the fake reports in `system/init` and changes through
 /// `set_model`, `set_permission_mode` and `apply_flag_settings`.
 struct SessionConfig {
+    partial_messages: bool,
     model: String,
     permission_mode: String,
     flag_settings: serde_json::Map<String, Value>,
@@ -40,6 +41,7 @@ fn with_session_config<T>(apply: impl FnOnce(&mut SessionConfig) -> T) -> T {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let config = guard.get_or_insert_with(|| SessionConfig {
+        partial_messages: false,
         model: MODEL.to_string(),
         permission_mode: "default".to_string(),
         flag_settings: serde_json::Map::new(),
@@ -161,10 +163,10 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
     // The command replacement test simulates a wrapper consuming this one argument.
-    match args.as_slice() {
+    let upstream_discovery = match args.as_slice() {
         [marker, rest @ ..] if marker == "--fake-wrapper" => validate_streaming_args(rest)?,
         _ => validate_streaming_args(&args)?,
-    }
+    };
     let launch_settings = launch_flag_settings(&args)?;
     with_session_config(|config| {
         if let Some(model) = flag_value(&args, "--model") {
@@ -173,10 +175,14 @@ fn run() -> Result<(), String> {
         if let Some(mode) = flag_value(&args, "--permission-mode") {
             config.permission_mode = mode;
         }
+        config.partial_messages = args.iter().any(|arg| arg == "--include-partial-messages")
+            && env::var("PASEO_FAKE_CLAUDE_PARTIAL").as_deref() != Ok("0");
         config.flag_settings = launch_settings;
     });
 
     let script = env::var("PASEO_FAKE_CLAUDE_SCRIPT").unwrap_or_else(|_| "stream".to_string());
+    let metadata_stream = matches!(script.as_str(), "stream" | "interrupt")
+        && args.iter().any(|arg| arg == "--no-session-persistence");
     let mut transcript = (script == "rewind")
         .then(|| RewindTranscript::open(&args))
         .transpose()?;
@@ -192,6 +198,11 @@ fn run() -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             writeln!(log, "{}", std::process::id()).map_err(|e| e.to_string())?;
         }
+    }
+    // Rust discovery has its own argv assertions. Only the upstream probe
+    // shares a recording directory with concurrent interactive sessions.
+    let record_dir = record_dir.filter(|_| !upstream_discovery);
+    if let Some(directory) = &record_dir {
         write_json(
             &directory.join("argv.json"),
             &Value::Array(args.iter().map(|arg| Value::String(arg.clone())).collect()),
@@ -206,7 +217,7 @@ fn run() -> Result<(), String> {
         .map_err(|error| error.to_string())?;
         write_json(&directory.join("env.json"), &recorded_env())?;
         let log = directory.join("stdin.jsonl");
-        if script == "interrupt" && log.exists() {
+        if matches!(script.as_str(), "interrupt" | "interrupt-exit") && log.exists() {
             // Preserve earlier launches while keeping stdin.jsonl specific to this launch.
             let mut launch = 1;
             while directory.join(format!("stdin-{launch}.jsonl")).exists() {
@@ -217,6 +228,16 @@ fn run() -> Result<(), String> {
         }
         File::create(log).map_err(|error| error.to_string())?;
     }
+
+    let resume = flag_value(&args, "--resume");
+    let exit_after_interrupt = script == "interrupt-exit" && resume.is_none();
+    let script = match script.as_str() {
+        "interrupt-exit" if exit_after_interrupt => "interrupt".to_string(),
+        "resume-startup-error" if resume.is_some() => std::process::exit(7),
+        "interrupt-exit" | "resume-startup-error" => "stream".to_string(),
+        "missing-resume-mismatch" if resume.is_none() => "stream".to_string(),
+        _ => script,
+    };
 
     let stdin = io::stdin();
     let mut input = BufReader::new(stdin.lock());
@@ -255,6 +276,9 @@ fn run() -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(delay));
     }
     let mut initialize_response = initialize_response(initialize_id);
+    if first["request"]["mcpServers"].is_object() || first["request"]["sdkMcpServers"].is_array() {
+        initialize_response["response"]["response"]["mcp_servers_applied"] = json!(true);
+    }
     if script == "slash-commands" {
         initialize_response["response"]["response"]["commands"] = json!([
             {"name":"review","description":"Review changes","argumentHint":"[path]"}
@@ -387,8 +411,11 @@ fn run() -> Result<(), String> {
         std::process::exit(0);
     }
 
-    let missing_resume = if script == "missing-resume" {
-        flag_value(&args, "--resume")
+    let missing_resume = if matches!(
+        script.as_str(),
+        "missing-resume" | "missing-resume-mismatch"
+    ) {
+        resume
     } else {
         None
     };
@@ -410,11 +437,29 @@ fn run() -> Result<(), String> {
         };
         match frame.get("type").and_then(Value::as_str) {
             Some("user") => {
+                if upstream_discovery {
+                    return Err("discovery accepts initialize only".into());
+                }
                 validate_user_content(&frame)?;
                 let user_uuid = frame
                     .get("uuid")
                     .and_then(Value::as_str)
                     .unwrap_or("user-unknown");
+                if metadata_stream && is_workspace_prompt(&frame["message"]["content"]) {
+                    emit_system_init(user_uuid, true)?;
+                    let text = r#"{"title":"Test workspace","branch":"test-workspace"}"#;
+                    emit(
+                        json!({
+                            "type":"assistant","uuid":"assistant-workspace","session_id":SESSION_ID,
+                            "user_message_uuid":user_uuid,"parent_tool_use_id":null,
+                            "message":{"id":"msg-workspace","role":"assistant","model":session_model(),
+                                "content":[{"type":"text","text":text}],"stop_reason":"end_turn"}
+                        }),
+                        false,
+                    )?;
+                    emit_result(user_uuid, true, false)?;
+                    continue;
+                }
                 if let Some(transcript) = &mut transcript {
                     transcript.turn(user_uuid, &frame["message"])?;
                     continue;
@@ -423,10 +468,15 @@ fn run() -> Result<(), String> {
                 if user_turn_sequence == 1
                     && let Some(id) = missing_resume.as_deref()
                 {
+                    let reported_id = if script == "missing-resume-mismatch" {
+                        "22222222-2222-4222-8222-222222222222"
+                    } else {
+                        id
+                    };
                     emit(
                         json!({
                             "type":"result", "subtype":"error_during_execution", "is_error":true,
-                            "errors":[format!("No conversation found with session ID: {id}")],
+                            "errors":[format!("No conversation found with session ID: {reported_id}")],
                             "duration_ms":1, "duration_api_ms":1, "num_turns":1, "total_cost_usd":0.0,
                             "usage":{"input_tokens":1,"output_tokens":0}, "uuid":"result-missing",
                             "session_id":id, "user_message_uuid":user_uuid
@@ -910,6 +960,9 @@ fn run() -> Result<(), String> {
                                 emit_interrupted_result(
                                     current_user_uuid.as_deref().unwrap_or("user-unknown"),
                                 )?;
+                                if exit_after_interrupt {
+                                    return Ok(());
+                                }
                             }
                         }
                     }
@@ -955,7 +1008,8 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
-fn validate_streaming_args(args: &[String]) -> Result<(), String> {
+/// Returns true only for the upstream SDK supportedModels probe.
+fn validate_streaming_args(args: &[String]) -> Result<bool, String> {
     let prefix = [
         "--output-format",
         "stream-json",
@@ -972,9 +1026,19 @@ fn validate_streaming_args(args: &[String]) -> Result<(), String> {
     {
         return Err(format!("missing fixed streaming argv prefix: {args:?}"));
     }
-    if !args
-        .iter()
-        .any(|arg| arg == "--permission-prompt-tool=stdio")
+    let upstream_discovery = args[prefix.len()..]
+        == [
+            "--tools=",
+            "--setting-sources=user",
+            "--strict-mcp-config",
+            "--no-session-persistence",
+            "--settings",
+            r#"{"disableAllHooks":true}"#,
+        ];
+    if !upstream_discovery
+        && !args
+            .iter()
+            .any(|arg| arg == "--permission-prompt-tool=stdio")
     {
         return Err(
             "missing --permission-prompt-tool=stdio for the stdio permission channel".to_string(),
@@ -1011,7 +1075,7 @@ fn validate_streaming_args(args: &[String]) -> Result<(), String> {
     {
         return Err("--thinking-display must not accompany --thinking=disabled".to_string());
     }
-    Ok(())
+    Ok(upstream_discovery)
 }
 
 /// A flag's value in either `--flag=value` or `--flag value` form.
@@ -1163,6 +1227,29 @@ fn handle_session_config_request(
             false,
         ),
     }
+}
+
+fn is_workspace_prompt(content: &Value) -> bool {
+    const MARKER: &str = "You must respond with JSON only that matches this JSON Schema:";
+    let matches = |text: &str| {
+        let Some((prompt, schema)) = text.rsplit_once(MARKER) else {
+            return false;
+        };
+        let Ok(schema) = serde_json::from_str::<Value>(schema) else {
+            return false;
+        };
+        prompt.contains("Generate a title and a git branch name for a coding agent from the user prompt and attachments.")
+            && schema["title"] == "BranchName"
+            && schema["type"] == "object"
+            && schema["properties"]["title"]["type"] == "string"
+            && schema["properties"]["branch"]["type"] == "string"
+    };
+    content.as_str().is_some_and(matches)
+        || content.as_array().is_some_and(|blocks| {
+            blocks
+                .iter()
+                .any(|block| block["text"].as_str().is_some_and(matches))
+        })
 }
 
 /// Reject user content Claude Code would not accept: content is a string or
@@ -1379,7 +1466,7 @@ fn stream_reply() -> (String, String, String) {
 fn emit_stream_reply(user_uuid: &str, partial: bool, turn_sequence: u64) -> Result<(), String> {
     emit_system_init(user_uuid, true)?;
     let (reply, head, tail) = stream_reply();
-    if partial && env::var("PASEO_FAKE_CLAUDE_PARTIAL").unwrap_or_else(|_| "1".to_string()) == "1" {
+    if partial {
         let frames = vec![
             json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"msg-stream","role":"assistant","model":session_model(),"content":[]}},"parent_tool_use_id":null,"uuid":stream_event_uuid(turn_sequence, 0),"session_id":SESSION_ID,"user_message_uuid":user_uuid}),
             json!({"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}},"parent_tool_use_id":null,"uuid":stream_event_uuid(turn_sequence, 1),"session_id":SESSION_ID}),
@@ -1547,7 +1634,11 @@ fn emit_result(user_uuid: &str, success: bool, failed: bool) -> Result<(), Strin
 
 fn emit_many_one_write(frames: &[Value]) -> Result<(), String> {
     let mut encoded = Vec::new();
+    let partial_messages = with_session_config(|config| config.partial_messages);
     for frame in frames {
+        if !partial_messages && frame["type"] == "stream_event" {
+            continue;
+        }
         serde_json::to_writer(&mut encoded, frame).map_err(|error| error.to_string())?;
         encoded.push(b'\n');
     }

@@ -1,7 +1,7 @@
-//! Loopback Paseo daemon service.
+//! Paseo daemon service.
 //!
 //! Responsibility: enforce the upstream singleton pid-lock lifecycle, accept
-//! loopback WebSocket sessions, route protocol requests, fan out event
+//! TCP and Unix WebSocket sessions, route protocol requests, fan out event
 //! subscriptions, and coordinate core state, agent sessions, and plugin RPC for
 //! the native MVP.
 //!

@@ -18,7 +18,7 @@ use paseo_protocol::{
     SessionInboundMessage, SessionOutboundMessage, WorkspaceCreateRequestPayload,
     WorkspaceCreateSource,
 };
-use rune::{Env, Key, KeyEvent, Runtime};
+use rune::{ClipboardContent, ClipboardImage, Env, Key, KeyEvent, Runtime};
 use serde_json::{Value, json};
 
 use crate::bridge::{self, BridgeOptions};
@@ -42,7 +42,7 @@ const PNG: [u8; 70] = [
 ];
 
 /// The reply our daemon's fake streams for every turn after the interrupted one.
-const MARKDOWN_REPLY: &str = "## 変更点\n\n- `author.acct` を**正規化**しました\n- テストを追加\n\n| 項目 | 結果 |\n| --- | --- |\n| build | ok |\n\n```rust\nfn main() {}\n```\n";
+const MARKDOWN_REPLY: &str = include_str!("../tests/fixtures/live_markdown_reply.md");
 
 fn git(dir: &Path, args: &[&str]) -> bool {
     Command::new("git")
@@ -95,8 +95,7 @@ struct Backend {
     interrupt_script: bool,
     /// The provider's reply is [`MARKDOWN_REPLY`].
     markdown_reply: bool,
-    /// Only this scenario's agent launches the fake. Upstream also launches it for model
-    /// discovery and branch names, each launch rewriting `argv.json` and `stdin.jsonl`.
+    /// The launcher isolates live from naming tests. The fake records discovery separately.
     exclusive_records: bool,
 }
 
@@ -217,6 +216,22 @@ fn test_tokio() -> tokio::runtime::Runtime {
         .expect("test tokio runtime")
 }
 
+async fn test_client(endpoint: &str, home: &Path) -> DaemonClient {
+    DaemonClient::connect(
+        endpoint,
+        home,
+        Duration::from_secs(5),
+        &ClientIdentity::new(
+            paseo_protocol::ClientType::Browser,
+            "live-e2e-test",
+            "0",
+            "live-e2e-test-client",
+        ),
+    )
+    .await
+    .expect("test client should connect")
+}
+
 /// Creates a workspace for `checkout` through a client of its own, as another app would.
 fn create_workspace(
     tokio: &tokio::runtime::Runtime,
@@ -225,19 +240,7 @@ fn create_workspace(
     checkout: &Path,
 ) -> String {
     let request = async {
-        let mut client = DaemonClient::connect(
-            endpoint,
-            home,
-            Duration::from_secs(5),
-            &ClientIdentity::new(
-                paseo_protocol::ClientType::Browser,
-                "live-e2e-test",
-                "0",
-                "live-e2e-test-client",
-            ),
-        )
-        .await
-        .expect("test client should connect");
+        let mut client = test_client(endpoint, home).await;
         let request_id = new_request_id();
         client
             .request(
@@ -413,10 +416,175 @@ fn live_controls(controls: &[Value], skip: usize) -> Vec<(String, Value)> {
         .collect()
 }
 
+fn check_turn_details(rt: &mut Runtime<State>, started: Instant, footer: &str, backend: &Backend) {
+    let stats = format!("{footer}-stats");
+    click_scrolled(rt, started, &stats);
+    pump_until(rt, started, "statistics popover", |rt| {
+        rt.find(&format!("{stats}-details")).is_some()
+    });
+    let elements = rt.elements();
+    if backend.interrupt_script {
+        for value in ["Tokens", "3 ↑ · 2 ↓", "Cache", "25%"] {
+            assert!(
+                elements.iter().any(|e| e.text.as_deref() == Some(value)),
+                "missing {value} in statistics: {:?}",
+                elements
+                    .iter()
+                    .filter_map(|e| e.text.as_deref())
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+    rt.key(KeyEvent::from(Key::Escape));
+    pump(rt, started);
+    let thought = rt
+        .state
+        .selected_agent()
+        .unwrap()
+        .timeline
+        .iter()
+        .rev()
+        .find(|entry| entry.kind == TimelineKind::Reasoning)
+        .expect("reasoning");
+    let toggle = format!("{}-toggle", thought.id);
+    let detail = format!("{}-detail", thought.id);
+    let body = thought.body.clone();
+    assert!(rt.find(&detail).is_none());
+    click_scrolled(rt, started, &toggle);
+    pump_until(rt, started, "expanded Thinking text", |rt| {
+        rt.find(&detail).is_some() && rt.elements().iter().any(|e| e.text.as_ref() == Some(&body))
+    });
+    click_scrolled(rt, started, &toggle);
+    pump_until(rt, started, "collapsed Thinking", |rt| {
+        rt.find(&detail).is_none() && !rt.elements().iter().any(|e| e.text.as_ref() == Some(&body))
+    });
+}
+
+fn send_attachments(
+    rt: &mut Runtime<State>,
+    started: Instant,
+    backend: &Backend,
+    prompt: &str,
+    names: &[&str],
+) {
+    let key = rt.state.selected_composer_key().unwrap();
+    pump_until(rt, started, &format!("ready chips for {prompt}"), |rt| {
+        let Some(items) = rt.state.compose.attachments.get(&key) else {
+            return false;
+        };
+        items.len() == names.len()
+            && names.iter().all(|name| {
+                items.iter().any(|item| {
+                    assert!(item.failed().is_none(), "{prompt}: {:?}", item.failed());
+                    item.name == *name
+                        && !item.is_uploading()
+                        && rt
+                            .find(&format!("composer-attachment-{}", item.id))
+                            .is_some()
+                })
+            })
+    });
+    rt.click("composer");
+    type_text(rt, prompt);
+    rt.key(KeyEvent::from(Key::Enter));
+    if backend.record_dir.is_some() {
+        let blocks = wait_recorded(rt, started, prompt, || backend.user_message(prompt));
+        for name in names {
+            if name.ends_with(".png") {
+                assert!(has_png(&blocks), "{blocks:?}");
+            } else {
+                assert!(
+                    has_text(&blocks, &format!("Uploaded file: {name}\nPath: ")),
+                    "{blocks:?}"
+                );
+            }
+        }
+    }
+    pump_until(rt, started, &format!("completed {prompt}"), |rt| {
+        rt.find("composer-attachments").is_none()
+            && rt.state.selected_agent().is_some_and(|agent| {
+                agent.status == AgentStatus::Idle
+                    && agent.timeline.iter().any(|entry| {
+                        entry.kind == TimelineKind::User && entry.body.contains(prompt)
+                    })
+            })
+    });
+    assert_eq!(rt.state.visible_error, None);
+}
+
+fn check_attachments(rt: &mut Runtime<State>, started: Instant, backend: &Backend) {
+    let root = backend.scratch.path();
+    let image = root.join("screenshot.png");
+    let notes = root.join("notes.txt");
+    let extra = root.join("extra.txt");
+    std::fs::write(&notes, "notes").unwrap();
+    std::fs::write(&extra, "extra").unwrap();
+
+    let (cancel, cancelled) = std::sync::mpsc::channel();
+    rt.state.compose.picker_override = Some(Arc::new(move |_| {
+        cancel.send(()).unwrap();
+        None
+    }));
+    pick(rt, started, "composer-attach", "composer-attach-file");
+    cancelled.recv_timeout(WAIT).expect("picker cancellation");
+    pump(rt, started);
+    assert!(rt.find("composer-attachments").is_none());
+
+    for (item, path, prompt, name) in [
+        (
+            "composer-attach-image",
+            image,
+            "picked image",
+            "screenshot.png",
+        ),
+        (
+            "composer-attach-file",
+            notes.clone(),
+            "picked file",
+            "notes.txt",
+        ),
+    ] {
+        rt.state.compose.picker_override = Some(Arc::new(move |images_only| {
+            assert_eq!(images_only, item == "composer-attach-image");
+            Some(vec![path.clone()])
+        }));
+        pick(rt, started, "composer-attach", item);
+        send_attachments(rt, started, backend, prompt, &[name]);
+    }
+
+    rt.drop_files(vec![notes.clone()], rt.find("composer-box"));
+    send_attachments(rt, started, backend, "single drop", &["notes.txt"]);
+    rt.drop_files(vec![notes.clone(), extra.clone()], rt.find("composer-box"));
+    send_attachments(
+        rt,
+        started,
+        backend,
+        "double drop",
+        &["notes.txt", "extra.txt"],
+    );
+
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    rt.click("composer");
+    rt.paste_content(
+        ClipboardContent::new("").with_image(ClipboardImage::from_png(PNG.to_vec()).unwrap()),
+    );
+    send_attachments(rt, started, backend, "pasted image", &["image.png"]);
+    rt.click("composer");
+    rt.paste_content(ClipboardContent::new("").with_files([notes, extra]));
+    send_attachments(
+        rt,
+        started,
+        backend,
+        "pasted paths",
+        &["notes.txt", "extra.txt"],
+    );
+}
+
 /// The desktop against `backend`: the sidebar's git data, a draft agent tab whose controls and
 /// first message create the agent, Stop, live control changes, and a message with a dropped
 /// image answered by a Markdown reply.
-fn run_scenario(backend: &Backend) {
+fn run_scenario(backend: &Backend) -> String {
     let workspace_id = backend.workspace_id.clone();
     let mut state = State::default();
     state.enter_live_mode();
@@ -730,6 +898,8 @@ fn run_scenario(backend: &Backend) {
                     .any(|e| e.label.as_deref() == Some("Thinking"))
         },
     );
+    check_turn_details(&mut rt, started, &footer, backend);
+    let original_tab = format!("tab-{}", rt.state.selected_agent);
     let tabs = rt.state.selected_workspace_tabs().to_vec();
     click_scrolled(&mut rt, started, &format!("{footer}-fork"));
     rt.click(&format!("{footer}-fork-new-tab"));
@@ -747,11 +917,18 @@ fn run_scenario(backend: &Backend) {
     assert_eq!(&after[..tabs.len()], tabs);
     assert_eq!(rt.state.visible_error, None);
 
+    rt.click(&original_tab);
+    pump_until(&mut rt, started, "original agent composer", |rt| {
+        rt.state.selected_agent().is_some() && rt.find("composer-attach").is_some()
+    });
+    check_attachments(&mut rt, started, backend);
+
     let _ = commands.send(bridge::BridgeCommand::Shutdown);
     assert!(
         done.recv_timeout(Duration::from_secs(5)).is_ok(),
         "bridge should shut down"
     );
+    agent_id
 }
 
 #[test]
@@ -772,7 +949,27 @@ fn live_desktop_drives_an_upstream_daemon() {
     let Some((home, endpoint, env)) = interop::upstream() else {
         return;
     };
-    let scratch = tempfile::tempdir().expect("temporary checkout directory");
+    let full = std::env::var("PASEO_RS_UPSTREAM_REQUIRE_FULL_LIVE").as_deref() == Ok("1");
+    let record_dir = env["PASEO_FAKE_CLAUDE_RECORD_DIR"]
+        .as_str()
+        .map(PathBuf::from);
+    let interrupt_script = env["PASEO_FAKE_CLAUDE_SCRIPT"] == "interrupt";
+    let markdown_reply = env["PASEO_FAKE_CLAUDE_REPLY"] == MARKDOWN_REPLY;
+    if full {
+        assert!(
+            interrupt_script,
+            "full live requires PASEO_FAKE_CLAUDE_SCRIPT=interrupt"
+        );
+        assert!(
+            record_dir.as_ref().is_some_and(|path| path.is_dir()),
+            "full live requires PASEO_FAKE_CLAUDE_RECORD_DIR pointing to the launcher's record directory"
+        );
+        assert!(
+            markdown_reply,
+            "full live requires PASEO_FAKE_CLAUDE_REPLY matching live_markdown_reply.md including the final newline"
+        );
+    }
+    let scratch = interop::scratch();
     assert!(
         git_checkout(&scratch.path().join("checkout")),
         "git is needed for the upstream live check"
@@ -783,12 +980,19 @@ fn live_desktop_drives_an_upstream_daemon() {
         home: home.clone(),
         scratch,
         workspace_id,
-        record_dir: env["PASEO_FAKE_CLAUDE_RECORD_DIR"]
-            .as_str()
-            .map(PathBuf::from),
-        interrupt_script: env["PASEO_FAKE_CLAUDE_SCRIPT"] == "interrupt",
-        markdown_reply: env["PASEO_FAKE_CLAUDE_REPLY"] == MARKDOWN_REPLY,
-        exclusive_records: false,
+        record_dir,
+        interrupt_script,
+        markdown_reply,
+        exclusive_records: full,
     };
-    run_scenario(&backend);
+    let agent_id = run_scenario(&backend);
+    tokio.block_on(async {
+        let mut client = test_client(&endpoint, &home).await;
+        interop::cleanup(&mut client, &backend.workspace_id, &[&agent_id]).await;
+    });
+    if full {
+        eprintln!(
+            "upstream live passed: launch argv, initial controls, first prompt, interrupt, live controls, attachment inputs, Markdown heading/list/table/code"
+        );
+    }
 }

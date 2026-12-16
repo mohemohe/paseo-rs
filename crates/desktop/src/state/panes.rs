@@ -433,10 +433,16 @@ impl State {
     }
 
     pub(crate) fn pane_changed(&mut self) {
+        self.history_controls.reopening = None;
+        self.reconcile_pane_focus();
+    }
+
+    // A directory update can select the restored agent before its refresh reply arrives.
+    // Only explicit navigation cancels the pending history request.
+    pub(super) fn reconcile_pane_focus(&mut self) {
         self.tab_actions = Default::default();
         self.tab_drag = None;
         self.open_menu = None;
-        self.history_controls.reopening = None;
         self.compose.pending_selection = None;
         self.layout.dirty = true;
         self.restore_workspace_tab();

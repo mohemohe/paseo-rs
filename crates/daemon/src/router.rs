@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use paseo_protocol::frame_transport::FrameTransportConfig;
 use paseo_protocol::{
     DaemonPermission, DaemonUpdateResult, IsoDateTimeString, RequiredNullable, RestartRequestedAck,
     RpcErrorPayload, SessionEventSubscription, SessionInboundMessage, SessionOutboundMessage,
@@ -34,6 +35,7 @@ const OUTBOUND_SEND_TIMEOUT: Duration = Duration::from_secs(1);
 /// later application frame can overtake it on the wire.
 #[derive(Debug)]
 pub(crate) enum OutboundFrame {
+    ServerInfo(String, FrameTransportConfig),
     Text(String),
     Binary(Vec<u8>),
     RestartAck(RestartRequestedAck),
@@ -51,6 +53,15 @@ pub(crate) struct OutboundSender {
 }
 
 impl OutboundSender {
+    pub(crate) async fn send_server_info(
+        &self,
+        text: String,
+        config: FrameTransportConfig,
+    ) -> bool {
+        self.send_frame(OutboundFrame::ServerInfo(text, config), false)
+            .await
+    }
+
     pub(crate) async fn send_session(&self, message: SessionOutboundMessage) -> bool {
         let outbound = WSOutboundMessage::Session { message };
         let text = encode_ws_outbound(&outbound).expect("protocol outbound values serialize");
@@ -300,6 +311,7 @@ pub(crate) struct SessionContext {
     disconnect: watch::Receiver<bool>,
     pub(crate) plugin_id: Option<paseo_protocol::PluginId>,
     client_id: Arc<OnceLock<String>>,
+    auth_method: Arc<OnceLock<crate::services::password::AuthMethod>>,
     effective_permissions: Arc<OnceLock<Vec<DaemonPermission>>>,
     /// Set from the hello `owned_subscriptions` capability (upstream
     /// `SessionDelivery.attach(source, modern)`).
@@ -322,11 +334,20 @@ impl SessionContext {
             disconnect,
             plugin_id: None,
             client_id: Arc::new(OnceLock::new()),
+            auth_method: Arc::new(OnceLock::new()),
             effective_permissions: Arc::new(OnceLock::new()),
             owned_subscriptions: Arc::new(OnceLock::new()),
             delivery_capabilities: Arc::new(OnceLock::new()),
             owned_streams: Arc::new(Mutex::new(OwnedStreams::default())),
         }
+    }
+
+    pub(crate) fn set_auth_method(&self, method: crate::services::password::AuthMethod) {
+        let _ = self.auth_method.set(method);
+    }
+
+    pub(crate) fn auth_method(&self) -> crate::services::password::AuthMethod {
+        *self.auth_method.get().expect("admission precedes dispatch")
     }
 
     pub(crate) fn set_client_id(&self, client_id: String) {
@@ -577,6 +598,10 @@ impl SessionContext {
             .collect()
     }
 
+    pub(crate) fn effective_permissions(&self) -> Option<Vec<DaemonPermission>> {
+        self.effective_permissions.get().cloned()
+    }
+
     pub(crate) fn set_effective_permissions(&self, permissions: Vec<DaemonPermission>) {
         let _ = self.effective_permissions.set(permissions);
     }
@@ -629,6 +654,9 @@ impl SessionContext {
         };
         match required_permission_for_inbound(message) {
             InboundPermissionRequirement::None => true,
+            InboundPermissionRequirement::All(required) => required
+                .iter()
+                .all(|permission| permissions.contains(permission)),
             InboundPermissionRequirement::Any(required) => required
                 .iter()
                 .any(|permission| permissions.contains(permission)),
@@ -827,6 +855,7 @@ const WORKSPACE_WRITE_OR_HUB_EXECUTE: &[DaemonPermission] = &[
 
 enum InboundPermissionRequirement {
     None,
+    All(&'static [DaemonPermission]),
     Any(&'static [DaemonPermission]),
 }
 
@@ -982,7 +1011,32 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::CheckoutPrStatus { .. } => {
             InboundPermissionRequirement::Any(WORKSPACE_READ_PERMISSION)
         }
-        SessionInboundMessage::ScheduleList(_)
+        SessionInboundMessage::DaemonClientsListRequest(_) => {
+            InboundPermissionRequirement::Any(&[DaemonPermission::AccessManage])
+        }
+        SessionInboundMessage::DaemonAuthPasswordSetRequest(_) => {
+            InboundPermissionRequirement::All(&[
+                DaemonPermission::DaemonManage,
+                DaemonPermission::AccessManage,
+            ])
+        }
+        SessionInboundMessage::ChatCreate(_)
+        | SessionInboundMessage::ChatDelete(_)
+        | SessionInboundMessage::ChatPost(_) => {
+            InboundPermissionRequirement::Any(WORKSPACE_WRITE_PERMISSION)
+        }
+        SessionInboundMessage::ChatInspect(_)
+        | SessionInboundMessage::ChatList(_)
+        | SessionInboundMessage::ChatRead(_)
+        | SessionInboundMessage::ChatWait(_) => {
+            InboundPermissionRequirement::Any(WORKSPACE_READ_PERMISSION)
+        }
+        SessionInboundMessage::LoopRun(_)
+        | SessionInboundMessage::LoopList(_)
+        | SessionInboundMessage::LoopInspect(_)
+        | SessionInboundMessage::LoopLogs(_)
+        | SessionInboundMessage::LoopStop(_)
+        | SessionInboundMessage::ScheduleList(_)
         | SessionInboundMessage::ScheduleCreate(_)
         | SessionInboundMessage::ScheduleInspect(_)
         | SessionInboundMessage::ScheduleLogs(_)
@@ -1244,6 +1298,22 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::FsEntryDuplicate(_) => "fs.entry.duplicate.request",
         SessionInboundMessage::FsEntryDelete(_) => "fs.entry.delete.request",
         SessionInboundMessage::FileDownloadToken(_) => "file_download_token_request",
+        SessionInboundMessage::ChatCreate(_) => "chat/create",
+        SessionInboundMessage::ChatList(_) => "chat/list",
+        SessionInboundMessage::ChatInspect(_) => "chat/inspect",
+        SessionInboundMessage::ChatDelete(_) => "chat/delete",
+        SessionInboundMessage::ChatPost(_) => "chat/post",
+        SessionInboundMessage::ChatRead(_) => "chat/read",
+        SessionInboundMessage::ChatWait(_) => "chat/wait",
+        SessionInboundMessage::LoopRun(_) => "loop/run",
+        SessionInboundMessage::LoopList(_) => "loop/list",
+        SessionInboundMessage::LoopInspect(_) => "loop/inspect",
+        SessionInboundMessage::LoopLogs(_) => "loop/logs",
+        SessionInboundMessage::LoopStop(_) => "loop/stop",
+        SessionInboundMessage::DaemonClientsListRequest(_) => "daemon.clients.list.request",
+        SessionInboundMessage::DaemonAuthPasswordSetRequest(_) => {
+            "daemon.auth.password.set.request"
+        }
         SessionInboundMessage::ScheduleList(_) => "schedule/list",
         SessionInboundMessage::ScheduleCreate(_) => "schedule/create",
         SessionInboundMessage::ScheduleInspect(_) => "schedule/inspect",
@@ -1405,6 +1475,7 @@ fn request_handler(
         }
         SessionInboundMessage::ClientHeartbeat(mut heartbeat) => {
             heartbeat.app_visibility_changed_at.get_or_insert_with(|| heartbeat.last_activity_at.clone());
+            services.clients.heartbeat(ctx.connection_id(), &heartbeat);
             let token = {
                 let mut source = ctx.owned_streams.lock().expect("owned streams mutex poisoned");
                 source.heartbeat = Some(*heartbeat);
@@ -2348,15 +2419,21 @@ fn request_handler(
                 .await;
         }
         SessionInboundMessage::DaemonConfigReload(payload) => {
-            services
-                .daemon_config
-                .reload(
-                    &ctx,
-                    payload.request_id,
-                    services.launch_options().listen_override,
-                    &services.plugin,
-                )
-                .await;
+            // Revocation may tear down the request task. Keep the whole reload
+            // alive through reconciliation and publication.
+            tokio::spawn(async move {
+                services
+                    .daemon_config
+                    .reload(
+                        &ctx,
+                        payload.request_id,
+                        services.launch_options().listen_override,
+                        &services.plugin,
+                    )
+                    .await;
+            })
+            .await
+            .expect("reload task panicked");
         }
         SessionInboundMessage::DaemonGetStatus(payload) => {
             use paseo_protocol::{DaemonGetStatusResponsePayload, OptionalNullable};
@@ -2382,11 +2459,14 @@ fn request_handler(
                     listen: RequiredNullable(Some(services.bound_listen().to_string())),
                     providers,
                     tailscale: None,
-                    extra_listeners: None,
+                    extra_listeners: Some(services.extra_listeners().iter().map(|extra| {
+                        let state = if extra.bound.get().is_some() { "listening" } else { "waiting" };
+                        serde_json::json!({"address": extra.address, "state": state})
+                    }).collect()),
                     terminal_cleanup_unconfirmed: None,
                     terminals_unavailable: None,
-                    password_configured: None,
-                    password_managed_by_env: None,
+                    password_configured: Some(services.password.configured().into()),
+                    password_managed_by_env: Some(services.password.managed_by_env().into()),
                     relay: None,
                 }),
             })
@@ -2595,6 +2675,25 @@ fn request_handler(
         SessionInboundMessage::FileDownloadToken(request) => {
             crate::services::file_download::token(&ctx, &services, *request).await;
         }
+        SessionInboundMessage::DaemonClientsListRequest(request) => {
+            services.clients.list(&ctx, *request).await;
+        }
+        SessionInboundMessage::DaemonAuthPasswordSetRequest(request) => {
+            crate::services::password::set(&ctx, &services, *request).await;
+        }
+        // v0.20.3 still authorizes these removed RPCs, then returns without replying.
+        SessionInboundMessage::ChatCreate(_)
+        | SessionInboundMessage::ChatList(_)
+        | SessionInboundMessage::ChatInspect(_)
+        | SessionInboundMessage::ChatDelete(_)
+        | SessionInboundMessage::ChatPost(_)
+        | SessionInboundMessage::ChatRead(_)
+        | SessionInboundMessage::ChatWait(_)
+        | SessionInboundMessage::LoopRun(_)
+        | SessionInboundMessage::LoopList(_)
+        | SessionInboundMessage::LoopInspect(_)
+        | SessionInboundMessage::LoopLogs(_)
+        | SessionInboundMessage::LoopStop(_) => {}
         SessionInboundMessage::ScheduleList(request) => {
             crate::services::schedule::list(&ctx, &services, *request).await;
         }

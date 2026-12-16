@@ -4,3 +4,4 @@ mod fake_claude;
 mod claude_provider;
 mod claude_session_config;
 mod discovery;
+mod fake_upstream_shapes;

@@ -431,6 +431,7 @@ async fn execute(
             .args(["-c", &command])
             .current_dir(&workspace.cwd)
             .env_remove("BASH_ENV")
+            .env_remove("PASEO_PASSWORD")
             .env("PASEO_SOURCE_CHECKOUT_PATH", source)
             .env("PASEO_ROOT_PATH", source)
             .env("PASEO_WORKTREE_PATH", &snapshot.detail.worktree_path)

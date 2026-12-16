@@ -962,6 +962,7 @@ pub enum PluginGalleryUpdate {
     Registry(Option<Vec<crate::state::PluginRegistryEntry>>),
     Descriptions(BTreeMap<String, String>),
     Clients(BTreeSet<String>),
+    RuntimeDetails(String, crate::plugin_panel::PendingRuntimeDetails),
     Enabled(bool),
     Installed,
     Removed(String),
@@ -1649,6 +1650,7 @@ fn desktop_identity() -> ClientIdentity {
         env!("CARGO_PKG_VERSION"),
         "desktop-client-id",
     );
+    identity.password = paseo_client::normalize_env_password(std::env::var("PASEO_PASSWORD").ok());
     identity.timeline_rewind_operations = true;
     identity
 }
@@ -3197,7 +3199,7 @@ impl DaemonLifecycle {
 
     async fn prepare_restart(&mut self) {
         if let Some(handle) = self.owned.take() {
-            self.restart_listen = Some(handle.local_addr().to_string());
+            self.restart_listen = Some(handle.restart_listen());
             let _ = handle.shutdown().await;
         }
     }
@@ -3781,7 +3783,7 @@ async fn resolve_endpoint(
     daemon: &mut DaemonLifecycle,
 ) -> Result<String, ConnectFailure> {
     if let Some(handle) = daemon.owned.as_ref() {
-        return Ok(handle.local_addr().to_string());
+        return Ok(handle.listen_address());
     }
 
     let home = options.home.clone();
@@ -3812,14 +3814,14 @@ async fn resolve_endpoint(
         },
         DaemonLaunchOptions {
             desktop_managed: true,
-            listen_override: false,
+            ..Default::default()
         },
         options.daemon_integrations.clone(),
     )
     .await
     {
         Ok(handle) => {
-            let endpoint = handle.local_addr().to_string();
+            let endpoint = handle.listen_address();
             daemon.owned = Some(handle);
             daemon.restart_listen = None;
             Ok(endpoint)
@@ -3844,11 +3846,13 @@ async fn establish_session(
     waker: &BridgeWaker,
 ) -> Result<Box<ConnectedSession>, ConnectFailure> {
     let endpoint = resolve_endpoint(options, daemon).await?;
+    // Keep query credentials out of connection events and server identity.
+    let display_endpoint = endpoint.split('?').next().unwrap_or_default().to_owned();
     let _ = emit(
         events,
         waker,
         BridgeEvent::ConnectionChanged(ConnectionStatus::Connecting {
-            endpoint: endpoint.clone(),
+            endpoint: display_endpoint.clone(),
         }),
     );
 
@@ -3876,11 +3880,11 @@ async fn establish_session(
 
     Ok(Box::new(ConnectedSession {
         composer_connector: ComposerConnector {
-            endpoint: endpoint.clone(),
+            endpoint,
             home: options.home.clone(),
             timeout: options.connect_timeout,
         },
-        endpoint,
+        endpoint: display_endpoint,
         home: options.home.clone(),
         usage_reports: options.usage_reports,
         events_client,

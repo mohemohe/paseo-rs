@@ -1,0 +1,449 @@
+use super::password::AuthMethod;
+use crate::router::{SessionContext, iso8601_utc_now};
+use paseo_protocol::{
+    ClientHeartbeatPayload, ClientType, DaemonClientsChangedPayload, DaemonClientsListRequest,
+    DaemonClientsListResponsePayload, DaemonPermission, DaemonSessionIpSource,
+    DaemonSessionSummary, DaemonSessionTransport, HelloClientInfo, OptionalNullable,
+    RequiredNullable, SessionOutboundMessage,
+};
+use std::{
+    collections::{HashMap, HashSet},
+    net::IpAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    sync::watch,
+    time::{Instant, sleep, sleep_until},
+};
+
+pub(crate) struct Identity {
+    pub client_id: String,
+    pub client_type: ClientType,
+    pub client_info: Option<Box<HelloClientInfo>>,
+    pub app_version: Option<String>,
+    pub peer_ip: Option<IpAddr>,
+    pub user_agent: Option<String>,
+    pub permissions: Vec<DaemonPermission>,
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+pub(crate) struct Key {
+    local_credential: bool,
+    client_id: String,
+}
+
+impl Key {
+    pub(crate) fn new(method: AuthMethod, client_id: &str) -> Self {
+        Self {
+            local_credential: method == AuthMethod::LocalCredential,
+            client_id: client_id.to_owned(),
+        }
+    }
+
+    pub(super) fn is_local(&self) -> bool {
+        self.local_credential
+    }
+}
+
+struct Session {
+    summary: DaemonSessionSummary,
+    client_info: Option<Box<HelloClientInfo>>,
+    sockets: HashSet<u64>,
+    heartbeat: Option<ClientHeartbeatPayload>,
+    expiry: Option<Instant>,
+}
+
+pub(crate) struct Registry {
+    sessions: Mutex<HashMap<Key, Session>>,
+    retention: Mutex<Duration>,
+    changes: watch::Sender<()>,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self {
+            sessions: Mutex::default(),
+            retention: Mutex::new(Duration::from_secs(90)),
+            changes: watch::channel(()).0,
+        }
+    }
+}
+
+pub(crate) struct Attachment {
+    registry: Arc<Registry>,
+    key: Key,
+    id: u64,
+}
+
+impl Drop for Attachment {
+    fn drop(&mut self) {
+        let mut sessions = self.registry.sessions.lock().expect("client registry");
+        // Eviction can remove the session or let a replacement reuse its key.
+        let Some(session) = sessions.get_mut(&self.key) else {
+            return;
+        };
+        if !session.sockets.remove(&self.id) {
+            return;
+        }
+        self.registry.changes.send_replace(());
+        if !session.sockets.is_empty() {
+            return;
+        }
+        let deadline = Instant::now() + *self.registry.retention.lock().expect("retention");
+        session.expiry = Some(deadline);
+        let registry = Arc::downgrade(&self.registry);
+        let key = self.key.clone();
+        tokio::spawn(async move {
+            sleep_until(deadline).await;
+            let Some(registry) = registry.upgrade() else {
+                return;
+            };
+            let mut sessions = registry.sessions.lock().expect("client registry");
+            // A newer disconnect owns its own deadline, even if it also has zero sockets.
+            if sessions
+                .get(&key)
+                .is_some_and(|s| s.expiry == Some(deadline))
+            {
+                sessions.remove(&key);
+                registry.changes.send_replace(());
+            }
+        });
+    }
+}
+
+impl Registry {
+    pub(super) fn revoke_except(&self, exempt: Option<&Key>) -> HashSet<Key> {
+        let mut sessions = self.sessions.lock().expect("client registry");
+        let revoked: HashSet<_> = sessions
+            .extract_if(|key, _| !key.is_local() && Some(key) != exempt)
+            .map(|(key, _)| key)
+            .collect();
+        if !revoked.is_empty() {
+            self.changes.send_replace(());
+        }
+        revoked
+    }
+
+    pub(crate) fn set_retention(&self, duration: Duration) {
+        *self.retention.lock().expect("retention") = duration;
+    }
+
+    pub(crate) fn live_count(&self) -> usize {
+        self.sessions
+            .lock()
+            .expect("client registry")
+            .values()
+            .map(|s| s.sockets.len())
+            .sum()
+    }
+
+    pub(crate) fn attach(
+        self: &Arc<Self>,
+        ctx: &SessionContext,
+        mut identity: Identity,
+    ) -> Attachment {
+        let method = ctx.auth_method();
+        let key = Key::new(method, &identity.client_id);
+        let id = ctx.connection_id();
+        let mut sessions = self.sessions.lock().expect("client registry");
+        let previous = sessions
+            .remove(&key)
+            .filter(|s| s.expiry.is_none_or(|deadline| deadline > Instant::now()));
+        let mut session = if let Some(mut session) = previous {
+            // Retain explicit hello metadata, but recompute inferred defaults for this socket.
+            if identity.client_info.is_some() {
+                session.client_info = identity.client_info.take();
+            }
+            session.summary = identity.summary(
+                method,
+                session.client_info.as_deref(),
+                Some(session.summary),
+            );
+            session.expiry = None;
+            session
+        } else {
+            let client_info = identity.client_info.take();
+            Session {
+                summary: identity.summary(method, client_info.as_deref(), None),
+                client_info,
+                sockets: HashSet::new(),
+                heartbeat: None,
+                expiry: None,
+            }
+        };
+        session.sockets.insert(id);
+        sessions.insert(key.clone(), session);
+        self.changes.send_replace(());
+        Attachment {
+            registry: self.clone(),
+            key,
+            id,
+        }
+    }
+
+    pub(crate) fn heartbeat(&self, id: u64, heartbeat: &ClientHeartbeatPayload) {
+        if let Some(session) = self
+            .sessions
+            .lock()
+            .expect("client registry")
+            .values_mut()
+            .find(|s| s.sockets.contains(&id))
+        {
+            session.heartbeat = Some(heartbeat.clone());
+        }
+    }
+
+    fn snapshot(&self, id: u64, internal: bool) -> Vec<DaemonSessionSummary> {
+        let mut result = Vec::new();
+        for session in self.sessions.lock().expect("client registry").values() {
+            let current = session.sockets.contains(&id);
+            if !current
+                && !internal
+                && matches!(
+                    session.summary.client_type,
+                    ClientType::Cli | ClientType::Mcp
+                )
+            {
+                continue;
+            }
+            let mut summary = session.summary.clone();
+            summary.is_current_session = current;
+            summary.socket_count = session.sockets.len() as u64;
+            result.push(summary);
+        }
+        result.sort_by(|a, b| {
+            let order = |s: &DaemonSessionSummary| (!s.is_current_session, s.socket_count == 0);
+            order(a)
+                .cmp(&order(b))
+                .then_with(|| a.connected_at.cmp(&b.connected_at))
+        });
+        result
+    }
+
+    pub(crate) async fn list(
+        self: &Arc<Self>,
+        ctx: &SessionContext,
+        request: DaemonClientsListRequest,
+    ) {
+        let id = ctx.connection_id();
+        let internal = request.include_internal.unwrap_or(false);
+        let mut subscription_id = None;
+        let mut start = None;
+        if request.observe == Some(true) {
+            let ids = match ctx.begin_subscription(&request.request_id, None) {
+                Ok(ids) => ids,
+                Err(message) => {
+                    ctx.send_handler_error(
+                        request.request_id,
+                        "daemon.clients.list.request",
+                        message,
+                    )
+                    .await;
+                    return;
+                }
+            };
+            subscription_id = Some(ids.response_id.clone());
+            let outbound = ctx.subscription_outbound(&ids.id);
+            let response_id = ids.response_id.clone();
+            let mut changes = self.changes.subscribe();
+            let registry = self.clone();
+            let mut disconnect = ctx.disconnect_watch();
+            let (ready, started) = tokio::sync::oneshot::channel();
+            start = Some(ready);
+            let watcher = tokio::spawn(async move {
+                tokio::select! {
+                    _ = disconnect.wait_for(|done| *done) => {}
+                    _ = async {
+                        if started.await.is_err() { return; }
+                        while changes.changed().await.is_ok() {
+                            sleep(Duration::from_millis(100)).await;
+                            changes.borrow_and_update();
+                            let payload = DaemonClientsChangedPayload {
+                                subscription_id: response_id.clone(),
+                                sessions: registry.snapshot(id, internal),
+                            };
+                            if !outbound.send_session(SessionOutboundMessage::DaemonClientsChanged { payload: Box::new(payload) }).await { break; }
+                        }
+                    } => {}
+                }
+            });
+            for release in ctx.register_subscription(
+                "daemon-clients",
+                ids,
+                Box::new(move || {
+                    Box::pin(async move {
+                        watcher.abort();
+                        let _ = watcher.await;
+                    })
+                }),
+            ) {
+                release().await;
+            }
+        }
+        let payload = DaemonClientsListResponsePayload {
+            request_id: request.request_id,
+            subscription_id,
+            sessions: self.snapshot(id, internal),
+        };
+        if ctx
+            .send_session(SessionOutboundMessage::DaemonClientsListResponse {
+                payload: Box::new(payload),
+            })
+            .await
+            && let Some(start) = start
+        {
+            let _ = start.send(());
+        }
+    }
+}
+
+fn nullable<T>(value: Option<T>) -> OptionalNullable<T> {
+    value.map_or(OptionalNullable::Null, OptionalNullable::Value)
+}
+
+fn clean(value: &str) -> Option<String> {
+    let text: String = value.chars().filter(|c| !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') && (!c.is_ascii_control() || c.is_whitespace())).collect();
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!text.is_empty()).then_some(text)
+}
+
+impl Identity {
+    fn summary(
+        self,
+        method: AuthMethod,
+        info: Option<&HelloClientInfo>,
+        previous: Option<DaemonSessionSummary>,
+    ) -> DaemonSessionSummary {
+        let (session_id, connected_at, mut app_version) = match previous {
+            Some(s) => (s.session_id, s.connected_at, s.app_version),
+            None => (
+                uuid::Uuid::new_v4().to_string(),
+                iso8601_utc_now(),
+                RequiredNullable(None),
+            ),
+        };
+        if let Some(version) = self.app_version.filter(|v| !v.is_empty()) {
+            app_version = RequiredNullable(clean(&version).map(|v| v.chars().take(64).collect()));
+        }
+        let auth = match method {
+            AuthMethod::Password => "password",
+            AuthMethod::HeaderBearer => "header_bearer",
+            AuthMethod::Unprotected => "unprotected",
+            AuthMethod::LocalCredential => "local_credential",
+        };
+        let mut s = DaemonSessionSummary {
+            session_id,
+            connected_at,
+            device_key: Some(format!("client:owner:{}", self.client_id)),
+            principal_id: "owner".into(),
+            is_current_session: false,
+            name: RequiredNullable(
+                info.and_then(|i| i.name.as_ref())
+                    .and_then(|v| clean(v.as_str())),
+            ),
+            platform: RequiredNullable(
+                info.and_then(|i| i.platform)
+                    .map(|p| format!("{p:?}").to_ascii_lowercase()),
+            ),
+            client_type: self.client_type,
+            app_kind: nullable(
+                info.and_then(|i| i.app_kind.as_ref())
+                    .and_then(|v| clean(v.as_str())),
+            ),
+            os_name: nullable(
+                info.and_then(|i| i.os_name.as_ref())
+                    .and_then(|v| clean(v.as_str())),
+            ),
+            os_version: nullable(
+                info.and_then(|i| i.os_version.as_ref())
+                    .and_then(|v| clean(v.as_str())),
+            ),
+            device_model: nullable(
+                info.and_then(|i| i.device_model.as_ref())
+                    .and_then(|v| clean(v.as_str())),
+            ),
+            browser_name: nullable(
+                info.and_then(|i| i.browser_name.as_ref())
+                    .and_then(|v| clean(v.as_str())),
+            ),
+            app_version,
+            transport: match self.peer_ip {
+                None => DaemonSessionTransport::LocalIpc,
+                Some(ip) if ip.is_loopback() => DaemonSessionTransport::Local,
+                Some(_) => DaemonSessionTransport::Direct,
+            },
+            remote_ip: nullable(self.peer_ip.map(|ip| ip.to_string())),
+            ip_source: nullable(self.peer_ip.map(|_| DaemonSessionIpSource::Direct)),
+            auth_method: OptionalNullable::Value(auth.into()),
+            via_session_id: None,
+            serves_host_link: None,
+            permissions: self.permissions,
+            socket_count: 0,
+        };
+        if let Some(ua) = self.user_agent {
+            apply_user_agent(&mut s, &ua);
+        }
+        if s.client_type == ClientType::Hub {
+            s.name.0.get_or_insert_with(|| "Paseo Hub".into());
+        }
+        if s.app_kind.is_null() {
+            s.app_kind = nullable(match s.client_type {
+                ClientType::Hub => Some("hub".into()),
+                ClientType::Cli => Some("cli".into()),
+                ClientType::Mcp => Some("mcp".into()),
+                _ => None,
+            });
+        }
+        s
+    }
+}
+
+fn apply_user_agent(s: &mut DaemonSessionSummary, ua: &str) {
+    let desktop = ua.contains("Electron/");
+    if !desktop && s.client_type != ClientType::Browser {
+        return;
+    }
+    if s.app_kind.is_null() {
+        s.app_kind = OptionalNullable::Value(if desktop { "desktop" } else { "web" }.into());
+    }
+    if let Some((_, platform, name)) = [
+        (&["iPhone", "iPad", "iPod"][..], "ios", "iOS"),
+        (&["Android"], "android", "Android"),
+        (&["CrOS"], "web", "ChromeOS"),
+        (&["Windows NT", "Win64", "WOW64"], "windows", "Windows"),
+        (&["Macintosh", "Mac OS X"], "macos", "macOS"),
+        (&["Linux", "X11"], "linux", "Linux"),
+    ]
+    .into_iter()
+    .find(|(keys, _, _)| keys.iter().any(|key| ua.contains(key)))
+    {
+        if desktop {
+            s.platform.0.get_or_insert_with(|| platform.into());
+        }
+        if s.os_name.is_null() {
+            s.os_name = OptionalNullable::Value(name.into());
+        }
+    }
+    if desktop {
+        return;
+    }
+    if let Some((_, name)) = [
+        (&["Edg/", "EdgA/", "EdgiOS/"][..], "Edge"),
+        (&["OPR/"], "Opera"),
+        (&["Firefox/", "FxiOS/"], "Firefox"),
+        (&["Chrome/", "CriOS/"], "Chrome"),
+        (&["Safari/"], "Safari"),
+    ]
+    .into_iter()
+    .find(|(keys, _)| keys.iter().any(|key| ua.contains(key)))
+    {
+        if s.browser_name.is_null() {
+            s.browser_name = OptionalNullable::Value(name.into());
+        }
+        s.name.0.get_or_insert_with(|| match &s.os_name {
+            OptionalNullable::Value(os) => format!("{name} on {os}"),
+            _ => name.into(),
+        });
+    }
+}

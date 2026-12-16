@@ -15,11 +15,13 @@
 pub mod agent_message_queue;
 pub mod agent_storage;
 pub mod atomic_file;
+pub mod auth;
 pub mod bounded_command;
 pub mod config;
 pub mod database;
 pub mod home;
 pub mod listeners;
+pub mod machine_kind;
 pub mod paseo_config;
 pub mod paths;
 pub mod pid_lock;

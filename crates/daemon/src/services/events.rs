@@ -132,12 +132,13 @@ fn implicit(ctx: &SessionContext, event: SessionEventSubscription) -> bool {
             ctx.receives_implicit_provider_updates()
         }
         SessionEventSubscription::ProjectUpdate => ctx.receives_implicit_project_updates(),
-        // Upstream legacyWantsEvent defaults to true for both plugin statuses,
+        // Upstream legacyWantsEvent defaults to true for these statuses,
         // even when a legacy client advertises explicit_event_subscriptions.
-        SessionEventSubscription::StatusPluginCatalogChanged
+        SessionEventSubscription::StatusServerInfo
+        | SessionEventSubscription::StatusDaemonConfigChanged
+        | SessionEventSubscription::StatusPluginCatalogChanged
         | SessionEventSubscription::StatusPluginSettingsChanged => !ctx.owned_subscriptions(),
         SessionEventSubscription::CheckoutStatusUpdate => ctx.receives_implicit_checkout_updates(),
-        SessionEventSubscription::StatusDaemonConfigChanged => !ctx.owned_subscriptions(),
         _ => false,
     }
 }

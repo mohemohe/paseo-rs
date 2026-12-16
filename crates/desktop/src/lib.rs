@@ -348,6 +348,8 @@ mod live_e2e_tests;
 #[path = "../tests/support/offline_daemon.rs"]
 mod offline_daemon;
 #[cfg(test)]
+mod plugin_e2e_tests;
+#[cfg(test)]
 mod sidebar_tests;
 #[cfg(test)]
 mod tests;

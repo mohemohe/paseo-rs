@@ -182,6 +182,10 @@ fn diagram_support_distinguishes_source_fallback() {
     }
 }
 
+#[cfg(test)]
+#[path = "../../../tests/support/png_decode.rs"]
+mod png_decode;
+
 #[test]
 fn markdown_reply_snapshot() {
     use std::fs;
@@ -234,12 +238,12 @@ fn markdown_reply_snapshot() {
     }
     let golden = crate::test_paths::manifest_dir().join("tests/golden/markdown-reply.png");
     let bytes = fs::read(out).unwrap();
-    let (w, h, actual) = rune::image::png_rgba_bytes(&bytes).unwrap();
+    let (w, h, actual) = png_decode::decode(&bytes).unwrap();
     assert_eq!((w, h), (1280, 1140));
     if std::env::var_os("PASEO_UPDATE_GOLDEN").is_some_and(|v| v == "1") {
         fs::write(&golden, bytes).unwrap();
     }
-    let (_, _, expected) = rune::image::png_rgba_bytes(&fs::read(golden).unwrap()).unwrap();
+    let (_, _, expected) = png_decode::decode(&fs::read(golden).unwrap()).unwrap();
     let changed = actual
         .as_chunks::<4>()
         .0

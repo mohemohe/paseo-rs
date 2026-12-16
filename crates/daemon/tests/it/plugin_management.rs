@@ -903,9 +903,9 @@ async fn remote_source_install_returns_mvp_rpc_error() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn malformed_config_is_reported_and_left_untouched() {
     let home = tempfile::tempdir().expect("temp PASEO_HOME");
+    let handle = start_test_daemon(&home).await;
     let malformed = "{not json";
     fs::write(home.path().join("config.json"), malformed).expect("write malformed config");
-    let handle = start_test_daemon(&home).await;
     let mut client = connect_client(&handle).await;
 
     send_session_message(

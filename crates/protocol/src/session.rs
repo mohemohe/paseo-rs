@@ -520,7 +520,159 @@ pub struct HelloClientInfo {
     pub browser_name: Option<MaxUtf16String<48>>,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonSessionTransport {
+    LocalIpc,
+    Local,
+    Tailscale,
+    Direct,
+    Relay,
+    Via,
+    Hub,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonSessionIpSource {
+    Direct,
+    Relay,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonSessionSummary {
+    pub session_id: String,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub device_key: Option<String>,
+    pub principal_id: String,
+    pub is_current_session: bool,
+    pub name: RequiredNullable<String>,
+    pub platform: RequiredNullable<String>,
+    pub client_type: ClientType,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub app_kind: OptionalNullable<String>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub os_name: OptionalNullable<String>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub os_version: OptionalNullable<String>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub device_model: OptionalNullable<String>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub browser_name: OptionalNullable<String>,
+    pub app_version: RequiredNullable<String>,
+    pub transport: DaemonSessionTransport,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub remote_ip: OptionalNullable<String>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub ip_source: OptionalNullable<DaemonSessionIpSource>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub auth_method: OptionalNullable<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub via_session_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub serves_host_link: Option<bool>,
+    pub permissions: Vec<DaemonPermission>,
+    pub connected_at: String,
+    pub socket_count: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonClientsListRequest {
+    pub request_id: String,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub observe: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub include_internal: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonClientsListResponsePayload {
+    pub request_id: String,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub subscription_id: Option<String>,
+    pub sessions: Vec<DaemonSessionSummary>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonClientsChangedPayload {
+    pub subscription_id: String,
+    pub sessions: Vec<DaemonSessionSummary>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonAuthPasswordSetRequest {
+    pub request_id: String,
+    pub password: RequiredNullable<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub current_password: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonAuthPasswordSetResponsePayload {
+    pub request_id: String,
+    pub password_configured: bool,
+    pub disconnected_session_count: u64,
+}
+
+impl std::fmt::Debug for DaemonAuthPasswordSetRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonAuthPasswordSetRequest")
+            .field("request_id", &self.request_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for HelloAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Password { .. } => "Password([REDACTED])",
+            Self::LocalCredential { .. } => "LocalCredential([REDACTED])",
+        })
+    }
+}
+
+fn deserialize_frame_codecs<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    Vec::<NonEmptyString>::deserialize(d)
+        .map(|items| Some(items.into_iter().map(String::from).collect()))
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind")]
 pub enum HelloAuth {
     #[serde(rename = "password")]
@@ -666,7 +818,13 @@ pub struct HelloCapabilities {
         deserialize_with = "crate::json::deserialize_optional_nonnull",
         skip_serializing_if = "Option::is_none"
     )]
-    pub frame_codecs: Option<Vec<NonEmptyString>>,
+    pub binary_chunking_v1: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_frame_codecs",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub frame_codecs: Option<Vec<String>>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -1087,6 +1245,10 @@ pub enum SessionInboundMessage {
     BrowserAutomationExecuteResponse {
         payload: Box<BrowserAutomationExecuteResponsePayload>,
     },
+    #[serde(rename = "daemon.clients.list.request")]
+    DaemonClientsListRequest(Box<DaemonClientsListRequest>),
+    #[serde(rename = "daemon.auth.password.set.request")]
+    DaemonAuthPasswordSetRequest(Box<DaemonAuthPasswordSetRequest>),
     #[serde(rename = "subscription.release.request")]
     SubscriptionRelease {
         request_id: String,
@@ -1593,6 +1755,30 @@ pub enum SessionInboundMessage {
     FsEntryDelete(Box<crate::FsEntryDeleteRequestPayload>),
     #[serde(rename = "file_download_token_request")]
     FileDownloadToken(Box<crate::FileDownloadTokenRequestPayload>),
+    #[serde(rename = "chat/create")]
+    ChatCreate(Box<crate::ChatCreateRequestPayload>),
+    #[serde(rename = "chat/list")]
+    ChatList(Box<crate::ChatListRequestPayload>),
+    #[serde(rename = "chat/inspect")]
+    ChatInspect(Box<crate::ChatInspectRequestPayload>),
+    #[serde(rename = "chat/delete")]
+    ChatDelete(Box<crate::ChatDeleteRequestPayload>),
+    #[serde(rename = "chat/post")]
+    ChatPost(Box<crate::ChatPostRequestPayload>),
+    #[serde(rename = "chat/read")]
+    ChatRead(Box<crate::ChatReadRequestPayload>),
+    #[serde(rename = "chat/wait")]
+    ChatWait(Box<crate::ChatWaitRequestPayload>),
+    #[serde(rename = "loop/run")]
+    LoopRun(Box<crate::LoopRunRequestPayload>),
+    #[serde(rename = "loop/list")]
+    LoopList(Box<crate::LoopListRequestPayload>),
+    #[serde(rename = "loop/inspect")]
+    LoopInspect(Box<crate::LoopInspectRequestPayload>),
+    #[serde(rename = "loop/logs")]
+    LoopLogs(Box<crate::LoopLogsRequestPayload>),
+    #[serde(rename = "loop/stop")]
+    LoopStop(Box<crate::LoopStopRequestPayload>),
     #[serde(rename = "schedule/list")]
     ScheduleList(Box<crate::ScheduleListRequestPayload>),
     #[serde(rename = "schedule/create")]
@@ -1639,6 +1825,18 @@ pub enum SessionOutboundMessage {
     },
     #[serde(rename = "browser.automation.execute.request")]
     BrowserAutomationExecuteRequest(Box<BrowserAutomationExecuteRequest>),
+    #[serde(rename = "daemon.clients.list.response")]
+    DaemonClientsListResponse {
+        payload: Box<DaemonClientsListResponsePayload>,
+    },
+    #[serde(rename = "daemon.auth.password.set.response")]
+    DaemonAuthPasswordSetResponse {
+        payload: Box<DaemonAuthPasswordSetResponsePayload>,
+    },
+    #[serde(rename = "daemon.clients.changed")]
+    DaemonClientsChanged {
+        payload: Box<DaemonClientsChangedPayload>,
+    },
     #[serde(rename = "subscription.release.response")]
     SubscriptionReleaseResponse {
         payload: Box<SubscriptionReleaseResponsePayload>,
@@ -2760,12 +2958,23 @@ impl<'de> Deserialize<'de> for AgentCreateFailedStatusLiteral {
     }
 }
 
+// Status forwarding retains the raw fields. Apply the same snapshot pruning
+// as the wire reader when a caller asks for a typed status.
+fn deserialize_status_agent<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Box<AgentSnapshot>, D::Error> {
+    let mut agent = Value::deserialize(deserializer)?;
+    prune_agent_snapshot(&mut agent, &WirePath::new(), &mut Vec::new());
+    serde_json::from_value(agent).map_err(serde::de::Error::custom)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentCreatedStatusPayload {
     pub status: AgentCreatedStatusLiteral,
     pub agent_id: String,
     pub request_id: String,
+    #[serde(deserialize_with = "deserialize_status_agent")]
     pub agent: Box<AgentSnapshot>,
 }
 
@@ -2789,7 +2998,8 @@ impl<'de> Deserialize<'de> for AgentResumedStatusLiteral {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct AgentResumedStatusPayload {
+#[serde(bound(deserialize = "Size: Deserialize<'de>"))]
+pub struct AgentResumedStatusPayload<Size = u64> {
     pub status: AgentResumedStatusLiteral,
     pub agent_id: String,
     pub request_id: String,
@@ -2798,7 +3008,8 @@ pub struct AgentResumedStatusPayload {
         deserialize_with = "crate::json::deserialize_optional_nonnull",
         skip_serializing_if = "Option::is_none"
     )]
-    pub timeline_size: Option<u64>,
+    pub timeline_size: Option<Size>,
+    #[serde(deserialize_with = "deserialize_status_agent")]
     pub agent: Box<AgentSnapshot>,
 }
 
@@ -2828,7 +3039,8 @@ impl<'de> Deserialize<'de> for AgentRefreshedStatusLiteral {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct AgentRefreshedStatusPayload {
+#[serde(bound(deserialize = "Size: Deserialize<'de>"))]
+pub struct AgentRefreshedStatusPayload<Size = u64> {
     pub status: AgentRefreshedStatusLiteral,
     pub agent_id: String,
     pub request_id: String,
@@ -2837,7 +3049,7 @@ pub struct AgentRefreshedStatusPayload {
         deserialize_with = "crate::json::deserialize_optional_nonnull",
         skip_serializing_if = "Option::is_none"
     )]
-    pub timeline_size: Option<u64>,
+    pub timeline_size: Option<Size>,
     #[serde(
         default,
         deserialize_with = "crate::json::deserialize_optional_nonnull",
@@ -2922,7 +3134,7 @@ pub struct ServerInfoStatusPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<ServerCapabilities>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub features: Option<BTreeMap<String, Value>>,
+    pub features: Option<ServerFeatures>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -2981,7 +3193,6 @@ fn is_known_boolean_server_feature(key: &str) -> bool {
             | "tailscale"
             | "connectedClients"
             | "daemonConfigReload"
-            | "daemonPasswordManagement"
             | "speechSettings"
             | "relayConfig"
             | PUSH_TOKEN_REVOCATION_FEATURE
@@ -3068,7 +3279,6 @@ fn is_known_boolean_server_feature(key: &str) -> bool {
             | "providerOptionControls"
             | "entityMetadata"
             | "diffSubscription"
-            | "binaryChunkingV1"
             | "workspaceSetupObservation"
             | "workspaceSortTimes"
             | "canonicalSubmittedPrompts"
@@ -3094,37 +3304,78 @@ fn is_known_boolean_server_feature(key: &str) -> bool {
     )
 }
 
-fn normalize_server_features<E: serde::de::Error>(
-    value: Option<Value>,
-) -> Result<Option<BTreeMap<String, Value>>, E> {
-    let Some(value) = value else {
-        return Ok(None);
-    };
-    let Value::Object(map) = value else {
-        return Err(E::custom("expected server features to be an object"));
-    };
-    let mut normalized = BTreeMap::new();
-    for (key, value) in map {
-        if key == "frameCodecs" {
-            let valid = value.as_array().is_some_and(|items| {
-                items
-                    .iter()
-                    .all(|item| item.as_str().is_some_and(|item| !item.is_empty()))
-            });
-            if !valid {
-                return Err(E::custom(
-                    "expected frameCodecs to contain non-empty strings",
-                ));
-            }
-            normalized.insert(key, value);
-        } else if is_known_boolean_server_feature(&key) {
-            if !value.is_boolean() {
-                return Err(E::custom("expected a boolean server feature value"));
-            }
-            normalized.insert(key, value);
+/// Named transport flags plus the recognized boolean flags used by existing
+/// clients. Future keys round-trip without being advertised to those clients.
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerFeatures {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binary_chunking_v1: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame_codecs: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daemon_password_management: Option<bool>,
+    #[serde(flatten)]
+    pub flags: BTreeMap<String, Value>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl ServerFeatures {
+    pub fn from_flags(flags: BTreeMap<String, Value>) -> Self {
+        Self {
+            flags,
+            ..Self::default()
         }
     }
-    Ok(Some(normalized))
+}
+
+impl std::ops::Deref for ServerFeatures {
+    type Target = BTreeMap<String, Value>;
+    fn deref(&self) -> &Self::Target {
+        &self.flags
+    }
+}
+
+impl<'a> IntoIterator for &'a ServerFeatures {
+    type Item = (&'a String, &'a Value);
+    type IntoIter = std::collections::btree_map::Iter<'a, String, Value>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.flags.iter()
+    }
+}
+
+impl<'de> Deserialize<'de> for ServerFeatures {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let mut features = Self::default();
+        for (key, value) in BTreeMap::<String, Value>::deserialize(d)? {
+            match key.as_str() {
+                "frameCodecs" => {
+                    features.frame_codecs =
+                        deserialize_frame_codecs(value).map_err(D::Error::custom)?
+                }
+                "binaryChunkingV1" => {
+                    features.binary_chunking_v1 =
+                        Some(bool::deserialize(value).map_err(D::Error::custom)?)
+                }
+                "daemonPasswordManagement" => {
+                    features.daemon_password_management =
+                        Some(bool::deserialize(value).map_err(D::Error::custom)?)
+                }
+                _ if is_known_boolean_server_feature(&key) => {
+                    if !value.is_boolean() {
+                        return Err(D::Error::custom("expected a boolean server feature value"));
+                    }
+                    features.flags.insert(key, value);
+                }
+                _ => {
+                    features.extra.insert(key, value);
+                }
+            }
+        }
+        Ok(features)
+    }
 }
 
 fn parse_server_voice_capabilities(value: Value) -> Option<ServerVoiceCapabilities> {
@@ -3196,7 +3447,7 @@ struct ServerInfoWire {
         default,
         deserialize_with = "crate::json::deserialize_optional_nonnull"
     )]
-    features: Option<Value>,
+    features: Option<ServerFeatures>,
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
 }
@@ -3227,7 +3478,7 @@ impl<'de> Deserialize<'de> for ServerInfoStatusPayload {
             password_managed_by_env: wire.password_managed_by_env,
             local_credential_auth: wire.local_credential_auth,
             capabilities: normalize_server_capabilities(wire.capabilities),
-            features: normalize_server_features(wire.features)?,
+            features: wire.features,
             extra: wire.extra,
         })
     }
@@ -3289,9 +3540,9 @@ wire_literal!(DaemonConfigChangedStatusLiteral, "daemon_config_changed");
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct DaemonConfigChangedStatusPayload {
+pub struct DaemonConfigChangedStatusPayload<Config = Value> {
     pub status: DaemonConfigChangedStatusLiteral,
-    pub config: Value,
+    pub config: Config,
 }
 
 impl From<DaemonConfigChangedStatusPayload> for OtherStatusPayload {
@@ -3335,6 +3586,52 @@ impl From<RestartRequestedAck> for OtherStatusPayload {
     }
 }
 
+wire_literal!(PluginCatalogChangedStatusLiteral, "plugin_catalog_changed");
+wire_literal!(
+    PluginSettingsChangedStatusLiteral,
+    "plugin_settings_changed"
+);
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginCatalogChangedStatusPayload {
+    pub status: PluginCatalogChangedStatusLiteral,
+    pub plugin_id: crate::validated::PluginId,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSettingsChangedStatusPayload {
+    pub status: PluginSettingsChangedStatusLiteral,
+    pub plugin_id: crate::validated::PluginId,
+    pub settings_id: String,
+}
+
+/// Typed views of the v1 statuses. The schema accepts any number for
+/// `timelineSize`, while existing daemon producers use integer counts.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(untagged)]
+pub enum KnownStatusPayload {
+    AgentCreated(AgentCreatedStatusPayload),
+    AgentCreateFailed(AgentCreateFailedStatusPayload),
+    AgentResumed(AgentResumedStatusPayload<serde_json::Number>),
+    AgentRefreshed(AgentRefreshedStatusPayload<serde_json::Number>),
+    RestartRequested(RestartRequestedAck),
+    ShutdownRequested(ShutdownRequestedAck),
+    DaemonConfigChanged(DaemonConfigChangedStatusPayload<MutableDaemonConfig>),
+    PluginCatalogChanged(PluginCatalogChangedStatusPayload),
+    PluginSettingsChanged(PluginSettingsChangedStatusPayload),
+}
+
+impl<'de> Deserialize<'de> for KnownStatusPayload {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        OtherStatusPayload::deserialize(deserializer)?
+            .known()
+            .ok_or_else(|| <D::Error as serde::de::Error>::custom("unknown status"))?
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 /// A non-`server_info` status payload, kept verbatim.
 ///
 /// Upstream `StatusMessageSchema` is `{ status: string }.passthrough()`: every
@@ -3350,6 +3647,30 @@ pub struct OtherStatusPayload {
 }
 
 impl OtherStatusPayload {
+    /// Unknown statuses return `None`. Invalid known payloads return a schema
+    /// error without changing the original fields used for wire forwarding.
+    pub fn known(&self) -> Option<Result<KnownStatusPayload, serde_json::Error>> {
+        use KnownStatusPayload::*;
+        Some(match self.status.as_str() {
+            "agent_created" => serde_json::from_value(self.to_value()).map(AgentCreated),
+            "agent_create_failed" => serde_json::from_value(self.to_value()).map(AgentCreateFailed),
+            "agent_resumed" => serde_json::from_value(self.to_value()).map(AgentResumed),
+            "agent_refreshed" => serde_json::from_value(self.to_value()).map(AgentRefreshed),
+            "restart_requested" => serde_json::from_value(self.to_value()).map(RestartRequested),
+            "shutdown_requested" => serde_json::from_value(self.to_value()).map(ShutdownRequested),
+            "daemon_config_changed" => {
+                serde_json::from_value(self.to_value()).map(DaemonConfigChanged)
+            }
+            "plugin_catalog_changed" => {
+                serde_json::from_value(self.to_value()).map(PluginCatalogChanged)
+            }
+            "plugin_settings_changed" => {
+                serde_json::from_value(self.to_value()).map(PluginSettingsChanged)
+            }
+            _ => return None,
+        })
+    }
+
     /// The payload as one JSON object, `status` included.
     pub fn to_value(&self) -> Value {
         let mut object = serde_json::Map::new();
@@ -3476,8 +3797,8 @@ impl WireDecodeError {
 
 pub type WireDecodeResult<T> = Result<T, WireDecodeError>;
 
-/// Successful wire read plus the array elements dropped because their variant is
-/// unknown to this protocol version. Paths use the upstream wire-path shape.
+/// Successful wire read plus original paths of skipped array elements, including
+/// unknown variants and malformed attachments discarded during normalization.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WireRead<T> {
     pub data: T,
@@ -3879,27 +4200,25 @@ fn fetch_agents_entry_has_unknown_enum_failure(entry: &Value) -> bool {
         || has_unknown_nullable_enum_value(agent.get("attentionReason"), ATTENTION_REASON_VALUES)
 }
 
+fn prune_permissions(value: &mut Value, key: &str, path: &WirePath, output: &mut Vec<WirePath>) {
+    prune_array_field(value, key, path, output, |permission| {
+        DaemonPermission::deserialize(permission).is_err()
+    });
+}
+
+// Only these attachment arrays use NormalizedAttachments, which silently
+// discards malformed known attachments as well as unknown types.
+fn prune_normalized_attachments(value: &mut Value, path: &WirePath, output: &mut Vec<WirePath>) {
+    prune_array_field(value, "attachments", path, output, |item| {
+        AgentAttachment::deserialize(item).is_err()
+    });
+}
+
 fn prune_inbound_unknown_variants(value: &mut Value) -> Vec<WirePath> {
     let mut output = Vec::new();
     if type_tag(value) == Some("hello") {
         let root = Vec::new();
-        prune_enum_array_field(
-            value,
-            "sessionPermissions",
-            &root,
-            &mut output,
-            &[
-                "daemon.read",
-                "daemon.manage",
-                "tunnel.manage",
-                "access.manage",
-                "workspace.read",
-                "workspace.write",
-                "workspace.manage",
-                "automation.manage",
-                "hub.execute",
-            ],
-        );
+        prune_permissions(value, "sessionPermissions", &root, &mut output);
         return output;
     }
     if type_tag(value) != Some("session") {
@@ -3913,12 +4232,25 @@ fn prune_inbound_unknown_variants(value: &mut Value) -> Vec<WirePath> {
                 prune_agent_create_fields(message, &base, &mut output);
             }
         }
-        Some("workspace.create.request") => {
-            if let Some(agent) = value
-                .get_mut("message")
-                .and_then(|message| message.get_mut("agent"))
-            {
-                prune_agent_create_fields(agent, &wire_child(&base, "agent"), &mut output);
+        Some("send_agent_message_request") => {
+            if let Some(message) = value.get_mut("message") {
+                prune_normalized_attachments(message, &base, &mut output);
+            }
+        }
+        Some("workspace.create.request" | "create_paseo_worktree_request") => {
+            if let Some(message) = value.get_mut("message") {
+                if message_type.as_deref() == Some("create_paseo_worktree_request") {
+                    prune_normalized_attachments(message, &base, &mut output);
+                } else if let Some(agent) = message.get_mut("agent") {
+                    prune_agent_create_fields(agent, &wire_child(&base, "agent"), &mut output);
+                }
+                if let Some(context) = message.get_mut("firstAgentContext") {
+                    prune_normalized_attachments(
+                        context,
+                        &wire_child(&base, "firstAgentContext"),
+                        &mut output,
+                    );
+                }
             }
         }
         Some("fetch_agents_request" | "fetch_agent_history_request") => {
@@ -4176,6 +4508,32 @@ fn timeline_tool_call_unknown_worktree_command_status(frame: &Value) -> Option<V
     }
 }
 
+fn prune_daemon_sessions(message: &mut Value, base: &WirePath, output: &mut Vec<WirePath>) {
+    let Some(sessions) = message
+        .pointer_mut("/payload/sessions")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    let path = wire_child(&wire_child(base, "payload"), "sessions");
+    for (index, session) in sessions.iter_mut().enumerate() {
+        let mut session_path = path.clone();
+        session_path.push(WirePathSegment::Index(index));
+        prune_permissions(session, "permissions", &session_path, output);
+    }
+    prune_array_elements(sessions, &path, output, |session| {
+        session
+            .get("clientType")
+            .is_some_and(|v| ClientType::deserialize(v).is_err())
+            || session
+                .get("transport")
+                .is_some_and(|v| DaemonSessionTransport::deserialize(v).is_err())
+            || session
+                .get("ipSource")
+                .is_some_and(|v| !v.is_null() && DaemonSessionIpSource::deserialize(v).is_err())
+    });
+}
+
 fn prune_outbound_unknown_variants(value: &mut Value) -> Vec<WirePath> {
     let mut output = Vec::new();
     if type_tag(value) != Some("session") {
@@ -4187,6 +4545,59 @@ fn prune_outbound_unknown_variants(value: &mut Value) -> Vec<WirePath> {
         return output;
     };
     match message_type.as_deref() {
+        Some("daemon.clients.list.response" | "daemon.clients.changed") => {
+            prune_daemon_sessions(message, &base, &mut output);
+        }
+        Some("agent.provider_subagents.update") => {
+            if let Some(payload) = message.get_mut("payload")
+                && payload.get("kind").and_then(Value::as_str) == Some("timeline")
+                && let Some(item) = payload.get_mut("item")
+            {
+                prune_timeline_item_nested_arrays(
+                    item,
+                    &wire_child(&wire_child(&base, "payload"), "item"),
+                    &mut output,
+                );
+            }
+        }
+        Some("agent.provider_subagents.timeline.get.response") => {
+            if let Some(rows) = message
+                .pointer_mut("/payload/rows")
+                .and_then(Value::as_array_mut)
+            {
+                let path = wire_child(&wire_child(&base, "payload"), "rows");
+                for (index, row) in rows.iter_mut().enumerate() {
+                    if let Some(item) = row.get_mut("item") {
+                        let mut row_path = path.clone();
+                        row_path.push(WirePathSegment::Index(index));
+                        prune_timeline_item_nested_arrays(
+                            item,
+                            &wire_child(&row_path, "item"),
+                            &mut output,
+                        );
+                    }
+                }
+            }
+        }
+        Some("clear_agent_attention_response") => {
+            if let Some(agents) = message
+                .pointer_mut("/payload/agents")
+                .and_then(Value::as_array_mut)
+            {
+                let path = wire_child(&wire_child(&base, "payload"), "agents");
+                for (index, agent) in agents.iter_mut().enumerate() {
+                    let mut agent_path = path.clone();
+                    agent_path.push(WirePathSegment::Index(index));
+                    prune_agent_snapshot(agent, &agent_path, &mut output);
+                }
+            }
+        }
+        Some("creation.subscribe.response") => {
+            if let Some(snapshot) = message.pointer_mut("/payload/snapshot") {
+                let path = wire_child(&wire_child(&base, "payload"), "snapshot");
+                prune_agent_snapshot_field(snapshot, "agent", &path, &mut output);
+            }
+        }
         Some("agent_stream") => {
             prune_stream_todo_items(message, &base, &mut output);
             prune_stream_event_metrics(message, &base, &mut output);
@@ -4231,7 +4642,12 @@ fn prune_outbound_unknown_variants(value: &mut Value) -> Vec<WirePath> {
                 }
             }
         }
-        Some("cancel_agent_response" | "fetch_agent_response") => {
+        Some(
+            "cancel_agent_response"
+            | "fetch_agent_response"
+            | "workspace.create.update"
+            | "agent.create.update",
+        ) => {
             if let Some(payload) = message.get_mut("payload") {
                 prune_agent_snapshot_field(
                     payload,
@@ -4270,28 +4686,17 @@ fn prune_outbound_unknown_variants(value: &mut Value) -> Vec<WirePath> {
             }
         }
         Some("status") => {
-            // Only server_info is typed; other statuses are passthrough and kept verbatim.
-            if let Some(payload) = message
-                .get_mut("payload")
-                .filter(|payload| type_status(payload) == Some("server_info"))
-            {
-                prune_enum_array_field(
-                    payload,
-                    "permissions",
-                    &wire_child(&base, "payload"),
-                    &mut output,
-                    &[
-                        "daemon.read",
-                        "daemon.manage",
-                        "tunnel.manage",
-                        "access.manage",
-                        "workspace.read",
-                        "workspace.write",
-                        "workspace.manage",
-                        "automation.manage",
-                        "hub.execute",
-                    ],
-                );
+            if let Some(payload) = message.get_mut("payload") {
+                let path = wire_child(&base, "payload");
+                match type_status(payload) {
+                    Some("server_info") => {
+                        prune_permissions(payload, "permissions", &path, &mut output);
+                    }
+                    Some("agent_created" | "agent_resumed") => {
+                        prune_agent_snapshot_field(payload, "agent", &path, &mut output);
+                    }
+                    _ => {}
+                }
             }
         }
         Some("agent.timeline.set_subscription.response") => {
@@ -4444,6 +4849,11 @@ fn decode_json_value<T: for<'de> Deserialize<'de>>(value: Value) -> WireDecodeRe
 }
 
 pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
+    read_ws_inbound(text).map(|read| read.data)
+}
+
+/// Decode inbound JSON and report the original paths of dropped array elements.
+pub fn read_ws_inbound(text: &str) -> WireDecodeResult<WireRead<WSInboundMessage>> {
     let value: Value = serde_json::from_str(text).map_err(WireDecodeError::malformed)?;
     match type_tag(&value) {
         Some("ping" | "hello" | "recording_state" | "session") => {
@@ -4455,6 +4865,8 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                         "ping"
                         | "browser.host.register.request"
                         | "browser.automation.execute.response"
+                        | "daemon.clients.list.request"
+                        | "daemon.auth.password.set.request"
                         | "subscription.release.request"
                         | "create_agent_request"
                         | "agent.create.request"
@@ -4611,6 +5023,18 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                         | "fs.entry.duplicate.request"
                         | "fs.entry.delete.request"
                         | "file_download_token_request"
+                        | "chat/create"
+                        | "chat/list"
+                        | "chat/inspect"
+                        | "chat/delete"
+                        | "chat/post"
+                        | "chat/read"
+                        | "chat/wait"
+                        | "loop/run"
+                        | "loop/list"
+                        | "loop/inspect"
+                        | "loop/logs"
+                        | "loop/stop"
                         | "schedule/list"
                         | "schedule/create"
                         | "schedule/inspect"
@@ -4627,8 +5051,9 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                 }
             }
             let mut pruned = value;
-            prune_inbound_unknown_variants(&mut pruned);
-            decode_json_value(pruned)
+            let skipped = prune_inbound_unknown_variants(&mut pruned);
+            let data = decode_json_value(pruned)?;
+            Ok(WireRead { data, skipped })
         }
         Some(other) => Err(WireDecodeError::unknown(other)),
         None => Err(WireDecodeError::malformed("missing or non-string type")),
@@ -4636,9 +5061,17 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
 }
 
 pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
+    read_ws_outbound(text).map(|read| read.data)
+}
+
+/// Decode outbound JSON and report the original paths of dropped array elements.
+pub fn read_ws_outbound(text: &str) -> WireDecodeResult<WireRead<WSOutboundMessage>> {
     let value = parse_wire_json(text).map_err(WireDecodeError::malformed)?;
     match type_tag(&value) {
-        Some("pong" | "hello.rejected") => decode_json_value(value),
+        Some("pong" | "hello.rejected") => Ok(WireRead {
+            data: decode_json_value(value)?,
+            skipped: Vec::new(),
+        }),
         Some("session") => {
             let Some(message) = value.get("message") else {
                 return Err(WireDecodeError::malformed("missing session message"));
@@ -4651,6 +5084,9 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "activity_log"
                     | "browser.host.register.response"
                     | "browser.automation.execute.request"
+                    | "daemon.clients.list.response"
+                    | "daemon.auth.password.set.response"
+                    | "daemon.clients.changed"
                     | "subscription.release.response"
                     | "agent.create.response"
                     | "validate_branch_response"
@@ -4840,8 +5276,15 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                 None => return Err(WireDecodeError::malformed("missing session message type")),
             }
             if let Some(other_status) = decode_other_status(message)? {
-                return Ok(WSOutboundMessage::Session {
-                    message: other_status,
+                // The passthrough payload already owns the original fields. Prune
+                // only the input to report what the typed view will skip.
+                let mut input = value;
+                let skipped = prune_outbound_unknown_variants(&mut input);
+                return Ok(WireRead {
+                    data: WSOutboundMessage::Session {
+                        message: other_status,
+                    },
+                    skipped,
                 });
             }
             // An unknown stream event is a variant error outside a list. Known-but-malformed
@@ -4885,8 +5328,9 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                 ));
             }
             let mut pruned = value;
-            prune_outbound_unknown_variants(&mut pruned);
-            decode_json_value(pruned)
+            let skipped = prune_outbound_unknown_variants(&mut pruned);
+            let data = decode_json_value(pruned)?;
+            Ok(WireRead { data, skipped })
         }
         Some(other) => Err(WireDecodeError::unknown(other)),
         None => Err(WireDecodeError::malformed("missing or non-string type")),
@@ -4919,22 +5363,6 @@ fn decode_other_status(message: &Value) -> WireDecodeResult<Option<SessionOutbou
             "missing or non-string status in the status payload",
         )),
     }
-}
-
-/// Decode inbound JSON and report unknown array variants skipped by the wire readers.
-pub fn read_ws_inbound(text: &str) -> WireDecodeResult<WireRead<WSInboundMessage>> {
-    let data = decode_ws_inbound(text)?;
-    let mut value: Value = serde_json::from_str(text).map_err(WireDecodeError::malformed)?;
-    let skipped = prune_inbound_unknown_variants(&mut value);
-    Ok(WireRead { data, skipped })
-}
-
-/// Decode outbound JSON and report unknown array variants skipped by the wire readers.
-pub fn read_ws_outbound(text: &str) -> WireDecodeResult<WireRead<WSOutboundMessage>> {
-    let data = decode_ws_outbound(text)?;
-    let mut value = parse_wire_json(text).map_err(WireDecodeError::malformed)?;
-    let skipped = prune_outbound_unknown_variants(&mut value);
-    Ok(WireRead { data, skipped })
 }
 
 /// The message-type test inside upstream `extractCorrelatedResponseIdentity`:
@@ -5115,6 +5543,8 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         | SessionInboundMessage::RegisterPushToken { .. } => None,
         SessionInboundMessage::ClearAgentAttention { request_id, .. }
         | SessionInboundMessage::CancelAgent { request_id, .. } => request_id.as_deref(),
+        SessionInboundMessage::DaemonClientsListRequest(payload) => Some(&payload.request_id),
+        SessionInboundMessage::DaemonAuthPasswordSetRequest(payload) => Some(&payload.request_id),
         SessionInboundMessage::LegacyAgentCreate(payload)
         | SessionInboundMessage::AgentCreate(payload) => Some(&payload.request_id),
         SessionInboundMessage::ValidateBranch(payload) => Some(&payload.request_id),
@@ -5227,6 +5657,18 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::FsEntryDuplicate(payload) => Some(&payload.request_id),
         SessionInboundMessage::FsEntryDelete(payload) => Some(&payload.request_id),
         SessionInboundMessage::FileDownloadToken(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ChatCreate(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ChatList(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ChatInspect(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ChatDelete(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ChatPost(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ChatRead(payload) => Some(&payload.request_id),
+        SessionInboundMessage::ChatWait(payload) => Some(&payload.request_id),
+        SessionInboundMessage::LoopRun(payload) => Some(&payload.request_id),
+        SessionInboundMessage::LoopList(payload) => Some(&payload.request_id),
+        SessionInboundMessage::LoopInspect(payload) => Some(&payload.request_id),
+        SessionInboundMessage::LoopLogs(payload) => Some(&payload.request_id),
+        SessionInboundMessage::LoopStop(payload) => Some(&payload.request_id),
         SessionInboundMessage::ScheduleList(payload) => Some(&payload.request_id),
         SessionInboundMessage::ScheduleCreate(payload) => Some(&payload.request_id),
         SessionInboundMessage::ScheduleInspect(payload) => Some(&payload.request_id),

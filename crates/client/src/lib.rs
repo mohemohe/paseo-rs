@@ -5,11 +5,12 @@
 mod client;
 mod requests;
 mod target;
+mod transport;
 
 pub use client::{
     ClientError, ClientIdentity, DEFAULT_REQUEST_TIMEOUT, DaemonClient, MAX_UPLOAD_BYTES,
     OMITTED_SUBSCRIPTION_ID, ObservedSubscription, PluginRpcEvent, PluginRpcOutput,
-    PluginRpcReceiver, UPLOAD_CHUNK_BYTES, browser_host_register_request,
+    PluginRpcReceiver, UPLOAD_CHUNK_BYTES, WarningSink, browser_host_register_request,
     events_subscription_request, new_request_id, subscription_release_request,
     timeline_subscription_request,
 };
@@ -58,11 +59,30 @@ pub use requests::{
     workspace_title_set_request, write_project_config_request,
 };
 pub use target::{
-    DaemonConnectionTarget, DaemonTarget, TargetError, daemon_not_running, expand_user_path,
-    normalize_host_target, read_running_lock, resolve_connection_target,
+    DaemonConnectionTarget, DaemonEndpoint, DaemonTarget, DaemonTransport, TargetError,
+    daemon_not_running, endpoint_matches_published_listen, expand_user_path, normalize_host_target,
+    parse_daemon_endpoint, read_running_lock, resolve_connection_target,
     resolve_connection_target_with_env, resolve_home, running_daemon_listen, select_daemon_target,
+    ssh_tunnel_args,
 };
 
 #[cfg(test)]
 #[path = "../../../tests/support/paths.rs"]
 mod test_paths;
+
+/// Match the upstream CLI, which sends every non-empty PASEO_PASSWORD verbatim.
+pub fn normalize_env_password(value: Option<String>) -> Option<String> {
+    value.filter(|password| !password.is_empty())
+}
+
+#[test]
+fn client_env_password_preserves_whitespace() {
+    assert_eq!(normalize_env_password(None), None);
+    assert_eq!(normalize_env_password(Some(String::new())), None);
+    for value in [" \t\n", "  two words\n"] {
+        assert_eq!(
+            normalize_env_password(Some(value.into())).as_deref(),
+            Some(value)
+        );
+    }
+}

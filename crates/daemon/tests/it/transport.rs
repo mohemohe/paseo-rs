@@ -29,23 +29,23 @@ const TEST_WEBSOCKET_SIZE_LIMIT_BYTES: usize = 64 * 1024;
 const TUNGSTENITE_DEFAULT_LIKE_TEST_THRESHOLD_BYTES: usize = 16 * 1024;
 const TEST_WEBSOCKET_PAYLOAD_BYTES: usize = 32 * 1024;
 
-type ClientWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+pub(super) type ClientWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type ClientHandshakeResponse = tungstenite::handshake::client::Response;
 
-async fn bounded<T>(future: impl Future<Output = T>) -> T {
+pub(super) async fn bounded<T>(future: impl Future<Output = T>) -> T {
     timeout(TEST_TIMEOUT, future)
         .await
         .expect("test operation timed out")
 }
 
-fn daemon_config(home: &TempDir) -> DaemonConfig {
+pub(super) fn daemon_config(home: &TempDir) -> DaemonConfig {
     DaemonConfig {
         paseo_home: home.path().to_path_buf(),
         listen: "0".to_owned(),
     }
 }
 
-async fn start_test_daemon(home: &TempDir) -> DaemonHandle {
+pub(super) async fn start_test_daemon(home: &TempDir) -> DaemonHandle {
     bounded(start_daemon(daemon_config(home)))
         .await
         .expect("daemon should start")
@@ -64,7 +64,7 @@ fn websocket_url(addr: SocketAddr, path: &str) -> String {
     format!("ws://{addr}{path}")
 }
 
-fn client_request(
+pub(super) fn client_request(
     addr: SocketAddr,
     path: &str,
     subprotocols: &[&str],
@@ -96,7 +96,7 @@ async fn connect_client(
         .map(|(websocket, _response)| websocket)
 }
 
-async fn send_json(client: &mut ClientWebSocket, value: Value) {
+pub(super) async fn send_json(client: &mut ClientWebSocket, value: Value) {
     bounded(client.send(Message::text(value.to_string())))
         .await
         .expect("client write should succeed");
@@ -109,7 +109,7 @@ async fn receive_message(client: &mut ClientWebSocket) -> Message {
         .expect("websocket read should succeed")
 }
 
-async fn receive_text(client: &mut ClientWebSocket) -> String {
+pub(super) async fn receive_text(client: &mut ClientWebSocket) -> String {
     match receive_message(client).await {
         Message::Text(text) => text.to_string(),
         other => panic!("expected a text message, received {other:?}"),
@@ -137,7 +137,7 @@ async fn receive_outbound_skipping_activity_logs(
     }
 }
 
-async fn receive_close(client: &mut ClientWebSocket) -> (u16, String) {
+pub(super) async fn receive_close(client: &mut ClientWebSocket) -> (u16, String) {
     loop {
         match receive_message(client).await {
             Message::Close(Some(frame)) => {
@@ -150,7 +150,7 @@ async fn receive_close(client: &mut ClientWebSocket) -> (u16, String) {
     }
 }
 
-fn valid_hello() -> Value {
+pub(super) fn valid_hello() -> Value {
     json!({
         "type": "hello",
         "clientId": "transport-test",
@@ -182,7 +182,7 @@ fn owner_permissions() -> Vec<DaemonPermission> {
     ]
 }
 
-async fn connect_with_hello_message(addr: SocketAddr, hello: Value) -> ClientWebSocket {
+pub(super) async fn connect_with_hello_message(addr: SocketAddr, hello: Value) -> ClientWebSocket {
     let mut client = connect_client(addr, "/ws")
         .await
         .expect("/ws handshake should succeed");
@@ -190,11 +190,11 @@ async fn connect_with_hello_message(addr: SocketAddr, hello: Value) -> ClientWeb
     client
 }
 
-async fn connect_with_hello(addr: SocketAddr) -> ClientWebSocket {
+pub(super) async fn connect_with_hello(addr: SocketAddr) -> ClientWebSocket {
     connect_with_hello_message(addr, valid_hello()).await
 }
 
-async fn shutdown_cleanly(handle: DaemonHandle) {
+pub(super) async fn shutdown_cleanly(handle: DaemonHandle) {
     bounded(handle.shutdown())
         .await
         .expect("daemon shutdown should succeed");

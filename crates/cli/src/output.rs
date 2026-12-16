@@ -46,6 +46,12 @@ impl From<paseo_client::TargetError> for CliError {
 impl From<paseo_client::ClientError> for CliError {
     fn from(error: paseo_client::ClientError) -> Self {
         match error {
+            paseo_client::ClientError::PasswordRequired => {
+                Self::new("PASSWORD_REQUIRED", error.to_string())
+            }
+            paseo_client::ClientError::IncorrectPassword => {
+                Self::new("INCORRECT_PASSWORD", error.to_string())
+            }
             paseo_client::ClientError::Rpc { code, message, .. } => {
                 Self::new(code.unwrap_or_else(|| "RPC_ERROR".to_owned()), message)
             }

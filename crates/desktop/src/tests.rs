@@ -1921,6 +1921,64 @@ fn settings_plugins_shows_the_whole_installation_error_in_the_details() {
 }
 
 #[test]
+fn plugin_client_console_bounds_entries_and_utf8_bytes() {
+    use paseo_plugin_ui::ConsoleStream::Stdout;
+    let mut details = crate::state::PluginRuntimeDetails::default();
+    for n in 0..201 {
+        details.append_console(Stdout, n.to_string());
+    }
+    assert_eq!(details.console.len(), 200);
+    assert_eq!(details.console.front().unwrap().message, "1");
+    details.append_console(Stdout, "x".repeat(16384));
+    assert_eq!(details.console.len(), 1);
+    details.append_console(Stdout, "あ".repeat(6000));
+    assert_eq!(details.console.len(), 1);
+    assert_eq!(details.console[0].message, "あ".repeat(16384 / 3));
+}
+
+#[test]
+fn plugin_client_console_and_cleanup_error_are_scoped_to_selection() {
+    use paseo_plugin_ui::ConsoleStream::{Stderr, Stdout};
+    let mut state = State::default();
+    scenes::live_plugin_panel_scene(&mut state);
+    state.plugin_runtime_snapshots[0].last_shutdown_cleanup_invoked = true;
+    let details = state
+        .plugin_runtime_details
+        .entry("local-example".into())
+        .or_default();
+    details.cleanup_error = Some("callback threw".into());
+    details.append_console(Stdout, "first".into());
+    details.append_console(Stderr, "second".into());
+    state
+        .plugin_runtime_details
+        .entry("scratch-notes".into())
+        .or_default()
+        .append_console(Stdout, "other".into());
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.click("sidebar-settings");
+    rt.click("settings-nav-plugins");
+    assert!(rt.find("plugin-client-console-local-example").is_some());
+    assert!(rt.find("plugin-client-console-scratch-notes").is_none());
+    let lines = rt
+        .elements()
+        .into_iter()
+        .filter_map(|e| e.text)
+        .collect::<Vec<_>>();
+    assert!(
+        lines
+            .iter()
+            .any(|s| s == "Previous runtime cleanup: failed: callback threw")
+    );
+    assert!(
+        lines
+            .windows(2)
+            .any(|pair| pair == ["stdout first", "stderr second"])
+    );
+    assert!(!lines.iter().any(|s| s == "stdout other"));
+}
+
+#[test]
 fn live_settings_plugins_show_runtime_errors_diagnostics_contributions_and_offline_host() {
     use paseo_plugin_ui::{
         CommandCenterItemContribution, ComposerPillContribution, PluginUiDiagnostic,
@@ -3560,6 +3618,14 @@ mod script_replay {
         );
 
         let selected = &replay.trees_at[0];
+        assert!(!has_element(
+            selected,
+            "plugin-cleanup-status-local-example"
+        ));
+        assert!(!has_element(
+            selected,
+            "plugin-client-console-local-example"
+        ));
         assert_eq!(
             text(selected, "plugin-detail-title-local-example"),
             Some("Local example")
@@ -3600,6 +3666,10 @@ mod script_replay {
         );
 
         let reloaded = &replay.trees_at[3];
+        assert_eq!(
+            text(reloaded, "plugin-cleanup-status-local-example"),
+            Some("Previous runtime cleanup: completed")
+        );
         assert_eq!(
             text(reloaded, "plugin-operation-local-example"),
             Some("Local example を再読み込みしました")

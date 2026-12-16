@@ -992,6 +992,19 @@ pub struct PluginRowSnapshot {
     pub tree: Option<std::sync::Arc<NeutralUiTree>>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginConsoleEntry {
+    pub stream: paseo_plugin_ui::ConsoleStream,
+    pub message: String,
+}
+
+/// Per-plugin runtime details retained across client reloads.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PluginRuntimeDetails {
+    pub console: std::collections::VecDeque<PluginConsoleEntry>,
+    pub cleanup_error: Option<String>,
+}
+
 /// Latest owned projection for one live plugin client runtime.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PluginRuntimeSnapshot {
@@ -1349,6 +1362,7 @@ pub struct State {
     pub(crate) plugin_rows: std::cell::RefCell<Vec<crate::view::session::PluginRow>>,
     pub(crate) plugin_theme: std::cell::Cell<crate::theme::PluginTheme>,
     pub(crate) requested_rows: PluginRows,
+    pub plugin_runtime_details: BTreeMap<String, PluginRuntimeDetails>,
     pub plugin_runtime_snapshots: Vec<PluginRuntimeSnapshot>,
     pub counter: PluginCounterState,
     pub visible_error: Option<VisibleError>,
@@ -1722,6 +1736,7 @@ impl Default for State {
             plugin_rows: Default::default(),
             plugin_theme: Default::default(),
             requested_rows: Default::default(),
+            plugin_runtime_details: BTreeMap::new(),
             plugin_runtime_snapshots: Vec::new(),
             counter: PluginCounterState {
                 value: 0,
@@ -1883,6 +1898,7 @@ impl State {
         self.plugin_logs.clear();
         self.plugin_log_states.clear();
         self.plugin_runtime_snapshots.clear();
+        self.plugin_runtime_details.clear();
         self.mounted_settings_screen = None;
         self.counter = PluginCounterState {
             value: 0,
@@ -2188,6 +2204,8 @@ impl State {
         };
         let allowed = self.prefs.approved_plugin_ids(&server_id);
         // A revoked plugin must also lose its open panels, including in inactive workspaces.
+        self.plugin_runtime_details
+            .retain(|id, _| allowed.contains(id));
         self.plugin_runtime_snapshots
             .retain(|plugin| allowed.contains(&plugin.plugin_id));
         self.sync_settings_screen();
@@ -2311,6 +2329,13 @@ impl State {
             Registry(entries) => self.plugin_registry = entries,
             Descriptions(descriptions) => self.plugin_descriptions = descriptions,
             Clients(clients) => self.client_plugins = clients,
+            RuntimeDetails(id, pending) => {
+                if let Some(details) = pending.take(&id)
+                    && (host_id(self).is_none() || self.plugin_approval(&id) == Some(true))
+                {
+                    self.plugin_runtime_details.insert(id, details);
+                }
+            }
             Enabled(enabled) => {
                 self.plugins_enabled = Some(enabled);
                 self.plugin_busy = false;
@@ -2411,6 +2436,8 @@ impl State {
                 snapshots.retain(|plugin| self.plugin_approval(&plugin.plugin_id) == Some(true));
             }
             let previous = self.explorer_tab();
+            self.plugin_runtime_details
+                .retain(|id, _| snapshots.iter().any(|plugin| &plugin.plugin_id == id));
             self.plugin_runtime_snapshots = snapshots;
             self.sync_settings_screen();
             self.retain_selected_workspace_plugin_panels();
@@ -3141,7 +3168,7 @@ impl State {
                     || old_selection != layout.focused().selected);
         }
         if focus_changed {
-            self.pane_changed();
+            self.reconcile_pane_focus();
         }
     }
 
@@ -4564,6 +4591,7 @@ pub(crate) fn apply_server_info(state: &mut State, info: ServerInfoView) {
     state.sync_plugin_approvals();
     if changed_host {
         state.plugin_runtime_snapshots.clear();
+        state.plugin_runtime_details.clear();
         state.mounted_settings_screen = None;
         state.plugin_registry = None;
         state.plugins_enabled = None;

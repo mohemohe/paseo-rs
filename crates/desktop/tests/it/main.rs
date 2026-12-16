@@ -6,6 +6,8 @@ mod interop;
 mod isolated;
 #[path = "../support/offline_daemon.rs"]
 mod offline_daemon;
+#[path = "../support/png_decode.rs"]
+mod png_decode;
 #[path = "../support/rune_gpu.rs"]
 mod rune_gpu;
 #[path = "../../../../tests/support/paths.rs"]

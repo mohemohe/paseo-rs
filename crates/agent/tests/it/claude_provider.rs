@@ -552,6 +552,56 @@ async fn initialize_handshake_timeout_is_returned_and_start_cleans_up() {
     );
 }
 
+#[test]
+fn fake_partial_frames_require_launch_flag_and_respect_env_override() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    for script in ["stream", "stream-tool", "context-usage"] {
+        for (flag, partial, expected) in
+            [(true, "1", true), (false, "1", false), (true, "0", false)]
+        {
+            let (_temp, mut spec) = fake_spec(script);
+            if !flag {
+                spec.args.retain(|arg| arg != "--include-partial-messages");
+            }
+            let mut child = Command::new(spec.program)
+                .args(spec.args)
+                .current_dir(spec.cwd)
+                .envs(spec.env)
+                .env("PASEO_FAKE_CLAUDE_PARTIAL", partial)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("launch fake Claude");
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(
+                    br#"{"type":"control_request","request_id":"init","request":{"subtype":"initialize"}}
+{"type":"user","uuid":"prompt","message":{"role":"user","content":"hello"}}
+"#,
+                )
+                .expect("write prompt");
+            let output = child.wait_with_output().expect("fake output");
+            assert!(output.status.success());
+            let frames: Vec<Value> = String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let has = |kind: &str| frames.iter().any(|frame| frame["type"] == kind);
+            assert_eq!(
+                has("stream_event"),
+                expected,
+                "{script} flag={flag} env={partial}"
+            );
+            assert!(has("assistant") && has("result"), "{frames:?}");
+        }
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn streaming_flow_translates_partial_text_reasoning_and_result() {
     let (_temp, mut session) = start_fake("stream").await;

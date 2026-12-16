@@ -3,6 +3,53 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+/// The launcher removes these directories after the daemon's observers stop.
+pub fn scratch() -> tempfile::TempDir {
+    let Some(root) = std::env::var_os("PASEO_RS_UPSTREAM_SCRATCH") else {
+        return tempfile::tempdir().expect("temporary upstream workspace");
+    };
+    let mut dir = tempfile::tempdir_in(root).expect("launcher workspace");
+    dir.disable_cleanup(true);
+    dir
+}
+
+/// In v0.20.3 agent_archived follows cancellation and closeAgentRuntime.
+/// Wait for each terminal response before archiving the workspace itself.
+pub async fn cleanup(
+    client: &mut paseo_client::DaemonClient,
+    workspace_id: &str,
+    agent_ids: &[&str],
+) {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        for &id in agent_ids {
+            let archived = client.archive_agent(id).await.expect("archive test agent");
+            assert_eq!(archived.agent_id, id);
+            assert!(!archived.archived_at.is_empty());
+        }
+        let id = paseo_client::new_request_id();
+        let request = paseo_client::archive_workspace_request(&id, workspace_id, true);
+        let response = client
+            .request(request, &id)
+            .await
+            .expect("archive test workspace");
+        let paseo_protocol::SessionOutboundMessage::ArchiveWorkspaceResponse { payload } = response
+        else {
+            panic!("unexpected archive response: {response:?}");
+        };
+        assert_eq!(payload.workspace_id, workspace_id);
+        assert!(
+            payload.error.as_option().is_none()
+                && payload
+                    .archived_at
+                    .as_option()
+                    .is_some_and(|at| !at.is_empty()),
+            "{payload:?}"
+        );
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out archiving workspace {workspace_id}"));
+}
+
 pub fn upstream() -> Option<(PathBuf, String, Value)> {
     const VAR: &str = "PASEO_RS_UPSTREAM_PASEO_HOME";
     let Some(home) = std::env::var_os(VAR) else {
