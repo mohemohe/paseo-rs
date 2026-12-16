@@ -1054,6 +1054,20 @@ pub(super) struct RecordChange {
     controls: Option<Vec<AgentOptionControl>>,
 }
 
+impl RecordChange {
+    fn accept_flag(&mut self, key: &str, value: bool) {
+        self.accepted_options
+            .get_or_insert_default()
+            .insert(key.to_owned(), Value::Bool(value));
+    }
+
+    fn store_flag(&mut self, working: &mut WorkingConfig, key: &str, value: bool) {
+        working.options.insert(key.to_owned(), Value::Bool(value));
+        self.accept_flag(key, value);
+        self.options = Some(working.options.clone());
+    }
+}
+
 struct ConfigTarget {
     inner: Arc<AgentServiceInner>,
     agent_id: String,
@@ -1337,8 +1351,10 @@ async fn set_model(
     }
     let ultracode = working.settings().ultracode_setting();
     if previous_ultracode != ultracode && working.effective().contains_key("ultracode") {
+        let enabled = ultracode.unwrap_or(false);
+        change.accept_flag("ultracode", enabled);
         actions.push(LiveConfigAction::ApplyFlags(ClaudeFlagSettings {
-            ultracode: Some(ultracode.unwrap_or(false)),
+            ultracode: Some(enabled),
             ..ClaudeFlagSettings::default()
         }));
     }
@@ -1350,10 +1366,7 @@ async fn set_model(
         }));
         if !supported {
             // Off rather than removed, so a stored default cannot turn it back on.
-            working
-                .options
-                .insert("fast_mode".to_owned(), Value::Bool(false));
-            change.options = Some(working.options.clone());
+            change.store_flag(working, "fast_mode", false);
         }
     }
     change.controls = Some(claude_option_controls(
@@ -1405,7 +1418,7 @@ async fn set_thinking(
     let thinking = thinking.filter(|thinking| !thinking.trim().is_empty());
     let previous = working.thinking.clone();
     let mut actions = Vec::new();
-    let mut options_changed = false;
+    let mut change = RecordChange::default();
     match thinking.as_deref() {
         None | Some("default") => working.thinking = None,
         Some(option) => {
@@ -1426,10 +1439,7 @@ async fn set_thinking(
             if option == CLAUDE_ULTRACODE_THINKING_OPTION_ID
                 && option_bool(&working.effective(), "ultracode") != Some(true)
             {
-                working
-                    .options
-                    .insert("ultracode".to_owned(), Value::Bool(true));
-                options_changed = true;
+                change.store_flag(working, "ultracode", true);
             }
         }
     }
@@ -1437,10 +1447,7 @@ async fn set_thinking(
         && thinking.as_deref() != Some(CLAUDE_ULTRACODE_THINKING_OPTION_ID)
         && option_bool(&working.effective(), "ultracode") == Some(true)
     {
-        working
-            .options
-            .insert("ultracode".to_owned(), Value::Bool(false));
-        options_changed = true;
+        change.store_flag(working, "ultracode", false);
         actions.push(LiveConfigAction::RequireRestart);
     }
     match working
@@ -1464,16 +1471,8 @@ async fn set_thinking(
         other => other.map(ToOwned::to_owned),
     };
     working.thinking = stored.clone();
-    target
-        .apply(
-            actions,
-            RecordChange {
-                thinking: Some(stored),
-                options: options_changed.then(|| working.options.clone()),
-                ..RecordChange::default()
-            },
-        )
-        .await?;
+    change.thinking = Some(stored);
+    target.apply(actions, change).await?;
     Ok(in_turn.then(|| AgentProviderNotice::Warning {
         message: THINKING_APPLIES_NEXT_TURN.to_owned(),
     }))

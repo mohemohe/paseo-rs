@@ -478,15 +478,53 @@ async fn queued_first_user_message_titles_busy_agent_before_dispatch() {
 }
 
 #[tokio::test]
-async fn creation_stores_normalized_legacy_ultracode() {
+async fn model_change_disables_fast_in_live_snapshot() {
     let fake = fake_claude::find().expect("build fake Claude");
     let mut fixture = Fixture::start(&fake).await;
+    let cwd = fixture.cwd();
+    let agent = fixture.create_agent(json!({
+        "type":"agent.create.request","requestId":"fast",
+        "config":{"provider":"claude","cwd":cwd,"model":"claude-opus-5-5",
+                  "providerOptions":{"fast_mode":true}}
+    })).await;
+    assert_eq!(agent["options"]["fast_mode"], true);
+    fixture
+        .send(json!({"type":"set_agent_model_request","requestId":"model",
+                     "agentId":agent["id"],"modelId":"claude-haiku-4-5"}))
+        .await;
+    assert_accepted(&fixture.response("set_agent_model_response", "model").await);
+    fixture
+        .send(json!({"type":"fetch_agent_request","requestId":"fetch","agentId":agent["id"]}))
+        .await;
+    let fetched = fixture.response("fetch_agent_response", "fetch").await;
+    assert_eq!(fetched["agent"]["options"]["fast_mode"], false, "{fetched}");
+    fixture.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn creation_preserves_legacy_ultracode_on_old_cli() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fake = fake_claude::find().expect("build fake Claude");
+    let mut fixture = Fixture::start(&fake).await;
+    let wrapper = fixture.workdir.path().join("old-claude");
+    std::fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+if [ "$2" = "--version" ]; then echo '2.1.283 (Claude Code)'; exit 0; fi
+exec "$@"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fixture.configure(json!({"command":[wrapper,fake]}));
     let cwd = fixture.cwd();
     let agent = fixture.create_agent(json!({
         "type":"agent.create.request","requestId":"legacy",
         "config":{"provider":"claude","cwd":cwd,"model":"claude-opus-5-5","thinkingOptionId":"ultracode"}
     })).await;
-    assert_eq!(agent["thinkingOptionId"], "xhigh");
+    assert_eq!(agent["thinkingOptionId"], "ultracode");
     assert_eq!(agent["options"]["ultracode"], true);
     let path = fixture
         .home
@@ -495,7 +533,7 @@ async fn creation_stores_normalized_legacy_ultracode() {
         .join(paseo_core::agent_storage::project_dir_name_from_cwd(&cwd))
         .join(format!("{}.json", agent["id"].as_str().unwrap()));
     let stored: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    assert_eq!(stored["config"]["thinkingOptionId"], "xhigh");
+    assert_eq!(stored["config"]["thinkingOptionId"], "ultracode");
     assert_eq!(stored["config"]["providerOptions"]["ultracode"], true);
     fixture.shutdown().await;
 }

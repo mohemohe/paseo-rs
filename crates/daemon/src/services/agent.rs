@@ -1583,12 +1583,6 @@ impl AgentService {
             ),
             independent_ultracode,
         );
-        let (thinking, options) = config::normalize_legacy_ultracode(
-            agent_config.thinking_option_id.as_deref(),
-            agent_config.provider_options.take(),
-        );
-        agent_config.thinking_option_id = thinking.map(str::to_owned);
-        agent_config.provider_options = options;
         agent_config.feature_values = None;
         let stored_config = serializable_config(&agent_config)?;
         let effective =
