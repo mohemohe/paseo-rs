@@ -228,7 +228,7 @@ fn fork_workspace_submits_source_checkout_and_selects_destination_in_either_orde
         if !listed_first {
             rt.update(list);
         }
-        assert_eq!(rt.state.workspace_tabs[&source], before);
+        assert_eq!(rt.state.workspace_tabs[&source].focused().slots, before);
         assert_eq!(rt.state.selected_workspace, "new-workspace");
         assert_eq!(rt.state.selected_agent, "new-agent");
         assert!(!rt.state.compose.drafts.contains_key(&key));

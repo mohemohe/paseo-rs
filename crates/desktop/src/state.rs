@@ -28,6 +28,8 @@ use crate::timeline;
 
 mod fork;
 mod navigation;
+mod panes;
+pub use panes::*;
 mod rewind;
 mod setup;
 pub(crate) mod turn_overlay;
@@ -1268,8 +1270,8 @@ pub struct State {
     pub(crate) queues: BTreeMap<String, composer::queue::Queue>,
     pub(crate) plugin_icons: crate::plugin_icons::GlyphCache,
     pub(crate) tracks: crate::tracks::Tracks,
-    /// Agent ID to workspace and pre-close tab index, independent of menu lifetime.
-    pub(crate) pending_archives: BTreeMap<String, (String, usize)>,
+    /// Agent ID to workspace, pane and pre-close tab index, independent of menu lifetime.
+    pub(crate) pending_archives: BTreeMap<String, (String, u64, usize)>,
     /// Ignore stale directory snapshots until the subscription observes removal.
     archived_until_removed: BTreeSet<String>,
     pub(crate) tab_actions: crate::tab_menu::TabActions,
@@ -1339,8 +1341,8 @@ pub struct State {
     pub(crate) tab_drag: Option<(String, WorkspaceTabSlot, WorkspaceTabSlot)>,
     pub(crate) browsers: BTreeMap<String, crate::browser::BrowserState>,
     next_browser_id: u64,
-    /// Agents, drafts, browsers and plugin panels in display order, keyed by workspace id.
-    pub workspace_tabs: BTreeMap<String, Vec<WorkspaceTabSlot>>,
+    /// Split tree and focused pane for each workspace.
+    pub workspace_tabs: BTreeMap<String, WorkspaceLayout>,
     /// The selected workspace's active tab.
     pub active_tab: ActiveTab,
     pub(crate) next_draft_id: u32,
@@ -2005,7 +2007,12 @@ impl State {
         if let Some(workspace) = self.selected_workspace() {
             workspace_id.clone_from(&workspace.id);
             workspace_name.clone_from(&workspace.name);
-            for slot in self.selected_workspace_tabs() {
+            for slot in self
+                .selected_workspace_layout()
+                .into_iter()
+                .flat_map(|l| l.panes())
+                .flat_map(|(p, _)| &p.slots)
+            {
                 if let WorkspaceTabSlot::Other(WorkspaceTab::PluginPanel {
                     plugin_id,
                     panel_id,
@@ -2109,17 +2116,24 @@ impl State {
         if had_plugin && !self.explorer_panels.contains_key(&self.selected_workspace) {
             self.ensure_explorer_root();
         }
-        for tabs in self.workspace_tabs.values_mut() {
-            let previous = tabs.len();
-            tabs.retain(|tab| {
-                !matches!(tab,
-                    WorkspaceTabSlot::Other(WorkspaceTab::PluginPanel {plugin_id, ..})
-                    if !allowed.contains(plugin_id)
-                )
+        let mut changed = false;
+        for layout in self.workspace_tabs.values_mut() {
+            layout.update_panes(|pane| {
+                let previous = pane.slots.len();
+                pane.slots.retain(|tab| {
+                    !matches!(tab,
+                        WorkspaceTabSlot::Other(WorkspaceTab::PluginPanel {plugin_id, ..})
+                        if !allowed.contains(plugin_id)
+                    )
+                });
+                changed |= previous != pane.slots.len();
             });
-            self.layout.dirty |= previous != tabs.len();
         }
-        self.normalize_active_tab();
+        if changed {
+            self.layout.dirty = true;
+            self.restore_workspace_tab();
+            self.sync_composer_owner();
+        }
         if let Some(commands) = &self.bridge_commands {
             let _ = commands.send(BridgeCommand::SetPluginApprovals { server_id, allowed });
         }
@@ -2408,17 +2422,26 @@ impl State {
     }
 
     pub(crate) fn finish_tab_archive(&mut self, id: &str, error: Option<String>) {
-        let Some((ws, index)) = self.pending_archives.remove(id) else {
+        let Some((ws, pane_id, index)) = self.pending_archives.remove(id) else {
             return;
         };
         if let Some(message) = error {
             crate::sidebar_archive::toast(self, message);
-            if let Some(tabs) = self.workspace_tabs.get_mut(&ws) {
+            if let Some(layout) = self.workspace_tabs.get_mut(&ws) {
+                let dest = if layout.root.pane(pane_id).is_some() {
+                    pane_id
+                } else {
+                    layout.focused_pane_id
+                };
+                let focused = dest == layout.focused_pane_id;
+                let pane = layout.pane_mut(dest).unwrap();
+                let tabs = &mut pane.slots;
                 tabs.insert(
                     index.min(tabs.len()),
                     WorkspaceTabSlot::Agent(id.to_owned()),
                 );
-                if self.selected_workspace == ws && self.selected_agent.is_empty() {
+                pane.repair_selection();
+                if focused && self.selected_workspace == ws && self.selected_agent.is_empty() {
                     self.selected_agent = id.to_owned();
                     self.sync_composer_owner();
                     self.notify_selected_agent();
@@ -2439,7 +2462,7 @@ impl State {
         let mut pending: Vec<_> = self
             .pending_archives
             .iter()
-            .map(|(id, (_, index))| (*index, id.clone()))
+            .map(|(id, (_, _, index))| (*index, id.clone()))
             .collect();
         pending.sort();
         for (_, id) in pending {
@@ -2527,15 +2550,9 @@ impl State {
         let restoring = self.restore_layout();
         let selection_valid = !restoring
             && self
-                .workspaces
+                .selected_workspace_tabs()
                 .iter()
-                .find(|workspace| workspace.id == self.selected_workspace)
-                .is_some_and(|workspace| {
-                    workspace
-                        .agents
-                        .iter()
-                        .any(|agent| agent.id == self.selected_agent)
-                });
+                .any(|s| s.listed_agent() == Some(self.selected_agent.as_str()));
         if !selection_valid {
             if let Some(workspace) = self
                 .workspaces
@@ -2946,51 +2963,72 @@ impl State {
         self.layout.visits.retain(|id| workspace_ids.contains(id));
         self.workspace_tabs
             .retain(|id, _| workspace_ids.contains(id));
+        let mut focus_changed = false;
         for workspace in &self.workspaces {
-            let tabs = self.workspace_tabs.entry(workspace.id.clone()).or_default();
+            let layout = self.workspace_tabs.entry(workspace.id.clone()).or_default();
             let mut missing = workspace
                 .agents
                 .iter()
                 .filter(|agent| !self.pending_archives.contains_key(&agent.id))
                 .map(|agent| agent.id.as_str())
                 .collect::<BTreeSet<_>>();
-            tabs.retain_mut(|slot| match slot {
-                WorkspaceTabSlot::Agent(id) => missing.remove(id.as_str()),
-                WorkspaceTabSlot::PendingAgent(id) => {
-                    if missing.remove(id.as_str()) {
-                        *slot = WorkspaceTabSlot::Agent(std::mem::take(id));
+            let old_focus = layout.focused_pane_id;
+            layout.update_panes(|pane| {
+                pane.slots.retain_mut(|slot| match slot {
+                    WorkspaceTabSlot::Agent(id) => missing.remove(id.as_str()),
+                    WorkspaceTabSlot::PendingAgent(id) => {
+                        if missing.remove(id.as_str()) {
+                            if pane.selected.as_ref()
+                                == Some(&WorkspaceTabSlot::PendingAgent(id.clone()))
+                            {
+                                pane.selected = Some(WorkspaceTabSlot::Agent(id.clone()));
+                            }
+                            *slot = WorkspaceTabSlot::Agent(std::mem::take(id));
+                        }
+                        true
                     }
-                    true
-                }
-                WorkspaceTabSlot::Other(_) => true,
+                    WorkspaceTabSlot::Other(_) => true,
+                });
             });
-            // The host can assign its own id. Wait for the response to identify which
-            // upsert belongs in the draft's slot before opening any newly listed agents.
-            if self
+            // Wait for the create response to identify which upsert belongs
+            // in a draft slot, even when its pane has lost focus.
+            if !self
                 .compose
                 .creating
                 .keys()
                 .any(|key| key.workspace_id == workspace.id)
             {
-                continue;
-            }
-            for agent in &workspace.agents {
-                if !agent.background && missing.remove(agent.id.as_str()) {
-                    tabs.push(WorkspaceTabSlot::Agent(agent.id.clone()));
+                let dest = if workspace.id == self.selected_workspace {
+                    layout.focused_pane_id
+                } else {
+                    layout.panes().next().unwrap().0.id
+                };
+                let pane = layout.pane_mut(dest).unwrap();
+                for agent in &workspace.agents {
+                    if !agent.background && missing.remove(agent.id.as_str()) {
+                        pane.slots.push(WorkspaceTabSlot::Agent(agent.id.clone()));
+                    }
                 }
+                pane.repair_selection();
             }
+            focus_changed |=
+                workspace.id == self.selected_workspace && old_focus != layout.focused_pane_id;
         }
-        self.layout.selections.retain(|id, tab| {
-            self.workspace_tabs
-                .get(id)
-                .is_some_and(|tabs| tabs.contains(tab))
-        });
+        if focus_changed {
+            self.pane_changed();
+        }
     }
 
     fn first_workspace_agent(&self, workspace_id: &str) -> String {
         self.workspace_tabs
             .get(workspace_id)
-            .and_then(|tabs| tabs.iter().find_map(WorkspaceTabSlot::listed_agent))
+            .and_then(|layout| {
+                layout
+                    .focused()
+                    .slots
+                    .iter()
+                    .find_map(WorkspaceTabSlot::listed_agent)
+            })
             .unwrap_or_default()
             .to_owned()
     }
@@ -2999,7 +3037,7 @@ impl State {
     pub fn selected_workspace_tabs(&self) -> &[WorkspaceTabSlot] {
         self.workspace_tabs
             .get(&self.selected_workspace)
-            .map(Vec::as_slice)
+            .map(|layout| layout.focused().slots.as_slice())
             .unwrap_or_default()
     }
 
@@ -3300,6 +3338,7 @@ impl State {
     }
 
     pub(crate) fn sync_composer_owner(&mut self) {
+        self.remember_workspace_tab();
         let selected = self.selected_composer_key();
         if self.composer_owner.as_ref() == selected.as_ref() {
             return;
@@ -3805,6 +3844,10 @@ pub(crate) fn select_workspace(state: &mut State, workspace_id: &str) {
     if state.workspaces.iter().any(|ws| ws.id == workspace_id) {
         state.selected_project = None;
         state.layout.explicit = true;
+        state
+            .workspace_tabs
+            .entry(workspace_id.to_owned())
+            .or_default();
         if workspace_id == state.selected_workspace {
             state.visit_workspace();
             return;
@@ -3814,8 +3857,6 @@ pub(crate) fn select_workspace(state: &mut State, workspace_id: &str) {
         state.compose.pending_selection = None;
         state.selected_workspace = workspace_id.to_owned();
         state.ensure_explorer_root();
-        state.selected_agent = state.first_workspace_agent(workspace_id);
-        state.active_tab = ActiveTab::Agent;
         state.restore_workspace_tab();
         state.visit_workspace();
         state.sync_composer_owner();
@@ -3837,11 +3878,23 @@ pub(crate) fn select_agent(state: &mut State, workspace_id: &str, agent_id: &str
         state.attention.request_focus();
         state.selected_project = None;
         state.compose.pending_selection = None;
-        // An explicit history selection can open a background agent.
-        let tabs = state
+        state.remember_workspace_tab();
+        let layout = state
             .workspace_tabs
             .entry(workspace_id.to_owned())
             .or_default();
+        let owner = layout
+            .panes()
+            .find(|(p, _)| p.slots.iter().any(|s| s.agent_id() == Some(agent_id)))
+            .map(|(p, _)| p.id)
+            .unwrap_or(layout.focused_pane_id);
+        if state.selected_workspace != workspace_id || owner != layout.focused_pane_id {
+            state.tab_actions = Default::default();
+            state.tab_drag = None;
+        }
+        layout.focused_pane_id = owner;
+        // An explicit history selection can open a background agent.
+        let tabs = &mut layout.focused_mut().slots;
         match tabs
             .iter_mut()
             .find(|slot| slot.agent_id() == Some(agent_id))
@@ -3850,10 +3903,6 @@ pub(crate) fn select_agent(state: &mut State, workspace_id: &str, agent_id: &str
             Some(pending) => *pending = WorkspaceTabSlot::Agent(agent_id.to_owned()),
             None => tabs.push(WorkspaceTabSlot::Agent(agent_id.to_owned())),
         }
-        if state.selected_workspace != workspace_id {
-            state.tab_actions = Default::default();
-        }
-        state.remember_workspace_tab();
         state.layout.explicit = true;
         state.selected_workspace = workspace_id.to_owned();
         state.ensure_explorer_root();
@@ -4547,13 +4596,19 @@ fn open_workspace_tab(state: &mut State, tab: WorkspaceTab) {
     if state.selected_workspace().is_none() {
         return;
     }
-    let tabs = state
+    let layout = state
         .workspace_tabs
         .entry(state.selected_workspace.clone())
         .or_default();
     let slot = WorkspaceTabSlot::Other(tab.clone());
-    if !tabs.contains(&slot) {
-        tabs.push(slot);
+    let owner = layout
+        .panes()
+        .find(|(p, _)| p.slots.contains(&slot))
+        .map(|(p, _)| p.id);
+    if let Some(id) = owner {
+        state.focus_pane(id);
+    } else {
+        layout.focused_mut().slots.push(slot);
     }
     state.compose.pending_selection = None;
     state.layout.dirty = true;
@@ -4677,9 +4732,10 @@ pub(crate) fn select_workspace_tab(state: &mut State, tab: &WorkspaceTab) {
 /// Closes one of the selected workspace's non-agent tabs; closing the active one returns to the
 /// tab before it, or to the agent tab.
 pub(crate) fn close_workspace_tab(state: &mut State, tab: &WorkspaceTab) {
-    let Some(tabs) = state.workspace_tabs.get_mut(&state.selected_workspace) else {
+    let Some(layout) = state.workspace_tabs.get_mut(&state.selected_workspace) else {
         return;
     };
+    let tabs = &mut layout.focused_mut().slots;
     let Some(index) = tabs
         .iter()
         .position(|open| matches!(open, WorkspaceTabSlot::Other(other) if other == tab))
@@ -4694,8 +4750,8 @@ pub(crate) fn close_workspace_tab(state: &mut State, tab: &WorkspaceTab) {
             _ => ActiveTab::Agent,
         };
     }
-    if tabs.is_empty() {
-        state.workspace_tabs.remove(&state.selected_workspace);
+    if tabs.is_empty() && layout.remove_pane(layout.focused_pane_id).is_some() {
+        state.pane_changed();
     }
     state.sync_composer_owner();
     if matches!(tab, WorkspaceTab::PluginPanel { .. }) {

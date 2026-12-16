@@ -200,7 +200,9 @@ fn commit_close(s: &mut State, mut tabs: Vec<Slot>) {
         if let Slot::Agent(id) = slot
             && tabs.contains(slot)
         {
-            s.pending_archives.insert(id.clone(), (ws.clone(), index));
+            let pane_id = s.workspace_tabs[&ws].focused_pane_id;
+            s.pending_archives
+                .insert(id.clone(), (ws.clone(), pane_id, index));
             if !s.live_mode {
                 s.finish_tab_archive(id, None);
             }

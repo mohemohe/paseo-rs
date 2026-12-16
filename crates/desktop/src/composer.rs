@@ -3788,17 +3788,26 @@ fn finish_creation(
                 && state.active_tab == ActiveTab::Other(tab.clone());
             select &= active;
             let draft = WorkspaceTabSlot::Other(tab);
-            if let Some(tabs) = state.workspace_tabs.get_mut(workspace_id)
-                && tabs.contains(&draft)
+            if let Some(layout) = state.workspace_tabs.get_mut(workspace_id)
+                && layout.panes().any(|(p, _)| p.slots.contains(&draft))
             {
-                if destination != workspace_id {
-                    tabs.retain(|slot| slot != &draft);
-                } else {
-                    // A retry after a lost response can already have a tab for this agent.
-                    tabs.retain(|slot| slot.agent_id() != Some(agent_id));
-                    if let Some(slot) = tabs.iter_mut().find(|slot| **slot == draft) {
-                        *slot = WorkspaceTabSlot::PendingAgent(agent_id.to_owned());
+                // A retry may already have opened the agent in a different pane.
+                let old_focus = layout.focused_pane_id;
+                layout.update_panes(|pane| {
+                    if destination != workspace_id {
+                        pane.slots.retain(|slot| slot != &draft);
+                    } else {
+                        pane.slots.retain(|slot| slot.agent_id() != Some(agent_id));
+                        if let Some(slot) = pane.slots.iter_mut().find(|slot| **slot == draft) {
+                            *slot = WorkspaceTabSlot::PendingAgent(agent_id.to_owned());
+                            if pane.selected.as_ref() == Some(&draft) {
+                                pane.selected = Some(slot.clone());
+                            }
+                        }
                     }
+                });
+                if old_focus != layout.focused_pane_id && workspace_id == state.selected_workspace {
+                    state.pane_changed();
                 }
             }
             if active {
@@ -3879,13 +3888,13 @@ fn recover_closed_draft(state: &mut State, key: &ComposerDraftKey, creation: &Cr
         .iter()
         .any(|workspace| workspace.id == key.workspace_id)
     {
-        let tabs = state
+        let layout = state
             .workspace_tabs
             .entry(key.workspace_id.clone())
             .or_default();
         let tab = WorkspaceTabSlot::Other(state.compose.draft_tab(key, id));
-        if !tabs.contains(&tab) {
-            tabs.push(tab);
+        if !layout.panes().any(|(p, _)| p.slots.contains(&tab)) {
+            layout.focused_mut().slots.push(tab);
         }
         true
     } else {

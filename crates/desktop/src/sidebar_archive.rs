@@ -12,7 +12,7 @@ use crate::bridge::{WorkspaceAction, WorkspaceActionEvent};
 use crate::icons;
 use crate::sidebar_actions::send_workspace_action;
 use crate::sidebar_model::DiffStat;
-use crate::state::{State, Workspace, WorkspaceKind, WorkspaceTabSlot, select_workspace};
+use crate::state::{State, Workspace, WorkspaceKind, WorkspaceLayout, select_workspace};
 use crate::theme::{Theme, metrics, type_scale};
 use crate::view::action_button;
 
@@ -112,7 +112,7 @@ impl Plan {
 #[derive(Debug)]
 struct Snapshot {
     workspace: Workspace,
-    tabs: Vec<WorkspaceTabSlot>,
+    tabs: WorkspaceLayout,
 }
 
 impl Snapshot {
