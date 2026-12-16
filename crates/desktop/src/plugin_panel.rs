@@ -118,6 +118,7 @@ pub(crate) enum PluginPanelCommand {
         message: String,
     },
     DirectoryChanged {
+        panel_workspaces: BTreeMap<String, String>,
         agents: Vec<PluginAgent>,
         workspace_ids: BTreeSet<String>,
     },
@@ -360,12 +361,6 @@ impl RuntimeEntry {
     }
 }
 
-fn agent_in_workspace(agents: &[PluginAgent], id: &str, workspace: &str) -> bool {
-    agents
-        .iter()
-        .any(|agent| agent.id == id && agent.workspace_id.as_deref() == Some(workspace))
-}
-
 struct SupervisorState {
     workspace_ids: Arc<Mutex<BTreeSet<String>>>,
     server_id: String,
@@ -384,6 +379,7 @@ struct SupervisorState {
     restart_pending: BTreeSet<String>,
     catalog_in_flight: bool,
     catalog_stale: bool,
+    panel_workspaces: BTreeMap<String, String>,
     agents: Vec<PluginAgent>,
     requested_rows: PluginRows,
     workspace_input: Option<PanelRenderInput>,
@@ -413,6 +409,7 @@ impl SupervisorState {
             restart_pending: BTreeSet::new(),
             catalog_in_flight: false,
             catalog_stale: false,
+            panel_workspaces: BTreeMap::new(),
             agents: Vec::new(),
             requested_rows: PluginRows::new(),
             workspace_input: None,
@@ -489,10 +486,11 @@ impl SupervisorState {
             }
             PluginPanelCommand::DirectoryChanged {
                 agents,
+                panel_workspaces,
                 workspace_ids,
             } => {
                 *lock(&self.workspace_ids) = workspace_ids;
-                self.replace_agents(agents);
+                self.replace_agents(agents, panel_workspaces);
             }
             PluginPanelCommand::WorkspaceChanged {
                 theme,
@@ -935,7 +933,7 @@ impl SupervisorState {
                 && target
                     .agent_id
                     .as_deref()
-                    .is_none_or(|id| agent_in_workspace(&self.agents, id, &input.workspace_id))
+                    .is_none_or(|id| self.panel_workspaces.get(id) == Some(&input.workspace_id))
         };
         entry.panels.retain(|key, _| targets.contains_key(key));
         entry.active_panel_instances.retain(|key, active| {
@@ -1122,6 +1120,8 @@ impl SupervisorState {
                     PluginUiEvent::Diagnostic { .. } => {
                         changed = true;
                     }
+                    PluginUiEvent::OpenScreenRequested { .. }
+                    | PluginUiEvent::OpenExternalUrlRequested { .. } => {}
                     PluginUiEvent::OpenPanelRequested {
                         panel_id,
                         workspace_id,
@@ -1205,18 +1205,23 @@ impl SupervisorState {
         }
     }
 
-    fn replace_agents(&mut self, agents: Vec<PluginAgent>) {
-        if self.agents == agents {
+    fn replace_agents(
+        &mut self,
+        agents: Vec<PluginAgent>,
+        panel_workspaces: BTreeMap<String, String>,
+    ) {
+        if self.agents == agents && self.panel_workspaces == panel_workspaces {
             return;
         }
         let availability_changed = self.workspace_input.as_ref().is_some_and(|input| {
             self.open_panels.iter().any(|(_, target, _)| {
                 target.agent_id.as_deref().is_some_and(|id| {
-                    agent_in_workspace(&self.agents, id, &input.workspace_id)
-                        != agent_in_workspace(&agents, id, &input.workspace_id)
+                    (self.panel_workspaces.get(id) == Some(&input.workspace_id))
+                        != (panel_workspaces.get(id) == Some(&input.workspace_id))
                 })
             })
         });
+        self.panel_workspaces = panel_workspaces;
         self.agents = agents.clone();
         for entry in self.entries.values() {
             if let Some(host) = &entry.host {
@@ -1834,19 +1839,11 @@ mod tests {
         );
         catalog.client_bundle_hash = Some(crate::plugin_bundle_cache::digest(&bundle.to_string()));
         catalog.client_bundle = Some(bundle.to_string());
-        let agents = |workspace: &str| {
-            vec![
-                PluginAgent {
-                    id: "a".into(),
-                    workspace_id: Some(workspace.into()),
-                },
-                PluginAgent {
-                    id: "b".into(),
-                    workspace_id: Some("ws".into()),
-                },
-            ]
+        // A background workspace is absent from plugin enumeration.
+        let membership = |workspace: &str| {
+            BTreeMap::from([("a".into(), workspace.to_owned()), ("b".into(), "ws".into())])
         };
-        state.replace_agents(agents("ws"));
+        state.replace_agents(vec![], membership("ws"));
         state.catalog_loaded(vec![catalog]);
         assert_eq!(state.entries[ID].error, None);
         state.drain_runtime_events();
@@ -1897,7 +1894,7 @@ mod tests {
                 .contains("b:1")
         );
 
-        state.replace_agents(agents("elsewhere"));
+        state.replace_agents(vec![], membership("elsewhere"));
         let entry = &state.entries[ID];
         assert!(!entry.active_panel_instances.contains_key(&key("a")));
         assert!(entry.panels[&key("a")].tree.is_none());
@@ -1905,7 +1902,7 @@ mod tests {
             entry.panels[&key("a")].error.as_deref(),
             Some("Plugin unavailable")
         );
-        state.replace_agents(agents("ws"));
+        state.replace_agents(vec![], membership("ws"));
         assert_ne!(tree(&state, "a").instance_id, a.instance_id);
         state.process_command(mount(&["b"]));
         assert!(!state.entries[ID].panels.contains_key(&key("a")));

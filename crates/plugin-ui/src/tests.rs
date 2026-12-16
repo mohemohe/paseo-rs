@@ -3323,14 +3323,189 @@ fn plugin_init_scaffold_client_registers_both_greeting_contributions() {
     let compiled = compile_directory(root, None).unwrap();
     let source =
         paseo_plugin_compiler::emit_client_bundle(compiled.client.as_ref().unwrap()).unwrap();
-    let runtime = start_catalog(&source, Arc::default()).unwrap();
-    let events = runtime.drain_events();
-    for api in ["addScreen", "addSidebarHeaderItem"] {
-        assert!(events.iter().any(|event| matches!(
-            event, PluginUiEvent::Console { message, .. } if message.starts_with(api)
-        )));
-    }
+    let host = Arc::new(FakeHost::default());
+    let runtime = start_catalog(&source, host.clone()).unwrap();
+    let contributions = runtime.contributions();
+    assert_eq!(
+        contributions.screens,
+        [crate::PluginScreen {
+            id: "greeting".into(),
+            title: Some("Greeting".into())
+        }]
+    );
+    assert_eq!(
+        contributions.sidebar_header_items,
+        [crate::PluginSidebarHeaderItem {
+            id: "greeting".into(),
+            title: "Greeting".into()
+        }]
+    );
+    let row = runtime
+        .render_sidebar_header_item("greeting", input())
+        .unwrap();
+    let NeutralNode::Element {
+        component: HostComponentKind::SidebarRow,
+        props,
+        events,
+        ..
+    } = &row.root
+    else {
+        panic!("{row:?}")
+    };
+    assert_eq!(props["label"], "Greeting");
+    assert_eq!(
+        props["icon"],
+        json!(PluginIcon::Named("MessageCircle".into()))
+    );
+    assert_eq!(props["active"], false);
+    runtime
+        .dispatch_ui_event(row.revision, events["onPress"])
+        .unwrap();
+    assert!(runtime.drain_events().iter().any(|e|matches!(e,PluginUiEvent::OpenScreenRequested{screen_id,params} if screen_id=="greeting" && params.is_empty())));
+    let mut active = input();
+    active.current_screen = Some(("greeting".into(), BTreeMap::new()));
+    let updated = runtime
+        .render_sidebar_header_item("greeting", active)
+        .unwrap();
+    assert_eq!(updated.instance_id, row.instance_id);
+    assert!(matches!(updated.root,NeutralNode::Element{props,..} if props["active"]==true));
+    let render = || {
+        runtime
+            .render_screen("greeting", BTreeMap::new(), input())
+            .unwrap()
+    };
+    let screen = render();
+    assert!(texts(&screen).contains(&"Ask the daemon for a greeting.".into()));
+    runtime
+        .dispatch_ui_event(
+            screen.revision,
+            labeled_press_handler(&screen, "Create greeting"),
+        )
+        .unwrap();
+    assert_eq!(
+        host.rpc_inputs(),
+        [("greeting.create".into(), Some(json!({"name":"Paseo"})))]
+    );
+    host.complete_rpc(Ok(json!({"message":"Hello, Paseo!"})));
+    let screen = render();
+    assert!(texts(&screen).contains(&"Hello, Paseo!".into()));
+    runtime
+        .dispatch_ui_event(
+            screen.revision,
+            labeled_press_handler(&screen, "Open the Paseo website"),
+        )
+        .unwrap();
+    assert!(runtime.drain_events().iter().any(
+        |e| matches!(e,PluginUiEvent::OpenExternalUrlRequested{url} if url=="https://paseo.sh")
+    ));
+    runtime.unmount_screen(screen.instance_id).unwrap();
+    runtime
+        .unmount_sidebar_header_item(row.instance_id)
+        .unwrap();
+    assert_ne!(render().instance_id, screen.instance_id);
     assert!(runtime.shutdown().unwrap().cleanup_invoked);
+}
+
+#[test]
+fn plugin_sidebar_multiple_rows_and_cleanup() {
+    let runtime=start_synthetic(r#"
+        import {createElement} from "react";
+        import {SidebarRow} from "@getpaseo/plugin/client/ui";
+        export default client=>{
+            const remove=client.addScreen({id:"shared", title:"Shared",Component(){return null}});
+            return client.addSidebarHeaderItem({id:"shared",title:"Default",Component({openScreen,openPopover,currentScreen}){
+                return [
+                    createElement(SidebarRow,{id:"one",label:currentScreen.params.label,onPress:()=>{
+                        openPopover();openPopover();window.open("HTTPS://paseo.sh");remove();
+                        try {openScreen({screenId:"shared"})} catch {return}
+                        throw Error("removed screen still available");
+                    }}),
+                    createElement(SidebarRow,{id:"two",trailing:createElement("Text",{},"ignored"),onPress:()=>{}})
+                ];
+            }});
+        }"#).unwrap();
+    let mut route = input();
+    route.current_screen = Some((
+        "shared".into(),
+        BTreeMap::from([("label".into(), "Custom".into())]),
+    ));
+    let tree = runtime.render_sidebar_header_item("shared", route).unwrap();
+    let rows: Vec<_> = nodes(&tree)
+        .into_iter()
+        .filter_map(|node| match node {
+            NeutralNode::Element {
+                component: HostComponentKind::SidebarRow,
+                props,
+                events,
+                ..
+            } => Some((props, events["onPress"])),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].0["label"], "Custom");
+    assert_eq!(rows[1].0["label"], "Default");
+    assert!(!rows[1].0.contains_key("trailing"));
+    runtime.dispatch_ui_event(tree.revision, rows[0].1).unwrap();
+    assert!(runtime.contributions().screens.is_empty());
+    assert_eq!(runtime.contributions().sidebar_header_items.len(), 1);
+    let events = runtime.drain_events();
+    assert_eq!(events.iter().filter(|e|matches!(e,PluginUiEvent::Console{message,..} if message.contains("openPopover"))).count(),1);
+    assert!(events.iter().any(
+        |e| matches!(e,PluginUiEvent::OpenExternalUrlRequested{url} if url=="HTTPS://paseo.sh")
+    ));
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn plugin_screen_params_navigation_and_titles() {
+    let runtime=start_synthetic(r#"
+        import { createElement, useState } from "react";
+        import { Linking, Platform } from "react-native";
+        export default client => client.addScreen({
+            id:"details",title: p=>{if(!p.name)throw Error(); return p.name;},
+            Component({params,openScreen}){
+                const [first]=useState(params.name);
+                for(const bad of [{screenId:"missing"},{screenId:"details",params:{n:3}},{screenId:"details",params:null},{screenId:"details",params:[]}]){
+                    try {openScreen(bad)} catch(e) {if(bad.screenId==="missing" && e.message!=="Plugin screen is unavailable: missing") throw e; continue;}
+                    throw Error("accepted invalid route");
+                }
+                Linking.openURL("file:///ignore");
+                openScreen({screenId:"details",params:{name:"new"}});
+                return createElement("Text",{},Platform.OS+":"+first+":"+params.name);
+            }
+        });"#).unwrap();
+    let params = |name: &str| BTreeMap::from([("name".into(), name.to_owned())]);
+    for (p, expected) in [
+        (params(" Hi "), "Hi"),
+        (params(" "), "details"),
+        (BTreeMap::new(), "details"),
+    ] {
+        assert_eq!(
+            runtime.resolve_screen_title("details", p).unwrap(),
+            expected
+        );
+    }
+    let first = runtime
+        .render_screen("details", params("a"), input())
+        .unwrap();
+    let second = runtime
+        .render_screen("details", params("b"), input())
+        .unwrap();
+    assert_eq!(first.instance_id, second.instance_id);
+    assert_eq!(texts(&second), ["macos:a:b"]);
+    let events = runtime.drain_events();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, PluginUiEvent::OpenExternalUrlRequested { .. }))
+    );
+    assert!(
+        events.iter().any(
+            |e| matches!(e,PluginUiEvent::OpenScreenRequested{params:p,..} if *p==params("new"))
+        )
+    );
+    runtime.shutdown().unwrap();
 }
 
 #[test]
@@ -3361,16 +3536,16 @@ fn screen_and_sidebar_registrations_validate_and_release_ids_independently() {
         }"#,
     )
     .unwrap();
-    let events = runtime.drain_events();
+    assert_eq!(runtime.contributions().screens.len(), 2);
+    assert_eq!(runtime.contributions().sidebar_header_items.len(), 1);
+    assert!(runtime.contributions().screens[1].title.is_none());
     assert_eq!(
-        events
-            .iter()
-            .filter(|event| matches!(event,
-                PluginUiEvent::Console { message, .. } if message.contains("not displayed yet")
-            ))
-            .count(),
-        2
+        runtime
+            .resolve_screen_title("other", BTreeMap::new())
+            .unwrap(),
+        "Title"
     );
+    assert!(runtime.drain_events().iter().any(|event|matches!(event,PluginUiEvent::ContributionsChanged{contributions} if contributions.screens.is_empty() && contributions.sidebar_header_items.is_empty())));
     assert!(runtime.shutdown().unwrap().cleanup_invoked);
 }
 

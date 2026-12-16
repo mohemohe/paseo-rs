@@ -603,7 +603,7 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
             }
             container
         }
-        HostComponentKind::View | HostComponentKind::Pressable => {
+        HostComponentKind::View | HostComponentKind::Pressable | HostComponentKind::SidebarRow => {
             let scroll = props.get("scrollEnabled") == Some(&Value::Bool(true));
             let horizontal_scroll = scroll && props.get("horizontal") == Some(&Value::Bool(true));
             let horizontal = horizontal_scroll
@@ -630,7 +630,7 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
     } else {
         element = match component {
             HostComponentKind::ProviderIcon => element.role("img"),
-            HostComponentKind::Pressable => element.role("button"),
+            HostComponentKind::Pressable | HostComponentKind::SidebarRow => element.role("button"),
             HostComponentKind::ExternalLink => element.role("link"),
             HostComponentKind::View
             | HostComponentKind::SettingsSection

@@ -45,17 +45,29 @@ pub struct PluginUiShutdownReport {
 pub(crate) enum RenderTarget {
     Timeline(String, Arc<TimelineRenderInput>),
     WorkspacePanel(String),
+    Screen {
+        screen_id: String,
+        params: BTreeMap<String, String>,
+    },
+    SidebarHeaderItem {
+        item_id: String,
+    },
     SettingsScreen(String),
 }
 
 pub(crate) enum WorkerCommand {
+    ResolveScreenTitle {
+        screen_id: String,
+        params: BTreeMap<String, String>,
+        respond: Sender<String>,
+    },
     RenderTimeline {
         input: Arc<TimelineRenderInput>,
         respond: Sender<Option<NeutralUiTree>>,
     },
     RenderPanel {
         target: RenderTarget,
-        input: PanelRenderInput,
+        input: Box<PanelRenderInput>,
         respond: Sender<Result<NeutralUiTree, PluginError>>,
     },
     DispatchUiEvent {
@@ -223,6 +235,59 @@ impl PluginUiRuntime {
         self.render_component(RenderTarget::SettingsScreen(screen_id.to_owned()), input)
     }
 
+    pub fn render_screen(
+        &self,
+        screen_id: &str,
+        params: BTreeMap<String, String>,
+        input: PanelRenderInput,
+    ) -> Result<NeutralUiTree, PluginError> {
+        self.render_component(
+            RenderTarget::Screen {
+                screen_id: screen_id.into(),
+                params,
+            },
+            input,
+        )
+    }
+
+    pub fn render_sidebar_header_item(
+        &self,
+        item_id: &str,
+        input: PanelRenderInput,
+    ) -> Result<NeutralUiTree, PluginError> {
+        self.render_component(
+            RenderTarget::SidebarHeaderItem {
+                item_id: item_id.into(),
+            },
+            input,
+        )
+    }
+
+    pub fn unmount_screen(&self, instance_id: u64) -> Result<(), PluginError> {
+        self.send_control(WorkerCommand::UnmountPanel(instance_id))
+    }
+
+    pub fn unmount_sidebar_header_item(&self, instance_id: u64) -> Result<(), PluginError> {
+        self.send_control(WorkerCommand::UnmountPanel(instance_id))
+    }
+
+    /// Falls back to the screen ID for missing, throwing or empty titles.
+    pub fn resolve_screen_title(
+        &self,
+        screen_id: &str,
+        params: BTreeMap<String, String>,
+    ) -> Result<String, PluginError> {
+        let (respond, response) = channel();
+        self.send_control(WorkerCommand::ResolveScreenTitle {
+            screen_id: screen_id.into(),
+            params,
+            respond,
+        })?;
+        response
+            .recv()
+            .map_err(|_| PluginError::transport("plugin runtime stopped during title resolution"))
+    }
+
     /// Missing renderers, schema failures and component errors use the host fallback.
     pub fn render_timeline_item(
         &self,
@@ -246,7 +311,7 @@ impl PluginUiRuntime {
         let (respond, response) = channel();
         self.send_control(WorkerCommand::RenderPanel {
             target,
-            input,
+            input: Box::new(input),
             respond,
         })?;
         response.recv().map_err(|_| {
@@ -420,6 +485,14 @@ fn worker_main(
 
     for command in commands {
         match command {
+            WorkerCommand::ResolveScreenTitle {
+                screen_id,
+                params,
+                respond,
+            } => {
+                let title = worker.screen_title(&screen_id, params).unwrap_or(screen_id);
+                let _ = respond.send(title);
+            }
             WorkerCommand::RenderTimeline { input, respond } => {
                 let key = format!("{}/{}", input.kind, input.version);
                 let panel = PanelRenderInput {
@@ -439,7 +512,7 @@ fn worker_main(
                 input,
                 respond,
             } => {
-                let _ = respond.send(worker.render_panel(&target, input));
+                let _ = respond.send(worker.render_panel(&target, *input));
             }
             WorkerCommand::DispatchUiEvent {
                 revision,
@@ -531,6 +604,9 @@ impl ClientWorker {
             PluginClientHostState::new(host, command_sender, shared, shallow_equal),
         )));
         context.insert_data(state.clone());
+        crate::host::install_window(&mut context).map_err(|error| {
+            PluginError::invalid_bundle(format!("failed to install window.open: {error}"))
+        })?;
         install_console(&mut context).map_err(|error| {
             PluginError::invalid_bundle(format!("failed to install plugin console: {error}"))
         })?;
@@ -569,6 +645,35 @@ impl ClientWorker {
         })
     }
 
+    fn screen_title(&mut self, id: &str, params: BTreeMap<String, String>) -> Option<String> {
+        let source = {
+            let state = self.state.0.borrow();
+            let screen = state.screens.values().find(|s| s.metadata.id == id)?;
+            if let Some(title) = &screen.metadata.title {
+                return Some(title.clone());
+            }
+            state
+                .registrations
+                .get(&screen.registration_id)?
+                .source
+                .clone()
+        };
+        let title = source
+            .get(js_string!("title"), &mut self.context)
+            .ok()?
+            .as_callable()?;
+        let params = JsValue::from_json(&serde_json::json!(params), &mut self.context).ok()?;
+        let result = title
+            .call(&JsValue::undefined(), &[params], &mut self.context)
+            .ok()?;
+        let text = result
+            .as_string()?
+            .to_std_string_escaped()
+            .trim()
+            .to_owned();
+        (!text.is_empty()).then_some(text)
+    }
+
     fn render_panel(
         &mut self,
         target: &RenderTarget,
@@ -591,6 +696,11 @@ impl ClientWorker {
         target: &RenderTarget,
         input: PanelRenderInput,
     ) -> Result<NeutralUiTree, PluginError> {
+        let mut input = input;
+        let surface = matches!(
+            target,
+            RenderTarget::Screen { .. } | RenderTarget::SidebarHeaderItem { .. }
+        );
         let (panel_id, registration_id, component, timeline, existing) = {
             let state = self.state.0.borrow();
             let (panel_id, registration_id, component, timeline) = match target {
@@ -625,6 +735,37 @@ impl ClientWorker {
                         None,
                     )
                 }
+                RenderTarget::Screen { screen_id, params } => {
+                    let screen = state
+                        .screens
+                        .values()
+                        .find(|s| s.metadata.id == *screen_id)
+                        .ok_or_else(|| PluginError::ContributionValidation {
+                            message: format!("unknown screen {screen_id:?}"),
+                        })?;
+                    input.current_screen = Some((screen_id.clone(), params.clone()));
+                    (
+                        screen_id.clone(),
+                        screen.registration_id,
+                        screen.component.clone(),
+                        None,
+                    )
+                }
+                RenderTarget::SidebarHeaderItem { item_id } => {
+                    let item = state
+                        .sidebar_header_items
+                        .values()
+                        .find(|s| s.metadata.id == *item_id)
+                        .ok_or_else(|| PluginError::ContributionValidation {
+                            message: format!("unknown sidebar header item {item_id:?}"),
+                        })?;
+                    (
+                        item_id.clone(),
+                        item.registration_id,
+                        item.component.clone(),
+                        None,
+                    )
+                }
                 RenderTarget::SettingsScreen(id) => {
                     let screen = state
                         .settings_screens
@@ -646,9 +787,10 @@ impl ClientWorker {
                 .values()
                 .find(|instance| {
                     instance.registration_id == registration_id
-                        && instance.input.workspace_id == input.workspace_id
-                        && instance.input.agent_id == input.agent_id
-                        && instance.input.location == input.location
+                        && (surface
+                            || (instance.input.workspace_id == input.workspace_id
+                                && instance.input.agent_id == input.agent_id
+                                && instance.input.location == input.location))
                         && timeline.as_ref().is_none_or(|(item, _)| {
                             instance.timeline.as_ref().is_some_and(|(old, _)| {
                                 old.item_id == item.item_id && old.agent_id == item.agent_id
@@ -737,7 +879,14 @@ impl ClientWorker {
             (component, revision_input, panel_id, hook_snapshot, timeline)
         };
 
-        let props = create_panel_props(&input, timeline, &mut self.context);
+        let kind = {
+            let state = self.state.0.borrow();
+            state
+                .registrations
+                .get(&state.instances[&instance_id].registration_id)
+                .map(|r| r.kind)
+        };
+        let props = create_panel_props(&input, timeline, kind, &mut self.context);
         let call_result = props.and_then(|props| {
             component.call(&JsValue::undefined(), &[props.into()], &mut self.context)
         });
@@ -1394,6 +1543,7 @@ fn cancel_pending_operations(state: &HostStateHandle, context: &mut Context) {
 fn create_panel_props(
     input: &PanelRenderInput,
     timeline: Option<(Arc<TimelineRenderInput>, JsObject)>,
+    kind: Option<crate::host::RegistrationKind>,
     context: &mut Context,
 ) -> Result<JsObject, JsError> {
     let colors = {
@@ -1512,6 +1662,41 @@ fn create_panel_props(
         navigation.build()
     });
 
+    use crate::host::RegistrationKind;
+    if let Some(RegistrationKind::Screen | RegistrationKind::SidebarHeaderItem) = kind {
+        let sidebar = kind == Some(RegistrationKind::SidebarHeaderItem);
+        let route = match &input.current_screen {
+            Some((id, params)) if sidebar => serde_json::json!({"screenId":id,"params":params}),
+            Some((_, params)) => serde_json::json!(params),
+            None => serde_json::Value::Null,
+        };
+        let route = JsValue::from_json(&route, context)?;
+        let mut props = ObjectInitializer::new(context);
+        props
+            .property(js_string!("host"), host, Attribute::all())
+            .property(js_string!("theme"), theme, Attribute::all())
+            .property(js_string!("layout"), layout, Attribute::all())
+            .function(
+                NativeFunction::from_copy_closure(open_screen),
+                js_string!("openScreen"),
+                1,
+            );
+        if sidebar {
+            props
+                .property(js_string!("currentScreen"), route, Attribute::all())
+                .function(
+                    NativeFunction::from_copy_closure(open_popover),
+                    js_string!("openPopover"),
+                    1,
+                );
+        } else {
+            props.property(js_string!("params"), route, Attribute::all());
+            if let Some(nav) = navigation {
+                props.property(js_string!("navigation"), nav, Attribute::all());
+            }
+        }
+        return Ok(props.build());
+    }
     let params = JsObject::with_object_proto(context.intrinsics());
     let agent_id = input.agent_id.as_deref().map(JsString::from);
     if let Some(id) = &agent_id {
@@ -1546,6 +1731,71 @@ fn create_panel_props(
         props.property(js_string!("navigation"), navigation, Attribute::all());
     }
     Ok(props.build())
+}
+
+fn open_popover(_: &JsValue, _: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
+    let handle = HostStateHandle::get(context)?;
+    let mut state = handle.0.borrow_mut();
+    if !state.warned_popover {
+        state.warned_popover = true;
+        emit_event(
+            &state.shared,
+            PluginUiEvent::Console {
+                stream: crate::ConsoleStream::Stderr,
+                message: "openPopover is unavailable on desktop".into(),
+            },
+        );
+    }
+    Ok(JsValue::undefined())
+}
+
+fn open_screen(_: &JsValue, args: &[JsValue], context: &mut Context) -> Result<JsValue, JsError> {
+    let invalid = || JsNativeError::error().with_message("openScreen takes { screenId, params? }");
+    let input = args
+        .first()
+        .and_then(JsValue::as_object)
+        .ok_or_else(invalid)?;
+    if !input.has_property(js_string!("screenId"), context)? {
+        return Err(invalid().into());
+    }
+    let id = input.get(js_string!("screenId"), context)?;
+    let screen_id = id.to_string(context)?.to_std_string_escaped();
+    let handle = HostStateHandle::get(context)?;
+    if !id.is_string()
+        || !handle
+            .0
+            .borrow()
+            .screens
+            .values()
+            .any(|s| s.metadata.id == screen_id)
+    {
+        return Err(JsNativeError::error()
+            .with_message(format!("Plugin screen is unavailable: {screen_id}"))
+            .into());
+    }
+    let mut params = BTreeMap::new();
+    let value = input.get(js_string!("params"), context)?;
+    if !value.is_undefined() {
+        let object = value
+            .as_object()
+            .filter(|o| !o.is_array() && !o.is_callable())
+            .ok_or_else(|| {
+                JsNativeError::error()
+                    .with_message("Plugin screen params must be an object of strings")
+            })?;
+        for (key, name) in crate::host::own_string_keys(&object, context)? {
+            let entry = object.get(key, context)?.as_string().ok_or_else(|| {
+                JsNativeError::error()
+                    .with_message(format!("Plugin screen param {name} must be a string"))
+            })?;
+            params.insert(name, entry.to_std_string_escaped());
+        }
+    }
+    emit_event(
+        &handle.0.borrow().shared,
+        PluginUiEvent::OpenScreenRequested { screen_id, params },
+    );
+    Ok(JsValue::undefined())
 }
 
 fn navigation_open_browser(

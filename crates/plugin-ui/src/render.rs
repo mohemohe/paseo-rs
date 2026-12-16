@@ -125,6 +125,7 @@ fn neutralize_element(
         "Text" | "ActivityIndicator" => HostComponentKind::Text,
         "Pressable" => HostComponentKind::Pressable,
         "Markdown" => HostComponentKind::Markdown,
+        "SidebarRow" => HostComponentKind::SidebarRow,
         "ExternalLink" => HostComponentKind::ExternalLink,
         "SettingsSection" => HostComponentKind::SettingsSection,
         "SettingsAction" => HostComponentKind::SettingsAction,
@@ -146,6 +147,35 @@ fn neutralize_element(
         .as_object()
         .unwrap_or_else(|| JsObject::with_object_proto(context.intrinsics()));
     let mut props = BTreeMap::new();
+    if component == HostComponentKind::SidebarRow {
+        let handle = HostStateHandle::get(context)?;
+        let title = {
+            let state = handle.0.borrow();
+            state
+                .instances
+                .get(&instance_id)
+                .and_then(|i| state.sidebar_header_items.get(&i.registration_id))
+                .map(|item| item.metadata.title.clone())
+                .ok_or_else(|| type_error("SidebarRow requires a sidebar item"))?
+        };
+        let label = props_object
+            .get(js_string!("label"), context)?
+            .as_string()
+            .map(|s| s.to_std_string_escaped())
+            .unwrap_or(title);
+        props.insert("label".into(), Value::String(label));
+        props.insert(
+            "active".into(),
+            Value::Bool(
+                props_object
+                    .get(js_string!("active"), context)?
+                    .to_boolean(),
+            ),
+        );
+        if let Some(icon) = crate::host::parse_icon(&props_object, context)? {
+            props.insert("icon".into(), serde_json::json!(icon));
+        }
+    }
     if component == HostComponentKind::ProviderIcon {
         let provider = props_object
             .get(js_string!("provider"), context)?
@@ -188,7 +218,10 @@ fn neutralize_element(
             if let Some(instance) = state.instances.get(&instance_id)
                 && !instance.input.host_id.is_empty()
             {
-                props.insert("hostId".into(), Value::String(instance.input.host_id.clone()));
+                props.insert(
+                    "hostId".into(),
+                    Value::String(instance.input.host_id.clone()),
+                );
             }
         }
         return Ok(NeutralNode::Element {
@@ -214,6 +247,10 @@ fn neutralize_element(
             PropertyKey::Index(index) => index.get().to_string(),
             PropertyKey::Symbol(_) => continue,
         };
+        if component == HostComponentKind::SidebarRow && !matches!(name.as_str(), "id" | "onPress")
+        {
+            continue;
+        }
         let value = props_object.get(key_name, context)?;
         match name.as_str() {
             "children" => children_values.push(value),
