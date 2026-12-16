@@ -271,6 +271,11 @@ impl ScheduleService {
             running: Default::default(),
         }
     }
+    pub(in crate::services) fn expiry_after(&self, seconds: u64) -> Result<String, String> {
+        let expiry = i128::from((self.clock)()) + i128::from(seconds) * 1000;
+        iso(expiry.try_into().map_err(|_| "Expiry out of range")?)
+    }
+
     async fn disk<T: Send + 'static>(
         &self,
         op: impl FnOnce(&Store) -> Result<T, String> + Send + 'static,
@@ -289,7 +294,7 @@ impl ScheduleService {
         self.disk(move |store| store.update(&id, |s| change(s, clock())))
             .await
     }
-    pub(super) async fn list(&self) -> Result<Vec<ScheduleSummary>, String> {
+    pub(in crate::services) async fn list(&self) -> Result<Vec<ScheduleSummary>, String> {
         self.disk(|store| Ok(store.list()?.into_iter().map(Into::into).collect()))
             .await
     }
@@ -308,24 +313,39 @@ impl ScheduleService {
         })
         .await
     }
-    pub(super) async fn inspect(&self, id: String) -> Result<StoredSchedule, String> {
+    pub(in crate::services) async fn inspect(&self, id: String) -> Result<StoredSchedule, String> {
         self.disk(move |store| store.get(&id)).await
     }
-    pub(super) async fn logs(&self, id: String) -> Result<Vec<ScheduleRun>, String> {
+    pub(in crate::services) async fn logs(&self, id: String) -> Result<Vec<ScheduleRun>, String> {
         let mut runs = self.inspect(id).await?.runs;
         runs.sort_by(|a, b| a.started_at.cmp(&b.started_at));
         Ok(runs)
     }
-    pub(super) async fn delete(&self, id: String) -> Result<String, String> {
+    pub(in crate::services) async fn delete(&self, id: String) -> Result<String, String> {
         self.disk(move |store| {
             store.delete(&id)?;
             Ok(id)
         })
         .await
     }
-    pub(super) async fn create(
+    pub(in crate::services) async fn create(
+        &self,
+        p: ScheduleCreateRequestPayload,
+    ) -> Result<ScheduleSummary, String> {
+        self.create_inner(p, false).await
+    }
+
+    pub(in crate::services) async fn create_or_replace(
+        &self,
+        p: ScheduleCreateRequestPayload,
+    ) -> Result<ScheduleSummary, String> {
+        self.create_inner(p, true).await
+    }
+
+    async fn create_inner(
         &self,
         mut p: ScheduleCreateRequestPayload,
+        replace_named: bool,
     ) -> Result<ScheduleSummary, String> {
         let now = (self.clock)();
         self.disk(move |store| {
@@ -346,29 +366,64 @@ impl ScheduleService {
                     ScheduleTarget::Agent { agent_id }
                 }
             };
-            Ok(store
-                .create(StoredSchedule {
-                    id: String::new(),
-                    name: p.name.and_then(trimmed).into(),
-                    prompt,
-                    cadence: p.cadence,
-                    target,
-                    status: Status::Active,
-                    created_at: stamp.clone(),
-                    updated_at: stamp,
-                    next_run_at: Nullable::value(cursor),
-                    last_run_at: Nullable::null(),
-                    paused_at: Nullable::null(),
-                    expires_at: p.expires_at.into(),
-                    max_runs: limit(p.max_runs)?,
-                    runs: vec![],
-                    extra: Default::default(),
-                })?
-                .into())
+            let record = StoredSchedule {
+                id: String::new(),
+                name: p.name.and_then(trimmed).into(),
+                prompt,
+                cadence: p.cadence,
+                target,
+                status: Status::Active,
+                created_at: stamp.clone(),
+                updated_at: stamp,
+                next_run_at: Nullable::value(cursor),
+                last_run_at: Nullable::null(),
+                paused_at: Nullable::null(),
+                expires_at: p.expires_at.into(),
+                max_runs: limit(p.max_runs)?,
+                runs: vec![],
+                extra: Default::default(),
+            };
+            if !replace_named {
+                return store.create(record).map(Into::into);
+            }
+            store
+                .create_or_replace(record, |current, mut replacement| {
+                    if let (Cadence::Cron { timezone: old, .. }, Cadence::Cron { timezone, .. }) =
+                        (&current.cadence, &mut replacement.cadence)
+                        && timezone.is_none()
+                        && old.is_some()
+                    {
+                        timezone.clone_from(old);
+                        if !immediate {
+                            replacement.next_run_at =
+                                Nullable::value(next(&replacement.cadence, now)?);
+                        }
+                    }
+                    if let (
+                        ScheduleTarget::NewAgent { config: old },
+                        ScheduleTarget::NewAgent { config },
+                    ) = (&current.target, &mut replacement.target)
+                    {
+                        config.archive_on_finish =
+                            config.archive_on_finish.or(old.archive_on_finish);
+                    }
+                    current.name = replacement.name;
+                    current.prompt = replacement.prompt;
+                    current.cadence = replacement.cadence;
+                    current.target = replacement.target;
+                    current.status = replacement.status;
+                    current.paused_at = replacement.paused_at;
+                    current.next_run_at = replacement.next_run_at;
+                    current.updated_at = replacement.updated_at;
+                    current.expires_at = replacement.expires_at;
+                    current.max_runs = replacement.max_runs;
+                    Ok(())
+                })
+                .map(Into::into)
         })
         .await
     }
-    pub(super) async fn pause(&self, id: String) -> Result<ScheduleSummary, String> {
+    pub(in crate::services) async fn pause(&self, id: String) -> Result<ScheduleSummary, String> {
         self.mutate(id, |s, now| {
             check_open(s)?;
             if s.status != Status::Paused {
@@ -382,7 +437,7 @@ impl ScheduleService {
         .await
         .map(Into::into)
     }
-    pub(super) async fn resume(&self, id: String) -> Result<ScheduleSummary, String> {
+    pub(in crate::services) async fn resume(&self, id: String) -> Result<ScheduleSummary, String> {
         self.mutate(id, |s, now| {
             check_open(s)?;
             let future = next(&s.cadence, now)?;
@@ -397,7 +452,7 @@ impl ScheduleService {
         .await
         .map(Into::into)
     }
-    pub(super) async fn update(
+    pub(in crate::services) async fn update(
         &self,
         p: ScheduleUpdateRequestPayload,
     ) -> Result<StoredSchedule, String> {
@@ -556,7 +611,7 @@ impl ScheduleService {
         }
         Ok(())
     }
-    pub(super) async fn run_once(&self, id: String) -> Result<StoredSchedule, String> {
+    pub(in crate::services) async fn run_once(&self, id: String) -> Result<StoredSchedule, String> {
         self.dispatch(&id, true).await?;
         self.inspect(id).await
     }

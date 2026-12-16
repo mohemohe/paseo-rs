@@ -7,6 +7,8 @@ mod fake_claude;
 mod isolated;
 #[path = "../../../desktop/tests/support/offline_integrations.rs"]
 mod offline_daemon;
+#[path = "../support/paseo_tools.rs"]
+mod paseo_tools;
 #[path = "../support/plugin_activity.rs"]
 mod plugin_activity;
 #[path = "../support/ports.rs"]
@@ -60,6 +62,12 @@ mod interop;
 mod network_tunnel;
 mod owned_delivery;
 mod palette;
+mod paseo_tools_agents;
+mod paseo_tools_core;
+mod paseo_tools_messaging;
+mod paseo_tools_providers;
+mod paseo_tools_schedules;
+mod paseo_tools_workspaces;
 mod paseo_worktree;
 mod plugin_catalog;
 mod plugin_management;

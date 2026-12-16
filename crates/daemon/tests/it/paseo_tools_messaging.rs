@@ -1,0 +1,688 @@
+use crate::paseo_tools::Fixture;
+use serde_json::{Value, json};
+use tokio::time::{Duration, sleep, timeout};
+
+async fn call(f: &mut Fixture, name: &str, args: Value) -> Value {
+    let result = f.call_tool(&f.id.clone(), name, args).await;
+    assert_eq!(result["isError"], false, "{name}: {result}");
+    result["structuredContent"].clone()
+}
+
+async fn fetch(f: &mut Fixture, id: &str) -> Value {
+    f.client
+        .request(
+            json!({"type":"fetch_agent_request","agentId":id}),
+            "fetch_agent_response",
+        )
+        .await["agent"]
+        .clone()
+}
+
+async fn timeline(f: &mut Fixture, id: &str) -> Vec<Value> {
+    let page = f.client.request(json!({
+        "type":"fetch_agent_timeline_request","agentId":id,"direction":"tail","projection":"projected"
+    }), "fetch_agent_timeline_response").await;
+    page["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["item"].clone())
+        .collect()
+}
+
+async fn wait_idle(f: &mut Fixture, id: &str) {
+    let result = f
+        .client
+        .request(
+            json!({
+                "type":"wait_for_finish_request","agentId":id,"timeoutMs":10000
+            }),
+            "wait_for_finish_response",
+        )
+        .await;
+    assert_eq!(result["status"], "idle", "{result}");
+}
+
+async fn reports(f: &mut Fixture, name: &str, count: usize) -> Vec<Value> {
+    let caller = f.id.clone();
+    timeout(Duration::from_secs(12), async {
+        loop {
+            let items: Vec<_> = timeline(f, &caller)
+                .await
+                .into_iter()
+                .filter(|item| item["name"] == name)
+                .collect();
+            if items.len() >= count {
+                assert_eq!(items.len(), count, "{items:?}");
+                return items;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("missing {name} reports"))
+}
+
+async fn scripted_target(f: &mut Fixture, script: &str) -> String {
+    let result = f.client.request(json!({
+        "type":"agent.create.request","config":{"provider":"claude","cwd":f.cwd.path(),"title":"Worker"},
+        "env":{"PASEO_FAKE_CLAUDE_SCRIPT":script,"PASEO_FAKE_CLAUDE_REPLY":"Worker response"}
+    }), "agent.create.response").await;
+    assert!(result["error"].is_null(), "{result}");
+    result["agent"]["id"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn create_child_and_report_first_turn() {
+    let mut f = Fixture::new(None).await;
+    let caller = f.id.clone();
+    let parent = fetch(&mut f, &caller).await;
+    f.client
+        .request(
+            json!({"type":"fetch_agents_request","subscribe":{}}),
+            "fetch_agents_response",
+        )
+        .await;
+    let result = call(&mut f, "create_agent", json!({
+        "title":" Review ","extra":true,"provider":"claude/sonnet","initialPrompt":"Check this 🌏",
+        "settings":{"modeId":"plan","thinkingOptionId":"high","systemPrompt":"Be concise.","features":{"fast_mode":false}},
+        "labels":{"team":"blue"}
+    })).await;
+    let id = result["agentId"].as_str().unwrap();
+    assert_eq!(result["type"], "claude");
+    assert_eq!(result["cwd"], parent["cwd"]);
+    assert!(parent["workspaceId"].is_string());
+    assert_eq!(result["workspaceId"], parent["workspaceId"]);
+    assert_eq!(result["currentModeId"], "plan");
+    assert!(
+        result["availableModes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == "plan")
+    );
+    assert!(matches!(
+        result["status"].as_str(),
+        Some("running" | "idle")
+    ));
+    assert!(result["guidance"].as_str().unwrap().contains("Do not poll"));
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let update = f.client.event("agent_update").await;
+            if update["agent"]["id"] == id {
+                assert_eq!(update["agent"]["labels"]["paseo.parent-agent-id"], caller);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("child upsert");
+    let child = fetch(&mut f, id).await;
+    assert_eq!(child["workspaceId"], parent["workspaceId"]);
+    assert_eq!(child["title"], "Review");
+    assert_eq!(child["labels"]["team"], "blue");
+    assert_eq!(child["labels"]["paseo.parent-agent-id"], caller);
+    assert_eq!(
+        child["labels"]["paseo.parent-server-id"],
+        f.info["serverId"]
+    );
+    assert_eq!(child["thinkingOptionId"], "high");
+    assert_eq!(child["options"]["fast_mode"], false);
+    assert!(
+        timeline(&mut f, id)
+            .await
+            .iter()
+            .any(|item| item["agentMessage"]["sender"]["id"] == caller
+                && item["agentMessage"]["text"] == "Check this 🌏")
+    );
+    let notices = reports(&mut f, "agent_finished", 1).await;
+    assert_eq!(
+        notices[0]["detail"]["text"],
+        format!(
+            "Agent {id} (Review) finished.\n\nServer: {}\n\n<agent-response>\nHello world\n</agent-response>",
+            f.info["serverId"].as_str().unwrap()
+        )
+    );
+    wait_idle(&mut f, &caller).await;
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn send_to_idle_agent_and_opt_out() {
+    let mut f = Fixture::new(None).await;
+    let caller = f.id.clone();
+    let id = scripted_target(&mut f, "stream").await;
+    let quiet = call(
+        &mut f,
+        "send_agent_prompt",
+        json!({"agentId":id,"prompt":"quiet","notifyOnFinish":false}),
+    )
+    .await;
+    assert_eq!(quiet["deliveryStatus"], "queued");
+    assert!(quiet.get("disposition").is_none());
+    assert!(!quiet["guidance"].as_str().unwrap().contains("get notified"));
+    wait_idle(&mut f, &id).await;
+    let sent = call(
+        &mut f,
+        "send_agent_prompt",
+        json!({"agentId":&id[..10],"prompt":"Please review","sessionMode":"plan"}),
+    )
+    .await;
+    assert_eq!(sent["success"], true);
+    assert_eq!(sent["deliveryStatus"], "queued");
+    assert_eq!(sent["status"], "idle");
+    assert!(sent.get("disposition").is_none());
+    assert_eq!(sent["activeTurnBehavior"], "steer");
+    assert!(sent["guidance"].as_str().unwrap().contains("Do not poll"));
+    wait_idle(&mut f, &id).await;
+    let items = timeline(&mut f, &id).await;
+    let call_id = format!(
+        "paseo-agent-message:{}",
+        sent["messageId"].as_str().unwrap()
+    );
+    let msg = items.iter().find(|item| item["callId"] == call_id).unwrap();
+    assert_eq!(msg["name"], "agent_message");
+    assert_eq!(msg["agentMessage"]["sender"]["id"], caller);
+    assert_eq!(msg["agentMessage"]["text"], "Please review");
+    assert_eq!(fetch(&mut f, &id).await["currentModeId"], "plan");
+    // The second turn's report is a barrier for the earlier opt-out, on
+    // the same recipient's FIFO queue.
+    let notices = reports(&mut f, "agent_finished", 1).await;
+    assert!(
+        notices[0]["detail"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("<agent-response>\nWorker response\n</agent-response>")
+    );
+    wait_idle(&mut f, &caller).await;
+    assert_eq!(
+        timeline(&mut f, &caller)
+            .await
+            .iter()
+            .filter(|i| i["name"] == "agent_finished")
+            .count(),
+        1
+    );
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn admission_receipt_survives_failed_resume() {
+    let mut f = Fixture::new(None).await;
+    let id = scripted_target(&mut f, "resume-startup-error").await;
+    call(
+        &mut f,
+        "send_agent_prompt",
+        json!({"agentId":id,"prompt":"seed"}),
+    )
+    .await;
+    reports(&mut f, "agent_finished", 1).await;
+    // The report runs a caller turn of its own. Consume its completion so
+    // call_tool cannot mistake it for the next MCP call's completion.
+    loop {
+        let stream = f.client.event("agent_stream").await;
+        if stream["agentId"] == f.id && stream["event"]["type"] == "turn_completed" {
+            break;
+        }
+    }
+    call(&mut f, "kill_agent", json!({"agentId":id})).await;
+    let sent = call(
+        &mut f,
+        "send_agent_prompt",
+        json!({"agentId":id,"prompt":"resume"}),
+    )
+    .await;
+    assert_eq!(sent["deliveryStatus"], "queued");
+    assert_eq!(sent["status"], "idle");
+    assert!(sent["messageId"].is_string());
+    assert!(sent.get("disposition").is_none());
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn queue_waits_and_interrupt_releases_the_batch() {
+    let mut f = Fixture::new(None).await;
+    let id = scripted_target(&mut f, "interrupt").await;
+    call(
+        &mut f,
+        "send_agent_prompt",
+        json!({"agentId":id,"prompt":"hold","notifyOnFinish":false}),
+    )
+    .await;
+    let queued = call(
+        &mut f,
+        "send_agent_prompt",
+        json!({"agentId":id,"prompt":"later","activeTurnBehavior":"queue"}),
+    )
+    .await;
+    assert_eq!(queued["deliveryStatus"], "queued");
+    assert_eq!(queued["activeTurnBehavior"], "queue");
+    assert!(
+        !timeline(&mut f, &id)
+            .await
+            .iter()
+            .any(|i| i["agentMessage"]["text"] == "later")
+    );
+    let replace = call(
+        &mut f,
+        "send_agent_prompt",
+        json!({"agentId":id,"prompt":"replace","activeTurnBehavior":"interrupt"}),
+    )
+    .await;
+    assert_eq!(replace["activeTurnBehavior"], "interrupt");
+    assert_eq!(replace["deliveryStatus"], "queued");
+    let caller = f.id.clone();
+    wait_idle(&mut f, &id).await;
+    let notices = reports(&mut f, "agent_finished", 1).await;
+    wait_idle(&mut f, &caller).await;
+    reports(&mut f, "agent_finished", 1).await;
+    assert!(notices.iter().all(|n| {
+        n["detail"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Worker response")
+    }));
+    let items = timeline(&mut f, &id).await;
+    let messages: Vec<_> = items
+        .iter()
+        .filter_map(|i| i["agentMessage"]["text"].as_str())
+        .collect();
+    assert_eq!(messages, ["hold", "later", "replace"]);
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn permission_report_includes_request() {
+    let mut f = Fixture::new(None).await;
+    let id = scripted_target(&mut f, "permission-allow").await;
+    call(
+        &mut f,
+        "send_agent_prompt",
+        json!({"agentId":id,"prompt":"ask"}),
+    )
+    .await;
+    let notices = reports(&mut f, "agent_needs_permission", 1).await;
+    let text = notices[0]["detail"]["text"].as_str().unwrap();
+    let body = text
+        .split_once("<permission-request>\n")
+        .unwrap()
+        .1
+        .split_once("\n</permission-request>")
+        .unwrap()
+        .0;
+    let permission: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(permission["agentId"], id);
+    let pending = &fetch(&mut f, &id).await["pendingPermissions"][0];
+    assert!(pending["id"].is_string());
+    assert_eq!(permission["requestId"], pending["id"]);
+    assert_eq!(permission["request"], *pending);
+    assert_eq!(permission["request"]["name"], "Bash");
+    f.client
+        .send_session(json!({
+            "type":"agent_permission_response","agentId":id,
+            "requestId":permission["requestId"],"response":{"behavior":"allow"}
+        }))
+        .await;
+    let finished = reports(&mut f, "agent_finished", 1).await;
+    assert!(
+        finished[0]["detail"]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("Agent {id} (Worker) finished."))
+    );
+    reports(&mut f, "agent_needs_permission", 1).await;
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn rejects_self_unsupported_provider_and_invalid_settings() {
+    let mut f = Fixture::new(None).await;
+    let caller = f.id.clone();
+    for (name, args, reason) in [
+        (
+            "create_agent",
+            json!({"title":"Test","provider":"claude/sonnet","initialPrompt":"x","relationship":"peer"}),
+            "Unsupported create_agent argument: relationship",
+        ),
+        (
+            "create_agent",
+            json!({"title":"Test","provider":"claude/sonnet","initialPrompt":"x","workspace":null}),
+            "Unsupported create_agent argument: workspace",
+        ),
+        (
+            "create_agent",
+            json!({"title":"Test","provider":"codex/gpt-5.4","initialPrompt":"x"}),
+            "Unsupported provider",
+        ),
+        (
+            "create_agent",
+            json!({"title":"Test","provider":"claude","initialPrompt":"x"}),
+            "provider/model",
+        ),
+        (
+            "create_agent",
+            json!({"title":"Test","provider":"claude/sonnet","initialPrompt":"x","labels":{"paseo.parent-agent-id":"fake"}}),
+            "reserved",
+        ),
+        (
+            "create_agent",
+            json!({"title":"Test","provider":"claude/sonnet","initialPrompt":"x","settings":{"features":{"unknown":true}}}),
+            "Unknown Claude provider option",
+        ),
+        (
+            "create_agent",
+            json!({"title":"Test","provider":"claude/claude-3-haiku","initialPrompt":"x","settings":{"features":{"ultracode":true}}}),
+            "settings.features.ultracode",
+        ),
+        (
+            "send_agent_prompt",
+            json!({"agentId":&caller[..10],"prompt":"x"}),
+            "itself",
+        ),
+        (
+            "send_agent_prompt",
+            json!({"agentId":caller,"prompt":"x","serverId":"elsewhere"}),
+            "Remote hosts",
+        ),
+    ] {
+        let result = f.call_tool(&caller, name, args).await;
+        assert_eq!(result["isError"], true, "{result}");
+        assert!(
+            result["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(reason),
+            "{result}"
+        );
+    }
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn canceled_turn_reports_an_error() {
+    let mut f = Fixture::new(None).await;
+    let id = scripted_target(&mut f, "interrupt").await;
+    call(
+        &mut f,
+        "send_agent_prompt",
+        json!({"agentId":id,"prompt":"hold"}),
+    )
+    .await;
+    assert_eq!(
+        call(&mut f, "cancel_agent", json!({"agentId":id})).await["success"],
+        true
+    );
+    let notices = reports(&mut f, "agent_errored", 1).await;
+    assert!(
+        notices[0]["detail"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("was canceled."),
+        "{notices:?}"
+    );
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn default_steer_reaches_the_running_session() {
+    let mut f = Fixture::new(None).await;
+    let record = f.home.path().join("steered");
+    let created = f
+        .client
+        .request(
+            json!({
+                "type":"agent.create.request","config":{"provider":"claude","cwd":f.cwd.path()},
+                "initialPrompt":"hold",
+                "env":{"PASEO_FAKE_CLAUDE_SCRIPT":"interrupt","PASEO_FAKE_CLAUDE_RECORD_DIR":record}
+            }),
+            "agent.create.response",
+        )
+        .await;
+    let id = created["agent"]["id"].as_str().unwrap();
+    let sent = call(
+        &mut f,
+        "send_agent_prompt",
+        json!({"agentId":id,"prompt":"Hi🌏","notifyOnFinish":false}),
+    )
+    .await;
+    assert_eq!(sent["deliveryStatus"], "queued");
+    assert_eq!(sent["status"], "running");
+    assert!(sent.get("disposition").is_none());
+    let frame = timeout(Duration::from_secs(5), async {
+        loop {
+            let input = std::fs::read_to_string(record.join("stdin.jsonl")).unwrap();
+            if let Some(prompt) = input
+                .lines()
+                .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+                .find(|p| p["priority"] == "next")
+            {
+                return prompt;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("steer on Claude stdin");
+    let text = frame["message"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("Hi🌏\n\n<paseo-message kind=\"agent-message\""),
+        "{text}"
+    );
+    assert!(text.contains(&format!("source-agent-id=\"{}\"", f.id)));
+    assert!(text.ends_with("length=\"4\"/>"));
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn explicit_workspace_uses_its_directory() {
+    let mut f = Fixture::new(None).await;
+    let other = tempfile::tempdir().unwrap();
+    let created = f
+        .client
+        .request(
+            json!({
+                "type":"agent.create.request","config":{"provider":"claude","cwd":other.path()}
+            }),
+            "agent.create.response",
+        )
+        .await;
+    let workspace = &created["agent"]["workspaceId"];
+    assert!(workspace.is_string());
+    let child = call(&mut f,"create_agent",json!({
+        "title":"Elsewhere","provider":"claude/sonnet","initialPrompt":"go","workspaceId":workspace,
+        "background":true,"notifyOnFinish":false
+    })).await;
+    assert_eq!(child["workspaceId"], *workspace);
+    assert_eq!(child["cwd"], json!(other.path()));
+    let id = child["agentId"].as_str().unwrap();
+    wait_idle(&mut f, id).await;
+    let snapshot = fetch(&mut f, id).await;
+    assert_eq!(snapshot["background"], true);
+    assert_eq!(snapshot["labels"]["paseo.parent-agent-id"], f.id);
+    f.shutdown().await;
+}
+
+#[cfg(unix)]
+async fn gated_worker(f: &mut Fixture) -> (String, std::path::PathBuf) {
+    let record = f.home.path().join("worker");
+    let created = f
+        .client
+        .request(
+            json!({
+                "type":"agent.create.request","config":{"provider":"claude","cwd":f.cwd.path()},
+                "env":{"PASEO_FAKE_CLAUDE_SCRIPT":"rewind","CLAUDE_CONFIG_DIR":f.home.path(),
+                       "PASEO_FAKE_CLAUDE_RECORD_DIR":record}
+            }),
+            "agent.create.response",
+        )
+        .await;
+    let id = created["agent"]["id"].as_str().unwrap();
+    // The fake opens its recording for each input. Hold the first reply until
+    // the next prompt has been submitted, without relying on a timing delay.
+    let log = record.join("stdin.jsonl");
+    std::fs::rename(&log, record.join("init.jsonl")).unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&log)
+            .status()
+            .unwrap()
+            .success()
+    );
+    (id.to_owned(), log)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn default_steer_reports_running_turn_once() {
+    let mut f = Fixture::new(None).await;
+    let (id, log) = gated_worker(&mut f).await;
+    let id = id.as_str();
+    call(
+        &mut f,
+        "send_agent_prompt",
+        json!({"agentId":id,"prompt":"first","notifyOnFinish":false}),
+    )
+    .await;
+    let sent = call(
+        &mut f,
+        "send_agent_prompt",
+        json!({"agentId":id,"prompt":"adjust","notifyOnFinish":true}),
+    )
+    .await;
+    assert_eq!(sent["activeTurnBehavior"], "steer");
+    assert_eq!(sent["status"], "running");
+    timeout(Duration::from_secs(5), async {
+        while !timeline(&mut f, id)
+            .await
+            .iter()
+            .any(|item| item["agentMessage"]["text"] == "adjust")
+        {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("steer submitted before releasing the running turn");
+    // The rewind fake emits separate results, original UUID first.
+    let _reader = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(log)
+        .unwrap();
+    wait_idle(&mut f, id).await;
+    let notices = reports(&mut f, "agent_finished", 1).await;
+    let body = notices[0]["detail"]["text"].as_str().unwrap();
+    assert!(
+        body.contains("<agent-response>\nprior turns: 0\n</agent-response>"),
+        "{body}"
+    );
+    let caller = f.id.clone();
+    wait_idle(&mut f, &caller).await;
+    reports(&mut f, "agent_finished", 1).await;
+    f.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reports_watched_reply_before_queued_client_turn() {
+    let mut f = Fixture::new(None).await;
+    let (id, log) = gated_worker(&mut f).await;
+    let id = id.as_str();
+    call(
+        &mut f,
+        "send_agent_prompt",
+        json!({"agentId":id,"prompt":"first"}),
+    )
+    .await;
+    let queued = f
+        .client
+        .request(
+            json!({
+                "type":"send_agent_message_request","agentId":id,"text":"second",
+                "messageId":"second","activeTurnBehavior":"queue"
+            }),
+            "send_agent_message_response",
+        )
+        .await;
+    assert_eq!(queued["accepted"], true, "{queued}");
+    let _reader = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(log)
+        .unwrap();
+    wait_idle(&mut f, id).await;
+    let items = timeline(&mut f, id).await;
+    assert!(
+        items.iter().any(|item| item["text"] == "prior turns: 1"),
+        "{items:?}"
+    );
+    let notices = reports(&mut f, "agent_finished", 1).await;
+    let body = notices[0]["detail"]["text"].as_str().unwrap();
+    assert!(
+        body.contains("<agent-response>\nprior turns: 0\n</agent-response>"),
+        "{body}"
+    );
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn archive_notifies_watching_caller() {
+    let mut f = Fixture::new(None).await;
+    let id = scripted_target(&mut f, "interrupt").await;
+    call(
+        &mut f,
+        "send_agent_prompt",
+        json!({"agentId":id,"prompt":"hold"}),
+    )
+    .await;
+    let archived = f
+        .client
+        .request(
+            json!({"type":"archive_agent_request","agentId":id}),
+            "agent_archived",
+        )
+        .await;
+    assert!(archived["archivedAt"].is_string());
+    let notices = reports(&mut f, "agent_closed", 1).await;
+    assert!(
+        notices[0]["detail"]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("Agent {id} (Worker) was closed."))
+    );
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn steer_observes_existing_permission() {
+    let mut f = Fixture::new(None).await;
+    let id = scripted_target(&mut f, "permission-allow").await;
+    call(
+        &mut f,
+        "send_agent_prompt",
+        json!({"agentId":id,"prompt":"ask","notifyOnFinish":false}),
+    )
+    .await;
+    let pending = f
+        .client
+        .request(
+            json!({"type":"wait_for_finish_request","agentId":id,"timeoutMs":10000}),
+            "wait_for_finish_response",
+        )
+        .await;
+    assert_eq!(pending["status"], "permission", "{pending}");
+    call(
+        &mut f,
+        "send_agent_prompt",
+        json!({"agentId":id,"prompt":"continue"}),
+    )
+    .await;
+    let notices = reports(&mut f, "agent_needs_permission", 1).await;
+    let request = fetch(&mut f, &id).await;
+    assert!(
+        notices[0]["detail"]["text"]
+            .as_str()
+            .unwrap()
+            .contains(request["pendingPermissions"][0]["id"].as_str().unwrap())
+    );
+    f.shutdown().await;
+}

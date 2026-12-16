@@ -1481,6 +1481,23 @@ async fn set_options(
         .await
 }
 
+impl AgentService {
+    pub(crate) async fn configure_for_tool(
+        &self,
+        id: &str,
+        config: AgentConfigApply,
+    ) -> Result<(), String> {
+        apply_agent_config(
+            self.inner.clone(),
+            id,
+            None,
+            ConfigBundle::from_apply(config),
+        )
+        .await
+        .map(|_| ())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

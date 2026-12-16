@@ -501,6 +501,33 @@ impl AgentService {
         }]
     }
 
+    pub(crate) async fn provider_entries(&self) -> Vec<ProviderSnapshotEntry> {
+        let provider = claude_provider(&self.inner).await;
+        vec![
+            CatalogTarget::resolve(None)
+                .entry(&self.inner, &iso8601_utc_now(), provider, false)
+                .await,
+        ]
+    }
+
+    pub(crate) async fn provider_catalog(
+        &self,
+        provider: &str,
+        cwd: Option<&str>,
+    ) -> Result<ProviderSnapshotEntry, String> {
+        CatalogTarget::resolve(cwd)
+            .list(&self.inner, provider, "models", &iso8601_utc_now())
+            .await
+    }
+
+    pub(crate) async fn draft_features(
+        &self,
+        draft: &ProviderDraftConfig,
+    ) -> Result<Vec<paseo_protocol::AgentFeature>, String> {
+        let (controls, options) = self.draft_controls(draft).await?;
+        Ok(config::features_from_controls(&controls, Some(&options)))
+    }
+
     async fn draft_controls(
         &self,
         draft: &ProviderDraftConfig,

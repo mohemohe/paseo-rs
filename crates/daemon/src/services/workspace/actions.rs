@@ -240,3 +240,71 @@ impl WorkspaceService {
         .await;
     }
 }
+
+impl WorkspaceService {
+    pub(in crate::services) async fn tool_list_workspaces(
+        &self,
+        request: paseo_protocol::FetchWorkspacesRequestPayload,
+    ) -> Result<
+        (
+            Vec<paseo_protocol::WorkspaceDescriptor>,
+            paseo_protocol::PageInfo,
+        ),
+        String,
+    > {
+        let inner = self.inner.clone();
+        tokio::task::spawn_blocking(move || super::list_workspaces_blocking(&inner, &request))
+            .await
+            .map_err(|e| e.to_string())?
+            .map(|page| (page.entries, page.page_info))
+            .map_err(|e| e.message)
+    }
+
+    pub(in crate::services) async fn tool_inspect_workspace(
+        &self,
+        id: &str,
+    ) -> Result<paseo_protocol::WorkspaceDescriptor, String> {
+        let mut row = self
+            .update_publisher()
+            .describe(id)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("Workspace not found: {id}"))?;
+        super::runtime::apply_cached_git(&self.inner.git, &mut row);
+        Ok(row)
+    }
+
+    pub(in crate::services) async fn tool_update_workspace(
+        &self,
+        id: &str,
+        title: paseo_protocol::OptionalNullable<String>,
+        metadata: Option<paseo_protocol::EntityMetadata>,
+    ) -> Result<paseo_protocol::WorkspaceDescriptor, String> {
+        let registry = self.inner.workspaces.clone();
+        let key = id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            registry.update_with(&key, |record| {
+                if record.archived_at.as_option().is_some() {
+                    return;
+                }
+                if !title.is_missing() {
+                    record.title = title.into_option();
+                }
+                if let Some(patch) = metadata {
+                    paseo_core::registry::apply_metadata_patch(
+                        &mut record.metadata,
+                        patch.into_iter().collect(),
+                    );
+                }
+                record.updated_at = iso8601_utc_now();
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?
+        .filter(|r| r.archived_at.as_option().is_none())
+        .ok_or_else(|| format!("Workspace not found: {id}"))?;
+        self.update_publisher().publish_upsert(id).await;
+        self.tool_inspect_workspace(id).await
+    }
+}

@@ -1,5 +1,5 @@
 use paseo_core::write_json_file_atomic;
-use paseo_protocol::{ScheduleCadence, ScheduleTarget, StoredSchedule};
+use paseo_protocol::{ScheduleCadence, ScheduleStatus, ScheduleTarget, StoredSchedule};
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -75,6 +75,14 @@ fn parse(bytes: &[u8]) -> Result<StoredSchedule, String> {
     let record = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     validate(&record)?;
     Ok(record)
+}
+
+fn target_identity(target: &ScheduleTarget) -> ScheduleTarget {
+    let mut identity = target.clone();
+    if let ScheduleTarget::NewAgent { config } = &mut identity {
+        config.archive_on_finish = None;
+    }
+    identity
 }
 
 impl Store {
@@ -180,6 +188,51 @@ impl Store {
             validate(&record)?;
             write_json_file_atomic(&path, &record).map_err(|e| e.to_string())?;
             return Ok(record);
+        }
+    }
+
+    pub(super) fn create_or_replace(
+        &self,
+        record: StoredSchedule,
+        refresh: impl FnOnce(&mut StoredSchedule, StoredSchedule) -> Result<(), String>,
+    ) -> Result<StoredSchedule, String> {
+        let Some(name) = record.name.0.as_deref() else {
+            return self.create(record);
+        };
+        let target = target_identity(&record.target);
+        let matches = |s: &StoredSchedule| {
+            s.status != ScheduleStatus::Completed
+                && s.name.0.as_deref().map(str::trim) == Some(name)
+                && target_identity(&s.target) == target
+        };
+        // Serialize named MCP creates across lookup and write. The colon keeps
+        // this lock distinct from every valid schedule id.
+        let lock = self.mutation_lock("mcp:upsert");
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let existing = self
+                .list()?
+                .into_iter()
+                .filter(&matches)
+                .min_by_key(|s| s.target != record.target);
+            let Some(existing) = existing else {
+                return self.create(record);
+            };
+            // A runner or RPC may have changed the record since the scan.
+            let lock = self.mutation_lock(&existing.id);
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let path = self.path(&existing.id)?;
+            if !path.try_exists().map_err(|e| e.to_string())? {
+                continue;
+            }
+            let mut current = self.get(&existing.id)?;
+            if !matches(&current) {
+                continue;
+            }
+            refresh(&mut current, record)?;
+            validate(&current)?;
+            write_json_file_atomic(&path, &current).map_err(|e| e.to_string())?;
+            return Ok(current);
         }
     }
 

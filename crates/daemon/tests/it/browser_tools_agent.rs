@@ -63,8 +63,8 @@ async fn run(enabled: bool) {
     let init: Value = serde_json::from_str(stdin.lines().next().unwrap()).unwrap();
     let request = &init["request"];
     assert_eq!(request["subtype"], "initialize");
+    assert_eq!(request["sdkMcpServers"], json!(["paseo"]));
     if enabled {
-        assert_eq!(request["sdkMcpServers"], json!(["paseo"]));
         let execute = loop {
             let msg = host.next().await;
             if msg["type"] == "browser.automation.execute.request" {
@@ -81,8 +81,6 @@ async fn run(enabled: bool) {
         host.send_session(json!({"type":"browser.automation.execute.response","payload":{
             "requestId":execute["requestId"],"ok":true,"result":{"command":"navigate","browserId":args["browserId"],"url":args["url"]}
         }})).await;
-    } else {
-        assert!(request.get("sdkMcpServers").is_none() && request.get("mcpServers").is_none());
     }
     let mut returned = false;
     loop {
@@ -95,21 +93,15 @@ async fn run(enabled: bool) {
         }
     }
     assert_eq!(returned, enabled);
+    let tools = crate::paseo_tools::recorded_tools(&record).expect("tools/list response");
     if enabled {
-        let frames = std::fs::read_to_string(record.join("stdin.jsonl")).unwrap();
-        let listed = frames.lines().any(|line| {
-            let frame: Value = serde_json::from_str(line).unwrap();
-            frame
-                .pointer("/response/response/mcp_response/result/tools")
-                .and_then(Value::as_array)
-                .is_some_and(|tools| {
-                    assert!(!tools.iter().any(|tool| tool["name"] == "browser_click"));
-                    tools.iter().any(|tool| {
-                        tool["name"] == "browser_navigate" && tool["inputSchema"].is_object()
-                    })
-                })
-        });
-        assert!(listed, "browser_navigate missing from tools/list");
+        assert!(!tools.iter().any(|tool| tool["name"] == "browser_click"));
+        assert!(
+            tools.iter().any(|tool| {
+                tool["name"] == "browser_navigate" && tool["inputSchema"].is_object()
+            }),
+            "browser_navigate missing from tools/list"
+        );
 
         // Fake Claude discovers once and keeps calling the same SDK server.
         for (tool, patch) in [
@@ -166,6 +158,12 @@ async fn run(enabled: bool) {
                 assert!(rpc["error"]["message"].as_str().unwrap().contains(tool));
             }
         }
+    } else {
+        assert!(
+            !tools
+                .iter()
+                .any(|tool| tool["name"].as_str().unwrap().starts_with("browser_"))
+        );
     }
     daemon.shutdown().await.unwrap();
 }

@@ -201,3 +201,149 @@ fn fit_entries(entries: &[String], budget: usize) -> String {
     }
     entries.join("\n")
 }
+
+impl AgentService {
+    pub(crate) async fn activity_for_tool(
+        &self,
+        id: &str,
+        limit: usize,
+    ) -> Result<(usize, String), String> {
+        let scope = TimelineScope::root(id);
+        with_agent_database(self.inner.paseo_home.clone(), move |database| {
+            let mut rows = history::fetch_page(
+                database,
+                &scope,
+                &TimelineFetchOptions {
+                    limit: Some(0),
+                    ..Default::default()
+                },
+            )?
+            .map(|page| page.rows)
+            .unwrap_or_default();
+            let count = rows.len();
+            let noun = if count == 1 { "activity" } else { "activities" };
+            let header = if limit > 0 && count > limit {
+                rows.drain(..count - limit);
+                format!("Showing {limit} of {count} {noun} (limited to {limit})")
+            } else {
+                format!("Showing all {count} {noun}")
+            };
+            let mut entries = Vec::new();
+            for row in rows {
+                append_activity(&mut entries, &row.row.item);
+            }
+            if entries.is_empty() {
+                entries.push("No activity to display.".into());
+            }
+            Ok((count, format!("{header}\n\n{}", entries.join("\n"))))
+        })
+        .await
+    }
+}
+
+fn append_activity(entries: &mut Vec<String>, item: &Value) {
+    let field = |key: &str| item[key].as_str().unwrap_or_default();
+    let text = trim_javascript_whitespace(field("text"));
+    match field("type") {
+        "user_message" => entries.push(format!("[User] {text}")),
+        "assistant_message" if !text.is_empty() => entries.push(text.to_owned()),
+        "reasoning" if !text.is_empty() => entries.push(format!("[Thought] {text}")),
+        "error" => entries.push(format!("[Error] {}", field("message"))),
+        "compaction" if item["status"] == "completed" => entries.push("[Compacted]".into()),
+        "provider_switch" => entries.push(format!(
+            "[Switched provider: {} -> {}]",
+            field("fromProvider"),
+            field("toProvider")
+        )),
+        "todo" => {
+            entries.push("[Tasks]".into());
+            for task in item["items"].as_array().into_iter().flatten() {
+                let check = if task["completed"] == true { "x" } else { " " };
+                entries.push(format!(
+                    "- [{check}] {}",
+                    task["text"].as_str().unwrap_or_default()
+                ));
+            }
+        }
+        "tool_call" => {
+            let index = entries.len();
+            tools::append(entries, item);
+            let name = field("name");
+            if item["agentMessage"].is_null()
+                && item["detail"]["type"] == "unknown"
+                && (!item["mcp"].is_null()
+                    || name.contains([':', '.', '/'])
+                    || name.contains("__")
+                    || name.eq_ignore_ascii_case("speak"))
+                && let Some(input) = item["detail"].get("input")
+                && let Some(line) = entries.get_mut(index)
+                && let Some(end) = line.find(']')
+            {
+                let json = input.to_string();
+                let prefix = utf16_prefix(&json, 400);
+                line.truncate(end + 1);
+                line.push(' ');
+                line.push_str(prefix);
+                if prefix.len() < json.len() {
+                    line.push_str("...");
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn activity_includes_failure_and_completed_compaction() {
+    use serde_json::json;
+    let mut entries = Vec::new();
+    for item in [
+        json!({"type":"error","message":"worker failed"}),
+        json!({"type":"todo","items":[{"completed":true,"text":"read"}]}),
+        json!({"type":"compaction","status":"started"}),
+        json!({"type":"compaction","status":"completed"}),
+    ] {
+        append_activity(&mut entries, &item);
+    }
+    assert_eq!(
+        entries,
+        [
+            "[Error] worker failed",
+            "[Tasks]",
+            "- [x] read",
+            "[Compacted]"
+        ]
+    );
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn activity_counts_folded_rows_before_limiting_display() {
+    let home = tempfile::tempdir().unwrap();
+    let inner = super::tests::test_inner(home.path(), super::default_agent_resumer());
+    for (turn, text) in [("one", "first"), ("two", "second"), ("two", " reply")] {
+        super::persist_timeline_event(
+            inner.clone(),
+            "worker",
+            "claude",
+            &paseo_protocol::AgentTimelineItem::AssistantMessage {
+                text: text.into(),
+                message_id: Some(turn.into()),
+            },
+            Some(turn),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    let (count, content) = AgentService { inner }
+        .activity_for_tool("worker", 1)
+        .await
+        .unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(
+        content,
+        "Showing 1 of 2 activities (limited to 1)\n\nsecond reply"
+    );
+}
