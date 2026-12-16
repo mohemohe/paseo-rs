@@ -256,7 +256,8 @@ async fn status(global: &GlobalOptions) -> Result<(), CliError> {
         }
         DaemonTarget::Endpoint { host } => {
             let connection = resolve_connection_target(&target)?;
-            let mut data = json!({"host":host,"running":true,"status":"reachable"});
+            let mut data =
+                json!({"host":crate::home::display_host(host),"running":true,"status":"reachable"});
             probe(&connection.listen, &connection.client_home, &mut data).await?;
             data
         }

@@ -35,16 +35,34 @@ impl fmt::Display for TargetError {
 
 impl std::error::Error for TargetError {}
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub enum DaemonTarget {
     Instance { home: PathBuf },
     Endpoint { host: String },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct DaemonConnectionTarget {
     pub listen: String,
     pub client_home: PathBuf,
+}
+
+// Both host and listen may still carry a password query for DaemonClient::connect.
+impl fmt::Debug for DaemonTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Instance { home } => f.debug_struct("Instance").field("home", home).finish(),
+            Self::Endpoint { .. } => f.debug_struct("Endpoint").finish_non_exhaustive(),
+        }
+    }
+}
+
+impl fmt::Debug for DaemonConnectionTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DaemonConnectionTarget")
+            .field("client_home", &self.client_home)
+            .finish_non_exhaustive()
+    }
 }
 
 pub fn select_daemon_target(
@@ -148,29 +166,17 @@ pub fn normalize_host_target(raw: &str) -> Result<String, TargetError> {
             "--host requires a non-empty value.",
         ));
     }
-    if trimmed.starts_with("wss://") {
-        return Err(TargetError::new(
-            "TARGET_INVALID",
-            "TLS daemon endpoints are not supported by the paseo-rs MVP client",
-        ));
-    }
-    let without_scheme = trimmed
-        .strip_prefix("tcp://")
-        .or_else(|| trimmed.strip_prefix("ws://"))
-        .unwrap_or(trimmed);
-    if without_scheme
-        .chars()
-        .any(|character| matches!(character, '/' | '?' | '#' | '@'))
+    let endpoint = parse_daemon_endpoint(trimmed)?;
+    // Preserve the original host:port API for simple TCP endpoints. Keep the
+    // full target whenever shortening it would discard connection options.
+    if let DaemonTransport::Tcp { authority, path } = endpoint.transport
+        && endpoint.password.is_none()
+        && path == "/ws"
+        && parse_authority(&authority)?.1.is_some()
     {
-        return Err(TargetError::new("TARGET_INVALID", "Invalid daemon target"));
+        return Ok(authority);
     }
-    if !without_scheme.is_empty() && without_scheme.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Ok(format!("127.0.0.1:{without_scheme}"));
-    }
-    if without_scheme.contains(':') {
-        return Ok(without_scheme.to_owned());
-    }
-    Err(TargetError::new("TARGET_INVALID", "Invalid daemon target"))
+    Ok(trimmed.to_owned())
 }
 
 pub fn daemon_not_running(home: &Path) -> TargetError {
@@ -255,7 +261,7 @@ pub fn resolve_connection_target_with_env(
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum DaemonTransport {
     /// Plain WebSocket authority and request path (including any remaining query).
     Tcp { authority: String, path: String },
@@ -277,16 +283,21 @@ pub struct DaemonEndpoint {
     pub local: bool,
 }
 
-impl fmt::Debug for DaemonEndpoint {
+impl fmt::Debug for DaemonTransport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Other query parameters and SSH usernames may also contain secrets.
-        let kind = match self.transport {
-            DaemonTransport::Tcp { .. } => "Tcp",
-            DaemonTransport::Unix { .. } => "Unix",
-            DaemonTransport::Ssh { .. } => "Ssh",
-        };
+        f.write_str(match self {
+            Self::Tcp { .. } => "Tcp",
+            Self::Unix { .. } => "Unix",
+            Self::Ssh { .. } => "Ssh",
+        })
+    }
+}
+
+impl fmt::Debug for DaemonEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DaemonEndpoint")
-            .field("transport", &kind)
+            .field("transport", &self.transport)
             .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
             .field("local", &self.local)
             .finish()
@@ -372,10 +383,6 @@ fn parse_authority(raw: &str) -> Result<(String, Option<u16>), TargetError> {
 }
 
 /// Parse a direct daemon target without resolving DNS or opening a connection.
-#[allow(
-    dead_code,
-    reason = "Awaiting client transport wiring and crate re-export"
-)]
 pub fn parse_daemon_endpoint(input: &str) -> Result<DaemonEndpoint, TargetError> {
     parse_endpoint_with_home(input, user_home)
 }
@@ -413,9 +420,7 @@ fn parse_endpoint_with_home(
     }
     let (address, query) = rest.split_once('?').unwrap_or((rest, ""));
     let (authority, path) = address.split_at(address.find('/').unwrap_or(address.len()));
-    if (scheme.is_empty() && (rest.contains('?') || !path.is_empty()))
-        || (scheme != "ws" && !matches!(path, "" | "/"))
-    {
+    if (scheme.is_empty() && !path.is_empty()) || (scheme != "ws" && !matches!(path, "" | "/")) {
         return Err(invalid_endpoint());
     }
 
@@ -429,7 +434,7 @@ fn parse_endpoint_with_home(
             "daemonPort" if scheme == "ssh" && daemon_port.is_none() => {
                 daemon_port = Some(port_number(&decode_component(value, true)?)?)
             }
-            _ if scheme == "ssh" => return Err(invalid_endpoint()),
+            _ if matches!(scheme, "ssh" | "") => return Err(invalid_endpoint()),
             "password" => {}
             "ssl" if scheme == "tcp" && decode_component(value, true)? == "true" => {
                 return Err(unsupported_tls());
@@ -504,10 +509,6 @@ fn parse_endpoint_with_home(
 }
 
 /// Arguments following the ssh executable for a parsed SSH target.
-#[allow(
-    dead_code,
-    reason = "Awaiting client transport wiring and crate re-export"
-)]
 pub fn ssh_tunnel_args(
     user: Option<&str>,
     host: &str,
@@ -553,10 +554,6 @@ fn listener_key(authority: &str) -> Option<(String, u16)> {
 }
 
 /// Compare with the daemon's published paseo.pid listen value.
-#[allow(
-    dead_code,
-    reason = "Awaiting client transport wiring and crate re-export"
-)]
 pub fn endpoint_matches_published_listen(
     endpoint: &DaemonEndpoint,
     published_listen: &str,
@@ -582,6 +579,35 @@ pub fn endpoint_matches_published_listen(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_endpoints_preserve_connection_options_without_logging_secrets() {
+        let home = tempfile::tempdir().unwrap();
+        for raw in [
+            "host:42?password=secret",
+            "tcp://host:42?password=secret",
+            "ws://host/custom?password=secret",
+            "ws://host",
+            "ssh://user@host?daemonPort=42&password=secret",
+            "unix://relative",
+        ] {
+            let target = select_daemon_target(None, None, false, |key| {
+                (key == "PASEO_HOST").then(|| raw.to_owned())
+            })
+            .unwrap();
+            let resolved = resolve_connection_target_with_env(&target, |key| {
+                (key == "PASEO_HOME").then(|| home.path().to_str().unwrap().to_owned())
+            })
+            .unwrap();
+            assert_eq!(
+                parse_daemon_endpoint(&resolved.listen),
+                parse_daemon_endpoint(raw)
+            );
+            assert!(!format!("{target:?} {resolved:?}").contains("secret"));
+        }
+        assert_eq!(normalize_host_target("ws://host:42").unwrap(), "host:42");
+        assert_eq!(normalize_host_target("42").unwrap(), "127.0.0.1:42");
+    }
 
     #[test]
     fn tcp_and_ws_forms() {

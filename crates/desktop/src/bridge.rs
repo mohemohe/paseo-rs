@@ -1600,6 +1600,9 @@ fn desktop_identity() -> ClientIdentity {
         env!("CARGO_PKG_VERSION"),
         "desktop-client-id",
     );
+    identity.password = std::env::var("PASEO_PASSWORD")
+        .ok()
+        .filter(|value| !value.is_empty());
     identity.timeline_rewind_operations = true;
     identity
 }
@@ -3766,11 +3769,13 @@ async fn establish_session(
     waker: &BridgeWaker,
 ) -> Result<Box<ConnectedSession>, ConnectFailure> {
     let endpoint = resolve_endpoint(options, daemon).await?;
+    // Keep query credentials out of connection events and server identity.
+    let display_endpoint = endpoint.split('?').next().unwrap_or_default().to_owned();
     let _ = emit(
         events,
         waker,
         BridgeEvent::ConnectionChanged(ConnectionStatus::Connecting {
-            endpoint: endpoint.clone(),
+            endpoint: display_endpoint.clone(),
         }),
     );
 
@@ -3798,11 +3803,11 @@ async fn establish_session(
 
     Ok(Box::new(ConnectedSession {
         composer_connector: ComposerConnector {
-            endpoint: endpoint.clone(),
+            endpoint,
             home: options.home.clone(),
             timeout: options.connect_timeout,
         },
-        endpoint,
+        endpoint: display_endpoint,
         home: options.home.clone(),
         usage_reports: options.usage_reports,
         events_client,

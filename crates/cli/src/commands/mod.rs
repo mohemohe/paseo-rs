@@ -36,8 +36,8 @@ pub fn root_command() -> Command {
         .arg(
             Arg::new("host")
                 .long("host")
-                .value_name("host:port")
-                .help("Connect directly to a daemon endpoint")
+                .value_name("endpoint")
+                .help("Connect to host:port, tcp://, ws://, a Unix socket path (or unix://), or ssh://")
                 .global(true)
                 .num_args(1)
                 .action(ArgAction::Set),

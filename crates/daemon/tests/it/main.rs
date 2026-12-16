@@ -30,6 +30,7 @@ mod agent_turns;
 mod branch_queries;
 mod checkout_actions;
 mod checkout_watch;
+mod client_transport;
 mod commit_message;
 mod daemon_config_rpc;
 mod daemon_ops;
