@@ -45,8 +45,15 @@ pub fn integrations_for(home: &std::path::Path) -> DaemonIntegrations {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
         Err(error) => panic!("reading {}: {error}", path.display()),
     };
-    config["agents"]["providers"]["claude"]["env"]["CLAUDE_CONFIG_DIR"] =
-        serde_json::json!(home.join("claude"));
+    // Fixtures may keep provider files directly in the temporary daemon home.
+    let dir = &mut config["agents"]["providers"]["claude"]["env"]["CLAUDE_CONFIG_DIR"];
+    let isolated = dir.as_str().is_some_and(|value| {
+        let path = std::path::Path::new(value);
+        path.starts_with(home) && !path.components().any(|c| c == std::path::Component::ParentDir)
+    });
+    if !isolated {
+        *dir = serde_json::json!(home.join("claude"));
+    }
     std::fs::create_dir_all(home).unwrap();
     std::fs::write(path, config.to_string()).unwrap();
     integrations()
