@@ -1,4 +1,4 @@
-use super::{SessionContext, WorkspaceService};
+use super::{AgentService, SessionContext, WorkspaceService};
 use super::{
     WorkspaceInheritance, WorkspaceServiceInner, broadcast_created,
     derive_project_key_for_checkout, iso8601_to_unix_ms, project_descriptor,
@@ -20,9 +20,9 @@ use paseo_protocol::{
     GithubSearchResult, OpenProjectRequestPayload, OpenProjectResponsePayload, OptionalNullable,
     ProjectAddRequestPayload, ProjectAddResponsePayload, ProjectCreateDirectoryRequestPayload,
     ProjectCreateDirectoryResponsePayload, ProjectGithubCloneRequestPayload,
-    ProjectGithubCloneResponsePayload, ProjectSuggestion, ProjectSuggestionsRequestPayload,
-    ProjectSuggestionsResponsePayload, SessionOutboundMessage, WireBool,
-    WorkspaceGithubSearchRepositoriesRequestPayload,
+    ProjectGithubCloneResponsePayload, ProjectProviderError, ProjectSuggestion,
+    ProjectSuggestionsRequestPayload, ProjectSuggestionsResponsePayload, SessionOutboundMessage,
+    WireBool, WorkspaceGithubSearchRepositoriesRequestPayload,
     WorkspaceGithubSearchRepositoriesResponsePayload,
 };
 use std::{
@@ -241,10 +241,37 @@ impl WorkspaceService {
             },
             None => unix_time_ms() - 30 * 86400000,
         };
+        let mut provider_errors = Vec::new();
+        let mut history = Vec::new();
+        if let Some(agents) = &self.agents
+            && request
+                .providers
+                .as_ref()
+                .is_none_or(|ids| ids.iter().any(|id| id == "claude"))
+        {
+            let scan = tokio::time::timeout(
+                Duration::from_secs(45),
+                agents.claude_history(SESSION_LIMIT),
+            )
+            .await;
+            match scan.unwrap_or_else(|_| {
+                Err(
+                    "Timed out listing importable sessions for provider 'claude' after 45000ms"
+                        .into(),
+                )
+            }) {
+                Ok(entries) => history = entries,
+                Err(message) => provider_errors.push(ProjectProviderError {
+                    provider: "claude".into(),
+                    message,
+                }),
+            }
+        }
         let inner = self.inner.clone();
         let result = spawn_blocking(move || {
             suggestions(
                 &inner,
+                history,
                 request.providers,
                 since,
                 request.limit.unwrap_or(20) as usize,
@@ -259,7 +286,7 @@ impl WorkspaceService {
                     payload: Box::new(ProjectSuggestionsResponsePayload {
                         request_id: request.request_id,
                         suggestions,
-                        provider_errors: vec![],
+                        provider_errors,
                     }),
                 })
                 .await
@@ -397,8 +424,18 @@ fn create_directory(parent: &str, name: &str) -> Result<String, DirectoryFailure
     Ok(path)
 }
 
+const SESSION_LIMIT: usize = 500;
+
+struct SuggestionSession {
+    time: i64,
+    provider: String,
+    cwd: String,
+    metadata: bool,
+}
+
 fn suggestions(
     inner: &WorkspaceServiceInner,
+    history: Vec<(paseo_agent::PersistedSession, i64)>,
     providers: Option<Vec<String>>,
     since: i64,
     limit: usize,
@@ -410,35 +447,68 @@ fn suggestions(
         .map(|p| normalize_path_for_identity(&p.root_path))
         .collect();
     excluded.insert(normalize_path_for_identity(&expand_tilde("~")));
-    let mut sessions: Vec<_> = inner
-        .agents
-        .list_all()?
-        .into_iter()
-        .filter_map(|agent| {
-            let time = iso8601_to_unix_ms(
-                agent
-                    .last_activity_at
-                    .as_deref()
-                    .unwrap_or(&agent.updated_at),
-            )?;
-            (time >= since
-                && providers
-                    .as_ref()
-                    .is_none_or(|p| p.contains(&agent.provider)))
-            .then_some((time, agent))
-        })
-        .collect();
-    sessions.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
-    let mut counts = HashMap::new();
-    let mut roots = HashMap::new();
-    let mut groups = HashMap::new();
-    for (time, agent) in sessions {
-        let count = counts.entry(agent.provider.clone()).or_insert(0);
-        *count += 1;
-        if *count > 500 {
+    let mut sessions = Vec::new();
+    let mut by_id = HashMap::new();
+    for (session, time) in history {
+        let metadata = session
+            .first_prompt_preview
+            .as_deref()
+            .is_some_and(|prompt| {
+                let prompt = prompt.trim_start();
+                prompt.starts_with(AgentService::METADATA_PROMPT)
+                    || prompt
+                        .starts_with("Generate a title and a git branch name for a coding agent")
+            });
+        // History arrives newest first. Keep its prompt classification even for imported agents.
+        by_id
+            .entry(("claude".to_owned(), session.session_id))
+            .or_insert_with(|| SuggestionSession {
+                time,
+                provider: "claude".into(),
+                cwd: session.cwd,
+                metadata,
+            });
+    }
+    for agent in inner.agents.list_all()? {
+        if providers
+            .as_ref()
+            .is_some_and(|ids| !ids.contains(&agent.provider))
+        {
             continue;
         }
-        let cwd = resolve_directory_path(&agent.cwd);
+        let Some(time) = iso8601_to_unix_ms(
+            agent
+                .last_activity_at
+                .as_deref()
+                .unwrap_or(&agent.updated_at),
+        ) else {
+            continue;
+        };
+        let session = SuggestionSession {
+            time,
+            provider: agent.provider,
+            cwd: agent.cwd,
+            metadata: false,
+        };
+        if let Some(handle) = agent.persistence.as_option() {
+            by_id
+                .entry((handle.provider.clone(), handle.session_id.clone()))
+                .and_modify(|existing| existing.time = existing.time.max(time))
+                .or_insert(session);
+        } else {
+            sessions.push(session);
+        }
+    }
+    sessions.extend(by_id.into_values());
+    sessions.sort_by_key(|session| std::cmp::Reverse(session.time));
+    let mut roots = HashMap::new();
+    let mut groups = HashMap::new();
+    for session in sessions.into_iter().take(SESSION_LIMIT) {
+        let time = session.time;
+        if time < since || session.metadata || session.cwd.trim().is_empty() {
+            continue;
+        }
+        let cwd = resolve_directory_path(&session.cwd);
         let Some(root) = roots.entry(cwd.clone()).or_insert_with(|| {
             if !Path::new(&cwd).is_dir() {
                 return None;
@@ -465,8 +535,8 @@ fn suggestions(
             last_activity_at: iso8601_utc_from_unix_ms(time),
         });
         group.session_count += 1;
-        if !group.provider_ids.contains(&agent.provider) {
-            group.provider_ids.push(agent.provider);
+        if !group.provider_ids.contains(&session.provider) {
+            group.provider_ids.push(session.provider);
             group.provider_ids.sort();
         }
     }

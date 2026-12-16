@@ -1,4 +1,4 @@
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{fs, path::Path, sync::Arc, time::Duration};
 
 use futures_util::{SinkExt, StreamExt};
 use paseo_daemon::integrations::OfflineCommitMessageGenerator;
@@ -275,10 +275,98 @@ async fn directory_creation_validates_and_registers() {
     daemon.shutdown().await.unwrap();
 }
 
+fn configure_history(home: &Path) {
+    fs::write(
+        home.join("config.json"),
+        json!({"agents":{"providers":{"claude":{
+            "env":{"CLAUDE_CONFIG_DIR":home.join("claude")}
+        }}}})
+        .to_string(),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn suggestions_include_external_history_and_merge_imported_sessions() {
+    use paseo_core::agent_storage::{AgentPersistenceHandle, AgentStorage, StoredAgentRecord};
+    let home = tempfile::tempdir().unwrap();
+    configure_history(home.path());
+    let cwd = home.path().canonicalize().unwrap().join("external");
+    fs::create_dir(&cwd).unwrap();
+    let dir = paseo_agent::claude_project_dir(&home.path().join("claude"), &cwd);
+    fs::create_dir_all(&dir).unwrap();
+    for (id, prompt, offset) in [
+        ("old", "Old", -1),
+        ("first", "First", 0),
+        ("second", "Second", 60),
+        (
+            "metadata",
+            "  Generate metadata for a coding agent based on the user prompt. Test",
+            120,
+        ),
+        (
+            "title",
+            "  Generate a title and a git branch name for a coding agent test",
+            180,
+        ),
+    ] {
+        let path = dir.join(format!("{id}.jsonl"));
+        fs::write(
+            &path,
+            json!({"type":"user","sessionId":id,"cwd":cwd,
+            "message":{"role":"user","content":prompt}})
+            .to_string(),
+        )
+        .unwrap();
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(
+                std::time::UNIX_EPOCH + Duration::from_secs((1_735_689_600_i64 + offset) as u64),
+            )
+            .unwrap();
+    }
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, json!({})).await;
+    let request = json!({"type":"project.suggestions.request","since":"2025-01-01T00:00:00.000Z","providers":["claude"]});
+    let result = client.call(request.clone()).await;
+    assert_eq!(result["providerErrors"], json!([]));
+    assert_eq!(
+        result["suggestions"],
+        json!([{"rootPath":cwd,"displayName":"external",
+        "sessionCount":2,"providerIds":["claude"],"lastActivityAt":"2025-01-01T00:01:00.000Z"}])
+    );
+
+    // AgentStorage loads its on-disk records once per daemon.
+    drop(client);
+    daemon.shutdown().await.unwrap();
+    let mut agent = StoredAgentRecord::minimal(
+        "imported",
+        "claude",
+        cwd.to_string_lossy(),
+        "2025-01-01T00:05:00.000Z",
+    );
+    agent.persistence = AgentPersistenceHandle::new("claude", "second").into();
+    AgentStorage::new(home.path().join("agents"))
+        .upsert(agent)
+        .unwrap();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, json!({})).await;
+    let merged = client.call(request).await;
+    assert_eq!(merged["suggestions"][0]["sessionCount"], 2, "{merged}");
+    assert_eq!(
+        merged["suggestions"][0]["lastActivityAt"],
+        "2025-01-01T00:05:00.000Z"
+    );
+    daemon.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn suggestions_group_and_exclude_added_projects() {
     use paseo_core::agent_storage::{AgentStorage, StoredAgentRecord};
     let home = tempfile::tempdir().unwrap();
+    configure_history(home.path());
     let root = tempfile::tempdir().unwrap();
     let storage = AgentStorage::new(home.path().join("agents"));
     for (id, provider, time) in [
@@ -309,12 +397,22 @@ async fn suggestions_group_and_exclude_added_projects() {
         result["suggestions"][0]["lastActivityAt"],
         "2025-01-03T00:00:00.000Z"
     );
+    #[cfg(unix)]
+    {
+        let config = home.path().join("claude");
+        fs::create_dir_all(&config).unwrap();
+        let projects = config.join("projects");
+        std::os::unix::fs::symlink(&projects, &projects).unwrap();
+        let partial = client.call(list.clone()).await;
+        assert_eq!(partial["suggestions"], result["suggestions"]);
+        assert_eq!(partial["providerErrors"][0]["provider"], "claude");
+        assert!(partial["providerErrors"][0]["message"].is_string());
+    }
     let mut filtered = list.clone();
     filtered["providers"] = json!(["codex"]);
-    assert_eq!(
-        client.call(filtered).await["suggestions"][0]["sessionCount"],
-        1
-    );
+    let filtered = client.call(filtered).await;
+    assert_eq!(filtered["providerErrors"], json!([]));
+    assert_eq!(filtered["suggestions"][0]["sessionCount"], 1);
     client
         .call(json!({"type":"project.add.request","cwd":root.path()}))
         .await;

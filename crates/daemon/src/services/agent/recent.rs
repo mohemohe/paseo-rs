@@ -12,9 +12,33 @@ use paseo_protocol::{
 use std::time::{Duration, UNIX_EPOCH};
 
 const SEARCH_SCAN_LIMIT: usize = 500;
-const METADATA_PROMPT: &str = "Generate metadata for a coding agent based on the user prompt.";
 
 impl AgentService {
+    pub(in crate::services) const METADATA_PROMPT: &str =
+        "Generate metadata for a coding agent based on the user prompt.";
+
+    pub(in crate::services) async fn claude_history(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(PersistedSession, i64)>, String> {
+        let inner = self.inner.clone();
+        tokio::task::spawn_blocking(move || {
+            let provider = read_claude_provider(&inner.paseo_home)?;
+            if provider.enabled == Some(false) {
+                return Ok(Vec::new());
+            }
+            Ok(scan_claude(&inner, &provider, None, limit, Some(limit))?
+                .into_iter()
+                .map(|session| {
+                    let time = activity_ms(&session);
+                    (session, time)
+                })
+                .collect())
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+
     pub(super) async fn handle_recent(&self, ctx: &SessionContext, request: Request) {
         let request_id = request.request_id.clone();
         match self.list_recent(request).await {
@@ -100,6 +124,18 @@ impl AgentService {
     }
 }
 
+fn scan_claude(
+    inner: &AgentServiceInner,
+    provider: &paseo_core::config::ProviderOverride,
+    cwd: Option<&Path>,
+    count: usize,
+    scan_limit: Option<usize>,
+) -> Result<Vec<PersistedSession>, String> {
+    let launch = resolve_claude_launch(inner, provider, None)?;
+    let root = claude_root(&launch.env)?;
+    list_persisted_sessions(&root, cwd, count, scan_limit).map_err(io_error_message)
+}
+
 fn list_claude(
     inner: &AgentServiceInner,
     provider: paseo_core::config::ProviderOverride,
@@ -112,11 +148,13 @@ fn list_claude(
     let scan_limit = (!query.is_empty()).then_some(SEARCH_SCAN_LIMIT);
     let count = scan_limit.unwrap_or(limit + imported.sessions.len());
     let cwd = options.cwd.filter(|path| !path.is_empty());
-    let launch = resolve_claude_launch(inner, &provider, None)?;
-    let root = claude_root(&launch.env)?;
-    let mut sessions =
-        list_persisted_sessions(&root, cwd.as_deref().map(Path::new), count, scan_limit)
-            .map_err(io_error_message)?;
+    let mut sessions = scan_claude(
+        inner,
+        &provider,
+        cwd.as_deref().map(Path::new),
+        count,
+        scan_limit,
+    )?;
     let target = cwd.as_deref().map(normalize_path_for_identity);
     sessions.retain(|session| {
         (query.is_empty() || matches_query(session, &query))
@@ -127,7 +165,11 @@ fn list_claude(
             && !session
                 .first_prompt_preview
                 .as_deref()
-                .is_some_and(|prompt| prompt.trim_start().starts_with(METADATA_PROMPT))
+                .is_some_and(|prompt| {
+                    prompt
+                        .trim_start()
+                        .starts_with(AgentService::METADATA_PROMPT)
+                })
     });
     let before = sessions.len();
     sessions.retain(|session| !imported.contains(&session.session_id));
