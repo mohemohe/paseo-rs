@@ -1,7 +1,8 @@
 use base64::{engine::general_purpose::STANDARD, write::EncoderWriter};
 use paseo_plugin_runtime::{
-    PLUGIN_HOST_PROTOCOL, PluginError, PluginHostCommand, PluginHostEvent, PluginHostEventSink,
-    PluginLogSink, PluginLogStore, PluginOutput, PluginRuntime,
+    LifecycleReply, LifecycleTarget, PLUGIN_HOST_PROTOCOL, PluginError, PluginHostCommand,
+    PluginHostEvent, PluginHostEventSink, PluginLogSink, PluginLogStore, PluginOutput,
+    PluginRuntime, WorktreeManagerMethod,
 };
 use std::io::{self, BufRead, BufWriter, Write};
 use std::sync::{Arc, Mutex, mpsc};
@@ -125,13 +126,13 @@ fn run() -> i32 {
         write_protocol_error(&writer, &error.to_string());
         return 1;
     }
-    write_event(
-        &writer,
-        &PluginHostEvent::Ready {
-            plugin_id: runtime.plugin_id().to_owned(),
-            methods: runtime.methods(),
-        },
-    );
+    let lifecycle_writer = writer.clone();
+    if let Err(error) =
+        runtime.announce_lifecycle(Arc::new(move |event| write_event(&lifecycle_writer, event)))
+    {
+        write_protocol_error(&writer, &error.to_string());
+        return 1;
+    }
 
     let mut shutdown_request = None;
     for line in lines {
@@ -158,7 +159,54 @@ fn run() -> i32 {
                 continue;
             }
         };
+        let invoke = |request_id, target, payload| {
+            let output = writer.clone();
+            let reply = move |result| {
+                let reply = match result {
+                    Ok(value) => LifecycleReply::Ok(value),
+                    Err(PluginError::RpcHandler { message, .. }) => LifecycleReply::Error(message),
+                    Err(error) => LifecycleReply::Error(error.to_string()),
+                };
+                write_event(
+                    &output,
+                    &PluginHostEvent::LifecycleResult { request_id, reply },
+                );
+            };
+            if let Err(error) = runtime.enqueue_lifecycle(target, payload, reply.clone()) {
+                reply(Err(error));
+            }
+        };
         match command {
+            PluginHostCommand::Hook {
+                request_id,
+                name,
+                payload,
+            } => invoke(request_id, LifecycleTarget::Hook(name), payload),
+            PluginHostCommand::WorktreeCreate {
+                request_id,
+                payload,
+            } => invoke(
+                request_id,
+                LifecycleTarget::Manager(WorktreeManagerMethod::Create),
+                payload,
+            ),
+            PluginHostCommand::WorktreeRemove {
+                request_id,
+                payload,
+            } => invoke(
+                request_id,
+                LifecycleTarget::Manager(WorktreeManagerMethod::Remove),
+                payload,
+            ),
+            PluginHostCommand::WorktreeRestore {
+                request_id,
+                payload,
+            } => invoke(
+                request_id,
+                LifecycleTarget::Manager(WorktreeManagerMethod::Restore),
+                payload,
+            ),
+
             PluginHostCommand::Initialize { .. } => write_event(
                 &writer,
                 &PluginHostEvent::Error {

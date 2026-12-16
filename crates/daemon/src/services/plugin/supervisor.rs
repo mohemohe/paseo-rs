@@ -480,7 +480,7 @@ impl Supervisor {
                         Err(_) => None,
                     };
                     match event {
-                        Some(PluginHostEvent::Ready { plugin_id, methods })
+                        Some(PluginHostEvent::Ready { plugin_id, methods, .. })
                             if !initialized && plugin_id == self.bundle.plugin_id => {
                             if !self.desired() { break; }
                             initialized = true;
@@ -495,6 +495,7 @@ impl Supervisor {
                                 self.log.emit(PluginLogStream::Stdout, "[paseo] Plugin restarted");
                             }
                         }
+                        Some(PluginHostEvent::LifecycleChanged { .. }) if initialized => {}
                         Some(PluginHostEvent::TimelineAppend { request_id, agent_id, item })
                             if initialized && stopping.is_none() => {
                             // As with upstream's private plugin socket, the supervised bundle

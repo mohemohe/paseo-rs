@@ -53,6 +53,8 @@ pub(crate) struct PluginHostState {
     pub registrations: BTreeMap<String, RegisteredRpc>,
     pub cleanup: Option<JsFunction>,
     pub cleanup_invoked: bool,
+    pub lifecycle: std::sync::Arc<std::sync::Mutex<crate::LifecycleCapabilities>>,
+    pub lifecycle_sink: Option<std::sync::Arc<crate::PluginHostEventSink>>,
     pub timeline_sink: Option<std::sync::Arc<crate::PluginHostEventSink>>,
     pub timeline_pending: BTreeMap<u64, boa_engine::builtins::promise::ResolvingFunctions>,
     next_append: u64,
@@ -65,6 +67,8 @@ impl PluginHostState {
             plugin_id,
             registrations: BTreeMap::new(),
             cleanup: None,
+            lifecycle: Default::default(),
+            lifecycle_sink: None,
             timeline_sink: None,
             timeline_pending: BTreeMap::new(),
             next_append: 0,
@@ -702,9 +706,7 @@ pub(crate) fn create_server_context(context: &mut Context) -> JsObject {
         "registerSettings",
         "registerProvider",
         "registerUsageSource",
-        "registerWorktreeManager",
         "registerTunnelProvider",
-        "addHook",
         "on",
         "before",
     ] {
@@ -857,7 +859,7 @@ fn emit_console(
     Ok(JsValue::undefined())
 }
 
-fn unsupported_server_method(
+pub(crate) fn unsupported_server_method(
     _this: &JsValue,
     _args: &[JsValue],
     _context: &mut Context,

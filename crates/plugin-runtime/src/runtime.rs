@@ -28,7 +28,10 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
+mod lifecycle;
+pub use lifecycle::LifecycleTarget;
 mod subscriptions;
+use crate::{LifecycleCapabilities, PluginHostEvent};
 mod timers;
 
 /// Maximum loop iterations that one Boa call frame in a plugin may execute.
@@ -92,12 +95,14 @@ struct PendingRpc {
 }
 
 enum ControlMessage {
+    Announce(Arc<PluginHostEventSink>),
     TimelineSink(Arc<PluginHostEventSink>),
     TimelineAppendResult {
         request_id: u64,
         result: Result<paseo_protocol::AgentTimelineCursor, String>,
     },
     Invoke {
+        lifecycle: bool,
         method: String,
         input: Option<Value>,
         respond: InvocationReply,
@@ -127,6 +132,7 @@ enum ControlMessage {
 pub struct PluginRuntime {
     plugin_id: String,
     commands: Sender<ControlMessage>,
+    lifecycle: Arc<Mutex<LifecycleCapabilities>>,
     worker: Mutex<Option<JoinHandle<()>>>,
     log_store: PluginLogStore,
     methods: Arc<Mutex<Vec<RpcMethodDescriptor>>>,
@@ -164,9 +170,19 @@ impl PluginRuntime {
             channel::<Result<Vec<RpcMethodDescriptor>, PluginError>>();
         let methods = Arc::new(Mutex::new(Vec::new()));
 
+        let lifecycle = Arc::new(Mutex::new(LifecycleCapabilities::default()));
+        let worker_lifecycle = lifecycle.clone();
         let worker = thread::Builder::new()
             .name(format!("paseo-plugin-{plugin_id}"))
-            .spawn(move || worker_main(bundle, command_rx, initialize_tx, log_sink))
+            .spawn(move || {
+                worker_main(
+                    bundle,
+                    command_rx,
+                    initialize_tx,
+                    log_sink,
+                    worker_lifecycle,
+                )
+            })
             .map_err(|error| {
                 PluginError::transport(format!(
                     "failed to spawn dedicated plugin runtime thread: {error}"
@@ -196,6 +212,7 @@ impl PluginRuntime {
         Ok(Self {
             plugin_id,
             commands,
+            lifecycle,
             worker: Mutex::new(Some(worker)),
             log_store,
             methods,
@@ -267,6 +284,7 @@ impl PluginRuntime {
         input: Option<Value>,
     ) -> Result<PluginOutput, PluginError> {
         self.request(|respond| ControlMessage::Invoke {
+            lifecycle: false,
             method: method.to_owned(),
             input,
             respond: Box::new(move |result| {
@@ -296,6 +314,7 @@ impl PluginRuntime {
         respond: impl FnOnce(Result<PluginOutput, PluginError>) + Send + 'static,
     ) -> Result<(), PluginError> {
         self.enqueue(ControlMessage::Invoke {
+            lifecycle: false,
             method,
             input,
             respond: Box::new(respond),
@@ -468,8 +487,9 @@ fn worker_main(
     commands: Receiver<ControlMessage>,
     initialize: Sender<Result<Vec<RpcMethodDescriptor>, PluginError>>,
     log_sink: PluginLogSink,
+    lifecycle: Arc<Mutex<LifecycleCapabilities>>,
 ) {
-    let mut worker = match PluginWorker::new(bundle, log_sink) {
+    let mut worker = match PluginWorker::new(bundle, log_sink, lifecycle) {
         Ok(worker) => worker,
         Err(error) => {
             let _ = initialize.send(Err(error));
@@ -499,6 +519,20 @@ fn worker_main(
             },
         };
         match command {
+            ControlMessage::Announce(sink) => {
+                let mut state = worker.state.0.borrow_mut();
+                state.lifecycle_sink = Some(sink.clone());
+                let lifecycle = state
+                    .lifecycle
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                sink(&PluginHostEvent::Ready {
+                    plugin_id: state.plugin_id.clone(),
+                    methods: state.method_descriptors(),
+                    lifecycle,
+                });
+            }
             ControlMessage::TimelineSink(sink) => {
                 worker.state.0.borrow_mut().timeline_sink = Some(sink);
             }
@@ -538,10 +572,11 @@ fn worker_main(
                 }
             }
             ControlMessage::Invoke {
+                lifecycle,
                 method,
                 input,
                 respond,
-            } => match worker.start_rpc(&method, input) {
+            } => match worker.start_rpc(&method, input, lifecycle) {
                 Ok(HandlerReturn::Promise(promise)) => pending.push(PendingRpc {
                     method,
                     promise,
@@ -601,6 +636,7 @@ enum HandlerReturn {
 }
 
 struct PluginWorker {
+    lifecycle_dispatch: JsFunction,
     context: Context,
     executor: Rc<PluginJobExecutor>,
     state: HostStateHandle,
@@ -609,7 +645,11 @@ struct PluginWorker {
 }
 
 impl PluginWorker {
-    fn new(bundle: RuntimePluginBundle, log_sink: PluginLogSink) -> Result<Self, PluginError> {
+    fn new(
+        bundle: RuntimePluginBundle,
+        log_sink: PluginLogSink,
+        lifecycle: Arc<Mutex<LifecycleCapabilities>>,
+    ) -> Result<Self, PluginError> {
         let entry_key = bundle.server.entry.clone();
         let loader = Rc::new(PluginModuleLoader::new(bundle.server));
         let executor = Rc::new(PluginJobExecutor::new());
@@ -635,7 +675,10 @@ impl PluginWorker {
             bundle.plugin_id,
             log_sink,
         ))));
+        state.0.borrow_mut().lifecycle = lifecycle;
         context.insert_data(state.clone());
+        let server = create_server_context(&mut context);
+        let lifecycle_dispatch = lifecycle::install(&mut context, &server)?;
         install_console(&mut context).map_err(|error| {
             PluginError::invalid_bundle(format!("failed to install plugin console: {error}"))
         })?;
@@ -648,9 +691,10 @@ impl PluginWorker {
                     message: error.to_string(),
                 })?;
         load_link_evaluate(&module, &entry_key, &mut context, &executor)?;
-        initialize_contribution(&module, &entry_key, &mut context, &executor, &state)?;
+        initialize_contribution(&module, &entry_key, &mut context, &executor, &state, server)?;
 
         Ok(Self {
+            lifecycle_dispatch,
             context,
             executor,
             state,
@@ -768,13 +812,26 @@ impl PluginWorker {
         &mut self,
         method: &str,
         input: Option<Value>,
+        lifecycle: bool,
     ) -> Result<HandlerReturn, PluginError> {
-        let (handler, input_js, _) = self.prepare_handler(method, input, false)?;
+        let (handler, input_js) = if lifecycle {
+            let payload = JsValue::from_json(&input.unwrap_or_default(), &mut self.context)
+                .map_err(|e| rpc_handler_error(method, e.to_string()))?;
+            (self.lifecycle_dispatch.clone(), payload)
+        } else {
+            let (handler, input, _) = self.prepare_handler(method, input, false)?;
+            (handler, input)
+        };
         let handler_context = create_handler_context(&mut self.context);
+        let args = [
+            input_js,
+            handler_context.into(),
+            JsString::from(method).into(),
+        ];
         let result = handler
             .call(
                 &JsValue::undefined(),
-                &[input_js, handler_context.into()],
+                if lifecycle { &args } else { &args[..2] },
                 &mut self.context,
             )
             .map_err(|error| {
@@ -1750,6 +1807,7 @@ fn initialize_contribution(
     context: &mut Context,
     executor: &Rc<PluginJobExecutor>,
     state: &HostStateHandle,
+    server_context: JsObject,
 ) -> Result<(), PluginError> {
     let namespace = module.namespace(context);
     let default = namespace
@@ -1776,7 +1834,6 @@ fn initialize_contribution(
         });
     };
 
-    let server_context = create_server_context(context);
     let cleanup_value = contribution
         .call(&JsValue::undefined(), &[server_context.into()], context)
         .map_err(|error| {

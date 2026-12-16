@@ -3,6 +3,33 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LifecycleCapabilities {
+    pub hooks: Vec<String>,
+    pub worktree_manager: Option<WorktreeManagerCapabilities>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorktreeManagerCapabilities {
+    pub create: bool,
+    pub remove: bool,
+    pub restore: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorktreeManagerMethod {
+    Create,
+    Remove,
+    Restore,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum LifecycleReply {
+    Ok(Option<Value>),
+    Error(String),
+}
+
 /// Version marker for the Rust-internal JSON-lines plugin-host protocol.
 ///
 /// This protocol is internal to the paseo-rs Rust workspace. It is not
@@ -27,6 +54,26 @@ pub enum PluginHostCommand {
         protocol: String,
         plugin_id: String,
         bundle: RuntimePluginBundle,
+    },
+    Hook {
+        request_id: u64,
+        name: String,
+        payload: Value,
+    },
+    #[serde(rename = "worktree.create")]
+    WorktreeCreate {
+        request_id: u64,
+        payload: Value,
+    },
+    #[serde(rename = "worktree.remove")]
+    WorktreeRemove {
+        request_id: u64,
+        payload: Value,
+    },
+    #[serde(rename = "worktree.restore")]
+    WorktreeRestore {
+        request_id: u64,
+        payload: Value,
     },
     Invoke {
         request_id: u64,
@@ -136,6 +183,16 @@ pub enum PluginHostEvent {
     Ready {
         plugin_id: String,
         methods: Vec<RpcMethodDescriptor>,
+        #[serde(default)]
+        lifecycle: LifecycleCapabilities,
+    },
+    LifecycleChanged {
+        lifecycle: LifecycleCapabilities,
+    },
+    LifecycleResult {
+        request_id: u64,
+        #[serde(flatten)]
+        reply: LifecycleReply,
     },
     Log {
         entry: PluginLogEntry,
