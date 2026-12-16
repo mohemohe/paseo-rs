@@ -2067,6 +2067,10 @@ async fn handle_text_message(
                     .as_ref()
                     .and_then(|caps| caps.extra.get("workspace_setup_observation"))
                     == Some(&Value::Bool(true)),
+                capabilities
+                    .as_ref()
+                    .and_then(|caps| caps.extra.get("workspace_setup_blocked"))
+                    == Some(&Value::Bool(true)),
             );
             services.agent.bind_provider_events(&services.events);
             let checkout = ctx.receives_implicit_checkout_updates();

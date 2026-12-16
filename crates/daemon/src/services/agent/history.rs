@@ -512,6 +512,9 @@ async fn settled_wait(
     agent_id: &str,
     undispatched: &mut HashSet<String>,
 ) -> Result<Option<SettledWait>, String> {
+    if inner.state.lock().await.restarting.contains(agent_id) {
+        return Ok(None);
+    }
     if !undispatched.is_empty() {
         if !dispatch_settled(inner.clone(), agent_id, undispatched).await? {
             return Ok(None);

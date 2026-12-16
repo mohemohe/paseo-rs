@@ -14,7 +14,7 @@ use paseo_protocol::{
     WorktreeSetupCommandSnapshot, WorktreeSetupDetail, WorktreeSetupKind,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     io,
     net::TcpListener,
     path::Path,
@@ -30,11 +30,22 @@ use tokio::{
 
 type Update = Arc<WorkspaceSetupProgressPayload>;
 
+#[derive(Clone, Copy, Default)]
+struct SetupCapabilities {
+    observation: bool,
+    blocked: bool,
+}
+
+struct RunningSetup {
+    checkout: String,
+    cancel: watch::Sender<bool>,
+}
+
 #[derive(Default)]
 struct State {
     snapshots: HashMap<String, Update>,
-    observers: HashSet<u64>,
-    runs: HashMap<String, watch::Sender<bool>>,
+    sources: HashMap<u64, SetupCapabilities>,
+    runs: HashMap<String, RunningSetup>,
     shutdown: bool,
 }
 
@@ -99,7 +110,7 @@ impl Setups {
         }
     }
     pub(super) async fn stop(&self, id: &str) {
-        let run = self.state().runs.get(id).cloned();
+        let run = self.state().runs.get(id).map(|run| run.cancel.clone());
         if let Some(run) = run {
             run.send_replace(true);
             run.closed().await;
@@ -107,8 +118,20 @@ impl Setups {
     }
 }
 
-fn progress(update: &Update, subscription_id: Option<String>) -> SessionOutboundMessage {
+fn project_snapshot(snapshot: &mut WorkspaceSetupSnapshot, blocked_supported: bool) {
+    if !blocked_supported && snapshot.status == Status::Blocked {
+        snapshot.status = Status::Failed;
+        snapshot.error = Some("Workspace setup is blocked pending approval of code from a fork pull request. Update Paseo to review and run setup.".to_owned()).into();
+    }
+}
+
+fn progress(
+    update: &Update,
+    subscription_id: Option<String>,
+    blocked_supported: bool,
+) -> SessionOutboundMessage {
     let mut payload = Box::new((**update).clone());
+    project_snapshot(&mut payload.snapshot, blocked_supported);
     payload.subscription_id = subscription_id;
     SessionOutboundMessage::WorkspaceSetupProgress { payload }
 }
@@ -183,18 +206,40 @@ impl WorkspaceService {
         Some(initial_snapshot(&record))
     }
 
-    pub(crate) fn register_setup_source(&self, ctx: &SessionContext, observation: bool) {
+    fn setup_capabilities(&self, ctx: &SessionContext) -> SetupCapabilities {
+        self.inner
+            .setups
+            .state()
+            .sources
+            .get(&ctx.connection_id())
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn register_setup_source(
+        &self,
+        ctx: &SessionContext,
+        observation: bool,
+        blocked: bool,
+    ) {
         let mut disconnect = ctx.disconnect_watch();
+        let id = ctx.connection_id();
+        let inner = Arc::downgrade(&self.inner);
+        self.inner.setups.state().sources.insert(
+            id,
+            SetupCapabilities {
+                observation,
+                blocked,
+            },
+        );
+        let mut closed = disconnect.clone();
+        tokio::spawn(async move {
+            let _ = closed.wait_for(|closed| *closed).await;
+            if let Some(inner) = inner.upgrade() {
+                inner.setups.state().sources.remove(&id);
+            }
+        });
         if observation {
-            let id = ctx.connection_id();
-            let inner = Arc::downgrade(&self.inner);
-            self.inner.setups.state().observers.insert(id);
-            tokio::spawn(async move {
-                let _ = disconnect.wait_for(|closed| *closed).await;
-                if let Some(inner) = inner.upgrade() {
-                    inner.setups.state().observers.remove(&id);
-                }
-            });
             return;
         }
         if !ctx.has_any_permission(&[paseo_protocol::DaemonPermission::WorkspaceRead]) {
@@ -215,11 +260,11 @@ impl WorkspaceService {
                 let deliveries =
                     ctx.event_deliveries(SessionEventSubscription::WorkspaceSetupProgress);
                 if deliveries.is_empty() && !ctx.owned_subscriptions() {
-                    ctx.send_session(progress(&update, None)).await;
+                    ctx.send_session(progress(&update, None, blocked)).await;
                 }
                 for (outbound, id) in deliveries {
                     outbound
-                        .send_session(progress(&update, ctx.owned_frame_tag(&id)))
+                        .send_session(progress(&update, ctx.owned_frame_tag(&id), blocked))
                         .await;
                 }
             }
@@ -230,7 +275,11 @@ impl WorkspaceService {
         let runs = {
             let mut state = self.inner.setups.state();
             state.shutdown = true;
-            state.runs.values().cloned().collect::<Vec<_>>()
+            state
+                .runs
+                .values()
+                .map(|run| run.cancel.clone())
+                .collect::<Vec<_>>()
         };
         for run in &runs {
             run.send_replace(true);
@@ -246,7 +295,7 @@ impl WorkspaceService {
         request: WorkspaceSetupStatusRequestPayload,
     ) {
         let fallback = self.blocked_fallback(&request.workspace_id).await;
-        let snapshot = self
+        let mut snapshot = self
             .inner
             .setups
             .state()
@@ -254,6 +303,9 @@ impl WorkspaceService {
             .get(&request.workspace_id)
             .map(|v| v.snapshot.clone())
             .or(fallback);
+        if let Some(snapshot) = &mut snapshot {
+            project_snapshot(snapshot, self.setup_capabilities(ctx).blocked);
+        }
         ctx.send_session(SessionOutboundMessage::WorkspaceSetupStatusResponse {
             payload: Box::new(WorkspaceSetupStatusResponsePayload {
                 request_id: request.request_id,
@@ -269,13 +321,8 @@ impl WorkspaceService {
         ctx: &SessionContext,
         request: WorkspaceSetupSubscribeRequestPayload,
     ) {
-        let supported = ctx.owned_subscriptions()
-            && self
-                .inner
-                .setups
-                .state()
-                .observers
-                .contains(&ctx.connection_id());
+        let caps = self.setup_capabilities(ctx);
+        let supported = ctx.owned_subscriptions() && caps.observation;
         let ids = match ctx
             .begin_subscription(&request.request_id, None)
             .and_then(|ids| {
@@ -334,7 +381,7 @@ impl WorkspaceService {
                     }
                 };
                 if !outbound
-                    .send_session(progress(&update, Some(tag.clone())))
+                    .send_session(progress(&update, Some(tag.clone()), caps.blocked))
                     .await
                 {
                     break;
@@ -390,66 +437,82 @@ impl WorkspaceService {
         if workspace.kind != WorkspaceKind::Worktree || !workspace.is_paseo_owned_worktree {
             return Err(format!("Active Paseo worktree not found: {id}"));
         }
-        if workspace.untrusted_source.is_some() {
-            if !explicit {
-                self.inner
-                    .setups
-                    .publish(&self.update_publisher(), id, &initial_snapshot(&workspace))
-                    .await;
-                return Ok(());
-            }
-            if self.inner.archives.archiving_at(id).is_some() || self.inner.setups.state().shutdown
-            {
+        if workspace.untrusted_source.is_some() && !explicit {
+            self.inner
+                .setups
+                .publish(&self.update_publisher(), id, &initial_snapshot(&workspace))
+                .await;
+            return Ok(());
+        }
+        // Trusted retries must also wait until approval has reserved the checkout.
+        let root = super::backing::checkout_identity(&workspace);
+        let _guard = self.inner.base_branch_locks.lock(root.clone()).await;
+        {
+            let state = self.inner.setups.state();
+            if state.shutdown || self.inner.archives.archiving_at(id).is_some() {
                 return Err("Workspace is closing".into());
             }
-            let root = checkout(&workspace).to_owned();
-            let guard = self.inner.base_branch_locks.lock(root.clone()).await;
+            if state.runs.contains_key(id) || state.runs.values().any(|run| run.checkout == root) {
+                return Err("Workspace setup already running".into());
+            }
+        }
+        let mut siblings = Vec::new();
+        let mut cleared = Vec::new();
+        if workspace.untrusted_source.is_some() {
+            let path = checkout(&workspace).to_owned();
             let registry = self.inner.workspaces.clone();
             let key = id.to_owned();
-            let cleared = tokio::task::spawn_blocking(move || {
-                let _guard = guard;
-                approve_checkout(&registry, &key, Path::new(&root))
+            let approval = tokio::task::spawn_blocking(move || {
+                approve_checkout(&registry, &key, Path::new(&path))
             })
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
             {
                 let mut state = self.inner.setups.state();
-                for key in &cleared {
+                for key in &approval.cleared {
                     state.snapshots.remove(key);
                 }
             }
+            siblings = approval.active_siblings;
             workspace.untrusted_source = None;
-            // Empty setup runs have no status transition to publish.
-            let publisher = self.update_publisher();
-            for key in cleared {
-                publisher.publish_agent_status(&key).await;
-            }
+            cleared = approval.cleared;
         }
         let (cancel, mut stop) = watch::channel(false);
         let mut state = self.inner.setups.state();
         if state.shutdown || self.inner.archives.archiving_at(id).is_some() {
             return Err("Workspace is closing".into());
         }
-        if state.runs.contains_key(id) {
-            return Err("Workspace setup already running".into());
-        }
-        state.runs.insert(id.to_owned(), cancel);
+        state.runs.insert(
+            id.to_owned(),
+            RunningSetup {
+                checkout: root,
+                cancel,
+            },
+        );
         let publisher = self.update_publisher();
         tokio::spawn(async move {
+            // Empty setup runs have no status transition to publish.
+            for key in cleared {
+                publisher.publish_agent_status(&key).await;
+            }
             let id = &workspace.workspace_id;
-            let setups = &publisher.inner.setups;
+            let run = SetupRun {
+                publisher: &publisher,
+                id,
+                siblings,
+            };
             let mut snapshot = initial_snapshot(&workspace);
-            setups.publish(&publisher, id, &snapshot).await;
-            let result = execute(&publisher, &workspace, &mut snapshot, &mut stop).await;
+            run.publish(&snapshot).await;
+            let result = execute(&run, &workspace, &mut snapshot, &mut stop).await;
             snapshot.status = if result.is_ok() {
                 Status::Completed
             } else {
                 Status::Failed
             };
             snapshot.error = result.err().into();
-            setups.publish(&publisher, id, &snapshot).await;
-            setups.state().runs.remove(id);
+            run.publish(&snapshot).await;
+            publisher.inner.setups.state().runs.remove(id);
         });
         Ok(())
     }
@@ -495,11 +558,28 @@ fn checkout_distrust(
     }))
 }
 
-fn approve_checkout(
-    registry: &WorkspaceRegistry,
-    id: &str,
-    root: &Path,
-) -> io::Result<Vec<String>> {
+struct Approval {
+    cleared: Vec<String>,
+    active_siblings: Vec<String>,
+}
+
+impl Approval {
+    fn new(owner: &str) -> Self {
+        Self {
+            cleared: vec![owner.to_owned()],
+            active_siblings: Vec::new(),
+        }
+    }
+
+    fn add_sibling(&mut self, id: String, archived: bool) {
+        if !archived {
+            self.active_siblings.push(id.clone());
+        }
+        self.cleared.push(id);
+    }
+}
+
+fn approve_checkout(registry: &WorkspaceRegistry, id: &str, root: &Path) -> io::Result<Approval> {
     let records = registry.list_all()?;
     if !records.iter().any(|w| {
         w.workspace_id == id
@@ -511,7 +591,7 @@ fn approve_checkout(
     let root = root.canonicalize()?;
     // Leave all registry gates intact if the durable metadata write fails.
     set_untrusted_source(&root, None)?;
-    let mut cleared = vec![id.to_owned()];
+    let mut approval = Approval::new(id);
     let now = super::iso8601_utc_now();
     for record in records {
         if record.untrusted_source.is_some()
@@ -525,11 +605,14 @@ fn approve_checkout(
                 w.updated_at = now.clone();
             })?;
             if record.workspace_id != id {
-                cleared.push(record.workspace_id);
+                approval.add_sibling(
+                    record.workspace_id,
+                    record.archived_at.as_option().is_some(),
+                );
             }
         }
     }
-    Ok(cleared)
+    Ok(approval)
 }
 
 pub(super) fn set_untrusted_source(
@@ -589,15 +672,38 @@ fn runtime_port(root: &Path) -> io::Result<u16> {
     Ok(port)
 }
 
+struct SetupRun<'a> {
+    publisher: &'a WorkspaceUpdatePublisher,
+    id: &'a str,
+    siblings: Vec<String>,
+}
+
+impl SetupRun<'_> {
+    async fn publish(&self, snapshot: &WorkspaceSetupSnapshot) {
+        for id in std::iter::once(self.id).chain(self.siblings.iter().map(String::as_str)) {
+            self.publisher
+                .inner
+                .setups
+                .publish(self.publisher, id, snapshot)
+                .await;
+        }
+    }
+}
+
 async fn execute(
-    publisher: &WorkspaceUpdatePublisher,
+    run: &SetupRun<'_>,
     workspace: &WorkspaceRecord,
     snapshot: &mut WorkspaceSetupSnapshot,
     stop: &mut watch::Receiver<bool>,
 ) -> Result<(), String> {
     let root = snapshot.detail.worktree_path.clone();
     let cwd = workspace.cwd.clone();
-    let guard = publisher.inner.base_branch_locks.lock(root.clone()).await;
+    let guard = run
+        .publisher
+        .inner
+        .base_branch_locks
+        .lock(root.clone())
+        .await;
     let (commands, port) = tokio::task::spawn_blocking(move || {
         let _guard = guard;
         let config = load_paseo_config(Path::new(&cwd))
@@ -612,8 +718,6 @@ async fn execute(
         .main_repo_root
         .as_deref()
         .ok_or("Missing worktree source")?;
-    let setups = &publisher.inner.setups;
-    let id = &workspace.workspace_id;
     for (index, command) in commands.into_iter().enumerate() {
         if *stop.borrow() {
             return Err("Setup cancelled".into());
@@ -643,9 +747,9 @@ async fn execute(
             exit_code: None.into(),
             duration_ms: None,
         });
-        setups.publish(publisher, id, snapshot).await;
+        run.publish(snapshot).await;
         let start = Instant::now();
-        let result = run_command(shell, publisher, id, snapshot, stop).await;
+        let result = run_command(shell, run, snapshot, stop).await;
         let entry = &mut snapshot.detail.commands[index];
         entry.duration_ms = Some(start.elapsed().as_millis() as f64);
         entry.exit_code = Some(f64::from(*result.as_ref().unwrap_or(&1))).into();
@@ -656,19 +760,18 @@ async fn execute(
                 "Worktree setup command failed: {}\n{}",
                 entry.command, message
             );
-            setups.publish(publisher, id, snapshot).await;
+            run.publish(snapshot).await;
             return Err(error.trim().to_owned());
         }
         entry.status = SetupCommandStatus::Completed;
-        setups.publish(publisher, id, snapshot).await;
+        run.publish(snapshot).await;
     }
     Ok(())
 }
 
 async fn run_command(
     mut shell: Command,
-    publisher: &WorkspaceUpdatePublisher,
-    id: &str,
+    run: &SetupRun<'_>,
     snapshot: &mut WorkspaceSetupSnapshot,
     stop: &mut watch::Receiver<bool>,
 ) -> Result<i32, String> {
@@ -721,10 +824,45 @@ async fn run_command(
             );
             snapshot.detail.truncated = Some(true);
         }
-        publisher
-            .inner
-            .setups
-            .publish(publisher, id, snapshot)
-            .await;
+        run.publish(snapshot).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archived_siblings_are_cleared_but_receive_no_progress() {
+        let mut approval = Approval::new("owner");
+        approval.add_sibling("active".into(), false);
+        approval.add_sibling("archived".into(), true);
+        assert_eq!(approval.cleared, ["owner", "active", "archived"]);
+        assert_eq!(approval.active_siblings, ["active"]);
+    }
+
+    #[test]
+    fn legacy_progress_preserves_cached_snapshot_and_owned_tag() {
+        let update: Update = Arc::new(serde_json::from_value(serde_json::json!({
+            "workspaceId":"ws", "status":"blocked", "error":null,
+            "blockedSource":{"kind":"change_request","forge":"github","number":7,"headRepository":"Dev/widgets"},
+            "detail":{"type":"worktree_setup","worktreePath":"repo","branchName":"feature","log":"log","commands":[]}
+        })).unwrap());
+        let original = update.snapshot.clone();
+        let SessionOutboundMessage::WorkspaceSetupProgress { payload } =
+            progress(&update, Some("tag".into()), false)
+        else {
+            unreachable!()
+        };
+        assert_eq!(payload.subscription_id.as_deref(), Some("tag"));
+        assert_eq!(payload.snapshot.status, Status::Failed);
+        assert_eq!(payload.snapshot.blocked_source, original.blocked_source);
+        assert_eq!(payload.snapshot.detail, original.detail);
+        assert_eq!(update.snapshot, original);
+        let mut failed = payload.snapshot;
+        failed.error = Some("command failed".into()).into();
+        let expected = failed.clone();
+        project_snapshot(&mut failed, false);
+        assert_eq!(failed, expected);
     }
 }

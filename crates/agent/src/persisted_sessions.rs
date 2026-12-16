@@ -1,5 +1,6 @@
 //! Blocking, offline discovery and replay of Claude Code project transcripts.
 mod replay;
+pub use replay::envelope;
 mod workflow;
 use replay::{ChildHistoryEntry, subtitle, translate};
 
@@ -39,8 +40,35 @@ pub fn claude_config_dir() -> io::Result<PathBuf> {
 
 pub fn claude_project_dir(root: &Path, cwd: &Path) -> PathBuf {
     let canonical = cwd.canonicalize().unwrap_or_else(|_| cwd.to_owned());
-    root.join("projects")
-        .join(encode(&canonical.to_string_lossy()))
+    let path = canonical.to_string_lossy();
+    #[cfg(target_os = "macos")]
+    let path = normalize_project_path(path);
+    root.join("projects").join(encode(&path))
+}
+
+#[cfg(target_os = "macos")]
+fn normalize_project_path(path: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, str> {
+    if path.is_ascii() {
+        return path;
+    }
+    // Use the system Unicode normalizer without loading user Perl modules.
+    std::process::Command::new("/usr/bin/perl")
+        .env_clear()
+        .args([
+            "-T",
+            "-CAO",
+            "-MUnicode::Normalize=NFC",
+            "-e",
+            "print NFC($ARGV[0])",
+            "--",
+        ])
+        .arg(path.as_ref())
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .map(std::borrow::Cow::Owned)
+        .unwrap_or(path)
 }
 
 fn encode(path: &str) -> String {
@@ -412,7 +440,14 @@ fn content_frame(mut row: Value, session_id: &str) -> Option<ClaudeInboundFrame>
                     && visible(text)
                     && let Some(part) = prompt(text)
                 {
-                    parts.push(part);
+                    // An empty (image-only) delivery still needs its marker delimiter.
+                    if text.starts_with("\n\n<paseo-message ")
+                        && envelope::decode(text, None).is_some()
+                    {
+                        parts.push(text.to_owned());
+                    } else {
+                        parts.push(part);
+                    }
                 }
             }
         }
@@ -484,6 +519,23 @@ mod tests {
         assert_eq!(
             encode(&"a".repeat(201)),
             format!("{}-rkvsv5", "a".repeat(200))
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn claude_project_dir_normalizes_before_replacement_and_hashing() {
+        let root = Path::new("config");
+        let projects = root.join("projects");
+        assert_eq!(
+            claude_project_dir(root, Path::new("/cafe\u{301}")),
+            projects.join("-caf-")
+        );
+        let prefix = "a".repeat(199);
+        let cwd = format!("{prefix}e\u{301}😀");
+        assert_eq!(
+            claude_project_dir(root, Path::new(&cwd)),
+            projects.join(format!("{prefix}--2n5xm3"))
         );
     }
 

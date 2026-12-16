@@ -180,11 +180,17 @@ fn run() -> i32 {
                     &PluginHostEvent::LifecycleResult { request_id, reply },
                 );
             };
-            if let Err(error) = runtime.enqueue_lifecycle(target, payload, reply.clone()) {
+            if let Err(error) =
+                runtime.enqueue_lifecycle(request_id, target, payload, reply.clone())
+            {
                 reply(Err(error));
             }
         };
         match command {
+            PluginHostCommand::HookCancel { request_id }
+            | PluginHostCommand::WorktreeCancel { request_id } => {
+                let _ = runtime.cancel_lifecycle(request_id);
+            }
             PluginHostCommand::Hook {
                 request_id,
                 name,

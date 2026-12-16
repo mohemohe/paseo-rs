@@ -296,7 +296,7 @@ pub(super) async fn hydrate_from_root(
     record: &StoredAgentRecord,
     root: Result<PathBuf, String>,
 ) -> Result<u64, String> {
-    let history = stage_history(inner, record, root).await?;
+    let history = stage_history(inner, record, root, false).await?;
     provider_work::apply_history(inner, record, history.children).await;
     Ok(history.size)
 }
@@ -304,6 +304,7 @@ pub(super) async fn hydrate_from_root(
 #[derive(Default)]
 pub(super) struct History {
     pub size: u64,
+    pub append: Option<paseo_core::timeline::TimelineAppendResult>,
     pub title: Option<String>,
     pub children: children::ChildHistory,
 }
@@ -329,28 +330,23 @@ fn read_history(
     Ok((replay.root, children))
 }
 
-/// An existing root remains authoritative, but the in-memory children may be
-/// missing after restart. Defer publishing them until registration succeeds.
+/// Only archived imports reconcile existing roots. Always stage children until
+/// registration succeeds, since they may be missing after restart.
 pub(super) async fn stage_history(
     inner: &AgentServiceInner,
     record: &StoredAgentRecord,
     root: Result<PathBuf, String>,
+    reimport: bool,
 ) -> Result<History, String> {
     let scope = TimelineScope::root(record.id.clone());
     let cwd = PathBuf::from(&record.cwd);
     let session_id = stored_resume_session_id(record);
     with_agent_database(inner.paseo_home.clone(), move |database| {
         let backend = create_sqlite_timeline_backend(database);
-        let size = || {
-            backend
-                .head(&scope)
-                .map_err(|error| error.to_string())?
-                .map(|head| u64::try_from(head.size).map_err(|error| error.to_string()))
-                .transpose()
-        };
-        let existing = size()?;
+        let head = backend.head(&scope).map_err(|e| e.to_string())?;
+        let reconcile = head.as_ref().filter(|h| reimport && can_reconcile(h));
         let mut history = History {
-            size: existing.unwrap_or_default(),
+            size: u64::try_from(head.as_ref().map_or(0, |h| h.size)).map_err(|e| e.to_string())?,
             ..History::default()
         };
         let Some(session_id) = session_id else {
@@ -358,14 +354,22 @@ pub(super) async fn stage_history(
         };
         let (rows, children) = match root.and_then(|root| read_history(&root, &session_id, &cwd)) {
             Ok(replay) => replay,
-            Err(error) if existing.is_some() => {
+            Err(error) if head.is_some() && reconcile.is_none() => {
                 eprintln!("Failed to read child history for session {session_id}: {error}");
                 return Ok(history);
             }
             Err(error) => return Err(error),
         };
         history.children = children;
-        if existing.is_some() {
+        if let Some(head) = reconcile {
+            let (_, commit) = reconcile_entries(&backend, &scope, head, replay_entries(rows)?)?;
+            if let Some(commit) = commit {
+                history.size = u64::try_from(commit.head.size).map_err(|e| e.to_string())?;
+                history.append = Some(commit);
+            }
+            return Ok(history);
+        }
+        if head.is_some() {
             return Ok(history);
         }
         let title = rows
@@ -387,7 +391,9 @@ pub(super) async fn stage_history(
                 history.title = title;
             }
             paseo_core::timeline::TimelineImportOutcome::Kept => {
-                history.size = size()?.unwrap_or_default()
+                let latest = backend.head(&scope).map_err(|e| e.to_string())?;
+                history.size =
+                    u64::try_from(latest.map_or(0, |h| h.size)).map_err(|e| e.to_string())?;
             }
         }
         Ok(history)
@@ -425,45 +431,36 @@ fn limit_replay_content(entries: &mut [TimelineEntry]) {
     }
 }
 
-async fn reconcile_history(inner: &Arc<AgentServiceInner>, agent_id: &str) -> Result<bool, String> {
+fn can_reconcile(head: &paseo_core::timeline::TimelineHead) -> bool {
+    head.rewind.is_none() && head.provider_switch.is_none()
+}
+
+fn reconcile_entries(
+    backend: &paseo_core::timeline::SqliteTimelineBackend<'_>,
+    scope: &TimelineScope,
+    head: &paseo_core::timeline::TimelineHead,
+    mut entries: Vec<TimelineEntry>,
+) -> Result<(bool, Option<paseo_core::timeline::TimelineAppendResult>), String> {
     use paseo_core::provider_history::{ProviderHistoryPlan, plan_provider_history};
-    let record = load_agent_record(inner, agent_id).await?;
-    let Some(session_id) = stored_resume_session_id(&record) else {
-        return Ok(false);
-    };
-    let provider = claude_provider(inner).await?;
-    let launch = resolve_claude_launch(inner, &provider, record.launch_env.as_ref())?;
-    let root = claude_root(&launch.env)?;
-    let scope = TimelineScope::root(agent_id);
-    let cwd = PathBuf::from(&record.cwd);
-    let (diverged, commit) = with_agent_database(inner.paseo_home.clone(), move |database| {
-        let backend = create_sqlite_timeline_backend(database);
-        let head = backend
-            .head(&scope)
-            .map_err(|e| e.to_string())?
-            .ok_or("Missing timeline")?;
-        if head.rewind.is_some() || head.provider_switch.is_some() {
-            return Ok((false, None));
+    let prompts = backend.prompt_rows(scope).map_err(|e| e.to_string())?;
+    match plan_provider_history(&prompts, &entries, head.active_segment_start_seq) {
+        ProviderHistoryPlan::Unchanged => Ok((false, None)),
+        ProviderHistoryPlan::Diverged => Ok((true, None)),
+        ProviderHistoryPlan::Append { from } => {
+            limit_replay_content(&mut entries[from..]);
+            let commit = backend
+                .append(scope, &entries[from..])
+                .map_err(|e| e.to_string())?;
+            Ok((false, Some(commit)))
         }
-        let (history, children) = read_history(&root, &session_id, &cwd)?;
-        let mut entries = replay_entries(history)?;
-        let prompts = backend.prompt_rows(&scope).map_err(|e| e.to_string())?;
-        match plan_provider_history(&prompts, &entries, head.active_segment_start_seq) {
-            ProviderHistoryPlan::Unchanged => Ok((false, None)),
-            ProviderHistoryPlan::Diverged => Ok((true, None)),
-            ProviderHistoryPlan::Append { from } => {
-                limit_replay_content(&mut entries[from..]);
-                let commit = backend
-                    .append(&scope, &entries[from..])
-                    .map_err(|e| e.to_string())?;
-                Ok((false, Some((commit, children))))
-            }
-        }
-    })
-    .await?;
-    let Some((commit, children)) = commit else {
-        return Ok(diverged);
-    };
+    }
+}
+
+pub(super) async fn publish_append(
+    inner: &Arc<AgentServiceInner>,
+    agent_id: &str,
+    commit: paseo_core::timeline::TimelineAppendResult,
+) -> Result<(), String> {
     for row in commit.rows {
         deliver_agent_stream(
             inner.clone(),
@@ -485,6 +482,38 @@ async fn reconcile_history(inner: &Arc<AgentServiceInner>, agent_id: &str) -> Re
         )
         .await;
     }
+    Ok(())
+}
+
+async fn reconcile_history(inner: &Arc<AgentServiceInner>, agent_id: &str) -> Result<bool, String> {
+    let record = load_agent_record(inner, agent_id).await?;
+    let Some(session_id) = stored_resume_session_id(&record) else {
+        return Ok(false);
+    };
+    let provider = claude_provider(inner).await?;
+    let launch = resolve_claude_launch(inner, &provider, record.launch_env.as_ref())?;
+    let root = claude_root(&launch.env)?;
+    let scope = TimelineScope::root(agent_id);
+    let cwd = PathBuf::from(&record.cwd);
+    let (diverged, commit) = with_agent_database(inner.paseo_home.clone(), move |database| {
+        let backend = create_sqlite_timeline_backend(database);
+        let head = backend
+            .head(&scope)
+            .map_err(|e| e.to_string())?
+            .ok_or("Missing timeline")?;
+        if !can_reconcile(&head) {
+            return Ok((false, None));
+        }
+        let (history, children) = read_history(&root, &session_id, &cwd)?;
+        let (diverged, commit) =
+            reconcile_entries(&backend, &scope, &head, replay_entries(history)?)?;
+        Ok((diverged, commit.map(|commit| (commit, children))))
+    })
+    .await?;
+    let Some((commit, children)) = commit else {
+        return Ok(diverged);
+    };
+    publish_append(inner, agent_id, commit).await?;
     provider_work::apply_history(inner, &record, children).await;
     if let Some((record, ())) = update_activity(inner, agent_id, |record| {
         record.updated_at = workspace_actions::next_updated_at(record);

@@ -342,7 +342,6 @@ impl WorkspaceUpdatePublisher {
         let seed = super::naming::Seed::workspace(&request);
         let identity = identity_for("workspace", &request.request_id);
         let _receipt = self.inner.receipt_locks.lock(identity.clone()).await;
-        let _provisioning = self.inner.operation_lock.lock().await;
         let worktree = matches!(
             request.source,
             paseo_protocol::WorkspaceCreateSource::Worktree { .. }
@@ -361,9 +360,13 @@ impl WorkspaceUpdatePublisher {
                 .0
                 .unwrap_or_else(|| "Workspace creation failed".into())
         })?;
-        if outcome.created {
-            self.publish_upsert(&workspace.id).await;
-            drop(_provisioning);
+        if let Some(publication) = outcome.publication {
+            if worktree {
+                self.publish_agent_status(&workspace.id).await;
+            } else {
+                self.publish_upsert(&workspace.id).await;
+            }
+            drop(publication);
             self.schedule_naming(&workspace.id, seed, worktree).await;
             if worktree {
                 self.schedule_worktree_setup(&workspace.id).await;

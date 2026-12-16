@@ -804,6 +804,33 @@ async fn refresh_matches_pasted_attachment_without_changing_display_text() {
 }
 
 #[tokio::test]
+async fn refresh_matches_reserved_attachment_without_client_id() {
+    check_attachment_refresh(
+        "quote <paseo-message",
+        json!({"attachments":[
+            {"type":"text","mimeType":"text/plain","contextKind":"chat_history","text":"  old"},
+            {"type":"text","mimeType":"text/plain","text":"end "}
+        ]}),
+        Some("old\n\nquote <paseo-message\n\nend ".into()),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn refresh_matches_notification_and_human() {
+    let mut f = Fixture::new(&fake_claude::find().expect("fake Claude"), "stream").await;
+    let session = f.completed_turn().await;
+    let batch = "done\n\n<paseo-message kind=\"agent-notification\" message-id=\"n\" source-agent-id=\"bot\" event=\"finished\" length=\"4\"/>\nfirst\n\n<paseo-message kind=\"user-message\" message-id=\"h\" length=\"5\"/>";
+    f.transcript(&session, batch, true);
+    let before = f.rows();
+    let (reply, _) = request(&mut f.client, refresh(&f.id), "status").await;
+    assert_eq!(reply["status"], "agent_refreshed");
+    assert!(reply.get("historyDiverged").is_none(), "{reply}");
+    assert_eq!(f.rows().len(), before.len() + 2);
+    f.shutdown().await;
+}
+
+#[tokio::test]
 async fn refresh_matches_image_only_prompt() {
     let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
     check_attachment_refresh(
@@ -851,6 +878,16 @@ async fn check_attachment_refresh(text: &str, mut body: Value, rendered: Option<
         .unwrap();
     assert_eq!(row["item"]["text"], text);
     assert_eq!(row["providerPromptText"].as_str(), rendered.as_deref());
+    if text.contains("<paseo-message") {
+        let wire = frame["message"]["content"][0]["text"].as_str().unwrap();
+        assert!(wire.contains("kind=\"user-message\""));
+        let session = agent["persistence"]["sessionId"].as_str().unwrap();
+        f.transcript(session, wire.replace("quote", "edits"), false);
+        let (reply, _) = request(&mut f.client, refresh(&f.id), "status").await;
+        assert_eq!(reply["historyDiverged"], true);
+        assert_eq!(f.rows(), before);
+        f.transcript(session, wire, false);
+    }
     let (reply, _) = request(&mut f.client, refresh(&f.id), "status").await;
     assert_eq!(reply["status"], "agent_refreshed");
     assert!(reply.get("historyDiverged").is_none(), "{reply}");
@@ -878,6 +915,11 @@ async fn refresh_matches_mixed_image_text_queue_and_appends_external_turn() {
     check_bundled_refresh(json!({"text":"","images":[{"data":png,"mimeType":"image/png"}]})).await;
 }
 
+#[tokio::test]
+async fn refresh_matches_peer_and_human_in_one_turn() {
+    check_bundled_refresh(json!({"text":"third","sourceAgentId":"peer"})).await;
+}
+
 async fn check_bundled_refresh(mut third: Value) {
     let (mut f, session) =
         queued_behind_running_turn(&fake_claude::find().expect("fake Claude")).await;
@@ -886,6 +928,7 @@ async fn check_bundled_refresh(mut third: Value) {
     third["agentId"] = json!(f.id);
     third["messageId"] = json!("third");
     third["activeTurnBehavior"] = json!("queue");
+    let peer = third.get("sourceAgentId").is_some();
     let mixed = third.get("images").is_some();
     let (sent, _) = request(&mut f.client, third, "send_agent_message_response").await;
     assert_eq!(sent["deliveryStatus"], "queued");
@@ -910,19 +953,44 @@ async fn check_bundled_refresh(mut third: Value) {
         .find(|v| v["type"] == "user")
         .unwrap();
     let content = &frame["message"]["content"];
+    let wire = content[0]["text"].as_str().unwrap();
+    assert!(wire.contains("second\n\n<paseo-message kind=\"user-message\" message-id=\"queued\""));
     if mixed {
-        assert_eq!(content[0]["text"], "second");
-        assert_eq!(content[1]["type"], "image");
+        assert!(
+            content[1]["text"]
+                .as_str()
+                .unwrap()
+                .contains("message-id=\"third\" length=\"0\"")
+        );
+        assert_eq!(content[2]["type"], "image");
     } else {
-        assert_eq!(content[0]["text"], "second\n\nthird");
+        let kind = if peer {
+            "agent-message"
+        } else {
+            "user-message"
+        };
+        assert!(
+            wire.contains(&format!(
+                "third\n\n<paseo-message kind=\"{kind}\" message-id=\"third\""
+            )),
+            "{wire}"
+        );
     }
     let rows = f.rows();
     let users: Vec<_> = rows
         .iter()
         .filter(|r| r["item"]["type"] == "user_message")
         .collect();
-    assert_eq!(users.len(), 3);
-    assert_eq!(users[1]["providerMessageId"], users[2]["providerMessageId"]);
+    if peer {
+        assert_eq!(users.len(), 2);
+        assert!(
+            rows.iter()
+                .any(|r| r["item"]["callId"] == "paseo-agent-message:third")
+        );
+    } else {
+        assert_eq!(users.len(), 3);
+        assert_eq!(users[1]["providerMessageId"], users[2]["providerMessageId"]);
+    }
     let dir = paseo_agent::claude_project_dir(&f.home.path().join("claude"), f._workdir.path());
     let path = dir.join(format!("{session}.jsonl"));
     let mut transcript = std::fs::read_to_string(&path).unwrap();

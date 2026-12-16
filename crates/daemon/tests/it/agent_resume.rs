@@ -888,6 +888,111 @@ fn stored_queue(home: &Path, agent_id: &str) -> Vec<(String, QueuedMessageState,
         .collect()
 }
 
+#[tokio::test]
+async fn restart_resumes_only_enabled_unarchived_running_agents_once() {
+    let fake = fake_claude::find().expect("fake Claude");
+    for (enabled, archived) in [(true, false), (false, false), (true, true)] {
+        check_restart(&fake, enabled, archived).await;
+    }
+}
+
+async fn check_restart(fake: &Path, enabled: bool, archived: bool) {
+    let home = tempfile::tempdir().expect("temp PASEO_HOME");
+    let workdir = tempfile::tempdir().expect("temp agent working directory");
+    let record_dir = home.path().join("fake-claude-record");
+    let config_path = home.path().join("config.json");
+    let mut config = json!({"agents":{"providers":{"claude":{"command":[fake]}}}});
+    if enabled {
+        config["agents"]["resumeOnStartup"] = json!(true);
+        config["agents"]["resumePrompt"] = json!("Continue the interrupted turn.");
+    }
+    std::fs::write(config_path, config.to_string()).unwrap();
+
+    let handle = start_test_daemon(home.path()).await;
+    let mut client = connect(handle.local_addr()).await;
+    let agent_id = create_agent_with_script(
+        &mut client,
+        "create",
+        workdir.path(),
+        &record_dir,
+        "interrupt",
+    )
+    .await;
+    send_prompt(&mut client, "send-running", &agent_id, "hold a turn open").await;
+    let mut accepted = false;
+    let mut started = false;
+    while !(accepted && started) {
+        let message = receive_session_message(&mut client).await;
+        if is_response(&message, "send_agent_message_response", "send-running") {
+            assert_accepted(&message);
+            accepted = true;
+        }
+        started |= is_stream_event(&message, &agent_id, "turn_started");
+    }
+    if enabled && !archived {
+        send_message(
+            &mut client,
+            "hold",
+            &agent_id,
+            "stay queued",
+            Some("held"),
+            Some("queue"),
+        )
+        .await;
+        assert_accepted(&receive_send_outcome(&mut client, "hold").await.0);
+    }
+    drop(client);
+    shutdown_cleanly(handle).await;
+    if enabled && !archived {
+        let database = open_paseo_database(home.path(), &[AGENT_MESSAGE_QUEUE_SCHEMA]).unwrap();
+        create_sqlite_agent_message_queue_store(&database)
+            .mark_held(&agent_id)
+            .unwrap();
+        database.close().unwrap();
+    }
+    let path = find_agent_record(&home.path().join("agents"), &agent_id).unwrap();
+    let read = || serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap();
+    let mut record = read();
+    assert_eq!(record["resumeOnStartup"], enabled);
+    if archived {
+        record["archivedAt"] = json!("2026-01-01T00:00:00Z");
+        std::fs::write(&path, record.to_string()).unwrap();
+    }
+    set_stored_fake_script(home.path(), &agent_id, "stream");
+    let handle = start_test_daemon(home.path()).await;
+    let mut client = connect(handle.local_addr()).await;
+    send_session_message(
+        &mut client,
+        json!({
+            "type":"wait_for_finish_request", "requestId":"wait-restart",
+            "agentId":agent_id, "timeoutMs":5000
+        }),
+    )
+    .await;
+    loop {
+        let message = receive_session_message(&mut client).await;
+        if is_response(&message, "wait_for_finish_response", "wait-restart") {
+            assert_eq!(message["payload"]["status"], "idle", "{message}");
+            break;
+        }
+    }
+    drop(client);
+    shutdown_cleanly(handle).await;
+    assert_eq!(read()["resumeOnStartup"], false);
+    if enabled && !archived {
+        assert_eq!(
+            stored_queue(home.path(), &agent_id),
+            vec![("held".into(), QueuedMessageState::Queued, true)]
+        );
+        assert_eq!(
+            recorded_user_prompts(&record_dir),
+            ["Continue the interrupted turn."]
+        );
+    } else {
+        assert_eq!(recorded_user_prompts(&record_dir), ["hold a turn open"]);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queued_message_retry_after_restart_resumes_the_agent_and_dispatches_it_once() {
     let Some(fake) = require_fake_claude(

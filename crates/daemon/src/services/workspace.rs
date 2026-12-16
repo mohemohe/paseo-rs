@@ -137,18 +137,19 @@ impl WorkspaceDelivery {
 struct KeyedLocks(Mutex<HashMap<String, Weak<AsyncMutex<()>>>>);
 
 impl KeyedLocks {
+    fn gate(&self, key: String) -> Arc<AsyncMutex<()>> {
+        let mut gates = self.0.lock().expect("workspace locks poisoned");
+        gates.retain(|_, gate| gate.strong_count() > 0);
+        let entry = gates.entry(key).or_default();
+        entry.upgrade().unwrap_or_else(|| {
+            let gate = Arc::new(AsyncMutex::new(()));
+            *entry = Arc::downgrade(&gate);
+            gate
+        })
+    }
+
     async fn lock(&self, key: String) -> tokio::sync::OwnedMutexGuard<()> {
-        let gate = {
-            let mut gates = self.0.lock().expect("workspace locks poisoned");
-            gates.retain(|_, gate| gate.strong_count() > 0);
-            let entry = gates.entry(key).or_default();
-            entry.upgrade().unwrap_or_else(|| {
-                let gate = Arc::new(AsyncMutex::new(()));
-                *entry = Arc::downgrade(&gate);
-                gate
-            })
-        };
-        gate.lock_owned().await
+        self.gate(key).lock_owned().await
     }
 }
 
@@ -170,10 +171,10 @@ struct WorkspaceServiceInner {
     archives: archive::ArchiveOperations,
     /// Preserve the entry time while the winning status remains unchanged.
     status_history: Mutex<HashMap<String, (paseo_protocol::WorkspaceStatus, String)>>,
-    /// Serializes create provision+broadcast against fetch subscribe+bootstrap
+    /// Serializes registration+broadcast against fetch subscribe+bootstrap
     /// so a concurrent create is either fully inside the bootstrap entries or
     /// fully after them, matching upstream's bootstrap coalescing outcome.
-    operation_lock: AsyncMutex<()>,
+    operation_lock: Arc<AsyncMutex<()>>,
     /// Serializes the publication of a workspace another service already registered against
     /// fetch subscribe+bootstrap. It is never held across provisioning, so such a publication
     /// does not wait behind another creation's git work (upstream awaits it during
@@ -283,7 +284,7 @@ impl WorkspaceService {
                 workspaces: registries.workspaces.clone(),
                 directory: Arc::new(DirectorySync::new()),
                 paseo_home,
-                operation_lock: AsyncMutex::new(()),
+                operation_lock: Arc::default(),
                 publication_lock: AsyncMutex::new(()),
                 subscribers: Mutex::new(HashMap::new()),
                 git,
@@ -619,7 +620,6 @@ async fn run_create_request(
     } else {
         None
     };
-    let provisioning = inner.operation_lock.lock().await;
     let live_caller = match payload.caller_agent_id.as_deref() {
         Some(id) => agents.has_live_agent(id).await,
         None => false,
@@ -657,11 +657,16 @@ async fn run_create_request(
     match outcome {
         Ok(CreationOutcome {
             mut snapshot,
-            created,
+            publication,
         }) => {
+            let created = publication.is_some();
             let mut workspace = snapshot.workspace.clone();
             if let Some(descriptor) = workspace.as_deref_mut() {
-                runtime::warm_descriptor(&inner.git, descriptor).await;
+                if created && matches!(payload.source, WorkspaceCreateSource::Worktree { .. }) {
+                    runtime::apply_cached_git(&inner.git, descriptor);
+                } else {
+                    runtime::warm_descriptor(&inner.git, descriptor).await;
+                }
                 if created {
                     let mut update = descriptor.clone();
                     // The creation receipt stores the base descriptor. Publish the
@@ -674,7 +679,7 @@ async fn run_create_request(
                     broadcast_created(&inner, &ctx, &update).await;
                 }
             }
-            drop(provisioning);
+            drop(publication);
             if created && let Some(descriptor) = workspace.as_deref() {
                 let publisher = WorkspaceUpdatePublisher {
                     inner: inner.clone(),
@@ -1225,7 +1230,8 @@ fn collect_metadata(value: &Value, depth: u8, fields: &mut Vec<String>) {
 
 struct CreationOutcome {
     snapshot: CreationSnapshot,
-    created: bool,
+    // Only a new registration needs publication before bootstrap can resume.
+    publication: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 /// The agent lifecycle commits its snapshot before dispatching the prompt. A crash
@@ -1476,7 +1482,7 @@ fn run_create_flow_with_pr(
             }
             return Ok(CreationOutcome {
                 snapshot: existing.snapshot.clone(),
-                created: false,
+                publication: None,
             });
         }
         if let Some(stage) = existing.in_flight.clone() {
@@ -1500,7 +1506,7 @@ fn run_create_flow_with_pr(
             if lifecycle_response {
                 return Ok(CreationOutcome {
                     snapshot: record.snapshot,
-                    created: false,
+                    publication: None,
                 });
             }
             return Err(CreateError::coded(
@@ -1613,7 +1619,7 @@ fn run_create_flow_with_pr(
     }
 
     if record.snapshot.workspace.is_some() {
-        return finish_provisioning(store, identity, record, false);
+        return finish_provisioning(store, identity, record, None);
     }
 
     record.in_flight = Some("workspace".to_owned());
@@ -1627,6 +1633,7 @@ fn run_create_flow_with_pr(
         match (provision_error, &payload.source, &directory_cwd) {
             (Some(error), _, _) => Err(error),
             (None, WorkspaceCreateSource::Directory { project_id, .. }, Some(cwd)) => {
+                let publication = inner.operation_lock.clone().blocking_lock_owned();
                 provision_directory_workspace(
                     inner,
                     cwd,
@@ -1636,14 +1643,36 @@ fn run_create_flow_with_pr(
                     inheritance,
                     &workspace_id,
                 )
+                .map(|records| (records, publication))
             }
-            _ => provision_worktree_source(inner, payload, &workspace_id, inheritance, prepared),
+            _ => {
+                let request =
+                    worktree_request(inner, payload, &workspace_id, inheritance, prepared)?;
+                let (provisioned, publication) = worktree::provision_worktree_workspace(
+                    inner,
+                    &request,
+                    Some((identity, &record)),
+                )?;
+                Ok((
+                    (provisioned.workspace, Some(provisioned.project)),
+                    publication,
+                ))
+            }
         }
     });
 
-    let (workspace_record, project_record) = match provisioned {
+    let ((workspace_record, project_record), publication) = match provisioned {
         Ok(records) => records,
         Err(error) => {
+            // A concurrent replacement must survive even a failed checkout or rollback.
+            if store
+                .read(identity)
+                .map_err(|e| CreateError::internal(e.to_string()))?
+                .as_ref()
+                != Some(&record)
+            {
+                return Err(error);
+            }
             record.in_flight = None;
             publish_failure(
                 store,
@@ -1663,7 +1692,7 @@ fn run_create_flow_with_pr(
             if caller_failed || lifecycle_response {
                 return Ok(CreationOutcome {
                     snapshot: record.snapshot,
-                    created: false,
+                    publication: None,
                 });
             }
             return Err(error);
@@ -1692,14 +1721,14 @@ fn run_create_flow_with_pr(
     .map_err(|error| {
         CreateError::internal(format!("failed to update creation receipt: {error}"))
     })?;
-    finish_provisioning(store, identity, record, true)
+    finish_provisioning(store, identity, record, Some(publication))
 }
 
 fn finish_provisioning(
     store: &CreationStore,
     identity: &str,
     mut record: CreationRecord,
-    created: bool,
+    publication: Option<tokio::sync::OwnedMutexGuard<()>>,
 ) -> Result<CreationOutcome, CreateError> {
     if !record.snapshot.agent_id.is_null() && record.snapshot.agent.is_none() {
         record.in_flight = Some("agent".to_owned());
@@ -1721,19 +1750,19 @@ fn finish_provisioning(
 
     Ok(CreationOutcome {
         snapshot: record.snapshot,
-        created,
+        publication,
     })
 }
 
 /// Upstream `handleWorkspaceCreateWorktree` (session.ts:8197): create the worktree from the
 /// source checkout and register it as a Paseo-owned worktree workspace.
-fn provision_worktree_source(
+fn worktree_request(
     inner: &WorkspaceServiceInner,
     payload: &WorkspaceCreateRequestPayload,
     workspace_id: &str,
     inheritance: WorkspaceInheritance,
     prepared: Option<worktree::ChangeRequest>,
-) -> Result<(WorkspaceRecord, Option<ProjectRecord>), CreateError> {
+) -> Result<worktree::WorktreeRequest, CreateError> {
     let WorkspaceCreateSource::Worktree {
         cwd,
         project_id,
@@ -1748,7 +1777,7 @@ fn provision_worktree_source(
     else {
         return Err(CreateError::internal("Unexpected workspace source"));
     };
-    let request = worktree::WorktreeRequest {
+    Ok(worktree::WorktreeRequest {
         cwd: cwd.clone(),
         project_id: project_id.clone(),
         worktree_slug: worktree_slug.clone(),
@@ -1768,14 +1797,7 @@ fn provision_worktree_source(
         metadata: payload.metadata.clone(),
         background: inheritance.background,
         parent_workspace_id: inheritance.parent,
-    };
-    let provisioned = worktree::provision_worktree_workspace(
-        &inner.paseo_home,
-        &inner.projects,
-        &inner.workspaces,
-        &request,
-    )?;
-    Ok((provisioned.workspace, Some(provisioned.project)))
+    })
 }
 
 fn creation_kind_name(kind: CreationKind) -> &'static str {

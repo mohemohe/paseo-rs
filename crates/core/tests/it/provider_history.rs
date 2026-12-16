@@ -185,3 +185,24 @@ fn peer_delivery_does_not_start_an_external_turn() {
     );
     assert_eq!(plan_provider_history(&rows, &entries, 0), Unchanged);
 }
+
+#[test]
+fn projected_batch_ignores_deliveries_but_checks_human_body_and_provider_id() {
+    let mut human = row(1, "typed");
+    human.row.provider_message_id = Some("batch".into());
+    human.row.provider_prompt_text = Some("old\n\nquote <paseo-message".into());
+    let rows = [human];
+    let mut entries = [
+        TimelineEntry::new(json!({"type":"tool_call","name":"agent_message"})),
+        TimelineEntry::new(json!({"type":"tool_call","name":"agent_finished"})),
+        TimelineEntry::new(
+            json!({"type":"user_message","messageId":"batch","clientMessageId":"q","text":"old\n\nquote <paseo-message"}),
+        ),
+    ];
+    assert_eq!(plan_provider_history(&rows, &entries, 0), Unchanged);
+    entries[2].item["messageId"] = json!("other");
+    assert_eq!(plan_provider_history(&rows, &entries, 0), Diverged);
+    entries[2].item["messageId"] = json!("batch");
+    entries[2].item["text"] = json!("new\n\nquote <paseo-message");
+    assert_eq!(plan_provider_history(&rows, &entries, 0), Diverged);
+}

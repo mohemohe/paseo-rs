@@ -64,6 +64,19 @@ fn resolve_config_dir(
 }
 
 #[test]
+fn claude_project_dir_uses_process_cwd_for_relative_config() {
+    let env = std::collections::BTreeMap::from([("CLAUDE_CONFIG_DIR".into(), "relative".into())]);
+    let root = claude_config_dir(&env).unwrap();
+    assert!(root.is_relative());
+    let project =
+        crate::persisted_sessions::claude_project_dir(&root, std::path::Path::new("/workspace"));
+    assert_eq!(
+        std::path::absolute(project.parent().unwrap()).unwrap(),
+        std::env::current_dir().unwrap().join("relative/projects")
+    );
+}
+
+#[test]
 fn config_dir_uses_shell_before_inherited_and_after_overrides() {
     let key = "CLAUDE_CONFIG_DIR".to_owned();
     let shell = Env::from([(key.clone(), "/shell".into())]);

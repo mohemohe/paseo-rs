@@ -55,6 +55,14 @@ pub enum PluginHostCommand {
         plugin_id: String,
         bundle: RuntimePluginBundle,
     },
+    #[serde(rename = "hook.cancel")]
+    HookCancel {
+        request_id: u64,
+    },
+    #[serde(rename = "worktree.cancel")]
+    WorktreeCancel {
+        request_id: u64,
+    },
     Hook {
         request_id: u64,
         name: String,
@@ -192,6 +200,9 @@ pub enum PluginHostEvent {
     },
     LifecycleChanged {
         lifecycle: LifecycleCapabilities,
+    },
+    LifecycleCanceled {
+        request_id: u64,
     },
     LifecycleResult {
         request_id: u64,

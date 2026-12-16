@@ -149,11 +149,11 @@ impl Fixture {
             .await
     }
 
-    async fn check_history(&mut self, reply: &Value) {
+    async fn check_history(&mut self, reply: &Value, size: usize) {
         assert_eq!(reply["status"], "agent_resumed", "{reply}");
         assert_eq!(reply["agent"]["id"], reply["agentId"]);
         assert_eq!(reply["agent"]["persistence"]["sessionId"], SESSION);
-        assert_eq!(reply["timelineSize"], 3);
+        assert_eq!(reply["timelineSize"], size);
         let page = self
             .client
             .request(
@@ -163,13 +163,17 @@ impl Fixture {
             )
             .await;
         let rows = page["entries"].as_array().unwrap();
-        assert_eq!(rows.len(), 3, "{page}");
+        assert_eq!(rows.len(), size, "{page}");
         assert_eq!(rows[0]["timestamp"], FIRST);
         assert_eq!(rows[0]["item"]["messageId"], "original");
         assert_eq!(rows[0]["item"]["text"], "Fix the parser");
         assert_eq!(rows[1]["item"]["type"], "assistant_message");
         assert_eq!(rows[1]["item"]["text"], "Done");
         assert_eq!(rows[2]["item"]["messageId"], "follow-up");
+        if size == 4 {
+            assert_eq!(rows[3]["item"]["messageId"], "later");
+            assert_eq!(rows[3]["item"]["text"], "External turn");
+        }
     }
 }
 
@@ -305,7 +309,7 @@ async fn missing_claude_executable_rejects_fresh_import() {
 async fn import_seeds_history_hides_active_handle_and_continues_on_next_prompt() {
     let mut f = Fixture::new().await;
     let reply = f.import().await;
-    f.check_history(&reply).await;
+    f.check_history(&reply, 3).await;
     assert_eq!(reply["agent"]["title"], "Maintenance");
     assert!(recorded_user_prompts(&f.record).is_empty());
     let list = f.list(json!({})).await;
@@ -469,13 +473,20 @@ async fn archived_session_reimports_into_sibling_without_duplicating_history() {
         f.list(json!({})).await["entries"][0]["providerHandleId"],
         SESSION
     );
-    // The provider history may have moved on. A stored scope remains authoritative.
     let transcript =
         claude_project_dir(&f.home.path().join("claude"), &f.cwd).join(format!("{SESSION}.jsonl"));
     let extra = json!({"type":"user","sessionId":SESSION,"cwd":f.cwd,"uuid":"later",
         "message":{"role":"user","content":"External turn"}});
     let contents = fs::read_to_string(&transcript).unwrap();
-    fs::write(transcript, format!("{contents}{extra}\n")).unwrap();
+    let extended = format!("{contents}{extra}\n");
+    fs::write(&transcript, &extended).unwrap();
+    let mut observer = Client::connect(&f.daemon, None).await;
+    observer
+        .request(
+            json!({"type":"agent.timeline.set_subscription.request","agentIds":[id]}),
+            "agent.timeline.set_subscription.response",
+        )
+        .await;
     let restored = f
         .client
         .request(
@@ -484,7 +495,11 @@ async fn archived_session_reimports_into_sibling_without_duplicating_history() {
             "status",
         )
         .await;
-    f.check_history(&restored).await;
+    f.check_history(&restored, 4).await;
+    let row = observer.event("agent_stream").await;
+    assert_eq!(row["agentId"], *id);
+    assert_eq!(row["event"]["item"]["text"], "External turn", "{row}");
+    assert!(row["seq"].is_number() && row["epoch"].is_string());
     assert_eq!(restored["agentId"], *id);
     assert!(restored["agent"]["archivedAt"].is_null());
     assert_eq!(restored["agent"]["labels"]["source"], "restored");
@@ -492,6 +507,52 @@ async fn archived_session_reimports_into_sibling_without_duplicating_history() {
         restored["agent"]["workspaceId"],
         first["agent"]["workspaceId"]
     );
+    for edited in [false, true] {
+        let archived = f
+            .client
+            .request(
+                json!({"type":"archive_agent_request","agentId":id}),
+                "agent_archived",
+            )
+            .await;
+        assert!(archived["archivedAt"].is_string());
+        if edited {
+            let mut next = extra.clone();
+            next["uuid"] = json!("unmatched");
+            let changed = extended.replace("Fix the parser", "Edited prefix");
+            fs::write(&transcript, format!("{changed}{next}\n")).unwrap();
+        }
+        let reply = f.import().await;
+        assert_eq!(reply["agentId"], *id, "{reply}");
+        assert!(reply.get("historyDiverged").is_none());
+        f.check_history(&reply, 4).await;
+    }
+    f.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn archived_reimport_read_failure_allows_retry() {
+    let mut f = Fixture::new().await;
+    let first = f.import().await;
+    let id = &first["agentId"];
+    f.client
+        .request(
+            json!({"type":"archive_agent_request","agentId":id}),
+            "agent_archived",
+        )
+        .await;
+    let transcript =
+        claude_project_dir(&f.home.path().join("claude"), &f.cwd).join(format!("{SESSION}.jsonl"));
+    let saved = transcript.with_extension("saved");
+    fs::rename(&transcript, &saved).unwrap();
+    fs::create_dir(&transcript).unwrap();
+    let failed = f.import().await;
+    assert_eq!(failed["status"], "agent_create_failed", "{failed}");
+    fs::remove_dir(&transcript).unwrap();
+    fs::rename(saved, transcript).unwrap();
+    let retry = f.import().await;
+    assert_eq!(retry["agentId"], *id, "{retry}");
+    f.check_history(&retry, 3).await;
     f.daemon.shutdown().await.unwrap();
 }
 
@@ -520,7 +581,7 @@ async fn resume_restores_missing_timeline_scope_after_restart() {
         )
         .await;
     assert_eq!(resumed["agentId"], id, "{resumed}");
-    f.check_history(&resumed).await;
+    f.check_history(&resumed, 3).await;
     f.daemon.shutdown().await.unwrap();
 }
 

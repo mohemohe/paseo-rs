@@ -146,14 +146,17 @@ fn fake_gh(dir: &Path, auth_ok: bool) -> (PathBuf, PathBuf) {
              "conclusion": null, "detailsUrl": "https://ci.example/lint"}
         ]
     });
+    let data = dir.join("pr.json");
+    fs::write(&data, pr.to_string()).unwrap();
     let auth = if auth_ok {
         "exit 0"
     } else {
         "echo 'HTTP 401: Bad credentials' >&2; exit 1"
     };
     let body = format!(
-        "#!/bin/sh\necho \"$@\" >> '{log}'\ncase \"$1 $2\" in\n  \"api --hostname\"|\"issue list\"|\"pr list\") {auth} ;;\n  \"pr view\") cat <<'JSON'\n{pr}\nJSON\n  exit 0 ;;\n  \"repo view\") echo '{{\"owner\":{{\"login\":\"acme\"}},\"name\":\"widgets\",\"parent\":null,\"defaultBranchRef\":{{\"name\":\"main\"}}}}'; exit 0 ;;\n  *) echo \"unexpected gh $*\" >&2; exit 1 ;;\nesac\n",
+        "#!/bin/sh\necho \"$@\" >> '{log}'\ncase \"$1 $2\" in\n  \"api --hostname\"|\"issue list\"|\"pr list\") {auth} ;;\n  \"pr view\") cat '{data}'\n  exit 0 ;;\n  \"repo view\") echo '{{\"owner\":{{\"login\":\"acme\"}},\"name\":\"widgets\",\"parent\":null,\"defaultBranchRef\":{{\"name\":\"main\"}}}}'; exit 0 ;;\n  *) echo \"unexpected gh $*\" >&2; exit 1 ;;\nesac\n",
         log = log.display(),
+        data = data.display(),
     );
     fs::write(&script, body).expect("write fake gh");
     let mut permissions = fs::metadata(&script).expect("gh metadata").permissions();
@@ -1534,5 +1537,153 @@ async fn forge_search_unavailable() {
             );
         }
         shutdown(handle).await;
+    }
+}
+
+mod merge_archive {
+    use super::*;
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Case {
+        Clean,
+        Disabled,
+        AlreadyMerged,
+        Dirty,
+        WrongHead,
+    }
+
+    async fn check(case: Case) {
+        let home = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let repo = feature_repo(root.path());
+        let bare = root.path().join("origin.git");
+        git(&repo, &["init", "--bare", bare.to_str().unwrap()]);
+        git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        git(&repo, &["push", "-u", "origin", "feature", "main"]);
+        git(
+            &repo,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://github.com/acme/widgets.git",
+            ],
+        );
+        git(&repo, &["checkout", "main"]);
+        let path = home.path().join("worktrees/abcdefgh/feature");
+        git(
+            &repo,
+            &["worktree", "add", path.to_str().unwrap(), "feature"],
+        );
+        let cwd = fs::canonicalize(path).unwrap();
+        let head = git(&cwd, &["rev-parse", "HEAD"]);
+        if case == Case::Dirty {
+            fs::write(cwd.join("untracked"), "keep").unwrap();
+        }
+        let (gh, log) = fake_gh(root.path(), true);
+        let data = root.path().join("pr.json");
+        let mut pr: Value = serde_json::from_slice(&fs::read(&data).unwrap()).unwrap();
+        if case != Case::WrongHead {
+            pr["headRefOid"] = json!(head);
+        }
+        let mut merged = pr.clone();
+        merged["state"] = json!("MERGED");
+        merged["mergedAt"] = json!("2026-12-02T00:00:00Z");
+        let initial_pr = if case == Case::AlreadyMerged {
+            &merged
+        } else {
+            &pr
+        };
+        fs::write(&data, initial_pr.to_string()).unwrap();
+        let handle = start(&home, integrations(gh, no_claude())).await;
+        let mut client = connect(&handle).await;
+        if case != Case::Disabled {
+            request(
+                &mut client,
+                json!({"type":"set_daemon_config_request","requestId":"enable",
+                "config":{"autoArchiveAfterMerge":true}}),
+            )
+            .await;
+            let reply =
+                wait_for_response(&mut client, "set_daemon_config_response", "enable").await;
+            assert_eq!(reply["config"]["autoArchiveAfterMerge"], true, "{reply}");
+        }
+        create_workspace(&mut client, "create", &cwd).await;
+        request(
+            &mut client,
+            json!({"type":"checkout_pr_status_request","requestId":"initial","cwd":cwd}),
+        )
+        .await;
+        let initial =
+            wait_for_response(&mut client, "checkout_pr_status_response", "initial").await;
+        assert_eq!(
+            initial["status"]["isMerged"],
+            case == Case::AlreadyMerged,
+            "{initial}"
+        );
+        let polls = || fs::read_to_string(&log).unwrap().matches("pr view").count();
+        let before = polls();
+        fs::write(&data, merged.to_string()).unwrap();
+        request(
+            &mut client,
+            json!({"type":"checkout.refresh.request","requestId":"merge","cwd":cwd}),
+        )
+        .await;
+        let reply = wait_for_response(&mut client, "checkout.refresh.response", "merge").await;
+        assert_eq!(reply["success"], true, "{reply}");
+        let record = || {
+            let data = fs::read(home.path().join("projects/workspaces.json")).unwrap();
+            serde_json::from_slice::<Value>(&data).unwrap()[0].clone()
+        };
+        if matches!(case, Case::Clean | Case::Dirty | Case::WrongHead) {
+            bounded(async {
+                while polls() < before + 2 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await;
+        }
+        if case == Case::Clean {
+            bounded(async {
+                while record()["archivedAt"].is_null() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await;
+            assert_eq!(
+                record()["autoArchivedChangeRequestUrl"],
+                initial["status"]["url"]
+            );
+        } else {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(record()["archivedAt"].is_null());
+            assert!(record()["autoArchivedChangeRequestUrl"].is_null());
+            assert!(cwd.is_dir());
+            if matches!(case, Case::Disabled | Case::AlreadyMerged) {
+                assert_eq!(polls(), before + 1);
+            }
+        }
+        shutdown(handle).await;
+    }
+
+    #[tokio::test]
+    async fn clean_pushed_worktree() {
+        check(Case::Clean).await;
+    }
+    #[tokio::test]
+    async fn disabled() {
+        check(Case::Disabled).await;
+    }
+    #[tokio::test]
+    async fn initially_merged() {
+        check(Case::AlreadyMerged).await;
+    }
+    #[tokio::test]
+    async fn dirty() {
+        check(Case::Dirty).await;
+    }
+    #[tokio::test]
+    async fn wrong_head() {
+        check(Case::WrongHead).await;
     }
 }

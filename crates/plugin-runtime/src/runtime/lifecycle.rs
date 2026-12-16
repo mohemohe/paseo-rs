@@ -1,10 +1,11 @@
-use super::{ControlMessage, HostStateHandle, PluginRuntime};
+use super::{ControlMessage, HostStateHandle, PluginRuntime, PluginWorker, pump_jobs};
 use crate::{
     LifecycleCapabilities, PluginError, PluginHostEvent, PluginHostEventSink, PluginOutput,
     WorktreeManagerCapabilities, WorktreeManagerMethod,
 };
 use boa_engine::{
-    Context, JsObject, JsResult, JsValue, NativeFunction, Source, object::builtins::JsFunction,
+    Context, JsObject, JsResult, JsString, JsValue, NativeFunction, Source,
+    object::builtins::JsFunction,
 };
 use serde_json::Value;
 use std::sync::{Arc, mpsc};
@@ -12,7 +13,12 @@ use std::time::Duration;
 
 pub(super) fn install(context: &mut Context, server: &JsObject) -> Result<JsFunction, PluginError> {
     let mut setup = || -> JsResult<JsValue> {
-        let factory = context.eval(Source::from_bytes(include_str!("lifecycle.js")))?;
+        let factory = context.eval(Source::from_bytes(concat!(
+            include_str!("lifecycle.js"),
+            "(",
+            include_str!("abort.js"),
+            ")"
+        )))?;
         let publish = NativeFunction::from_copy_closure(changed).to_js_function(context.realm());
         let unsupported = NativeFunction::from_copy_closure(crate::host::unsupported_server_method)
             .to_js_function(context.realm());
@@ -98,12 +104,18 @@ impl PluginRuntime {
         timeout: Duration,
     ) -> Result<Option<Value>, PluginError> {
         let (tx, rx) = mpsc::channel();
-        self.enqueue_lifecycle(target, payload, move |result| {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        self.enqueue_lifecycle(id, target, payload, move |result| {
             let _ = tx.send(result);
         })?;
         rx.recv_timeout(timeout).map_err(|e| {
             PluginError::transport(match e {
-                mpsc::RecvTimeoutError::Timeout => "plugin lifecycle invocation timed out",
+                mpsc::RecvTimeoutError::Timeout => {
+                    let _ = self.cancel_lifecycle(id);
+                    "plugin lifecycle invocation timed out"
+                }
                 mpsc::RecvTimeoutError::Disconnected => {
                     "plugin runtime stopped during lifecycle invocation"
                 }
@@ -118,8 +130,14 @@ impl PluginRuntime {
     }
 
     #[doc(hidden)]
+    pub fn cancel_lifecycle(&self, id: u64) -> Result<(), PluginError> {
+        self.enqueue(ControlMessage::CancelLifecycle(id))
+    }
+
+    #[doc(hidden)]
     pub fn enqueue_lifecycle(
         &self,
+        id: u64,
         target: LifecycleTarget,
         payload: Value,
         respond: impl FnOnce(Result<Option<Value>, PluginError>) + Send + 'static,
@@ -141,7 +159,7 @@ impl PluginRuntime {
             LifecycleTarget::Manager(WorktreeManagerMethod::Restore) => "worktree.restore",
         };
         self.enqueue(ControlMessage::Invoke {
-            lifecycle: true,
+            lifecycle: Some(id),
             method: method.into(),
             input: Some(payload),
             respond: Box::new(move |result| {
@@ -153,5 +171,21 @@ impl PluginRuntime {
                 }))
             }),
         })
+    }
+}
+
+impl PluginWorker {
+    pub(super) fn abort_lifecycle(&mut self, id: u64, stopping: bool) {
+        let _ = self.lifecycle_dispatch.call(
+            &JsValue::undefined(),
+            &[
+                stopping.into(),
+                JsValue::undefined(),
+                JsValue::undefined(),
+                JsString::from(id.to_string()).into(),
+            ],
+            &mut self.context,
+        );
+        let _ = pump_jobs(&mut self.context, &self.executor, "lifecycle cancellation");
     }
 }

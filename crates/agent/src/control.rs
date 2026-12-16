@@ -250,6 +250,10 @@ pub(crate) struct ControlState {
 }
 
 impl ControlState {
+    pub(crate) fn has_pending_work(&self) -> bool {
+        !self.pending_host.is_empty() || !self.permissions_by_control_id.is_empty()
+    }
+
     pub(crate) fn observe_mode(&mut self, mode: &str) {
         self.current_mode = Some(mode.to_owned());
         self.plan_resume_mode = match mode {

@@ -308,6 +308,7 @@ pub(super) fn launch_defaults(
     provider: &paseo_core::config::ProviderOverride,
     mut effective: ProviderOptions,
     config: Option<&SerializableAgentConfig>,
+    daemon_prompt: Option<String>,
     internal: bool,
 ) -> Result<ClaudeSessionOptions, String> {
     validate_claude_options(&effective, false)?;
@@ -323,6 +324,18 @@ pub(super) fn launch_defaults(
         }
         effective.insert("disallowedTools".into(), Value::Array(tools));
     }
+    let prompt = [
+        config
+            .and_then(|c| c.system_prompt.as_option())
+            .map(String::as_str),
+        daemon_prompt.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .filter(|part| !part.is_empty())
+    .collect::<Vec<_>>()
+    .join("\n\n");
     Ok(ClaudeSessionOptions {
         internal,
         command_args: provider
@@ -331,7 +344,7 @@ pub(super) fn launch_defaults(
             .flat_map(|command| command.iter().skip(1))
             .cloned()
             .collect(),
-        system_prompt: config.and_then(|c| c.system_prompt.as_option()).cloned(),
+        system_prompt: (!prompt.is_empty()).then_some(prompt),
         preapproved_tools: config
             .and_then(|c| c.tool_policy.as_option())
             .into_iter()
@@ -695,6 +708,7 @@ pub(super) async fn claude_launch_for_record(
             &provider,
             effective_options(&provider, Some(&stored_provider_options(record))),
             config,
+            inner.append_system_prompt().await,
             record.internal == Some(true),
         )
         .map_err(|error| (Reason::InvalidConfiguration, error))?
@@ -790,6 +804,7 @@ pub(super) async fn relaunch(
     apply_post_launch_settings(&mut relaunched, &settings).await?;
     *session = relaunched;
     if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
+        live.runtime_opened_at = crate::router::unix_time_ms();
         live.slash_commands = session.list_commands();
         live.restart_needed = false;
         // Queued successors dispatched to the retired process died with it: no terminal event
