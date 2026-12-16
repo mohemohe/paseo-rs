@@ -613,7 +613,12 @@ impl ClientWorker {
                             message: format!("unknown workspace panel {id:?}"),
                         }
                     })?;
-                    (id.clone(), panel.registration_id, panel.component.clone(), None)
+                    (
+                        id.clone(),
+                        panel.registration_id,
+                        panel.component.clone(),
+                        None,
+                    )
                 }
                 RenderTarget::SettingsScreen(id) => {
                     let screen = state
@@ -623,7 +628,12 @@ impl ClientWorker {
                         .ok_or_else(|| PluginError::ContributionValidation {
                             message: format!("unknown settings screen {id:?}"),
                         })?;
-                    (id.clone(), screen.registration_id, screen.component.clone(), None)
+                    (
+                        id.clone(),
+                        screen.registration_id,
+                        screen.component.clone(),
+                        None,
+                    )
                 }
             };
             let existing = state
@@ -1449,7 +1459,8 @@ fn create_panel_props(
         }
         let data = parsed.get(js_string!("data"), context)?;
         let date = context.intrinsics().constructors().date().constructor();
-        let timestamp = date.construct(&[JsValue::from(input.timestamp_ms as f64)], None, context)?;
+        let timestamp =
+            date.construct(&[JsValue::from(input.timestamp_ms as f64)], None, context)?;
         let item = ObjectInitializer::new(context)
             .property(js_string!("type"), js_string!("plugin"), Attribute::all())
             .property(
@@ -1457,7 +1468,11 @@ fn create_panel_props(
                 JsString::from(input.kind.as_str()),
                 Attribute::all(),
             )
-            .property(js_string!("version"), input.version as f64, Attribute::all())
+            .property(
+                js_string!("version"),
+                input.version as f64,
+                Attribute::all(),
+            )
             .property(js_string!("data"), data, Attribute::all())
             .build();
         return Ok(ObjectInitializer::new(context)

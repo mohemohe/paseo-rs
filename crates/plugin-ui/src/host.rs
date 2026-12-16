@@ -5,9 +5,8 @@ use crate::types::{
     CommandCenterItemContribution, ComposerPillContribution, ConsoleStream, HostCompletion,
     PanelRenderInput, PluginAgent, PluginAgentSubscriptionEvent, PluginAgentUpdate,
     PluginClientHost, PluginContributions, PluginIcon, PluginUiEvent, RpcEventSink, RpcInvocation,
-    RpcSubscriptionEvent, SettingsScreenContribution, SharedStateHandle,
-    TimelineRenderInput, TimelineRendererRegistration, WorkspacePanelContribution, emit_event,
-    replace_contributions,
+    RpcSubscriptionEvent, SettingsScreenContribution, SharedStateHandle, TimelineRenderInput,
+    TimelineRendererRegistration, WorkspacePanelContribution, emit_event, replace_contributions,
 };
 use boa_engine::builtins::map::ordered_map::OrderedMap;
 use boa_engine::builtins::promise::ResolvingFunctions;
