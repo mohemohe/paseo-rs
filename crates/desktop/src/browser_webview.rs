@@ -8,6 +8,24 @@ mod wry_backend;
 #[cfg(target_os = "macos")]
 pub use wry_backend::WryWebviewFactory;
 
+/// Persistent named WKWebsiteDataStores require macOS 14.
+pub fn named_profiles_supported() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_foundation::{NSOperatingSystemVersion, NSProcessInfo};
+        static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *SUPPORTED.get_or_init(|| {
+            NSProcessInfo::processInfo().isOperatingSystemAtLeastVersion(NSOperatingSystemVersion {
+                majorVersion: 14,
+                minorVersion: 0,
+                patchVersion: 0,
+            })
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    true
+}
+
 /// What a webview needs at creation time.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WebviewSpec {

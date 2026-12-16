@@ -144,7 +144,11 @@ impl BrowserTabs {
 
     // Register restored stores before automation can ensure a background view.
     pub fn set_profile(&mut self, id: &str, slug: &str) {
-        let store = crate::browser::profile_identifier(slug);
+        let store = crate::browser::available_profile(
+            slug,
+            crate::browser_webview::named_profiles_supported(),
+        )
+        .and_then(crate::browser::profile_identifier);
         if self.stores.get(id).copied() == store {
             return;
         }

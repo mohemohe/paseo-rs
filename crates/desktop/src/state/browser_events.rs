@@ -136,7 +136,8 @@ impl State {
             WebviewEvent::NewWindowRequested(url) => {
                 if let Some(url) = validated_url(&url) {
                     let workspace = browser.workspace_id.clone();
-                    self.insert_browser_tab(workspace, Some(url));
+                    let profile = browser.profile.clone();
+                    self.insert_browser_tab_with_profile(workspace, Some(url), &profile);
                 }
             }
         }
@@ -144,7 +145,17 @@ impl State {
     }
 
     pub(super) fn insert_browser_tab(&mut self, workspace: String, url: Option<String>) -> String {
+        self.insert_browser_tab_with_profile(workspace, url, crate::browser::DEFAULT_PROFILE)
+    }
+
+    fn insert_browser_tab_with_profile(
+        &mut self,
+        workspace: String,
+        url: Option<String>,
+        profile: &str,
+    ) -> String {
         let id = self.new_browser_tab(&workspace, url);
+        self.set_browser_profile(&id, profile);
         let tab = WorkspaceTab::Browser {
             browser_id: id.clone(),
         };
@@ -291,10 +302,34 @@ mod tests {
     }
 
     #[test]
-    fn browser_window_requests_only_open_web_urls() {
+    fn browser_picker_dismisses_on_tab_switch() {
+        let (mut state, id) = with_browser();
+        state.browsers.get_mut(&id).unwrap().profile_input = Some(TextEdit::new("draft"));
+        state.remember_workspace_tab();
+        assert!(state.browsers[&id].profile_input.is_some());
+        state.open_browser_tab(None);
+        assert!(state.select_adjacent_workspace_tab(-1));
+        assert_eq!(
+            state.active_tab,
+            ActiveTab::Other(WorkspaceTab::Browser {
+                browser_id: id.clone()
+            })
+        );
+        assert!(state.browsers[&id].profile_input.is_none());
+    }
+
+    #[test]
+    fn browser_window_requests_only_open_web_urls() -> Result<(), String> {
+        use crate::browser_webview::fake::{FakeCall, FakeWebviews};
         let (mut state, id) = with_browser();
         state.apply_browser_event(&id, WebviewEvent::NewWindowRequested("file:///tmp".into()));
         assert_eq!(state.browsers.len(), 1);
+        let fake = FakeWebviews::new();
+        state
+            .browser_tabs
+            .borrow_mut()
+            .set_factory(Some(fake.factory()));
+        state.set_browser_profile(&id, "work");
         let url = "https://example.org/child";
         state.apply_browser_event(&id, WebviewEvent::NewWindowRequested(url.into()));
         assert_eq!(state.browsers.len(), 2);
@@ -303,6 +338,16 @@ mod tests {
         };
         assert_ne!(&id, browser_id);
         assert_eq!(state.browsers[browser_id].url, url);
+        assert_eq!(state.browsers[browser_id].profile, "work");
+        state.browser_tabs.borrow_mut().ensure(
+            browser_id,
+            Some(url.into()),
+            std::sync::Arc::new(|_| {}),
+        )?;
+        let expected = crate::browser::profile_identifier("work");
+        assert!(fake.calls().iter().any(|(id, call)| id == browser_id
+            && matches!(call, FakeCall::Create(spec) if spec.data_store_identifier == expected)));
+        Ok(())
     }
 
     #[test]

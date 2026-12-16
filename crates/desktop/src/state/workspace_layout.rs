@@ -446,6 +446,12 @@ impl State {
 
     pub(super) fn remember_workspace_tab(&mut self) {
         let slot = self.active_slot();
+        for (id, browser) in &mut self.browsers {
+            if !matches!(&slot, Some(WorkspaceTabSlot::Other(WorkspaceTab::Browser { browser_id })) if browser_id == id)
+            {
+                browser.profile_input = None;
+            }
+        }
         if let Some(layout) = self.workspace_tabs.get_mut(&self.selected_workspace) {
             let pane = layout.focused_mut();
             if slot.as_ref().is_some_and(|s| pane.slots.contains(s)) {

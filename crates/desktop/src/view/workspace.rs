@@ -520,6 +520,31 @@ fn browser_tab(
         )
     };
     let open = tr(lang, "システムブラウザで開く");
+    let mut toolbar = row()
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(back)
+        .child(forward)
+        .child(reload)
+        .child(input);
+    if crate::browser::available_profile(
+        &browser.profile,
+        crate::browser_webview::named_profiles_supported(),
+    )
+    .is_some()
+    {
+        toolbar.push_child(browser_profile_picker(state, browser_id, t, kit, id, layer));
+    }
+    toolbar.push_child(super::action_button(
+        pane_key(id, "browser-open"),
+        open,
+        open,
+        enabled,
+        t.accent,
+        t.accent_foreground,
+        move |s, _| s.launch_browser(&launch),
+    ));
     let mut pane = col()
         .key(pane_key(id, "browser-tab"))
         .w_full()
@@ -528,26 +553,7 @@ fn browser_tab(
         .px(16.0)
         .py(16.0)
         .gap(8.0)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .child(back)
-                .child(forward)
-                .child(reload)
-                .child(input)
-                .child(browser_profile_picker(state, browser_id, t, kit, id, layer))
-                .child(super::action_button(
-                    pane_key(id, "browser-open"),
-                    open,
-                    open,
-                    enabled,
-                    t.accent,
-                    t.accent_foreground,
-                    move |s, _| s.launch_browser(&launch),
-                )),
-        );
+        .child(toolbar);
     if let Some(error) = &browser.error {
         pane.push_child(
             text(error.clone())

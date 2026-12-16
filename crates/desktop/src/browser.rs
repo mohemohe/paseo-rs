@@ -21,6 +21,11 @@ pub(crate) fn normalize_profile(slug: &str) -> &str {
     }
 }
 
+/// Only expose a profile choice when the backend can honor it.
+pub(crate) fn available_profile(slug: &str, supported: bool) -> Option<&str> {
+    supported.then_some(slug)
+}
+
 /// Named profiles use a stable UUIDv8 derived from SHA-256.
 /// The default profile uses the system data store without an identifier.
 pub(crate) fn profile_identifier(slug: &str) -> Option<[u8; 16]> {
@@ -212,6 +217,12 @@ mod tests {
 
     #[test]
     fn browser_profile_uuid_v8() {
+        assert_eq!(available_profile("work", false), None);
+        assert_eq!(
+            available_profile("work", false).and_then(profile_identifier),
+            None
+        );
+        assert_eq!(available_profile("default", true), Some("default"));
         assert_eq!(profile_identifier("default"), None);
         assert_eq!(profile_identifier("x--y"), None);
 
