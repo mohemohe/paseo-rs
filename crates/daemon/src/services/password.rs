@@ -21,6 +21,7 @@ pub(crate) enum AuthMethod {
     Password,
     HeaderBearer,
     LocalCredential,
+    Plugin,
 }
 
 struct Connection {
@@ -96,7 +97,10 @@ impl PasswordStore {
         evict: oneshot::Sender<&'static str>,
     ) -> bool {
         let mut state = self.state.lock().expect("password state poisoned");
-        if !session.is_local() && state.hash.is_some() && state.hash.as_deref() != verified_hash {
+        if !session.is_password_exempt()
+            && state.hash.is_some()
+            && state.hash.as_deref() != verified_hash
+        {
             return false;
         }
         state.connections.insert(id, Connection { session, evict });
@@ -145,10 +149,9 @@ impl PasswordStore {
             .and_then(|id| state.connections.get(&id))
             .map(|c| c.session.clone());
         let mut evicted = self.clients.revoke_except(exempt.as_ref());
-        for (_, connection) in state
-            .connections
-            .extract_if(|_, c| !c.session.is_local() && Some(&c.session) != exempt.as_ref())
-        {
+        for (_, connection) in state.connections.extract_if(|_, c| {
+            !c.session.is_password_exempt() && Some(&c.session) != exempt.as_ref()
+        }) {
             if connection.evict.send(reason).is_ok() {
                 evicted.insert(connection.session);
             }

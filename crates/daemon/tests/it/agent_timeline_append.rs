@@ -381,3 +381,46 @@ async fn reserved_hello_requires_the_matching_bound_socket() {
     }
     daemon.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn password_exemption_requires_a_bound_plugin_socket() {
+    use super::transport::{client_request, connect_with_hello, receive_close};
+
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let fake = fake_claude::find().expect("required fake Claude");
+    let password = "test-password";
+    let hash = paseo_core::auth::bcrypt_hash(password, 4).unwrap();
+    std::fs::write(
+        home.path().join("config.json"),
+        json!({
+            "daemon":{"auth":{"password":hash}},
+            "agents":{"providers":{"claude":{"command":[fake]}}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let daemon = start(home.path()).await;
+    let addr = daemon.local_addr();
+    let mut missing = connect_with_hello(addr).await;
+    assert_eq!(
+        receive_close(&mut missing).await,
+        (4401, "Password required".into())
+    );
+
+    let authenticated = || {
+        client_request(addr, "/ws", &[]).with_header("Authorization", format!("Bearer {password}"))
+    };
+    let (external, _) = connect_async(authenticated()).await.unwrap();
+    expect_invalid_hello(external, "plugin:build").await;
+    let (socket, _) = connect_async(authenticated()).await.unwrap();
+    let (mut owner, _) = Client::hello(socket, "owner".into(), None, None).await;
+    let agent = create(&mut owner, dir.path()).await;
+    let id = agent["id"].as_str().unwrap();
+    let mut writer = plugin(&daemon, "build", Some(json!(["workspace.write"]))).await;
+    let result = writer
+        .request(append(id, json!({"state":"running"})), RESPONSE)
+        .await;
+    assert!(result["seq"].is_u64(), "{result}");
+    daemon.shutdown().await.unwrap();
+}

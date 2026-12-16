@@ -1903,8 +1903,11 @@ async fn handle_text_message(
                 return false;
             }
             let supplied = auth.is_some() || connection.pre_admitted.is_some();
-            let admission =
-                admission::resolve(services, connection.pre_admitted.take(), auth).await;
+            let admission = if ctx.plugin_id.is_some() {
+                Some((AuthMethod::Plugin, None))
+            } else {
+                admission::resolve(services, connection.pre_admitted.take(), auth).await
+            };
             // Check the verified hash and register atomically with respect to password changes.
             let Some((method, _)) = admission.filter(|(method, hash)| {
                 services.password.register(

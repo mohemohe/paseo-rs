@@ -29,20 +29,20 @@ pub(crate) struct Identity {
 
 #[derive(Clone, Hash, PartialEq, Eq)]
 pub(crate) struct Key {
-    local_credential: bool,
+    password_exempt: bool,
     client_id: String,
 }
 
 impl Key {
     pub(crate) fn new(method: AuthMethod, client_id: &str) -> Self {
         Self {
-            local_credential: method == AuthMethod::LocalCredential,
+            password_exempt: matches!(method, AuthMethod::LocalCredential | AuthMethod::Plugin),
             client_id: client_id.to_owned(),
         }
     }
 
-    pub(super) fn is_local(&self) -> bool {
-        self.local_credential
+    pub(super) fn is_password_exempt(&self) -> bool {
+        self.password_exempt
     }
 }
 
@@ -116,7 +116,7 @@ impl Registry {
     pub(super) fn revoke_except(&self, exempt: Option<&Key>) -> HashSet<Key> {
         let mut sessions = self.sessions.lock().expect("client registry");
         let revoked: HashSet<_> = sessions
-            .extract_if(|key, _| !key.is_local() && Some(key) != exempt)
+            .extract_if(|key, _| !key.is_password_exempt() && Some(key) != exempt)
             .map(|(key, _)| key)
             .collect();
         if !revoked.is_empty() {
@@ -331,6 +331,7 @@ impl Identity {
             AuthMethod::HeaderBearer => "header_bearer",
             AuthMethod::Unprotected => "unprotected",
             AuthMethod::LocalCredential => "local_credential",
+            AuthMethod::Plugin => "plugin",
         };
         let mut s = DaemonSessionSummary {
             session_id,
