@@ -447,7 +447,15 @@ fn run() -> Result<(), String> {
                     .unwrap_or("user-unknown");
                 if metadata_stream && is_workspace_prompt(&frame["message"]["content"]) {
                     emit_system_init(user_uuid, true)?;
-                    let text = r#"{"title":"Test workspace","branch":"test-workspace"}"#;
+                    if let Some(ms) = env::var("PASEO_FAKE_CLAUDE_NAMING_DELAY_MS")
+                        .ok()
+                        .and_then(|value| value.parse().ok())
+                    {
+                        std::thread::sleep(Duration::from_millis(ms));
+                    }
+                    let text = env::var("PASEO_FAKE_CLAUDE_NAMING_REPLY").unwrap_or_else(|_| {
+                        r#"{"title":"Test workspace","branch":"test-workspace"}"#.into()
+                    });
                     emit(
                         json!({
                             "type":"assistant","uuid":"assistant-workspace","session_id":SESSION_ID,
@@ -1235,6 +1243,10 @@ fn is_workspace_prompt(content: &Value) -> bool {
         let Some((prompt, schema)) = text.rsplit_once(MARKER) else {
             return false;
         };
+        let schema = schema
+            .split("\n\nPrevious response was invalid with validation errors:")
+            .next()
+            .unwrap_or_default();
         let Ok(schema) = serde_json::from_str::<Value>(schema) else {
             return false;
         };
