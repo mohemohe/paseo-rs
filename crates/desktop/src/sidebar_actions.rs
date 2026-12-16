@@ -54,6 +54,16 @@ pub(crate) fn open_workspace(state: &mut State, workspace_id: &str) {
     select_workspace(state, workspace_id);
 }
 
+pub(crate) fn open_project_window(state: &mut State, project_id: String) {
+    if state.live_mode {
+        rune::open_window(crate::project_window(crate::live_app(), project_id));
+    } else {
+        state
+            .outgoing_actions
+            .push(MockOutgoingAction::OpenProjectWindow { project_id });
+    }
+}
+
 /// Shows or hides a group's rows past its limit.
 pub(crate) fn toggle_group_expanded(state: &mut State, key: &str) {
     if !state.expanded_groups.remove(key) {
@@ -140,14 +150,21 @@ pub(crate) fn finish_workspace_pin(state: &mut State, workspace_id: &str, error:
 }
 
 fn added_project(state: &State) -> Option<&ProjectInfo> {
-    let id = state.selected_project.as_ref()?;
+    let id = state
+        .selected_project
+        .as_ref()
+        .or(state.initial_project.as_ref())?;
     state.projects.iter().find(|p| p.id == *id)
 }
 
-/// Prefer the just-added project until the user selects a workspace.
+/// Prefer the just-added or newly opened empty project until a workspace is selected.
 pub(crate) fn current_project(state: &State) -> Option<ProjectInfo> {
     if let Some(project) = added_project(state) {
         return Some(project.clone());
+    }
+    if state.initial_project.is_some() {
+        // The workspace directory can arrive before the project list.
+        return None;
     }
     if let Some(workspace) = state.selected_workspace() {
         return Some(project_of(workspace));

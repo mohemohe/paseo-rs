@@ -60,6 +60,7 @@ mod tracks_tests;
 mod view;
 mod workspace_switcher;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use rune::{App, AppSpec, Cx, El, Key, KeyEvent, Titlebar, Tx};
@@ -302,23 +303,39 @@ pub fn start(args: impl IntoIterator<Item = String>) -> Result<(), String> {
     } else {
         rune::is_headless()
     };
-    let mut spec = spec();
-    if !headless {
-        spec.setup = Some(live::setup);
-        spec.poll = Some(|state, seconds, tx| {
-            let changed = live::poll(state, seconds, tx);
-            poll_ui(state, seconds, tx) || changed
-        });
-    }
-    let app = app(spec);
+    let app = if headless {
+        app(spec())
+    } else {
+        // Dynamic Rune windows otherwise keep the event loop alive after the
+        // primary (which owns any managed daemon) closes.
+        live_app().on_close(|_, tx| tx.quit())
+    };
     let app = if cfg!(debug_assertions) {
         app.args(rune_args)
     } else {
         app
     };
-    app.on_quit_cleanup(Duration::from_secs(4), live::quit_cleanup)
-        .run();
+    app.run();
     Ok(())
+}
+
+fn live_app() -> App<State> {
+    let mut spec = spec();
+    spec.setup = Some(live::setup);
+    spec.poll = Some(|state, seconds, tx| {
+        let changed = live::poll(state, seconds, tx);
+        poll_ui(state, seconds, tx) || changed
+    });
+    app(spec).on_quit_cleanup(Duration::from_secs(4), live::quit_cleanup)
+}
+
+fn project_window(app: App<State>, project: String) -> rune::WindowSpec<State> {
+    static NEXT_WINDOW: AtomicUsize = AtomicUsize::new(1);
+    let key = format!("project-{}", NEXT_WINDOW.fetch_add(1, Ordering::Relaxed));
+    let app = app
+        .init(move || State::for_project_window(project))
+        .on_close(live::disconnect_bridge);
+    rune::WindowSpec::from_app(key, app)
 }
 
 #[cfg(test)]

@@ -1591,6 +1591,19 @@ pub fn composer_test_channels(
 /// Start the dedicated bridge thread. The returned command sender is stored in desktop `State`;
 /// `events` is drained by `AppSpec::poll` on the UI thread.
 pub fn spawn(options: BridgeOptions, waker: BridgeWaker) -> io::Result<BridgeHandle> {
+    spawn_for_window(options, waker, crate::live::WindowRole::Primary)
+}
+
+pub(crate) fn spawn_for_window(
+    mut options: BridgeOptions,
+    waker: BridgeWaker,
+    role: crate::live::WindowRole,
+) -> io::Result<BridgeHandle> {
+    if role == crate::live::WindowRole::Project {
+        // Follow this home's published PID lock, including across restarts.
+        // A project window must never own (and thus shut down) the daemon.
+        options.auto_start_daemon = false;
+    }
     let (commands, command_receiver) = std::sync::mpsc::channel();
     let (events, event_receiver) = std::sync::mpsc::channel();
     let (done, done_receiver) = std::sync::mpsc::channel();
@@ -1606,7 +1619,7 @@ pub fn spawn(options: BridgeOptions, waker: BridgeWaker) -> io::Result<BridgeHan
             match runtime {
                 Ok(runtime) => {
                     let runtime_shutdown_timeout = options.daemon_shutdown_timeout;
-                    runtime.block_on(run_bridge(options, waker, command_receiver, events));
+                    runtime.block_on(run_bridge(options, waker, command_receiver, events, role));
                     runtime.shutdown_timeout(runtime_shutdown_timeout);
                 }
                 Err(error) => {
@@ -3155,6 +3168,7 @@ fn event_stream_error(
 
 #[derive(Default)]
 struct ReconnectState {
+    role: crate::live::WindowRole,
     daemon: DaemonLifecycle,
     host_id: String,
     host_tasks: JoinSet<()>,
@@ -3193,11 +3207,15 @@ async fn run_bridge(
     waker: BridgeWaker,
     commands: Receiver<BridgeCommand>,
     events: Sender<BridgeEvent>,
+    role: crate::live::WindowRole,
 ) {
     let mut backoff = options.reconnect_initial;
 
     let mut viewed = ViewedAgents::default();
-    let mut cache = ReconnectState::default();
+    let mut cache = ReconnectState {
+        role,
+        ..Default::default()
+    };
     let prepared_sends = SharedPreparedSends::default();
 
     loop {
@@ -4063,6 +4081,7 @@ async fn run_connected(
         waker.clone(),
         &home,
         events_client.server_info().server_id.as_str(),
+        cache.role,
     ) {
         Ok(supervisor) => Some(supervisor),
         Err(error) => {
@@ -12145,6 +12164,51 @@ mod turn_tests;
 
 #[cfg(test)]
 use crate::offline_daemon;
+
+#[cfg(test)]
+#[test]
+fn sidebar_project_bridge_shares_the_managed_daemon_without_owning_it() {
+    use crate::live::WindowRole;
+
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("config.json"),
+        r#"{"daemon":{"listen":"0"}}"#,
+    )
+    .unwrap();
+    let connect = |role| {
+        let bridge = spawn_for_window(
+            BridgeOptions {
+                daemon_integrations: offline_daemon::integrations(),
+                usage_reports: false,
+                ..BridgeOptions::for_home(home.path(), true)
+            },
+            Arc::new(|| {}),
+            role,
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let event = bridge
+                .events
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                .unwrap();
+            if let BridgeEvent::ConnectionChanged(ConnectionStatus::Connected { endpoint }) = event
+            {
+                return (bridge, endpoint);
+            }
+        }
+    };
+    let (primary, endpoint) = connect(WindowRole::Primary);
+    let (project, other) = connect(WindowRole::Project);
+    assert_eq!(other, endpoint);
+    assert!(project.shutdown(Duration::from_secs(4)));
+    assert_eq!(
+        read_running_lock(home.path()).unwrap().listen.as_deref(),
+        Some(endpoint.as_str())
+    );
+    assert!(primary.shutdown(Duration::from_secs(4)));
+}
 
 #[cfg(test)]
 #[test]

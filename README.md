@@ -150,7 +150,9 @@ Right-click a tab and choose 右にペインを分割 (`⌘+\`) or 下にペイ�
 
 The desktop saves the split layout, proportions and durable tabs in `desktop-layout.json` (version 2) under the desktop home. It reads version 1 layouts as one pane per workspace. Draft-only panes disappear on restart.
 
-Open a project's ⋮ menu to open its folder, rename the project, change its icon on macOS, reset the icon, or remove the project. Confirming removal archives its workspaces and agents and leaves the project files on disk.
+Choose 新しいウィンドウで開く from a project's ⋮ menu to open its first workspace in a separate window with the full sidebar. Each window connects to the same daemon. Only the original window saves its layout, preferences and drafts. Closing the original window quits the app.
+
+The same menu lets you open the folder, rename the project, change its icon on macOS, reset the icon, or remove the project. Confirming removal archives its workspaces and agents and leaves the project files on disk.
 
 Right-click a workspace or open its ⋮ menu to rename it, pin it, change its read state, assign or create labels, copy the path or branch, or open the folder in Finder on a local host. The daemon also supports renaming, recoloring and deleting labels through its API. Choose 選択 to archive multiple rows. Shift-click selects a range. The desktop checks worktrees for uncommitted changes and unpushed commits before archiving. The 元に戻す action lasts six seconds on supported hosts. After it expires, open 履歴 and choose アーカイブを解除 beside an archived workspace or session on hosts with workspace recovery. Hosts with archive listing also show workspaces without sessions. The Rust daemon leaves checkouts it doesn’t own and those containing nested linked worktrees in place. If archive removes a Paseo-owned worktree, undo recreates it from the saved branch or pinned commit and verifies the checkout’s identity. **Undo cannot recover discarded edits or deleted ignored files.**
 

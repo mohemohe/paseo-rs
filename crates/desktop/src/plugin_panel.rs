@@ -155,6 +155,7 @@ impl PluginPanelSupervisor {
         waker: BridgeWaker,
         home: &std::path::Path,
         server_id: &str,
+        role: crate::live::WindowRole,
     ) -> io::Result<Self> {
         let home = home.to_owned();
         let server_id = server_id.to_owned();
@@ -164,10 +165,13 @@ impl PluginPanelSupervisor {
             .name("paseo-desktop-plugin-panels".to_owned())
             .spawn(move || {
                 let mut supervisor = SupervisorState::new(control_commands, events, waker);
-                supervisor.catalog_cache = BundleCache::load(&home, &server_id);
+                if role == crate::live::WindowRole::Primary {
+                    supervisor.catalog_cache = BundleCache::load(&home, &server_id);
+                }
                 supervisor.server_id = server_id;
-                supervisor.settings = Arc::new(Mutex::new(PreferenceStore::load(
+                supervisor.settings = Arc::new(Mutex::new(PreferenceStore::load_for_window(
                     home.join("desktop/plugin-settings.json"),
+                    role,
                 )));
                 supervisor.run(command_receiver);
                 let _ = done.send(());

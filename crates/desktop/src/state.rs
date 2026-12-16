@@ -1058,6 +1058,9 @@ pub enum MockOutgoingAction {
     },
     /// プロジェクトを追加: the live app asks for a folder first.
     AddProjectRequested,
+    OpenProjectWindow {
+        project_id: String,
+    },
     CommitDiffRequested {
         cwd: String,
         request_id: String,
@@ -1450,6 +1453,8 @@ pub struct State {
     pub(crate) mock_clock: u32,
     /// Whether workspace/agent data comes from the live daemon bridge rather than mock state.
     pub live_mode: bool,
+    /// A new window's one-shot target, resolved against its own directory.
+    pub(crate) initial_project: Option<String>,
     pub(crate) attention: crate::notifications::Attention,
     /// UI → bridge command channel required by the live desktop bridge.
     pub(crate) bridge_commands: Option<Sender<BridgeCommand>>,
@@ -1812,6 +1817,7 @@ impl Default for State {
             elapsed_second: 0,
             mock_clock: 0,
             live_mode: false,
+            initial_project: None,
             attention: Default::default(),
             tracks: Default::default(),
             forge_search: false,
@@ -1831,6 +1837,13 @@ impl Default for State {
 }
 
 impl State {
+    pub(crate) fn for_project_window(project: String) -> Self {
+        Self {
+            initial_project: Some(project),
+            ..Self::default()
+        }
+    }
+
     pub fn is_connected(&self) -> bool {
         matches!(self.connection, ConnectionStatus::Connected { .. })
     }
@@ -2604,6 +2617,12 @@ impl State {
         self.reconcile_workspace_tabs();
         let previous_workspace = self.selected_workspace.clone();
         let restoring = self.restore_layout();
+        if let Some(project) = &self.initial_project
+            && let Some(id) = crate::sidebar_layout::first_project_workspace(self, project)
+        {
+            self.selected_workspace = id;
+            self.initial_project = None;
+        }
         let selection_valid = !restoring
             && self
                 .selected_workspace_tabs()
@@ -2614,7 +2633,14 @@ impl State {
                 .workspaces
                 .iter()
                 .find(|workspace| workspace.id == self.selected_workspace)
-                .or_else(|| self.visible_workspaces().next())
+                .or_else(|| {
+                    // Don't show an unrelated agent while the project is empty.
+                    if self.initial_project.is_some() {
+                        None
+                    } else {
+                        self.visible_workspaces().next()
+                    }
+                })
             {
                 self.selected_workspace = workspace.id.clone();
                 self.selected_agent = self.first_workspace_agent(&self.selected_workspace);
@@ -3922,6 +3948,7 @@ pub(crate) fn select_workspace(state: &mut State, workspace_id: &str) {
     state.history_controls.reopening = None;
     if state.workspaces.iter().any(|ws| ws.id == workspace_id) {
         state.selected_project = None;
+        state.initial_project = None;
         state.layout.explicit = true;
         state
             .workspace_tabs
@@ -3956,6 +3983,7 @@ pub(crate) fn select_agent(state: &mut State, workspace_id: &str, agent_id: &str
     if exists && !state.pending_archives.contains_key(agent_id) {
         state.attention.request_focus();
         state.selected_project = None;
+        state.initial_project = None;
         state.compose.pending_selection = None;
         state.remember_workspace_tab();
         let layout = state

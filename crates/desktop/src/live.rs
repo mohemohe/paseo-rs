@@ -17,6 +17,27 @@ use crate::{composer, editors, sidebar_actions};
 
 const QUIT_WAIT: Duration = Duration::from_secs(3);
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum WindowRole {
+    #[default]
+    Primary,
+    Project,
+}
+
+fn load_window_stores(state: &mut State, home: &std::path::Path, role: WindowRole) {
+    let path = PreferenceStore::default_path(home);
+    if !onboarding_store_readable(&path) {
+        state.onboarding = crate::state::Onboarding::Hidden;
+    }
+    state.provider_cache =
+        PreferenceStore::load_for_window(home.join("desktop/provider-catalog.json"), role);
+    crate::state::apply_preference_store(state, PreferenceStore::load_for_window(path, role));
+    // Only the primary restores and saves tabs, panes and last_workspace.
+    if role == WindowRole::Primary {
+        state.set_layout_store_path(home.join("desktop-layout.json"));
+    }
+}
+
 // PreferenceStore::load returns an empty map on errors. Distinguish a missing
 // file (normal first launch) from an unreadable store before deciding to open.
 pub(crate) fn onboarding_store_readable(path: &std::path::Path) -> bool {
@@ -43,16 +64,13 @@ pub(crate) fn setup(state: &mut State, waker: Waker) {
     state.support.home = options.home.clone();
     let home = options.home.clone();
     state.editor_detection = Some(background(move || editors::detect_editors(&home)));
-    let path = PreferenceStore::default_path(&options.home);
-    if !onboarding_store_readable(&path) {
-        state.onboarding = crate::state::Onboarding::Hidden;
-    }
-    state.provider_cache =
-        PreferenceStore::load(options.home.join("desktop/provider-catalog.json"));
-    let prefs = PreferenceStore::load(path);
-    crate::state::apply_preference_store(state, prefs);
-    state.set_layout_store_path(options.home.join("desktop-layout.json"));
-    match bridge::spawn(options, waker) {
+    let role = if state.initial_project.is_some() {
+        WindowRole::Project
+    } else {
+        WindowRole::Primary
+    };
+    load_window_stores(state, &options.home, role);
+    match bridge::spawn_for_window(options, waker, role) {
         Ok(handle) => {
             state.bridge_commands = Some(handle.commands);
             state.bridge_events = Some(handle.events);
@@ -851,15 +869,20 @@ pub(crate) fn tick_running_elapsed(state: &mut State, tx: &mut Tx) -> bool {
     true
 }
 
-/// Bounded application-quit cleanup. The wait itself happens on a short-lived waiter thread, not
-/// the Rune UI thread; Rune also enforces the outer cleanup deadline.
-pub(crate) fn quit_cleanup(state: &mut State, cleanup: QuitCleanup, _tx: &mut Tx) {
-    state.flush_composer();
-    state.flush_layout();
+/// Closing an individual window does not run Rune's application quit cleanup.
+pub(crate) fn disconnect_bridge(state: &mut State, _tx: &mut Tx) {
     if let Some(commands) = state.bridge_commands.take() {
         let _ = commands.send(BridgeCommand::Shutdown);
     }
     state.bridge_events.take();
+}
+
+/// Bounded application-quit cleanup. The wait itself happens on a short-lived waiter thread, not
+/// the Rune UI thread; Rune also enforces the outer cleanup deadline.
+pub(crate) fn quit_cleanup(state: &mut State, cleanup: QuitCleanup, tx: &mut Tx) {
+    state.flush_composer();
+    state.flush_layout();
+    disconnect_bridge(state, tx);
     if let Some(done) = state.bridge_done.take() {
         std::thread::spawn(move || {
             let _ = done.recv_timeout(QUIT_WAIT);
@@ -875,6 +898,50 @@ mod host_tests {
     use super::*;
     use crate::state::{ServerInfoView, request_daemon_restart, request_host_providers};
     use rune::{Env, Runtime};
+
+    #[test]
+    fn sidebar_project_window_cannot_overwrite_primary_files() {
+        let home = tempfile::tempdir().unwrap();
+        let path = PreferenceStore::default_path(home.path());
+        let layout = home.path().join("desktop-layout.json");
+        let mut primary = State::default();
+        load_window_stores(&mut primary, home.path(), WindowRole::Primary);
+        primary.set_sidebar_width(312.);
+        primary.connect_layout("host", "local");
+        primary.replace_live_workspaces(primary.workspaces.clone());
+        crate::state::select_workspace(&mut primary, "ws-archlinux");
+        primary.flush_layout();
+        let saved = std::fs::read(&layout).unwrap();
+
+        let mut project = State::for_project_window("proj-awayuki".into());
+        project.enter_live_mode();
+        load_window_stores(&mut project, home.path(), WindowRole::Project);
+        assert_eq!(project.sidebar_layout.width, 312.);
+        primary.set_sidebar_width(401.);
+        project.set_sidebar_width(333.);
+        project.connect_layout("host", "local");
+        project.replace_live_workspaces(primary.workspaces.clone());
+        assert_eq!(project.selected_workspace, "ws-plugins");
+        crate::state::select_workspace(&mut project, "ws-paseo");
+        project.flush_layout();
+        assert_eq!(std::fs::read(layout).unwrap(), saved);
+        assert_eq!(PreferenceStore::load(path).sidebar_layout().width, 401.);
+    }
+
+    #[test]
+    fn sidebar_closing_project_window_disconnects_only_its_bridge() {
+        let window = || crate::project_window(crate::app(crate::spec()), "proj-awayuki".into());
+        let first = window();
+        assert_ne!(first.key, window().key);
+        let mut rt = first.app.headless_runtime((1280., 800.), Env::default());
+        assert_eq!(rt.state.initial_project.as_deref(), Some("proj-awayuki"));
+        let (commands, rx) = std::sync::mpsc::channel();
+        rt.state.bridge_commands = Some(commands);
+        rt.request_close();
+        assert!(rt.window_closed());
+        assert!(!rt.quitted());
+        assert_eq!(rx.try_recv().unwrap(), BridgeCommand::Shutdown);
+    }
 
     #[test]
     fn plugin_browser_routes_only_valid_requests_to_known_workspaces() {
