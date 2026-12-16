@@ -2,7 +2,7 @@
 
 `paseo-rs` is a native Rust reimplementation of a narrow vertical slice of [Paseo](https://github.com/getpaseo/paseo), targeting macOS first. It uses Rune for the native desktop UI, Oxc for TypeScript/TSX/JSX transformation, and Boa for JavaScript plugin execution. The external Claude Code CLI is the only agent provider.
 
-This is not a drop-in replacement for upstream Paseo. Compatibility is limited to the documented protocol, state, and plugin host-API subset; see [`docs/compatibility.md`](docs/compatibility.md) and [`docs/known-limitations.md`](docs/known-limitations.md).
+This is not a drop-in replacement for upstream Paseo. Compatibility is limited to the documented protocol, state, and plugin host-API subset; see [`docs/compatibility.md`](docs/compatibility.md) and the [open issues](https://github.com/mohemohe/paseo-rs/issues) (#154–#179 list the known differences from upstream).
 
 ## Current status
 
@@ -291,7 +291,6 @@ The CLI binary is named `paseo-rs` and the desktop binary is named `paseo-deskto
 
 - [`docs/architecture.md`](docs/architecture.md): crate responsibilities and the process/thread model
 - [`docs/compatibility.md`](docs/compatibility.md): pinned references and per-surface host-API status
-- [`docs/known-limitations.md`](docs/known-limitations.md): accepted deviations and user-facing limits
 - [`docs/development.md`](docs/development.md): verification gates, the fake Claude CLI, headless desktop scenes, test-home rules, and macOS app bundles
 
 ## License and attribution

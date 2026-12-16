@@ -2099,7 +2099,7 @@ fn footer(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
 
 /// Upstream `SidebarHelpMenu`: the 問題を報告 links (Discord, GitHub issue) and the app's name
 /// and version. Upstream's ヘルプ section (keyboard shortcuts, 新着情報, 診断を実行) and the hosts'
-/// daemon versions are not offered (see docs/known-limitations.md).
+/// daemon versions are not offered (see issues #172–#178).
 fn help_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
     let lang = state.settings.lang();
     let open = state.open_menu == Some(ShellMenu::Help);

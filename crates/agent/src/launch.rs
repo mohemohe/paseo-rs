@@ -9,7 +9,7 @@ use std::path::PathBuf;
 /// `bypassPermissions` is deliberately absent: upstream Paseo launches every
 /// Claude query with `--allow-dangerously-skip-permissions` so a later
 /// `set_permission_mode("bypassPermissions")` works, but paseo-rs keeps its
-/// documented policy of never enabling bypass (docs/known-limitations.md).
+/// documented policy of never enabling bypass (see issues #163–#168).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClaudePermissionMode {
     Default,
