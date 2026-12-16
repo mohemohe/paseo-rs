@@ -495,7 +495,6 @@ impl State {
     }
 }
 
-#[cfg(test)]
 pub(crate) fn open_dirty_file(s: &mut State, path: &str) {
     s.open_file_tab(path);
     let file = s

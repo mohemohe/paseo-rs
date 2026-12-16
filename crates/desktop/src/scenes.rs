@@ -1322,6 +1322,15 @@ pub(crate) static SCENES: SceneTable = &[
     ("command-center-plugins", command_center_plugins),
     ("import-session", crate::import_session_view::scene),
     ("composer-attachments", composer_attachments_scene),
+    ("composer-workspace-file", |state| {
+        default_scene(state);
+        state.explorer_add_to_chat("src/main.rs");
+    }),
+    ("quit-unsaved", |state| {
+        default_scene(state);
+        crate::state::file_tab::open_dirty_file(state, "src/main.rs");
+        crate::tab_menu::request_quit(state);
+    }),
     ("composer-forge-picker", composer_forge_picker_scene),
     ("composer-autocomplete", composer_autocomplete_scene),
     ("composer-tracks", composer_tracks_scene),

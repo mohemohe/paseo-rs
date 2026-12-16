@@ -178,6 +178,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     {
         wake();
     }
+    crate::tab_menu::quit_dialog(state, t, &kit, &mut layer);
     rune_kit::root(root, layer)
         .on_wheel(|state: &mut State, _, _| {
             state.attention.activity();

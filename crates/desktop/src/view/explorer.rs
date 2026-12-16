@@ -471,7 +471,7 @@ fn tree(s: &State, m: &Model, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
                             Action::DefaultApp => s.explorer_open_default_app(&path),
                             Action::External => s.explorer_open_external(&path, directory),
                             Action::Download => s.explorer_download(&path),
-                            Action::AddToChat => s.explorer_add_to_chat(&path, tx),
+                            Action::AddToChat => s.explorer_add_to_chat(&path),
                             Action::Copy | Action::Relative => {
                                 tx.copy(s.explorer_copy_path(&path, action == Action::Relative))
                             }

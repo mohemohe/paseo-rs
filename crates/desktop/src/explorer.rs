@@ -760,25 +760,17 @@ impl State {
         ) && self.selected_composer_key().is_some()
     }
 
-    pub(crate) fn explorer_add_to_chat(&mut self, path: &str, tx: &mut rune::Tx) {
-        if !self.explorer_chat_target() {
-            return;
+    pub(crate) fn explorer_add_to_chat(&mut self, path: &str) {
+        if self.explorer_chat_target()
+            && let Some(key) = self.selected_composer_key()
+        {
+            crate::composer::attach_workspace_file(
+                self,
+                &key,
+                path,
+                crate::composer::WorkspaceFileSelection::WholeFile,
+            );
         }
-        let edit = self.selected_composer_mut();
-        let mut text = edit.text[..edit.focus].to_owned();
-        if !text.is_empty() && !text.ends_with(char::is_whitespace) {
-            text.push(' ');
-        }
-        text.push('@');
-        text.push_str(path);
-        text.push(' ');
-        let caret = text.len();
-        text.push_str(&edit.text[edit.focus..]);
-        edit.replace_text_recorded(text);
-        edit.set_selection(caret, caret);
-        self.compose.completion.close();
-        self.composer_changed(tx);
-        tx.focus(crate::view::COMPOSER_INPUT_KEY, false);
     }
 
     pub(crate) fn explorer_external_label(&self, directory: bool) -> Option<String> {

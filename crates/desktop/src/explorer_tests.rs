@@ -329,19 +329,23 @@ fn explorer_menu_capabilities() {
 }
 
 #[test]
-fn explorer_chat_preserves_selection_text_and_skips_non_chat_tabs() {
+fn explorer_d1_chat_preserves_selection_text_and_skips_non_chat_tabs() {
     use crate::state::{ActiveTab, WorkspaceTab};
     let mut s = State::default();
     let edit = s.selected_composer_mut();
     edit.replace_text("See this now".to_owned());
     edit.set_selection(3, 8);
-    let mut tx = rune::Tx::default();
-    s.explorer_add_to_chat("src/lib.rs", &mut tx);
-    assert_eq!(s.composer.text, "See this @src/lib.rs  now");
-    assert_eq!(s.composer.focus, "See this @src/lib.rs ".len());
+    let focused = edit.focused;
+    let key = s.selected_composer_key().unwrap();
+    s.explorer_add_to_chat("src/lib.rs");
+    assert_eq!(s.composer.text, "See this now");
+    assert_eq!((s.composer.anchor, s.composer.focus), (3, 8));
+    assert_eq!(s.composer.focused, focused);
+    assert_eq!(s.compose.attachments[&key][0].name, "lib.rs");
     s.active_tab = ActiveTab::Other(WorkspaceTab::Setup);
-    s.explorer_add_to_chat("other", &mut tx);
-    assert_eq!(s.composer.text, "See this @src/lib.rs  now");
+    s.explorer_add_to_chat("other");
+    assert_eq!(s.compose.attachments[&key].len(), 1);
+    assert_eq!(s.composer.text, "See this now");
 }
 
 #[test]

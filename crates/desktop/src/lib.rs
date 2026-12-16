@@ -128,6 +128,11 @@ fn poll_ui(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
 pub fn app(spec: AppSpec<State>) -> App<State> {
     let app = App::new(spec)
         .titlebar(titlebar())
+        .on_close_request(|state, _| match tab_menu::request_quit(state) {
+            rune::QuitResponse::Quit => rune::CloseResponse::Close,
+            rune::QuitResponse::Defer => rune::CloseResponse::Defer,
+        })
+        .on_quit_request(|state, _| tab_menu::request_quit(state))
         .on_modifiers(|state, mods, tx| {
             state.sidebar_numbers = mods.cmd && !mods.shift && !mods.alt;
             workspace_switcher::modifiers(state, mods, tx);

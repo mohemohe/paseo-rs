@@ -485,12 +485,14 @@ fn attachment_pill(state: &State, attachment: &ComposerAttachment, locked: bool,
             "画像添付ファイルを削除"
         }
         AttachmentKind::Image(_) => "画像添付ファイルを削除",
-        AttachmentKind::File { .. } | AttachmentKind::Restored { .. } => {
-            "ファイル添付ファイルを削除"
-        }
+        AttachmentKind::WorkspaceFile { .. }
+        | AttachmentKind::File { .. }
+        | AttachmentKind::Restored { .. } => "ファイル添付ファイルを削除",
     };
     let body = match &attachment.kind {
-        AttachmentKind::Image(_) => sent_attachment(state, attachment, t),
+        AttachmentKind::Image(_) | AttachmentKind::WorkspaceFile { .. } => {
+            sent_attachment(state, attachment, t)
+        }
         AttachmentKind::Restored { .. } => sent_attachment(state, attachment, t),
         AttachmentKind::File { status, .. } => {
             let (subtitle, subtitle_color) = match status {
@@ -699,7 +701,9 @@ pub(crate) fn sent_attachment(state: &State, attachment: &ComposerAttachment, t:
                 .label("画像を開く")
                 .on_press(move |state: &mut State| composer::open_image(state, &source))
         }
-        AttachmentKind::File { .. } | AttachmentKind::Restored { .. } => file_label(
+        AttachmentKind::WorkspaceFile { .. }
+        | AttachmentKind::File { .. }
+        | AttachmentKind::Restored { .. } => file_label(
             &attachment.name,
             file_type_label(&attachment.name),
             t.foreground_muted,
