@@ -385,10 +385,15 @@ async fn destination_and_protocol_errors() {
     let (mut socket, response) = handshake(&daemon, &ticket(&mut client).await).await;
     assert_eq!(response, ready());
 
-    // A bound, non-listening socket can time out on macOS. Close it before dialing.
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let refused = listener.local_addr().unwrap().port();
-    drop(listener);
+    // A bound, non-listening socket can time out on macOS. Probe below the
+    // ephemeral range so parallel tests binding port 0 cannot take the port.
+    let refused = (19001..19006)
+        .find(|&port| {
+            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+            std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(100))
+                .is_err_and(|err| err.kind() == std::io::ErrorKind::ConnectionRefused)
+        })
+        .expect("expected a refused loopback port");
     for (id, host, port, expected) in [
         (1, "127.0.0.1", refused, CloseReason::ConnectRefused),
         (2, "169.254.169.254", 80, CloseReason::PolicyDenied),
