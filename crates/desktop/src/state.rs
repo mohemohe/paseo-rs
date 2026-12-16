@@ -1447,7 +1447,9 @@ pub struct State {
     pub page: Page,
     /// The section the Settings page shows.
     pub settings_section: SettingsSection,
-    pub(crate) shortcut_capture: Option<&'static str>,
+    pub(crate) shortcut_capture: Option<crate::shortcuts::Capture>,
+    pub(crate) shortcut_pending: Option<crate::shortcuts::Pending>,
+    pub(crate) shortcut_mismatch: bool,
     /// The palette choice from Settings → 外観 (kept for the session only).
     pub prefs: PreferenceStore,
     pub(crate) provider_cache: PreferenceStore,
@@ -1847,6 +1849,8 @@ impl Default for State {
             page: Page::Workspace,
             settings_section: SettingsSection::General,
             shortcut_capture: None,
+            shortcut_pending: None,
+            shortcut_mismatch: false,
             prefs: PreferenceStore::in_memory(),
             provider_cache: PreferenceStore::in_memory(),
             sidebar_layout: Default::default(),

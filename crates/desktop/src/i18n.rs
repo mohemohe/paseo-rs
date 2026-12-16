@@ -1142,6 +1142,7 @@ static EN: &[(&str, &str)] = &[
     ("失敗", "failed"),
     ("失敗 (状態)", "Failed"),
     ("完了", "Finish"),
+    ("完了 (ショートカット)", "Done"),
     ("完了 (状態)", "Done"),
     ("完了しました", "Finished"),
     ("完了済み", "completed"),

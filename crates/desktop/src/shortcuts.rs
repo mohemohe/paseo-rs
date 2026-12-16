@@ -7,7 +7,7 @@ use crate::{
     workspace_switcher,
 };
 use rune::{Chord, Key, KeyEvent, Tx};
-use std::sync::LazyLock;
+use std::{borrow::Cow, sync::LazyLock};
 
 pub(crate) fn sidebar_workspace_order(state: &State) -> Vec<String> {
     crate::sidebar_layout::projected_blocks(state, false)
@@ -19,8 +19,20 @@ pub(crate) fn sidebar_workspace_order(state: &State) -> Vec<String> {
 
 // Number badges appear while the modifiers for the indexed shortcut are down.
 pub(crate) fn show_workspace_numbers(state: &State, mods: rune::Mods, tx: &Tx) -> bool {
-    let event = KeyEvent { key: Key::Command('1'), mods };
-    BINDINGS.iter().any(|b| matches!(b.action, Workspace(0)) && b.matches(state, &event, tx))
+    let event = KeyEvent {
+        key: Key::Command('1'),
+        mods,
+    };
+    if let Some(pending) = &state.shortcut_pending {
+        return pending.candidates.iter().any(|c| {
+            matches!(c.binding.action, Workspace(0))
+                && c.strokes.len() == pending.step + 1
+                && stroke_matches(&c.strokes[pending.step], &event, tx)
+        });
+    }
+    BINDINGS
+        .iter()
+        .any(|b| matches!(b.action, Workspace(0)) && b.matches(state, &event, tx))
 }
 
 fn adjacent(state: &mut State, reverse: bool) {
@@ -255,44 +267,52 @@ impl Binding {
         matches!(self.action, Workspace(_) | Tab(_))
     }
 
-    fn effective(&self, prefs: &PreferenceStore) -> Option<Chord> {
-        let Some(value) = prefs.shortcut_overrides().and_then(|map| map.get(self.id)) else {
-            return Some(self.default);
-        };
-        if value.is_null() {
-            return None;
-        }
-        let Some(spec) = value.as_str() else {
-            return Some(self.default);
-        };
-        let parsed = if let Workspace(i) | Tab(i) = self.action {
-            spec.strip_suffix("Digit")
-                .and_then(|prefix| Chord::parse(&format!("{prefix}{}", i + 1)).ok())
+    fn parse(&self, spec: &str) -> Option<Vec<Chord>> {
+        let indexed;
+        let spec = if let Workspace(i) | Tab(i) = self.action {
+            let prefix = spec.strip_suffix("Digit")?;
+            indexed = format!("{prefix}{}", i + 1);
+            &indexed
         } else {
-            Chord::parse(spec).ok()
+            spec
         };
-        parsed.or(Some(self.default))
+        spec.split(' ')
+            .map(|part| Chord::parse(part).ok())
+            .collect()
+    }
+
+    // Borrow the shipped stroke on the common path (including invalid overrides).
+    fn effective(&self, prefs: &PreferenceStore) -> Option<Cow<'_, [Chord]>> {
+        if let Some(value) = prefs.shortcut_overrides().and_then(|map| map.get(self.id)) {
+            if value.is_null() {
+                return None;
+            }
+            if let Some(strokes) = value.as_str().and_then(|spec| self.parse(spec)) {
+                return Some(Cow::Owned(strokes));
+            }
+        }
+        Some(Cow::Borrowed(std::slice::from_ref(&self.default)))
+    }
+
+    pub fn labels(&self, prefs: &PreferenceStore) -> Option<Vec<String>> {
+        let mut labels: Vec<_> = self.effective(prefs)?.iter().map(Chord::label).collect();
+        if self.indexed()
+            && let Some(last) = labels.last_mut()
+        {
+            last.push_str(&format!("–{INDEX_KEYS}"));
+        }
+        Some(labels)
     }
 
     pub fn keys(&self, prefs: &PreferenceStore) -> Option<String> {
-        let mut keys = self.effective(prefs)?.label();
-        if self.indexed() {
-            keys.push_str(&format!("–{INDEX_KEYS}"));
-        }
-        Some(keys)
+        Some(self.labels(prefs)?.join(" "))
     }
 
     fn matches(&self, state: &State, event: &KeyEvent, tx: &Tx) -> bool {
-        let mods = event.mods;
-        if !(mods.cmd || mods.ctrl || mods.alt || mods.logo)
-            && matches!(event.key, Key::Text(_) | Key::Command(_))
-            && tx.text_focused()
-        {
-            return false;
-        }
-        self.effective(&state.prefs).is_some_and(|chord| {
-            chord.has(rune::ChordMod::Shift) == event.mods.shift && chord.matches_tx(event, tx)
-        })
+        !typing(event, tx)
+            && self.effective(&state.prefs).is_some_and(
+                |strokes| matches!(strokes.as_ref(), [only] if stroke_matches(only, event, tx)),
+            )
     }
 
     pub fn conflict(&self, prefs: &PreferenceStore) -> Option<&'static str> {
@@ -300,16 +320,34 @@ impl Binding {
         if overrides.is_empty() {
             return None;
         }
-        let keys = self.effective(prefs)?.label();
+        let keys = self.effective(prefs)?;
         BINDINGS
             .iter()
             .find(|other| {
                 other.id != self.id
                     && (overrides.contains_key(self.id) || overrides.contains_key(other.id))
-                    && other.effective(prefs).is_some_and(|c| c.label() == keys)
+                    && other.effective(prefs).is_some_and(|other| {
+                        keys.len() == other.len()
+                            && keys
+                                .iter()
+                                .zip(other.iter())
+                                .all(|(a, b)| a.same_keys(b, rune::KeyPlatform::current()))
+                    })
             })
             .map(|other| other.label)
     }
+}
+
+fn typing(event: &KeyEvent, tx: &Tx) -> bool {
+    let mods = event.mods;
+    !(mods.cmd || mods.ctrl || mods.alt || mods.logo)
+        && matches!(event.key, Key::Text(_) | Key::Command(_))
+        && tx.text_focused()
+}
+
+fn stroke_matches(chord: &Chord, event: &KeyEvent, tx: &Tx) -> bool {
+    // Rune also accepts implicit Shift for punctuation. Keep [ and ⇧[ distinct.
+    chord.has(rune::ChordMod::Shift) == event.mods.shift && chord.matches_tx(event, tx)
 }
 
 pub(crate) fn binding(id: &str) -> &'static Binding {
@@ -319,12 +357,15 @@ pub(crate) fn binding(id: &str) -> &'static Binding {
         .expect("registered shortcut")
 }
 pub(crate) fn matches(id: &str, state: &State, event: &KeyEvent, tx: &Tx) -> bool {
-    binding(id).matches(state, event, tx)
+    !state.shortcut_mismatch && binding(id).matches(state, event, tx)
 }
 pub(crate) fn caps(id: &str, state: &State) -> Vec<String> {
     binding(id)
         .effective(&state.prefs)
-        .map(|c| c.keycaps_on(rune::KeyPlatform::current()))
+        .map(|strokes| match strokes.as_ref() {
+            [only] => only.keycaps_on(rune::KeyPlatform::current()),
+            sequence => sequence.iter().map(Chord::label).collect(),
+        })
         .unwrap_or_default()
 }
 
@@ -646,7 +687,44 @@ fn next_choice<'a>(
     ids.nth((current + 1) % count).map(str::to_owned)
 }
 
-fn capture(binding: &Binding, event: &KeyEvent, tx: &Tx) -> Option<String> {
+pub(crate) struct Capture {
+    pub id: &'static str,
+    strokes: Vec<String>,
+}
+
+impl Capture {
+    pub fn new(id: &'static str) -> Self {
+        Self {
+            id,
+            strokes: Vec::new(),
+        }
+    }
+
+    pub fn labels(&self) -> Vec<String> {
+        self.strokes
+            .iter()
+            .map(|s| Chord::parse(s).unwrap().label())
+            .collect()
+    }
+
+    pub fn combo(&self) -> Option<String> {
+        let last = self.strokes.last()?;
+        if !binding(self.id).indexed() {
+            return Some(self.strokes.join(" "));
+        }
+        // Only the final digit is a wildcard. A digit in a prefix stays literal.
+        let digit = last.rsplit('+').next()?;
+        if !matches!(digit.as_bytes(), [b'1'..=b'9']) {
+            return None;
+        }
+        let mut combo = self.strokes.join(" ");
+        combo.pop();
+        combo.push_str("Digit");
+        Some(combo)
+    }
+}
+
+fn capture(event: &KeyEvent, tx: &Tx) -> Option<String> {
     let m = event.mods;
     let mut prefix = String::new();
     for (held, name) in [
@@ -659,19 +737,9 @@ fn capture(binding: &Binding, event: &KeyEvent, tx: &Tx) -> Option<String> {
             prefix.push_str(name);
         }
     }
-    // Bare Backspace removes the last combo upstream. Our single slot is
-    // still empty, so stay in capture. Modified Backspace and Delete bind.
-    if prefix.is_empty() && event.key == Key::Backspace {
-        return None;
-    }
     let matches_key = |name: &str| {
         Chord::parse(&format!("{prefix}{name}")).is_ok_and(|c| c.matches_tx(event, tx))
     };
-    if binding.indexed() {
-        return (1..=INDEX_KEYS)
-            .any(|i| matches_key(&i.to_string()))
-            .then(|| format!("{prefix}Digit"));
-    }
     // Resolve the same logical/physical key as dispatch, including Option
     // and shifted punctuation. Only write names in upstream's KEY_MAP.
     let named = [
@@ -703,8 +771,164 @@ fn capture(binding: &Binding, event: &KeyEvent, tx: &Tx) -> Option<String> {
     Some(format!("{prefix}{key}"))
 }
 
+struct Candidate {
+    binding: &'static Binding,
+    strokes: Vec<Chord>,
+}
+
+pub(crate) struct Pending {
+    candidates: Vec<Candidate>,
+    step: usize,
+    deadline: f64,
+}
+
+pub(crate) fn expire(state: &mut State, seconds: f64) {
+    if state
+        .shortcut_pending
+        .as_ref()
+        .is_some_and(|p| seconds >= p.deadline)
+    {
+        state.shortcut_pending = None;
+    }
+}
+
+impl Binding {
+    // Check availability before taking a prefix away from a shorter shortcut.
+    fn enabled(&self, state: &State, tx: &Tx) -> bool {
+        if state.command_center.is_some() {
+            return self.id == COMMAND_CENTER;
+        }
+        match self.action {
+            Fallback => crate::fallback_enabled(self.id, state, tx),
+            Switch(_) | Workspace(_) | Adjacent(_) | Pin | Project | Settings | Theme | Focus => {
+                true
+            }
+            _ if state.page != Page::Workspace => false,
+            ModelMenu if state.open_menu == Some(ShellMenu::ComposerModel) => true,
+            ModelMenu if state.compose.fullscreen => false,
+            ModelMenu | CycleThinking | CycleMode => {
+                tx.focus_within(crate::view::COMPOSER_INPUT_KEY) && state.open_menu.is_none()
+            }
+            Find => state.timeline_active() && state.open_menu.is_none(),
+            SaveFile => matches!(
+                state.active_tab,
+                ActiveTab::Other(WorkspaceTab::File { .. })
+            ),
+            Pane(pane) => {
+                panes_available(state)
+                    && !(matches!(pane.action, PaneAction::FocusPane(_)) && tx.text_focused())
+            }
+            NewTab | Explorer => {
+                state.selected_workspace().is_some()
+                    && !matches!(
+                        state.active_tab,
+                        ActiveTab::Other(WorkspaceTab::NewWorkspace { .. })
+                    )
+            }
+            _ => true,
+        }
+    }
+
+    fn controls(&self, state: &State) -> Option<composer::ControlsView> {
+        composer::controls_view(state)
+            .filter(|view| !matches!(self.action, CycleMode) || view.modes.len() >= 2)
+    }
+
+    fn prefix_enabled(&self, state: &State, tx: &Tx) -> bool {
+        self.enabled(state, tx)
+            && match self.action {
+                ModelMenu if state.open_menu == Some(ShellMenu::ComposerModel) => true,
+                ModelMenu | CycleThinking | CycleMode => self.controls(state).is_some(),
+                _ => true,
+            }
+    }
+}
+
+// None leaves the existing single-stroke routing intact. Some(false) passes a
+// mismatch to the focused control without trying the key as a new shortcut.
+fn sequence(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> Option<bool> {
+    expire(state, tx.clock());
+    if matches!(event.key, Key::Modifier { .. })
+        || (tx.key_repeat() && state.shortcut_pending.is_some())
+    {
+        return state.shortcut_pending.is_some().then_some(true);
+    }
+    let (step, mut candidates) = if let Some(pending) = state.shortcut_pending.take() {
+        (pending.step, pending.candidates)
+    } else {
+        let overrides = state.prefs.shortcut_overrides()?;
+        if typing(event, tx)
+            || !overrides
+                .values()
+                .any(|v| v.as_str().is_some_and(|s| s.contains(' ')))
+        {
+            return None;
+        }
+        // Core bindings share one registry scope. All sequences are overrides,
+        // so only earlier valid overrides can outrank them. Keep registration order.
+        let candidates = BINDINGS
+            .iter()
+            .filter_map(|binding| {
+                let spec = overrides.get(binding.id)?.as_str()?;
+                Some(Candidate {
+                    binding,
+                    strokes: binding.parse(spec)?,
+                })
+            })
+            .collect();
+        (0, candidates)
+    };
+    candidates.retain(|c| {
+        stroke_matches(&c.strokes[step], event, tx)
+            && (c.strokes.len() == step + 1 || c.binding.prefix_enabled(state, tx))
+    });
+    if step == 0 && !candidates.iter().any(|c| c.strokes.len() > 1) {
+        return None;
+    }
+    for candidate in &candidates {
+        if candidate.strokes.len() > step + 1 {
+            if !tx.key_repeat() {
+                candidates.retain(|c| c.strokes.len() > step + 1);
+                let deadline = tx.clock() + 1.5;
+                tx.wake_at(deadline);
+                state.shortcut_pending = Some(Pending {
+                    candidates,
+                    step: step + 1,
+                    deadline,
+                });
+            }
+            return Some(true);
+        }
+        if run(candidate.binding, state, event, tx) {
+            return Some(true);
+        }
+    }
+    state.shortcut_mismatch = true;
+    Some(false)
+}
+
+pub(crate) fn preview(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    handle_key(state, event, tx, true)
+}
+
 pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
-    if let Some(id) = state.shortcut_capture {
+    // Rune previews a focused key before the app fallback. Without focus
+    // there is no preview and the window handler gets the first look.
+    // Modifiers bypass previews, as do keys inside the command center dialog.
+    let first = tx.focused().is_none()
+        || matches!(event.key, Key::Modifier { .. })
+        || tx.focus_within("command-center-query");
+    handle_key(state, event, tx, first)
+}
+
+fn handle_key(state: &mut State, event: &KeyEvent, tx: &mut Tx, first: bool) -> bool {
+    if first {
+        state.shortcut_mismatch = false;
+    } else if state.shortcut_mismatch {
+        return false;
+    }
+    if let Some(recording) = &mut state.shortcut_capture {
+        state.shortcut_pending = None;
         if state.page != Page::Settings
             || state.settings_section != state::SettingsSection::Shortcuts
         {
@@ -712,11 +936,12 @@ pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         } else {
             if event.key == Key::Escape {
                 state.shortcut_capture = None;
-            } else if !tx.key_repeat()
-                && let Some(combo) = capture(binding(id), event, tx)
-            {
-                state.prefs.set_shortcut(id, Some(combo));
-                state.shortcut_capture = None;
+            } else if !tx.key_repeat() {
+                if event.key == Key::Backspace && event.mods == rune::Mods::default() {
+                    recording.strokes.pop();
+                } else if let Some(combo) = capture(event, tx) {
+                    recording.strokes.push(combo);
+                }
             }
             return true;
         }
@@ -725,7 +950,6 @@ pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if state.support.dialog.is_some()
-        || state.command_center.is_some()
         || state.commit_dialog.is_some()
         || (state.page == Page::Schedules
             && (state.schedules.form.is_some() || state.schedules.pending_delete.is_some()))
@@ -739,12 +963,14 @@ pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         || tx.focus_within("tab-rename-dialog-layer")
         || crate::sidebar_archive::confirming(state)
     {
-        state.switcher = None;
-        // Declining ⌘W lets macOS close the window.
-        return state.page == Page::Workspace
-            && BINDINGS
-                .iter()
-                .any(|b| matches!(b.action, Close) && b.matches(state, event, tx));
+        state.shortcut_pending = None;
+        return modal_key(state, event, tx);
+    }
+    if first && let Some(handled) = sequence(state, event, tx) {
+        return handled;
+    }
+    if state.command_center.is_some() {
+        return modal_key(state, event, tx);
     }
     // Ctrl and possibly Shift are still down while cancelling a reverse step.
     if event.key == Key::Escape && state.switcher.take().is_some() {
@@ -760,13 +986,28 @@ pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
     }
-    // Rune also accepts implicit Shift for punctuation. Keep [ and ⇧[ distinct.
     let Some(binding) = BINDINGS
         .iter()
         .find(|b| !matches!(b.action, Fallback) && b.matches(state, event, tx))
     else {
         return false;
     };
+    run(binding, state, event, tx)
+}
+
+fn modal_key(state: &mut State, event: &KeyEvent, tx: &Tx) -> bool {
+    state.switcher = None;
+    // Declining ⌘W lets macOS close the window.
+    state.page == Page::Workspace
+        && BINDINGS
+            .iter()
+            .any(|b| matches!(b.action, Close) && b.matches(state, event, tx))
+}
+
+fn run(binding: &Binding, state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if !binding.enabled(state, tx) {
+        return false;
+    }
     let action = &binding.action;
     if tx.key_repeat() {
         match action {
@@ -776,7 +1017,7 @@ pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
     match *action {
-        Fallback => return false,
+        Fallback => return crate::run_fallback(binding.id, state, tx),
         Switch(reverse) => {
             workspace_switcher::step(state, reverse, tx);
             if !event.mods.ctrl {
@@ -802,7 +1043,6 @@ pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         Settings => state.toggle_settings(),
         Theme => state.cycle_theme_preference(),
         Focus => state.toggle_focus_mode(),
-        _ if state.page != Page::Workspace => return false,
         // The menu itself owns focus once open. Allow a second press to dismiss it.
         ModelMenu if state.open_menu == Some(ShellMenu::ComposerModel) => {
             if !tx.key_repeat() {
@@ -810,18 +1050,10 @@ pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
                 tx.focus(crate::view::COMPOSER_INPUT_KEY, false);
             }
         }
-        // Fullscreen has no toolbar to host the model picker.
-        ModelMenu if state.compose.fullscreen => return false,
         ModelMenu | CycleThinking | CycleMode => {
-            if !tx.focus_within(crate::view::COMPOSER_INPUT_KEY) || state.open_menu.is_some() {
-                return false;
-            }
-            let Some(view) = composer::controls_view(state) else {
+            let Some(view) = binding.controls(state) else {
                 return false;
             };
-            if matches!(action, CycleMode) && view.modes.len() < 2 {
-                return false;
-            }
             if tx.key_repeat() {
                 return true;
             }
@@ -855,34 +1087,14 @@ pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         }
         Find => return state.open_find(tx),
         SaveFile => {
-            if !matches!(
-                state.active_tab,
-                ActiveTab::Other(WorkspaceTab::File { .. })
-            ) {
-                return false;
-            }
             if !tx.key_repeat() {
                 state.save_file(false);
             }
         }
         Pane(binding) => {
-            if !panes_available(state)
-                || (matches!(binding.action, PaneAction::FocusPane(_)) && tx.text_focused())
-            {
-                return false;
-            }
             if !tx.key_repeat() || matches!(binding.action, PaneAction::FocusPane(_)) {
                 binding.action.run(state);
             }
-        }
-        NewTab | Explorer
-            if state.selected_workspace().is_none()
-                || matches!(
-                    state.active_tab,
-                    ActiveTab::Other(WorkspaceTab::NewWorkspace { .. })
-                ) =>
-        {
-            return false;
         }
         NewTab | Explorer if tx.key_repeat() => return true,
         Explorer => state.toggle_explorer(),

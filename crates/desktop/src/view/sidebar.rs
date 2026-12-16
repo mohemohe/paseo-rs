@@ -223,7 +223,11 @@ fn nav_rows(state: &State, t: &Theme) -> El {
     .help(tr(lang, "新しいワークスペース"))
     .help_keys(crate::shortcuts::caps(crate::shortcuts::NEW_WORKSPACE, state))
     .children(checkout)
-    .children(crate::shortcuts::binding(crate::shortcuts::NEW_WORKSPACE).keys(&state.prefs).map(|keys| shortcut_chord(&keys, t)))
+    .children(
+        crate::shortcuts::binding(crate::shortcuts::NEW_WORKSPACE)
+            .labels(&state.prefs)
+            .map(|keys| shortcut_chord(keys, t).group_opacity(0.0, 1.0)),
+    )
     .on_press(sidebar_actions::new_workspace);
     let history = nav_row(
         "sidebar-history",
@@ -238,7 +242,11 @@ fn nav_rows(state: &State, t: &Theme) -> El {
         .help(tr(lang, "検索"))
         .help_keys(crate::shortcuts::caps(crate::shortcuts::COMMAND_CENTER, state))
         .expanded(state.command_center.is_some())
-        .children(crate::shortcuts::binding(crate::shortcuts::COMMAND_CENTER).keys(&state.prefs).map(|keys| shortcut_chord(&keys, t)))
+        .children(
+            crate::shortcuts::binding(crate::shortcuts::COMMAND_CENTER)
+                .labels(&state.prefs)
+                .map(|keys| shortcut_chord(keys, t).group_opacity(0.0, 1.0)),
+        )
         .on_press(toggle_command_center);
     let schedules = nav_row(
         "sidebar-schedules",
@@ -276,14 +284,20 @@ fn nav_rows(state: &State, t: &Theme) -> El {
 /// A nav row's shortcut, shown while the row is hovered (upstream `SidebarHeaderRow`
 /// `shortcutKeys`) as upstream's `Shortcut` badge: `surface3` at half opacity, radius 6, 4/2 pt
 /// padding, small muted text.
-fn shortcut_chord(chord: &str, t: &Theme) -> El {
+pub(super) fn shortcut_chord(mut labels: Vec<String>, t: &Theme) -> El {
+    if labels.len() == 1 {
+        return shortcut_badge(labels.remove(0), t);
+    }
+    row().gap(4.).children(labels.into_iter().map(|label| shortcut_badge(label, t)))
+}
+
+fn shortcut_badge(chord: String, t: &Theme) -> El {
     el().px(4.0)
         .py(2.0)
         .radius(6.0)
         .fill(t.surface3.alpha(0.5))
-        .group_opacity(0.0, 1.0)
         .child(
-            text(chord.to_owned())
+            text(chord)
                 .font(type_scale::sm())
                 .color(t.foreground_muted),
         )

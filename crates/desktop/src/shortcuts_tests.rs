@@ -643,15 +643,17 @@ fn overrides_match_display_disable_and_restore() {
 
 #[test]
 fn capture_consumes_global_shortcuts_and_normalizes_digits() {
-    use crate::shortcuts::{COMMAND_CENTER, rows};
+    use crate::shortcuts::{COMMAND_CENTER, Capture, rows};
     let mut s = State::default();
     crate::scenes::settings_scene(&mut s);
     s.settings_section = crate::state::SettingsSection::Shortcuts;
     let mut rt = runtime(s);
-    rt.state.shortcut_capture = Some(COMMAND_CENTER);
+    rt.state.shortcut_capture = Some(Capture::new(COMMAND_CENTER));
     press(&mut rt, cmd(','));
     assert_eq!(rt.state.page, Page::Settings);
-    assert_eq!(rt.state.shortcut_capture, None);
+    assert!(rt.state.prefs.shortcut_overrides().is_none());
+    rt.click(&format!("shortcut-done-{COMMAND_CENTER}"));
+    assert!(rt.state.shortcut_capture.is_none());
     let prefix = if cfg!(target_os = "macos") {
         "Cmd"
     } else {
@@ -666,20 +668,192 @@ fn capture_consumes_global_shortcuts_and_normalizes_digits() {
         Some("設定を切り替え")
     );
     let id = rows().find(|b| b.indexed()).unwrap().id;
-    rt.state.shortcut_capture = Some(id);
+    rt.state.shortcut_capture = Some(Capture::new(id));
     press(&mut rt, cmd('k'));
     assert!(rt.state.command_center.is_none());
+    assert!(
+        rt.state
+            .shortcut_capture
+            .as_ref()
+            .unwrap()
+            .combo()
+            .is_none()
+    );
     press(&mut rt, cmd('4'));
     assert_eq!(
-        rt.state.prefs.shortcut_overrides().unwrap()[id],
-        format!("{prefix}+Digit")
+        rt.state.shortcut_capture.as_ref().unwrap().combo().unwrap(),
+        format!("{prefix}+K {prefix}+Digit")
     );
+    press(&mut rt, KeyEvent::from(Key::Backspace));
+    press(&mut rt, KeyEvent::from(Key::Backspace));
+    press(&mut rt, cmd('4'));
+    let combo = rt.state.shortcut_capture.take().unwrap().combo();
+    assert_eq!(combo, Some(format!("{prefix}+Digit")));
+    rt.state.prefs.set_shortcut(id, combo);
     rt.update(|s, tx| {
-        assert!(crate::shortcuts::show_workspace_numbers(s, cmd('1').mods, tx));
+        assert!(crate::shortcuts::show_workspace_numbers(
+            s,
+            cmd('1').mods,
+            tx
+        ));
         s.prefs.set_shortcut(id, Some("Mod+Shift+Digit".into()));
-        assert!(!crate::shortcuts::show_workspace_numbers(s, cmd('1').mods, tx));
-        assert!(crate::shortcuts::show_workspace_numbers(s, cmd('A').mods, tx));
+        assert!(!crate::shortcuts::show_workspace_numbers(
+            s,
+            cmd('1').mods,
+            tx
+        ));
+        assert!(crate::shortcuts::show_workspace_numbers(
+            s,
+            cmd('A').mods,
+            tx
+        ));
         s.prefs.set_shortcut(id, None);
-        assert!(!crate::shortcuts::show_workspace_numbers(s, cmd('A').mods, tx));
+        assert!(!crate::shortcuts::show_workspace_numbers(
+            s,
+            cmd('A').mods,
+            tx
+        ));
     });
+}
+
+fn letter(c: char) -> KeyEvent {
+    KeyEvent::from(Key::Text(c.to_string()))
+}
+
+#[test]
+fn sequence_consumes_prefix_once_and_allows_printable_suffix_in_composer() {
+    use crate::shortcuts::SIDEBAR;
+    let mut rt = runtime(State::default());
+    rt.state.prefs.set_shortcut(SIDEBAR, Some("Mod+K J".into()));
+    rt.click(crate::view::COMPOSER_INPUT_KEY);
+    let open = rt.state.sidebar_open;
+    press(&mut rt, cmd('k'));
+    assert!(rt.state.shortcut_pending.is_some());
+    assert!(rt.state.command_center.is_none());
+    assert_eq!(rt.state.sidebar_open, open);
+    rt.repeat_key(letter('j'));
+    rt.frame(0.);
+    rt.set_modifier_keys(true);
+    for pressed in [true, false] {
+        press(
+            &mut rt,
+            KeyEvent::from(Key::Modifier {
+                modifier: rune::Modifier::ShiftLeft,
+                pressed,
+            }),
+        );
+    }
+    assert!(rt.state.shortcut_pending.is_some());
+    press(&mut rt, letter('j'));
+    assert!(rt.state.shortcut_pending.is_none());
+    assert_ne!(rt.state.sidebar_open, open);
+    assert!(rt.state.composer.text.is_empty());
+}
+
+#[test]
+fn sequence_mismatch_is_unhandled_and_never_retried() {
+    use crate::shortcuts::SIDEBAR;
+    let mut rt = runtime(State::default());
+    rt.state.prefs.set_shortcut(SIDEBAR, Some("Mod+K J".into()));
+    rt.update(|s, tx| {
+        assert!(crate::on_key(s, &cmd('k'), tx));
+        assert!(!crate::on_key(s, &cmd('k'), tx));
+        assert!(s.shortcut_pending.is_none());
+        assert!(s.command_center.is_none());
+    });
+    rt.click(crate::view::COMPOSER_INPUT_KEY);
+    press(&mut rt, cmd('k'));
+    press(&mut rt, cmd(','));
+    assert_eq!(rt.state.page, Page::Workspace);
+    assert!(rt.state.shortcut_pending.is_none());
+    press(&mut rt, cmd('k'));
+    press(&mut rt, letter('x'));
+    assert_eq!(rt.state.composer.text, "x");
+    assert!(rt.state.shortcut_pending.is_none());
+    press(&mut rt, cmd(','));
+    assert_eq!(rt.state.page, Page::Settings);
+}
+
+#[test]
+fn sequence_uses_registration_order_and_renews_timeout_per_step() {
+    use crate::shortcuts::{COMMAND_CENTER, SIDEBAR};
+    let mut rt = runtime(State::default());
+    rt.state
+        .prefs
+        .set_shortcut(COMMAND_CENTER, Some("Mod+K J L".into()));
+    rt.state.prefs.set_shortcut(SIDEBAR, Some("Mod+K J".into()));
+    let open = rt.state.sidebar_open;
+    press(&mut rt, cmd('k'));
+    rt.frame(1.);
+    press(&mut rt, letter('j'));
+    rt.frame(1.);
+    assert!(rt.state.shortcut_pending.is_some());
+    assert_eq!(rt.state.sidebar_open, open);
+    rt.frame(0.51);
+    assert!(rt.state.shortcut_pending.is_none());
+    assert!(rt.state.command_center.is_none());
+    assert_eq!(rt.state.sidebar_open, open);
+    press(&mut rt, cmd('k'));
+    press(&mut rt, letter('j'));
+    press(&mut rt, letter('l'));
+    assert!(rt.state.command_center.is_some());
+    assert_eq!(rt.state.sidebar_open, open);
+}
+
+#[test]
+fn sequence_yields_to_an_earlier_single_override_and_invalid_specs_fall_back() {
+    use crate::shortcuts::{COMMAND_CENTER, SIDEBAR, binding};
+    let mut rt = runtime(State::default());
+    rt.state
+        .prefs
+        .set_shortcut(COMMAND_CENTER, Some("Mod+K".into()));
+    rt.state.prefs.set_shortcut(SIDEBAR, Some("Mod+K J".into()));
+    press(&mut rt, cmd('k'));
+    assert!(rt.state.command_center.is_some());
+    assert!(rt.state.shortcut_pending.is_none());
+    for invalid in ["Mod+K  J", "Mod+K ", "Mod+K UnknownKey"] {
+        rt.state.prefs.set_shortcut(SIDEBAR, Some(invalid.into()));
+        assert_eq!(
+            binding(SIDEBAR).keys(&rt.state.prefs),
+            Some(rune::Chord::parse("mod+b").unwrap().label())
+        );
+    }
+}
+
+#[test]
+fn sequence_selects_index_only_on_final_digit_and_respects_text_guard() {
+    let mut rt = runtime(State::default());
+    let id = crate::shortcuts::rows().find(|b| b.indexed()).unwrap().id;
+    let ids = sidebar_workspace_order(&rt.state);
+    rt.state.prefs.set_shortcut(id, Some("K Digit".into()));
+    rt.click(crate::view::COMPOSER_INPUT_KEY);
+    press(&mut rt, letter('k'));
+    assert!(rt.state.shortcut_pending.is_none());
+    assert_eq!(rt.state.composer.text, "k");
+    rt.state.prefs.set_shortcut(id, Some("Mod+K Digit".into()));
+    press(&mut rt, cmd('k'));
+    press(&mut rt, letter('2'));
+    assert_eq!(rt.state.selected_workspace, ids[1]);
+    assert!(rt.state.shortcut_pending.is_none());
+}
+
+#[test]
+fn sequence_prefix_requires_an_active_action_and_expires_without_opening_search() {
+    let mut rt = runtime(State::default());
+    rt.state.prefs.set_shortcut(
+        "message-input-mode-cycle-shift-tab",
+        Some("Mod+K M".into()),
+    );
+    press(&mut rt, cmd('k'));
+    assert!(rt.state.command_center.is_some());
+    assert!(rt.state.shortcut_pending.is_none());
+    press(&mut rt, cmd('k'));
+    rt.click(crate::view::COMPOSER_INPUT_KEY);
+    press(&mut rt, cmd('k'));
+    assert!(rt.state.shortcut_pending.is_some());
+    rt.frame(1.5);
+    assert!(rt.state.shortcut_pending.is_none());
+    assert!(rt.state.command_center.is_none());
+    press(&mut rt, letter('m'));
+    assert_eq!(rt.state.composer.text, "m");
 }
