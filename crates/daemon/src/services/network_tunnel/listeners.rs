@@ -158,16 +158,28 @@ async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::ErrorKind;
     use tokio::net::TcpListener;
 
     mod ports {
         include!("../../../tests/support/ports.rs");
     }
 
+    // The probe drops its socket, so keep the listener once we win the bind race.
+    async fn occupy() -> (SocketAddr, TcpListener) {
+        loop {
+            let address = ports::reserved_addr();
+            match TcpListener::bind(address).await {
+                Ok(listener) => return (address, listener),
+                Err(err) if err.kind() == ErrorKind::AddrInUse => continue,
+                Err(err) => panic!("failed to occupy {address}: {err}"),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn occupied_address_retries_then_stops() {
-        let address = ports::reserved_addr();
-        let occupied = TcpListener::bind(address).await.unwrap();
+        let (address, occupied) = occupy().await;
         let manager = Manager::default();
         let (tx, _rx) = mpsc::channel(32);
         manager.sender.set(tx).unwrap();
@@ -190,6 +202,18 @@ mod tests {
         assert!(manager.status().is_empty());
         assert!(!manager.owns_destination(&[address]));
 
-        TcpListener::bind(address).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match TcpListener::bind(address).await {
+                    Ok(_) => break,
+                    Err(err) if err.kind() == ErrorKind::AddrInUse => {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    Err(err) => panic!("failed to rebind {address}: {err}"),
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{address} still in use 2 seconds after manager removal"));
     }
 }
