@@ -170,8 +170,21 @@ mod tests {
         assert!(manager.owns_destination(&[address]));
         let alias = SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), address.port());
         assert!(manager.owns_destination(&[alias]));
+        let task = manager.active.read().unwrap()[0].task.abort_handle();
         manager.remove(|_| true).await;
+        assert!(task.is_finished());
+        assert!(manager.status().is_empty());
         assert!(!manager.owns_destination(&[address]));
-        TcpListener::bind(address).await.unwrap();
+
+        // A parallel test can briefly claim the released ephemeral port.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while let Err(error) = TcpListener::bind(address).await {
+            if error.kind() != std::io::ErrorKind::AddrInUse
+                || tokio::time::Instant::now() >= deadline
+            {
+                panic!("failed to rebind {address} after removal: {error}");
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 }
