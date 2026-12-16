@@ -279,18 +279,54 @@ pub(super) async fn hydrate_timeline(
 ) -> Result<u64, String> {
     let provider = claude_provider(inner).await?;
     let launch = resolve_claude_launch(inner, &provider, record.launch_env.as_ref())?;
-    hydrate_from_root(inner, record, claude_root(&launch.env))
-        .await
-        .map(|(size, _)| size)
+    hydrate_from_root(inner, record, claude_root(&launch.env)).await
 }
 
-/// Replay only when the scope is missing. Recheck atomically after reading the
-/// transcript so a concurrent writer's scope (even an empty one) wins.
 pub(super) async fn hydrate_from_root(
     inner: &AgentServiceInner,
     record: &StoredAgentRecord,
     root: Result<PathBuf, String>,
-) -> Result<(u64, Option<String>), String> {
+) -> Result<u64, String> {
+    let history = stage_history(inner, record, root).await?;
+    provider_work::apply_history(inner, record, history.children).await;
+    Ok(history.size)
+}
+
+#[derive(Default)]
+pub(super) struct History {
+    pub size: u64,
+    pub title: Option<String>,
+    pub children: children::ChildHistory,
+}
+
+fn read_history(
+    root: &Path,
+    session_id: &str,
+    cwd: &Path,
+) -> Result<
+    (
+        Vec<paseo_agent::SessionHistoryEntry>,
+        children::ChildHistory,
+    ),
+    String,
+> {
+    let replay = paseo_agent::PersistedSession::read_replay(root, session_id, Some(cwd))
+        .map_err(io_error_message)?;
+    let children = replay
+        .children
+        .into_iter()
+        .map(|entry| (entry.timestamp, entry.event))
+        .collect();
+    Ok((replay.root, children))
+}
+
+/// An existing root remains authoritative, but the in-memory children may be
+/// missing after restart. Defer publishing them until registration succeeds.
+pub(super) async fn stage_history(
+    inner: &AgentServiceInner,
+    record: &StoredAgentRecord,
+    root: Result<PathBuf, String>,
+) -> Result<History, String> {
     let scope = TimelineScope::root(record.id.clone());
     let cwd = PathBuf::from(&record.cwd);
     let session_id = stored_resume_session_id(record);
@@ -303,32 +339,48 @@ pub(super) async fn hydrate_from_root(
                 .map(|head| u64::try_from(head.size).map_err(|error| error.to_string()))
                 .transpose()
         };
-        if let Some(count) = size()? {
-            return Ok((count, None));
-        }
-        let Some(session_id) = session_id else {
-            return Ok((0, None));
+        let existing = size()?;
+        let mut history = History {
+            size: existing.unwrap_or_default(),
+            ..History::default()
         };
-        let history = paseo_agent::read_session_history(&root?, &session_id, Some(&cwd))
-            .map_err(io_error_message)?;
-        let title = history
+        let Some(session_id) = session_id else {
+            return Ok(history);
+        };
+        let (rows, children) = match root.and_then(|root| read_history(&root, &session_id, &cwd)) {
+            Ok(replay) => replay,
+            Err(error) if existing.is_some() => {
+                eprintln!("Failed to read child history for session {session_id}: {error}");
+                return Ok(history);
+            }
+            Err(error) => return Err(error),
+        };
+        history.children = children;
+        if existing.is_some() {
+            return Ok(history);
+        }
+        let title = rows
             .iter()
             .find_map(|event| match &event.item {
                 AgentTimelineItem::UserMessage { text, .. } => Some(text.as_str()),
                 _ => None,
             })
             .and_then(derive_initial_agent_title);
-        let entries = replay_entries(history)?;
+        let entries = replay_entries(rows)?;
+        // Recheck atomically so a concurrent writer's scope (even empty) wins.
         match backend
             .import_if_absent(&scope, entries)
             .map_err(|error| error.to_string())?
         {
-            paseo_core::timeline::TimelineImportOutcome::Imported { count } => Ok((
-                u64::try_from(count).map_err(|error| error.to_string())?,
-                title,
-            )),
-            paseo_core::timeline::TimelineImportOutcome::Kept => Ok((size()?.unwrap_or(0), None)),
+            paseo_core::timeline::TimelineImportOutcome::Imported { count } => {
+                history.size = u64::try_from(count).map_err(|error| error.to_string())?;
+                history.title = title;
+            }
+            paseo_core::timeline::TimelineImportOutcome::Kept => {
+                history.size = size()?.unwrap_or_default()
+            }
         }
+        Ok(history)
     })
     .await
 }
@@ -361,6 +413,7 @@ async fn reconcile_history(inner: &Arc<AgentServiceInner>, agent_id: &str) -> Re
     let launch = resolve_claude_launch(inner, &provider, record.launch_env.as_ref())?;
     let root = claude_root(&launch.env)?;
     let scope = TimelineScope::root(agent_id);
+    let cwd = PathBuf::from(&record.cwd);
     let (diverged, commit) = with_agent_database(inner.paseo_home.clone(), move |database| {
         let backend = create_sqlite_timeline_backend(database);
         let head = backend
@@ -370,9 +423,7 @@ async fn reconcile_history(inner: &Arc<AgentServiceInner>, agent_id: &str) -> Re
         if head.rewind.is_some() || head.provider_switch.is_some() {
             return Ok((false, None));
         }
-        let history =
-            paseo_agent::read_session_history(&root, &session_id, Some(Path::new(&record.cwd)))
-                .map_err(io_error_message)?;
+        let (history, children) = read_history(&root, &session_id, &cwd)?;
         let mut entries = replay_entries(history)?;
         for entry in &mut entries {
             entry.limit_content();
@@ -385,12 +436,12 @@ async fn reconcile_history(inner: &Arc<AgentServiceInner>, agent_id: &str) -> Re
                 let commit = backend
                     .append(&scope, &entries[from..])
                     .map_err(|e| e.to_string())?;
-                Ok((false, Some(commit)))
+                Ok((false, Some((commit, children))))
             }
         }
     })
     .await?;
-    let Some(commit) = commit else {
+    let Some((commit, children)) = commit else {
         return Ok(diverged);
     };
     for row in commit.rows {
@@ -414,6 +465,7 @@ async fn reconcile_history(inner: &Arc<AgentServiceInner>, agent_id: &str) -> Re
         )
         .await;
     }
+    provider_work::apply_history(inner, &record, children).await;
     if let Some((record, ())) = update_activity(inner, agent_id, |record| {
         record.updated_at = workspace_actions::next_updated_at(record);
     })

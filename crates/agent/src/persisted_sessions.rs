@@ -1,4 +1,8 @@
 //! Blocking, offline discovery and replay of Claude Code project transcripts.
+mod replay;
+mod workflow;
+use replay::{ChildHistoryEntry, subtitle, translate};
+
 use std::cmp::Reverse;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, ErrorKind};
@@ -194,10 +198,17 @@ fn collect_candidates(
 }
 
 pub(crate) fn records(file: File, mut visit: impl FnMut(Value)) -> io::Result<()> {
+    all_records(file, |row| {
+        if row["isSidechain"] != true {
+            visit(row);
+        }
+    })
+}
+
+fn all_records(file: File, mut visit: impl FnMut(Value)) -> io::Result<()> {
     for line in BufReader::new(file).split(b'\n') {
         if let Ok(row) = serde_json::from_slice::<Value>(&line?)
             && row.is_object()
-            && row["isSidechain"] != true
         {
             visit(row);
         }
@@ -449,33 +460,9 @@ pub fn read_session_history(
     let Some((file, _)) = transcript(root, session_id, cwd)? else {
         return Ok(Vec::new());
     };
-    let mut translator = ClaudeEventTranslator::new();
-    let mut history = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    records(file, |row| {
-        if row["isCompactSummary"] == true {
-            return;
-        }
-        let timestamp = trimmed(&row["timestamp"]);
-        let uuid = trimmed(&row["uuid"]);
-        let Some(frame) = content_frame(row, session_id) else {
-            return;
-        };
-        if let Some(id) = uuid
-            && !seen.insert(id)
-        {
-            return;
-        }
-        for event in translator.translate_content(&frame) {
-            if let AgentStreamEvent::Timeline { item, .. } = event {
-                history.push(SessionHistoryEntry {
-                    timestamp: timestamp.clone(),
-                    item: *item,
-                });
-            }
-        }
-    })?;
-    Ok(history)
+    let mut history = replay::Translator::default();
+    records(file, |row| history.push(row, session_id, true))?;
+    Ok(history.entries)
 }
 
 #[cfg(test)]

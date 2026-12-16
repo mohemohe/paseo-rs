@@ -166,6 +166,25 @@ pub(super) async fn consume(inner: Arc<AgentServiceInner>, id: &str, event: Agen
     }
 }
 
+pub(super) async fn apply_history(
+    inner: &AgentServiceInner,
+    record: &StoredAgentRecord,
+    history: children::ChildHistory,
+) {
+    if history.is_empty() || record.internal == Some(true) {
+        return;
+    }
+    let messages = inner
+        .state
+        .lock()
+        .await
+        .children
+        .apply_history(&record.id, history);
+    for message in messages {
+        deliver(inner, &record.id, message).await;
+    }
+}
+
 pub(super) async fn retire_children(
     inner: &AgentServiceInner,
     id: &str,

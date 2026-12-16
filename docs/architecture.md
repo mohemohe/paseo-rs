@@ -97,7 +97,7 @@ The daemon shares model discovery across concurrent catalogue requests and defau
 
 `services/agent/recent.rs` runs Claude discovery on the blocking pool. `paseo-agent` reads project JSONL files under `CLAUDE_CONFIG_DIR/projects` (by default `~/.claude/projects`). The daemon compares handles with stored agents and filters the results before returning the requested page.
 
-`services/agent/import.rs` resolves the target through `workspace/import_workspace.rs`, registers a stored agent or restores an archived one and rolls back workspace provisioning if registration fails. Import reads history without launching Claude. Loading a saved Claude session also checks for a missing root timeline before starting the session monitor. Explicit resume checks even when reusing a live session. `resume.rs` replays the transcript only if the scope is absent. The SQLite backend's `import_if_absent` checks again in the write transaction so concurrent writes win.
+`services/agent/import.rs` resolves the target through `workspace/import_workspace.rs`, registers a stored agent or restores an archived one and rolls back workspace provisioning if registration fails. Import reads history without launching Claude. Loading a saved Claude session also checks for a missing root timeline before starting the session monitor. Explicit resume checks even when reusing a live session. Import and resume rebuild linked Claude sidechains and workflow runs in memory even when the root timeline exists. Each replay skips child IDs already held or retired before that batch. Only a missing root timeline is imported into SQLite. The SQLite backend's `import_if_absent` checks again in the write transaction so concurrent writes win.
 
 ### Agent attention
 
