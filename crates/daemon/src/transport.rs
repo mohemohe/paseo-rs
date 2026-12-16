@@ -103,6 +103,8 @@ pub struct DaemonConfig {
 
 #[derive(Clone, Default)]
 pub struct DaemonLaunchOptions {
+    /// Optional startup override for change request polling and digest delivery.
+    pub change_request_watch_timing: Option<crate::integrations::ChangeRequestWatchTiming>,
     /// Override system trust for outbound connected-host TLS links.
     pub connected_hosts_tls_config: Option<Arc<rustls::ClientConfig>>,
     /// Deployment override from the launcher. Ignored for managed launches.
@@ -368,6 +370,7 @@ async fn teardown_daemon(runtime: Arc<DaemonRuntime>) {
 async fn perform_daemon_teardown(runtime: Arc<DaemonRuntime>) {
     let _ = runtime.shutdown_tx.send_replace(true);
     runtime.services.agent.close_peer_windows().await;
+    runtime.services.change_requests.shutdown().await;
     runtime.services.provider_installation.shutdown().await;
 
     let (mut accept_tasks, heartbeat) = {
@@ -745,6 +748,7 @@ async fn start_daemon_internal(
     }
 
     recovery.start();
+    services.restore_change_requests().await;
     services.connected_hosts.connect_saved().await;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (shutdown_request, _) = watch::channel(false);
@@ -1329,6 +1333,7 @@ fn websocket_config_with_max_size(max_websocket_bytes: usize) -> WebSocketConfig
 }
 
 mod admission;
+pub(crate) use admission::verify;
 
 async fn accept_loop(
     listener: Listener,
@@ -1387,10 +1392,7 @@ async fn run_connection(
         listener::Incoming::Unix(_) => None,
     };
     let mut user_agent = None;
-    let Some(stream) = stream
-        .websocket(&services.download_tokens, &services.daemon_config.policy)
-        .await
-    else {
+    let Some(stream) = stream.websocket(&services).await else {
         return;
     };
     let mut bearer = None;

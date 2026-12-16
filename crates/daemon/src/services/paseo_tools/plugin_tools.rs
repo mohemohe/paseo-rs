@@ -1,0 +1,309 @@
+use super::{ToolContext, ToolDefinition, ToolGroup, ToolOutput, ToolResult, ToolScope};
+use crate::services::plugin::{
+    AgentOpenRequest, AgentToolResult, PluginAgentTools, PluginHookAgent, PluginService,
+};
+use paseo_core::agent_storage::StoredAgentRecord;
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, LazyLock, Weak},
+};
+use tokio::sync::Mutex;
+
+type SessionSlot = Arc<Mutex<Option<Session>>>;
+
+#[derive(Clone, Default)]
+pub(in crate::services) struct Registry {
+    service: Weak<PluginService>,
+    sessions: Arc<Mutex<HashMap<String, SessionSlot>>>,
+}
+
+struct Session {
+    facts: AgentOpenRequest,
+    attachments: Vec<PluginAgentTools>,
+    tools: Vec<Arc<PluginTool>>,
+}
+
+fn facts(record: &StoredAgentRecord, reason: &'static str) -> AgentOpenRequest {
+    AgentOpenRequest {
+        agent_id: record.id.clone(),
+        workspace_id: record.workspace_id.clone(),
+        provider: record.provider.clone(),
+        cwd: record.cwd.clone(),
+        reason,
+        purpose: "interactive",
+        title: record.title.as_option().cloned(),
+        background: record.background.unwrap_or_default(),
+        labels: record.labels.clone(),
+        metadata: record.metadata.clone(),
+    }
+}
+
+impl Session {
+    async fn sync(&mut self, service: &PluginService, providers: Vec<(String, u64)>) {
+        let mut old = std::mem::take(&mut self.attachments);
+        let mut replayed = HashSet::new();
+        for (plugin_id, instance) in providers {
+            if let Some(i) = old
+                .iter()
+                .position(|p| p.plugin_id == plugin_id && p.instance == instance)
+            {
+                self.attachments.push(old.swap_remove(i));
+                continue;
+            }
+            if self.facts.reason == "refresh" {
+                replayed.insert(self.attachments.len());
+            }
+            let tools = service
+                .open_agent_tools(&plugin_id, instance, &self.facts)
+                .await
+                .unwrap_or_else(|error| {
+                    eprintln!("Plugin {plugin_id} agent.open.before failed: {error}");
+                    Vec::new()
+                });
+            // Remember even empty or failed opens until the instance changes.
+            self.attachments.push(PluginAgentTools {
+                plugin_id,
+                instance,
+                tools,
+            });
+        }
+        if !replayed.is_empty() {
+            self.drop_colliding_tools(&replayed);
+        }
+        self.tools = merge(&self.attachments);
+    }
+
+    fn drop_colliding_tools(&mut self, replayed: &HashSet<usize>) {
+        // A previous owner may itself have reloaded later in provider order.
+        let owners: HashMap<_, _> = self
+            .tools
+            .iter()
+            .map(|tool| (tool.definition.name.as_str(), tool.plugin_id.as_str()))
+            .collect();
+        let mut retained = HashMap::new();
+        let mut taken = HashSet::new();
+        for (i, plugin) in self.attachments.iter().enumerate() {
+            for tool in &plugin.tools {
+                if owners.get(tool.name.as_str()).copied() == Some(plugin.plugin_id.as_str()) {
+                    retained.insert(tool.name.clone(), plugin.plugin_id.clone());
+                }
+                if !replayed.contains(&i) {
+                    taken.insert(tool.name.clone());
+                }
+            }
+        }
+        for (i, plugin) in self.attachments.iter_mut().enumerate() {
+            if !replayed.contains(&i) {
+                continue;
+            }
+            plugin.tools.retain(|tool| {
+                let conflict = RESERVED.contains(tool.name.as_str())
+                    || taken.contains(&tool.name)
+                    || retained
+                        .get(&tool.name)
+                        .is_some_and(|owner| owner != &plugin.plugin_id);
+                if conflict {
+                    eprintln!(
+                        "Refreshed plugin {} collides on agent tool {}",
+                        plugin.plugin_id, tool.name
+                    );
+                }
+                !conflict
+            });
+            taken.extend(plugin.tools.iter().map(|tool| tool.name.clone()));
+        }
+    }
+}
+
+impl Registry {
+    pub(in crate::services) fn new(service: &Arc<PluginService>) -> Self {
+        Self {
+            service: Arc::downgrade(service),
+            ..Default::default()
+        }
+    }
+
+    pub(in crate::services) async fn open(
+        &self,
+        record: &StoredAgentRecord,
+        reason: &'static str,
+    ) -> bool {
+        let Some(service) = self.service.upgrade() else {
+            return false;
+        };
+        let slot = self
+            .sessions
+            .lock()
+            .await
+            .entry(record.id.clone())
+            .or_default()
+            .clone();
+        let mut guard = slot.lock().await;
+        let mut session = Session {
+            facts: facts(record, reason),
+            attachments: vec![],
+            tools: vec![],
+        };
+        session.sync(&service, service.agent_tool_providers()).await;
+        let attached = !session.tools.is_empty();
+        *guard = Some(session);
+        attached
+    }
+
+    pub(in crate::services) async fn detach(&self, id: &str) {
+        let slot = self.sessions.lock().await.remove(id);
+        if let Some(slot) = slot {
+            *slot.lock().await = None;
+        }
+        if let Some(service) = self.service.upgrade() {
+            service.detach_agent_tools(id).await;
+        }
+    }
+
+    async fn refresh(&self, ctx: &ToolContext, id: &str) -> Option<Vec<Arc<PluginTool>>> {
+        let service = self.service.upgrade()?;
+        let slot = self.sessions.lock().await.get(id)?.clone();
+        let mut guard = slot.lock().await;
+        let session = guard.as_mut()?;
+        let providers = service.agent_tool_providers();
+        if !session
+            .attachments
+            .iter()
+            .map(|p| (&p.plugin_id, p.instance))
+            .eq(providers.iter().map(|(id, n)| (id, *n)))
+        {
+            if let Ok(Some(record)) = ctx.agent().ok()?.tool_record(id).await {
+                session.facts = facts(&record, "refresh");
+            } else {
+                session.facts.reason = "refresh";
+            }
+            session.sync(&service, providers).await;
+        }
+        Some(session.tools.clone())
+    }
+}
+
+pub(super) struct PluginTool {
+    pub definition: ToolDefinition<String>,
+    plugin_id: String,
+    instance: u64,
+}
+
+static RESERVED: LazyLock<HashSet<&str>> = LazyLock::new(|| {
+    super::definitions(false)
+        .into_iter()
+        .map(|t| t.name)
+        // Upstream built-ins without a Rust implementation still own their names.
+        .chain([
+            "list_terminals",
+            "create_terminal",
+            "kill_terminal",
+            "capture_terminal",
+            "send_terminal_keys",
+            "speak",
+        ])
+        .collect()
+});
+
+fn merge(attachments: &[PluginAgentTools]) -> Vec<Arc<PluginTool>> {
+    let mut plugins = Vec::new();
+    let mut seen = HashSet::new();
+    for plugin in attachments {
+        let plugin_id = &plugin.plugin_id;
+        for tool in plugin.tools.iter().cloned() {
+            let name = tool.name;
+            if RESERVED.contains(name.as_str()) {
+                eprintln!(
+                    "Agent tool {name} from plugin {plugin_id} collides with Paseo tool {name}"
+                );
+            } else if !seen.insert(name.clone()) {
+                eprintln!(
+                    "Agent tool {name} from plugin {plugin_id} collides with another plugin tool"
+                );
+            } else {
+                plugins.push(Arc::new(PluginTool {
+                    definition: ToolDefinition {
+                        name,
+                        title: tool.title,
+                        description: tool.description,
+                        input_schema: tool.input_schema,
+                        group: ToolGroup::Plugin,
+                        agent_only: true,
+                    },
+                    plugin_id: plugin_id.clone(),
+                    instance: plugin.instance,
+                }));
+            }
+        }
+    }
+    plugins
+}
+
+pub(super) async fn catalog(
+    ctx: &ToolContext,
+    scope: &ToolScope,
+) -> (Vec<ToolDefinition>, Vec<Arc<PluginTool>>) {
+    let mut plugins = match scope {
+        ToolScope::Agent(caller) => ctx
+            .plugin_tools
+            .refresh(ctx, &caller.agent_id)
+            .await
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let (builtins, disabled) = ctx.config().paseo_catalog(scope).await;
+    plugins.retain(|tool| {
+        disabled
+            .as_ref()
+            .is_some_and(|names| !names.contains(&tool.definition.name))
+    });
+    (builtins, plugins)
+}
+
+impl PluginTool {
+    pub(super) async fn call(&self, ctx: &ToolContext, id: &str, input: Value) -> ToolResult {
+        let record = ctx
+            .agent()?
+            .tool_record(id)
+            .await?
+            .ok_or_else(|| format!("Agent is not live: {id}"))?;
+        let agent = PluginHookAgent {
+            id: record.id,
+            workspace_id: record.workspace_id,
+            parent_agent_id: record.labels.get("paseo.parent-agent-id").cloned(),
+            provider: record.provider,
+            cwd: record.cwd,
+            title: record.title.as_option().cloned(),
+            background: record.background.unwrap_or_default(),
+            metadata: record.metadata,
+        };
+        let service = ctx.plugin_tools.service.upgrade().ok_or(super::SHUTDOWN)?;
+        let AgentToolResult {
+            text,
+            structured_content,
+            is_error,
+        } = service
+            .call_agent_tool(
+                &self.plugin_id,
+                self.instance,
+                &agent,
+                &self.definition.name,
+                input,
+            )
+            .await?;
+        let mut output = match (text, structured_content) {
+            (None, Some(value)) => ToolOutput::structured(value),
+            (text, value) => ToolOutput {
+                content: text
+                    .into_iter()
+                    .map(|text| json!({"type":"text","text":text}))
+                    .collect(),
+                structured_content: value.unwrap_or_default(),
+                is_error,
+            },
+        };
+        output.is_error = is_error;
+        Ok(output)
+    }
+}

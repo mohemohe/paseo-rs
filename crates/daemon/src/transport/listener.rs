@@ -151,18 +151,21 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 impl Incoming {
     pub(super) async fn websocket(
         self,
-        tokens: &file_download::TokenStore,
-        policy: &tokio::sync::watch::Receiver<paseo_core::config::RequestPolicy>,
+        services: &crate::services::DaemonServices,
     ) -> Option<Box<dyn Stream>> {
         match self {
             Self::Tcp(stream) => Some(Box::new(
-                file_download::route(stream.into_split(), tokens, Some(policy))
-                    .await
-                    .ok()??,
+                file_download::route(
+                    stream.into_split(),
+                    services,
+                    Some(&services.daemon_config.policy),
+                )
+                .await
+                .ok()??,
             )),
             #[cfg(unix)]
             Self::Unix(stream) => Some(Box::new(
-                file_download::route(stream.into_split(), tokens, None)
+                file_download::route(stream.into_split(), services, None)
                     .await
                     .ok()??,
             )),

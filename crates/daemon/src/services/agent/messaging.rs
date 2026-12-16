@@ -1,21 +1,25 @@
 //! Agent-scoped orchestration. The target's session actor observes settlement;
 //! no waiter holds a service or session alive between dispatch and completion.
 use super::*;
-use paseo_protocol::AgentMessageEvent;
+use finish_store::Subscription;
+use paseo_protocol::{AgentMessageEvent, ToolCallStatus};
 
 #[derive(Default)]
 pub(super) struct FinishSubscriptions {
     // Queued sends are ineligible until the actor submits this exact row.
-    pending: HashMap<String, (String, String)>,
+    pending: HashMap<String, Subscription>,
     // One watch per target and caller, tracking permission IDs already reported.
     active: HashMap<String, HashMap<String, Watch>>,
 }
 
-#[derive(Default)]
 struct Watch {
+    record: Subscription,
     // Creation reserves a watch before the first turn has an ID.
     turn: Option<String>,
     seen: HashSet<String>,
+    reported: bool,
+    turn_ended: bool,
+    running_tools: HashSet<String>,
 }
 
 pub(super) struct Settlement {
@@ -52,6 +56,47 @@ impl LiveAgentState {
 }
 
 impl Watch {
+    fn observe(&mut self, event: &AgentStreamEvent) {
+        match event {
+            AgentStreamEvent::TurnCompleted { .. } => self.turn_ended = true,
+            AgentStreamEvent::TurnStarted { .. } if self.turn_ended => {
+                self.turn_ended = false;
+                self.reported = false;
+                self.running_tools.clear();
+            }
+            AgentStreamEvent::Timeline { item, .. } => {
+                let AgentTimelineItem::ToolCall {
+                    name,
+                    call_id,
+                    status,
+                    agent_message: None,
+                    ..
+                } = item.as_ref()
+                else {
+                    return;
+                };
+                let name = name.trim().to_ascii_lowercase();
+                if matches!(
+                    name.as_str(),
+                    "send_agent_prompt" | "paseo_send_agent_prompt" | "mcp_paseo_send_agent_prompt"
+                ) || name.ends_with("__send_agent_prompt")
+                    || name.ends_with(".send_agent_prompt")
+                {
+                    return;
+                }
+                // A result from work already in flight before the report
+                // isn't evidence that the child started more work.
+                if *status == ToolCallStatus::Running {
+                    self.running_tools.insert(call_id.clone());
+                    self.reported = false;
+                } else if !self.running_tools.remove(call_id) {
+                    self.reported = false;
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn matches(&self, settled: Option<&Settlement>) -> bool {
         self.turn
             .as_ref()
@@ -89,20 +134,78 @@ async fn merged_result_reports_original_reply_once_and_preserves_successor() {
     live.steer_origins.insert("C".into(), "A".into());
     let mut watches = FinishSubscriptions::default();
     for (caller, turn) in [("first", "A"), ("next", "C")] {
-        watches.register("worker", caller, turn);
-        assert!(watches.accept(&direct_message_receipt_key("worker", turn), turn));
+        watches.register(Subscription::new("worker", caller, Some(turn)));
+        let (accepted, removed) = watches.accept(&direct_message_receipt_key("worker", turn), turn);
+        assert!(accepted && removed.is_empty());
     }
     let result = live.settle_prompts("B".into(), true);
     let reply = history::last_assistant_message(inner, "worker", Some(result.reply.clone())).await;
     assert_eq!(reply.as_deref(), Some("worker reply"));
-    assert_eq!(watches.take_finished("worker", Some(&result)), ["first"]);
+    let finished = watches.take_finished("worker", Some(&result));
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0].record.caller_agent_id, "first");
     assert!(watches.take_finished("worker", Some(&result)).is_empty());
     assert_eq!(live.queued_successor_turns, BTreeSet::from(["C".into()]));
     assert_eq!(live.pending_turn_ids, ["C"]);
-    assert_eq!(live.steer_origins, HashMap::from([("C".into(), "A".into())]));
+    assert_eq!(
+        live.steer_origins,
+        HashMap::from([("C".into(), "A".into())])
+    );
     let next = live.settle_prompts("C".into(), false);
-    assert_eq!(watches.take_finished("worker", Some(&next)), ["next"]);
+    let finished = watches.take_finished("worker", Some(&next));
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0].record.caller_agent_id, "next");
     assert!(live.queued_successor_turns.is_empty());
+}
+
+#[tokio::test]
+async fn recovery_keeps_queued_subscription_pending_until_dispatch_or_withdrawal() {
+    use super::tests::{LIFECYCLE_AGENT, enqueue_test_message, test_inner};
+    let home = tempfile::tempdir().unwrap();
+    let inner = test_inner(home.path(), default_agent_resumer());
+    for id in [LIFECYCLE_AGENT, "caller"] {
+        inner
+            .storage
+            .upsert(StoredAgentRecord::minimal(
+                id,
+                "claude",
+                "/tmp",
+                "2026-01-01T00:00:00.000Z",
+            ))
+            .unwrap();
+    }
+    let record = Subscription::new(LIFECYCLE_AGENT, "caller", Some("prompt"));
+    inner.save_subscription(record.clone()).await.unwrap();
+    inner
+        .save_subscription(Subscription::new("missing", "caller", None))
+        .await
+        .unwrap();
+    enqueue_test_message(&inner, "prompt").await;
+    let service = AgentService {
+        inner: inner.clone(),
+    };
+    let _recovery = service.prepare_queue_recovery().await.unwrap();
+    let key = direct_message_receipt_key(LIFECYCLE_AGENT, "prompt");
+    {
+        let state = inner.state.lock().await;
+        assert!(state.finish_subscriptions.active.is_empty());
+        assert_eq!(state.finish_subscriptions.pending[&key].id, record.id);
+    }
+    assert_eq!(inner.load_subscriptions().await.unwrap().len(), 1);
+    let result = withdraw_queued_message(inner.clone(), LIFECYCLE_AGENT, "prompt")
+        .await
+        .unwrap();
+    assert!(matches!(result, WithdrawStoreResult::Withdrawn { .. }));
+    assert!(
+        inner
+            .state
+            .lock()
+            .await
+            .finish_subscriptions
+            .pending
+            .is_empty()
+    );
+    assert!(inner.load_subscriptions().await.unwrap().is_empty());
 }
 
 #[test]
@@ -121,75 +224,106 @@ fn drained_turn_uses_latest_reply_and_clears_sibling_steers() {
 }
 
 impl FinishSubscriptions {
-    fn take_finished(&mut self, id: &str, settled: Option<&Settlement>) -> Vec<String> {
-        let mut callers = Vec::new();
+    pub(super) fn observe(&mut self, id: &str, event: &AgentStreamEvent) {
         if let Some(active) = self.active.get_mut(id) {
-            // An interrupt can submit the replacement before cancellation arrives.
-            active.retain(|caller, watch| {
-                if !watch.matches(settled) {
-                    return true;
-                }
-                callers.push(caller.clone());
-                false
-            });
-            if active.is_empty() {
-                self.active.remove(id);
+            for watch in active.values_mut() {
+                watch.observe(event);
             }
         }
-        callers
     }
 
-    fn register(&mut self, target: &str, caller: &str, message: &str) {
-        self.pending.insert(
-            direct_message_receipt_key(target, message),
-            (target.into(), caller.into()),
-        );
-    }
-
-    pub(super) fn reject(&mut self, key: &str) {
-        self.pending.remove(key);
-    }
-
-    pub(super) fn accept(&mut self, key: &str, turn: &str) -> bool {
-        if let Some((id, caller)) = self.pending.remove(key) {
-            let watch = self
-                .active
-                .entry(id)
-                .or_default()
-                .entry(caller)
-                .or_default();
-            watch.turn = Some(turn.to_owned());
-            return true;
-        }
-        false
-    }
-
-    pub(super) fn retire(&mut self, id: &str, archive: bool) {
-        self.pending.retain(|_, (target, caller)| {
-            if caller == id {
-                return false;
-            }
-            if target != id {
-                return true;
-            }
-            // Queued prompts will never dispatch after retirement. Include
-            // their callers in the same closed notice as active watches.
-            if archive {
-                self.active
-                    .entry(id.into())
-                    .or_default()
-                    .entry(caller.clone())
-                    .or_default();
-            }
-            false
-        });
-        if !archive {
+    fn take_finished(&mut self, id: &str, settled: Option<&Settlement>) -> Vec<Watch> {
+        let Some(active) = self.active.get_mut(id) else {
+            return Vec::new();
+        };
+        // An interrupt can submit the replacement before cancellation arrives.
+        let finished = active
+            .extract_if(|_, watch| watch.matches(settled))
+            .map(|(_, watch)| watch)
+            .collect();
+        if active.is_empty() {
             self.active.remove(id);
         }
+        finished
+    }
+
+    fn register(&mut self, record: Subscription) {
+        let key = direct_message_receipt_key(
+            &record.child_agent_id,
+            record.message_id.as_deref().expect("queued subscription"),
+        );
+        self.pending.insert(key, record);
+    }
+
+    // Only a submitted prompt supersedes the preceding watch for this pair.
+    fn activate(&mut self, record: Subscription, turn: Option<&str>) -> Option<String> {
+        let callers = self
+            .active
+            .entry(record.child_agent_id.clone())
+            .or_default();
+        callers
+            .insert(
+                record.caller_agent_id.clone(),
+                Watch {
+                    record,
+                    turn: turn.map(str::to_owned),
+                    seen: HashSet::new(),
+                    reported: false,
+                    turn_ended: false,
+                    running_tools: HashSet::new(),
+                },
+            )
+            .map(|old| old.record.id)
+    }
+
+    pub(super) fn reject(&mut self, key: &str) -> Vec<String> {
+        self.pending
+            .remove(key)
+            .map(|record| record.id)
+            .into_iter()
+            .collect()
+    }
+
+    pub(super) fn accept(&mut self, key: &str, turn: &str) -> (bool, Vec<String>) {
+        let Some(record) = self.pending.remove(key) else {
+            return (false, Vec::new());
+        };
+        (
+            true,
+            self.activate(record, Some(turn)).into_iter().collect(),
+        )
+    }
+
+    pub(super) fn retire(&mut self, id: &str, archive: bool) -> Vec<String> {
+        let mut removed = Vec::new();
+        let pending: Vec<_> = self
+            .pending
+            .extract_if(|_, record| record.caller_agent_id == id || record.child_agent_id == id)
+            .map(|(_, record)| record)
+            .collect();
+        for record in pending {
+            // Queued prompts will never dispatch after archival. Include
+            // their callers in the same closed notice as active watches.
+            if archive && record.child_agent_id == id {
+                removed.extend(self.activate(record, None));
+            } else {
+                removed.push(record.id);
+            }
+        }
+        if !archive {
+            removed.extend(
+                self.take_finished(id, None)
+                    .into_iter()
+                    .map(|watch| watch.record.id),
+            );
+        }
         self.active.retain(|_, callers| {
-            callers.remove(id);
+            if let Some(watch) = callers.remove(id) {
+                removed.push(watch.record.id);
+            }
             !callers.is_empty()
         });
+        removed
     }
 }
 
@@ -247,44 +381,48 @@ impl AgentService {
         &self,
         mut request: AgentCreateRequest,
         notify: bool,
+        runtime_cwd: Option<String>,
     ) -> Result<AgentSnapshot, String> {
-        let caller = request
-            .fields
-            .caller_agent_id
-            .as_deref()
-            .ok_or("Missing caller")?;
-        let parent = load_agent_record(&self.inner, caller).await?;
+        let caller = request.fields.caller_agent_id.as_deref();
         let config = &mut request.fields.config;
-        if config.mode_id.is_none() {
+        let parent = match caller {
+            Some(id) => Some(load_agent_record(&self.inner, id).await?),
+            None => None,
+        };
+        if config.mode_id.is_none()
+            && let Some(parent) = &parent
+        {
             config.mode_id = self
-                .tool_snapshot(&parent)
+                .tool_snapshot(parent)
                 .await
                 .current_mode_id
                 .into_option();
         }
         self.check_tool_features(config).await?;
-        let mut options = config::stored_provider_options(&parent);
-        if let Some(features) = config.provider_options.take() {
-            options.extend(features);
+        if let Some(parent) = parent {
+            let mut options = config::stored_provider_options(&parent);
+            if let Some(features) = config.provider_options.take() {
+                options.extend(features);
+            }
+            config.provider_options = (!options.is_empty()).then_some(options);
         }
-        config.provider_options = (!options.is_empty()).then_some(options);
 
         // Reserve the child id before launch: its first turn can finish before
         // the workspace creation receipt is published.
         let id = uuid::Uuid::new_v4().to_string();
         request.agent_id = Some(paseo_protocol::UuidString::new(&id)?);
-        if notify {
+        if let Some(caller) = caller.filter(|_| notify) {
+            let record = Subscription::new(&id, caller, None);
+            self.inner.save_subscription(record.clone()).await?;
             self.inner
                 .state
                 .lock()
                 .await
                 .finish_subscriptions
-                .active
-                .entry(id.clone())
-                .or_default()
-                .insert(caller.into(), Watch::default());
+                .activate(record, None);
         }
-        let result = self.create_standalone(request).await.and_then(|snapshot| {
+        let created = self.create_standalone(request, runtime_cwd).await;
+        let result = created.and_then(|snapshot| {
             if let Some(error) = snapshot.error.into_option() {
                 return Err(error);
             }
@@ -294,13 +432,14 @@ impl AgentService {
                 .ok_or_else(|| "Missing created agent".to_owned())
         });
         if notify && result.is_err() {
-            self.inner
+            let removed = self
+                .inner
                 .state
                 .lock()
                 .await
                 .finish_subscriptions
-                .active
-                .remove(&id);
+                .retire(&id, false);
+            self.inner.forget_subscriptions(removed).await;
         }
         result
     }
@@ -317,7 +456,51 @@ impl AgentService {
         if record.provider != "claude" {
             return Err(format!("Unsupported provider '{}'", record.provider));
         }
-        let caller = request.source_agent_id.as_ref().ok_or("Missing caller")?;
+        let Some(caller) = request.source_agent_id.as_ref() else {
+            // A top-level prompt is a direct client turn, not an agent queue entry.
+            let behavior = request
+                .active_turn_behavior
+                .unwrap_or(AgentActiveTurnBehavior::Interrupt);
+            let prompt = send_request_prompt(&self.inner, &request, true)
+                .await
+                .map_err(|error| match error {
+                    SendAgentError::Rejected(message) => message,
+                    SendAgentError::Resume(error) => error.client_message(),
+                })?;
+            let commands = ensure_agent_session(self.inner.clone(), target)
+                .await
+                .map_err(|e| e.client_message())?;
+            let previous = steering_turn(&self.inner, target).await;
+            send_direct_prompt(
+                &commands,
+                prompt,
+                DirectDelivery::Client(behavior),
+                request.session_mode,
+                current_queue_stop_generation(self.inner.clone(), target).await,
+                None,
+            )
+            .await?;
+            let active = steering_turn(&self.inner, target).await;
+            let disposition = if behavior == AgentActiveTurnBehavior::Steer
+                && previous.is_some()
+                && previous == active
+            {
+                PromptDisposition::Steered
+            } else {
+                PromptDisposition::TurnStarted
+            };
+            let status = if active.is_some() {
+                AgentStatus::Running
+            } else {
+                wire_status(load_agent_record(&self.inner, target).await?.last_status)
+            };
+            return Ok((QueuedSendReceipt {
+                message_id: request.request_id,
+                behavior,
+                guidance: "Dispatch acknowledged. Observe completion using get_agent_status/get_agent_activity or SDK/RPC subscriptions and wait APIs.".into(),
+                disposition: Some(disposition),
+            }, status));
+        };
         let id = &request.request_id;
         request.message_id = Some(id.clone());
         let behavior = request
@@ -336,11 +519,14 @@ impl AgentService {
             wire_status(record.last_status)
         };
         if notify {
-            self.inner.state.lock().await.finish_subscriptions.register(
-                target,
-                caller.as_str(),
-                id,
-            );
+            let record = Subscription::new(target, caller.as_str(), Some(id));
+            self.inner.save_subscription(record.clone()).await?;
+            self.inner
+                .state
+                .lock()
+                .await
+                .finish_subscriptions
+                .register(record);
         }
         // Tool message IDs are fresh daemon-generated UUIDs. As with reports,
         // transfer the claim to the daemon as soon as the row is durable.
@@ -360,6 +546,17 @@ impl AgentService {
         .await;
         let error = match result {
             Ok((EnqueueStoreResult::Inserted { .. }, claim)) => {
+                // This send is an explicit report in the reverse direction.
+                let mut state = self.inner.state.lock().await;
+                if let Some(watch) = state
+                    .finish_subscriptions
+                    .active
+                    .get_mut(caller.as_str())
+                    .and_then(|callers| callers.get_mut(target))
+                {
+                    watch.reported = true;
+                }
+                drop(state);
                 resume_owned_queue(claim, Some(id.clone()));
                 return Ok((receipt, status));
             }
@@ -370,12 +567,14 @@ impl AgentService {
             Err(error) => error,
         };
         if notify {
-            self.inner
+            let removed = self
+                .inner
                 .state
                 .lock()
                 .await
                 .finish_subscriptions
                 .reject(&direct_message_receipt_key(target, id));
+            self.inner.forget_subscriptions(removed).await;
         }
         Err(error)
     }
@@ -433,13 +632,28 @@ pub(super) async fn notify(inner: &Arc<AgentServiceInner>, id: &str, notice: Not
     {
         return;
     }
-    let Some(ctx) = inner.paseo_mcp.get() else {
-        return;
-    };
     let Ok(record) = load_agent_record(inner, id).await else {
         return;
     };
-    let agent = snapshot_from_record_live(inner.clone(), &record).await;
+    for report in reports(inner, &record, notice).await {
+        match report.enqueue(inner).await {
+            Ok(Some(claim)) => resume_owned_queue(claim, None),
+            Ok(None) => {}
+            Err(error) => report.retry(inner, error),
+        }
+    }
+}
+
+async fn reports(
+    inner: &Arc<AgentServiceInner>,
+    record: &StoredAgentRecord,
+    notice: Notice,
+) -> Vec<Report> {
+    let id = record.id.as_str();
+    let Some(ctx) = inner.paseo_mcp.get() else {
+        return Vec::new();
+    };
+    let agent = snapshot_from_record_live(inner.clone(), record).await;
     let (reason, event, settled) = match notice {
         Notice::Closed => ("was closed", AgentMessageEvent::Closed, None),
         Notice::Failed(turn) => ("errored", AgentMessageEvent::Errored, turn),
@@ -480,32 +694,48 @@ pub(super) async fn notify(inner: &Arc<AgentServiceInner>, id: &str, notice: Not
     let source = LosslessJson::from_value(json!({
         "kind":"agent-notification","agentId":id,"serverId":server,"title":title,"event":event,
     }));
-    let reports = {
+    let mut removed = Vec::new();
+    let mut recipients = Vec::new();
+    {
         let mut state = inner.state.lock().await;
-        let active = &mut state.finish_subscriptions.active;
-        let mut reports = Vec::new();
+        let subscriptions = &mut state.finish_subscriptions;
+        // A detached creation watch ends even at a permission checkpoint.
+        let detached = |watch: &Watch| {
+            watch.record.require_parent_ownership
+                && workspace_actions::parent_id(record)
+                    != Some(watch.record.caller_agent_id.as_str())
+        };
         if event == AgentMessageEvent::PermissionRequired {
-            let Some(callers) = active.get_mut(id) else {
-                return;
-            };
-            for request in &agent.pending_permissions {
-                for (caller, watch) in callers.iter_mut() {
-                    if watch.seen.insert(request.id.clone()) {
-                        reports.push((caller.clone(), Some(request)));
+            if let Some(callers) = subscriptions.active.get_mut(id) {
+                callers.retain(|_, watch| {
+                    if detached(watch) {
+                        removed.push(watch.record.id.clone());
+                        return false;
                     }
+                    for request in &agent.pending_permissions {
+                        if watch.seen.insert(request.id.clone()) {
+                            recipients.push((watch.record.clone(), Some(request)));
+                        }
+                    }
+                    true
+                });
+                if callers.is_empty() {
+                    subscriptions.active.remove(id);
                 }
             }
         } else {
-            for caller in state
-                .finish_subscriptions
-                .take_finished(id, settled.as_ref())
-            {
-                reports.push((caller, None));
+            for watch in subscriptions.take_finished(id, settled.as_ref()) {
+                if detached(&watch) || (event == AgentMessageEvent::Finished && watch.reported) {
+                    removed.push(watch.record.id);
+                } else {
+                    recipients.push((watch.record, None));
+                }
             }
         }
-        reports
-    };
-    for (caller, request) in reports {
+    }
+    inner.forget_subscriptions(removed).await;
+    let mut reports = Vec::new();
+    for (subscription, request) in recipients {
         let mut body = header.clone();
         if let Some(request) = request {
             let permission =
@@ -516,42 +746,185 @@ pub(super) async fn notify(inner: &Arc<AgentServiceInner>, id: &str, notice: Not
             );
         }
         body.push_str(&suffix);
-        if let Err(error) = enqueue_report(inner, &caller, &body, source.clone()).await {
-            tracing::warn!(%error, agent_id = id, caller_id = caller, "Failed to queue finish report");
+        let message_id = match request {
+            Some(request) => format!("{}:permission:{}", subscription.id, request.id),
+            None => format!("{}:final", subscription.id),
+        };
+        // A restart can observe a different title or terminal status for the
+        // same outcome. Its durable identity, not the observation time, wins.
+        let fingerprint = digest_json(&json!(["agent-notification", id, message_id]));
+        reports.push(Report {
+            is_final: request.is_none(),
+            input: EnqueueStoreInput {
+                id: message_id.into(),
+                recipient_id: subscription.caller_agent_id.clone(),
+                enqueued_at: iso8601_utc_now(),
+                text: body.into(),
+                source: Some(source.clone()),
+                attachments: Vec::new(),
+                session_mode: None,
+                provider_switch: None,
+                unarchive: false,
+                clear_pending_permissions: false,
+                urgency: Some(QueuedMessageUrgency::Steer),
+                held: false,
+                fingerprint: Some(fingerprint.into()),
+                insert_before_id: None,
+            },
+            subscription,
+        });
+    }
+    reports
+}
+
+pub(super) struct Report {
+    subscription: Subscription,
+    is_final: bool,
+    input: EnqueueStoreInput,
+}
+
+impl Report {
+    // Retry this exact snapshot, even if the child starts another turn.
+    async fn enqueue(&self, inner: &Arc<AgentServiceInner>) -> Result<Option<QueueClaim>, String> {
+        let caller = &self.input.recipient_id;
+        // A creation notice may have waited on a full queue across detach.
+        if self.subscription.require_parent_ownership {
+            let child = &self.subscription.child_agent_id;
+            let record = lookup_agent_record(inner, child).await?;
+            if record.as_ref().and_then(workspace_actions::parent_id) != Some(caller.as_str()) {
+                // A permission checkpoint can still have a live watch. Preserve
+                // any subsequent prompt subscription for the same caller.
+                if !self.is_final {
+                    let mut state = inner.state.lock().await;
+                    let active = &mut state.finish_subscriptions.active;
+                    if let Some(callers) = active.get_mut(child) {
+                        callers.retain(|_, watch| watch.record.id != self.subscription.id);
+                        if callers.is_empty() {
+                            active.remove(child);
+                        }
+                    }
+                }
+                inner
+                    .forget_subscriptions(vec![self.subscription.id.clone()])
+                    .await;
+                return Ok(None);
+            }
         }
+        let record = lookup_agent_record(inner, caller).await?;
+        let claim = if check_visible_agent(caller, record.as_ref(), None).is_err() {
+            None
+        } else {
+            let (result, claim) =
+                enqueue_row(inner.clone(), caller, self.input.clone(), false).await?;
+            match result {
+                EnqueueStoreResult::Inserted { .. } => Some(claim),
+                EnqueueStoreResult::Duplicate { .. } => None,
+                EnqueueStoreResult::Full { .. } => {
+                    return Err("Agent notification queue is full".into());
+                }
+                EnqueueStoreResult::Conflict => return Err("Agent notification ID conflict".into()),
+            }
+        };
+        if self.is_final {
+            inner
+                .forget_subscriptions(vec![self.subscription.id.clone()])
+                .await;
+        }
+        Ok(claim)
+    }
+
+    pub(super) fn retry(self, inner: &Arc<AgentServiceInner>, error: String) {
+        let mut tasks = inner
+            .creations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if tasks.closed {
+            return;
+        }
+        tracing::warn!(%error, caller_id = self.input.recipient_id, "Retrying finish report");
+        let weak = Arc::downgrade(inner);
+        while tasks.tasks.try_join_next().is_some() {}
+        tasks.tasks.spawn(async move {
+            let mut seconds = 1;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+                let Some(inner) = weak.upgrade() else { return };
+                if let Ok(claim) = self.enqueue(&inner).await {
+                    if let Some(claim) = claim {
+                        resume_owned_queue(claim, None);
+                    }
+                    return;
+                }
+                seconds = (seconds * 2).min(5);
+            }
+        });
     }
 }
 
-async fn enqueue_report(
+// Recovery runs after interrupted queue rows have been reconciled. Reserve
+// notification rows now, but defer all provider launches until daemon readiness.
+pub(super) async fn restore(
     inner: &Arc<AgentServiceInner>,
-    caller: &str,
-    body: &str,
-    source: LosslessJson,
-) -> Result<(), String> {
-    let record = lookup_agent_record(inner, caller).await?;
-    check_visible_agent(caller, record.as_ref(), None)?;
-    let input = EnqueueStoreInput {
-        id: Utf16Text::from(uuid::Uuid::new_v4().to_string()),
-        recipient_id: caller.to_owned(),
-        enqueued_at: iso8601_utc_now(),
-        text: Utf16Text::from(body),
-        source: Some(source),
-        attachments: Vec::new(),
-        session_mode: None,
-        provider_switch: None,
-        unarchive: false,
-        clear_pending_permissions: false,
-        urgency: Some(paseo_core::agent_message_queue::QueuedMessageUrgency::Steer),
-        held: false,
-        fingerprint: None,
-        insert_before_id: None,
-    };
-    let (result, claim) = enqueue_row(inner.clone(), caller, input, false).await?;
-    if !matches!(result, EnqueueStoreResult::Inserted { .. }) {
-        return Err("Agent notification queue admission failed".into());
+    queued: &HashMap<String, HashSet<String>>,
+    claims: &mut Vec<QueueClaim>,
+) -> Result<Vec<(Report, String)>, String> {
+    use paseo_core::agent_storage::AgentStatus as Status;
+    let records = inner.load_subscriptions().await?;
+    if records.is_empty() {
+        return Ok(Vec::new());
     }
-    // Never wait for another actor from inside this actor. The daemon owns
-    // and drains the queue hand-off at shutdown.
-    resume_owned_queue(claim, None);
-    Ok(())
+    let agents: HashMap<_, _> = load_agent_records(inner.clone())
+        .await?
+        .into_iter()
+        .filter(|record| check_visible_agent(&record.id, Some(record), None).is_ok())
+        .map(|record| (record.id.clone(), record))
+        .collect();
+    let mut removed = Vec::new();
+    let mut settled = BTreeSet::new();
+    {
+        let mut state = inner.state.lock().await;
+        for record in records {
+            let Some(child) = agents
+                .get(&record.child_agent_id)
+                .filter(|_| agents.contains_key(&record.caller_agent_id))
+            else {
+                removed.push(record.id);
+                continue;
+            };
+            let prompts = queued.get(&child.id);
+            if record
+                .message_id
+                .as_ref()
+                .is_some_and(|id| prompts.is_some_and(|ids| ids.contains(id)))
+            {
+                state.finish_subscriptions.register(record);
+                continue;
+            }
+            removed.extend(state.finish_subscriptions.activate(record, None));
+            if prompts.is_none()
+                && !state.restarting.contains(&child.id)
+                && child.last_status != Status::Running
+            {
+                settled.insert(child.id.clone());
+            }
+        }
+    }
+    inner.forget_subscriptions(removed).await;
+    let mut retries = Vec::new();
+    for id in settled {
+        let child = &agents[&id];
+        let notice = match child.last_status {
+            Status::Closed => Notice::Closed,
+            Status::Error => Notice::Failed(None),
+            _ => Notice::Completed(None),
+        };
+        for report in reports(inner, child, notice).await {
+            match report.enqueue(inner).await {
+                Ok(Some(claim)) => claims.push(claim),
+                Ok(None) => {}
+                Err(error) => retries.push((report, error)),
+            }
+        }
+    }
+    Ok(retries)
 }

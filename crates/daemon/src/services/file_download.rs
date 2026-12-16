@@ -121,14 +121,20 @@ pub(crate) async fn token(
 // parser. Unlike TCP peek, this also works on fragmented Unix socket requests.
 pub(crate) async fn route<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     (mut reader, mut writer): (R, W),
-    tokens: &TokenStore,
+    services: &DaemonServices,
     policy: Option<&tokio::sync::watch::Receiver<paseo_core::config::RequestPolicy>>,
 ) -> io::Result<Option<impl AsyncRead + AsyncWrite + Unpin + use<R, W>>> {
     const PREFIX: &[u8] = b"GET /api/files/download";
     let mut buf = [0; PREFIX.len() + 1];
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut n = 0;
-    while PREFIX.starts_with(&buf[..n]) {
+    let mcp: &[&[u8]] = &[
+        b"POST /mcp/agents",
+        b"GET /mcp/agents",
+        b"DELETE /mcp/agents",
+        b"OPTIONS /mcp/agents",
+    ];
+    while PREFIX.starts_with(&buf[..n]) || mcp.iter().any(|prefix| prefix.starts_with(&buf[..n])) {
         let count = tokio::time::timeout_at(deadline, reader.read(&mut buf[n..])).await??;
         if count == 0 {
             return Ok(None);
@@ -138,10 +144,19 @@ pub(crate) async fn route<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     let download =
         n == buf.len() && buf.starts_with(PREFIX) && matches!(buf[PREFIX.len()], b'?' | b' ');
     let reader = io::Cursor::new(buf).take(n as u64).chain(reader);
+    if mcp
+        .iter()
+        .any(|prefix| matches!(buf[..n].strip_prefix(*prefix), Some([b'?' | b' ', ..])))
+    {
+        let mut reader = BufReader::new(reader);
+        let head = tokio::time::timeout_at(deadline, read_head(&mut reader)).await??;
+        super::mcp_http::serve(reader, writer, services, policy.is_some(), &head).await?;
+        return Ok(None);
+    }
     if !download {
         return Ok(Some(tokio::io::join(reader, writer)));
     }
-    let head = tokio::time::timeout_at(deadline, read_head(reader)).await??;
+    let head = tokio::time::timeout_at(deadline, read_head(BufReader::new(reader))).await??;
     if let Some(policy) = policy {
         let host = head.split(|b| *b == b'\n').skip(1).find_map(|line| {
             let (key, value) = std::str::from_utf8(line).ok()?.split_once(':')?;
@@ -156,12 +171,12 @@ pub(crate) async fn route<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         reject(&mut writer, "400 Bad Request", "Missing download token").await?;
         return Ok(None);
     };
-    serve(writer, tokens, &token).await?;
+    serve(writer, &services.download_tokens, &token).await?;
     Ok(None)
 }
 
-async fn read_head(stream: impl AsyncRead + Unpin) -> io::Result<Vec<u8>> {
-    let mut reader = BufReader::new(stream.take(16384));
+async fn read_head(stream: impl tokio::io::AsyncBufRead + Unpin) -> io::Result<Vec<u8>> {
+    let mut reader = stream.take(16384);
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
         if reader.read_until(b'\n', &mut head).await? == 0 {

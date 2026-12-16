@@ -320,6 +320,26 @@ impl DaemonIntegrations {
     }
 }
 
+/// Polling and delivery intervals for change request watches.
+#[derive(Clone, Debug)]
+pub struct ChangeRequestWatchTiming {
+    pub initial_delay: Duration,
+    pub poll_interval: Duration,
+    pub digest_window: Duration,
+    pub retry_delay: Duration,
+}
+
+impl Default for ChangeRequestWatchTiming {
+    fn default() -> Self {
+        Self {
+            initial_delay: Duration::from_millis(25),
+            poll_interval: Duration::from_secs(15),
+            digest_window: Duration::from_secs(30),
+            retry_delay: Duration::from_secs(30),
+        }
+    }
+}
+
 /// The daemon's external integrations.
 #[derive(Clone)]
 pub struct DaemonIntegrations {

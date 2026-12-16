@@ -1,4 +1,4 @@
-use super::{ToolCaller, ToolContext, ToolDefinition, ToolGroup, ToolOutput, ToolResult};
+use super::{ToolContext, ToolDefinition, ToolGroup, ToolOutput, ToolResult, ToolScope};
 use crate::services::browser_tools::{self, BrowserToolCaller};
 
 pub(super) fn definitions() -> Vec<ToolDefinition> {
@@ -9,6 +9,7 @@ pub(super) fn definitions() -> Vec<ToolDefinition> {
             title: None,
             description: tool.description,
             group: ToolGroup::Browser,
+            agent_only: true,
             input_schema: tool.input_schema,
         })
         .collect()
@@ -16,13 +17,17 @@ pub(super) fn definitions() -> Vec<ToolDefinition> {
 
 pub(super) async fn call(
     ctx: &ToolContext,
-    caller: &ToolCaller,
+    scope: &ToolScope,
     name: &str,
     args: serde_json::Value,
 ) -> Option<ToolResult> {
     if !definitions().iter().any(|tool| tool.name == name) {
         return None;
     }
+    let caller = match scope.require(name) {
+        Ok(caller) => caller,
+        Err(error) => return Some(Err(error)),
+    };
     let caller = BrowserToolCaller {
         agent_id: caller.agent_id.clone(),
         cwd: Some(caller.cwd.clone()),

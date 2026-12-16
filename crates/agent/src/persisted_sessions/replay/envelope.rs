@@ -95,6 +95,22 @@ pub fn agent_delivery(
     }
 }
 
+pub fn change_request_delivery(id: &str, url: String, text: String) -> Item {
+    Item::ToolCall {
+        call_id: format!("paseo-change-request:{id}"),
+        name: "change_request_update".into(),
+        status: ToolCallStatus::Completed,
+        error: serde_json::Value::Null,
+        metadata: None,
+        detail: ToolCallDetail::PlainText {
+            label: Some(url),
+            text: Some(text),
+            icon: None,
+        },
+        agent_message: None,
+    }
+}
+
 fn entry(
     mut attrs: HashMap<&str, String>,
     text: String,
@@ -112,6 +128,12 @@ fn entry(
                 client_message_id: Some(id),
                 images: None,
             });
+        }
+        "change-request-update" if !legacy => {
+            let url = attrs
+                .remove("source-url")
+                .filter(|url| !url.trim().is_empty())?;
+            return Some(change_request_delivery(&id, url, text));
         }
         "agent-message" if !attrs.contains_key("event") => AgentMessageEvent::Message,
         "agent-notification" => {
@@ -193,6 +215,22 @@ fn legacy(mut text: &str, provider_id: Option<&str>) -> Option<Vec<Item>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn replay_change_request_update() {
+        let text = "🌏!\n\n<paseo-message kind=\"change-request-update\" message-id=\"a&amp;b\" source-url=\"https://example.org/pull/1?a&amp;b\" length=\"3\"/>";
+        let items = project(Item::UserMessage {
+            text: text.into(),
+            message_id: Some("provider".into()),
+            client_message_id: None,
+            images: None,
+        });
+        assert!(matches!(&items[..],
+            [Item::ToolCall { call_id, name, status: ToolCallStatus::Completed,
+                detail: ToolCallDetail::PlainText { label: Some(url), text: Some(body), .. }, .. }]
+            if call_id == "paseo-change-request:a&b" && name == "change_request_update"
+                && url == "https://example.org/pull/1?a&b" && body == "🌏!"));
+    }
+
     #[test]
     fn legacy_notification_and_ambiguous_mixed_batch() {
         let note = "<paseo-system version=\"1\" kind=\"agent-notification\" source-agent-id=\"bot\" event=\"closed\" message-id=\"n\">\na &amp; b\n</paseo-system>";

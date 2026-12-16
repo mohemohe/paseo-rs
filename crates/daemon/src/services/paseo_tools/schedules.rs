@@ -1,5 +1,5 @@
 use super::{
-    ToolCaller, ToolContext, ToolDefinition, ToolGroup, ToolOutput, ToolResult, parse_args,
+    ToolContext, ToolDefinition, ToolGroup, ToolOutput, ToolResult, ToolScope, parse_args,
 };
 use crate::services::schedule::service::ScheduleService;
 use paseo_protocol::{
@@ -24,12 +24,13 @@ fn tool(
         name,
         title: Some(title),
         description,
+        agent_only: matches!(name, "create_heartbeat" | "delete_heartbeat"),
         group: ToolGroup::Schedules,
         input_schema,
     }
 }
 
-pub(super) fn definitions() -> Vec<ToolDefinition> {
+pub(super) fn definitions(top_level: bool) -> Vec<ToolDefinition> {
     let heartbeat = json!({
         "prompt":{"type":"string","minLength":1},
         "cron":{"type":"string","minLength":1},
@@ -71,7 +72,11 @@ pub(super) fn definitions() -> Vec<ToolDefinition> {
             "Create schedule",
             "Create a recurring schedule that starts a new agent on a cron cadence.",
             create,
-            &["prompt", "cron"],
+            if top_level {
+                &["prompt", "cron", "provider"]
+            } else {
+                &["prompt", "cron"]
+            },
         ),
         tool(
             "create_heartbeat",
@@ -221,32 +226,49 @@ fn provider_model(input: &str) -> Result<(String, Option<String>), String> {
 
 async fn new_target(
     ctx: &ToolContext,
-    caller: &ToolCaller,
+    scope: &ToolScope,
     args: &Value,
 ) -> Result<ScheduleCreateTarget, String> {
-    let record = ctx
-        .agent()?
-        .schedule_target(&caller.agent_id)
-        .await?
-        .ok_or("Caller agent not found")?;
-    let config = record.config.into_option().unwrap_or_default();
-    let (provider, model) = match optional::<String>(args, "provider")? {
-        Some(input) => provider_model(&input)?,
-        None => (caller.provider_id.to_owned(), config.model.into_option()),
+    let caller = scope.resolved_caller()?;
+    let (config, last_mode_id) = if let Some(caller) = caller {
+        let record = ctx
+            .agent()?
+            .schedule_target(&caller.agent_id)
+            .await?
+            .ok_or("Caller agent not found")?;
+        (
+            record.config.into_option().unwrap_or_default(),
+            record.last_mode_id.into_option(),
+        )
+    } else {
+        Default::default()
     };
-    let cwd = optional::<String>(args, "cwd")?
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| paseo_core::workspace_provisioning::expand_tilde(s.trim()))
-        .unwrap_or_else(|| caller.cwd.clone());
+    let (provider, model) = match optional::<String>(args, "provider")? {
+        Some(input) if caller.is_some() || !input.trim().is_empty() => provider_model(&input)?,
+        _ => (
+            caller
+                .ok_or("provider is required when target is new-agent")?
+                .provider_id
+                .to_owned(),
+            config.model.into_option(),
+        ),
+    };
+    let cwd = match optional::<String>(args, "cwd")?.filter(|s| !s.trim().is_empty()) {
+        Some(input) => paseo_core::workspace_provisioning::expand_tilde(input.trim()),
+        None => match caller {
+            Some(caller) => caller.cwd.clone(),
+            None => std::env::current_dir()
+                .map_err(|e| e.to_string())?
+                .to_string_lossy()
+                .into_owned(),
+        },
+    };
     Ok(ScheduleCreateTarget::NewAgent {
         config: Box::new(ScheduleNewAgentConfig {
             provider,
             cwd,
             model,
-            mode_id: record
-                .last_mode_id
-                .into_option()
-                .or_else(|| config.mode_id.into_option()),
+            mode_id: last_mode_id.or_else(|| config.mode_id.into_option()),
             thinking_option_id: config.thinking_option_id.into_option(),
             provider_options: config
                 .provider_options
@@ -322,7 +344,7 @@ fn update_request(
 
 pub(super) async fn call(
     ctx: &ToolContext,
-    caller: &ToolCaller,
+    scope: &ToolScope,
     name: &str,
     args: Value,
 ) -> Option<ToolResult> {
@@ -330,7 +352,7 @@ pub(super) async fn call(
         "create_schedule" | "create_heartbeat" | "list_schedules" | "inspect_schedule"
         | "pause_schedule" | "resume_schedule" | "delete_schedule" | "delete_heartbeat"
         | "schedule_logs" | "update_schedule" | "run_schedule_once" => Some(
-            execute(ctx, caller, name, args)
+            execute(ctx, scope, name, args)
                 .await
                 .map(ToolOutput::structured),
         ),
@@ -340,13 +362,17 @@ pub(super) async fn call(
 
 async fn execute(
     ctx: &ToolContext,
-    caller: &ToolCaller,
+    scope: &ToolScope,
     name: &str,
     args: Value,
 ) -> Result<Value, String> {
     if !args.is_object() {
         return Err("Expected tool arguments object".into());
     }
+    let heartbeat_owner = match name {
+        "create_heartbeat" | "delete_heartbeat" => Some(&scope.require(name)?.agent_id),
+        _ => None,
+    };
     let service = ctx.schedule()?;
     if name == "list_schedules" {
         let mut schedules = service.list().await?;
@@ -354,12 +380,12 @@ async fn execute(
         return Ok(json!({"schedules":schedules}));
     }
     if matches!(name, "create_schedule" | "create_heartbeat") {
-        let target = if name == "create_heartbeat" {
+        let target = if let Some(owner) = heartbeat_owner {
             ScheduleCreateTarget::Agent {
-                agent_id: caller.agent_id.clone(),
+                agent_id: owner.clone(),
             }
         } else {
-            new_target(ctx, caller, &args).await?
+            new_target(ctx, scope, &args).await?
         };
         let request = ScheduleCreateRequestPayload {
             request_id: String::new(),
@@ -378,7 +404,7 @@ async fn execute(
     let schedule = service.inspect(id.clone()).await?;
     match (&schedule.target, name) {
         (ScheduleTarget::Agent { agent_id }, "delete_heartbeat")
-            if agent_id == &caller.agent_id => {}
+            if heartbeat_owner == Some(agent_id) => {}
         (_, "delete_heartbeat") => return Err(format!("Heartbeat not found: {id}")),
         (ScheduleTarget::Agent { .. }, _) => return Err(format!("Schedule not found: {id}")),
         _ => {}

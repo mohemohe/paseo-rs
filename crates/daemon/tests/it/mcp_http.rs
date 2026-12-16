@@ -1,0 +1,593 @@
+use crate::workspace_rpc::{Client, start};
+use serde_json::{Value, json};
+use std::{fs, net::SocketAddr, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    time::timeout,
+};
+
+const JSON: &str = "Content-Type: application/json\r\n";
+
+async fn raw(
+    addr: SocketAddr,
+    method: &str,
+    query: &str,
+    headers: &str,
+    body: &str,
+    status: u16,
+) -> (String, String) {
+    timeout(Duration::from_secs(10), async {
+        let mut socket = TcpStream::connect(addr).await.unwrap();
+        let host = if headers.contains("Host:") {
+            String::new()
+        } else {
+            format!("Host: {addr}\r\n")
+        };
+        let length =
+            if headers.contains("Transfer-Encoding:") || headers.contains("Content-Length:") {
+                String::new()
+            } else {
+                format!("Content-Length: {}\r\n", body.len())
+            };
+        let request =
+            format!("{method} /mcp/agents{query} HTTP/1.1\r\n{host}{length}{headers}\r\n{body}");
+        socket.write_all(request.as_bytes()).await.unwrap();
+        socket.shutdown().await.unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).await.unwrap();
+        let (head, body) = response.split_once("\r\n\r\n").expect("HTTP response");
+        assert!(
+            head.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{response}"
+        );
+        assert!(head.contains("Connection: close"));
+        assert!(!head.to_lowercase().contains("\r\nmcp-session-id:"));
+        (head.into(), body.into())
+    })
+    .await
+    .unwrap()
+}
+
+async fn post(addr: SocketAddr, query: &str, msg: Value) -> Value {
+    let (head, body) = raw(addr, "POST", query, JSON, &msg.to_string(), 200).await;
+    assert!(head.contains("Content-Type: application/json"));
+    serde_json::from_str(&body).unwrap()
+}
+
+#[tokio::test]
+async fn scope_and_tools() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let fake = crate::fake_claude::find().unwrap();
+    fs::write(
+        home.path().join("config.json"),
+        json!({"agents":{"providers":{"claude":{"command":[fake]}}}}).to_string(),
+    )
+    .unwrap();
+    let daemon = start(home.path()).await;
+    let addr = daemon.local_addr();
+    let created = post(
+        addr,
+        "",
+        json!({
+            "jsonrpc":"2.0", "id":0, "method":"tools/call",
+            "params":{"name":"create_agent", "arguments":{
+                "title":"HTTP agent", "provider":"claude/sonnet",
+                "cwd":cwd.path(), "initialPrompt":"hello"
+            }}
+        }),
+    )
+    .await;
+    assert_eq!(created["result"]["isError"], false, "{created}");
+    let id = created["result"]["structuredContent"]["agentId"]
+        .as_str()
+        .unwrap();
+    let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
+    let top = post(addr, "", list.clone()).await;
+    let names: Vec<_> = top["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"list_agents") && names.contains(&"create_schedule"));
+    assert!(
+        !names.contains(&"create_heartbeat") && !names.iter().any(|n| n.starts_with("browser_"))
+    );
+    let scoped = post(
+        addr,
+        &format!("?callerAgentId={id}&callerAgentId=missing"),
+        list,
+    )
+    .await;
+    assert!(
+        scoped["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "create_heartbeat")
+    );
+    let call = |name: &str| json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":name,"arguments":{}}});
+    let agents = post(addr, "?callerAgentId=", call("list_agents")).await;
+    assert_eq!(
+        agents["result"]["structuredContent"]["agents"][0]["agentId"], id,
+        "{agents}"
+    );
+    let workspace_id = created["result"]["structuredContent"]["workspaceId"]
+        .as_str()
+        .unwrap();
+    let subdir = cwd.path().join("src");
+    fs::create_dir(&subdir).unwrap();
+    let mut request = call("create_agent");
+    request["params"]["arguments"] = json!({
+        "title":"Nested agent", "provider":"claude/sonnet", "initialPrompt":"hello",
+        "relationship":{"kind":"detached"},
+        "workspace":{"kind":"existing","workspaceId":workspace_id,"cwd":subdir}
+    });
+    let nested = post(addr, "", request).await;
+    assert_eq!(nested["result"]["isError"], false, "{nested}");
+    let nested_id = nested["result"]["structuredContent"]["agentId"]
+        .as_str()
+        .unwrap();
+    let listed = post(addr, "", call("list_agents")).await;
+    let agent = listed["result"]["structuredContent"]["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|agent| agent["agentId"] == nested_id)
+        .unwrap();
+    assert_eq!(agent["workspaceId"], workspace_id);
+    assert_eq!(agent["cwd"], json!(subdir));
+
+    for (name, args) in [
+        ("list_pending_permissions", json!({})),
+        (
+            "respond_to_permission",
+            json!({"agentId":id,"requestId":"req","response":{"behavior":"deny"}}),
+        ),
+        (
+            "update_agent",
+            json!({"agentId":id,"labels":{"paseo.parent-agent-id":"other"}}),
+        ),
+        ("set_agent_mode", json!({"agentId":id,"modeId":"default"})),
+        ("archive_agent", json!({"agentId":id})),
+        ("kill_agent", json!({"agentId":id})),
+        ("send_agent_prompt", json!({"agentId":id,"prompt":"hello"})),
+        ("create_agent", json!({})),
+        ("inspect_workspace", json!({})),
+    ] {
+        let mut request = call(name);
+        request["params"]["arguments"] = args;
+        let response = post(addr, "?callerAgentId=missing", request).await;
+        assert_eq!(response["result"]["isError"], true, "{name}: {response}");
+        assert_eq!(
+            response["result"]["content"][0]["text"], "Parent agent missing not found",
+            "{name}: {response}"
+        );
+    }
+    let heartbeat = call("create_heartbeat");
+    assert_eq!(
+        post(addr, "", heartbeat.clone()).await["error"]["code"],
+        -32602
+    );
+    let missing = post(addr, "?callerAgentId=not%20here", heartbeat).await;
+    assert_eq!(missing["result"]["isError"], true, "{missing}");
+    assert_eq!(
+        missing["result"]["content"][0]["text"],
+        "Parent agent not here not found"
+    );
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn framing_and_errors() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = start(home.path()).await;
+    let addr = daemon.local_addr();
+    let init = json!({"jsonrpc":"2.0","method":"initialize","id":1});
+    assert_eq!(
+        post(addr, "", init.clone()).await["result"]["serverInfo"],
+        json!({"name":"agent-mcp","version":"2.0.0"})
+    );
+    let notification = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+    assert!(
+        raw(addr, "POST", "", JSON, &notification.to_string(), 202)
+            .await
+            .1
+            .is_empty()
+    );
+    let ping = json!({"jsonrpc":"2.0","method":"ping","id":2});
+    let batch = json!([init, notification, ping]);
+    assert_eq!(
+        post(addr, "", batch.clone())
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let data = batch.to_string();
+    let chunked = format!(
+        "1\r\n[\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+        data.len() - 1,
+        &data[1..]
+    );
+    let (head, events) = raw(
+        addr,
+        "POST",
+        "",
+        "Content-Type: application/json\r\nTransfer-Encoding: chunked\r\nAccept: text/event-stream\r\n",
+        &chunked,
+        200,
+    )
+    .await;
+    assert!(head.contains("Content-Type: text/event-stream"));
+    assert_eq!(events.matches("event: message\ndata: ").count(), 2);
+    assert!(events.ends_with("\n\n"));
+    for method in ["GET", "DELETE"] {
+        let body = raw(addr, method, "", "", "", 405).await.1;
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap(),
+            json!({"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"Method not allowed"}})
+        );
+    }
+    assert!(
+        raw(addr, "POST", "", JSON, "{", 400)
+            .await
+            .1
+            .contains("-32700")
+    );
+    raw(
+        addr,
+        "POST",
+        "",
+        "Content-Type: application/json\r\nContent-Length: 4194305\r\n",
+        "",
+        413,
+    )
+    .await;
+    raw(
+        addr,
+        "POST",
+        "",
+        "Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n",
+        "400001\r\n",
+        413,
+    )
+    .await;
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn admission_and_cors() {
+    let home = tempfile::tempdir().unwrap();
+    let hash = paseo_core::auth::bcrypt_hash("correct", 4).unwrap();
+    fs::write(
+        home.path().join("config.json"),
+        json!({"daemon":{"auth":{"password":hash}}}).to_string(),
+    )
+    .unwrap();
+    let daemon = start(home.path()).await;
+    let addr = daemon.local_addr();
+    raw(addr, "OPTIONS", "", "Host: invalid.example\r\n", "", 403).await;
+    let (head, body) = raw(
+        addr,
+        "OPTIONS",
+        "",
+        "Origin: paseo://app\r\nAccess-Control-Request-Headers: X-Test\r\n",
+        "",
+        204,
+    )
+    .await;
+    assert!(body.is_empty());
+    for header in [
+        "Access-Control-Allow-Origin: paseo://app",
+        "Vary: Origin",
+        "Access-Control-Allow-Headers: X-Test",
+        "Access-Control-Expose-Headers: mcp-session-id",
+        "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS",
+    ] {
+        assert!(head.contains(header), "{head}");
+    }
+    assert!(
+        !raw(
+            addr,
+            "OPTIONS",
+            "",
+            "Origin: https://invalid.example\r\n",
+            "",
+            204
+        )
+        .await
+        .0
+        .contains("Access-Control")
+    );
+    let ping = r#"{"id":1,"method":"ping","jsonrpc":"2.0"}"#;
+    for method in ["POST", "GET", "DELETE"] {
+        let (head, body) = raw(
+            addr,
+            method,
+            "",
+            "Origin: https://invalid.example\r\n",
+            "",
+            403,
+        )
+        .await;
+        assert!(!head.contains("Access-Control"));
+        assert_eq!(body, r#"{"error":"Origin not allowed"}"#);
+    }
+    for headers in [
+        "",
+        "Authorization: Bearer wrong\r\n",
+        "Authorization: bearer correct\r\n",
+        "Authorization: Bearer correct extra\r\n",
+    ] {
+        assert_eq!(
+            raw(addr, "POST", "", headers, ping, 401).await.1,
+            r#"{"error":"Unauthorized"}"#
+        );
+    }
+    raw(
+        addr,
+        "POST",
+        "",
+        "Content-Type: application/json\r\nAuthorization: Bearer correct\r\n",
+        ping,
+        200,
+    )
+    .await;
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn legacy_disable() {
+    let home = tempfile::tempdir().unwrap();
+    fs::write(
+        home.path().join("config.json"),
+        r#"{"daemon":{"mcp":{"enabled":false}}}"#,
+    )
+    .unwrap();
+    let daemon = start(home.path()).await;
+    assert_eq!(
+        raw(daemon.local_addr(), "POST", "", JSON, "{}", 404)
+            .await
+            .1,
+        r#"{"error":"Agent MCP endpoint disabled"}"#
+    );
+    raw(
+        daemon.local_addr(),
+        "POST",
+        "",
+        "Host: invalid.example\r\n",
+        "{}",
+        403,
+    )
+    .await;
+    raw(daemon.local_addr(), "OPTIONS", "", "", "", 204).await;
+    // An explicit tools.enabled supersedes the legacy endpoint switch,
+    // even when injection into agents is turned off.
+    let mut client = Client::connect_with_options(&daemon, None, false).await.0;
+    let updated = client
+        .request(
+            json!({"type":"set_daemon_config_request","config":{"tools":{"enabled":false}}}),
+            "set_daemon_config_response",
+        )
+        .await;
+    assert_eq!(updated["config"]["mcp"]["enabled"], true, "{updated}");
+    post(
+        daemon.local_addr(),
+        "",
+        json!({"jsonrpc":"2.0","id":1,"method":"ping"}),
+    )
+    .await;
+    drop(client);
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn post_media_type_and_origin() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = start(home.path()).await;
+    let addr = daemon.local_addr();
+    let ping = r#"{"id":1,"method":"ping","jsonrpc":"2.0"}"#;
+    for headers in [
+        "",
+        "Content-Type: text/plain\r\n",
+        "Content-Type: application/jsonp\r\n",
+    ] {
+        let body = raw(addr, "POST", "", headers, ping, 415).await.1;
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap(),
+            json!({
+                "jsonrpc":"2.0","id":null,"error":{"code":-32000,
+                "message":"Unsupported Media Type: Content-Type must be application/json"}
+            })
+        );
+    }
+    raw(
+        addr,
+        "POST",
+        "",
+        "Origin: https://invalid.example\r\nContent-Type: application/json\r\n",
+        ping,
+        403,
+    )
+    .await;
+    let (head, _) = raw(
+        addr,
+        "POST",
+        "",
+        "Origin: paseo://app\r\nContent-Type: Application/JSON; charset=utf-8\r\n",
+        ping,
+        200,
+    )
+    .await;
+    assert!(head.contains("Access-Control-Allow-Origin: paseo://app"));
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn validates_rpc_envelopes() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = start(home.path()).await;
+    let addr = daemon.local_addr();
+    for (message, id) in [
+        (
+            json!({"id":"a","method":"tools/call","params":{"name":"list_agents"}}),
+            json!("a"),
+        ),
+        (json!({"jsonrpc":"1.0","id":2,"method":"ping"}), json!(2)),
+        (json!({"jsonrpc":"2.0","method":42}), Value::Null),
+        (
+            json!({"jsonrpc":"2.0","method":"ping","id":false}),
+            Value::Null,
+        ),
+        (
+            json!({"jsonrpc":"2.0","method":"ping","id":null}),
+            Value::Null,
+        ),
+        (json!({}), Value::Null),
+        (json!([]), Value::Null),
+        (json!(42), Value::Null),
+    ] {
+        assert_eq!(
+            post(addr, "", message).await,
+            json!({
+                "jsonrpc":"2.0","id":id,"error":{"code":-32600,"message":"Invalid Request"}
+            })
+        );
+    }
+    let responses = json!([
+        {"jsonrpc":"2.0","id":1,"result":{}},
+        {"jsonrpc":"2.0","id":2,"error":{"code":-32600,"message":"Invalid Request"}}
+    ]);
+    raw(addr, "POST", "", JSON, &responses.to_string(), 202).await;
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn chunked_requires_complete_bounded_trailers() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = start(home.path()).await;
+    let addr = daemon.local_addr();
+    let headers = "Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n";
+    let ping = r#"{"id":1,"method":"ping","jsonrpc":"2.0"}"#;
+    let chunks = format!("{:x}\r\n{ping}\r\n0\r\n", ping.len());
+    let oversized = format!("X-Test: {}\r\n\r\n", "a".repeat(16 * 1024));
+    for (trailers, status) in [
+        ("", 400),
+        ("X-Test: one\r\n", 400),
+        (oversized.as_str(), 400),
+        ("X-Test: one\r\nX-Other: two\r\n\r\n", 200),
+    ] {
+        let body = format!("{chunks}{trailers}");
+        raw(addr, "POST", "", headers, &body, status).await;
+    }
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn modern_discovery_and_catalog_without_initialize() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = start(home.path()).await;
+    let addr = daemon.local_addr();
+    for method in ["server/discover", "tools/list"] {
+        let headers = format!("{JSON}mcp-protocol-version: 2026-07-28\r\nmcp-method: {method}\r\n");
+        let mut request = json!({"jsonrpc":"2.0","id":1,"method":method,"params":{"_meta":{
+            "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities":{},
+            "io.modelcontextprotocol/clientInfo":{"name":"test-client","version":"1.0.0"}
+        }}});
+        if method == "server/discover" {
+            request["params"]["_meta"]
+                .as_object_mut()
+                .unwrap()
+                .remove("io.modelcontextprotocol/clientInfo");
+        }
+        let request = request.to_string();
+        let (_, body) = raw(addr, "POST", "", &headers, &request, 200).await;
+        let reply: Value = serde_json::from_str(&body).unwrap();
+        let result = &reply["result"];
+        assert_eq!(
+            result["_meta"]["io.modelcontextprotocol/serverInfo"],
+            json!({"name":"agent-mcp","version":"2.0.0"})
+        );
+        if method == "server/discover" {
+            assert_eq!(result["supportedVersions"], json!(["2026-07-28"]));
+            assert!(result["capabilities"]["tools"].is_object());
+        } else {
+            assert!(
+                result["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| tool["name"] == "list_agents")
+            );
+        }
+        raw(
+            addr,
+            "POST",
+            "",
+            &headers.replace(method, "ping"),
+            &request,
+            400,
+        )
+        .await;
+        raw(
+            addr,
+            "POST",
+            "",
+            &headers.replace("2026-07-28", "2025-11-25"),
+            &request,
+            400,
+        )
+        .await;
+    }
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn rejects_ambiguous_framing() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = start(home.path()).await;
+    let addr = daemon.local_addr();
+    let body = r#"{"jsonrpc":"2.0","method":"ping","id":1}"#;
+    let len = body.len();
+    let chunked = format!("{len:x}\r\n{body}\r\n0\r\n\r\n");
+    for framing in [
+        format!("Content-Length: {len}\r\ncontent-length: 1"),
+        format!("Content-Length: +{len}"),
+        format!("Content-Length: {len}\r\nTransfer-Encoding: gzip"),
+        "Transfer-Encoding: gzip, chunked".into(),
+        "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked".into(),
+        format!("Transfer-Encoding: chunked\r\nContent-Length: {len}"),
+        format!("Content-Length: {len}\r\nTransfer-Encoding: chunked"),
+    ] {
+        let data = if framing.contains("chunked") {
+            &chunked
+        } else {
+            body
+        };
+        raw(addr, "POST", "", &format!("{JSON}{framing}\r\n"), data, 400).await;
+    }
+    raw(
+        addr,
+        "POST",
+        "",
+        &format!("{JSON}Transfer-Encoding: ChUnKeD\r\n"),
+        &chunked,
+        200,
+    )
+    .await;
+    raw(
+        addr,
+        "POST",
+        "",
+        &format!("{JSON}Content-Length: {len}\r\nContent-Length: {len}\r\n"),
+        body,
+        200,
+    )
+    .await;
+    daemon.shutdown().await.unwrap();
+}

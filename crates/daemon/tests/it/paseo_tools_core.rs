@@ -44,6 +44,8 @@ const SCHEDULES: &[&str] = &[
     "update_schedule",
 ];
 
+const CHANGE_REQUESTS: &[&str] = &["subscribe_change_request", "unsubscribe_change_request"];
+
 const BROWSER: &[&str] = &[
     "browser_back",
     "browser_click",
@@ -82,7 +84,10 @@ async fn default_discovery_and_list_hosts() {
     let mut f = Fixture::new(None).await;
     assert_eq!(f.initialize()["sdkMcpServers"], json!(["paseo"]));
     let tools = f.tools_list();
-    assert_catalog(f.tools_list_names(), &[ORCHESTRATION, SCHEDULES]);
+    assert_catalog(
+        f.tools_list_names(),
+        &[ORCHESTRATION, SCHEDULES, CHANGE_REQUESTS],
+    );
     let schema = |name: &str| &tools.iter().find(|t| t["name"] == name).unwrap()["inputSchema"];
     assert_eq!(schema("create_agent")["additionalProperties"], true);
     assert!(
@@ -136,6 +141,8 @@ async fn assert_no_server(config: Value) {
 
 #[tokio::test]
 async fn disabled_at_launch() {
+    assert_no_server(json!({"pluginsEnabled":true,"daemon":{"tools":{"enabled":false}}})).await;
+    assert_no_server(json!({"pluginsEnabled":true,"agents":{"providers":{"claude":{"paseoTools":{"enabled":false}}}}})).await;
     assert_no_server(json!({"daemon":{"tools":{"enabled":false}}})).await;
     assert_no_server(json!({"daemon":{"mcp":{"injectIntoAgents":false}}})).await;
     assert_no_server(json!({"daemon":{"tools":{"groups":{
@@ -150,22 +157,35 @@ async fn browser_group_adds_23_tools() {
         json!({"daemon":{"tools":{"groups":{"browser":true}}}}),
     ))
     .await;
-    assert_catalog(f.tools_list_names(), &[ORCHESTRATION, SCHEDULES, BROWSER]);
+    assert_catalog(
+        f.tools_list_names(),
+        &[ORCHESTRATION, SCHEDULES, CHANGE_REQUESTS, BROWSER],
+    );
     f.shutdown().await;
 }
 
 #[tokio::test]
 async fn group_filters() {
     for (groups, expected) in [
-        (json!({"schedules":false}), ORCHESTRATION),
-        (json!({"orchestration":false}), SCHEDULES),
+        (
+            json!({"schedules":false}),
+            vec![ORCHESTRATION, CHANGE_REQUESTS],
+        ),
+        (
+            json!({"orchestration":false}),
+            vec![SCHEDULES, CHANGE_REQUESTS],
+        ),
+        (
+            json!({"changeRequests":false}),
+            vec![ORCHESTRATION, SCHEDULES],
+        ),
         (
             json!({"orchestration":false,"schedules":false,"changeRequests":false,"browser":true}),
-            BROWSER,
+            vec![BROWSER],
         ),
     ] {
         let f = Fixture::new(Some(json!({"daemon":{"tools":{"groups":groups}}}))).await;
-        assert_catalog(f.tools_list_names(), &[expected]);
+        assert_catalog(f.tools_list_names(), &expected);
         f.shutdown().await;
     }
 }
@@ -195,7 +215,7 @@ async fn running_session_rechecks_policy() {
     );
     f.set_config(json!({"tools":{"groups":{"orchestration":false}}}))
         .await;
-    assert_catalog(f.relist_tools(&id).await, &[SCHEDULES]);
+    assert_catalog(f.relist_tools(&id).await, &[SCHEDULES, CHANGE_REQUESTS]);
     assert_eq!(
         f.call_tool(&id, "list_hosts", json!({})).await["code"],
         -32602
@@ -206,7 +226,10 @@ async fn running_session_rechecks_policy() {
         f.call_tool(&id, "list_hosts", json!({})).await["isError"],
         false
     );
-    assert_catalog(f.relist_tools(&id).await, &[ORCHESTRATION, SCHEDULES]);
+    assert_catalog(
+        f.relist_tools(&id).await,
+        &[ORCHESTRATION, SCHEDULES, CHANGE_REQUESTS],
+    );
     f.set_config(json!({"providers":{"claude":{"paseoTools":{"disabledTools":["kill_agent"]}}}}))
         .await;
     let enabled: Vec<_> = ORCHESTRATION
@@ -214,7 +237,10 @@ async fn running_session_rechecks_policy() {
         .copied()
         .filter(|name| *name != "kill_agent")
         .collect();
-    assert_catalog(f.relist_tools(&id).await, &[&enabled, SCHEDULES]);
+    assert_catalog(
+        f.relist_tools(&id).await,
+        &[&enabled, SCHEDULES, CHANGE_REQUESTS],
+    );
     assert_eq!(
         f.call_tool(&id, "kill_agent", json!({})).await["code"],
         -32602
