@@ -3029,6 +3029,45 @@ fn linked_paste_replaces_the_selection_as_one_undo_step() {
 }
 
 #[test]
+fn live_picker_routes_pending_images_to_the_originating_draft_and_accepts_cancel() {
+    let (mut state, _received) = live_state();
+    open_new_agent_tab(&mut state);
+    let origin = state.selected_composer_key().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("picked.png");
+    std::fs::write(&path, tiny_png()).unwrap();
+    let (wake, woke) = channel();
+    state.compose.waker = Some(Arc::new(move || wake.send(()).unwrap()));
+    state.compose.picker_override = Some(Arc::new(move |images_only| {
+        assert!(images_only);
+        Some(vec![path.clone()])
+    }));
+    open_file_picker(&mut state, true);
+    let timeout = std::time::Duration::from_secs(5);
+    woke.recv_timeout(timeout).expect("picker did not wake");
+    open_new_agent_tab(&mut state);
+    let current = state.selected_composer_key().unwrap();
+    assert_ne!(origin, current);
+    assert!(drain_picked_files(&mut state));
+    assert_eq!(state.compose.attachments[&origin].len(), 1);
+    assert_eq!(state.compose.attachments[&origin][0].name, "picked.png");
+    let (cancel, cancelled) = channel();
+    state.compose.picker_override = Some(Arc::new(move |_| {
+        cancel.send(()).unwrap();
+        None
+    }));
+    open_file_picker(&mut state, false);
+    cancelled.recv_timeout(timeout).expect("cancel picker");
+    drain_picked_files(&mut state);
+    assert!(state
+        .compose
+        .attachments
+        .get(&current)
+        .is_none_or(Vec::is_empty));
+    assert_eq!(state.compose.attachments[&origin].len(), 1);
+}
+
+#[test]
 fn pasting_an_image_or_files_into_the_composer_attaches_them() {
     let (state, received) = live_state();
     let mut rt = runtime(state);
