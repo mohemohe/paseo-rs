@@ -2,7 +2,7 @@
 
 use crate::plugin_panel::{counter_plugin, spawn_test_bridge};
 use crate::test_paths;
-use paseo_desktop::{State, bridge};
+use paseo_desktop::{State, bridge, state::Page};
 use rune::{Env, Runtime};
 use std::fs;
 use std::path::Path;
@@ -75,7 +75,8 @@ async fn sidebar_opens_scaffold_and_calls_greeting_rpc() {
             }
             assert!(
                 Instant::now() < deadline,
-                "timed out waiting for {what}: plugins {:?}, runtimes {:?}, text {:?}",
+                "timed out waiting for {what}: {}, plugins {:?}, runtimes {:?}, text {:?}",
+                bridge::plugin_test_diagnostics(&rt.state),
                 rt.state.plugins,
                 rt.state.plugin_runtime_snapshots,
                 rt.elements()
@@ -89,6 +90,14 @@ async fn sidebar_opens_scaffold_and_calls_greeting_rpc() {
     wait(&mut rt, "connection", |rt| {
         rt.state.is_connected() && rt.state.plugins_enabled == Some(true)
     });
+    // With empty projects and fresh preferences, setup appears once Projects arrives.
+    wait(&mut rt, "first-run setup", |rt| {
+        rt.find("onboarding-skip").is_some()
+    });
+    rt.click("onboarding-skip");
+    wait(&mut rt, "setup dismissal", |rt| {
+        rt.find("onboarding-skip").is_none()
+    });
     rt.state
         .install_plugin_from_folder_with(move || Some(folder));
     wait(&mut rt, "installation", |rt| {
@@ -98,15 +107,14 @@ async fn sidebar_opens_scaffold_and_calls_greeting_rpc() {
     });
     rt.state.set_plugin_approval(ID, true);
     wait(&mut rt, "sidebar row", |rt| visible(rt, "Greeting"));
-    // A fresh daemon with no projects opens first-run setup over the sidebar.
-    if rt.find("onboarding-skip").is_some() {
-        rt.click("onboarding-skip");
-        rt.frame(1.0 / 60.0);
-    }
     let row = format!("sidebar-plugin-{ID}-greeting");
     assert!(rt.find(&row).is_some());
     rt.click(&row);
-    wait(&mut rt, "screen", |rt| {
+    wait(&mut rt, "greeting route", |rt| {
+        matches!(&rt.state.page, Page::PluginScreen(route)
+            if route.plugin_id == ID && route.screen_id == "greeting")
+    });
+    wait(&mut rt, "greeting screen content", |rt| {
         visible(rt, "Ask the daemon for a greeting.")
     });
     press(&mut rt, "Create greeting");

@@ -1122,12 +1122,15 @@ impl SupervisorState {
             self.emit_snapshot();
             return;
         }
-        // Handler ids are unique across instances. Resolve the exact agent and location
-        // from the matching tree, then check that target is still mounted.
+        // Draining startup contributions can re-render the sidebar after its first
+        // snapshot was published. The runtime retains an unchanged control's handler
+        // ID across renders, but never across remounts. Resolve that ID only once.
         let Some((key, panel)) = entry.panels.iter_mut().find(|(_, panel)| {
             panel.panel_id == panel_id
                 && panel.tree.as_ref().is_some_and(|tree| {
-                    tree.revision == revision && node_has_handler(&tree.root, handler_id)
+                    (tree.revision == revision
+                        || (panel.location == "sidebar" && revision < tree.revision))
+                        && node_has_handler(&tree.root, handler_id)
                 })
         }) else {
             return;
@@ -1139,12 +1142,10 @@ impl SupervisorState {
         else {
             return;
         };
-        if panel
-            .tree
-            .as_ref()
-            .is_some_and(|tree| tree.instance_id == active_instance)
+        if let Some(tree) = &panel.tree
+            && tree.instance_id == active_instance
         {
-            let result = runtime.dispatch_ui_event(revision, handler_id);
+            let result = runtime.dispatch_ui_event(tree.revision, handler_id);
             match result {
                 Ok(tree) if tree.instance_id == active_instance => {
                     panel.tree = Some(tree);
@@ -1972,7 +1973,6 @@ mod tests {
         catalog.client_bundle_hash = Some(crate::plugin_bundle_cache::digest(&bundle.to_string()));
         catalog.client_bundle = Some(bundle.to_string());
         state.catalog_loaded(vec![catalog]);
-        state.drain_runtime_events();
         let snapshot = updates
             .try_iter()
             .filter_map(|event| match event {
@@ -1991,15 +1991,16 @@ mod tests {
             ["z", "a"]
         );
         let key = |location: &str| ("z".into(), location.to_owned());
-        let press = |state: &mut SupervisorState, location: &str| {
-            let tree = state.entries[ID].panels[&key(location)]
-                .tree
-                .as_ref()
-                .unwrap();
+        let handler = |panel: &PluginWorkspacePanelSnapshot| {
+            let tree = panel.tree.as_ref().unwrap();
             let NeutralNode::Element { events, .. } = &tree.root else {
                 panic!()
             };
-            state.dispatch_ui_event(ID, "z", tree.revision, events["onPress"]);
+            (tree.revision, events["onPress"])
+        };
+        let press = |state: &mut SupervisorState, location: &str| {
+            let (revision, id) = handler(&state.entries[ID].panels[&key(location)]);
+            state.dispatch_ui_event(ID, "z", revision, id);
             state.drain_runtime_events();
         };
         let active = |state: &SupervisorState| {
@@ -2013,14 +2014,25 @@ mod tests {
             props["active"].as_bool().unwrap()
         };
         assert!(!active(&state));
-        press(&mut state, "sidebar");
-        let route = updates
-            .try_iter()
-            .find_map(|event| match event {
-                BridgeEvent::OpenPluginScreen(route) => Some(route),
-                _ => None,
-            })
+        // The UI clicks the first published row before it sees the registration refresh.
+        let row = snapshot[0]
+            .panels
+            .iter()
+            .find(|p| p.location == "sidebar" && p.panel_id == "z")
             .unwrap();
+        let (revision, id) = handler(row);
+        state.drain_runtime_events();
+        let (current_revision, current_id) = handler(&state.entries[ID].panels[&key("sidebar")]);
+        assert!(current_revision > revision);
+        assert_eq!(current_id, id);
+        state.dispatch_ui_event(ID, "z", revision, id);
+        state.drain_runtime_events();
+        let mut routes = updates.try_iter().filter_map(|event| match event {
+            BridgeEvent::OpenPluginScreen(route) => Some(route),
+            _ => None,
+        });
+        let route = routes.next().unwrap();
+        assert!(routes.next().is_none());
         let nav = |current_screen, sidebar_visible| PluginPanelCommand::NavigationChanged {
             current_screen,
             sidebar_visible,
@@ -2053,7 +2065,17 @@ mod tests {
         assert!(state.entries[ID].active_panel_instances.is_empty());
         assert!(state.entries[ID].panels[&key("sidebar")].tree.is_none());
         state.process_command(nav(None, true));
-        assert!(state.entries[ID].panels[&key("sidebar")].tree.is_some());
+        // The new mount starts at the same revision but has a different handler.
+        let (new_revision, new_id) = handler(&state.entries[ID].panels[&key("sidebar")]);
+        assert_eq!(new_revision, revision);
+        assert_ne!(new_id, id);
+        state.dispatch_ui_event(ID, "z", revision, id);
+        state.drain_runtime_events();
+        assert!(
+            !updates
+                .try_iter()
+                .any(|event| matches!(event, BridgeEvent::OpenPluginScreen(_)))
+        );
         state.shutdown_all_runtimes();
     }
 

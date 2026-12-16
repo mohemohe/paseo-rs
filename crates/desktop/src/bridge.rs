@@ -2399,6 +2399,16 @@ pub fn composer_test_channels(
     }
 }
 
+/// Include navigation surfaces that are split out of the public runtime snapshots.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn plugin_test_diagnostics(state: &crate::state::State) -> String {
+    format!(
+        "page {:?}, projects_loaded {}, onboarding {:?}, surfaces {:?}",
+        state.page, state.projects_loaded, state.onboarding, state.plugin_surfaces
+    )
+}
+
 /// Start the dedicated bridge thread. The returned command sender is stored in desktop `State`;
 /// `events` is drained by `AppSpec::poll` on the UI thread.
 pub fn spawn(options: BridgeOptions, waker: BridgeWaker) -> io::Result<BridgeHandle> {
