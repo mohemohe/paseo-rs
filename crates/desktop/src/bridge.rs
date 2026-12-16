@@ -9395,12 +9395,12 @@ fn timeline_entry(
             (TimelineKind::Tool, name.clone(), body)
         }
         AgentTimelineItem::Todo { items } => {
-            let done = items.iter().filter(|item| item.completed).count();
-            entry.notice = Some(NoticeLevel::Info);
+            entry.todo_provider = Some(provider);
+            entry.todos.clone_from(items);
             (
-                TimelineKind::System,
-                "Todo".to_owned(),
-                format!("{done}/{}タスク", items.len()),
+                TimelineKind::Todo,
+                format!("{}件のタスクを作成", items.len()),
+                String::new(),
             )
         }
         AgentTimelineItem::Error { message } => {
@@ -9450,28 +9450,16 @@ fn timeline_entry(
             id,
             plugin_id,
             kind,
-            ..
+            version,
+            data,
         } => {
-            entry.tool = Some(Box::new(ToolCallView {
-                // Upstream `timelineItemIdentity`: `${pluginId}/${pluginItemId}`, apart from
-                // tool call ids.
-                call_id: timeline::plugin_call_id(plugin_id.as_str(), id),
-                name: format!("Plugin {kind}"),
-                kind: ToolKind::Unknown,
-                status: ToolStatus::Completed,
-                display_name: format!("Plugin {kind}"),
-                summary: None,
-                detail: None,
-                error: None,
-                file_path: None,
-                unknown: None,
-                icon: None,
-            }));
-            (
-                TimelineKind::Tool,
-                format!("Plugin {kind}"),
-                format!("Plugin timeline item {id}"),
-            )
+            return entry.with_plugin(timeline::PluginItem {
+                id: id.clone(),
+                plugin_id: plugin_id.as_str().to_owned(),
+                kind: kind.clone(),
+                version: serde_json::Number::from_f64(*version).expect("finite JSON version"),
+                data: data.clone(),
+            });
         }
         AgentTimelineItem::ProviderSwitch {
             from_provider,
@@ -10156,6 +10144,41 @@ mod directory_subscription_tests {
             DirectorySubscription::requested(WORKSPACE_REQUEST.to_owned(), &modern),
             DirectorySubscription::requested(AGENT_REQUEST.to_owned(), &modern),
         )
+    }
+
+    #[test]
+    fn timeline_cards_convert_wire_fields() {
+        let mut directory = modern_directory();
+        let mut convert = |item: Value| {
+            timeline_entry(
+                &mut directory,
+                "agent",
+                "claude",
+                &serde_json::from_value(item).unwrap(),
+                RowPlace {
+                    timestamp: "",
+                    epoch: Some("e"),
+                    seq: Some(1),
+                    turn_id: None,
+                },
+            )
+        };
+        let todo = convert(
+            serde_json::json!({"type":"todo","items":[{"id":"x","text":"test","completed":false,"status":"in_progress","activeForm":"testing"}]}),
+        );
+        assert_eq!(todo.kind, TimelineKind::Todo);
+        assert_eq!(todo.todos[0].id.as_deref(), Some("x"));
+        assert_eq!(timeline::task_display(&todo.todos[0]).1, "testing");
+        let row = convert(
+            serde_json::json!({"type":"plugin","id":"x","pluginId":"review","kind":"note","version":2,"data":{"a":[1]}}),
+        );
+        assert_eq!(row.kind, TimelineKind::Plugin);
+        assert!(row.tool.is_none());
+        assert_eq!(row.title, "review · note/2");
+        assert_eq!(row.body, "Plugin timeline item unavailable.");
+        let plugin = row.plugin.unwrap();
+        assert_eq!(plugin.version.as_f64(), Some(2.0));
+        assert_eq!(plugin.data, serde_json::json!({"a":[1]}));
     }
 
     #[test]

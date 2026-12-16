@@ -364,6 +364,8 @@ fn timeline_entries(
             let first = match item {
                 StreamItem::User(row)
                 | StreamItem::Assistant { entry: row, .. }
+                | StreamItem::Todo(row)
+                | StreamItem::Plugin(row)
                 | StreamItem::Notice(row)
                 | StreamItem::Marker(row) => Some(*row),
                 StreamItem::Work { run, .. } => run.first().copied(),
@@ -578,6 +580,8 @@ fn item_key(item: &StreamItem<'_>) -> String {
     match item {
         StreamItem::User(entry)
         | StreamItem::Assistant { entry, .. }
+        | StreamItem::Todo(entry)
+        | StreamItem::Plugin(entry)
         | StreamItem::Notice(entry)
         | StreamItem::Marker(entry) => entry.id.clone(),
         StreamItem::Work { run, .. } => {
@@ -631,6 +635,8 @@ fn stream_item(
                 t,
             )),
         StreamItem::Work { run, thinking } => work_run(state, run, *thinking, t),
+        StreamItem::Todo(entry) => todo_row(state, entry, t),
+        StreamItem::Plugin(entry) => plugin_row(entry, t),
         StreamItem::Notice(entry) => notice_row(entry, t),
         StreamItem::Marker(entry) => marker_row(entry, t),
         StreamItem::Footer(footer) => turn_footer(state, footer, t, layer),
@@ -1484,6 +1490,105 @@ fn work_detail(entry: &TimelineEntry, display_body: &str, max_height: f32, t: &T
         card.push_child(mono(fallback, t.foreground_muted));
     }
     card
+}
+
+fn todo_row(state: &State, entry: &TimelineEntry, t: &Theme) -> El {
+    use paseo_protocol::TodoStatus;
+    let expanded = state.timeline_expanded.contains(&entry.id);
+    let glyph = match entry.title.as_str() {
+        "開始" => &icons::CIRCLE_DOT,
+        "完了" => &icons::CHECK,
+        "追加" => &icons::PLUS,
+        _ => &icons::SQUARE_CHECK_BIG,
+    };
+    let header = work_header(
+        &entry.id,
+        None,
+        glyph,
+        entry.title.clone(),
+        (!entry.body.is_empty()).then(|| entry.body.clone()),
+        WorkState {
+            expanded,
+            reasoning: false,
+            failed: false,
+            running: false,
+            borderless: true,
+        },
+        t,
+    );
+    let mut card = col()
+        .key(format!("timeline-entry-{}", entry.id))
+        .self_stretch()
+        .child(header);
+    if expanded {
+        let mut details = col().w_full().padding(8.0).gap(4.0);
+        if entry.todos.is_empty() {
+            details.push_child(
+                text("タスクがまだありません。")
+                    .font(type_scale::base())
+                    .color(t.foreground_muted),
+            );
+        }
+        for task in &entry.todos {
+            let (status, label) = timeline::task_display(task);
+            let (glyph, ink, color) = match status {
+                TodoStatus::Completed => (
+                    &icons::CIRCLE_CHECK,
+                    t.foreground_extra_muted,
+                    t.foreground_extra_muted,
+                ),
+                TodoStatus::InProgress => (&icons::CIRCLE_DOT, t.status_dot_running, t.foreground),
+                TodoStatus::Pending => {
+                    (&icons::CIRCLE, t.foreground_extra_muted, t.foreground_muted)
+                }
+            };
+            let line = label.replace(['\n', '\r'], " ");
+            let mut caption = text(line.clone())
+                .font(type_scale::base())
+                .color(color)
+                .shrink()
+                .min_w(0.0)
+                .truncate();
+            if status == TodoStatus::Completed {
+                caption = caption.strike(0, line.len(), None);
+            }
+            details.push_child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.0)
+                    .label(label.to_owned())
+                    .child(icon(glyph, 16.0).color(ink))
+                    .child(caption),
+            );
+        }
+        card.push_child(details);
+    }
+    card
+}
+
+fn plugin_row(entry: &TimelineEntry, t: &Theme) -> El {
+    col()
+        .key(format!("timeline-entry-{}", entry.id))
+        .role("note")
+        .label(format!("{} {}", entry.body, entry.title))
+        .w_full()
+        .radius(8.0)
+        .border(1.0, t.border)
+        .padding(10.0)
+        .gap(4.0)
+        .child(
+            text(entry.body.clone())
+                .font(type_scale::base())
+                .color(t.foreground)
+                .wrap(),
+        )
+        .child(
+            text(entry.title.clone())
+                .font(type_scale::base())
+                .color(t.foreground_muted)
+                .truncate(),
+        )
 }
 
 /// Upstream notification and error rows: a tinted, rounded row with the level's icon.

@@ -534,6 +534,37 @@ pub(crate) fn timeline_tools_scene(state: &mut State) {
     crate::state::toggle_timeline_row(state, "entry-1-edit-a");
 }
 
+fn timeline_cards_scene(state: &mut State) {
+    default_scene(state);
+    let workspace = state.selected_workspace.clone();
+    let agent_id = state.selected_agent.clone();
+    if let Some(agent) = state.agent_mut(&workspace, &agent_id) {
+        agent.timeline.retain(|entry| entry.id == "entry-1");
+        agent.timeline.push(TimelineEntry{
+            id:"tasks".into(),kind:TimelineKind::Todo,title:"3件のタスクを作成".into(),
+            todos:serde_json::from_value(json!([
+                {"text":"検索条件を確認する","completed":true},
+                {"text":"フィルターを修正する","completed":false,"status":"in_progress","activeForm":"フィルターを修正中"},
+                {"text":"テストを実行する","completed":false}
+            ])).expect("scene tasks"),..Default::default()
+        });
+        agent.timeline.push(
+            TimelineEntry {
+                id: "plugin".into(),
+                ..Default::default()
+            }
+            .with_plugin(crate::timeline::PluginItem {
+                id: "item".into(),
+                plugin_id: "review".into(),
+                kind: "report".into(),
+                version: 1.into(),
+                data: json!({}),
+            }),
+        );
+    }
+    crate::state::toggle_timeline_row(state, "tasks");
+}
+
 /// A collapsed thought inside the open read group and a standalone thought
 /// expanded far enough to show plain text wrapping across lines.
 pub(crate) fn timeline_thinking_scene(state: &mut State) {
@@ -1033,6 +1064,7 @@ pub(crate) static SCENES: SceneTable = &[
     ("timeline-find", timeline_find_scene),
     ("timeline-outline", timeline_outline_scene),
     ("timeline-tools", timeline_tools_scene),
+    ("timeline-cards", timeline_cards_scene),
     ("timeline-thinking", timeline_thinking_scene),
     ("timeline-collapsed-turn", timeline_collapsed_turn_scene),
     ("timeline-long-prompt", timeline_long_prompt_scene),

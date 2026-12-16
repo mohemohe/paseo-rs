@@ -453,7 +453,7 @@ impl State {
                     .as_ref()
                     .is_some_and(|c| c.parent == parent && c.id == child)
                 {
-                    self.append_child(epoch, seq, entry);
+                    self.append_child(epoch, seq, *entry);
                 }
             }
             TrackEvent::Page {

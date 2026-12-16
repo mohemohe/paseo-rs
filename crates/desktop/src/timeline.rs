@@ -18,7 +18,7 @@ use std::{
     sync::Arc,
 };
 
-use paseo_protocol::{AgentMetric, AgentTimelineCursor, ToolCallDetail};
+use paseo_protocol::{AgentMetric, AgentTimelineCursor, TodoItem, TodoStatus, ToolCallDetail};
 use rune::LocalTime;
 use serde_json::Value;
 
@@ -39,6 +39,8 @@ pub enum TimelineKind {
     /// A reasoning (thinking) chunk, drawn as a "Thinking" row.
     Reasoning,
     Tool,
+    Todo,
+    Plugin,
     #[default]
     System,
 }
@@ -534,13 +536,107 @@ fn merge_tool_views(
     (view, source.map(Arc::new))
 }
 
-/// The prefix of a plugin timeline item's call id, which keeps it apart from tool call ids.
-const PLUGIN_CALL_PREFIX: &str = "plugin:";
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginItem {
+    pub id: String,
+    pub plugin_id: String,
+    pub kind: String,
+    pub version: serde_json::Number,
+    pub data: Value,
+}
 
-/// The call id a plugin timeline item folds by: upstream `timelineItemIdentity`'s
-/// `${pluginId}/${pluginItemId}`, namespaced apart from tool call ids.
-pub(crate) fn plugin_call_id(plugin_id: &str, item_id: &str) -> String {
-    format!("{PLUGIN_CALL_PREFIX}{plugin_id}/{item_id}")
+impl TimelineEntry {
+    pub(crate) fn with_plugin(mut self, plugin: PluginItem) -> Self {
+        self.kind = TimelineKind::Plugin;
+        let version = plugin
+            .version
+            .as_f64()
+            .expect("wire version is a JSON number");
+        self.title = format!("{} · {}/{version}", plugin.plugin_id, plugin.kind);
+        self.body = "Plugin timeline item unavailable.".into();
+        self.plugin = Some(Arc::new(plugin));
+        self
+    }
+}
+
+fn same_plugin(a: &TimelineEntry, b: &TimelineEntry) -> bool {
+    matches!((&a.plugin, &b.plugin), (Some(a), Some(b)) if a.plugin_id == b.plugin_id && a.id == b.id)
+}
+
+fn join_plugin(target: &mut TimelineEntry, mut update: TimelineEntry) {
+    let newer =
+        target.position.as_ref().map(|p| p.seq_end) <= update.position.as_ref().map(|p| p.seq_end);
+    target.advance(&mut update);
+    if newer {
+        target.plugin = update.plugin;
+        target.title = update.title;
+        target.body = update.body;
+        target.timestamp = update.timestamp;
+        target.time = update.time;
+    }
+}
+
+pub(crate) fn task_display(task: &TodoItem) -> (TodoStatus, &str) {
+    if task.completed || task.status == Some(TodoStatus::Completed) {
+        (TodoStatus::Completed, &task.text)
+    } else if task.status == Some(TodoStatus::InProgress) {
+        (
+            TodoStatus::InProgress,
+            task.active_form
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&task.text),
+        )
+    } else {
+        (TodoStatus::Pending, &task.text)
+    }
+}
+
+// One badge per desktop event. Use the last activity in upstream task order.
+fn todo_activity(rows: &[TimelineEntry], entry: &mut TimelineEntry) {
+    let Some(previous) = rows.iter().rev().find(|r| {
+        r.kind == TimelineKind::Todo && r.todo_provider == entry.todo_provider && can_join(r, entry)
+    }) else {
+        return;
+    };
+    if previous.todos.is_empty() || entry.todos.is_empty() {
+        return;
+    }
+    for (index, task) in entry.todos.iter().enumerate().rev() {
+        let prior = match &task.id {
+            Some(id) => previous
+                .todos
+                .iter()
+                .find(|old| old.id.as_ref() == Some(id)),
+            None => previous
+                .todos
+                .get(index)
+                .filter(|old| old.id.is_none() && old.text == task.text),
+        };
+        let after = task_display(task).0;
+        let label = match prior {
+            None if rows.last().is_some_and(|row| row.id == previous.id)
+                && previous.body.is_empty()
+                && entry.todos.len() == previous.todos.len() + 1
+                && entry
+                    .todos
+                    .iter()
+                    .all(|item| task_display(item).0 == TodoStatus::Pending) =>
+            {
+                return;
+            }
+            None => "追加",
+            Some(old) if task_display(old).0 == after => continue,
+            Some(_) if after == TodoStatus::Completed => "完了",
+            Some(_) if after == TodoStatus::InProgress => "開始",
+            _ => continue,
+        };
+        entry.title = label.into();
+        entry.body.clone_from(&task.text);
+        return;
+    }
+    entry.title.clone_from(&previous.title);
+    entry.body.clone_from(&previous.body);
 }
 
 /// The body every tool row carries (its accessible summary).
@@ -685,6 +781,9 @@ pub struct TimelineEntry {
     pub turn_metrics: Vec<AgentMetric>,
     /// The wire message id of a user prompt or assistant chunk.
     pub message_id: Option<String>,
+    pub todo_provider: Option<String>,
+    pub todos: Vec<TodoItem>,
+    pub plugin: Option<Arc<PluginItem>>,
     /// A tool call row's call.
     pub tool: Option<Box<ToolCallView>>,
     /// Protocol inputs for rebuilding the row after a streamed update.
@@ -990,7 +1089,20 @@ fn assistant_target(rows: &[TimelineEntry], chunk: &TimelineEntry, live: bool) -
 /// Folds one row into `rows` as upstream's reducer folds a stream event; `live` rows may also
 /// continue a message a steering prompt interrupted.
 fn fold(rows: &mut Vec<TimelineEntry>, mut entry: TimelineEntry, live: bool) {
+    if entry.kind == TimelineKind::Todo {
+        let end = rows
+            .iter()
+            .position(|r| r.id == entry.id)
+            .unwrap_or(rows.len());
+        entry.title = format!("{}件のタスクを作成", entry.todos.len());
+        entry.body.clear();
+        todo_activity(&rows[..end], &mut entry);
+    }
     if let Some(existing) = rows.iter_mut().find(|existing| existing.id == entry.id) {
+        if same_plugin(existing, &entry) && can_join(existing, &entry) {
+            join_plugin(existing, entry);
+            return;
+        }
         if live
             && let (Some(shown), Some(incoming)) = (&existing.tool, &entry.tool)
             && shown.call_id == incoming.call_id
@@ -1035,14 +1147,22 @@ fn fold(rows: &mut Vec<TimelineEntry>, mut entry: TimelineEntry, live: bool) {
                 rows.push(entry);
             }
         }
+        TimelineKind::Plugin => {
+            if let Some(existing) = rows
+                .iter_mut()
+                .find(|r| same_plugin(r, &entry) && can_join(r, &entry))
+            {
+                join_plugin(existing, entry);
+            } else {
+                rows.push(entry);
+            }
+        }
         TimelineKind::Tool if entry.tool.is_some() => {
             let call = entry.tool.as_ref().map(|tool| tool.call_id.as_str());
-            // A plugin item's identity has no turn (upstream `timelineItemIdentity`).
-            let plugin = call.is_some_and(|call| call.starts_with(PLUGIN_CALL_PREFIX));
             if let Some(existing) = rows.iter_mut().find(|existing| {
                 existing.kind == TimelineKind::Tool
                     && existing.tool.as_ref().map(|tool| tool.call_id.as_str()) == call
-                    && (plugin || existing.turn_id == entry.turn_id)
+                    && existing.turn_id == entry.turn_id
                     && can_join(existing, &entry)
             }) {
                 join_tool(existing, entry);
@@ -1329,6 +1449,10 @@ fn against_history(
     let beyond = history.as_ref().is_some_and(|history| {
         same_epoch && TimelinePosition::covers_beyond(&existing.ranges(), history)
     });
+    if beyond && same_plugin(entry, &existing) {
+        join_plugin(entry, existing);
+        return Vec::new();
+    }
     // A compaction marker folded from a later row than the history row read keeps its state.
     if beyond && existing.compaction().is_some() && entry.compaction().is_some() {
         join_compaction(entry, existing);
@@ -1694,6 +1818,8 @@ pub(crate) enum StreamItem<'a> {
     },
     /// A notification or error.
     Notice(&'a TimelineEntry),
+    Todo(&'a TimelineEntry),
+    Plugin(&'a TimelineEntry),
     /// A divider such as a context compaction or a provider switch.
     Marker(&'a TimelineEntry),
     Footer(TurnFooter),
@@ -1870,6 +1996,8 @@ pub(crate) fn present_with_reasoning<'a>(
                         && row.kind == TimelineKind::Reasoning
                         && row.streaming,
                 },
+                TimelineKind::Todo => StreamItem::Todo(row),
+                TimelineKind::Plugin => StreamItem::Plugin(row),
                 _ if row.notice.is_some() => StreamItem::Notice(row),
                 _ => StreamItem::Marker(row),
             });
@@ -2106,6 +2234,91 @@ mod tests {
         );
         assert_eq!(rows.len(), MAX_LIVE_TIMELINE_ENTRIES);
         assert_eq!(rows.first(), Some(&prompt(4)));
+    }
+
+    #[test]
+    fn timeline_cards_task_states_and_replacement() {
+        let mut task = TodoItem {
+            text: "run".into(),
+            id: Some("a".into()),
+            completed: false,
+            status: None,
+            active_form: Some("running".into()),
+        };
+        assert_eq!(task_display(&task), (TodoStatus::Pending, "run"));
+        let todo = |seq, task| TimelineEntry {
+            todos: vec![task],
+            ..chunk(seq, TimelineKind::Todo, "", None)
+        };
+        let mut rows = Vec::new();
+        apply_live_row(&mut rows, todo(1, task.clone()));
+        assert_eq!(rows[0].title, "1件のタスクを作成");
+        task.status = Some(TodoStatus::InProgress);
+        assert_eq!(task_display(&task), (TodoStatus::InProgress, "running"));
+        apply_live_row(&mut rows, todo(2, task.clone()));
+        assert_eq!(rows[1].title, "開始");
+        task.active_form = Some(String::new());
+        assert_eq!(task_display(&task), (TodoStatus::InProgress, "run"));
+        task.completed = true;
+        assert_eq!(task_display(&task), (TodoStatus::Completed, "run"));
+        task.completed = false;
+        task.status = Some(TodoStatus::Completed);
+        assert_eq!(task_display(&task), (TodoStatus::Completed, "run"));
+        merge_history(&mut rows, vec![todo(2, task.clone())]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].todos, vec![task]);
+        assert_eq!(rows[1].title, "完了");
+        assert_eq!(rows[1].body, "run");
+    }
+
+    #[test]
+    fn timeline_cards_plugin_identity_and_work_boundaries() {
+        let plugin = |seq: u64, name: &str| TimelineEntry {
+            plugin: Some(
+                PluginItem {
+                    id: "item".into(),
+                    plugin_id: name.into(),
+                    kind: "report".into(),
+                    version: seq.into(),
+                    data: Value::from(seq),
+                }
+                .into(),
+            ),
+            turn_id: Some(format!("turn-{seq}")),
+            ..chunk(seq, TimelineKind::Plugin, "fallback", None)
+        };
+        let mut rows = vec![];
+        apply_live_row(&mut rows, plugin(2, "a"));
+        apply_live_row(&mut rows, plugin(6, "a"));
+        merge_history(
+            &mut rows,
+            vec![plugin(2, "a"), plugin(4, "a"), plugin(7, "b")],
+        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].plugin.as_ref().unwrap().data, Value::from(6));
+        assert!(rows[0].contains_seq("epoch-a", 6));
+        let call = |seq| tool(seq, &format!("call-{seq}"), ToolStatus::Completed, None);
+        let mut cards = vec![
+            call(1),
+            plugin(2, "a"),
+            call(3),
+            chunk(4, TimelineKind::Todo, "", None),
+            call(5),
+        ];
+        for card in &mut cards {
+            card.turn_id = None;
+        }
+        assert!(matches!(
+            present(&cards, true).as_slice(),
+            [
+                StreamItem::Work { .. },
+                StreamItem::Plugin(_),
+                StreamItem::Work { .. },
+                StreamItem::Todo(_),
+                StreamItem::Work { .. },
+                StreamItem::Running { .. }
+            ]
+        ));
     }
 
     fn tool(seq: u64, call_id: &str, status: ToolStatus, detail: Option<&str>) -> TimelineEntry {

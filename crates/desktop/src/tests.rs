@@ -1024,6 +1024,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "timeline-find",
             "timeline-outline",
             "timeline-tools",
+            "timeline-cards",
             "timeline-thinking",
             "timeline-collapsed-turn",
             "timeline-long-prompt",
