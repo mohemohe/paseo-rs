@@ -1419,6 +1419,243 @@ impl DaemonClient {
         serde_json::from_value(payload.config).map_err(|e| ClientError::protocol(e.to_string()))
     }
 
+    pub async fn hosts_list(
+        &mut self,
+        observe: bool,
+    ) -> Result<paseo_protocol::HostsListResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::hosts_list_request(&request_id, observe);
+        let SessionOutboundMessage::HostsListResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected hosts.list.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    pub async fn hosts_add(
+        &mut self,
+        input: paseo_protocol::HostsAddInput,
+    ) -> Result<paseo_protocol::HostsAddResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::hosts_add_request(&request_id, input);
+        let SessionOutboundMessage::HostsAddResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected hosts.add.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    pub async fn hosts_update(
+        &mut self,
+        registration_id: &str,
+        patch: paseo_protocol::HostsUpdatePatch,
+    ) -> Result<paseo_protocol::HostsUpdateResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::hosts_update_request(&request_id, registration_id, patch);
+        let SessionOutboundMessage::HostsUpdateResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected hosts.update.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    pub async fn hosts_remove(
+        &mut self,
+        registration_id: &str,
+    ) -> Result<paseo_protocol::HostsRemoveResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::hosts_remove_request(&request_id, registration_id);
+        let SessionOutboundMessage::HostsRemoveResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected hosts.remove.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    pub async fn hosts_route_open(
+        &mut self,
+        server_id: &str,
+        scope_id: &str,
+    ) -> Result<paseo_protocol::HostsRouteOpenResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::hosts_route_open_request(&request_id, server_id, scope_id);
+        let SessionOutboundMessage::HostsRouteOpenResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected hosts.route.open.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    pub async fn hosts_link_open(
+        &mut self,
+        channel_id: &str,
+        flow_control: Option<bool>,
+    ) -> Result<paseo_protocol::HostsLinkOpenResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::hosts_link_open_request(&request_id, channel_id, flow_control);
+        let SessionOutboundMessage::HostsLinkOpenResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected hosts.link.open.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    pub async fn tunnel_providers_list(
+        &mut self,
+    ) -> Result<paseo_protocol::TunnelProvidersListResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::tunnel_providers_list_request(&request_id);
+        let SessionOutboundMessage::TunnelProvidersListResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected tunnel.providers.list.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    pub async fn tunnel_exposures_list(
+        &mut self,
+        observe: bool,
+    ) -> Result<paseo_protocol::TunnelExposuresListResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::tunnel_exposures_list_request(&request_id, observe);
+        let SessionOutboundMessage::TunnelExposuresListResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected tunnel.exposures.list.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    pub async fn tunnel_exposure_open(
+        &mut self,
+        provider_id: &str,
+        target: paseo_protocol::TunnelTarget,
+        id: Option<&str>,
+    ) -> Result<paseo_protocol::TunnelExposureOpenResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::tunnel_exposure_open_request(&request_id, provider_id, target, id);
+        let SessionOutboundMessage::TunnelExposureOpenResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected tunnel.exposure.open.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    pub async fn tunnel_exposure_close(
+        &mut self,
+        exposure_id: &str,
+    ) -> Result<paseo_protocol::TunnelExposureCloseResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::tunnel_exposure_close_request(&request_id, exposure_id);
+        let SessionOutboundMessage::TunnelExposureCloseResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected tunnel.exposure.close.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    pub async fn workspace_script_tunnel_open(
+        &mut self,
+        workspace_id: &str,
+        script_name: &str,
+        provider_id: &str,
+    ) -> Result<paseo_protocol::WorkspaceScriptTunnelResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::workspace_script_tunnel_open_request(
+            &request_id,
+            workspace_id,
+            script_name,
+            provider_id,
+        );
+        let SessionOutboundMessage::WorkspaceScriptTunnelOpenResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected workspace.script.tunnel.open.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    pub async fn workspace_script_tunnel_close(
+        &mut self,
+        workspace_id: &str,
+        script_name: &str,
+    ) -> Result<paseo_protocol::WorkspaceScriptTunnelResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message =
+            crate::workspace_script_tunnel_close_request(&request_id, workspace_id, script_name);
+        let SessionOutboundMessage::WorkspaceScriptTunnelCloseResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected workspace.script.tunnel.close.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    pub async fn network_tunnel_create_ticket(
+        &mut self,
+    ) -> Result<paseo_protocol::NetworkTunnelCreateTicketResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::network_tunnel_create_ticket_request(&request_id);
+        let SessionOutboundMessage::NetworkTunnelCreateTicketResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected network.tunnel.create_ticket.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    pub async fn daemon_tailscale_set(
+        &mut self,
+        enabled: bool,
+        confirmed: Option<bool>,
+    ) -> Result<paseo_protocol::DaemonTailscaleSetResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::daemon_tailscale_set_request(&request_id, enabled, confirmed);
+        let SessionOutboundMessage::DaemonTailscaleSetResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected daemon.tailscale.set.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
     /// Fetch the legacy provider snapshot from hosts with `providerUsageList`.
     pub async fn provider_usage_list(&mut self) -> Result<ProviderUsageListResponse, ClientError> {
         let request_id = new_request_id();

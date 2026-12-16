@@ -55,6 +55,15 @@ pub use requests::{
     workspace_setup_run_request, workspace_setup_status_request, workspace_setup_subscribe_request,
     workspace_title_set_request, write_project_config_request,
 };
+pub use requests::{
+    daemon_tailscale_set_request, hosts_add_request, hosts_link_ack_request,
+    hosts_link_open_request, hosts_list_request, hosts_remove_request, hosts_route_close_request,
+    hosts_route_frame_request, hosts_route_open_request, hosts_update_request,
+    network_tunnel_create_ticket_request, tunnel_exposure_close_request,
+    tunnel_exposure_open_request, tunnel_exposures_list_request, tunnel_providers_list_request,
+    workspace_script_tunnel_close_request, workspace_script_tunnel_open_request,
+};
+
 pub use target::{
     DaemonConnectionTarget, DaemonTarget, TargetError, daemon_not_running, expand_user_path,
     normalize_host_target, read_running_lock, resolve_connection_target,

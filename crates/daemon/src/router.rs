@@ -879,7 +879,33 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::WorkspaceCreate(_) => {
             InboundPermissionRequirement::Any(WORKSPACE_MANAGE_PERMISSION)
         }
-        SessionInboundMessage::SetDaemonConfig(_)
+        SessionInboundMessage::HostsList(_) => {
+            InboundPermissionRequirement::Any(DAEMON_READ_PERMISSION)
+        }
+        SessionInboundMessage::HostsAdd(_)
+        | SessionInboundMessage::HostsUpdate(_)
+        | SessionInboundMessage::HostsRemove(_)
+        | SessionInboundMessage::TunnelExposureOpen(_)
+        | SessionInboundMessage::TunnelExposureClose(_)
+        | SessionInboundMessage::WorkspaceScriptTunnelOpen(_)
+        | SessionInboundMessage::WorkspaceScriptTunnelClose(_) => {
+            InboundPermissionRequirement::Any(&[DaemonPermission::TunnelManage])
+        }
+        SessionInboundMessage::HostsRouteOpen(_)
+        | SessionInboundMessage::HostsLinkOpen(_)
+        | SessionInboundMessage::HostsRouteFrame(_)
+        | SessionInboundMessage::HostsRouteClose(_)
+        | SessionInboundMessage::HostsLinkAck(_) => InboundPermissionRequirement::None,
+        SessionInboundMessage::TunnelProvidersList(_)
+        | SessionInboundMessage::TunnelExposuresList(_) => InboundPermissionRequirement::Any(&[
+            DaemonPermission::DaemonRead,
+            DaemonPermission::TunnelManage,
+        ]),
+        SessionInboundMessage::NetworkTunnelCreateTicket(_) => {
+            InboundPermissionRequirement::Any(WORKSPACE_WRITE_PERMISSION)
+        }
+        SessionInboundMessage::DaemonTailscaleSet(_)
+        | SessionInboundMessage::SetDaemonConfig(_)
         | SessionInboundMessage::DaemonConfigReload(_)
         | SessionInboundMessage::ShutdownServer(_)
         | SessionInboundMessage::RestartServer { .. }
@@ -1179,6 +1205,29 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
             "agent.skills.import_legacy_selection.request"
         }
         SessionInboundMessage::GetDaemonConfig(_) => "get_daemon_config_request",
+        SessionInboundMessage::HostsList(_) => "hosts.list.request",
+        SessionInboundMessage::HostsAdd(_) => "hosts.add.request",
+        SessionInboundMessage::HostsUpdate(_) => "hosts.update.request",
+        SessionInboundMessage::HostsRemove(_) => "hosts.remove.request",
+        SessionInboundMessage::HostsRouteOpen(_) => "hosts.route.open.request",
+        SessionInboundMessage::HostsLinkOpen(_) => "hosts.link.open.request",
+        SessionInboundMessage::HostsRouteFrame(_) => "hosts.route.frame.request",
+        SessionInboundMessage::HostsRouteClose(_) => "hosts.route.close.request",
+        SessionInboundMessage::HostsLinkAck(_) => "hosts.link.ack.request",
+        SessionInboundMessage::TunnelProvidersList(_) => "tunnel.providers.list.request",
+        SessionInboundMessage::TunnelExposuresList(_) => "tunnel.exposures.list.request",
+        SessionInboundMessage::TunnelExposureOpen(_) => "tunnel.exposure.open.request",
+        SessionInboundMessage::TunnelExposureClose(_) => "tunnel.exposure.close.request",
+        SessionInboundMessage::WorkspaceScriptTunnelOpen(_) => {
+            "workspace.script.tunnel.open.request"
+        }
+        SessionInboundMessage::WorkspaceScriptTunnelClose(_) => {
+            "workspace.script.tunnel.close.request"
+        }
+        SessionInboundMessage::NetworkTunnelCreateTicket(_) => {
+            "network.tunnel.create_ticket.request"
+        }
+        SessionInboundMessage::DaemonTailscaleSet(_) => "daemon.tailscale.set.request",
         SessionInboundMessage::SetDaemonConfig(_) => "set_daemon_config_request",
         SessionInboundMessage::DaemonConfigReload(_) => "daemon.config.reload.request",
         SessionInboundMessage::DaemonGetStatus(_) => "daemon.get_status.request",
@@ -1301,6 +1350,19 @@ fn inbound_request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::UsageListReports(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::CheckoutCommit(payload) => Some(payload.request_id.as_str()),
         other => paseo_protocol::request_id(other),
+    }
+}
+
+async fn send_not_implemented(ctx: &SessionContext, message: &SessionInboundMessage) {
+    let request_type = inbound_message_type(message);
+    if let Some(request_id) = inbound_request_id(message) {
+        ctx.send_rpc_error(
+            request_id,
+            Some(request_type.to_owned()),
+            format!("{request_type} is not implemented"),
+            Some("not_implemented".to_owned()),
+        )
+        .await;
     }
 }
 
@@ -2293,6 +2355,30 @@ fn request_handler(
         SessionInboundMessage::GetDaemonConfig(payload) => {
             services.daemon_config.get(&ctx, payload.request_id).await;
         }
+        // connected hosts
+        request @ (SessionInboundMessage::HostsList(_)
+        | SessionInboundMessage::HostsAdd(_)
+        | SessionInboundMessage::HostsUpdate(_)
+        | SessionInboundMessage::HostsRemove(_)
+        | SessionInboundMessage::HostsRouteOpen(_)
+        | SessionInboundMessage::HostsLinkOpen(_)) => {
+            send_not_implemented(&ctx, &request).await;
+        }
+        SessionInboundMessage::HostsRouteFrame(_)
+        | SessionInboundMessage::HostsRouteClose(_)
+        | SessionInboundMessage::HostsLinkAck(_) => {}
+        // tunnels
+        request @ (SessionInboundMessage::TunnelProvidersList(_)
+        | SessionInboundMessage::TunnelExposuresList(_)
+        | SessionInboundMessage::TunnelExposureOpen(_)
+        | SessionInboundMessage::TunnelExposureClose(_)
+        | SessionInboundMessage::WorkspaceScriptTunnelOpen(_)
+        | SessionInboundMessage::WorkspaceScriptTunnelClose(_)
+        | SessionInboundMessage::NetworkTunnelCreateTicket(_)
+        | SessionInboundMessage::DaemonTailscaleSet(_)) => {
+            send_not_implemented(&ctx, &request).await;
+        }
+
         SessionInboundMessage::SetDaemonConfig(payload) => {
             services
                 .daemon_config

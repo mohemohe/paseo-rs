@@ -997,6 +997,192 @@ pub fn set_daemon_config_request(
     }))
 }
 
+pub fn hosts_list_request(request_id: &str, observe: bool) -> SessionInboundMessage {
+    SessionInboundMessage::HostsList(Box::new(paseo_protocol::HostsListRequestPayload {
+        request_id: request_id.to_owned(),
+        observe: Some(observe),
+    }))
+}
+
+pub fn hosts_add_request(
+    request_id: &str,
+    input: paseo_protocol::HostsAddInput,
+) -> SessionInboundMessage {
+    SessionInboundMessage::HostsAdd(Box::new(paseo_protocol::HostsAddRequestPayload {
+        request_id: request_id.to_owned(),
+        input,
+    }))
+}
+
+pub fn hosts_update_request(
+    request_id: &str,
+    registration_id: &str,
+    patch: paseo_protocol::HostsUpdatePatch,
+) -> SessionInboundMessage {
+    SessionInboundMessage::HostsUpdate(Box::new(paseo_protocol::HostsUpdateRequestPayload {
+        request_id: request_id.to_owned(),
+        registration_id: registration_id.to_owned(),
+        patch,
+    }))
+}
+
+pub fn hosts_remove_request(request_id: &str, registration_id: &str) -> SessionInboundMessage {
+    SessionInboundMessage::HostsRemove(Box::new(paseo_protocol::HostsRemoveRequestPayload {
+        request_id: request_id.to_owned(),
+        registration_id: registration_id.to_owned(),
+    }))
+}
+
+pub fn hosts_route_open_request(
+    request_id: &str,
+    server_id: &str,
+    scope_id: &str,
+) -> SessionInboundMessage {
+    SessionInboundMessage::HostsRouteOpen(Box::new(paseo_protocol::HostsRouteOpenRequestPayload {
+        request_id: request_id.to_owned(),
+        server_id: server_id.to_owned(),
+        scope_id: scope_id.to_owned(),
+    }))
+}
+
+pub fn hosts_link_open_request(
+    request_id: &str,
+    channel_id: &str,
+    flow_control: Option<bool>,
+) -> SessionInboundMessage {
+    SessionInboundMessage::HostsLinkOpen(Box::new(paseo_protocol::HostsLinkOpenRequestPayload {
+        request_id: request_id.to_owned(),
+        channel_id: channel_id.to_owned(),
+        flow_control,
+    }))
+}
+
+pub fn hosts_route_frame_request(route_id: &str, data: String) -> SessionInboundMessage {
+    SessionInboundMessage::HostsRouteFrame(Box::new(
+        paseo_protocol::HostsRouteFrameRequestPayload {
+            route_id: route_id.to_owned(),
+            data,
+            binary: false,
+        },
+    ))
+}
+
+pub fn hosts_route_close_request(
+    route_id: Option<&str>,
+    scope_id: Option<&str>,
+) -> SessionInboundMessage {
+    SessionInboundMessage::HostsRouteClose(Box::new(
+        paseo_protocol::HostsRouteCloseRequestPayload {
+            route_id: route_id.map(str::to_owned),
+            scope_id: scope_id.map(str::to_owned),
+        },
+    ))
+}
+
+pub fn hosts_link_ack_request(route_id: &str, sequence: u64) -> SessionInboundMessage {
+    SessionInboundMessage::HostsLinkAck(Box::new(paseo_protocol::HostsLinkAckRequestPayload {
+        route_id: route_id.to_owned(),
+        sequence,
+    }))
+}
+
+pub fn tunnel_providers_list_request(request_id: &str) -> SessionInboundMessage {
+    SessionInboundMessage::TunnelProvidersList(Box::new(
+        paseo_protocol::TunnelProvidersListRequestPayload {
+            request_id: request_id.to_owned(),
+        },
+    ))
+}
+
+pub fn tunnel_exposures_list_request(request_id: &str, observe: bool) -> SessionInboundMessage {
+    SessionInboundMessage::TunnelExposuresList(Box::new(
+        paseo_protocol::TunnelExposuresListRequestPayload {
+            request_id: request_id.to_owned(),
+            observe: Some(observe),
+        },
+    ))
+}
+
+pub fn tunnel_exposure_open_request(
+    request_id: &str,
+    provider_id: &str,
+    target: paseo_protocol::TunnelTarget,
+    id: Option<&str>,
+) -> SessionInboundMessage {
+    SessionInboundMessage::TunnelExposureOpen(Box::new(
+        paseo_protocol::TunnelExposureOpenRequestPayload {
+            request_id: request_id.to_owned(),
+            provider_id: provider_id.to_owned(),
+            host: target.host,
+            port: target.port,
+            label: target.label,
+            slug: target.slug,
+            id: id.map(str::to_owned),
+        },
+    ))
+}
+
+pub fn tunnel_exposure_close_request(request_id: &str, exposure_id: &str) -> SessionInboundMessage {
+    SessionInboundMessage::TunnelExposureClose(Box::new(
+        paseo_protocol::TunnelExposureCloseRequestPayload {
+            request_id: request_id.to_owned(),
+            exposure_id: exposure_id.to_owned(),
+        },
+    ))
+}
+
+pub fn workspace_script_tunnel_open_request(
+    request_id: &str,
+    workspace_id: &str,
+    script_name: &str,
+    provider_id: &str,
+) -> SessionInboundMessage {
+    SessionInboundMessage::WorkspaceScriptTunnelOpen(Box::new(
+        paseo_protocol::WorkspaceScriptTunnelOpenRequestPayload {
+            request_id: request_id.to_owned(),
+            workspace_id: workspace_id.to_owned(),
+            script_name: script_name.to_owned(),
+            provider_id: provider_id.to_owned(),
+        },
+    ))
+}
+
+pub fn workspace_script_tunnel_close_request(
+    request_id: &str,
+    workspace_id: &str,
+    script_name: &str,
+) -> SessionInboundMessage {
+    SessionInboundMessage::WorkspaceScriptTunnelClose(Box::new(
+        paseo_protocol::WorkspaceScriptTunnelCloseRequestPayload {
+            request_id: request_id.to_owned(),
+            workspace_id: workspace_id.to_owned(),
+            script_name: script_name.to_owned(),
+        },
+    ))
+}
+
+pub fn network_tunnel_create_ticket_request(request_id: &str) -> SessionInboundMessage {
+    SessionInboundMessage::NetworkTunnelCreateTicket(Box::new(
+        paseo_protocol::NetworkTunnelCreateTicketRequestPayload {
+            request_id: request_id.to_owned(),
+        },
+    ))
+}
+
+pub fn daemon_tailscale_set_request(
+    request_id: &str,
+    enabled: bool,
+    confirmed: Option<bool>,
+) -> SessionInboundMessage {
+    SessionInboundMessage::DaemonTailscaleSet(Box::new(
+        paseo_protocol::DaemonTailscaleSetRequestPayload {
+            request_id: request_id.to_owned(),
+            enabled,
+            confirmed,
+        },
+    ))
+}
+
 pub fn daemon_config_reload_request(request_id: &str) -> SessionInboundMessage {
     SessionInboundMessage::DaemonConfigReload(Box::new(DaemonConfigReloadRequestPayload {
         request_id: request_id.to_owned(),
