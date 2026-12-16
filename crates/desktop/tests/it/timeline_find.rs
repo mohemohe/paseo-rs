@@ -139,7 +139,7 @@ async fn find_reveals_an_unloaded_projected_reply_then_navigates_back_to_the_tai
                 paseo_home: home.path().into(),
                 listen: "0".into(),
             },
-            offline_daemon::integrations(),
+            offline_daemon::integrations_for(home.path()),
         ),
     )
     .await

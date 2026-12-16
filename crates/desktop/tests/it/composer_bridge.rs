@@ -117,7 +117,7 @@ impl Fixture {
                 paseo_home: home.path().to_path_buf(),
                 listen: "0".to_owned(),
             },
-            offline_daemon::integrations(),
+            offline_daemon::integrations_for(home.path()),
         ))
         .await
         .expect("test daemon should start");

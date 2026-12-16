@@ -1,13 +1,26 @@
 use crate::offline_daemon;
 use std::{fs, time::Duration};
 
-use crate::workspace_rpc::{Client, start};
+use crate::workspace_rpc::Client;
 use futures_util::{SinkExt, StreamExt};
 use paseo_core::config::set_persisted_config_value;
 use paseo_daemon::{DaemonConfig, DaemonLaunchOptions, start_daemon_with_integrations_and_options};
 use serde_json::{Value, json};
 use tokio::time::timeout;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+// These tests assert the exact on-disk config, including its absence.
+async fn start(home: &std::path::Path) -> paseo_daemon::DaemonHandle {
+    paseo_daemon::start_daemon_with_integrations(
+        DaemonConfig {
+            paseo_home: home.into(),
+            listen: "0".into(),
+        },
+        offline_daemon::integrations(),
+    )
+    .await
+    .unwrap()
+}
 
 // Client::request checks the raw session message type and returns its JSON payload.
 async fn get(client: &mut Client) -> Value {

@@ -6,6 +6,10 @@ use tokio::time::timeout;
 const DAEMON_TIMEOUT: Duration = Duration::from_secs(8);
 
 pub async fn start_test_daemon(home: &TempDir) -> DaemonHandle {
+    start_with(home, offline_daemon::integrations_for(home.path())).await
+}
+
+pub async fn start_with(home: &TempDir, integrations: paseo_daemon::DaemonIntegrations) -> DaemonHandle {
     timeout(
         DAEMON_TIMEOUT,
         start_daemon_with_integrations(
@@ -13,7 +17,7 @@ pub async fn start_test_daemon(home: &TempDir) -> DaemonHandle {
                 paseo_home: home.path().to_path_buf(),
                 listen: "0".to_owned(),
             },
-            offline_daemon::integrations(),
+            integrations,
         ),
     )
     .await

@@ -34,3 +34,20 @@ pub fn integrations() -> DaemonIntegrations {
         ..DaemonIntegrations::default()
     }
 }
+
+/// Set the provider env before startup so history scans cannot fall back to the
+/// process environment or ~/.claude. Keep any fake command and script settings.
+#[allow(dead_code)] // Also included by desktop unit tests that only build bridge options.
+pub fn integrations_for(home: &std::path::Path) -> DaemonIntegrations {
+    let path = home.join("config.json");
+    let mut config: serde_json::Value = match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(error) => panic!("reading {}: {error}", path.display()),
+    };
+    config["agents"]["providers"]["claude"]["env"]["CLAUDE_CONFIG_DIR"] =
+        serde_json::json!(home.join("claude"));
+    std::fs::create_dir_all(home).unwrap();
+    std::fs::write(path, config.to_string()).unwrap();
+    integrations()
+}

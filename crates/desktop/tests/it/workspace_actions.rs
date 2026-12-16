@@ -114,7 +114,7 @@ async fn fixture(
         .to_string(),
     )
     .unwrap();
-    let mut integrations = offline_daemon::integrations();
+    let mut integrations = offline_daemon::integrations_for(home.path());
     if pr {
         use std::os::unix::fs::PermissionsExt;
         integrations.gh_program = home.path().join("gh");
@@ -561,7 +561,7 @@ async fn selected_checkout_projects_remote_availability() {
                 paseo_home: home.path().into(),
                 listen: "0".into(),
             },
-            offline_daemon::integrations(),
+            offline_daemon::integrations_for(home.path()),
         ),
     )
     .await

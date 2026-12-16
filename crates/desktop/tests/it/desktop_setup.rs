@@ -61,7 +61,7 @@ async fn desktop_setup_progress_and_script_lifecycle() {
             paseo_home: home.path().into(),
             listen: "0".into(),
         },
-        offline_daemon::integrations(),
+        offline_daemon::integrations_for(home.path()),
     )
     .await
     .unwrap();

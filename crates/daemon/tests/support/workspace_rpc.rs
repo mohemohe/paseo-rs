@@ -1,25 +1,10 @@
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{path::Path, time::Duration};
 
 use futures_util::{SinkExt, StreamExt};
-use paseo_daemon::integrations::OfflineCommitMessageGenerator;
-use paseo_daemon::{
-    ClaudeCredentials, ClaudeHttpResponse, ClaudeUsageBackend, DaemonConfig, DaemonHandle,
-    DaemonIntegrations, start_daemon_with_integrations,
-};
+use paseo_daemon::{DaemonConfig, DaemonHandle, DaemonIntegrations, start_daemon_with_integrations};
 use serde_json::{Value, json};
 use tokio::time::timeout;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
-
-struct Offline;
-
-impl ClaudeUsageBackend for Offline {
-    fn read_credentials(&self) -> Option<ClaudeCredentials> {
-        None
-    }
-    fn fetch(&self, _: &str, _: &str) -> Result<ClaudeHttpResponse, String> {
-        panic!("unexpected Claude usage request")
-    }
-}
 
 pub async fn start(home: &Path) -> DaemonHandle {
     let (config, integrations) = offline(home);
@@ -35,14 +20,9 @@ pub fn offline(home: &Path) -> (DaemonConfig, DaemonIntegrations) {
             listen: "0".into(),
         },
         DaemonIntegrations {
-            network_interfaces: std::sync::Arc::new(paseo_daemon::integrations::OfflineNetworkInterfaces::default()),
-            tunnels: Vec::new(),
             gh_program: home.join("nonexistent-gh"),
-            ssh_program: "/nonexistent/paseo-tests/ssh".into(),
-            glab_program: "/nonexistent/paseo-tests/glab".into(),
             git_poll_interval: Duration::from_secs(60),
-            commit_message_generator: Arc::new(OfflineCommitMessageGenerator),
-            claude_usage: Arc::new(Offline),
+            ..crate::offline_daemon::integrations_for(home)
         },
     )
 }

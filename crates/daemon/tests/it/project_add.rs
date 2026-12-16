@@ -1,46 +1,18 @@
-use std::{fs, path::Path, sync::Arc, time::Duration};
+use std::{fs, path::Path, time::Duration};
 
 use futures_util::{SinkExt, StreamExt};
-use paseo_daemon::integrations::OfflineCommitMessageGenerator;
-use paseo_daemon::{
-    ClaudeCredentials, ClaudeHttpResponse, ClaudeUsageBackend, DaemonConfig, DaemonHandle,
-    DaemonIntegrations, start_daemon_with_integrations,
-};
+use paseo_daemon::{DaemonHandle, start_daemon_with_integrations};
 use serde_json::{Value, json};
 
 use tokio::time::timeout;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 
-struct Offline;
-
-impl ClaudeUsageBackend for Offline {
-    fn read_credentials(&self) -> Option<ClaudeCredentials> {
-        None
-    }
-    fn fetch(&self, _: &str, _: &str) -> Result<ClaudeHttpResponse, String> {
-        panic!("unexpected Claude usage request")
-    }
-}
-
 async fn start(home: &Path) -> DaemonHandle {
-    start_daemon_with_integrations(
-        DaemonConfig {
-            paseo_home: home.into(),
-            listen: "0".into(),
-        },
-        DaemonIntegrations {
-            network_interfaces: std::sync::Arc::new(paseo_daemon::integrations::OfflineNetworkInterfaces::default()),
-            tunnels: Vec::new(),
-            gh_program: home.join("fake-gh"),
-            ssh_program: "/nonexistent/paseo-tests/ssh".into(),
-            glab_program: "/nonexistent/paseo-tests/glab".into(),
-            git_poll_interval: Duration::from_secs(60),
-            commit_message_generator: Arc::new(OfflineCommitMessageGenerator),
-            claude_usage: Arc::new(Offline),
-        },
-    )
-    .await
-    .unwrap()
+    let (config, mut integrations) = crate::workspace_rpc::offline(home);
+    integrations.gh_program = home.join("fake-gh");
+    start_daemon_with_integrations(config, integrations)
+        .await
+        .unwrap()
 }
 
 struct Client {
@@ -277,22 +249,10 @@ async fn directory_creation_validates_and_registers() {
     daemon.shutdown().await.unwrap();
 }
 
-fn configure_history(home: &Path) {
-    fs::write(
-        home.join("config.json"),
-        json!({"agents":{"providers":{"claude":{
-            "env":{"CLAUDE_CONFIG_DIR":home.join("claude")}
-        }}}})
-        .to_string(),
-    )
-    .unwrap();
-}
-
 #[tokio::test]
 async fn suggestions_include_external_history_and_merge_imported_sessions() {
     use paseo_core::agent_storage::{AgentPersistenceHandle, AgentStorage, StoredAgentRecord};
     let home = tempfile::tempdir().unwrap();
-    configure_history(home.path());
     let cwd = home.path().canonicalize().unwrap().join("external");
     fs::create_dir(&cwd).unwrap();
     let dir = paseo_agent::claude_project_dir(&home.path().join("claude"), &cwd);
@@ -368,7 +328,6 @@ async fn suggestions_include_external_history_and_merge_imported_sessions() {
 async fn suggestions_group_and_exclude_added_projects() {
     use paseo_core::agent_storage::{AgentStorage, StoredAgentRecord};
     let home = tempfile::tempdir().unwrap();
-    configure_history(home.path());
     let root = tempfile::tempdir().unwrap();
     let storage = AgentStorage::new(home.path().join("agents"));
     for (id, provider, time) in [
