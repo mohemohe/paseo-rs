@@ -248,7 +248,9 @@ impl WorkspaceView<'_> {
             }
             WorkspaceTab::WorkingDiff => super::diff::panel(state, t),
             WorkspaceTab::File { path } => file_tab::panel(state, path, t, kit, id),
-            WorkspaceTab::Browser { browser_id } => browser_tab(state, browser_id, t, kit, id),
+            WorkspaceTab::Browser { browser_id } => {
+                browser_tab(state, browser_id, t, kit, id, layer)
+            }
             WorkspaceTab::PluginPanel {
                 plugin_id,
                 panel_id,
@@ -322,7 +324,127 @@ fn divider(
         })
 }
 
-fn browser_tab(state: &State, browser_id: &str, t: &Theme, kit: &Kit, id: Option<u64>) -> El {
+fn browser_profile_picker(
+    state: &State,
+    browser_id: &str,
+    t: &Theme,
+    kit: &Kit,
+    id: Option<u64>,
+    layer: &mut Vec<El>,
+) -> El {
+    let browser = &state.browsers[browser_id];
+    let lang = state.settings.lang();
+    let title = tr(lang, "プロファイル");
+    let target = browser_id.to_owned();
+    let open = browser.profile_input.is_some();
+    let label = if browser.profile.len() > 12 {
+        format!("{}…", &browser.profile[..11])
+    } else {
+        browser.profile.clone()
+    };
+    let trigger = super::action_button(
+        pane_key(id, "browser-profile"),
+        label,
+        format!("{title} {}", browser.profile),
+        true,
+        t.surface2,
+        t.foreground,
+        move |state, _| {
+            if let Some(b) = state.browsers.get_mut(&target) {
+                b.profile_input = (!open).then(|| rune::TextEdit::new(""));
+            }
+        },
+    )
+    .expanded(open)
+    .hover_fill(t.surface3);
+    let close = browser_id.to_owned();
+    let mut panel = rune_kit::Popover::new(pane_key(id, "browser-profile-picker"))
+        .trigger(trigger)
+        .title(title)
+        .open(open)
+        .placement(Placement::BottomEnd)
+        .width(340.)
+        .on_close(move |state: &mut State| {
+            if let Some(b) = state.browsers.get_mut(&close) {
+                b.profile_input = None;
+            }
+        });
+    if let Some(input) = &browser.profile_input {
+        let edit = browser_id.to_owned();
+        let submit = edit.clone();
+        let hint = tr(lang, "新しいプロファイル");
+        let field = TextInput::new(input)
+            .label(hint)
+            .placeholder(hint)
+            .width(None)
+            .on_edit(move |state: &mut State| {
+                state
+                    .browsers
+                    .get_mut(&edit)
+                    .unwrap()
+                    .profile_input
+                    .get_or_insert_with(|| rune::TextEdit::new(""))
+            })
+            .on_submit(move |state: &mut State, tx| {
+                if let Some(slug) = state
+                    .browsers
+                    .get(&submit)
+                    .and_then(|b| b.profile_input.as_ref())
+                    .map(|input| input.text.clone())
+                    && crate::browser::normalize_profile(&slug) == slug
+                {
+                    state.set_browser_profile(&submit, &slug);
+                    tx.blur();
+                }
+            })
+            .build(kit)
+            .key(pane_key(id, "browser-profile-input"))
+            .w_full();
+        let mut profiles: std::collections::BTreeSet<_> = state
+            .browsers
+            .values()
+            .map(|b| b.profile.as_str())
+            .collect();
+        profiles.remove(crate::browser::DEFAULT_PROFILE);
+        let mut list = col()
+            .w_full()
+            .max_h(240.)
+            .scroll(rune::ScrollSpec::default());
+        for slug in std::iter::once(crate::browser::DEFAULT_PROFILE).chain(profiles) {
+            let target = browser_id.to_owned();
+            let value = slug.to_owned();
+            let selected = browser.profile == slug;
+            list.push_child(
+                el().key(pane_key(id, &format!("browser-profile-option-{slug}")))
+                    .role("button")
+                    .focusable(true)
+                    .label(value.clone())
+                    .w_full()
+                    .px(8.)
+                    .py(6.)
+                    .radius(6.)
+                    .hover_fill(t.surface2)
+                    .child(
+                        text(value.clone())
+                            .font(type_scale::sm())
+                            .color(if selected { t.accent } else { t.foreground }),
+                    )
+                    .on_press(move |state: &mut State| state.set_browser_profile(&target, &value)),
+            );
+        }
+        panel = panel.child(col().gap(6.).w_full().child(field).child(list));
+    }
+    panel.build(kit, layer)
+}
+
+fn browser_tab(
+    state: &State,
+    browser_id: &str,
+    t: &Theme,
+    kit: &Kit,
+    id: Option<u64>,
+    layer: &mut Vec<El>,
+) -> El {
     let lang = state.settings.lang();
     let Some(browser) = state.browsers.get(browser_id) else {
         return empty_state(
@@ -415,6 +537,7 @@ fn browser_tab(state: &State, browser_id: &str, t: &Theme, kit: &Kit, id: Option
                 .child(forward)
                 .child(reload)
                 .child(input)
+                .child(browser_profile_picker(state, browser_id, t, kit, id, layer))
                 .child(super::action_button(
                     pane_key(id, "browser-open"),
                     open,

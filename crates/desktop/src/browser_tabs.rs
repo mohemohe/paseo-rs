@@ -107,6 +107,7 @@ fn queue_event(
 #[derive(Default)]
 pub(crate) struct BrowserTabs {
     live: BTreeMap<String, Live>,
+    stores: BTreeMap<String, [u8; 16]>,
     fixed_sizes: BTreeMap<String, [f32; 2]>,
     failed: BTreeSet<String>,
     factory: Option<Box<dyn BrowserWebviewFactory>>,
@@ -141,14 +142,32 @@ impl BrowserTabs {
         }
     }
 
+    // Register restored stores before automation can ensure a background view.
+    pub fn set_profile(&mut self, id: &str, slug: &str) {
+        let store = crate::browser::profile_identifier(slug);
+        if self.stores.get(id).copied() == store {
+            return;
+        }
+        self.live.remove(id);
+        self.failed.remove(id);
+        if let Some(store) = store {
+            self.stores.insert(id.into(), store);
+        } else {
+            self.stores.remove(id);
+        }
+        // The next frame creates the replacement with current URL and geometry.
+    }
+
     pub fn remove(&mut self, id: &str) {
         self.live.remove(id);
+        self.stores.remove(id);
         self.fixed_sizes.remove(id);
         self.failed.remove(id);
     }
 
     pub fn clear(&mut self) {
         self.live.clear();
+        self.stores.clear();
         self.fixed_sizes.clear();
         self.failed.clear();
     }
@@ -177,7 +196,7 @@ impl BrowserTabs {
             initial_bounds,
             browser_id: id.into(),
             url: url.clone(),
-            data_store_identifier: None,
+            data_store_identifier: self.stores.get(id).copied(),
             init_script: init_script(),
         };
         let view = factory.create(spec, sink).inspect_err(|_| {
@@ -203,6 +222,7 @@ impl BrowserTabs {
     ) -> Vec<(String, String)> {
         let ids: BTreeSet<_> = tabs.iter().map(|t| t.browser_id.as_str()).collect();
         self.live.retain(|id, _| ids.contains(id.as_str()));
+        self.stores.retain(|id, _| ids.contains(id.as_str()));
         self.fixed_sizes.retain(|id, _| ids.contains(id.as_str()));
         self.failed.retain(|id| ids.contains(id.as_str()));
         let mut errors = Vec::new();
@@ -294,12 +314,18 @@ impl BrowserTabs {
             let pending = pending.clone();
             let handle = handle.clone();
             let id = id.to_owned();
+            // Replacements reuse the browser ID. Do not deliver queued events
+            // from a released view to its successor.
+            let lifetime = Arc::new(());
             Arc::new(move |event| {
                 if let Some(handle) = &handle {
                     queue_event(&pending, event, |event, slot| {
                         let id = id.clone();
+                        let source = Arc::downgrade(&lifetime);
                         handle.update(move |state, _| {
-                            state.apply_browser_event(&id, event);
+                            if source.upgrade().is_some() {
+                                state.apply_browser_event(&id, event);
+                            }
                             drop(slot);
                         });
                     });
@@ -461,6 +487,58 @@ mod tests {
         assert_eq!(slots.len(), 256);
         drop(slots);
         assert_eq!(pending.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn browser_profile_switch_replaces_only_target() -> Result<(), String> {
+        use crate::browser_automation::AutomationHost;
+        let mut state = State::default();
+        let fake = FakeWebviews::new();
+        state
+            .browser_tabs
+            .borrow_mut()
+            .set_factory(Some(fake.factory()));
+        let (id, _) = state.new_tab(None, Some(URL))?;
+        assert_eq!(state.browsers[&id].profile, "default");
+        assert!(
+            matches!(fake.take_calls().as_slice(), [(_, Create(spec))] if spec.data_store_identifier.is_none())
+        );
+        let current = "https://example.org/path";
+        let browser = state.browsers.get_mut(&id).unwrap();
+        browser.load_finished(current);
+        browser.address = rune::TextEdit::new("draft");
+        state.set_browser_profile(&id, "work");
+        let frame = TabView {
+            browser_id: id.clone(),
+            url: Some(state.browsers[&id].url.clone()),
+            rect: Some(RECT),
+        };
+        let mut tabs = state.browser_tabs.borrow_mut();
+        let sinks = tabs.sinks();
+        tabs.reconcile(&[frame], sinks);
+        let calls = fake.take_calls();
+        let [
+            (_, Drop),
+            (_, Create(spec)),
+            (_, SetBounds(RECT)),
+            (_, SetVisible(true)),
+        ] = calls.as_slice()
+        else {
+            panic!("unexpected profile switch calls: {calls:?}");
+        };
+        assert_eq!(spec.browser_id, id);
+        assert_eq!(spec.url.as_deref(), Some(current));
+        assert_eq!(
+            spec.data_store_identifier,
+            crate::browser::profile_identifier("work")
+        );
+        drop(tabs);
+        state.set_browser_profile(&id, "work");
+        state.set_browser_profile(&id, "bad slug");
+        assert!(fake.take_calls().is_empty());
+        state.set_browser_profile(&id, "default");
+        assert!(matches!(fake.take_calls().as_slice(), [(_, Drop)]));
+        Ok(())
     }
 
     #[test]
