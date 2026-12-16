@@ -87,13 +87,23 @@ pub(super) fn main_pane(
         view.content(None, true, layer)
     };
     if show_tabs && state.explorer_open {
+        let overlay = chrome.window_width < 600.0;
+        let content = if overlay { content.inert() } else { content };
         return pane.child(
             row()
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .child(col().grow(1.0).shrink().min_w(0.0).h_full().child(content))
-                .child(super::explorer::panel(state, t, kit, layer)),
+                .child(
+                    col()
+                        .key("workspace-content")
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .h_full()
+                        .child(content),
+                )
+                .child(super::explorer::panel(state, t, kit, layer, overlay)),
         );
     }
     pane.child(content)

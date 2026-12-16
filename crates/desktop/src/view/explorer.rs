@@ -12,7 +12,7 @@ use crate::{
 use rune::{Color, El, Key, ScrollSpec, col, el, icon, row, spacer, text};
 use rune_kit::{Dialog, Kit, MenuItem, TextInput, context_menu};
 
-pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
+pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overlay: bool) -> El {
     let lang = s.settings.lang();
     if let Some(pending) = &s.file_discard {
         Dialog::new("tab-confirm", tr(lang, "未保存の変更"))
@@ -259,13 +259,17 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El 
             body.push_child(text(tr(lang, "プラグインを利用できません")).color(t.foreground_muted));
         }
     }
-    row()
+    let panel = row()
         .key("explorer")
         .role("region")
         .label("Explorer")
-        .w(320.)
-        .h_full()
-        .child(el().w(1.).h_full().fill(t.border))
+        .h_full();
+    let panel = if overlay {
+        panel.absolute(0., 0.).w_full().fill(t.surface0)
+    } else {
+        panel.w(320.).child(el().key("explorer-divider").w(1.).h_full().fill(t.border))
+    };
+    panel
         .child(col().grow(1.).min_w(0.).h_full().child(tabs).child(body))
 }
 
