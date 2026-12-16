@@ -82,7 +82,16 @@ impl State {
             return;
         };
         match event {
-            WebviewEvent::Screenshot { .. } | WebviewEvent::Dialog(_) => {}
+            WebviewEvent::Screenshot { call_id, result } => {
+                let reply = self.browser_automation.on_screenshot(
+                    id,
+                    call_id,
+                    result,
+                    super::browser_host::now_ms(),
+                );
+                self.reply_browser(reply);
+            }
+            WebviewEvent::Dialog(_) => {}
             WebviewEvent::PageLoadStarted(_) => {
                 browser.load_started(super::browser_host::now_ms());
                 self.browser_load_started(id);

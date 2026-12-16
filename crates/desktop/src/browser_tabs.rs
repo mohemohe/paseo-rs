@@ -5,7 +5,8 @@
 use crate::{
     State,
     browser_webview::{
-        BrowserWebview, BrowserWebviewFactory, WebviewEvent, WebviewEventSink, WebviewSpec,
+        BrowserWebview, BrowserWebviewFactory, NativeCapabilities, WebviewEvent, WebviewEventSink,
+        WebviewSpec,
     },
     view::pane_key,
 };
@@ -31,24 +32,37 @@ pub(crate) struct TabView {
 struct Live {
     view: Box<dyn BrowserWebview>,
     bounds: Option<[f32; 4]>,
-    visible: bool,
+    // Keep the unclipped pane so a subsequent resize can grow without a new frame.
+    pane: Option<[f32; 4]>,
     url: Option<String>,
 }
 
+fn fixed_bounds(pane: Option<[f32; 4]>, [w, h]: [f32; 2]) -> [f32; 4] {
+    match pane {
+        Some([x, y, width, height]) => [x, y, w.min(width), h.min(height)],
+        None => [0., 0., w, h],
+    }
+}
+
 impl Live {
-    fn display(&mut self, rect: Option<[f32; 4]>) -> Result<(), String> {
-        if let Some(next) = rect
+    fn display(&mut self, pane: Option<[f32; 4]>, fixed: Option<[f32; 2]>) -> Result<(), String> {
+        if self.pane.is_some() && pane.is_none() {
+            self.view.set_visible(false)?;
+            self.pane = None;
+        }
+        let bounds = fixed.map(|size| fixed_bounds(pane, size)).or(pane);
+        if let Some(next) = bounds
             && self
                 .bounds
                 .is_none_or(|old| old.into_iter().zip(next).any(|(a, b)| (a - b).abs() > 0.5))
         {
             self.view.set_bounds(next)?;
-            self.bounds = rect;
+            self.bounds = bounds;
         }
-        if self.visible != rect.is_some() {
-            self.view.set_visible(rect.is_some())?;
-            self.visible = rect.is_some();
+        if self.pane.is_none() && pane.is_some() {
+            self.view.set_visible(true)?;
         }
+        self.pane = pane;
         Ok(())
     }
 }
@@ -93,6 +107,7 @@ fn queue_event(
 #[derive(Default)]
 pub(crate) struct BrowserTabs {
     live: BTreeMap<String, Live>,
+    fixed_sizes: BTreeMap<String, [f32; 2]>,
     failed: BTreeSet<String>,
     factory: Option<Box<dyn BrowserWebviewFactory>>,
     handle: Option<AppHandle<State>>,
@@ -101,7 +116,8 @@ pub(crate) struct BrowserTabs {
 
 impl BrowserTabs {
     pub fn set_factory(&mut self, factory: Option<Box<dyn BrowserWebviewFactory>>) {
-        self.clear();
+        self.live.clear();
+        self.failed.clear();
         self.factory = factory;
     }
 
@@ -109,19 +125,37 @@ impl BrowserTabs {
         self.factory.is_some()
     }
 
+    pub fn native_capabilities(&self) -> NativeCapabilities {
+        self.factory
+            .as_ref()
+            .map(|factory| factory.native_capabilities())
+            .unwrap_or_default()
+    }
+
+    pub fn resize(&mut self, id: &str, width: u32, height: u32) {
+        let size = [width as f32, height as f32];
+        self.fixed_sizes.insert(id.into(), size);
+        if let Some(live) = self.live.get_mut(id) {
+            // Reconcile retries any failed bounds change on the next frame.
+            let _ = live.display(live.pane, Some(size));
+        }
+    }
+
     pub fn remove(&mut self, id: &str) {
         self.live.remove(id);
+        self.fixed_sizes.remove(id);
         self.failed.remove(id);
     }
 
     pub fn clear(&mut self) {
         self.live.clear();
+        self.fixed_sizes.clear();
         self.failed.clear();
     }
 
     pub fn hide_all(&mut self) {
-        for live in self.live.values_mut() {
-            let _ = live.display(None);
+        for (id, live) in &mut self.live {
+            let _ = live.display(None, self.fixed_sizes.get(id).copied());
         }
     }
 
@@ -135,8 +169,12 @@ impl BrowserTabs {
             return Ok(());
         }
         let factory = self.factory.as_ref().ok_or("No browser backend")?;
+        let initial_bounds = self
+            .fixed_sizes
+            .get(id)
+            .map_or(HIDDEN_BOUNDS, |&size| fixed_bounds(None, size));
         let spec = WebviewSpec {
-            initial_bounds: HIDDEN_BOUNDS,
+            initial_bounds,
             browser_id: id.into(),
             url: url.clone(),
             data_store_identifier: None,
@@ -150,8 +188,8 @@ impl BrowserTabs {
             id.into(),
             Live {
                 view,
-                bounds: Some(HIDDEN_BOUNDS),
-                visible: false,
+                bounds: Some(initial_bounds),
+                pane: None,
                 url,
             },
         );
@@ -165,6 +203,7 @@ impl BrowserTabs {
     ) -> Vec<(String, String)> {
         let ids: BTreeSet<_> = tabs.iter().map(|t| t.browser_id.as_str()).collect();
         self.live.retain(|id, _| ids.contains(id.as_str()));
+        self.fixed_sizes.retain(|id, _| ids.contains(id.as_str()));
         self.failed.retain(|id| ids.contains(id.as_str()));
         let mut errors = Vec::new();
         if !self.has_backend() {
@@ -185,7 +224,7 @@ impl BrowserTabs {
                 if live.url != tab.url {
                     live.url.clone_from(&tab.url);
                 }
-                if let Err(error) = live.display(tab.rect) {
+                if let Err(error) = live.display(tab.rect, self.fixed_sizes.get(id).copied()) {
                     errors.push((id.clone(), error));
                 }
             }
@@ -205,7 +244,7 @@ impl BrowserTabs {
 
     pub fn commit_address(&mut self, id: &str, url: &str) -> Result<(), String> {
         self.navigate(id, url)?;
-        if self.live.get(id).is_some_and(|live| live.visible) {
+        if self.live.get(id).is_some_and(|live| live.pane.is_some()) {
             self.focus(id)?;
         }
         Ok(())
@@ -229,6 +268,14 @@ impl BrowserTabs {
     }
     pub fn evaluate(&self, id: &str, script: &str) -> Result<(), String> {
         self.view(id)?.evaluate(script)
+    }
+    pub fn take_screenshot(
+        &self,
+        id: &str,
+        call_id: &str,
+        rect: Option<[f64; 4]>,
+    ) -> Result<(), String> {
+        self.view(id)?.take_screenshot(call_id, rect)
     }
     pub fn back(&self, id: &str) -> Result<(), String> {
         self.evaluate(id, "history.back()")
@@ -427,7 +474,7 @@ mod tests {
         assert!(
             matches!(fake.take_calls().as_slice(), [(_, Create(spec))] if spec.initial_bounds == [0., 0., 1280., 800.])
         );
-        assert!(!tabs.live["a"].visible);
+        assert!(tabs.live["a"].pane.is_none());
         tabs.reconcile(&[tab(Some(RECT))], &sinks);
         assert_eq!(
             fake.take_calls(),
@@ -435,6 +482,43 @@ mod tests {
                 ("a".into(), SetBounds(RECT)),
                 ("a".into(), SetVisible(true))
             ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn browser_resize_tracks_tab_and_clips_only_while_visible() -> Result<(), String> {
+        let fake = FakeWebviews::new();
+        let mut tabs = BrowserTabs::default();
+        tabs.resize("a", 640, 480);
+        tabs.set_factory(Some(fake.factory()));
+        let sinks = tabs.sinks();
+        tabs.reconcile(&[tab(None)], &sinks);
+        assert!(fake.calls().is_empty());
+        tabs.ensure("a", None, sinks("a"))?;
+        assert!(
+            matches!(fake.take_calls().as_slice(), [(_, Create(spec))] if spec.initial_bounds == [0., 0., 640., 480.])
+        );
+
+        tabs.resize("a", 150, 400);
+        tabs.reconcile(&[tab(Some(RECT))], &sinks);
+        tabs.resize("a", 500, 100);
+        tabs.reconcile(&[tab(None)], &sinks);
+        assert_eq!(
+            fake.take_calls(),
+            [
+                ("a".into(), SetBounds([0., 0., 150., 400.])),
+                ("a".into(), SetBounds([1., 2., 150., 200.])),
+                ("a".into(), SetVisible(true)),
+                ("a".into(), SetBounds([1., 2., 300., 100.])),
+                ("a".into(), SetVisible(false)),
+                ("a".into(), SetBounds([0., 0., 500., 100.])),
+            ]
+        );
+        tabs.remove("a");
+        tabs.ensure("a", None, sinks("a"))?;
+        assert!(
+            matches!(fake.take_calls().as_slice(), [(_, Drop), (_, Create(spec))] if spec.initial_bounds == HIDDEN_BOUNDS)
         );
         Ok(())
     }

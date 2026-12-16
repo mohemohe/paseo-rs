@@ -1,5 +1,5 @@
 use super::{BridgeCommand, State, WorkspaceTab, WorkspaceTabSlot, close_workspace_tab};
-use crate::browser_automation::{AutomationHost, TabInfo};
+use crate::browser_automation::{AutomationHost, Capture, TabInfo};
 use paseo_protocol::browser::{
     BrowserAutomationCommandName, BrowserAutomationExecuteRequest as Request,
     BrowserAutomationExecuteResponsePayload as Response,
@@ -12,7 +12,7 @@ pub(super) fn now_ms() -> u64 {
 }
 
 impl State {
-    fn reply_browser(&self, responses: impl IntoIterator<Item = Response>) {
+    pub(super) fn reply_browser(&self, responses: impl IntoIterator<Item = Response>) {
         if let Some(commands) = &self.bridge_commands {
             for response in responses {
                 let _ = commands.send(BridgeCommand::BrowserAutomationResponse(response));
@@ -114,6 +114,30 @@ impl State {
 }
 
 impl AutomationHost for State {
+    fn capture(&self, id: &str, call_id: &str) -> Result<Option<Capture>, String> {
+        if !self.browser_tabs.borrow().native_capabilities().screenshot {
+            return Ok(None);
+        }
+        self.ensure_browser_view(id, true)?;
+        let tabs = self.browser_tabs.clone();
+        let id = id.to_owned();
+        let call_id = call_id.to_owned();
+        Ok(Some(Box::new(move |rect| {
+            tabs.borrow().take_screenshot(&id, &call_id, rect)
+        })))
+    }
+
+    fn resize(&mut self, id: &str, width: u32, height: u32) {
+        self.browser_tabs.borrow_mut().resize(id, width, height);
+    }
+
+    fn upload_root(&self, workspace_id: &str) -> Option<&str> {
+        self.workspaces
+            .iter()
+            .find(|w| self.row_actions.local && w.id == workspace_id && !w.path.trim().is_empty())
+            .map(|w| w.path.as_str())
+    }
+
     fn tabs(&self) -> Vec<TabInfo> {
         let mut tabs = Vec::new();
         // Layout keys are daemon workspace descriptor ids, shared by all panes.
@@ -550,6 +574,206 @@ mod tests {
             paseo_protocol::browser::BrowserAutomationErrorCode::BrowserTabClosed
         );
         assert!(fake.calls().contains(&(id, FakeCall::Drop)));
+        Ok(())
+    }
+
+    fn bridge(state: &mut State) -> impl Fn() -> Response + use<> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.bridge_commands = Some(tx);
+        move || {
+            let BridgeCommand::BrowserAutomationResponse(reply) = rx.try_recv().unwrap() else {
+                panic!("expected browser response")
+            };
+            reply
+        }
+    }
+
+    #[test]
+    fn browser_screenshot_waits_for_matching_native_completion() -> Result<(), String> {
+        use crate::browser_webview::{NativeCapabilities, ScreenshotImage};
+        let (mut state, fake) = with_views();
+        let (id, _) = state.new_tab(None, None)?;
+        let reply = bridge(&mut state);
+        fake.set_native_capabilities(NativeCapabilities {
+            screenshot: true,
+            ..Default::default()
+        });
+        for full in [false, true] {
+            fake.take_calls();
+            let mut req = request(Screenshot, &id, "shot");
+            req.command.args["fullPage"] = json!(full);
+            state.start_browser_automation(req);
+            let ipc = WebviewEvent::Ipc(
+                json!({"paseoAutomation":1,"callId":"shot","ok":true,
+                "result":{"scrollX":4.5,"scrollY":30,"width":480.2,"height":20000}})
+                .to_string(),
+            );
+            if full {
+                assert!(
+                    matches!(fake.take_calls().as_slice(), [(_,FakeCall::Evaluate(script))] if script.contains("scrollWidth"))
+                );
+                state.apply_browser_event(&id, ipc.clone());
+            }
+            state.apply_browser_event(&id, ipc);
+            assert_eq!(
+                fake.take_calls(),
+                [(
+                    id.clone(),
+                    FakeCall::TakeScreenshot(
+                        "shot".into(),
+                        full.then_some([-4.5, -30., 481., 16384.])
+                    )
+                )]
+            );
+            let shot = |call: &str| WebviewEvent::Screenshot {
+                call_id: call.into(),
+                result: Ok(ScreenshotImage {
+                    png: vec![255, 0],
+                    width: 800,
+                    height: 600,
+                }),
+            };
+            state.apply_browser_event(&id, shot("other"));
+            assert!(state.poll_browser_automation().is_some());
+            state.apply_browser_event(&id, shot("shot"));
+            assert_eq!(
+                reply().outcome.unwrap(),
+                json!({"command":"screenshot","browserId":id,"dataBase64":"/wA=","mimeType":"image/png","width":800,"height":600})
+            );
+            assert!(state.poll_browser_automation().is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn browser_screenshot_errors() -> Result<(), String> {
+        use crate::browser_webview::{NativeCapabilities, ScreenshotError};
+        use paseo_protocol::browser::BrowserAutomationErrorCode::*;
+        let (mut state, fake) = with_views();
+        let (id, _) = state.new_tab(None, None)?;
+        let reply = bridge(&mut state);
+        let req = || request(Screenshot, &id, "shot");
+        state.start_browser_automation(req());
+        assert_eq!(reply().outcome.unwrap_err().code, BrowserUnsupported);
+        fake.set_native_capabilities(NativeCapabilities {
+            screenshot: true,
+            ..Default::default()
+        });
+        fake.fail_next_native("cannot start");
+        state.start_browser_automation(req());
+        assert_eq!(reply().outcome.unwrap_err().message, "cannot start");
+        for (failure, code, message, retry) in [
+            (
+                ScreenshotError::NoFrame,
+                ScreenshotNoFrame,
+                "The tab has not painted yet. Retry the screenshot.",
+                true,
+            ),
+            (
+                ScreenshotError::Failed("failed".into()),
+                BrowserUnknownError,
+                "failed",
+                false,
+            ),
+        ] {
+            state.start_browser_automation(req());
+            state.apply_browser_event(
+                &id,
+                WebviewEvent::Screenshot {
+                    call_id: "shot".into(),
+                    result: Err(failure),
+                },
+            );
+            let err = reply().outcome.unwrap_err();
+            assert_eq!(
+                (err.code, err.message.as_str(), err.retryable),
+                (code, message, retry)
+            );
+        }
+        let mut full = req();
+        full.command.args["fullPage"] = json!(true);
+        state.start_browser_automation(full);
+        state.apply_browser_event(
+            &id,
+            WebviewEvent::Ipc(
+                json!({"paseoAutomation":1,"callId":"shot","ok":true,
+            "result":{"width":0,"height":1}})
+                .to_string(),
+            ),
+        );
+        assert_eq!(
+            reply().outcome.unwrap_err().message,
+            "browser_screenshot fullPage returned no data"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn browser_upload_uses_local_workspace_and_returns_host_paths() -> Result<(), String> {
+        let (mut state, fake) = with_views();
+        let (id, ws) = state.new_tab(None, None)?;
+        let reply = bridge(&mut state);
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::write(root.join("a.txt"), "abc").unwrap();
+        state
+            .workspaces
+            .iter_mut()
+            .find(|w| w.id == state.selected_workspace)
+            .unwrap()
+            .path = root.to_str().unwrap().into();
+        let mut req = request(Upload, &id, "upload");
+        req.workspace_id = ws;
+        req.command.args = json!({"browserId":id,"ref":"@e1","filePaths":["a.txt"]});
+        fake.take_calls();
+        state.row_actions.local = false;
+        state.start_browser_automation(req.clone());
+        assert_eq!(
+            reply().outcome.unwrap_err().message,
+            "browser_upload is only supported for local workspaces."
+        );
+        assert!(fake.calls().is_empty());
+        state.row_actions.local = true;
+        state.start_browser_automation(req);
+        assert!(
+            matches!(fake.take_calls().as_slice(), [(_,FakeCall::Evaluate(script))] if script.contains("YWJj") && !script.contains(root.to_str().unwrap()))
+        );
+        state.apply_browser_event(
+            &id,
+            WebviewEvent::Ipc(
+                json!({"paseoAutomation":1,"callId":"upload","ok":true,"result":{}}).to_string(),
+            ),
+        );
+        assert_eq!(
+            reply().outcome.unwrap(),
+            json!({"command":"upload","browserId":id,"ref":"@e1","filePaths":[root.join("a.txt")]})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn browser_resize_requires_workspace_and_replies_immediately() -> Result<(), String> {
+        let (mut state, fake) = with_views();
+        let (id, ws) = state.new_tab(None, None)?;
+        let reply = bridge(&mut state);
+        let mut req = request(Resize, &id, "size");
+        req.command.args = json!({"browserId":id,"width":500,"height":300});
+        state.start_browser_automation(req.clone());
+        assert_eq!(
+            reply().outcome.unwrap_err().code,
+            paseo_protocol::browser::BrowserAutomationErrorCode::BrowserDenied
+        );
+        fake.take_calls();
+        req.workspace_id = ws;
+        state.start_browser_automation(req);
+        assert_eq!(
+            reply().outcome.unwrap(),
+            json!({"command":"resize","browserId":id,"width":500,"height":300})
+        );
+        assert_eq!(
+            fake.take_calls(),
+            [(id, FakeCall::SetBounds([0., 0., 500., 300.]))]
+        );
         Ok(())
     }
 }

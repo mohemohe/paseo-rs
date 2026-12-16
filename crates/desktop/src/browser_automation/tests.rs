@@ -24,6 +24,15 @@ impl WaitEvaluator for Host {
 }
 
 impl AutomationHost for Host {
+    fn capture(&self, _: &str, _: &str) -> Result<Option<Capture>, String> {
+        Ok(None)
+    }
+    fn upload_root(&self, _: &str) -> Option<&str> {
+        None
+    }
+    fn resize(&mut self, _: &str, _: u32, _: u32) {
+        panic!("unexpected resize")
+    }
     fn tabs(&self) -> Vec<TabInfo> {
         vec![TabInfo {
             browser_id: "1".into(),
@@ -121,7 +130,8 @@ fn supported_and_rejected() {
         SUPPORTED_COMMANDS,
         &[
             ListTabs, NewTab, Snapshot, Click, Fill, Wait, Type, Keypress, Navigate, Back, Forward,
-            Reload, Select, Hover, Drag, Logs, Evaluate, Scroll, CloseTab
+            Reload, Screenshot, Upload, Select, Hover, Drag, Logs, Evaluate, Scroll, Resize,
+            CloseTab
         ]
     );
     let mut runner = AutomationRunner::default();
@@ -139,8 +149,16 @@ fn supported_and_rejected() {
             Code::BrowserUnknownError,
         ),
         (Screenshot, json!({}), Code::BrowserUnsupported),
-        (Upload, json!({}), Code::BrowserUnsupported),
-        (Resize, json!({}), Code::BrowserUnsupported),
+        (
+            Upload,
+            json!({"ref":"@e1","filePaths":["file"]}),
+            Code::BrowserUnsupported,
+        ),
+        (
+            Resize,
+            json!({"browserId":"missing","width":1,"height":1}),
+            Code::BrowserTabNotFound,
+        ),
     ] {
         let reply = runner.start(request(command, args), 0, &mut host).unwrap();
         assert_eq!(reply.outcome.unwrap_err().code, code);
@@ -683,6 +701,42 @@ const document = {{
   assert.equal(replies[0].error.code,"browser_timeout");
   assert.equal(window.__PASEO_BROWSER_AUTOMATION__.waits.size,0);
 }})();
+"#
+    ));
+}
+
+#[test]
+fn upload_page_script() {
+    let args = json!({"ref":"@e1","files":[
+        {"name":"a.png","type":"image/png","dataBase64":"AP8="},
+        {"name":"b","type":"","dataBase64":"QQ=="}
+    ]});
+    let script = scripts::build("upload", Upload, &args, test_deadline());
+    node(&format!(
+        "const run = () => {script};\n{}",
+        include_str!("upload.test.js")
+    ));
+}
+
+#[test]
+fn screenshot_measures_document_and_scroll_offset() {
+    let script = scripts::build(
+        "shot",
+        Screenshot,
+        &json!({"fullPage":true}),
+        test_deadline(),
+    );
+    node(&format!(
+        r#"
+const assert = require("node:assert/strict");
+let reply;
+const window = {{scrollX:1.5, scrollY:15, addEventListener() {{}},
+  ipc: {{postMessage(s) {{reply = JSON.parse(s);}}}}}};
+const document = {{
+  documentElement: {{scrollWidth:600, clientWidth:750, scrollHeight:500, clientHeight:450}},
+  body: {{scrollWidth:700, clientWidth:550, scrollHeight:2000, clientHeight:300}}
+}};
+{script}.then(() => assert.deepEqual(reply.result, {{width:750,height:2000,scrollX:1.5,scrollY:15}}));
 "#
     ));
 }

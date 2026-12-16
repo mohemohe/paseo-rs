@@ -7,8 +7,11 @@ mod args;
 mod scripts;
 #[cfg(test)]
 mod tests;
+mod upload;
 
+use crate::browser_webview::{ScreenshotError, ScreenshotImage};
 use Command::*;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use paseo_protocol::browser::{
     BrowserAutomationCommandName as Command, BrowserAutomationError as Error,
     BrowserAutomationErrorCode as Code, BrowserAutomationExecuteRequest as Request,
@@ -20,7 +23,7 @@ use std::collections::BTreeMap;
 /// Commands this host implements, advertised in browser.host.register.request.
 pub(crate) const SUPPORTED_COMMANDS: &[Command] = &[
     ListTabs, NewTab, Snapshot, Click, Fill, Wait, Type, Keypress, Navigate, Back, Forward, Reload,
-    Select, Hover, Drag, Logs, Evaluate, Scroll, CloseTab,
+    Screenshot, Upload, Select, Hover, Drag, Logs, Evaluate, Scroll, Resize, CloseTab,
 ];
 
 pub(crate) fn init_script() -> String {
@@ -54,7 +57,12 @@ impl WaitEvaluator for crate::state::State {
     }
 }
 
+pub(crate) type Capture = Box<dyn Fn(Option<[f64; 4]>) -> Result<(), String>>;
+
 pub(crate) trait AutomationHost: WaitEvaluator {
+    fn capture(&self, browser_id: &str, call_id: &str) -> Result<Option<Capture>, String>;
+    fn upload_root(&self, workspace_id: &str) -> Option<&str>;
+    fn resize(&mut self, browser_id: &str, width: u32, height: u32);
     fn tabs(&self) -> Vec<TabInfo>;
     fn evaluate(&mut self, browser_id: &str, script: &str) -> Result<(), String>;
     fn load_url(&mut self, browser_id: &str, url: &str) -> Result<(), String>;
@@ -76,12 +84,20 @@ struct PendingWait {
     evaluate: EvaluateWait,
 }
 
+enum Step {
+    Page,
+    Wait(PendingWait),
+    Measure(Capture),
+    Capturing,
+    Upload(Value),
+}
+
 struct Pending {
     browser_id: String,
     workspace_id: Option<String>,
     command: Command,
     deadline: u64,
-    wait: Option<PendingWait>,
+    step: Step,
 }
 
 impl Pending {
@@ -99,7 +115,7 @@ fn error(code: Code, message: impl Into<String>) -> Error {
     Error {
         code,
         message: message.into(),
-        retryable: code == Code::BrowserTimeout,
+        retryable: matches!(code, Code::BrowserTimeout | Code::ScreenshotNoFrame),
     }
 }
 
@@ -117,6 +133,27 @@ fn response(request_id: String, outcome: Result<Value, Error>) -> Response {
 
 fn timeout() -> Error {
     error(Code::BrowserTimeout, "Browser command timed out.")
+}
+
+fn full_page_rect(value: &Value) -> Result<[f64; 4], Error> {
+    let dimension = |name: &str| {
+        value[name]
+            .as_f64()
+            .filter(|n| *n > 0.)
+            .map(|n| n.ceil().min(16384.))
+            .ok_or_else(|| {
+                error(
+                    Code::BrowserUnsupported,
+                    "browser_screenshot fullPage returned no data",
+                )
+            })
+    };
+    Ok([
+        -value["scrollX"].as_f64().unwrap_or_default(),
+        -value["scrollY"].as_f64().unwrap_or_default(),
+        dimension("width")?,
+        dimension("height")?,
+    ])
 }
 
 impl AutomationRunner {
@@ -152,7 +189,16 @@ impl AutomationRunner {
             return Err(unknown("Duplicate browser requestId."));
         }
         args::validate(command, args).map_err(unknown)?;
-        let workspace = request.workspace_id.as_deref();
+        let mut workspace = request.workspace_id.as_deref();
+        if matches!(command, Resize | Upload) {
+            workspace = workspace.map(str::trim).filter(|id| !id.is_empty());
+        }
+        if command == Resize && workspace.is_none() {
+            return Err(error(
+                Code::BrowserDenied,
+                "Cannot resize a browser tab without a workspace context.",
+            ));
+        }
         if command == NewTab {
             let url = args["url"].as_str();
             let (id, created_workspace) = host.new_tab(workspace, url).map_err(unknown)?;
@@ -172,7 +218,11 @@ impl AutomationRunner {
         let missing = || {
             error(
                 Code::BrowserTabNotFound,
-                format!("Browser tab {id} not found."),
+                if command == Resize {
+                    format!("No browser tab found for ID: {id}")
+                } else {
+                    format!("Browser tab {id} not found.")
+                },
             )
         };
         let tab = tabs
@@ -190,7 +240,43 @@ impl AutomationRunner {
             .as_millis()
             + u128::from(duration);
         let call_id = &request.request_id;
+        let mut step = Step::Page;
         match command {
+            Resize => {
+                let width = args["width"].as_u64().unwrap_or_default() as u32;
+                let height = args["height"].as_u64().unwrap_or_default() as u32;
+                host.resize(id, width, height);
+                return Ok(Some(
+                    json!({"command":command,"browserId":id,"width":width,"height":height}),
+                ));
+            }
+            Screenshot => {
+                let capture = host.capture(id, call_id).map_err(unknown)?.ok_or_else(|| {
+                    error(
+                        Code::BrowserUnsupported,
+                        "browser_screenshot requires native capture",
+                    )
+                })?;
+                if args["fullPage"] == true {
+                    step = Step::Measure(capture);
+                    host.evaluate(id, &scripts::build(call_id, command, args, epoch_deadline))
+                } else {
+                    step = Step::Capturing;
+                    capture(None)
+                }
+            }
+            Upload => {
+                let (page_args, result) = upload::prepare(
+                    workspace.and_then(|ws| host.upload_root(ws)),
+                    request.cwd.as_deref(),
+                    args,
+                )?;
+                step = Step::Upload(result);
+                host.evaluate(
+                    id,
+                    &scripts::build(call_id, command, &page_args, epoch_deadline),
+                )
+            }
             CloseTab => {
                 if !host.close_tab(id) {
                     return Err(missing());
@@ -229,6 +315,11 @@ impl AutomationRunner {
         }
         // Allow the page timeout reply to reach the host after polling stops.
         let grace = if command == Wait {
+            step = Step::Wait(PendingWait {
+                args: args.clone(),
+                epoch_deadline,
+                evaluate: host.wait_evaluator(id.to_owned()),
+            });
             WAIT_REPLY_GRACE_MS
         } else {
             0
@@ -240,11 +331,7 @@ impl AutomationRunner {
                 workspace_id: tab.workspace_id,
                 command,
                 deadline: now_ms.saturating_add(duration + grace),
-                wait: (command == Wait).then(|| PendingWait {
-                    args: args.clone(),
-                    epoch_deadline,
-                    evaluate: host.wait_evaluator(id.to_owned()),
-                }),
+                step,
             },
         );
         Ok(None)
@@ -260,11 +347,17 @@ impl AutomationRunner {
             return None;
         }
         let id = wire["callId"].as_str()?.to_owned();
-        let pending = self.pending.get(&id)?;
+        let pending = self.pending.get_mut(&id)?;
+        if matches!(pending.step, Step::Capturing) {
+            return None;
+        }
         if pending.browser_id != browser_id || matches!(pending.command, Navigate | Reload) {
             return None;
         }
         if wire["ok"].as_bool()? {
+            if let Step::Upload(result) = &pending.step {
+                wire["result"] = result.clone();
+            }
             let result = wire["result"].as_object_mut()?;
             result.insert("command".into(), json!(pending.command));
             result.insert("browserId".into(), json!(browser_id));
@@ -281,9 +374,49 @@ impl AutomationRunner {
             reply = response(id.clone(), Err(timeout()));
         } else if let Err(e) = &mut reply.outcome {
             e.retryable = e.code == Code::BrowserTimeout;
+        } else if let (Step::Measure(capture), Ok(metrics)) = (&pending.step, &reply.outcome) {
+            match full_page_rect(metrics).and_then(|rect| capture(Some(rect)).map_err(unknown)) {
+                Ok(()) => {
+                    pending.step = Step::Capturing;
+                    return None;
+                }
+                Err(err) => reply.outcome = Err(err),
+            }
         }
         self.pending.remove(&id);
         Some(reply)
+    }
+
+    pub(crate) fn on_screenshot(
+        &mut self,
+        browser_id: &str,
+        id: String,
+        result: Result<ScreenshotImage, ScreenshotError>,
+        now_ms: u64,
+    ) -> Option<Response> {
+        let pending = self.pending.get(&id)?;
+        if pending.browser_id != browser_id || !matches!(pending.step, Step::Capturing) {
+            return None;
+        }
+        let outcome = if now_ms >= pending.deadline {
+            Err(timeout())
+        } else {
+            match result {
+                Ok(image) if !image.png.is_empty() && image.width > 0 && image.height > 0 => {
+                    Ok(json!({
+                        "command":Screenshot, "browserId":browser_id, "mimeType":"image/png",
+                        "dataBase64":STANDARD.encode(image.png), "width":image.width,"height":image.height
+                    }))
+                }
+                Err(ScreenshotError::Failed(message)) => Err(unknown(message)),
+                Err(ScreenshotError::NoFrame) | Ok(_) => Err(error(
+                    Code::ScreenshotNoFrame,
+                    "The tab has not painted yet. Retry the screenshot.",
+                )),
+            }
+        };
+        self.pending.remove(&id);
+        Some(response(id, outcome))
     }
 
     pub(crate) fn on_page_load_started(&mut self, browser_id: &str, now_ms: u64) -> Vec<Response> {
@@ -309,7 +442,7 @@ impl AutomationRunner {
             if p.browser_id != browser_id {
                 return None;
             }
-            if let Some(wait) = &p.wait {
+            if let Step::Wait(wait) = &p.step {
                 let remaining = p
                     .deadline
                     .saturating_sub(now_ms.saturating_add(WAIT_REPLY_GRACE_MS));

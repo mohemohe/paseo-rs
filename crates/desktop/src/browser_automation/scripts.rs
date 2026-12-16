@@ -113,6 +113,17 @@ pub(super) fn build_with_history(
         }
         _ => {
             let expression = match command {
+                Screenshot => {
+                    r#"(() => {
+                    const root = document.documentElement, body = document.body;
+                    return {
+                      scrollX: window.scrollX, scrollY: window.scrollY,
+                      width: Math.max(root.scrollWidth, root.clientWidth, body?.scrollWidth ?? 0, body?.clientWidth ?? 0),
+                      height: Math.max(root.scrollHeight, root.clientHeight, body?.scrollHeight ?? 0, body?.clientHeight ?? 0)
+                    };
+                })()"#
+                }
+                Upload => concat!(include_str!("upload.js"), "(args, resolve, fail)"),
                 Wait => WAIT,
                 Logs => LOGS,
                 Evaluate => EVALUATE,
