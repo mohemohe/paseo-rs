@@ -9,7 +9,7 @@ use paseo_protocol::{
     FileExplorerRequest, FileExplorerResponsePayload, FileVersion, FileVersionKind,
 };
 
-use super::upload::base64_encode;
+use super::upload::{MAX_UPLOADED_IMAGE_BYTES, base64_encode};
 use crate::router::{OutboundSender, iso8601_utc_from_unix_ms};
 use paseo_protocol::{
     FileBeginMetadata, FileTransferEncoding, encode_file_begin, encode_file_chunk, encode_file_end,
@@ -64,7 +64,10 @@ pub(crate) async fn handle(
     } else {
         let cwd = response.cwd.clone();
         let path = response.path.clone();
-        let limit = inline_read_limit(request.max_bytes);
+        let limit = request
+            .max_bytes
+            .unwrap_or(u64::MAX)
+            .min(MAX_UPLOADED_IMAGE_BYTES);
         match tokio::task::spawn_blocking(move || read_file(&home, &cwd, &path, limit)).await {
             Ok(Ok(file)) => {
                 response.path.clone_from(&file.path);
@@ -324,10 +327,6 @@ pub(crate) fn file_version(cwd: &str, path: &str) -> FileVersion {
     }
 }
 
-fn inline_read_limit(max_bytes: Option<u64>) -> u64 {
-    max_bytes.filter(|&limit| limit != 0).unwrap_or(u64::MAX)
-}
-
 fn read_file(home: &Path, cwd: &str, path: &str, limit: u64) -> io::Result<FileExplorerFile> {
     let ws = Workspace::new(home, cwd)?;
     let requested = ws.requested(path)?;
@@ -338,7 +337,7 @@ fn read_file(home: &Path, cwd: &str, path: &str, limit: u64) -> io::Result<FileE
         return Err(io::Error::other(TOO_LARGE));
     }
     let mut bytes = Vec::new();
-    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    file.take(limit + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limit {
         return Err(io::Error::other(TOO_LARGE));
     }
@@ -510,17 +509,4 @@ fn stream_file(
         return Err(io::Error::other(CHANGED));
     }
     send(encode_file_end(id))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::inline_read_limit;
-
-    #[test]
-    fn inline_reads_follow_the_requested_limit() {
-        let requested = 51 * 1024 * 1024;
-        assert_eq!(inline_read_limit(Some(requested)), requested);
-        assert_eq!(inline_read_limit(None), u64::MAX);
-        assert_eq!(inline_read_limit(Some(0)), u64::MAX);
-    }
 }
