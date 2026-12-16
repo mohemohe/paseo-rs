@@ -67,6 +67,15 @@ async fn start_busy(controller: &PluginRuntimeController) -> u32 {
             for (let i = 0; i < 100000 && Date.now() < end; i++) {}
         }
         export default function contribute(server) {
+            server.addHook("worktree.create.after", ({busy}, {signal}) => {
+                if (busy) {
+                    const end = Date.now() + 15000;
+                    while (Date.now() < end) slice(end);
+                }
+                return new Promise(resolve => {
+                    signal.onabort = () => { console.log(signal.reason.name); resolve(); };
+                });
+            });
             server.handle(increment, value => {
                 if (value < 0) {
                     console.log("busy");
@@ -201,6 +210,46 @@ async fn idle_crashes_exhaust_three_restarts() {
             .count(),
         3
     );
+    controller.stop_all().await;
+}
+
+#[tokio::test]
+async fn lifecycle_timeout_only_restarts_a_blocked_host() {
+    let controller = controller();
+    let pid = start_busy(&controller).await;
+    for busy in [false, true] {
+        let worker = process(&controller);
+        let result = tokio::task::spawn_blocking(move || {
+            worker.invoke_worktree(
+                ID,
+                WorktreeCall::Hook("worktree.create.after"),
+                json!({"busy": busy}),
+                Duration::from_millis(200),
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            result.unwrap_err(),
+            "Plugin RPC timed out: local-example.hook"
+        );
+        if busy {
+            restarted(&controller, pid).await;
+        } else {
+            wait_until(|| {
+                controller
+                    .logs(ID)
+                    .iter()
+                    .any(|e| e.message == "AbortError")
+            })
+            .await;
+            assert_eq!(
+                increment(&controller, 1).await.unwrap(),
+                PluginOutput::Json(Some(json!(2)))
+            );
+            assert_eq!(process(&controller).pid(), Some(pid));
+        }
+    }
     controller.stop_all().await;
 }
 

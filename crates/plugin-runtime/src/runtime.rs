@@ -89,6 +89,7 @@ pub struct PluginShutdownReport {
 type InvocationReply = Box<dyn FnOnce(Result<PluginOutput, PluginError>) + Send>;
 
 struct PendingRpc {
+    lifecycle: Option<u64>,
     method: String,
     promise: JsPromise,
     respond: InvocationReply,
@@ -106,8 +107,9 @@ enum ControlMessage {
         request_id: u64,
         result: Result<Value, String>,
     },
+    CancelLifecycle(u64),
     Invoke {
-        lifecycle: bool,
+        lifecycle: Option<u64>,
         method: String,
         input: Option<Value>,
         respond: InvocationReply,
@@ -289,7 +291,7 @@ impl PluginRuntime {
         input: Option<Value>,
     ) -> Result<PluginOutput, PluginError> {
         self.request(|respond| ControlMessage::Invoke {
-            lifecycle: false,
+            lifecycle: None,
             method: method.to_owned(),
             input,
             respond: Box::new(move |result| {
@@ -334,7 +336,7 @@ impl PluginRuntime {
         respond: impl FnOnce(Result<PluginOutput, PluginError>) + Send + 'static,
     ) -> Result<(), PluginError> {
         self.enqueue(ControlMessage::Invoke {
-            lifecycle: false,
+            lifecycle: None,
             method,
             input,
             respond: Box::new(respond),
@@ -584,6 +586,14 @@ fn worker_main(
                     .remove(&request_id);
                 worker.finish_daemon_request(pending, result);
             }
+            ControlMessage::CancelLifecycle(id) => {
+                pending.retain(|rpc| rpc.lifecycle != Some(id));
+                worker.abort_lifecycle(id, false);
+                let sink = worker.state.0.borrow().lifecycle_sink.clone();
+                if let Some(sink) = sink {
+                    sink(&PluginHostEvent::LifecycleCanceled { request_id: id });
+                }
+            }
             ControlMessage::Invoke {
                 lifecycle,
                 method,
@@ -591,6 +601,7 @@ fn worker_main(
                 respond,
             } => match worker.start_rpc(&method, input, lifecycle) {
                 Ok(HandlerReturn::Promise(promise)) => pending.push(PendingRpc {
+                    lifecycle,
                     method,
                     promise,
                     respond,
@@ -623,6 +634,9 @@ fn worker_main(
             }
             ControlMessage::Shutdown { respond } => {
                 for rpc in pending.drain(..) {
+                    if let Some(id) = rpc.lifecycle {
+                        worker.abort_lifecycle(id, true);
+                    }
                     (rpc.respond)(Err(PluginError::transport("plugin runtime is stopping")));
                 }
                 worker.timers.borrow_mut().clear();
@@ -847,9 +861,9 @@ impl PluginWorker {
         &mut self,
         method: &str,
         input: Option<Value>,
-        lifecycle: bool,
+        lifecycle: Option<u64>,
     ) -> Result<HandlerReturn, PluginError> {
-        let (handler, input_js) = if lifecycle {
+        let (handler, input_js) = if lifecycle.is_some() {
             let payload = JsValue::from_json(&input.unwrap_or_default(), &mut self.context)
                 .map_err(|e| rpc_handler_error(method, e.to_string()))?;
             (self.lifecycle_dispatch.clone(), payload)
@@ -862,11 +876,18 @@ impl PluginWorker {
             input_js,
             handler_context.into(),
             JsString::from(method).into(),
+            lifecycle.map_or_else(JsValue::undefined, |id| {
+                JsString::from(id.to_string()).into()
+            }),
         ];
         let result = handler
             .call(
                 &JsValue::undefined(),
-                if lifecycle { &args } else { &args[..2] },
+                if lifecycle.is_some() {
+                    &args
+                } else {
+                    &args[..2]
+                },
                 &mut self.context,
             )
             .map_err(|error| {

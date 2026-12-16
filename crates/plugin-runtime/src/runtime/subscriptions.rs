@@ -30,7 +30,12 @@ pub(super) struct Subscriptions {
 impl Subscriptions {
     pub(super) fn new(context: &mut Context) -> Result<Self, PluginError> {
         let start = context
-            .eval(Source::from_bytes(include_str!("subscriptions.js")))
+            .eval(Source::from_bytes(concat!(
+                include_str!("subscriptions.js"),
+                "(",
+                include_str!("abort.js"),
+                ")"
+            )))
             .map_err(|error| {
                 PluginError::invalid_bundle(format!("subscription setup failed: {error}"))
             })?

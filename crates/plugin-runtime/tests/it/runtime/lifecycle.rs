@@ -13,6 +13,7 @@ export default server => {
     signal.throwIfAborted();
     if (!paseo.agents || signal.aborted) throw Error("context");
     if (request.fail) throw Error("before failed");
+    if (request.wait) return new Promise(resolve => { signal.onabort = () => resolve(); });
     if (request.hang) return new Promise(() => {});
     if (request.path) return {...request, path: request.path + "1"};
   });
@@ -28,7 +29,9 @@ export default server => {
       signal.throwIfAborted();
       if (request.claim) return {type:"created", path};
     },
-    remove() { unregister(); return {type:"removed"}; },
+    remove(input, {signal}) {
+      if (input.wait) return new Promise(resolve => { signal.onabort = () => resolve({type:"removed"}); });
+      unregister(); return {type:"removed"}; },
     restore({path}) { return {type:"restored", path}; }
   });
   return () => {};
@@ -138,6 +141,28 @@ fn lifecycle_jsonl() {
         panic!()
     };
     assert_eq!(lifecycle.hooks, [BEFORE, AFTER]);
+    for command in [
+        PluginHostCommand::Hook {
+            request_id: 8,
+            name: BEFORE.into(),
+            payload: json!({"wait":true}),
+        },
+        PluginHostCommand::HookCancel { request_id: 8 },
+        PluginHostCommand::WorktreeRemove {
+            request_id: 9,
+            payload: json!({"wait":true}),
+        },
+        PluginHostCommand::WorktreeCancel { request_id: 9 },
+    ] {
+        write_host_command(&mut stdin, &command);
+    }
+    for request_id in [8, 9] {
+        assert_eq!(
+            read_host_event(&mut stdout),
+            PluginHostEvent::LifecycleCanceled { request_id }
+        );
+    }
+    // Neither canceled promise may produce a result before the next reply.
     write_host_command(
         &mut stdin,
         &PluginHostCommand::Hook {
@@ -195,4 +220,74 @@ fn lifecycle_jsonl() {
     );
     write_host_command(&mut stdin, &PluginHostCommand::Shutdown { request_id: 3 });
     assert!(child.wait().unwrap().success());
+}
+
+const CANCEL_SOURCE: &str = r#"
+export default server => {
+  const seen = [];
+  let completed;
+  async function wait(_, {signal}) {
+    const event = await new Promise(resolve => signal.addEventListener("abort", resolve));
+    seen.push([event.target === signal, signal.aborted, signal.reason.name, signal.reason.message]);
+  }
+  server.addHook("worktree.create.after", wait);
+  server.addHook("worktree.create.after", () => seen.push("unexpected"));
+  server.registerWorktreeManager({
+    create(_, {signal}) { completed = signal; },
+    remove: wait,
+    restore() { return [completed.aborted, seen]; }
+  });
+  return () => {
+    if (seen.some(row => row[3] === "Plugin is stopping")) throw Error("shutdown observed");
+  };
+};
+"#;
+
+#[test]
+fn lifecycle_timeout_aborts_only_pending_handlers() {
+    let runtime = PluginRuntime::start_bundle(manual_bundle(CANCEL_SOURCE)).unwrap();
+    let short = Duration::from_millis(40);
+    runtime
+        .invoke_worktree_manager(Method::Create, json!({}), WAIT)
+        .unwrap();
+    for result in [
+        runtime.invoke_hook(AFTER, json!({}), short),
+        runtime.invoke_worktree_manager(Method::Remove, json!({}), short),
+    ] {
+        assert!(result.unwrap_err().to_string().contains("timed out"));
+    }
+    assert_eq!(
+        runtime
+            .invoke_worktree_manager(Method::Restore, json!({}), WAIT)
+            .unwrap(),
+        Some(json!([
+            false,
+            [
+                [true, true, "AbortError", "This operation was aborted"],
+                [true, true, "Error", "Worktree request canceled"]
+            ]
+        ]))
+    );
+}
+
+#[test]
+fn lifecycle_shutdown_aborts_manager_before_cleanup() {
+    use paseo_plugin_runtime::LifecycleTarget;
+    let runtime = PluginRuntime::start_bundle(manual_bundle(CANCEL_SOURCE)).unwrap();
+    runtime
+        .enqueue_lifecycle(
+            7,
+            LifecycleTarget::Manager(Method::Remove),
+            json!({}),
+            |_| {},
+        )
+        .unwrap();
+    let report = runtime.shutdown().unwrap();
+    assert!(
+        report
+            .cleanup_error
+            .unwrap()
+            .to_string()
+            .contains("shutdown observed")
+    );
 }

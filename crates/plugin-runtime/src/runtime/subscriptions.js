@@ -1,24 +1,8 @@
 // Each subscription gets a private abort signal and cleanup. Promise jobs
 // run on the same Boa thread as handler invocation and release.
-((handler, input, context, emit, closed) => {
-  let aborted = false;
-  let reason;
+(controller => (handler, input, context, emit, closed) => {
+  const { signal, abort } = controller();
   let cleanup;
-  const listeners = new Set();
-  const signal = {
-    get aborted() { return aborted; },
-    get reason() { return reason; },
-    throwIfAborted() {
-      if (aborted) throw reason;
-    },
-    onabort: null,
-    addEventListener(type, callback) {
-      if (type === "abort" && !aborted && callback) listeners.add(callback);
-    },
-    removeEventListener(type, callback) {
-      if (type === "abort") listeners.delete(callback);
-    },
-  };
 
   async function runCleanup(fn) {
     try {
@@ -29,24 +13,8 @@
   }
 
   function release(abortReason) {
-    if (aborted) return;
-    reason = abortReason;
-    if (reason === undefined) {
-      reason = new Error("This operation was aborted");
-      reason.name = "AbortError";
-    }
-    aborted = true;
-    const event = { type: "abort", target: signal, currentTarget: signal };
-    if (signal.onabort) listeners.add(signal.onabort);
-    for (const listener of listeners) {
-      try {
-        if (typeof listener === "function") listener.call(signal, event);
-        else listener.handleEvent(event);
-      } catch (error) {
-        console.error("Plugin subscription abort failed", String(error));
-      }
-    }
-    listeners.clear();
+    if (signal.aborted) return;
+    abort(abortReason);
     if (cleanup) void runCleanup(cleanup);
     cleanup = undefined;
   }
@@ -55,7 +23,7 @@
   context.push = async (event) => {
     // Let synchronous setup finish first. A throw aborts all early pushes.
     await undefined;
-    if (!aborted) emit(event);
+    if (!signal.aborted) emit(event);
   };
   try {
     const result = handler(input, context);
@@ -65,15 +33,15 @@
       Promise.resolve(result).then(
         (fn) => {
           if (typeof fn === "function") {
-            if (aborted) void runCleanup(fn);
+            if (signal.aborted) void runCleanup(fn);
             else cleanup = fn;
-          } else if (!aborted) {
+          } else if (!signal.aborted) {
             release();
             closed();
           }
         },
         (error) => {
-          if (!aborted) {
+          if (!signal.aborted) {
             release();
             closed(error);
           }

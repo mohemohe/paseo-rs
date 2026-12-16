@@ -1,5 +1,5 @@
 // Installed before plugin evaluation. Only the worker retains the dispatcher.
-((server, changed, unsupported) => {
+(controller => (server, changed, unsupported) => {
   const hooks = new Map();
   let manager;
   const { parse, stringify } = JSON;
@@ -39,12 +39,26 @@
       publish();
     };
   };
-  return async (input, context, name) => {
-    // The runtime currently has no per-invocation cancellation.
-    context.signal = {
-      aborted: false, reason: undefined, onabort: null,
-      throwIfAborted() {}, addEventListener() {}, removeEventListener() {}
-    };
+  const pending = new Map();
+  return async (input, context, name, id) => {
+    if (name === undefined) {
+      pending.get(id)?.(input);
+      pending.delete(id);
+      return;
+    }
+    const { signal, abort } = controller();
+    context.signal = signal;
+    const hook = name === before || name === after;
+    pending.set(id, stopping => abort(hook ? undefined :
+      new Error(stopping ? "Plugin is stopping" : "Worktree request canceled")));
+    try {
+      return await invoke(input, context, name, signal);
+    } finally {
+      pending.delete(id);
+    }
+  };
+
+  async function invoke(input, context, name, signal) {
     switch (name) {
       case "worktree.create": return manager?.create(input, context);
       case "worktree.remove": return manager?.remove?.(input, context);
@@ -53,6 +67,7 @@
     if (name !== before && name !== after) return unsupported();
     let replacement;
     for (const handler of hooks.get(name) ?? []) {
+      signal.throwIfAborted();
       if (name === before) {
         const result = await handler({ request: clone(input) }, context);
         if (result === undefined) continue;
@@ -76,5 +91,5 @@
       }
     }
     return replacement;
-  };
+  }
 })
