@@ -70,6 +70,7 @@ mod project_manage;
 mod provider_installation;
 mod provider_snapshot;
 mod provider_work;
+mod request_survives_disconnect;
 mod restart;
 mod schedule_runs;
 mod schedules;

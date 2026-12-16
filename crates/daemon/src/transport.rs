@@ -85,7 +85,6 @@ const AGENT_CONFIG_APPLY_FEATURE: &str = "agentConfigApply";
 const PROVIDER_OPTION_CONTROLS_FEATURE: &str = "providerOptionControls";
 const UPLOADED_IMAGE_ATTACHMENTS_FEATURE: &str = "uploadedImageAttachments";
 const SHUTDOWN_SOCKET_CLOSE_GRACE: Duration = Duration::from_secs(1);
-const REQUEST_TASK_SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
 static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
 const WS_CLOSE_HELLO_TIMEOUT: u16 = 4001;
 const WS_CLOSE_INVALID_HELLO: u16 = 4002;
@@ -1796,11 +1795,9 @@ async fn finish_connection(
     let close_queued = outbound.close_was_queued();
     let _ = disconnect_tx.send_replace(true);
 
-    request_tasks.abort_all();
-    let _ = time::timeout(REQUEST_TASK_SHUTDOWN_GRACE, async {
-        while request_tasks.join_next().await.is_some() {}
-    })
-    .await;
+    // Like upstream detach(source), retire this socket's replies and signal
+    // cooperative waits, but let admitted requests finish their side effects.
+    request_tasks.detach_all();
 
     ctx.release_browser_hosts().await;
     drop(ctx);

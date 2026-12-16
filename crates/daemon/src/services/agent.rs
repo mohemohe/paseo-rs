@@ -1180,6 +1180,7 @@ impl AgentService {
             delivery,
             None,
             current_queue_stop_generation(self.inner.clone(), id).await,
+            None,
         )
         .await
     }
@@ -1309,11 +1310,8 @@ impl AgentService {
         &self,
         task: impl std::future::Future<Output = Result<T, String>> + Send + 'static,
     ) -> Result<T, String> {
-        // The agent (and a worktree with its workspace) is created, or rolled back, by a daemon
-        // task, as upstream's creation service finishes a creation regardless of the socket: a
-        // requester that disconnects aborts only its wait for the outcome, never the creation
-        // half-way, which would strand a worktree workspace without its agent or a started
-        // prompt without its agent record.
+        // The daemon finishes or rolls back creation even if the requester
+        // disconnects, so a worktree cannot be stranded without its agent.
         // The task is the daemon's, not the connection's: teardown waits for it (see
         // [`Self::finish_creations`]), so it never persists an agent or starts its prompt once
         // another daemon may own the home.
@@ -2405,9 +2403,8 @@ impl AgentService {
             .subscribers
             .insert(subscription_id.clone(), subscriber);
 
-        // Watch for disconnect before the first await below: connection shutdown aborts this
-        // request, and a subscriber inserted without its watcher would stay in the fan-out
-        // table after the socket closed.
+        // Watch before awaiting displaced releases so disconnect removes this
+        // subscriber even while registration is still finishing.
         let inner = self.inner.clone();
         let disconnect_subscription_id = subscription_id.clone();
         let disconnect_watch = ctx.disconnect_watch();
@@ -2579,6 +2576,7 @@ async fn send_direct_message(
         DirectDelivery::Client(behavior),
         request.session_mode.clone(),
         queue_stop_generation,
+        Some(ctx),
     )
     .await?;
     Ok(None)
@@ -2966,6 +2964,9 @@ async fn send_agent_message_response(
     agent_id: &str,
     result: Result<Option<QueuedSendReceipt>, SendAgentError>,
 ) {
+    if *ctx.disconnect_watch().borrow() {
+        return;
+    }
     let (queued, error, error_code) = match result {
         Ok(queued) => (queued, None, None),
         Err(SendAgentError::Rejected(error)) => (None, Some(error), None),
@@ -3180,6 +3181,7 @@ async fn send_direct_prompt(
     delivery: DirectDelivery,
     session_mode: Option<String>,
     queue_stop_generation: u64,
+    requester: Option<&SessionContext>,
 ) -> Result<(), String> {
     let (respond, response) = oneshot::channel();
     if commands
@@ -3196,9 +3198,15 @@ async fn send_direct_prompt(
     {
         return Err("Agent session is no longer running".to_owned());
     }
-    response
-        .await
-        .unwrap_or_else(|_| Err(agent_session_stopped_message()))
+    // The actor now owns the prompt. Only the client's start wait is cancellable.
+    let result = match requester {
+        Some(ctx) => ctx
+            .until_disconnect(response)
+            .await
+            .ok_or("Requester disconnected")?,
+        None => response.await,
+    };
+    result.unwrap_or_else(|_| Err(agent_session_stopped_message()))
 }
 
 fn agent_session_stopped_message() -> String {
@@ -3277,9 +3285,8 @@ async fn send_direct_with_receipt(
         }
         DirectMessageClaimAdmission::Claimed => {}
     }
-    // Everything after the claim runs on a daemon task that always finishes it: the request
-    // task can be aborted (its connection closed) at any await, and a claim left behind would
-    // make every retry of the message wait forever.
+    // The daemon task must finish the claim even if the sender abandons its
+    // wait on disconnect. A stranded claim would block every retry.
     let dispatch_inner = inner;
     let dispatch_agent_id = agent_id.to_owned();
     let request = request.clone();
@@ -3319,8 +3326,9 @@ async fn send_direct_with_receipt(
         .await;
         dispatch_result.and(receipt_result.map_err(SendAgentError::Rejected))
     });
-    dispatch
+    ctx.until_disconnect(dispatch)
         .await
+        .ok_or_else(|| "Requester disconnected".to_owned())?
         .map_err(|error| format!("agent message dispatch task failed: {error}"))?
         .map(|()| DirectSendAdmission::Delivered)
 }
@@ -9104,7 +9112,7 @@ mod tests {
     /// admitted into its queue but not dispatched yet (as a retried send leaves it while the
     /// agent loads after a daemon restart). Each time a wait finds the agent unsettled, the
     /// returned receiver gets a signal.
-    async fn agent_with_an_undispatched_queued_message(
+    pub(super) async fn agent_with_an_undispatched_queued_message(
         inner: &Arc<AgentServiceInner>,
         message_id: &str,
     ) -> (FakeSession, mpsc::UnboundedReceiver<()>) {
