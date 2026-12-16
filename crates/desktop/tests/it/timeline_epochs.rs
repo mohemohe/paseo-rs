@@ -121,6 +121,8 @@ impl Connection {
 
 #[derive(Default)]
 struct Script {
+    offline: bool,
+    project_lists: Option<std::sync::mpsc::Sender<Value>>,
     /// Replaces the epoch and entries of every `fetch_agent_timeline_response`.
     timeline: Option<(String, Value)>,
     /// Holds the next (rewritten) timeline response instead of forwarding it.
@@ -232,8 +234,8 @@ impl HostTimeline {
     }
 }
 
-struct Relay {
-    address: String,
+pub(super) struct Relay {
+    pub(super) address: String,
     script: Arc<(Mutex<Script>, Condvar)>,
     connections: Arc<Mutex<Vec<Arc<Connection>>>>,
     /// Hello frames and `server_info` frames the relay made legacy.
@@ -295,7 +297,7 @@ impl Relay {
     /// Starts the relay on an ephemeral loopback port. A `legacy` relay hides the
     /// owned-subscriptions capability from the daemon and the feature from the bridge, so both
     /// sides speak the legacy protocol.
-    fn start(daemon: String, legacy: bool) -> Self {
+    pub(super) fn start(daemon: String, legacy: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind relay");
         let address = listener.local_addr().expect("relay address").to_string();
         let script = Arc::new((Mutex::new(Script::default()), Condvar::new()));
@@ -310,6 +312,9 @@ impl Relay {
         std::thread::spawn(move || {
             for client in listener.incoming() {
                 let Ok(client) = client else { return };
+                if script.0.lock().expect("relay script").offline {
+                    continue;
+                }
                 let Ok(upstream) = TcpStream::connect(&daemon) else {
                     continue;
                 };
@@ -347,6 +352,20 @@ impl Relay {
             }
         });
         relay
+    }
+
+    pub(super) fn set_offline(&self, offline: bool) {
+        self.edit(|script| script.offline = offline);
+        if offline {
+            self.sever();
+        }
+    }
+
+    /// Isolate the project list from the duplicate empty projects on workspace bootstrap.
+    pub(super) fn observe_project_lists(&self) -> std::sync::mpsc::Receiver<Value> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.edit(|script| script.project_lists = Some(tx));
+        rx
     }
 
     fn edit(&self, change: impl FnOnce(&mut Script)) {
@@ -458,7 +477,7 @@ fn relay_client_to_daemon(
             {
                 connection.events.store(true, Ordering::SeqCst);
             }
-            record_timeline_request(&text, script);
+            record_directory_or_timeline_request(&text, script);
             if legacy && replace_bytes(&mut text, OWNED_CAPABILITY, OWNED_CAPABILITY_HIDDEN) {
                 legacy_patches.fetch_add(1, Ordering::SeqCst);
                 for (index, byte) in text.iter().enumerate() {
@@ -472,11 +491,16 @@ fn relay_client_to_daemon(
 }
 
 /// Remembers the direction, cursor and limit of a `fetch_agent_timeline_request`.
-fn record_timeline_request(text: &[u8], script: &(Mutex<Script>, Condvar)) {
+fn record_directory_or_timeline_request(text: &[u8], script: &(Mutex<Script>, Condvar)) {
     let Ok(value) = serde_json::from_slice::<Value>(text) else {
         return;
     };
     let message = &value["message"];
+    if message["type"] == "project.list.request"
+        && let Some(tx) = &script.0.lock().expect("relay script").project_lists
+    {
+        let _ = tx.send(message.clone());
+    }
     if message["type"] != "fetch_agent_timeline_request" {
         return;
     }
@@ -525,6 +549,16 @@ fn relay_daemon_to_client(
         }
         let (lock, held) = script;
         let mut script = lock.lock().expect("relay script");
+        if let Some(tx) = &script.project_lists {
+            if text.contains("\"project.list.response\"") {
+                let value: Value = serde_json::from_str(&text).unwrap();
+                let _ = tx.send(value["message"].clone());
+            } else if text.contains("\"fetch_workspaces_response\"") {
+                let mut value: Value = serde_json::from_str(&text).unwrap();
+                value["message"]["payload"]["emptyProjects"] = json!([]);
+                text = value.to_string();
+            }
+        }
         if script
             .drop_containing
             .as_deref()

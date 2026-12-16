@@ -85,6 +85,7 @@ pub(crate) fn queue_reply_for_test(
 mod add_project;
 pub use add_project::{AddProjectAction, AddProjectResult, supports_project_add};
 mod navigation;
+mod project_sync;
 mod setup;
 pub use setup::{SetupCommand, SetupUpdate};
 mod tracks;
@@ -1755,18 +1756,20 @@ struct DirectoryState {
     setup_reply: Option<ProjectReply<SetupUpdate>>,
     headers: Option<(ProjectReply<ProjectHeaders>, ProjectHeaders)>,
     /// Projects the host listed (`project.list`, `emptyProjects`, a removal's `emptyProject`).
-    projects: BTreeMap<String, WorkspaceProjectDescriptor>,
+    projects: project_sync::Replica,
     /// The host's `serverId`, which seeds upstream's project view keys.
     server_id: String,
     /// The `project.list.request` sent on this connection, when the host serves it.
     project_list_request: Option<String>,
+    pending_projects: Vec<ProjectUpdatePayload>,
+    project_baseline_needed: bool,
     /// The project list last handed to the UI.
     shown_projects: Option<Vec<ProjectInfo>>,
 }
 
 impl DirectoryState {
     fn remove_project(&mut self, id: &str) -> bool {
-        self.projects.remove(id);
+        self.projects.rows.remove(id);
         let before = self.workspaces.len();
         self.workspaces
             .retain(|_, workspace| workspace.project_id != id);
@@ -1793,11 +1796,13 @@ impl DirectoryState {
             next_local_timeline_seq: 1,
             reads_in_flight: HashMap::new(),
             shown: ShownTimelines::default(),
-            projects: BTreeMap::new(),
+            projects: Default::default(),
             setup_reply: None,
             headers: None,
             server_id: String::new(),
             project_list_request: None,
+            pending_projects: Vec::new(),
+            project_baseline_needed: false,
             shown_projects: None,
         }
     }
@@ -3109,6 +3114,7 @@ struct ReconnectState {
     host_tasks: JoinSet<()>,
     shown_timelines: ShownTimelines,
     labels: BTreeMap<String, LabelReplica>,
+    projects: BTreeMap<String, project_sync::Replica>,
 }
 
 #[derive(Default)]
@@ -4098,10 +4104,13 @@ async fn run_connected(
             replica,
         ));
     }
+    let cached = cache.projects.remove(&directory.server_id);
     let project_list = events_client.supports_project_list().then(|| {
-        let request_id = new_request_id();
-        directory.project_list_request = Some(request_id.clone());
-        paseo_client::project_list_request(&request_id, None)
+        let sync = events_client.supports_directory_sync();
+        if sync {
+            directory.projects = cached.unwrap_or_default();
+        }
+        directory.request_projects(sync)
     });
     // The footer's usage is read on connect and every five minutes (upstream `useUsageHostReports`).
     let mut usage_due = usage_supported.then(|| time::Instant::now() + USAGE_POLL_INTERVAL);
@@ -4125,6 +4134,7 @@ async fn run_connected(
             }
             control_task.abort();
             composer_task.abort();
+            directory.save_projects(&mut cache.projects);
             if let Some(labels) = sidebar.labels {
                 cache.labels.insert(directory.server_id, labels.replica);
             }
@@ -4297,7 +4307,7 @@ async fn run_connected(
                         }
                         if sidebar.finish_add_project(&message, |project| {
                             // Apply the response even if the project.update push has not arrived yet.
-                            directory.projects.insert(project.project_id.clone(), project.clone());
+                            directory.projects.rows.insert(project.project_id.clone(), project.clone());
                             emit_projects(&mut directory, events, waker);
                         }) {
                             waker();
@@ -4347,6 +4357,12 @@ async fn run_connected(
                         if !process_session_message(&mut directory, &live, message, events, waker) {
                             break 'connected LoopExit::Shutdown;
                         }
+                        if directory.project_baseline_needed {
+                            let request = directory.request_projects(true);
+                            if let Err(error) = events_client.send(request).await {
+                                break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                            }
+                        }
                         if directory.ready()
                             && let Some(agent_id) = desired_agent.clone()
                             && live.timeline_ready_for(&agent_id)
@@ -4378,6 +4394,17 @@ async fn run_connected(
                         if let paseo_client::ClientError::Rpc { request_id, .. }
                             | paseo_client::ClientError::InvalidResponse { request_id, .. } = &error
                         {
+                            if directory.project_list_request.as_ref() == Some(request_id) {
+                                directory.project_list_request = None;
+                                directory.projects.cursor = None;
+                                for update in std::mem::take(&mut directory.pending_projects) {
+                                    directory.apply_project_update(update);
+                                }
+                                emit_projects(&mut directory, events, waker);
+                                if directory.ready() {
+                                    emit_directory(&mut directory, events, waker);
+                                }
+                            }
                             queue.reject(request_id);
                         }
                         sidebar_rejection(&mut sidebar, error)
@@ -5552,6 +5579,7 @@ async fn run_connected(
         search.reply.send(Err("ホストとの接続が切れました".into()));
         waker();
     }
+    directory.save_projects(&mut cache.projects);
     if let Some(labels) = sidebar.labels {
         if let Some(release) = labels.release() {
             // Lost transports implicitly release. On a clean exit explicitly relinquish
@@ -8125,6 +8153,7 @@ fn process_session_message(
             for project in payload.empty_projects {
                 directory
                     .projects
+                    .rows
                     .insert(project.project_id.clone(), project);
             }
             if !emit_projects(directory, events, waker) {
@@ -8138,12 +8167,9 @@ fn process_session_message(
                 return true;
             }
             directory.project_list_request = None;
-            for project in payload.projects {
-                directory
-                    .projects
-                    .insert(project.project_id.clone(), project);
-            }
+            let changed = directory.merge_projects(payload);
             emit_projects(directory, events, waker)
+                && (!changed || !directory.ready() || emit_directory(directory, events, waker))
         }
         SessionOutboundMessage::WorkspaceUpdate { payload } => {
             match *payload {
@@ -8182,10 +8208,11 @@ fn process_session_message(
                     if let Some(project) = empty_project {
                         directory
                             .projects
+                            .rows
                             .insert(project.project_id.clone(), *project);
                     }
                     if let Some(project_id) = removed_project_id {
-                        directory.projects.remove(&project_id);
+                        directory.projects.rows.remove(&project_id);
                     }
                 }
             }
@@ -8232,52 +8259,23 @@ fn process_session_message(
                 )
         }
         SessionOutboundMessage::ProjectUpdate { payload } => {
-            // Upstream `applyProjectDeltaToBatch`: an upsert renames the project and its
-            // workspaces' project fields; a removal drops the project and its workspaces.
-            let workspaces_changed = match *payload {
+            let subscription = match &*payload {
                 ProjectUpdatePayload::Upsert {
-                    subscription_id,
-                    project,
-                    ..
-                } => {
-                    if !live.routes_event(subscription_id.as_ref()) {
-                        return true;
-                    }
-                    let mut changed = false;
-                    for workspace in directory.workspaces.values_mut() {
-                        if workspace.project_id != project.project_id {
-                            continue;
-                        }
-                        workspace
-                            .project_display_name
-                            .clone_from(&project.project_display_name);
-                        workspace
-                            .project_custom_name
-                            .clone_from(&project.project_custom_name);
-                        workspace
-                            .project_custom_icon_revision
-                            .clone_from(&project.project_custom_icon_revision);
-                        workspace
-                            .project_root_path
-                            .clone_from(&project.project_root_path);
-                        workspace.project_kind = project.project_kind;
-                        changed = true;
-                    }
-                    directory
-                        .projects
-                        .insert(project.project_id.clone(), *project);
-                    changed
+                    subscription_id, ..
                 }
-                ProjectUpdatePayload::Remove {
-                    subscription_id,
-                    project_id,
-                    ..
-                } => {
-                    if !live.routes_event(subscription_id.as_ref()) {
-                        return true;
-                    }
-                    directory.remove_project(&project_id)
-                }
+                | ProjectUpdatePayload::Remove {
+                    subscription_id, ..
+                } => subscription_id,
+            };
+            if !live.routes_event(subscription.as_ref()) {
+                return true;
+            }
+            if directory.project_list_request.is_some() {
+                directory.pending_projects.push(*payload);
+                return true;
+            }
+            let Some(workspaces_changed) = directory.apply_project_update(*payload) else {
+                return true;
             };
             if !emit_projects(directory, events, waker) {
                 return false;
@@ -8663,6 +8661,7 @@ fn publish_headers(directory: &mut DirectoryState, waker: &BridgeWaker) {
     if let Some((reply, headers)) = &mut directory.headers {
         headers.revisions = directory
             .projects
+            .rows
             .values()
             .map(|p| {
                 (
@@ -8698,7 +8697,7 @@ fn emit_projects(
     publish_headers(directory, waker);
     let projects = project_infos(
         &directory.server_id,
-        directory.projects.values(),
+        directory.projects.rows.values(),
         // Background-only projects are derived locally when their rows are shown.
         directory
             .workspaces
@@ -11450,7 +11449,7 @@ mod sidebar_projection_tests {
             &events,
             &waker
         ));
-        assert!(directory.projects.contains_key("proj_old"));
+        assert!(directory.projects.rows.contains_key("proj_old"));
 
         let removal = protocol_fixture("project_update_remove.json");
         assert!(process_session_message(
