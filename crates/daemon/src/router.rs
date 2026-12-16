@@ -2878,12 +2878,14 @@ fn request_handler(
             .await;
         }
         SessionInboundMessage::FileExplorer(request) => {
-            let payload =
-                crate::services::file_explorer::handle(services.paseo_home.clone(), *request).await;
-            ctx.send_session(SessionOutboundMessage::FileExplorerResponse {
-                payload: Box::new(payload),
-            })
-            .await;
+            if let Some(payload) = crate::services::file_explorer::handle(
+                services.paseo_home.clone(), *request, ctx.outbound(),
+            ).await {
+                ctx.send_session(SessionOutboundMessage::FileExplorerResponse {
+                    payload: Box::new(payload),
+                })
+                .await;
+            }
         }
         SessionInboundMessage::ListProviderSubagents {
             request_id,

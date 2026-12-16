@@ -5,6 +5,8 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::time::Duration;
 
+mod file_bytes;
+pub use file_bytes::FileBytes;
 mod transport;
 use crate::transport::DaemonWebSocket;
 use futures_util::stream::{SplitSink, SplitStream};
@@ -865,7 +867,14 @@ impl DaemonClient {
     }
 }
 
+enum BinaryMode {
+    None,
+    Plugin,
+    File(Option<u64>),
+}
+
 enum Reply {
+    File(FileBytes),
     Session(SessionOutboundMessage),
     Binary(Vec<u8>),
 }
@@ -874,6 +883,7 @@ impl Reply {
     fn session(self) -> Result<SessionOutboundMessage, ClientError> {
         match self {
             Self::Session(message) => Ok(message),
+            Self::File(_) => Err(ClientError::protocol("unexpected file response")),
             Self::Binary(_) => Err(ClientError::protocol(
                 "binary plugin response requires invoke_plugin_rpc_output",
             )),
@@ -1561,7 +1571,7 @@ impl DaemonClient {
         let deadline = response_timeout(&message, self.request_timeout);
         self.send(message).await?;
         let result = self
-            .read_response_within(&request_id, deadline, on_progress, false)
+            .read_response_within(&request_id, deadline, on_progress, BinaryMode::None)
             .await;
         let SessionOutboundMessage::DaemonUpdateResponse { payload } =
             self.note_transport(result)?.session()?
@@ -2115,7 +2125,12 @@ impl DaemonClient {
         )))
         .await?;
         let result = self
-            .read_response_within(&request_id, Some(self.request_timeout), None, true)
+            .read_response_within(
+                &request_id,
+                Some(self.request_timeout),
+                None,
+                BinaryMode::Plugin,
+            )
             .await;
         match self.note_transport(result)? {
             Reply::Binary(bytes) => Ok(PluginRpcOutput::Binary(bytes)),
@@ -2788,10 +2803,14 @@ impl DaemonClient {
         request_id: &str,
         deadline: Option<Duration>,
     ) -> Result<SessionOutboundMessage, ClientError> {
-        let plugin = matches!(message, SessionInboundMessage::PluginRpcInvoke(_));
+        let mode = if matches!(message, SessionInboundMessage::PluginRpcInvoke(_)) {
+            BinaryMode::Plugin
+        } else {
+            BinaryMode::None
+        };
         self.send(message).await?;
         let result = self
-            .read_response_within(request_id, deadline, None, plugin)
+            .read_response_within(request_id, deadline, None, mode)
             .await;
         self.note_transport(result)?.session()
     }
@@ -2813,7 +2832,7 @@ impl DaemonClient {
         deadline: Option<Duration>,
     ) -> Result<SessionOutboundMessage, ClientError> {
         let result = self
-            .read_response_within(request_id, deadline, None, false)
+            .read_response_within(request_id, deadline, None, BinaryMode::None)
             .await;
         self.note_transport(result)?.session()
     }
@@ -2823,8 +2842,9 @@ impl DaemonClient {
         request_id: &str,
         deadline: Option<Duration>,
         mut on_progress: Option<&mut (dyn FnMut(DaemonUpdatePhase) + Send)>,
-        plugin: bool,
+        mode: BinaryMode,
     ) -> Result<Reply, ClientError> {
+        let mut transfer = None;
         let response = async {
             loop {
                 let frame = self.read_logical().await?;
@@ -2865,8 +2885,27 @@ impl DaemonClient {
                         return Err(ClientError::closed(detail));
                     }
                     Message::Binary(bytes) => {
+                        if let BinaryMode::File(limit) = mode
+                            && bytes.first().is_some_and(|&op| {
+                                paseo_protocol::FileTransferOpcode::from_byte(op).is_some()
+                            })
+                        {
+                            let frame = paseo_protocol::decode_file_transfer_frame(&bytes)
+                                .ok_or_else(|| {
+                                    ClientError::protocol("invalid file transfer frame")
+                                })?;
+                            if frame.request_id() == request_id
+                                && let Some(file) = FileBytes::receive(&mut transfer, frame, limit)?
+                            {
+                                return Ok(Reply::File(file));
+                            }
+                            continue;
+                        }
                         if let Some(output) = self
-                            .route_binary(&bytes, plugin.then_some(request_id))
+                            .route_binary(
+                                &bytes,
+                                matches!(mode, BinaryMode::Plugin).then_some(request_id),
+                            )
                             .await?
                         {
                             return Ok(Reply::Binary(output));
@@ -4642,6 +4681,111 @@ mod tests {
         );
         client.close().await;
         assert_eq!(server.await.unwrap().len(), 9);
+    }
+
+    #[tokio::test]
+    async fn read_file_bytes_routes_stream_and_keeps_events() {
+        let (mut client, mut socket) = framed_pair(false).await;
+        let serve = async {
+            let request = socket.next().await.unwrap().unwrap().into_text().unwrap();
+            let request: Value = serde_json::from_str(&request).unwrap();
+            let (_, id) = request_message(&request);
+            assert_eq!(request["message"]["acceptBinary"], true);
+            assert_eq!(request["message"]["maxBytes"], 3);
+            let metadata = FileBeginMetadata {
+                mime: "application/octet-stream".into(),
+                size: 3,
+                encoding: FileTransferEncoding::Binary,
+                modified_at: "now".into(),
+                revision: Some("rev".into()),
+                file_name: Some("x".into()),
+            };
+            for frame in [
+                Message::binary(encode_file_begin(id, &metadata).unwrap()),
+                Message::binary(encode_file_chunk(id, &[0, 255]).unwrap()),
+                Message::text(ACTIVITY_LOG_FRAME.trim()),
+                Message::binary(encode_file_end("unrelated").unwrap()),
+                Message::binary(encode_file_chunk(id, &[7]).unwrap()),
+                Message::binary(encode_file_end(id).unwrap()),
+            ] {
+                socket.send(frame).await.unwrap();
+            }
+        };
+        let (result, ()) = tokio::join!(client.read_file_bytes("/w", "x", Some(3)), serve);
+        let file = result.unwrap();
+        assert_eq!(file.bytes, [0, 255, 7]);
+        assert_eq!(file.file_name.as_deref(), Some("x"));
+        assert_eq!(file.revision.as_deref(), Some("rev"));
+        assert!(matches!(
+            next_event(&mut client).await,
+            SessionOutboundMessage::ActivityLog { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn read_file_bytes_inline_and_errors() {
+        use serde_json::json;
+        let (mut client, mut socket) = framed_pair(false).await;
+        for path in ["text", "image", "missing"] {
+            let serve = async {
+                let request = socket.next().await.unwrap().unwrap().into_text().unwrap();
+                let request: Value = serde_json::from_str(&request).unwrap();
+                let (_, id) = request_message(&request);
+                let file = match path {
+                    "text" => {
+                        json!({"path":path,"kind":"text","encoding":"utf-8","content":"雪","size":3,"modifiedAt":"now"})
+                    }
+                    "image" => {
+                        json!({"path":path,"kind":"image","encoding":"base64","content":"AP8=","size":2,"modifiedAt":"now"})
+                    }
+                    _ => Value::Null,
+                };
+                socket.send(Message::text(session_frame(json!({
+                    "type":"file_explorer_response","payload":{"requestId":id,"cwd":"/w","path":path,
+                    "mode":"file","file":file,"directory":null,"error":(path=="missing").then_some("missing")}
+                })))).await.unwrap();
+            };
+            let (result, ()) = tokio::join!(client.read_file_bytes("/w", path, None), serve);
+            match path {
+                "text" => assert_eq!(result.unwrap().bytes, "雪".as_bytes()),
+                "image" => assert_eq!(result.unwrap().bytes, [0, 255]),
+                _ => assert!(
+                    matches!(result, Err(ClientError::Protocol {message}) if message=="missing")
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn read_file_bytes_rejects_invalid_sequences() {
+        use paseo_protocol::FileTransferFrame;
+        let begin = FileTransferFrame::Begin {
+            request_id: "x".into(),
+            metadata: FileBeginMetadata {
+                mime: "text/plain".into(),
+                size: 1,
+                encoding: FileTransferEncoding::Utf8,
+                modified_at: "now".into(),
+                revision: None,
+                file_name: None,
+            },
+        };
+        let end = FileTransferFrame::End {
+            request_id: "x".into(),
+        };
+        let chunk = FileTransferFrame::Chunk {
+            request_id: "x".into(),
+            payload: vec![1, 2],
+        };
+        let mut active = None;
+        for frame in [end.clone(), chunk.clone()] {
+            assert!(FileBytes::receive(&mut active, frame, None).is_err());
+        }
+        assert!(FileBytes::receive(&mut active, begin.clone(), Some(0)).is_err());
+        FileBytes::receive(&mut active, begin.clone(), None).unwrap();
+        for frame in [begin, chunk, end] {
+            assert!(FileBytes::receive(&mut active, frame, None).is_err());
+        }
     }
 
     #[tokio::test]

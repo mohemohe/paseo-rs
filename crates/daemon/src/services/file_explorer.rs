@@ -1,6 +1,6 @@
 //! Explorer subset of upstream WorkspaceFilesSession.
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Seek};
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -10,7 +10,10 @@ use paseo_protocol::{
 };
 
 use super::upload::{MAX_UPLOADED_IMAGE_BYTES, base64_encode};
-use crate::router::iso8601_utc_from_unix_ms;
+use crate::router::{OutboundSender, iso8601_utc_from_unix_ms};
+use paseo_protocol::{
+    FileBeginMetadata, FileTransferEncoding, encode_file_begin, encode_file_chunk, encode_file_end,
+};
 
 const OUTSIDE: &str = "Access outside of workspace is not allowed";
 const TOO_LARGE: &str = "File is too large to display";
@@ -18,7 +21,8 @@ const TOO_LARGE: &str = "File is too large to display";
 pub(crate) async fn handle(
     home: PathBuf,
     request: FileExplorerRequest,
-) -> FileExplorerResponsePayload {
+    outbound: OutboundSender,
+) -> Option<FileExplorerResponsePayload> {
     let mut response = FileExplorerResponsePayload {
         cwd: request.cwd.trim().to_owned(),
         path: request.path.unwrap_or_else(|| ".".into()),
@@ -44,6 +48,19 @@ pub(crate) async fn handle(
         }
     } else if response.mode != "file" {
         response.error = Some("この操作には対応していません。".into());
+    } else if request.accept_binary == Some(true) {
+        let cwd = response.cwd.clone();
+        let path = response.path.clone();
+        let id = response.request_id.clone();
+        match tokio::task::spawn_blocking(move || {
+            stream_file(&home, &cwd, &path, request.max_bytes, &id, outbound)
+        })
+        .await
+        {
+            Ok(Ok(())) => return None,
+            Ok(Err(error)) => response.error = Some(error.to_string()),
+            Err(error) => response.error = Some(error.to_string()),
+        }
     } else {
         let cwd = response.cwd.clone();
         let path = response.path.clone();
@@ -60,7 +77,7 @@ pub(crate) async fn handle(
             Err(_) => response.error = Some("ファイルを読み込めませんでした。".into()),
         }
     }
-    response
+    Some(response)
 }
 
 // Normalize before resolving symlinks, as Node's path.resolve does.
@@ -351,7 +368,28 @@ fn classify(
     ext: &str,
     bytes: Vec<u8>,
 ) -> (&'static str, &'static str, &'static str, Option<String>) {
-    let mime = match ext {
+    let Some(mime) = binary_mime(ext) else {
+        if !looks_binary(&bytes)
+            && let Ok(text) = String::from_utf8(bytes)
+        {
+            let mime = if ext == "json" {
+                "application/json"
+            } else {
+                "text/plain"
+            };
+            return ("text", "utf-8", mime, Some(text));
+        }
+        return ("binary", "none", "application/octet-stream", None);
+    };
+    if mime.starts_with("image/") {
+        ("image", "base64", mime, Some(base64_encode(&bytes)))
+    } else {
+        ("binary", "none", mime, None)
+    }
+}
+
+fn binary_mime(ext: &str) -> Option<&'static str> {
+    Some(match ext {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
@@ -363,23 +401,112 @@ fn classify(
         "mp3" => "audio/mpeg",
         "mp4" => "video/mp4",
         "woff2" => "font/woff2",
-        _ => {
-            if !looks_binary(&bytes)
-                && let Ok(text) = String::from_utf8(bytes)
-            {
-                let mime = if ext == "json" {
-                    "application/json"
-                } else {
-                    "text/plain"
-                };
-                return ("text", "utf-8", mime, Some(text));
+        _ => return None,
+    })
+}
+
+const STREAM_CHUNK: usize = 256 * 1024;
+const CHANGED: &str = "File changed during transfer";
+
+fn read_block(file: &mut File, buf: &mut [u8], remaining: &mut u64) -> io::Result<usize> {
+    let count = (*remaining).min(STREAM_CHUNK as u64) as usize;
+    let n = file.read(&mut buf[..count])?;
+    if n == 0 {
+        return Err(io::Error::other(CHANGED));
+    }
+    *remaining -= n as u64;
+    Ok(n)
+}
+
+// Carry up to three bytes of a partial UTF-8 character into the next block.
+fn stream_is_binary(file: &mut File, size: u64, buf: &mut [u8]) -> io::Result<bool> {
+    let mut remaining = size;
+    let mut controls = 0u64;
+    let mut carry = 0;
+    while remaining > 0 {
+        let n = read_block(file, &mut buf[carry..], &mut remaining)?;
+        let block = &buf[carry..carry + n];
+        if block.contains(&0) {
+            return Ok(true);
+        }
+        controls += block
+            .iter()
+            .filter(|&&b| b.is_ascii_control() && !matches!(b, b'\t' | b'\n' | b'\r'))
+            .count() as u64;
+        let end = carry + n;
+        carry = match std::str::from_utf8(&buf[..end]) {
+            Ok(_) => 0,
+            Err(e) if e.error_len().is_none() => {
+                buf.copy_within(e.valid_up_to()..end, 0);
+                end - e.valid_up_to()
             }
-            return ("binary", "none", "application/octet-stream", None);
+            Err(_) => return Ok(true),
+        };
+    }
+    Ok(carry != 0 || controls * 10 > size * 3)
+}
+
+fn stream_file(
+    home: &Path,
+    cwd: &str,
+    path: &str,
+    limit: Option<u64>,
+    id: &str,
+    outbound: OutboundSender,
+) -> io::Result<()> {
+    let ws = Workspace::new(home, cwd)?;
+    let target = ws.target(&ws.requested(path)?)?;
+    let (mut file, meta) = open_regular(&target)?;
+    let size = meta.len();
+    if limit.is_some_and(|max| size > max) {
+        return Err(io::Error::other(TOO_LARGE));
+    }
+    let ext = extension(&target);
+    let mut buf = vec![0; STREAM_CHUNK + 3];
+    let (mime, encoding) = match binary_mime(&ext) {
+        Some(mime) => (mime, FileTransferEncoding::Binary),
+        None if stream_is_binary(&mut file, size, &mut buf)? => {
+            ("application/octet-stream", FileTransferEncoding::Binary)
+        }
+        None => (
+            if ext == "json" {
+                "application/json"
+            } else {
+                "text/plain"
+            },
+            FileTransferEncoding::Utf8,
+        ),
+    };
+    file.rewind()?;
+    let metadata = FileBeginMetadata {
+        mime: mime.into(),
+        size,
+        encoding,
+        modified_at: modified_at(&meta)?,
+        revision: revision(&meta),
+        file_name: None,
+    };
+    // Wait for queue capacity before reading another block on this worker.
+    let runtime = tokio::runtime::Handle::current();
+    let send = |frame: Result<Vec<u8>, paseo_protocol::FileTransferEncodeError>| {
+        if runtime.block_on(outbound.send_binary(frame.map_err(io::Error::other)?)) {
+            Ok(())
+        } else {
+            Err(io::Error::other("File transfer interrupted"))
         }
     };
-    if mime.starts_with("image/") {
-        ("image", "base64", mime, Some(base64_encode(&bytes)))
-    } else {
-        ("binary", "none", mime, None)
+    send(encode_file_begin(id, &metadata))?;
+    let mut remaining = size;
+    while remaining > 0 {
+        let n = read_block(&mut file, &mut buf, &mut remaining)?;
+        send(encode_file_chunk(id, &buf[..n]))?;
     }
+    let after = file.metadata()?;
+    if after.len() != size
+        || revision(&after) != metadata.revision
+        || after.modified()? != meta.modified()?
+    {
+        return Err(io::Error::other(CHANGED));
+    }
+    send(encode_file_end(id))
 }
