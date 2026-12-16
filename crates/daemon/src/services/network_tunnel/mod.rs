@@ -73,7 +73,24 @@ impl Network {
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as i64;
-        let payload = self.tickets.lock().await.issue(request_id, identity, now);
+        let result = self
+            .tickets
+            .lock()
+            .await
+            .issue(request_id.clone(), identity, now);
+        let payload = match result {
+            Ok(payload) => payload,
+            Err(error) => {
+                ctx.send_rpc_error(
+                    request_id,
+                    Some("network.tunnel.create_ticket.request".into()),
+                    format!("Failed to generate tunnel ticket: {error}"),
+                    None,
+                )
+                .await;
+                return;
+            }
+        };
         ctx.send_session(Response::NetworkTunnelCreateTicketResponse {
             payload: Box::new(payload),
         })
