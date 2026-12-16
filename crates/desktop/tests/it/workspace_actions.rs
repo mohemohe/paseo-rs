@@ -70,7 +70,9 @@ fn apply(
     });
 }
 
-async fn fixture() -> (
+async fn fixture(
+    pr: bool,
+) -> (
     tempfile::TempDir,
     paseo_daemon::DaemonHandle,
     BridgeHandle,
@@ -112,6 +114,25 @@ async fn fixture() -> (
         .to_string(),
     )
     .unwrap();
+    let mut integrations = offline_daemon::integrations();
+    if pr {
+        use std::os::unix::fs::PermissionsExt;
+        integrations.gh_program = home.path().join("gh");
+        std::fs::write(&integrations.gh_program, r#"#!/bin/sh
+case "$1 $2" in
+ "api --hostname") exit 0;;
+ "repo view") echo '{"owner":{"login":"Acme"},"name":"widgets","defaultBranchRef":{"name":"main"}}';;
+ "pr list") echo '[{"number":7,"title":"Widgets","state":"OPEN","headRefName":"feature","baseRefName":"main","url":"https://github.com/Acme/widgets/pull/7"}]';;
+ "api graphql") echo '{"data":{"repository":{"pullRequest":{"number":7,"headRefName":"feature","baseRefName":"main","isCrossRepository":false,"headRepositoryOwner":{"login":"Acme"}}}}}';;
+ *) exit 1;;
+esac
+"#).unwrap();
+        std::fs::set_permissions(
+            &integrations.gh_program,
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
     let daemon = time::timeout(
         TIMEOUT,
         start_daemon_with_integrations(
@@ -119,7 +140,7 @@ async fn fixture() -> (
                 paseo_home: home.path().into(),
                 listen: "0".into(),
             },
-            offline_daemon::integrations(),
+            integrations,
         ),
     )
     .await
@@ -160,9 +181,18 @@ async fn fixture() -> (
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn workspace_form_suggests_and_branches_from_a_selected_base() {
+    create_from_ref(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn workspace_form_checks_out_pull_request() {
+    create_from_ref(true).await;
+}
+
+async fn create_from_ref(pr: bool) {
     use paseo_desktop::bridge::{BranchQuery, composer_test_channels};
     use rune::{Env, Key, KeyEvent, Runtime};
-    let (_home, daemon, bridge, cwd) = fixture().await;
+    let (home, daemon, bridge, cwd) = fixture(pr).await;
     let git = |path: &str, args: &[&str]| {
         let output = std::process::Command::new("git")
             .current_dir(path)
@@ -180,8 +210,28 @@ async fn workspace_form_suggests_and_branches_from_a_selected_base() {
         assert!(output.status.success(), "{output:?}");
         String::from_utf8(output.stdout).unwrap().trim().to_owned()
     };
-    git(&cwd, &["branch", "release"]);
-    git(&cwd, &["commit", "--allow-empty", "-m", "advance main"]);
+    let (expected_branch, tip) = if pr {
+        let root = home.path().to_str().unwrap();
+        git(root, &["clone", "--bare", "workspace", "widgets.git"]);
+        git(root, &["clone", "widgets.git", "seed"]);
+        let seed = format!("{root}/seed");
+        git(&seed, &["commit", "--allow-empty", "-m", "PR head"]);
+        let tip = git(&seed, &["rev-parse", "HEAD"]);
+        let origin = format!("{root}/widgets.git");
+        git(&origin, &["fetch", "../seed", "HEAD:refs/pull/7/head"]);
+        git(&origin, &["update-ref", "refs/heads/feature", &tip]);
+        // Discovery reads the configured URL. Git itself can only fetch from disk.
+        let url = "https://github.com/Acme/widgets.git";
+        git(&cwd, &["config", "protocol.https.allow", "never"]);
+        git(&cwd, &["config", &format!("url.{origin}.insteadOf"), url]);
+        git(&cwd, &["remote", "add", "origin", url]);
+        assert_eq!(git(&cwd, &["remote", "get-url", "origin"]), origin);
+        ("feature", tip)
+    } else {
+        git(&cwd, &["branch", "release"]);
+        git(&cwd, &["commit", "--allow-empty", "-m", "advance main"]);
+        ("feature/ui", git(&cwd, &["rev-parse", "release"]))
+    };
     bridge
         .commands
         .send(BridgeCommand::CreateWorkspace {
@@ -236,49 +286,74 @@ async fn workspace_form_suggests_and_branches_from_a_selected_base() {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(
-            reply
-                .get()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .contains(&"refs/heads/release".to_owned())
-        );
         rt.update(poll);
         rt.frame(0.016);
-        assert!(rt.find("new-workspace-ref-release").is_some());
-        rt.click("new-workspace-ref-release");
-        rt.click("new-workspace-branch-name");
-        rt.key(KeyEvent::from(Key::Text("feature/ui".into())));
-        rt.frame(0.016);
-        let BridgeCommand::Branch(BranchQuery::Validate { reply, .. }) = forward() else {
-            panic!()
-        };
-        while reply.get().is_none() {
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(10));
+        if pr {
+            rt.click("new-workspace-pr-tab-true");
+            let BridgeCommand::Branch(BranchQuery::PullRequests { reply, query, .. }) = forward()
+            else {
+                panic!()
+            };
+            assert!(query.is_empty());
+            while reply.get().is_none() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let items = reply.get().unwrap().as_ref().unwrap();
+            assert_eq!(items[0].number, 7);
+            rt.update(poll);
+            rt.frame(0.016);
+            rt.click("new-workspace-pr-7");
+            rt.frame(0.016);
+            assert!(rt.find("new-workspace-branch-name").is_none());
+        } else {
+            assert!(
+                reply
+                    .get()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .contains(&"refs/heads/release".to_owned())
+            );
+            assert!(rt.find("new-workspace-ref-release").is_some());
+            rt.click("new-workspace-ref-release");
+            rt.click("new-workspace-branch-name");
+            rt.key(KeyEvent::from(Key::Text("feature/ui".into())));
+            rt.frame(0.016);
+            let BridgeCommand::Branch(BranchQuery::Validate { reply, .. }) = forward() else {
+                panic!()
+            };
+            while reply.get().is_none() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(reply.get(), Some(&Ok(())));
+            rt.update(poll);
+            rt.frame(0.016);
         }
-        assert_eq!(reply.get(), Some(&Ok(())));
-        rt.update(poll);
-        rt.frame(0.016);
         rt.click("composer");
         rt.key(KeyEvent::from(Key::Text("Reply once".into())));
         rt.key(KeyEvent::from(Key::Enter));
         rt.frame(0.016);
-        assert!(matches!(forward(), BridgeCommand::CreateForkAgent(..)));
+        let BridgeCommand::CreateForkAgent(request, _) = forward() else {
+            panic!()
+        };
+        if pr {
+            assert!(matches!(
+                request.attachments.as_slice(),
+                [paseo_protocol::AgentAttachment::ForgeChangeRequest { number: 7, .. }]
+            ));
+        }
     }
     let path = wait_for(&bridge, |event| match event {
         BridgeEvent::Directory { workspaces } => workspaces
             .into_iter()
-            .find(|w| w.branch.as_deref() == Some("feature/ui"))
+            .find(|w| w.branch.as_deref() == Some(expected_branch))
             .map(|w| w.path),
         _ => None,
     });
-    assert_eq!(git(&path, &["branch", "--show-current"]), "feature/ui");
-    assert_eq!(
-        git(&path, &["rev-parse", "HEAD"]),
-        git(&cwd, &["rev-parse", "release"])
-    );
+    assert_eq!(git(&path, &["branch", "--show-current"]), expected_branch);
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]), tip);
     assert!(bridge.shutdown(Duration::from_secs(4)));
     time::timeout(TIMEOUT, daemon.shutdown())
         .await
@@ -288,7 +363,7 @@ async fn workspace_form_suggests_and_branches_from_a_selected_base() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn workspace_row_actions_reach_the_daemon_and_return_through_the_directory() {
-    let (_home, daemon, bridge, cwd) = fixture().await;
+    let (_home, daemon, bridge, cwd) = fixture(false).await;
     let send = |cmd| bridge.commands.send(cmd).unwrap();
     send(BridgeCommand::CreateWorkspace {
         project_id: None,
@@ -563,7 +638,7 @@ async fn history_recovers_an_agentless_worktree_without_undo() {
     use rune::{Env, Runtime};
     use std::path::Path;
 
-    let (home, daemon, bridge, cwd) = fixture().await;
+    let (home, daemon, bridge, cwd) = fixture(false).await;
     let mut client = DaemonClient::connect(
         &daemon.local_addr().to_string(),
         home.path(),

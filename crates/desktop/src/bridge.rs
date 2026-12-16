@@ -218,6 +218,11 @@ pub type BranchReply<T> = Arc<std::sync::OnceLock<Result<T, String>>>;
 
 #[derive(Clone, PartialEq)]
 pub enum BranchQuery {
+    PullRequests {
+        cwd: String,
+        query: String,
+        reply: BranchReply<Vec<paseo_protocol::ForgeSearchItem>>,
+    },
     Suggestions {
         cwd: String,
         query: String,
@@ -233,6 +238,9 @@ pub enum BranchQuery {
 impl BranchQuery {
     pub(crate) fn reject(self, message: &str) {
         match self {
+            Self::PullRequests { reply, .. } => {
+                let _ = reply.set(Err(message.into()));
+            }
             Self::Suggestions { reply, .. } => {
                 let _ = reply.set(Err(message.into()));
             }
@@ -5416,7 +5424,24 @@ async fn run_connected(
                             }
                         }
                         Ok(BridgeCommand::Branch(query)) => {
-                            if let Err(error) = control_commands.try_send(ControlCommand::Branch(query,waker.clone()))
+                            if let BranchQuery::PullRequests { query: text, reply, .. } = &query
+                                && !text.is_empty()
+                            {
+                                // A new edit replaces the UI's slot. Wait outside the control
+                                // worker so typing never holds up unrelated requests.
+                                let slot = Arc::downgrade(reply);
+                                let commands = control_commands.clone();
+                                let wake = waker.clone();
+                                tokio::spawn(async move {
+                                    time::sleep(Duration::from_millis(180)).await;
+                                    if slot.strong_count() > 1
+                                        && let Err(error) = commands.try_send(ControlCommand::Branch(query, wake.clone()))
+                                        && let ControlCommand::Branch(query, _) = error.into_inner() {
+                                        query.reject("The daemon command queue is full");
+                                        wake();
+                                    }
+                                });
+                            } else if let Err(error) = control_commands.try_send(ControlCommand::Branch(query,waker.clone()))
                                 && let ControlCommand::Branch(query, _) = error.into_inner() {
                                 query.reject("The daemon command queue is full");
                                 waker();

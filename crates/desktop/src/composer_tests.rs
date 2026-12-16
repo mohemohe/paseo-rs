@@ -311,6 +311,41 @@ fn fork_workspace_retry_tracks_the_source_settings_and_history() {
 }
 
 #[test]
+fn workspace_picker_pr_source_and_attachment_follow_selection() {
+    let (mut state, _) = live_state();
+    open_workspace_form(&mut state);
+    let key = state.selected_composer_key().unwrap();
+    choose_workspace_isolation(&mut state, &key, WorkspaceIsolation::Worktree);
+    for checkout in [true, false] {
+        let item = serde_json::from_value(serde_json::json!({
+            "kind":"change_request","number":7,"title":"Widgets","state":"OPEN","url":"https://example.invalid/7",
+            "body":null,"labels":[],"projectPath":"Acme/widgets","headRefName":"feature"
+        })).unwrap();
+        choose_workspace_pr(&mut state, &key, item, checkout);
+        assert_eq!(state.compose.attachments[&key].len(), 1);
+        let form = workspace_form_mut(&mut state, &key).unwrap();
+        form.worktree.branch_name = "review".into();
+        let source = serde_json::to_value(form.clone().into_source()).unwrap();
+        assert_eq!(
+            source["action"],
+            if checkout { "checkout" } else { "branch-off" }
+        );
+        assert_eq!(source["refName"], "feature");
+        assert_eq!(source["githubPrNumber"], 7);
+        assert_eq!(
+            source["checkoutSource"],
+            serde_json::json!({"kind":"change_request","forge":"github","number":7,"projectPath":"Acme/widgets"})
+        );
+        assert_eq!(
+            source.get("branchName").and_then(|v| v.as_str()),
+            (!checkout).then_some("review")
+        );
+    }
+    choose_workspace_isolation(&mut state, &key, WorkspaceIsolation::Directory);
+    assert!(state.compose.attachments[&key].is_empty());
+}
+
+#[test]
 fn workspace_picker_search_and_checkout_use_the_new_project() {
     let (mut state, received) = live_state();
     state.projects.push(crate::sidebar_model::ProjectInfo {

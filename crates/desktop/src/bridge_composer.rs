@@ -1027,10 +1027,92 @@ fn branch_refs(
     Ok(refs)
 }
 
+async fn pull_requests(
+    client: &mut DaemonClient,
+    cwd: String,
+    query: String,
+) -> Result<Vec<paseo_protocol::ForgeSearchItem>, String> {
+    use paseo_protocol::{ForgeSearchItemKind, ForgeSearchKind, ForgeSearchRequest};
+    let modern = client.supports_forge_search();
+    let request = ForgeSearchRequest {
+        cwd,
+        query,
+        limit: Some(20),
+        kinds: Some(vec![if modern {
+            ForgeSearchKind::ChangeRequest
+        } else {
+            ForgeSearchKind::GithubPr
+        }]),
+        request_id: new_request_id(),
+    };
+    let (auth, error, mut items) = if modern {
+        let response = client
+            .forge_search(request)
+            .await
+            .map_err(|e| e.to_string())?;
+        (response.auth_state, response.error.0, response.items)
+    } else {
+        let id = request.request_id.clone();
+        let SessionOutboundMessage::GithubSearchResponse { payload } = client
+            .request(SessionInboundMessage::GithubSearch(Box::new(request)), &id)
+            .await
+            .map_err(|e| e.to_string())?
+        else {
+            return Err("GitHub からの応答が不正です".into());
+        };
+        let enabled = payload
+            .features_enabled
+            .or(payload.github_features_enabled)
+            .unwrap_or(true);
+        let auth = payload.auth_state.unwrap_or_else(|| {
+            if enabled {
+                "authenticated"
+            } else {
+                "unauthenticated"
+            }
+            .into()
+        });
+        let items = payload
+            .items
+            .into_iter()
+            .filter_map(|mut item| {
+                if item["kind"] != "pr" {
+                    return None;
+                }
+                item["kind"] = "change_request".into();
+                serde_json::from_value(item).ok()
+            })
+            .collect();
+        (Some(auth), payload.error.0, items)
+    };
+    match auth.as_deref() {
+        Some("authenticated") => (),
+        Some("cli_missing") => return Err("GitHub CLI (gh) がインストールされていません。".into()),
+        Some("no_remote") => return Err("GitHub リモートがありません。".into()),
+        Some("error") => return Err(error.unwrap_or_else(|| "PR を取得できませんでした。".into())),
+        _ => return Err("GitHub CLI でログインしてください (gh auth login)。".into()),
+    }
+    if let Some(error) = error {
+        return Err(error);
+    }
+    items.retain(|item| {
+        item.kind == ForgeSearchItemKind::ChangeRequest
+            && item.forge.as_deref().is_none_or(|forge| forge == "github")
+            && item
+                .head_ref_name
+                .as_value()
+                .is_some_and(|head| !head.is_empty())
+    });
+    Ok(items)
+}
+
 pub(super) async fn branch_query(client: &mut DaemonClient, query: crate::bridge::BranchQuery) {
     use crate::bridge::BranchQuery;
     let id = new_request_id();
     match query {
+        BranchQuery::PullRequests { cwd, query, reply } => {
+            let _ = reply.set(pull_requests(client, cwd, query).await);
+        }
         BranchQuery::Suggestions { cwd, query, reply } => {
             let message =
                 paseo_client::branch_suggestions_request(&id, &cwd, Some(query.trim()), None, None);

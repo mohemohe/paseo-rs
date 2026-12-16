@@ -115,6 +115,7 @@ pub struct NewWorkspaceForm {
 pub struct WorktreeChoices {
     pub checkout: bool,
     pub selected_ref: Option<String>,
+    pub pull_request: Option<(u64, Option<String>)>,
     pub branch_name: String,
 }
 
@@ -122,6 +123,10 @@ pub struct WorktreeChoices {
 pub(crate) struct BranchInputs {
     pub search: rune::TextEdit,
     pub name: rune::TextEdit,
+    pub pr_tab: bool,
+    pub prs: BranchReply<Vec<paseo_protocol::ForgeSearchItem>>,
+    pr_pending: bool,
+    pr_attachment: Option<u64>,
     pub suggestions: BranchReply<Vec<String>>,
     pub validation: BranchReply<()>,
     suggestions_pending: bool,
@@ -171,8 +176,15 @@ impl NewWorkspaceForm {
                     ref_name,
                     base_branch: None,
                     branch_name,
-                    checkout_source: None,
-                    github_pr_number: None,
+                    github_pr_number: choices.pull_request.as_ref().map(|pr| pr.0),
+                    checkout_source: choices.pull_request.map(|(number, project_path)| {
+                        paseo_protocol::ChangeRequestCheckoutSource {
+                            kind: paseo_protocol::ChangeRequestKindLiteral,
+                            forge: Some("github".into()),
+                            number,
+                            project_path,
+                        }
+                    }),
                     worktree_slug: None,
                 }
             }
@@ -694,6 +706,11 @@ pub(crate) fn choose_workspace_isolation(
         && form.project.is_git
     {
         form.isolation = isolation;
+        if isolation == WorkspaceIsolation::Directory && form.worktree.pull_request.is_some() {
+            form.worktree.selected_ref = None;
+            form.worktree.checkout = false;
+            clear_workspace_pr(state, key);
+        }
         state.compose.branches.entry(key.clone()).or_default();
     }
 }
@@ -734,6 +751,7 @@ pub(crate) fn choose_project(state: &mut State, key: &ComposerDraftKey, id: &str
         form.isolation = WorkspaceIsolation::Directory;
     }
     form.worktree = WorktreeChoices::default();
+    clear_workspace_pr(state, key);
     state
         .compose
         .branches
@@ -752,6 +770,43 @@ pub(crate) fn workspace_form_mut<'a>(
         .as_mut()?
         .new_workspace
         .as_mut()
+}
+
+pub(crate) fn clear_workspace_pr(state: &mut State, key: &ComposerDraftKey) {
+    if let Some(form) = workspace_form_mut(state, key) {
+        form.worktree.pull_request = None;
+    }
+    if let Some(id) = state
+        .compose
+        .branches
+        .get_mut(key)
+        .and_then(|inputs| inputs.pr_attachment.take())
+        && let Some(list) = state.compose.attachments.get_mut(key)
+    {
+        list.retain(|attachment| attachment.id != id);
+    }
+}
+
+pub(crate) fn choose_workspace_pr(
+    state: &mut State,
+    key: &ComposerDraftKey,
+    item: paseo_protocol::ForgeSearchItem,
+    checkout: bool,
+) {
+    clear_workspace_pr(state, key);
+    let Some(form) = workspace_form_mut(state, key) else {
+        return;
+    };
+    form.worktree.selected_ref = item.head_ref_name.as_value().cloned();
+    form.worktree.pull_request = Some((item.number, item.project_path.clone()));
+    form.worktree.checkout = checkout;
+    attach_forge(state, key, item);
+    state
+        .compose
+        .branches
+        .entry(key.clone())
+        .or_default()
+        .pr_attachment = state.compose.attachments[key].last().map(|a| a.id);
 }
 
 pub(crate) fn query_branches(state: &mut State, key: &ComposerDraftKey, validate: bool) {
@@ -791,7 +846,17 @@ pub(crate) fn query_branches(state: &mut State, key: &ComposerDraftKey, validate
             name,
             reply: inputs.validation.clone(),
         }
+    } else if inputs.pr_tab {
+        inputs.prs = Default::default();
+        inputs.pr_pending = true;
+        BranchQuery::PullRequests {
+            cwd,
+            query: inputs.search.text.trim().to_owned(),
+            reply: inputs.prs.clone(),
+        }
     } else {
+        inputs.prs = Default::default();
+        inputs.pr_pending = false;
         inputs.suggestions = Default::default();
         inputs.suggestions_pending = true;
         BranchQuery::Suggestions {
@@ -3225,6 +3290,10 @@ pub(crate) fn drain_picked_files(state: &mut State) -> bool {
     }
     let mut changed = !picked.is_empty();
     for inputs in state.compose.branches.values_mut() {
+        if inputs.pr_pending && inputs.prs.get().is_some() {
+            inputs.pr_pending = false;
+            changed = true;
+        }
         if inputs.suggestions_pending && inputs.suggestions.get().is_some() {
             inputs.suggestions_pending = false;
             changed = true;
