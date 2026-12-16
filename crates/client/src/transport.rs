@@ -10,6 +10,7 @@ use tokio::net::TcpStream;
 use tokio::process::{Child, ChildStdout, Command};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::handshake::client::Request;
+#[cfg(test)]
 use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, SEC_WEBSOCKET_PROTOCOL};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{WebSocketStream, client_async_with_config};
@@ -58,15 +59,8 @@ fn request(uri: &str, password: Option<&str>) -> Result<Request, ClientError> {
     let mut request = uri
         .into_client_request()
         .map_err(|_| ClientError::connect("invalid daemon WebSocket URI"))?;
-    if let Some(token) = password.filter(|s| {
-        !s.is_empty()
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
-    }) {
-        for (name, value) in [
-            (AUTHORIZATION, format!("Bearer {token}")),
-            (SEC_WEBSOCKET_PROTOCOL, format!("paseo.bearer.{token}")),
-        ] {
+    if let Some(headers) = paseo_core::auth::bearer_headers(password) {
+        for (name, value) in headers {
             let mut header = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&value)
                 .map_err(|_| ClientError::connect("invalid daemon authentication header"))?;
             header.set_sensitive(true);

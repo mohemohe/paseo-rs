@@ -1,35 +1,51 @@
 use super::*;
 use crate::state::{
-    DaemonAction, host_display_label, rename_host, request_daemon_restart, request_daemon_update,
+    DaemonAction, rename_host, request_daemon_restart, request_daemon_update,
     supports_daemon_update,
 };
 use crate::view::action_button;
 use rune_kit::{Dialog, Kit, TextInput};
 
 pub(super) fn daemon_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
-    if state.confirm_restart {
+    if state.confirm_restart || state.remote_settings.confirm_update {
         restart_dialog(state, t, kit, layer);
     }
-    let (status, endpoint_title, endpoint, dot) = match &state.connection {
-        ConnectionStatus::Connected { endpoint } => {
-            ("接続済み", "エンドポイント", endpoint, t.status_success)
+    let remote = state.selected_remote();
+    let (status, endpoint_title, endpoint, dot) = if let Some(host) = remote {
+        use paseo_protocol::HostStatus;
+        let status = if state.is_connected() {
+            host.status
+        } else {
+            HostStatus::Offline
+        };
+        let dot = match status {
+            HostStatus::Online => t.status_success,
+            HostStatus::Connecting => t.status_warning,
+            _ => t.status_danger,
+        };
+        (
+            host::status_label(status),
+            "エンドポイント",
+            &host.target_description,
+            dot,
+        )
+    } else {
+        match &state.connection {
+            ConnectionStatus::Connected { endpoint } => {
+                ("接続済み", "エンドポイント", endpoint, t.status_success)
+            }
+            ConnectionStatus::Connecting { endpoint } => {
+                ("接続中", "エンドポイント", endpoint, t.status_warning)
+            }
+            ConnectionStatus::Disconnected { reason } => ("切断", "理由", reason, t.status_danger),
         }
-        ConnectionStatus::Connecting { endpoint } => {
-            ("接続中", "エンドポイント", endpoint, t.status_warning)
-        }
-        ConnectionStatus::Disconnected { reason } => ("切断", "理由", reason, t.status_danger),
     };
     let source = if state.live_mode {
         "デーモン"
     } else {
         "モックデータ"
     };
-    let agents: usize = state
-        .visible_workspaces()
-        .flat_map(|workspace| &workspace.agents)
-        .filter(|a| state.sidebar_layout.show_background || !a.background)
-        .count();
-    page("settings-daemon", "デーモン", None, t)
+    let page = page("settings-daemon", "デーモン", None, t)
         .child(
             section("settings-connection-section", "接続", t).child(card(
                 "settings-connection-card",
@@ -41,7 +57,11 @@ pub(super) fn daemon_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<E
                             row()
                                 .key("settings-connection-status")
                                 .role("status")
-                                .label(state.connection.label())
+                                .label(if remote.is_some() {
+                                    status.to_owned()
+                                } else {
+                                    state.connection.label()
+                                })
                                 .gap(6.0)
                                 .center_y()
                                 .child(el().size(8.0, 8.0).radius(4.0).fill(dot))
@@ -69,48 +89,61 @@ pub(super) fn daemon_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<E
                 t,
             )),
         )
-        .child(host_controls(state, t, kit))
-        .child(
-            section("settings-host-content-section", "このホスト", t).child(card(
-                "settings-host-content-card",
-                vec![
-                    setting_row(
-                        "ワークスペース",
-                        None,
-                        Some(value_text(
-                            "settings-workspace-count",
-                            state.visible_workspaces().count().to_string(),
-                            t,
-                        )),
-                        t,
-                    ),
-                    setting_row(
-                        "エージェント",
-                        None,
-                        Some(value_text("settings-agent-count", agents.to_string(), t)),
-                        t,
-                    ),
-                    setting_row(
-                        "プラグイン",
-                        None,
-                        Some(value_text(
-                            "settings-plugin-count",
-                            state.plugins.len().to_string(),
-                            t,
-                        )),
-                        t,
-                    ),
-                ],
-                t,
-            )),
+        .children(
+            (state.host_supports("connectedHosts") && state.managed_host.is_none())
+                .then(|| connected_hosts::host_card(state, t)),
         )
+        .child(host_controls(state, t, kit));
+    let summary = if remote.is_some() {
+        "ワークスペース・エージェント・プラグインの件数"
+    } else {
+        "このホスト"
+    };
+    let content = section("settings-host-content-section", summary, t);
+    if remote.is_some() {
+        return page.child(content.child(remote_unavailable(t)));
+    }
+    let agents: usize = state
+        .visible_workspaces()
+        .flat_map(|workspace| &workspace.agents)
+        .filter(|a| state.sidebar_layout.show_background || !a.background)
+        .count();
+    page.child(content.child(card(
+        "settings-host-content-card",
+        vec![
+            setting_row(
+                "ワークスペース",
+                None,
+                Some(value_text(
+                    "settings-workspace-count",
+                    state.visible_workspaces().count().to_string(),
+                    t,
+                )),
+                t,
+            ),
+            setting_row(
+                "エージェント",
+                None,
+                Some(value_text("settings-agent-count", agents.to_string(), t)),
+                t,
+            ),
+            setting_row(
+                "プラグイン",
+                None,
+                Some(value_text(
+                    "settings-plugin-count",
+                    state.plugins.len().to_string(),
+                    t,
+                )),
+                t,
+            ),
+        ],
+        t,
+    )))
 }
 
 fn host_controls(state: &State, t: &Theme, kit: &Kit) -> El {
-    let known = state
-        .server_info
-        .as_ref()
-        .is_some_and(|info| !info.server_id.trim().is_empty());
+    let known = state.settings_target_server_id().is_some();
     let input = TextInput::new(&state.host_name)
         .label("ホストの名前を変更")
         .placeholder("マイホスト")
@@ -147,7 +180,7 @@ fn host_controls(state: &State, t: &Theme, kit: &Kit) -> El {
     } else {
         "再起動"
     };
-    let enabled = known && state.is_connected() && !state.daemon_action.busy();
+    let enabled = known && state.settings_online() && !state.daemon_action.busy();
     let mut rows = vec![
         setting_row("ホストの名前を変更", None, Some(rename), t),
         setting_row(
@@ -165,7 +198,12 @@ fn host_controls(state: &State, t: &Theme, kit: &Kit) -> El {
             t,
         ),
     ];
-    if supports_daemon_update(state) {
+    let managed_update = state
+        .remote_settings
+        .info
+        .as_ref()
+        .is_some_and(|info| info.desktop_managed && info.version_mismatch());
+    if supports_daemon_update(state) || managed_update {
         let update_label = if matches!(
             state.daemon_action,
             DaemonAction::Updating(_) | DaemonAction::AwaitingUpdateRestart(_)
@@ -185,6 +223,7 @@ fn host_controls(state: &State, t: &Theme, kit: &Kit) -> El {
                 "更新が完了しました。再起動中..."
             }
             DaemonAction::AwaitingUpdateRestart(_) => "再起動を待っています…",
+            _ if managed_update => "このデーモンは接続先のデスクトップアプリから更新してください",
             _ => "デーモンを最新バージョンに更新して再起動します",
         };
         rows.push(setting_row(
@@ -194,10 +233,16 @@ fn host_controls(state: &State, t: &Theme, kit: &Kit) -> El {
                 "settings-daemon-update",
                 update_label,
                 update_label,
-                enabled,
+                enabled && !managed_update,
                 t.surface3,
                 t.foreground,
-                |s, _| request_daemon_update(s),
+                |s, _| {
+                    if s.managed_host.is_some() {
+                        s.remote_settings.confirm_update = true;
+                    } else {
+                        request_daemon_update(s);
+                    }
+                },
             )),
             t,
         ));
@@ -229,7 +274,17 @@ fn host_controls(state: &State, t: &Theme, kit: &Kit) -> El {
 }
 
 fn restart_dialog(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
-    let title = format!("{}を再起動", host_display_label(state));
+    let update = state.remote_settings.confirm_update;
+    let action = if update {
+        "更新して再起動"
+    } else {
+        "再起動"
+    };
+    let title = format!("{}を{action}", host::selected_label(state));
+    let cancel = |s: &mut State| {
+        s.confirm_restart = false;
+        s.remote_settings.confirm_update = false;
+    };
     let actions = row()
         .gap(8.0)
         .child(action_button(
@@ -239,16 +294,27 @@ fn restart_dialog(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
             true,
             t.surface3,
             t.foreground,
-            |s, _| s.confirm_restart = false,
+            move |s, _| cancel(s),
         ))
         .child(action_button(
-            "settings-daemon-restart-confirm",
-            "再起動",
-            "再起動",
-            state.is_connected(),
+            if update {
+                "settings-daemon-update-confirm"
+            } else {
+                "settings-daemon-restart-confirm"
+            },
+            action,
+            action,
+            state.settings_online(),
             t.destructive,
             Color::WHITE,
-            |s, _| request_daemon_restart(s),
+            move |s, _| {
+                cancel(s);
+                if update {
+                    request_daemon_update(s);
+                } else {
+                    request_daemon_restart(s);
+                }
+            },
         ));
     Dialog::new("settings-daemon-restart-dialog", title.clone())
         .open(true)
@@ -264,7 +330,7 @@ fn restart_dialog(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
                 .child(text("これによりデーモンが再起動されます。実行中のエージェントのターンは停止します。アプリは自動的に再接続します。").w_full().wrap().font(type_scale::base()).color(t.foreground_muted)),
         )
         .footer(actions)
-        .on_close(|s: &mut State| s.confirm_restart = false)
+        .on_close(cancel)
         .build(kit, layer);
 }
 
@@ -285,6 +351,7 @@ mod tests {
         state.server_info = Some(ServerInfoView {
             server_id: "test-host".into(),
             hostname: Some("desktop".into()),
+            desktop_managed: false,
             version: Some("1.2.3".into()),
             features: update
                 .then(|| "daemonSelfUpdate".to_owned())
@@ -299,6 +366,277 @@ mod tests {
         );
         rt.frame(0.0);
         (rt, rx)
+    }
+
+    fn connected_hosts_settings() -> (rune::Runtime<State>, mpsc::Receiver<BridgeCommand>) {
+        let (mut rt, rx) = daemon_settings(false);
+        assert!(rt.find("settings-connected-hosts-card").is_none());
+        rt.update(|s, _| {
+            s.server_info
+                .as_mut()
+                .unwrap()
+                .features
+                .insert("connectedHosts".into());
+            s.connected_hosts = crate::state::sample_connected_hosts();
+        });
+        rt.frame(0.0);
+        (rt, rx)
+    }
+
+    #[test]
+    fn connected_hosts_picker_routes_commands_and_ignores_previous_host_results() {
+        use crate::bridge::BridgeEvent;
+        let (mut rt, rx) = connected_hosts_settings();
+        let (events, incoming) = mpsc::channel();
+        rt.update(|s, _| s.bridge_events = Some(incoming));
+        let deliver = |rt: &mut rune::Runtime<State>, event| {
+            events.send(event).unwrap();
+            rt.update(|s, tx| {
+                crate::live::poll(s, 0., tx);
+            });
+            rt.frame(0.);
+        };
+        let next = || {
+            rx.try_iter()
+                .find(|command| !matches!(command, BridgeCommand::Heartbeat(_)))
+        };
+        let id = rt.state.connected_hosts[0].server_id.0.clone().unwrap();
+        rt.click("settings-nav-providers");
+        assert_eq!(
+            next().unwrap(),
+            BridgeCommand::FetchHostProviders {
+                server_id: "test-host".into()
+            }
+        );
+        rt.click("settings-host-header");
+        rt.click("settings-host-option-reg-online");
+        assert_eq!(
+            next().unwrap(),
+            BridgeCommand::FetchRemoteSettings {
+                server_id: id.clone()
+            }
+        );
+        assert_eq!(
+            next().unwrap(),
+            BridgeCommand::FetchHostProviders {
+                server_id: id.clone()
+            }
+        );
+
+        let mut mock = State::default();
+        crate::state::request_host_providers(&mut mock);
+        let response = |server_id: String| BridgeEvent::HostProviders {
+            server_id,
+            entries: mock.host_providers.clone().unwrap(),
+            config: Ok(serde_json::json!({"claude": {}})),
+        };
+        deliver(&mut rt, response("test-host".into()));
+        assert!(rt.state.host_providers.is_none());
+        deliver(&mut rt, response(id.clone()));
+        rt.click("settings-provider-claude");
+        rt.click("provider-enabled");
+        assert!(
+            matches!(next(), Some(BridgeCommand::PatchHostProviders { server_id, .. }) if server_id == id)
+        );
+        deliver(
+            &mut rt,
+            BridgeEvent::HostProviderChange {
+                server_id: "test-host".into(),
+                result: Ok(None),
+                removed: true,
+            },
+        );
+        assert!(rt.state.provider_settings.busy);
+        assert!(next().is_none());
+        deliver(&mut rt, response(id.clone()));
+        rt.click("provider-refresh");
+        assert_eq!(
+            next().unwrap(),
+            BridgeCommand::RefreshHostProvider {
+                server_id: id.clone(),
+                provider: "claude".into()
+            }
+        );
+
+        rt.click("settings-nav-plugins");
+        deliver(
+            &mut rt,
+            BridgeEvent::RemoteSettings {
+                server_id: id.clone(),
+                info: Some(ServerInfoView {
+                    server_id: id.clone(),
+                    version: Some("0.20.3".into()),
+                    features: ["daemonSelfUpdate".into()].into(),
+                    ..Default::default()
+                }),
+                plugins_enabled: Ok(false),
+            },
+        );
+        rt.click("plugin-global-toggle");
+        assert_eq!(
+            next().unwrap(),
+            BridgeCommand::SetRemotePluginsEnabled {
+                server_id: id.clone(),
+                enabled: true
+            }
+        );
+        for key in [
+            "settings-nav-projects",
+            "settings-nav-usage",
+            "settings-nav-daemon",
+        ] {
+            rt.click(key);
+            assert!(rt.find("settings-remote-unavailable").is_some());
+        }
+        assert!(rt.find("settings-workspace-count").is_none());
+        rt.update(|s, _| {
+            s.host_name = rune::TextEdit::new("Remote label");
+            rename_host(s);
+            crate::state::toggle_connected_host(s, "reg-offline".into(), false);
+        });
+        assert_eq!(host::selected_label(&rt.state), "Remote label");
+        assert_eq!(crate::state::host_display_label(&rt.state), "desktop");
+        assert!(
+            matches!(next(), Some(BridgeCommand::UpdateConnectedHost { server_id, .. }) if server_id == "test-host")
+        );
+
+        rt.click("settings-daemon-update");
+        assert!(next().is_none());
+        rt.click("settings-daemon-update-confirm");
+        assert_eq!(
+            next().unwrap(),
+            BridgeCommand::UpdateDaemon {
+                server_id: id.clone()
+            }
+        );
+        deliver(
+            &mut rt,
+            BridgeEvent::DaemonUpdate {
+                server_id: id.clone(),
+                result: Err("test".into()),
+            },
+        );
+        rt.click("settings-daemon-restart");
+        rt.click("settings-daemon-restart-confirm");
+        assert_eq!(
+            next().unwrap(),
+            BridgeCommand::RestartDaemon {
+                server_id: id.clone()
+            }
+        );
+        deliver(
+            &mut rt,
+            BridgeEvent::DaemonRestart {
+                server_id: "test-host".into(),
+                result: Ok(()),
+            },
+        );
+        assert_eq!(rt.state.daemon_action, DaemonAction::Restarting(id.clone()));
+        assert!(rt.state.restart_deadline.is_none());
+
+        rt.click("settings-host-header");
+        rt.click("settings-host-option-self");
+        assert_eq!(rt.state.managed_host, None);
+        assert!(rt.state.host_name.text.is_empty());
+        assert!(rt.find("settings-daemon-update").is_none());
+        deliver(&mut rt, response(id.clone()));
+        deliver(
+            &mut rt,
+            BridgeEvent::RemoteSettings {
+                server_id: id.clone(),
+                info: None,
+                plugins_enabled: Ok(true),
+            },
+        );
+        deliver(
+            &mut rt,
+            BridgeEvent::DaemonRestart {
+                server_id: id,
+                result: Ok(()),
+            },
+        );
+        assert_eq!(rt.state.daemon_action, DaemonAction::Idle);
+        assert!(rt.state.host_providers.is_none());
+        assert!(rt.state.remote_settings.plugins_enabled.is_none());
+    }
+
+    #[test]
+    fn connected_hosts_add_trims_and_keeps_dialog_on_error() {
+        let (mut rt, rx) = connected_hosts_settings();
+        rt.click("connected-host-add");
+        rt.click("connected-host-add-confirm");
+        assert!(rx.try_recv().is_err());
+        rt.click("connected-host-connection");
+        rt.paste(" build.local:6767 ");
+        rt.click("connected-host-label");
+        rt.paste(" Build ");
+        rt.click("connected-host-add-confirm");
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BridgeCommand::AddConnectedHost {
+                server_id: "test-host".into(),
+                connection: "build.local:6767".into(),
+                label: Some("Build".into())
+            }
+        );
+        rt.update(|s, _| crate::state::apply_connected_host_change(s, "other".into(), Ok(())));
+        assert!(rt.state.host_management.pending && rt.state.host_management.adding);
+        let error = "duplicate_host: Already registered";
+        rt.update(|s, _| {
+            crate::state::apply_connected_host_change(s, "test-host".into(), Err(error.into()))
+        });
+        rt.frame(0.0);
+        assert!(
+            rt.accessibility_tree()
+                .nodes
+                .iter()
+                .any(
+                    |(_, node)| node.author_id() == Some("connected-host-dialog-error")
+                        && node.label() == Some(error)
+                )
+        );
+        rt.update(|s, _| s.host_management.label = rune::TextEdit::new("  "));
+        rt.frame(0.0);
+        rt.click("connected-host-add-confirm");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(BridgeCommand::AddConnectedHost { label: None, .. })
+        ));
+        rt.update(|s, _| crate::state::apply_connected_host_change(s, "test-host".into(), Ok(())));
+        rt.frame(0.0);
+        assert!(rt.find("connected-host-connection").is_none());
+    }
+
+    #[test]
+    fn connected_hosts_toggle_sends_patch_to_manager() {
+        let (mut rt, rx) = connected_hosts_settings();
+        rt.click("connected-host-enabled-reg-online");
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BridgeCommand::UpdateConnectedHost {
+                server_id: "test-host".into(),
+                registration_id: "reg-online".into(),
+                enabled: Some(false),
+                label: None
+            }
+        );
+    }
+
+    #[test]
+    fn connected_hosts_remove_requires_confirmation() {
+        let (mut rt, rx) = connected_hosts_settings();
+        rt.click("connected-host-remove-reg-online");
+        rt.click("connected-host-cancel");
+        rt.click("connected-host-remove-reg-online");
+        assert!(rx.try_recv().is_err());
+        rt.click("connected-host-remove-confirm");
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BridgeCommand::RemoveConnectedHost {
+                server_id: "test-host".into(),
+                registration_id: "reg-online".into()
+            }
+        );
     }
 
     #[test]

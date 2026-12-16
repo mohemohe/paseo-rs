@@ -140,8 +140,6 @@ async fn run_foreground(
         )
         .await
         .map_err(map_daemon_start_error)?;
-        // Keep the bound port even if the initial listen target requested port zero.
-        listen = handle.restart_listen();
         println!("listening on {}", handle.listen_address());
         let restart = tokio::select! {
             biased;
@@ -155,6 +153,8 @@ async fn run_foreground(
                 true
             }
         };
+        // Preserve the allocated port and any live Tailscale changes made since startup.
+        listen = handle.restart_listen();
         handle.shutdown().await.map_err(|error| {
             CliError::unknown(format!("failed to stop daemon cleanly: {error}"))
         })?;

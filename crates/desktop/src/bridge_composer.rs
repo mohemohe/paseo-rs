@@ -948,6 +948,7 @@ pub(crate) fn provider_catalog(
         }),
         provider: entry.provider,
         label: entry.label,
+        shown_models: entry.shown_models.unwrap_or_default(),
         models,
         modes: entry
             .modes

@@ -105,6 +105,8 @@ fn http(status: u16, body: Value) -> Result<ClaudeHttpResponse, String> {
 
 fn integrations(gh_program: PathBuf, claude: Arc<dyn ClaudeUsageBackend>) -> DaemonIntegrations {
     DaemonIntegrations {
+        network_interfaces: std::sync::Arc::new(paseo_daemon::integrations::OfflineNetworkInterfaces::default()),
+        tunnels: Vec::new(),
         gh_program,
         ssh_program: "/nonexistent/paseo-tests/ssh".into(),
         glab_program: "/nonexistent/paseo-tests/glab".into(),

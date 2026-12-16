@@ -107,6 +107,23 @@ impl PasswordStore {
         true
     }
 
+    // Inherit only from a live physical socket. Check and register under the same
+    // lock as rotation so an evicted parent cannot admit a new virtual session.
+    pub(crate) fn register_child(
+        &self,
+        parent: u64,
+        id: u64,
+        session: Key,
+        evict: oneshot::Sender<&'static str>,
+    ) -> bool {
+        let mut state = self.state.lock().expect("password state poisoned");
+        if !state.connections.contains_key(&parent) {
+            return false;
+        }
+        state.connections.insert(id, Connection { session, evict });
+        true
+    }
+
     // Hold the admission lock through attachment so a racing rotation cannot
     // recreate a revoked session between hello verification and registration.
     pub(crate) fn attach(&self, ctx: &SessionContext, identity: Identity) -> Option<Attachment> {

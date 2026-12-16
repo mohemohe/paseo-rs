@@ -154,6 +154,34 @@ impl DaemonConfigStore {
         }
     }
 
+    pub(super) async fn update_listen(
+        &self,
+        update: impl FnOnce(Option<&str>) -> Result<String, String> + Send + 'static,
+    ) -> Result<(), String> {
+        let gate = self.config_gate.clone().write_owned().await;
+        let mut state = self.state.clone().lock_owned().await;
+        let home = self.home.clone();
+        tokio::task::spawn_blocking(move || {
+            let _gate = gate;
+            let document = read_persisted_config_document(&home).map_err(|e| e.to_string())?;
+            let next = update(document.as_ref().and_then(|(raw, _)| raw["daemon"]["listen"].as_str()))?;
+            let mut raw = document.map_or_else(|| json!(default_persisted_config()), |(raw, _)| raw);
+            raw["daemon"]["listen"] = json!(next);
+            let data = serde_json::to_string_pretty(&raw).map_err(|e| e.to_string())? + "\n";
+            parse_persisted_config_str(&data).map_err(|e| e.to_string())?;
+            write_private_file_atomic(&home.join("config.json"), data).map_err(|e| e.to_string())?;
+            state.last["daemon"]["listen"] = json!(next);
+            // Live extras need no restart. Keep pending main-listener edits visible.
+            let startup = resolve_managed_listen_address(&state.startup);
+            if paseo_core::get_main_listen_address(&startup) == paseo_core::get_main_listen_address(&next) {
+                state.startup.daemon.get_or_insert_default().listen = Some(next);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
     // The caller holds the config gate and the lifecycle lock for this ID.
     pub(super) async fn plugin_applied(
         &self,
@@ -354,6 +382,7 @@ impl DaemonConfigStore {
                 let mut payload = self.server_info.as_ref().clone();
                 payload.password_configured = Some(configured);
                 payload.permissions = ctx.effective_permissions();
+                payload.source_id = Some(ctx.hosts.source().to_owned());
                 if let Some(tag) = tag {
                     payload
                         .extra

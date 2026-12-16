@@ -50,14 +50,14 @@ pub(super) fn parse(listen: &str) -> Result<(Target, Vec<String>), DaemonError> 
     Ok((target, entries.collect()))
 }
 
-pub(super) enum Listener {
+pub(crate) enum Listener {
     Tcp(TcpListener, SocketAddr),
     #[cfg(unix)]
     Unix(tokio::net::UnixListener, String, SocketFile),
 }
 
 #[cfg(unix)]
-pub(super) struct SocketFile {
+pub(crate) struct SocketFile {
     path: std::path::PathBuf,
     inode: u64,
 }
@@ -126,7 +126,7 @@ impl Listener {
         }
     }
 
-    pub(super) async fn accept(&self) -> io::Result<Incoming> {
+    pub(crate) async fn accept(&self) -> io::Result<Incoming> {
         match self {
             Self::Tcp(listener, _) => {
                 let (stream, _) = listener.accept().await?;
@@ -139,7 +139,7 @@ impl Listener {
     }
 }
 
-pub(super) enum Incoming {
+pub(crate) enum Incoming {
     Tcp(TcpStream),
     #[cfg(unix)]
     Unix(tokio::net::UnixStream),

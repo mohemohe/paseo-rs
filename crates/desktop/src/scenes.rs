@@ -259,12 +259,70 @@ pub(crate) fn settings_scene(state: &mut State) {
     open_settings(state);
 }
 
+fn connected_hosts_scene(state: &mut State) {
+    settings_scene(state);
+    crate::state::apply_server_info(
+        state,
+        crate::state::ServerInfoView {
+            server_id: "demo".into(),
+            hostname: Some("MacBook Pro".into()),
+            desktop_managed: true,
+            version: Some("0.20.3".into()),
+            features: ["connectedHosts".into()].into(),
+        },
+    );
+    state.connected_hosts = crate::state::sample_connected_hosts();
+    select_settings_section(state, SettingsSection::Daemon);
+}
+
+fn remote_settings_scene(state: &mut State, section: SettingsSection) {
+    connected_hosts_scene(state);
+    state.managed_host = state.connected_hosts[0].server_id.0.clone();
+    select_settings_section(state, section);
+    state.remote_settings = crate::state::RemoteSettings {
+        plugins_enabled: Some(true),
+        info: Some(crate::state::ServerInfoView {
+            server_id: state.managed_host.clone().unwrap(),
+            version: Some("0.20.3".into()),
+            features: ["daemonSelfUpdate".into()].into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+}
+
+fn host_picker_scene(state: &mut State) {
+    connected_hosts_scene(state);
+    state.host_management.picker_open = true;
+}
+
+pub(crate) fn provider_detail_scene(state: &mut State) {
+    settings_scene(state);
+    state.server_info = Some(crate::state::ServerInfoView {
+        server_id: "demo".into(),
+        features: ["providerRemoval".into(), "providerShownModels".into()].into(),
+        ..Default::default()
+    });
+    select_settings_section(state, SettingsSection::Providers);
+    crate::state::request_host_providers(state);
+    let provider = &mut state.host_providers.as_mut().unwrap().as_mut().unwrap()[0];
+    provider.id = "studio".into();
+    provider.label = "Studio".into();
+    provider.source = Some("custom".into());
+    provider.description = Some("Studio development assistant".into());
+    provider.models = vec![("fast".into(), "Fast".into()), ("pro".into(), "Pro".into())];
+    provider.model_count = provider.models.len();
+    state.provider_settings.config = Some(serde_json::json!({"studio":{
+        "extends":"acp", "shownModels":["fast"],
+        "additionalModels":[{"id":"studio/preview","label":"Preview"}]
+    }}));
+    state.provider_settings.select(Some("studio".into()));
+}
+
 fn setup_counter_approval(state: &mut State) {
     state.server_info = Some(crate::state::ServerInfoView {
         server_id: "headless-plugin-server".to_owned(),
-        hostname: None,
-        version: None,
-        features: Default::default(),
+        ..Default::default()
     });
     state
         .client_plugins
@@ -1096,6 +1154,15 @@ pub(crate) static SCENES: SceneTable = &[
         state.onboarding = crate::state::Onboarding::Appearance;
     }),
     ("settings", settings_scene),
+    ("settings-host-picker", host_picker_scene),
+    ("settings-connected-hosts", connected_hosts_scene),
+    ("settings-remote-daemon", |s| {
+        remote_settings_scene(s, SettingsSection::Daemon);
+    }),
+    ("settings-remote-plugins", |s| {
+        remote_settings_scene(s, SettingsSection::Plugins);
+    }),
+    ("provider-detail", provider_detail_scene),
     ("settings-plugins", settings_plugins_scene),
     ("history", history_scene),
     ("schedules-empty", schedules_empty),

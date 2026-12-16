@@ -36,3 +36,16 @@ fn base64(bytes: &[u8], alphabet: &[u8; 64]) -> String {
     }
     out
 }
+
+/// Passwords outside the HTTP token alphabet travel only in hello.auth.
+pub fn bearer_headers(password: Option<&str>) -> Option<[(&'static str, String); 2]> {
+    let token = password.filter(|s| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+    })?;
+    Some([
+        ("authorization", format!("Bearer {token}")),
+        ("sec-websocket-protocol", format!("paseo.bearer.{token}")),
+    ])
+}

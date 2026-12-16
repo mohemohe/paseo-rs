@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use futures_util::{SinkExt, StreamExt, stream::SplitSink};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use paseo_core::{
     NativePidLockSystem, PidLockError, PidLockHeartbeat, PidLockSystem, PidLockUpdate,
     acquire_pid_lock_with, ensure_private_directory, ensure_private_file, get_pid_lock_info,
@@ -27,10 +27,11 @@ use paseo_protocol::{
     read_ws_inbound,
 };
 use serde_json::Value;
-mod listener;
+pub(crate) mod listener;
 use listener::Listener;
 use tokio::io::DuplexStream;
 use tokio::sync::{Mutex as AsyncMutex, OnceCell, mpsc, watch};
+use tokio_tungstenite::WebSocketStream;
 
 use crate::integrations::{DaemonIntegrations, PushSender};
 use crate::router::{
@@ -45,7 +46,6 @@ use crate::services::{DaemonServices, ExtraListener};
 use paseo_protocol::HelloAuth;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{self, Instant};
-use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::accept_hdr_async_with_config;
 use tokio_tungstenite::tungstenite::error::CapacityError;
 use tokio_tungstenite::tungstenite::handshake::server::{
@@ -216,7 +216,8 @@ pub struct RestartRequest {
 }
 
 #[derive(Clone)]
-struct DaemonSignals {
+pub(crate) struct DaemonSignals {
+    endpoint: Option<SocketAddr>,
     gh_program: Arc<PathBuf>,
     shutdown: watch::Receiver<bool>,
     restart: watch::Sender<Option<RestartRequest>>,
@@ -276,16 +277,14 @@ impl DaemonHandle {
     /// The main endpoint with its allocated port, plus all configured extras,
     /// including those still waiting to bind.
     pub fn restart_listen(&self) -> String {
-        self.restart_listen.clone()
+        self.runtime
+            .services
+            .network
+            .restart_listen(&self.restart_listen)
     }
 
     pub fn extra_local_addrs(&self) -> Vec<SocketAddr> {
-        self.runtime
-            .services
-            .extra_listeners()
-            .iter()
-            .filter_map(|extra| extra.bound.get().copied())
-            .collect()
+        self.runtime.services.network.extra_local_addrs()
     }
 
     /// Attach a private plugin socket, as upstream attachPluginSocket does. Only
@@ -295,12 +294,8 @@ impl DaemonHandle {
         plugin_id: PluginId,
     ) -> Result<WebSocketStream<DuplexStream>, DaemonError> {
         let (server, client) = tokio::io::duplex(64 * 1024);
-        let server = ServerWebSocket::from_raw_socket(
-            Box::new(server),
-            Role::Server,
-            Some(websocket_config()),
-        )
-        .await;
+        let server =
+            WebSocketStream::from_raw_socket(server, Role::Server, Some(websocket_config())).await;
         let mut connections = self.runtime.connections.lock().await;
         if *self.signals.shutdown.borrow() {
             return Err(DaemonError::Internal {
@@ -308,13 +303,15 @@ impl DaemonHandle {
             });
         }
         while connections.try_join_next().is_some() {}
-        connections.spawn(run_websocket(
-            server,
+        let (writer, reader) = server.split();
+        connections.spawn(run_session(
+            reader,
+            writer,
             self.server_info.clone(),
             self.runtime.services.clone(),
             self.signals.clone(),
             HELLO_TIMEOUT,
-            SocketPeer {
+            SessionAdmission {
                 plugin_id: Some(plugin_id),
                 ..Default::default()
             },
@@ -401,6 +398,7 @@ async fn perform_daemon_teardown(runtime: Arc<DaemonRuntime>) {
         .await;
 
     runtime.services.workspace.shutdown_scripts().await;
+    runtime.services.workspace.tunnels().shutdown().await;
     runtime.services.workspace.shutdown_setups().await;
     runtime.services.workspace.finish_archives().await;
     runtime.services.shutdown_plugins().await;
@@ -649,15 +647,11 @@ async fn start_daemon_internal(
     };
 
     let (published, local_addr) = listener.address();
-    let mut restart_listen = if local_addr.is_some() {
+    let restart_listen = if local_addr.is_some() {
         published.clone()
     } else {
         config.listen.clone()
     };
-    for extra in &extras {
-        restart_listen.push(',');
-        restart_listen.push_str(extra);
-    }
     // Recover the two label files before advertising readiness or accepting clients.
     let gh_program = Arc::new(integrations.gh_program.clone());
     let mut info = build_server_info(&acquisition);
@@ -666,15 +660,6 @@ async fn start_daemon_internal(
     let server_info = Arc::new(info);
     let launch = crate::services::LaunchState {
         main_tcp,
-        extra_listeners: extras
-            .into_iter()
-            .map(|address| {
-                Arc::new(ExtraListener {
-                    address,
-                    bound: Default::default(),
-                })
-            })
-            .collect(),
         password,
         local_credential: std::mem::take(&mut acquisition.local_credential),
         options,
@@ -728,11 +713,10 @@ async fn start_daemon_internal(
     }
     let update_home = home.clone();
     let update_listen = services.bound_listen().to_owned();
-    let mut initial = Vec::new();
-    for extra in services.extra_listeners() {
-        let bound = bind_extra(extra).await;
-        initial.push((Arc::clone(extra), bound));
-    }
+    let incoming = services
+        .network
+        .start(&config.listen, extras, &services)
+        .await;
     let update_server_id = acquisition.server_id.clone();
     let update_result = tokio::task::spawn_blocking(move || {
         update_pid_lock(
@@ -749,11 +733,13 @@ async fn start_daemon_internal(
     .and_then(|result| result.map_err(map_pid_lock_error));
 
     if let Err(error) = update_result {
+        services.network.shutdown().await;
         cleanup_daemon_lock_async(home, Some(acquisition.lock_started_at)).await;
         return Err(error);
     }
 
     recovery.start();
+    services.connected_hosts.connect_saved().await;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (shutdown_request, _) = watch::channel(false);
     let (restart, _) = watch::channel(None);
@@ -784,38 +770,21 @@ async fn start_daemon_internal(
         max_websocket_bytes.map_or_else(websocket_config, websocket_config_with_max_size);
     let mut tasks = runtime.tasks.lock().await;
     let signals = DaemonSignals {
+        endpoint: None,
         gh_program,
         shutdown: shutdown_rx,
         restart,
         shutdown_request,
     };
-    let accept_signals = signals.clone();
-    let accept_info = server_info.clone();
-    let accept = move |listener| {
-        accept_loop(
-            listener,
-            accept_info.clone(),
-            services.clone(),
-            hello_timeout,
-            accept_signals.clone(),
-            connections.clone(),
-            websocket_config,
-        )
-    };
-    tasks.accept_tasks.spawn(accept(listener));
-    for (extra, bound) in initial {
-        let accept = accept.clone();
-        tasks.accept_tasks.spawn(async move {
-            let mut listener = bound;
-            loop {
-                if let Some(listener) = listener {
-                    return accept(listener).await;
-                }
-                time::sleep(Duration::from_millis(2000)).await;
-                listener = bind_extra(&extra).await;
-            }
-        });
-    }
+    tasks.accept_tasks.spawn(accept_loop(
+        listener,
+        incoming,
+        services.clone(),
+        hello_timeout,
+        signals.clone(),
+        connections,
+        websocket_config,
+    ));
 
     let heartbeat_runtime = Arc::downgrade(&runtime);
     let runtime_handle = tokio::runtime::Handle::current();
@@ -879,7 +848,7 @@ fn map_pid_lock_error(error: PidLockError) -> DaemonError {
     }
 }
 
-async fn bind_extra(extra: &ExtraListener) -> Option<Listener> {
+pub(crate) async fn bind_extra(extra: &ExtraListener) -> Option<Listener> {
     let (target, _) =
         listener::parse(&extra.address).expect("split_listen validated the extra TCP target");
     match Listener::bind(target).await {
@@ -1196,6 +1165,14 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
             ),
             daemon_password_management: Some(true),
             flags: BTreeMap::from([
+                ("providerShownModels".into(), Value::Bool(true)),
+                ("connectedHosts".into(), Value::Bool(true)),
+                ("hostMultiplexing".into(), Value::Bool(true)),
+                ("networkTunnel".into(), Value::Bool(true)),
+                ("routedNetworkTunnel".into(), Value::Bool(true)),
+                ("tunnelProviders".into(), Value::Bool(true)),
+                ("workspaceScriptTunnels".into(), Value::Bool(true)),
+                ("tailscale".into(), Value::Bool(true)),
                 ("importSessionWorkspaceTarget".into(), Value::Bool(true)),
                 ("importSessionSearch".into(), Value::Bool(true)),
                 ("pushTokenRevocation".into(), Value::Bool(true)),
@@ -1318,9 +1295,11 @@ fn encode_server_info(
     base: &ServerInfoStatusPayload,
     effective_permissions: &[DaemonPermission],
     configured: bool,
+    source: Option<String>,
 ) -> String {
     let mut payload = base.clone();
     payload.password_configured = Some(configured);
+    payload.source_id = source;
     payload.permissions = Some(effective_permissions.to_vec());
     let message = WSOutboundMessage::Session {
         message: SessionOutboundMessage::Status {
@@ -1329,9 +1308,6 @@ fn encode_server_info(
     };
     encode_ws_outbound(&message).expect("server_info is always JSON serializable")
 }
-
-type ServerWebSocket = WebSocketStream<Box<dyn listener::Stream>>;
-type ServerWriter = SplitSink<ServerWebSocket, Message>;
 
 fn websocket_config() -> WebSocketConfig {
     websocket_config_with_max_size(MAX_WEBSOCKET_MESSAGE_BYTES)
@@ -1347,7 +1323,7 @@ mod admission;
 
 async fn accept_loop(
     listener: Listener,
-    server_info: Arc<ServerInfoStatusPayload>,
+    mut extras: mpsc::Receiver<crate::services::network_tunnel::listeners::Accepted>,
     services: Arc<DaemonServices>,
     hello_timeout: Duration,
     mut signals: DaemonSignals,
@@ -1355,46 +1331,47 @@ async fn accept_loop(
     websocket_config: WebSocketConfig,
 ) {
     loop {
-        tokio::select! {
-            _ = signals.shutdown.changed() => {
-                break;
-            }
-            accepted = listener.accept() => {
-                match accepted {
-                    Ok(stream) => {
-                        let connection_info = Arc::clone(&server_info);
-                        let connection_services = Arc::clone(&services);
-                        let mut tasks = connections.lock().await;
-                        while tasks.try_join_next().is_some() {}
-                        tasks.spawn(run_connection(
-                            stream,
-                            connection_info,
-                            connection_services,
-                            signals.clone(),
-                            hello_timeout,
-                            websocket_config,
-                        ));
-                    }
-                    Err(_) => {
-                        time::sleep(Duration::from_millis(10)).await;
-                    }
+        let (stream, removed) = tokio::select! {
+            _ = signals.shutdown.changed() => break,
+            Some((stream, removed)) = extras.recv() => (stream, Some(removed)),
+            result = listener.accept() => match result {
+                Ok(stream) => (stream, None),
+                Err(_) => {
+                    time::sleep(Duration::from_millis(10)).await;
+                    continue;
                 }
-            }
-        }
+            },
+        };
+        let mut tasks = connections.lock().await;
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn(run_connection(
+            stream,
+            removed,
+            services.shared_server_info(),
+            services.clone(),
+            signals.clone(),
+            hello_timeout,
+            websocket_config,
+        ));
     }
 }
 
 async fn run_connection(
     stream: listener::Incoming,
+    removed: Option<watch::Receiver<()>>,
     server_info: Arc<ServerInfoStatusPayload>,
     services: Arc<DaemonServices>,
     signals: DaemonSignals,
     hello_timeout: Duration,
     websocket_config: WebSocketConfig,
 ) {
+    let mut signals = signals;
     let peer_ip = match &stream {
         listener::Incoming::Tcp(socket) => match socket.peer_addr() {
-            Ok(addr) => Some(addr.ip().to_canonical()),
+            Ok(addr) => {
+                signals.endpoint = socket.local_addr().ok();
+                Some(addr.ip().to_canonical())
+            }
             Err(_) => return,
         },
         #[cfg(unix)]
@@ -1472,48 +1449,66 @@ async fn run_connection(
     } else {
         None
     };
-    run_websocket(
-        websocket,
+    let (writer, reader) = websocket.split();
+    // Only runtime removal ends the reader. Daemon shutdown must send the 1001 close.
+    let reader = Box::pin(reader.take_until(async move {
+        match removed {
+            Some(mut removal) => {
+                let _ = removal.changed().await;
+            }
+            None => std::future::pending().await,
+        }
+    }));
+    run_session(
+        reader,
+        writer,
         server_info,
         services,
         signals,
         hello_timeout,
-        SocketPeer {
+        SessionAdmission {
+            pre_admitted,
             peer_ip,
             user_agent,
-            pre_admitted,
-            plugin_id: None,
+            ..Default::default()
         },
     )
     .await;
 }
 
 #[derive(Default)]
-struct SocketPeer {
+pub(crate) struct SessionAdmission {
+    plugin_id: Option<PluginId>,
+    pre_admitted: Option<String>,
     peer_ip: Option<std::net::IpAddr>,
     user_agent: Option<String>,
-    pre_admitted: Option<String>,
-    plugin_id: Option<PluginId>,
+    parent: Option<(u64, AuthMethod)>,
+    via_session_id: Option<String>,
 }
 
-async fn run_websocket(
-    websocket: ServerWebSocket,
+impl SessionAdmission {
+    pub(crate) fn inherited(ctx: &SessionContext) -> Self {
+        Self {
+            via_session_id: Some(ctx.hosts.session_id().to_owned()),
+            parent: Some((ctx.connection_id(), ctx.auth_method())),
+            ..Self::default()
+        }
+    }
+}
+
+pub(crate) async fn run_session(
+    mut reader: impl Stream<Item = Result<Message, WsError>> + Unpin + Send,
+    writer: impl Sink<Message> + Unpin + Send + 'static,
     server_info: Arc<ServerInfoStatusPayload>,
     services: Arc<DaemonServices>,
     signals: DaemonSignals,
     hello_timeout: Duration,
-    peer: SocketPeer,
+    mut admission: SessionAdmission,
 ) {
-    let SocketPeer {
-        peer_ip,
-        user_agent,
-        pre_admitted,
-        plugin_id,
-    } = peer;
-    let mut shutdown_rx = signals.shutdown;
     let (evict, mut eviction) = tokio::sync::oneshot::channel();
     let mut eviction_open = true;
-    let (writer, mut reader) = websocket.split();
+    let host_signals = signals.clone();
+    let mut shutdown_rx = signals.shutdown;
     let (disconnect_tx, disconnect_rx) = watch::channel(false);
     let (outbound, outbound_receiver) =
         outbound_channel(OUTBOUND_QUEUE_CAPACITY, disconnect_rx.clone());
@@ -1526,21 +1521,22 @@ async fn run_websocket(
     ));
     let connection_id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
     let mut ctx = SessionContext::new(connection_id, outbound.clone(), disconnect_rx.clone());
-    ctx.plugin_id = plugin_id;
+    ctx.plugin_id = admission.plugin_id.take();
+    ctx.local_endpoint = signals.endpoint;
+    ctx.hosts.attach(host_signals);
     let mut disconnect_watch = disconnect_rx;
     let mut connection = ConnectionState {
         decoder: FrameDecoder::new(FrameTransportConfig::plain()),
-        pre_admitted,
+        admission,
         evict: Some(evict),
         gh_program: signals.gh_program,
         receipt: 0,
         client: None,
-        peer_ip,
-        user_agent,
         request_tasks: JoinSet::new(),
         uploads: ConnectionUploads::new(services.paseo_home.clone()),
     };
     let hello_deadline = Instant::now() + hello_timeout;
+    let mut first_message = true;
 
     loop {
         if *shutdown_rx.borrow() {
@@ -1601,6 +1597,16 @@ async fn run_websocket(
                         break;
                     }
                 };
+                // Tunnel connections authenticate with a single-use ticket and never
+                // negotiate session codecs. Their data plane consumes raw binary frames.
+                if std::mem::take(&mut first_message)
+                    && let WireFrame::Text(text) = &frame
+                    && let Ok(paseo_protocol::TunnelMessage::Hello { ticket }) = serde_json::from_str(text)
+                {
+                    services.network.run_tunnel(&ticket, server_info.permissions.as_deref(),
+                        &mut reader, &outbound, shutdown_rx, disconnect_watch).await;
+                    break;
+                }
                 let keep_open = match connection.decoder.push(frame) {
                     Ok(None) => continue,
                     Ok(Some(LogicalMessage::Text(text))) => handle_text_message(
@@ -1643,6 +1649,9 @@ async fn handle_binary_message(
     ctx: &SessionContext,
     uploads: &mut ConnectionUploads,
 ) -> bool {
+    if bytes.first() == Some(&0x30) {
+        return ctx.hosts.binary(ctx, bytes).await;
+    }
     let Some(frame) = decode_file_transfer_frame(bytes) else {
         return true;
     };
@@ -1661,7 +1670,7 @@ async fn handle_binary_message(
 }
 
 async fn write_message(
-    writer: &mut ServerWriter,
+    writer: &mut (impl Sink<Message> + Unpin),
     encoder: &FrameEncoder,
     message: LogicalMessage,
 ) -> bool {
@@ -1681,7 +1690,7 @@ async fn write_message(
 }
 
 async fn outbound_writer(
-    mut writer: ServerWriter,
+    mut writer: impl Sink<Message> + Unpin,
     mut frames: mpsc::Receiver<OutboundFrame>,
     restart: watch::Sender<Option<RestartRequest>>,
     shutdown_request: watch::Sender<bool>,
@@ -1696,6 +1705,31 @@ async fn outbound_writer(
                     break;
                 }
                 encoder = FrameEncoder::new(config);
+            }
+            OutboundFrame::Host { message, written } => {
+                let sent = match message {
+                    Message::Text(text) => {
+                        write_message(
+                            &mut writer,
+                            &encoder,
+                            LogicalMessage::Text(text.to_string()),
+                        )
+                        .await
+                    }
+                    Message::Binary(bytes) => {
+                        write_message(
+                            &mut writer,
+                            &encoder,
+                            LogicalMessage::Binary(bytes.to_vec()),
+                        )
+                        .await
+                    }
+                    control => writer.send(control).await.is_ok(),
+                };
+                if !sent {
+                    break;
+                }
+                let _ = written.send(());
             }
             OutboundFrame::Binary(bytes) => {
                 if !write_message(&mut writer, &encoder, LogicalMessage::Binary(bytes)).await {
@@ -1798,13 +1832,11 @@ tokio::task_local! {
 /// The per-connection state the reader loop owns.
 struct ConnectionState {
     decoder: FrameDecoder,
-    pre_admitted: Option<String>,
+    admission: SessionAdmission,
     evict: Option<tokio::sync::oneshot::Sender<&'static str>>,
     gh_program: Arc<PathBuf>,
     receipt: u64,
     client: Option<crate::services::clients::Attachment>,
-    peer_ip: Option<std::net::IpAddr>,
-    user_agent: Option<String>,
     request_tasks: JoinSet<()>,
     uploads: ConnectionUploads,
 }
@@ -1856,7 +1888,9 @@ async fn handle_text_message(
             capabilities,
             auth,
             session_permissions,
-            ..
+            routed,
+            producer,
+            host_link,
         }) => {
             if connection.client.is_some() {
                 send_close(outbound, WS_CLOSE_INVALID_HELLO, "Unexpected hello").await;
@@ -1902,24 +1936,33 @@ async fn handle_text_message(
                 send_close(outbound, WS_CLOSE_INVALID_HELLO, "Invalid plugin clientId").await;
                 return false;
             }
-            let supplied = auth.is_some() || connection.pre_admitted.is_some();
-            let admission = if ctx.plugin_id.is_some() {
-                Some((AuthMethod::Plugin, None))
+            let supplied = auth.is_some() || connection.admission.pre_admitted.is_some();
+            let evict = connection
+                .evict
+                .take()
+                .expect("only the first hello registers");
+            let id = ctx.connection_id();
+            let key = |method| crate::services::clients::Key::new(method, client_id);
+            let admitted = if let Some((parent, method)) = connection.admission.parent {
+                services
+                    .password
+                    .register_child(parent, id, key(method), evict)
+                    .then_some(method)
             } else {
-                admission::resolve(services, connection.pre_admitted.take(), auth).await
+                let resolved = if ctx.plugin_id.is_some() {
+                    Some((AuthMethod::Plugin, None))
+                } else {
+                    admission::resolve(services, connection.admission.pre_admitted.take(), auth)
+                        .await
+                };
+                resolved.and_then(|(method, hash)| {
+                    services
+                        .password
+                        .register(id, key(method), hash.as_deref(), evict)
+                        .then_some(method)
+                })
             };
-            // Check the verified hash and register atomically with respect to password changes.
-            let Some((method, _)) = admission.filter(|(method, hash)| {
-                services.password.register(
-                    ctx.connection_id(),
-                    crate::services::clients::Key::new(*method, client_id),
-                    hash.as_deref(),
-                    connection
-                        .evict
-                        .take()
-                        .expect("only the first hello registers"),
-                )
-            }) else {
+            let Some(method) = admitted else {
                 let (reason, close) = if supplied {
                     ("incorrect_password", "Incorrect password")
                 } else {
@@ -1972,16 +2015,19 @@ async fn handle_text_message(
                 server_info,
                 &negotiated_permissions,
                 services.password.configured(),
+                ctx.hosts.hello(server_info, routed, producer),
             );
             let Some(attachment) = services.password.attach(
                 ctx,
                 crate::services::clients::Identity {
                     client_id: client_id.to_owned(),
+                    via_session_id: connection.admission.via_session_id.take(),
+                    host_link: connection.admission.parent.is_none() && host_link == Some(true),
                     client_type,
                     client_info,
                     app_version,
-                    peer_ip: connection.peer_ip,
-                    user_agent: connection.user_agent.take(),
+                    peer_ip: connection.admission.peer_ip,
+                    user_agent: connection.admission.user_agent.take(),
                     permissions: negotiated_permissions.clone(),
                 },
             ) else {
@@ -2089,6 +2135,11 @@ async fn handle_text_message(
                     | SessionInboundMessage::ClientHeartbeat(_)
                     | SessionInboundMessage::RegisterPushToken { .. }
                     | SessionInboundMessage::PushUnregister { .. }
+                    // Preserve ordering with binary frames and scope cancellation.
+                    | SessionInboundMessage::HostsRouteOpen(_)
+                    | SessionInboundMessage::HostsLinkOpen(_)
+                    | SessionInboundMessage::HostsRouteFrame(_)
+                    | SessionInboundMessage::HostsRouteClose(_)
             ) {
                 crate::router::dispatch(Arc::clone(services), request_ctx, message).await;
                 return true;

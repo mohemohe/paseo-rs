@@ -5,6 +5,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::time::Duration;
 
+mod transport;
 use crate::transport::DaemonWebSocket;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
@@ -44,6 +45,7 @@ use serde_json::Value;
 use std::sync::{Arc, Mutex};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
+use transport::Route;
 
 use uuid::Uuid;
 
@@ -859,8 +861,7 @@ pub struct DaemonClient {
     server_info: ServerInfoStatusPayload,
     request_timeout: Duration,
     unrecognized_frames: u64,
-    /// The transport failed or the daemon closed the connection.
-    transport_lost: bool,
+    route: Option<Box<Route>>,
 }
 
 /// An accepted `agent.timeline.set_subscription.request` or
@@ -880,14 +881,85 @@ impl DaemonClient {
         timeout_duration: Duration,
         identity: &ClientIdentity,
     ) -> Result<Self, ClientError> {
+        Self::connect_target(listen, client_home, timeout_duration, identity, None).await
+    }
+
+    /// Open a routed session with one deadline for both handshakes and route.open.
+    pub async fn connect_routed(
+        listen: &str,
+        client_home: &Path,
+        timeout_duration: Duration,
+        identity: &ClientIdentity,
+        server_id: &str,
+    ) -> Result<Self, ClientError> {
+        Self::connect_target(
+            listen,
+            client_home,
+            timeout_duration,
+            identity,
+            Some(server_id),
+        )
+        .await
+    }
+
+    async fn connect_target(
+        listen: &str,
+        client_home: &Path,
+        timeout_duration: Duration,
+        identity: &ClientIdentity,
+        destination: Option<&str>,
+    ) -> Result<Self, ClientError> {
         let endpoint = crate::parse_daemon_endpoint(listen)
             .map_err(|error| ClientError::connect(error.to_string()))?;
         let client_id = get_or_create_client_id(client_home, identity)?;
         let auth = resolve_auth(&endpoint, identity, client_home);
-        timeout(
-            timeout_duration,
-            Self::connect_and_hello(&endpoint, &client_id, auth, timeout_duration, identity),
-        )
+        timeout(timeout_duration, async {
+            let mut client =
+                Self::connect_and_hello(&endpoint, &client_id, auth, timeout_duration, identity)
+                    .await?;
+            let Some(server_id) = destination else {
+                return Ok(client);
+            };
+            if !server_feature(client.server_info(), "connectedHosts") {
+                return Err(ClientError::protocol(
+                    "managing daemon does not advertise connectedHosts",
+                ));
+            }
+            let opened = client
+                .hosts_route_open(server_id, &new_request_id())
+                .await?;
+            client.pending_events.clear();
+            client.route = Some(Box::new(Route::new(opened.route_id)));
+            // Credentials are for the carrier only. B inherits A's authenticated host link.
+            let codecs = advertised_codecs(identity, false);
+            let hello = upstream_hello(&client_id, identity, None, &codecs);
+            client.write_message(hello).await?;
+            loop {
+                match client.read_live_frame().await? {
+                    Some(WSOutboundMessage::Session {
+                        message: SessionOutboundMessage::Status { payload },
+                    }) => {
+                        if payload.server_id.as_str() != server_id {
+                            return Err(ClientError::protocol(format!(
+                                "expected routed host {server_id}, got {}",
+                                payload.server_id.as_str()
+                            )));
+                        }
+                        client
+                            .route
+                            .as_mut()
+                            .expect("route opened")
+                            .negotiate(negotiated_frames(&payload, &codecs));
+                        client.server_info = *payload;
+                        return Ok(client);
+                    }
+                    Some(WSOutboundMessage::HelloRejected { .. }) => {
+                        return Err(ClientError::connect("routed hello rejected"));
+                    }
+                    _ => {}
+                }
+            }
+        })
         .await
         .map_err(|_| ClientError::Timeout {
             message: "timed out connecting to daemon".into(),
@@ -962,7 +1034,7 @@ impl DaemonClient {
                                 plugin_subscriptions: BTreeMap::new(),
                                 plugin_sequence: 0,
                                 unrecognized_frames: 0,
-                                transport_lost: false,
+                                route: None,
                             });
                         }
                         WSOutboundMessage::HelloRejected {
@@ -1526,6 +1598,243 @@ impl DaemonClient {
         serde_json::from_value(payload.config).map_err(|e| ClientError::protocol(e.to_string()))
     }
 
+    pub async fn hosts_list(
+        &mut self,
+        observe: bool,
+    ) -> Result<paseo_protocol::HostsListResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::hosts_list_request(&request_id, observe);
+        let SessionOutboundMessage::HostsListResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected hosts.list.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    pub async fn hosts_add(
+        &mut self,
+        input: paseo_protocol::HostsAddInput,
+    ) -> Result<paseo_protocol::HostsAddResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::hosts_add_request(&request_id, input);
+        let SessionOutboundMessage::HostsAddResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected hosts.add.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    pub async fn hosts_update(
+        &mut self,
+        registration_id: &str,
+        patch: paseo_protocol::HostsUpdatePatch,
+    ) -> Result<paseo_protocol::HostsUpdateResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::hosts_update_request(&request_id, registration_id, patch);
+        let SessionOutboundMessage::HostsUpdateResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected hosts.update.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    pub async fn hosts_remove(
+        &mut self,
+        registration_id: &str,
+    ) -> Result<paseo_protocol::HostsRemoveResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::hosts_remove_request(&request_id, registration_id);
+        let SessionOutboundMessage::HostsRemoveResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected hosts.remove.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    pub async fn hosts_route_open(
+        &mut self,
+        server_id: &str,
+        scope_id: &str,
+    ) -> Result<paseo_protocol::HostsRouteOpenResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::hosts_route_open_request(&request_id, server_id, scope_id);
+        let SessionOutboundMessage::HostsRouteOpenResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected hosts.route.open.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    pub async fn hosts_link_open(
+        &mut self,
+        channel_id: &str,
+        flow_control: Option<bool>,
+    ) -> Result<paseo_protocol::HostsLinkOpenResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::hosts_link_open_request(&request_id, channel_id, flow_control);
+        let SessionOutboundMessage::HostsLinkOpenResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected hosts.link.open.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    pub async fn tunnel_providers_list(
+        &mut self,
+    ) -> Result<paseo_protocol::TunnelProvidersListResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::tunnel_providers_list_request(&request_id);
+        let SessionOutboundMessage::TunnelProvidersListResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected tunnel.providers.list.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    pub async fn tunnel_exposures_list(
+        &mut self,
+        observe: bool,
+    ) -> Result<paseo_protocol::TunnelExposuresListResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::tunnel_exposures_list_request(&request_id, observe);
+        let SessionOutboundMessage::TunnelExposuresListResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected tunnel.exposures.list.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    pub async fn tunnel_exposure_open(
+        &mut self,
+        provider_id: &str,
+        target: paseo_protocol::TunnelTarget,
+        id: Option<&str>,
+    ) -> Result<paseo_protocol::TunnelExposureOpenResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::tunnel_exposure_open_request(&request_id, provider_id, target, id);
+        let SessionOutboundMessage::TunnelExposureOpenResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected tunnel.exposure.open.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    pub async fn tunnel_exposure_close(
+        &mut self,
+        exposure_id: &str,
+    ) -> Result<paseo_protocol::TunnelExposureCloseResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::tunnel_exposure_close_request(&request_id, exposure_id);
+        let SessionOutboundMessage::TunnelExposureCloseResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected tunnel.exposure.close.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    pub async fn workspace_script_tunnel_open(
+        &mut self,
+        workspace_id: &str,
+        script_name: &str,
+        provider_id: &str,
+    ) -> Result<paseo_protocol::WorkspaceScriptTunnelResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::workspace_script_tunnel_open_request(
+            &request_id,
+            workspace_id,
+            script_name,
+            provider_id,
+        );
+        let SessionOutboundMessage::WorkspaceScriptTunnelOpenResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected workspace.script.tunnel.open.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    pub async fn workspace_script_tunnel_close(
+        &mut self,
+        workspace_id: &str,
+        script_name: &str,
+    ) -> Result<paseo_protocol::WorkspaceScriptTunnelResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message =
+            crate::workspace_script_tunnel_close_request(&request_id, workspace_id, script_name);
+        let SessionOutboundMessage::WorkspaceScriptTunnelCloseResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected workspace.script.tunnel.close.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    pub async fn network_tunnel_create_ticket(
+        &mut self,
+    ) -> Result<paseo_protocol::NetworkTunnelCreateTicketResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::network_tunnel_create_ticket_request(&request_id);
+        let SessionOutboundMessage::NetworkTunnelCreateTicketResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected network.tunnel.create_ticket.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    pub async fn daemon_tailscale_set(
+        &mut self,
+        enabled: bool,
+        confirmed: Option<bool>,
+    ) -> Result<paseo_protocol::DaemonTailscaleSetResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::daemon_tailscale_set_request(&request_id, enabled, confirmed);
+        let SessionOutboundMessage::DaemonTailscaleSetResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected daemon.tailscale.set.response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
     /// Fetch the legacy provider snapshot from hosts with `providerUsageList`.
     pub async fn provider_usage_list(&mut self) -> Result<ProviderUsageListResponse, ClientError> {
         let request_id = new_request_id();
@@ -1853,12 +2162,10 @@ impl DaemonClient {
         self.unrecognized_frames
     }
 
-    /// Send a session message without waiting for a response. Used by
-    /// streaming commands that interleave requests with unsolicited frames.
     /// Whether the transport failed or the daemon closed the connection: every later request
     /// on this client fails, and only a new connection can reach the daemon again.
     pub fn is_closed(&self) -> bool {
-        self.transport_lost
+        self.writer.is_none()
     }
 
     /// Notes a failure of the connection itself (not of one request) in `result`.
@@ -1867,11 +2174,13 @@ impl DaemonClient {
             result,
             Err(ClientError::Closed { .. } | ClientError::Connect { .. })
         ) {
-            self.transport_lost = true;
+            self.disconnect();
         }
         result
     }
 
+    /// Send a session message without waiting for a response. Used by
+    /// streaming commands that interleave requests with unsolicited frames.
     pub async fn send(&mut self, message: SessionInboundMessage) -> Result<(), ClientError> {
         let result = self
             .write_message(WSInboundMessage::Session { message })
@@ -1904,7 +2213,6 @@ impl DaemonClient {
 
     async fn fail_frames(&mut self, reason: &'static str) -> ClientError {
         use tokio_tungstenite::tungstenite::protocol::CloseFrame;
-        self.transport_lost = true;
         self.reader.take();
         if let Some(mut writer) = self.writer.take() {
             let close = CloseFrame {
@@ -1917,6 +2225,19 @@ impl DaemonClient {
     }
 
     async fn write_logical(&mut self, message: LogicalMessage) -> Result<(), ClientError> {
+        if let Some(route) = &self.route {
+            let Ok(messages) = route.wrap(message) else {
+                return Err(self.fail_frames("Transport send failed").await);
+            };
+            for message in messages {
+                self.write_carrier(message).await?;
+            }
+            return Ok(());
+        }
+        self.write_carrier(message).await
+    }
+
+    async fn write_carrier(&mut self, message: LogicalMessage) -> Result<(), ClientError> {
         let Ok(frames) = self.encoder.encode(message) else {
             return Err(self.fail_frames("Transport send failed").await);
         };
@@ -1954,7 +2275,16 @@ impl DaemonClient {
                 Message::Binary(bytes) => WireFrame::Binary(bytes.to_vec()),
                 control => return Ok(control),
             };
-            match self.decoder.push(wire) {
+            let mut decoded = self.decoder.push(wire);
+            if let Some(route) = &mut self.route
+                && let Ok(Some(message)) = decoded
+            {
+                let Some(inner) = route.extract(message)? else {
+                    continue;
+                };
+                decoded = route.decoder.push(inner);
+            }
+            match decoded {
                 Ok(None) => continue,
                 Ok(Some(LogicalMessage::Text(text))) => return Ok(Message::text(text)),
                 Ok(Some(LogicalMessage::Binary(bytes))) => return Ok(Message::binary(bytes)),
@@ -2527,22 +2857,24 @@ impl DaemonClient {
     }
 
     pub async fn close(mut self) {
-        if let Some(mut writer) = self.writer.take() {
-            let _ = timeout(CLOSE_TIMEOUT, writer.close()).await;
+        if let Some(writer) = self.writer.take() {
+            transport::close(writer, self.route.take()).await;
         }
+    }
+
+    fn disconnect(&mut self) {
         self.reader.take();
+        if let Some(writer) = self.writer.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            drop(runtime.spawn(transport::close(writer, self.route.take())));
+        }
     }
 }
 
 impl Drop for DaemonClient {
     fn drop(&mut self) {
-        if let Some(mut writer) = self.writer.take()
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
-        {
-            drop(runtime.spawn(async move {
-                let _ = writer.close().await;
-            }));
-        }
+        self.disconnect();
     }
 }
 
@@ -3863,6 +4195,64 @@ mod tests {
             received
         });
         (listen, server)
+    }
+
+    #[tokio::test]
+    async fn routed_handshake_filters_carrier_frames_pins_the_destination_and_closes() {
+        use serde_json::json;
+        const MANAGER: &str = r#"{"type":"session","message":{"type":"status","payload":{"status":"server_info","protocolVersion":1,"serverId":"manager","features":{"connectedHosts":true}}}}"#;
+        let home = tempfile::tempdir().unwrap();
+        let identity = ClientIdentity::new(ClientType::Cli, "cli", "1.0.0", "cli-client-id");
+        for target in ["srv_1", "wrong"] {
+            let (listen, server) = scripted_daemon(MANAGER, |request| {
+                let (kind, id) = request_message(request);
+                match kind {
+                    "hosts.route.open.request" => {
+                        Uuid::parse_str(request["message"]["scopeId"].as_str().unwrap()).unwrap();
+                        vec![
+                            ACTIVITY_LOG_FRAME.to_string(),
+                            session_frame(json!({"type":"hosts.route.open.response","payload":{"requestId":id,"routeId":"chosen"}})),
+                        ]
+                    }
+                    "hosts.route.frame.request" => {
+                        let hello: Value = serde_json::from_str(request["message"]["data"].as_str().unwrap()).unwrap();
+                        assert_eq!(hello["type"], "hello");
+                        assert!(hello.get("auth").is_none());
+                        vec![
+                            MANAGER.into(),
+                            session_frame(json!({"type":"hosts.route.closed","payload":{"subscriptionId":"other","code":"host_offline","message":"offline"}})),
+                            session_frame(json!({"type":"hosts.route.frame","payload":{"subscriptionId":"chosen","data":OWNED_SERVER_INFO_FRAME,"binary":false}})),
+                            session_frame(json!({"type":"hosts.route.frame","payload":{"subscriptionId":"chosen","data":r#"{"type":"pong"}"#,"binary":false}})),
+                        ]
+                    }
+                    "hosts.route.close.request" => vec![],
+                    _ => panic!("unexpected carrier request {kind}"),
+                }
+            }).await;
+            let result =
+                DaemonClient::connect_routed(&listen, home.path(), TEST_TIMEOUT, &identity, target)
+                    .await;
+            if target == "srv_1" {
+                let mut client = result.unwrap();
+                assert!(matches!(
+                    timeout(TEST_TIMEOUT, client.next_frame())
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    Some(WSOutboundMessage::Pong)
+                ));
+                drop(client);
+            } else {
+                assert!(
+                    matches!(result, Err(ClientError::Protocol { message }) if message.contains("wrong"))
+                );
+            }
+            let requests = timeout(TEST_TIMEOUT, server).await.unwrap().unwrap();
+            assert_eq!(
+                requests.last().unwrap()["message"],
+                json!({"type":"hosts.route.close.request","routeId":"chosen"})
+            );
+        }
     }
 
     #[test]

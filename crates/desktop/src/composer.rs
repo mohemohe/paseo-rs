@@ -277,6 +277,8 @@ pub struct ProviderCatalog {
     /// The provider's display name (`label`), the model menu's group header.
     pub label: Option<String>,
     pub models: Vec<ModelChoice>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shown_models: Vec<String>,
     pub modes: Vec<ModeChoice>,
     pub default_mode: Option<String>,
     /// The daemon was still loading the provider (`status: "loading"`), as upstream's is
@@ -1460,6 +1462,7 @@ impl ProviderCatalog {
             loading: false,
             error: None,
             mode_error: None,
+            shown_models: Vec::new(),
             additional_providers: Vec::new(),
         }
     }
@@ -2355,7 +2358,7 @@ pub(crate) fn ensure_catalog(state: &mut State) {
     }
 }
 
-fn request_catalog(state: &mut State) {
+pub(crate) fn request_catalog(state: &mut State) {
     let Some(key) = &state.compose.catalog_key else {
         return;
     };

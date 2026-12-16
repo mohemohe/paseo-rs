@@ -99,6 +99,8 @@ async fn checkout(host: &str, mode: &str) -> (Value, Value, String) {
             listen: "0".into(),
         },
         DaemonIntegrations {
+            network_interfaces: std::sync::Arc::new(paseo_daemon::integrations::OfflineNetworkInterfaces::default()),
+            tunnels: Vec::new(),
             gh_program: root.path().join("missing-gh"),
             ssh_program: root.path().join("missing-ssh"),
             glab_program: glab,
