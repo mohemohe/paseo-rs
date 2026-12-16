@@ -86,6 +86,28 @@ struct Sources {
     summaries: BTreeMap<String, Value>,
 }
 
+// Drop journal payloads (especially repeated API request contexts) as each
+// line is read, before collecting root, sidechain or workflow history.
+fn replay_records(file: File, mut visit: impl FnMut(Value)) -> io::Result<()> {
+    all_records(file, |row| {
+        let keep = match row["type"].as_str() {
+            Some("user" | "assistant") => true,
+            Some("attachment") => {
+                row["attachment"]["type"] == "queued_command"
+                    && row["attachment"]["commandMode"] == "prompt"
+            }
+            Some("system") => row["subtype"] == "task_notification",
+            Some("queue-operation") => row["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("<task-notification>")),
+            _ => false,
+        };
+        if keep {
+            visit(row);
+        }
+    })
+}
+
 impl Sources {
     fn record(&mut self, row: Value, root: bool) {
         if row["isSidechain"] != true {
@@ -129,7 +151,7 @@ impl Sources {
                             parts.next().map(|_| id)
                         });
                     let result = File::open(&path).and_then(|file| {
-                        all_records(file, |row| {
+                        replay_records(file, |row| {
                             if let Some(run) = run {
                                 if row["type"] != "user"
                                     || blocks(&row).any(|b| b["type"] == "tool_result")
@@ -205,7 +227,7 @@ impl PersistedSession {
             return Ok(SessionReplay::default());
         };
         let mut sources = Sources::default();
-        all_records(file, |row| sources.record(row, true))?;
+        replay_records(file, |row| sources.record(row, true))?;
         sources.discover(&dir.join(session_id));
         Ok(sources.replay(session_id))
     }

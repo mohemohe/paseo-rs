@@ -7,7 +7,7 @@ use std::path::Path;
 use paseo_agent::{PersistedSession, read_session_history};
 use paseo_protocol::{
     AgentStreamEvent, AgentTimelineItem as Item, ProviderSubagentState,
-    ProviderSubagentStatus as Status, ToolCallStatus,
+    ProviderSubagentStatus as Status, ToolCallDetail, ToolCallStatus,
 };
 use serde_json::{Value, json};
 
@@ -83,6 +83,35 @@ fn replay(root: &Path, parent: &[Value]) -> BTreeMap<String, Child> {
         }
     }
     children
+}
+
+#[test]
+fn request_journal_does_not_change_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rows = vec![
+        call("task", "Task", json!({})),
+        sidechain("abc", "answer", EARLY),
+        result("task", json!("agentId: abc")),
+    ];
+    let read = |rows: &[Value]| {
+        write(dir.path(), "../replay-session.jsonl", rows);
+        let replay = PersistedSession::read_replay(dir.path(), "replay-session", None).unwrap();
+        let children = replay
+            .children
+            .into_iter()
+            .map(|entry| (entry.timestamp, entry.event))
+            .collect::<Vec<_>>();
+        assert!(!children.is_empty());
+        (replay.root, children)
+    };
+    let expected = read(&rows);
+    let blob = json!({"type":"api-request-blob","request":{"messages":rows}});
+    rows.insert(0, blob.clone());
+    rows.push(blob);
+    rows.push(
+        json!({"type":"api-request-blob","isSidechain":true,"agentId":"abc","timestamp":LATE}),
+    );
+    assert_eq!(read(&rows), expected);
 }
 
 #[test]
@@ -277,7 +306,8 @@ fn resumed_background_task_keeps_launch_id_and_routes_owned_notifications() {
         "tool_use_id":"launch","status":"stopped"});
     let complete = json!({"type":"queue-operation","operation":"enqueue",
         "content":"<task-notification><task-id>abc</task-id><tool-use-id>send</tool-use-id><status>completed</status></task-notification>"});
-    let shell = json!({"type":"system","subtype":"task_notification","task_id":"job",
+    let body = "<task-notification><result>working directory</result><output-file>job.log</output-file></task-notification>";
+    let shell = json!({"content":body,"type":"system","subtype":"task_notification","task_id":"job",
         "tool_use_id":"shell","summary":"Shell done","status":"completed","timestamp":LATE});
     write(
         dir.path(),
@@ -304,9 +334,18 @@ fn resumed_background_task_keeps_launch_id_and_routes_owned_notifications() {
             }
             AgentStreamEvent::ProviderSubagentTimeline {
                 subagent_id,
-                item: Item::ToolCall { name, .. },
+                item:
+                    Item::ToolCall {
+                        name,
+                        detail: ToolCallDetail::PlainText { label, text, .. },
+                        metadata: Some(metadata),
+                        ..
+                    },
                 ..
             } if name == "task_notification" => {
+                assert_eq!(label.as_deref(), Some("Shell done"));
+                assert_eq!(text.as_deref(), Some(body));
+                assert_eq!(metadata["outputFile"], "job.log");
                 assert_eq!(subagent_id, "launch");
                 assert_eq!(entry.timestamp.as_deref(), Some(LATE));
                 routed = true;

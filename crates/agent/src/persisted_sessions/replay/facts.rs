@@ -152,6 +152,8 @@ pub(super) struct Notification {
     tasks: Vec<String>,
     status: Option<String>,
     summary: Option<String>,
+    raw: Option<String>,
+    output_file: Option<String>,
 }
 
 impl Notification {
@@ -199,6 +201,10 @@ impl Notification {
                 .or_else(|| tag("tool_use_id")),
             status: trimmed(&row["status"]).or_else(|| tag("status")),
             summary: trimmed(&row["summary"]).or_else(|| tag("summary")),
+            output_file: trimmed(&row["output_file"])
+                .or_else(|| tag("output-file"))
+                .or_else(|| tag("output_file")),
+            raw: (!raw.is_empty()).then_some(raw),
         })
     }
 
@@ -247,6 +253,9 @@ impl Notification {
         if let Some(status) = self.status {
             metadata.insert("status".into(), json!(status));
         }
+        if let Some(path) = self.output_file {
+            metadata.insert("outputFile".into(), json!(path));
+        }
         SessionHistoryEntry {
             timestamp: timestamp(row),
             item: AgentTimelineItem::ToolCall {
@@ -255,7 +264,7 @@ impl Notification {
                 name: "task_notification".into(),
                 detail: ToolCallDetail::PlainText {
                     label: self.summary.clone(),
-                    text: self.summary,
+                    text: self.raw.or(self.summary),
                     icon: Some("wrench".into()),
                 },
                 metadata: Some(metadata),

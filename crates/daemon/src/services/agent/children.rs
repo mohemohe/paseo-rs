@@ -20,8 +20,10 @@ use super::iso8601_utc_now;
 
 pub(super) type ChildHistory = Vec<(Option<String>, AgentStreamEvent)>;
 
+pub(super) type Children = std::sync::Arc<tokio::sync::Mutex<ChildStore>>;
+
 #[derive(Default)]
-pub(super) struct Children {
+pub(super) struct ChildStore {
     parents: HashMap<String, HashMap<String, ProviderSubagentDescriptor>>,
     retired: HashMap<String, HashSet<String>>,
     // Use the same incremental projection and cursor rules as the main timeline,
@@ -35,7 +37,7 @@ fn update(payload: ProviderSubagentUpdatePayload) -> SessionOutboundMessage {
     }
 }
 
-impl Children {
+impl ChildStore {
     pub(super) fn retire(
         &mut self,
         parent: &str,
@@ -417,7 +419,7 @@ mod tests {
 
     #[test]
     fn rewind_deletes_descendant_history_and_preserves_unrelated_children() {
-        let mut children = Children::default();
+        let mut children = ChildStore::default();
         for (id, parent, tool) in [
             ("child", None, "retired"),
             ("nested", Some("child"), "inner"),
@@ -491,7 +493,7 @@ mod tests {
     #[test]
     fn pages_folded_tool_calls_and_assistant_chunks_by_source_cursor() {
         use paseo_protocol::{ToolCallDetail, ToolCallStatus};
-        let mut children = Children::default();
+        let mut children = ChildStore::default();
         let tool = |status| AgentTimelineItem::ToolCall {
             agent_message: None,
             call_id: "call".into(),
@@ -518,7 +520,7 @@ mod tests {
         }
         let page = |direction, cursor| {
             let SessionOutboundMessage::ProviderSubagentTimelineResponse { payload } =
-                Children::timeline(
+                ChildStore::timeline(
                     Some(&children),
                     "r".into(),
                     "parent".into(),
@@ -569,7 +571,7 @@ mod tests {
 
     #[test]
     fn implicit_child_preserves_descriptor_and_pages_across_upserts() {
-        let mut children = Children::default();
+        let mut children = ChildStore::default();
         for i in 1..=4 {
             let pushes = children.append(
                 "parent",
@@ -616,7 +618,7 @@ mod tests {
         assert_eq!(descriptor.created_at, created);
         let page = |direction, cursor, limit| {
             let SessionOutboundMessage::ProviderSubagentTimelineResponse { payload } =
-                Children::timeline(
+                ChildStore::timeline(
                     Some(&children),
                     "r".into(),
                     "parent".into(),
@@ -658,7 +660,7 @@ mod tests {
         assert_eq!(stale.rows[0].seq, 4);
         let gap = page(None, cursor(8), Some(1));
         assert!(gap.gap && gap.reset && !gap.stale_cursor);
-        let missing = Children::timeline(
+        let missing = ChildStore::timeline(
             Some(&children),
             "r".into(),
             "other".into(),
