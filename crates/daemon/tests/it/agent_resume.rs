@@ -388,6 +388,14 @@ struct StoppedAgent {
 /// Creates an agent, completes one turn (sent with `message_id` when given), and stops the
 /// daemon, leaving a stored agent whose Claude session is no longer running.
 async fn stopped_agent_with_completed_turn(fake: &Path, message_id: Option<&str>) -> StoppedAgent {
+    stopped_agent_with_script(fake, message_id, "stream").await
+}
+
+async fn stopped_agent_with_script(
+    fake: &Path,
+    message_id: Option<&str>,
+    script: &str,
+) -> StoppedAgent {
     let home = tempfile::tempdir().expect("temp PASEO_HOME");
     let workdir = tempfile::tempdir().expect("temp agent working directory");
     let record_dir = home.path().join("fake-claude-record");
@@ -395,7 +403,8 @@ async fn stopped_agent_with_completed_turn(fake: &Path, message_id: Option<&str>
 
     let handle = start_test_daemon(home.path()).await;
     let mut client = connect(handle.local_addr()).await;
-    let agent_id = create_agent(&mut client, "create", workdir.path(), &record_dir).await;
+    let agent_id =
+        create_agent_with_script(&mut client, "create", workdir.path(), &record_dir, script).await;
     run_turn(
         &mut client,
         "send-first",
@@ -682,7 +691,17 @@ async fn resume_failure_is_classified_when_claude_exits_during_resume() {
     // The stored launch env drives the fake on relaunch: make the resumed CLI exit before
     // completing its initialize handshake.
     set_stored_fake_script(stopped.home.path(), &stopped.agent_id, "descendant-exit");
+    assert_resume_startup_failure(&stopped).await;
+}
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resume_startup_error_only_fails_the_resumed_launch() {
+    let fake = fake_claude::find().expect("fake Claude");
+    let stopped = stopped_agent_with_script(&fake, None, "resume-startup-error").await;
+    assert_resume_startup_failure(&stopped).await;
+}
+
+async fn assert_resume_startup_failure(stopped: &StoppedAgent) {
     let handle = start_test_daemon(stopped.home.path()).await;
     let (error, activity) =
         send_expecting_resume_failure(handle.local_addr(), &stopped.agent_id).await;
@@ -1028,6 +1047,43 @@ async fn missing_resumed_conversation_retires_child_before_next_send() {
     assert_eq!(agent["lastError"], expected, "{agent}");
     run_turn(&mut client, "fresh", id, "third prompt", None).await;
     assert!(flag_value(&recorded_argv(&stopped.record_dir), "--resume").is_none());
+    drop(client);
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test]
+async fn missing_conversation_for_another_id_preserves_the_resumed_session() {
+    let fake = fake_claude::find().expect("fake Claude");
+    let stopped = stopped_agent_with_script(&fake, None, "missing-resume-mismatch").await;
+    let id = &stopped.agent_id;
+    let handle = start_test_daemon(stopped.home.path()).await;
+    let mut client = connect(handle.local_addr()).await;
+    send_prompt(&mut client, "mismatch", id, "second prompt").await;
+    loop {
+        let message = receive_session_message(&mut client).await;
+        assert!(
+            !is_stream_event(&message, id, "turn_completed"),
+            "{message}"
+        );
+        if is_stream_event(&message, id, "turn_failed") {
+            let other = message["payload"]["event"]["error"]
+                .as_str()
+                .and_then(|error| error.strip_prefix("No conversation found with session ID: "))
+                .expect("missing conversation error");
+            assert!(!other.is_empty());
+            assert_ne!(other, stopped.session_id);
+            break;
+        }
+    }
+    assert_eq!(
+        flag_value(&recorded_argv(&stopped.record_dir), "--resume"),
+        Some(stopped.session_id.as_str())
+    );
+    let agent = fetch_agent(&mut client, "failed", id).await;
+    assert_eq!(
+        agent["persistence"]["sessionId"], stopped.session_id,
+        "{agent}"
+    );
     drop(client);
     shutdown_cleanly(handle).await;
 }

@@ -1211,6 +1211,203 @@ async fn vertical_slice_workspace_agent_interrupt_and_plugin_panel() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interrupted_agent_restarts_with_saved_session() {
+    let Some(fake_claude) = fake_claude_path() else {
+        eprintln!(
+            "skipping interrupt-exit test: paseo-agent-fake-claude is not present next to the test target directory"
+        );
+        return;
+    };
+    let home = tempfile::tempdir().expect("temporary interrupt-exit daemon home");
+    write_vertical_slice_config(&home, &fake_claude);
+    let workspace_path = home.path().join("workspace");
+    fs::create_dir(&workspace_path).expect("create workspace directory");
+    let record_dir = workspace_path.join("interrupt-record");
+    fs::create_dir(&record_dir).expect("create interrupt fake-Claude record directory");
+
+    let daemon = start_test_daemon(&home).await;
+    let endpoint = daemon.local_addr().to_string();
+    let bridge = spawn_test_bridge(&home);
+    wait_for_event(&bridge.events, |event| {
+        matches!(
+            event,
+            BridgeEvent::ConnectionChanged(ConnectionStatus::Connected { .. })
+        )
+    });
+    let mut client = bounded(DaemonClient::connect(
+        &endpoint,
+        home.path(),
+        Duration::from_secs(2),
+        &test_identity(),
+    ))
+    .await
+    .expect("interrupt-exit client should connect");
+    let mut stash = VecDeque::new();
+    let (workspace_id, _) =
+        create_workspace_stashing(&mut client, &mut stash, &workspace_path).await;
+    subscribe_agent_directory(&mut client, &mut stash).await;
+    let agent = create_fake_agent_stashing(
+        &mut client,
+        &mut stash,
+        &workspace_id,
+        &workspace_path,
+        "interrupt-exit",
+        &record_dir,
+    )
+    .await;
+    observe_timeline_stashing(&mut client, &mut stash, &agent.id).await;
+    wait_for_agent_in_bridge_directory(&bridge.events, &workspace_id, &agent.id);
+
+    bridge
+        .commands
+        .send(BridgeCommand::SelectAgent {
+            agent_id: agent.id.clone(),
+        })
+        .expect("select the interrupt agent");
+    bridge
+        .commands
+        .send(BridgeCommand::SendPrompt {
+            agent_id: agent.id.clone(),
+            text: "hold this vertical-slice turn".to_owned(),
+        })
+        .expect("send held prompt command");
+    wait_for_agent_stream_event(
+        &mut client,
+        &mut stash,
+        &agent.id,
+        "held turn start",
+        |event| matches!(event, AgentStreamEvent::TurnStarted { .. }),
+    )
+    .await;
+    stash.clear(); // Only count idle notifications after the held turn started.
+    bridge
+        .commands
+        .send(BridgeCommand::InterruptAgent {
+            agent_id: agent.id.clone(),
+        })
+        .expect("send interrupt command");
+    wait_for_agent_stream_event(
+        &mut client,
+        &mut stash,
+        &agent.id,
+        "held turn cancellation",
+        |event| matches!(event, AgentStreamEvent::TurnCanceled { .. }),
+    )
+    .await;
+    // The terminal result publishes Idle, then EOF immediately publishes Closed.
+    // Read the transient idle event from the subscription and wait for teardown
+    // before sending, so the second prompt targets a new process.
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    let canceled_snapshot = loop {
+        let snapshot = fetch_agent_snapshot_stashing(&mut client, &mut stash, &agent.id).await;
+        if matches!(snapshot.status, ProtocolAgentStatus::Closed) {
+            break snapshot;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected closed, got {:?}",
+            snapshot.status
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert!(
+        stash.iter().any(|message| match message {
+            SessionOutboundMessage::AgentUpdate { payload } => matches!(
+                payload.as_ref(),
+                paseo_protocol::AgentUpdatePayload::Upsert { agent: snapshot, .. }
+                    if snapshot.id == agent.id
+                        && matches!(snapshot.status, ProtocolAgentStatus::Idle)
+                        && snapshot.active_turn.as_value().is_none()
+            ),
+            _ => false,
+        }),
+        "expected idle after cancellation"
+    );
+    let canceled_persistence = canceled_snapshot
+        .persistence
+        .as_option()
+        .expect("interrupted agent should keep a persistence handle")
+        .clone();
+    assert_eq!(canceled_persistence.provider, "claude");
+    assert_eq!(canceled_persistence.session_id, FAKE_CLAUDE_SESSION_ID);
+
+    let recorded_argv = || {
+        serde_json::from_slice::<Vec<String>>(
+            &fs::read(record_dir.join("argv.json")).expect("recorded Claude argv"),
+        )
+        .expect("valid Claude argv")
+    };
+    fn resume_id(argv: &[String]) -> Option<&str> {
+        argv.iter().enumerate().find_map(|(index, arg)| {
+            if arg == "--resume" {
+                argv.get(index + 1).map(String::as_str)
+            } else {
+                arg.strip_prefix("--resume=")
+            }
+        })
+    }
+    assert_eq!(resume_id(&recorded_argv()), None);
+
+    bridge
+        .commands
+        .send(BridgeCommand::SendPrompt {
+            agent_id: agent.id.clone(),
+            text: "continue the interrupted session".to_owned(),
+        })
+        .expect("send continuation prompt command");
+    wait_for_assistant_timeline_text(&bridge.events, &agent.id, "Hello");
+    wait_for_agent_stream_event(
+        &mut client,
+        &mut stash,
+        &agent.id,
+        "continuation turn completion",
+        |event| matches!(event, AgentStreamEvent::TurnCompleted { .. }),
+    )
+    .await;
+    let continued_snapshot = wait_for_agent_idle(&mut client, &mut stash, &agent.id).await;
+    let continued_persistence = continued_snapshot
+        .persistence
+        .as_option()
+        .expect("continued agent should keep a persistence handle");
+    assert_eq!(
+        continued_persistence.session_id, canceled_persistence.session_id,
+        "the post-interrupt prompt should continue the same persisted provider session"
+    );
+
+    bounded(client.close()).await;
+    shutdown_bridge(&bridge);
+    shutdown_daemon(daemon).await;
+
+    let argv = recorded_argv();
+    assert_eq!(
+        resume_id(&argv),
+        Some(canceled_persistence.session_id.as_str()),
+        "expected resume with the interrupted session: {argv:?}"
+    );
+    assert!(argv.iter().any(|arg| arg == "--include-partial-messages"));
+    assert!(
+        !record_dir.join("stdin-2.jsonl").exists(),
+        "unexpected third launch"
+    );
+    for (file, prompt) in [
+        ("stdin-1.jsonl", "hold this vertical-slice turn"),
+        ("stdin.jsonl", "continue the interrupted session"),
+    ] {
+        let recording = fs::read_to_string(record_dir.join(file)).expect("recorded Claude stdin");
+        let users: Vec<_> = recording
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("valid frame"))
+            .filter(|frame| frame["type"] == "user")
+            .collect();
+        assert_eq!(users.len(), 1, "{file}: {users:?}");
+        assert!(
+            users[0]["message"]["content"].to_string().contains(prompt),
+            "{file}: {users:?}"
+        );
+    }
+}
+
 /// A real tool call's running updates and its completion reach the desktop as separate live rows.
 /// Every update carries the turn the call started in, so folded as upstream's reducer folds them
 /// (by call id and turn), they show as one completed tool row.
