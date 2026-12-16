@@ -53,7 +53,7 @@ impl ScheduleRunner for AgentRunner {
                     let text = schedule_prompt(&schedule, &run_id);
                     self.agents.send_schedule_prompt(agent_id, text).await?;
                     progress.set_agent_id(agent_id.clone()).await;
-                    self.wait(agent_id).await
+                    self.wait(agent_id, &schedule.target).await
                 }
                 ScheduleTarget::NewAgent { config } => {
                     self.run_new_agent(&schedule, &run_id, config, progress)
@@ -142,7 +142,7 @@ impl AgentRunner {
             Err(error) => Err(error.clone().into()),
             Ok(snapshot) => match (snapshot.error.as_option(), agent) {
                 (Some(error), _) => Err(error.clone().into()),
-                (None, Some(agent)) => self.wait(&agent.id).await,
+                (None, Some(agent)) => self.wait(&agent.id, &schedule.target).await,
                 (None, None) => Err("Scheduled agent creation failed".to_owned().into()),
             },
         };
@@ -189,8 +189,15 @@ impl AgentRunner {
         self.agents.create_scheduled_agent(request).await
     }
 
-    async fn wait(&self, id: &str) -> Result<ScheduleRunOutcome, ScheduleRunError> {
-        let result = self.agents.wait_for_schedule_turn(id.to_owned()).await;
+    async fn wait(
+        &self,
+        id: &str,
+        target: &ScheduleTarget,
+    ) -> Result<ScheduleRunOutcome, ScheduleRunError> {
+        let (result, first_turn_canceled) = self.agents.wait_for_schedule_turn(id).await;
+        if matches!(target, ScheduleTarget::NewAgent { .. }) && first_turn_canceled {
+            return Err(format!("Scheduled agent {id} was canceled").into());
+        }
         match result.status {
             WaitForFinishStatus::Idle => Ok(ScheduleRunOutcome {
                 output: result

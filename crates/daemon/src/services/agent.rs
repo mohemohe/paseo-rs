@@ -502,6 +502,9 @@ struct LiveAgentState {
     queue_publication: Arc<Mutex<()>>,
     slash_commands: Vec<paseo_protocol::AgentSlashCommand>,
     active_turn: Option<AgentActiveTurn>,
+    // New-agent schedules dispatch the first turn. Preserve its outcome even
+    // if a queued successor finishes before the schedule waiter resumes.
+    first_turn_canceled: Option<bool>,
     // The Claude init frame can omit the prompt id even when the result includes it.
     // Keep submission order when a successor is dispatched before the previous result.
     pending_turn_ids: VecDeque<String>,
@@ -1092,17 +1095,26 @@ impl AgentService {
 
     pub(super) async fn wait_for_schedule_turn(
         &self,
-        id: String,
-    ) -> paseo_protocol::WaitForFinishResponsePayload {
-        history::wait_for_finish(
+        id: &str,
+    ) -> (paseo_protocol::WaitForFinishResponsePayload, bool) {
+        let result = history::wait_for_finish(
             self.inner.clone(),
             &WaitForFinishRequestPayload {
-                agent_id: id,
+                agent_id: id.to_owned(),
                 request_id: String::new(),
                 timeout_ms: None,
             },
         )
-        .await
+        .await;
+        let first_turn_canceled = self
+            .inner
+            .state
+            .lock()
+            .await
+            .live
+            .get(id)
+            .is_some_and(|live| live.first_turn_canceled == Some(true));
+        (result, first_turn_canceled)
     }
 
     pub(super) async fn launch_standalone_agent(
@@ -6330,6 +6342,8 @@ async fn update_live_agent_state(
                 live.queued_successor_turns.remove(id);
                 live.pending_turn_ids.retain(|pending| pending != id);
             }
+            live.first_turn_canceled
+                .get_or_insert(matches!(event, AgentStreamEvent::TurnCanceled { .. }));
             live.active_turn = None;
         }
         AgentStreamEvent::PermissionRequested { request, .. } => {
