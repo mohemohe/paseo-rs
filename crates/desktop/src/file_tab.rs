@@ -40,10 +40,19 @@ impl Model {
         self.base.is_some()
     }
 
-    pub(crate) fn dirty(&self) -> bool {
+    // Use the disk size so a draft that grows too large can still be trimmed.
+    pub(crate) fn read_only(&self) -> bool {
         self.base
             .as_ref()
-            .is_some_and(|(_, text)| *text != self.edit.text)
+            .is_some_and(|(_, text)| text.len() as u64 > MAX_EDITABLE_BYTES)
+    }
+
+    pub(crate) fn dirty(&self) -> bool {
+        !self.read_only()
+            && self
+                .base
+                .as_ref()
+                .is_some_and(|(_, text)| *text != self.edit.text)
     }
 
     pub(crate) fn saving(&self) -> bool {
@@ -52,6 +61,7 @@ impl Model {
 
     pub(crate) fn can_save(&self, overwrite: bool) -> bool {
         !self.saving()
+            && !self.read_only()
             && !self.reloading
             && self.edit.text.len() as u64 <= MAX_EDITABLE_BYTES
             && match &self.conflict {
@@ -61,7 +71,7 @@ impl Model {
             }
     }
 
-    pub(super) fn close(&self, tx: Commands<'_>) {
+    pub(crate) fn close(&self, tx: Commands<'_>) {
         if let Some(tx) = tx.filter(|_| !self.subscription_id.is_empty()) {
             let _ = tx.send(BridgeCommand::File(FileRequest {
                 subscription_id: self.subscription_id.clone(),
@@ -153,7 +163,9 @@ impl Model {
                 .base
                 .as_ref()
                 .is_some_and(|(old, _)| *old != stamp)
-                .then_some(Conflict::Changed(Some(stamp)));
+                .then_some(Conflict::Changed(
+                    (text.len() as u64 <= MAX_EDITABLE_BYTES).then_some(stamp),
+                ));
             return;
         }
         if self.edit.text != text {
@@ -218,10 +230,100 @@ impl Model {
     }
 }
 
+pub(crate) struct Discard {
+    workspace: String,
+    pub(crate) path: String,
+    pub(crate) explorer_was_open: bool,
+    was_active: bool,
+}
+
 impl State {
+    pub(super) fn request_file_discard(&mut self, path: &str) {
+        if self.file_discard.is_some() {
+            return;
+        }
+        self.file_discard = Some(Discard {
+            workspace: self.selected_workspace.clone(),
+            path: path.to_owned(),
+            explorer_was_open: self.explorer_open,
+            was_active: matches!(&self.active_tab, ActiveTab::Other(WorkspaceTab::File { path: active }) if active == path),
+        });
+        // Mount the explorer's dialog layer even when its tree is hidden.
+        self.explorer_open = true;
+    }
+
+    pub(crate) fn resolve_file_discard(&mut self, discard: bool) {
+        let Some(pending) = self.file_discard.take() else { return };
+        self.explorer_open = pending.explorer_was_open;
+        if pending.workspace != self.selected_workspace {
+            return;
+        }
+        let tab = WorkspaceTab::File { path: pending.path };
+        if discard {
+            super::finish_workspace_tab_close(self, &tab);
+        } else if pending.was_active {
+            super::select_workspace_tab(self, &tab);
+        }
+    }
+
     pub(crate) fn open_file_tab(&mut self, path: &str) {
         open_workspace_tab(self, WorkspaceTab::File { path: path.into() });
         self.ensure_file_tabs();
+    }
+
+    pub(crate) fn rename_file_tabs(&mut self, workspace: &str, old: &str, new: &str) {
+        let Some(layout) = self.workspace_tabs.get_mut(workspace) else {
+            return;
+        };
+        let moves: BTreeMap<_, _> = self
+            .files
+            .keys()
+            .filter(|(id, path)| id == workspace && crate::explorer::under(path, old))
+            .map(|(_, path)| (path.clone(), format!("{new}{}", &path[old.len()..])))
+            // A deleted destination may still have its own unsaved buffer.
+            .filter(|(_, to)| !self.files.contains_key(&(workspace.into(), to.clone())))
+            .collect();
+        if moves.is_empty() {
+            return;
+        }
+        let retarget = |tab: &mut WorkspaceTab| {
+            if let WorkspaceTab::File { path } = tab
+                && let Some(to) = moves.get(path)
+            {
+                path.clone_from(to);
+            }
+        };
+        layout.update_panes(|pane| {
+            for slot in pane
+                .slots
+                .iter_mut()
+                .chain(&mut pane.selected)
+                .chain(&mut pane.history)
+            {
+                if let WorkspaceTabSlot::Other(tab) = slot {
+                    retarget(tab);
+                }
+            }
+        });
+        self.layout.dirty = true;
+        if workspace == self.selected_workspace
+            && let ActiveTab::Other(tab) = &mut self.active_tab
+        {
+            retarget(tab);
+        }
+        for (from, to) in moves {
+            let mut file = self.files.remove(&(workspace.into(), from)).unwrap();
+            file.path.clone_from(&to);
+            if !file.subscription_id.is_empty() {
+                let tx = self.bridge_commands.as_ref();
+                file.close(tx);
+                file.saving = None;
+                file.refresh_after_save = false;
+                file.reloading = false;
+                file.read(tx, true);
+            }
+            self.files.insert((workspace.into(), to), file);
+        }
     }
 
     pub(super) fn ensure_file_tabs(&mut self) {
@@ -394,6 +496,23 @@ impl State {
 }
 
 #[cfg(test)]
+pub(crate) fn open_dirty_file(s: &mut State, path: &str) {
+    s.open_file_tab(path);
+    let file = s
+        .files
+        .get_mut(&(s.selected_workspace.clone(), path.into()))
+        .unwrap();
+    file.base = Some((
+        Stamp {
+            modified_at: "initial".into(),
+            revision: None,
+        },
+        String::new(),
+    ));
+    file.edit = TextEdit::new("edited");
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::state::{close_workspace_tab, select_workspace};
@@ -470,6 +589,77 @@ mod tests {
 
     fn edit(state: &mut State, value: &str) {
         state.active_file().unwrap().0.edit = TextEdit::new(value);
+    }
+
+    #[test]
+    fn rename_retargets_dirty_file_and_replaces_subscription() {
+        let (mut s, rx, old) = fixture();
+        let workspace = s.selected_workspace.clone();
+        let renamed = "src/lib.rs";
+        edit(&mut s, "draft");
+        s.rename_file_tabs(&workspace, PATH, renamed);
+        let tab = WorkspaceTab::File { path: renamed.into() };
+        assert_eq!(s.active_tab, ActiveTab::Other(tab.clone()));
+        let pane = s.workspace_tabs[&workspace].focused();
+        let slot = WorkspaceTabSlot::Other(tab);
+        assert!(pane.slots.contains(&slot));
+        assert_eq!(pane.selected.as_ref(), Some(&slot));
+        assert!(s.file_tab(PATH).is_none());
+        let close = request(&rx);
+        assert_eq!(close.subscription_id, old.subscription_id);
+        assert!(matches!(close.operation, FileOperation::Close));
+        let new = request(&rx);
+        assert_ne!(new.subscription_id, old.subscription_id);
+        assert!(matches!(&new.operation,
+            FileOperation::Read { path, subscribe: true, .. } if path == renamed));
+        content(&mut s, &new, "initial");
+        update(&mut s, &old, "stale");
+        assert!(s.file_tab(renamed).unwrap().dirty());
+        s.save_file(false);
+        assert!(matches!(request(&rx).operation,
+            FileOperation::Write { path, content, .. } if path == renamed && content == "draft"));
+    }
+
+    #[test]
+    fn large_text_is_visible_read_only_until_replaced_by_editable_text() {
+        let mut file = Model::default();
+        let stamp = || Stamp {
+            modified_at: "now".into(),
+            revision: None,
+        };
+        let large = "x".repeat(2 * 1024 * 1024);
+        file.load(stamp(), large.clone());
+        assert!(file.loaded() && file.read_only());
+        assert_eq!(file.edit.text, large);
+        assert!(!file.dirty() && !file.can_save(false) && !file.can_save(true));
+
+        file.load(stamp(), "x".repeat(MAX_EDITABLE_BYTES as usize));
+        assert!(!file.read_only());
+        file.edit.text.push('y');
+        assert!(file.dirty() && !file.read_only() && !file.can_save(false));
+        file.edit.text.truncate(2);
+        assert!(file.can_save(false));
+    }
+
+    #[test]
+    fn dirty_file_close_requires_confirmation_before_unsubscribing() {
+        let (mut s, rx, open) = fixture();
+        edit(&mut s, "keep this draft");
+        assert!(s.close_active_tab());
+        let spec = crate::spec();
+        let mut rt = rune::Runtime::new(s, spec.view, spec.size, rune::Env::new(true, 1.0));
+        rt.frame(0.);
+        rt.click("tab-cancel");
+        assert_eq!(rt.state.file_tab(PATH).unwrap().edit.text, "keep this draft");
+        assert!(!rx.try_iter().any(|cmd| matches!(cmd, BridgeCommand::File(_))));
+
+        assert!(rt.state.close_active_tab());
+        rt.frame(0.);
+        rt.click("tab-archive");
+        assert!(rt.state.file_tab(PATH).is_none());
+        let close = request(&rx);
+        assert_eq!(close.subscription_id, open.subscription_id);
+        assert!(matches!(close.operation, FileOperation::Close));
     }
 
     #[test]

@@ -43,7 +43,14 @@ pub enum DetailsTab {
 
 pub struct Details {
     pub tab: DetailsTab,
+    pub expanded_run: Option<String>,
     pub record: Option<Result<Box<StoredSchedule>, String>>,
+}
+
+impl Details {
+    pub(crate) fn toggle_run(&mut self, id: &str) {
+        self.expanded_run = (self.expanded_run.as_deref() != Some(id)).then(|| id.to_owned());
+    }
 }
 
 impl Request {
@@ -342,7 +349,7 @@ impl Schedules {
 impl State {
     pub(crate) fn schedules_details(&mut self, id: &str, tab: DetailsTab) {
         self.schedules.inspect_generation += 1;
-        self.schedules.details = Some(Details { tab, record: None });
+        self.schedules.details = Some(Details { tab, expanded_run: None, record: None });
         let request = Request::Inspect(id.into(), self.schedules.inspect_generation);
         if !send_host_command(self, BridgeCommand::Schedule(request.clone())) {
             self.schedules_received(request, Err("Daemon disconnected".into()));
@@ -1340,7 +1347,7 @@ mod tests {
         record.target = ScheduleTarget::Agent { agent_id: "abc".into() };
         assert!(!inspect_fields(&record, 0).iter().any(|(key,_)| *key == "ArchiveOnFinish"));
         let mut state = State::default();
-        state.schedules.details = Some(Details { tab: DetailsTab::Logs, record: None });
+        state.schedules.details = Some(Details { tab: DetailsTab::Logs, expanded_run: None, record: None });
         state.schedules_received(Request::Inspect("s1".into(), 0), Ok(Reply::Inspect(Some(Box::new(record)))));
         state.schedules_received(Request::Inspect("older".into(), 1), Err("stale".into()));
         let details = state.schedules.details.unwrap();
@@ -1351,6 +1358,17 @@ mod tests {
             ("Run ID","02".into()), ("Status","failed".into()), ("Started","1m ago".into()),
             ("Agent","abcdefg".into()), ("Output","partial".into()), ("Error","failed".into()),
         ]);
+    }
+
+    #[test]
+    fn logs_toggle_one_run_at_a_time() {
+        let mut details = Details { tab: DetailsTab::Logs, expanded_run: None, record: None };
+        details.toggle_run("a");
+        assert_eq!(details.expanded_run.as_deref(), Some("a"));
+        details.toggle_run("b");
+        assert_eq!(details.expanded_run.as_deref(), Some("b"));
+        details.toggle_run("b");
+        assert_eq!(details.expanded_run, None);
     }
 
     #[test]

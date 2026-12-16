@@ -518,8 +518,11 @@ fn push_group_rows(
     layer: &mut Vec<El>,
 ) {
     let (state, t) = (cx.state, cx.t);
-    for workspace in visibility.leading.iter().chain(visibility.visible.iter()) {
-        list.push_child(workspace_row(cx, workspace, group, layer));
+    if let Some(workspace) = visibility.leading {
+        list.push_child(workspace_row(cx, workspace, group, false, layer));
+    }
+    for workspace in &visibility.visible {
+        list.push_child(workspace_row(cx, workspace, group, true, layer));
     }
     if visibility.can_toggle {
         let group_key = match group {
@@ -956,6 +959,7 @@ fn workspace_row(
     cx: &ListCx<'_>,
     workspace: &Workspace,
     group: RowGroup<'_>,
+    draggable: bool,
     layer: &mut Vec<El>,
 ) -> El {
     let (state, t, kit) = (cx.state, cx.t, cx.kit);
@@ -1176,7 +1180,7 @@ fn workspace_row(
             }
             _ => None,
         };
-        if let Some(target) = drag {
+        if draggable && let Some(target) = drag {
             entry = drop_target(entry.drag_payload(target.clone()), target, cx);
         }
     }

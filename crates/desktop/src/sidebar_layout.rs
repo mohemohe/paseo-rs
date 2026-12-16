@@ -336,7 +336,7 @@ pub(crate) fn reorder(state: &mut State, source: &SidebarDrag, target: &SidebarD
             _ => continue,
         }
         visible.extend(
-            block.rows.leading.into_iter().chain(block.rows.visible)
+            block.rows.visible.into_iter()
                 .map(|w| format!("{server}:{}", w.id)),
         );
     }

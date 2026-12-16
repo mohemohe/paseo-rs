@@ -1045,6 +1045,8 @@ pub enum FileReply {
 }
 
 pub(crate) const MAX_EDITABLE_BYTES: u64 = 1024 * 1024;
+// v0.20.3 desktop uses the web plain-text source budget.
+const MAX_DISPLAY_BYTES: u64 = 50 * 1024 * 1024;
 const TOO_LARGE: &str = "このファイルは大きすぎて表示できません";
 const BINARY: &str = "バイナリプレビューが利用できません";
 
@@ -1088,7 +1090,7 @@ impl FileRequest {
                             if matches!(kind, Some(FileVersionKind::Binary | FileVersionKind::Image)) {
                                 return Ok(FileReply::ReadOnly(BINARY));
                             }
-                            if size > MAX_EDITABLE_BYTES {
+                            if size > MAX_DISPLAY_BYTES {
                                 return Ok(FileReply::ReadOnly(TOO_LARGE));
                             }
                         }
@@ -1097,7 +1099,7 @@ impl FileRequest {
                     }
                 }
                 let response = client
-                    .read_file(cwd, path, Some(MAX_EDITABLE_BYTES))
+                    .read_file(cwd, path, Some(MAX_DISPLAY_BYTES))
                     .await
                     .map_err(|e| e.to_string())?;
                 if let Some(error) = response.error {
@@ -1127,7 +1129,7 @@ impl FileRequest {
 fn file_content(file: paseo_protocol::FileExplorerFile) -> FileReply {
     if file.kind != "text" || file.encoding != "utf-8" {
         FileReply::ReadOnly(BINARY)
-    } else if file.size > MAX_EDITABLE_BYTES
+    } else if file.size > MAX_DISPLAY_BYTES
         || file.content.as_ref().is_none_or(|text| text.len() as u64 != file.size)
     {
         FileReply::ReadOnly(TOO_LARGE)
@@ -1152,6 +1154,9 @@ fn file_tab_never_edits_binary_oversized_or_partial_content() {
     file.size = 4;
     assert_eq!(file_content(file.clone()), FileReply::ReadOnly(TOO_LARGE));
     file.size = MAX_EDITABLE_BYTES + 1;
+    file.content = Some("x".repeat(file.size as usize));
+    assert!(matches!(file_content(file.clone()), FileReply::Content(_)));
+    file.size = MAX_DISPLAY_BYTES + 1;
     assert_eq!(file_content(file.clone()), FileReply::ReadOnly(TOO_LARGE));
     file.kind = "binary".into();
     file.content = None;
@@ -1229,16 +1234,190 @@ fn explorer_event(command: BridgeCommand, result: Result<ExplorerReply, String>)
     }
 }
 
-// Neither desktop nor the client depends on an HTTP client. Follow the session
-// download path and check completeness before touching the selected destination.
+const EXPLORER_DOWNLOAD_LIMIT: u64 = 64 * 1024 * 1024;
+
+fn download_transport(endpoint: &str) -> Option<paseo_client::DaemonTransport> {
+    let ws = endpoint.strip_prefix("http://").map(|s| format!("ws://{s}"));
+    let target = paseo_client::parse_daemon_endpoint(ws.as_deref().unwrap_or(endpoint)).ok()?;
+    Some(target.transport)
+}
+
+const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+async fn http_download(
+    mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    authority: &str,
+    token: &str,
+    destination: &Path,
+    size: Option<u64>,
+) -> io::Result<()> {
+    use tokio::io::{AsyncWriteExt, BufReader, BufWriter};
+    // Both daemons issue URL-safe tokens. Reject unexpected request delimiters.
+    if !token
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+    {
+        return Err(io::Error::other("Invalid file download token"));
+    }
+    let request = format!(
+        "GET /api/files/download?token={token} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
+    );
+    time::timeout(DOWNLOAD_IDLE_TIMEOUT, stream.write_all(request.as_bytes())).await??;
+
+    // Keep the original destination intact even on cancellation or a short body.
+    struct PartialDownload(PathBuf);
+    impl Drop for PartialDownload {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let path = destination.with_file_name(format!(".{}.part", new_request_id()));
+    let file = tokio::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)
+        .await?;
+    let partial = PartialDownload(path);
+    let mut writer = BufWriter::with_capacity(128 * 1024, file);
+    let received = read_download_response(BufReader::new(stream), &mut writer).await?;
+    if size.is_some_and(|expected| expected != received) {
+        return Err(io::Error::other("File transfer incomplete or file changed"));
+    }
+    writer.flush().await?;
+    drop(writer);
+    tokio::fs::rename(&partial.0, destination).await
+}
+
+async fn read_download_response(
+    mut reader: impl tokio::io::AsyncBufRead + Unpin,
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+) -> io::Result<u64> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+    async fn line(reader: &mut (impl tokio::io::AsyncBufRead + Unpin)) -> io::Result<String> {
+        let mut value = String::new();
+        time::timeout(
+            DOWNLOAD_IDLE_TIMEOUT,
+            reader.take(16 * 1024).read_line(&mut value),
+        )
+        .await??;
+        if !value.ends_with("\r\n") {
+            return Err(io::Error::other("Invalid HTTP download response"));
+        }
+        value.truncate(value.len() - 2);
+        Ok(value)
+    }
+
+    let status = line(&mut reader).await?;
+    let mut fields = status.split_ascii_whitespace();
+    if !matches!(fields.next(), Some("HTTP/1.0" | "HTTP/1.1")) {
+        return Err(io::Error::other("Invalid HTTP download status"));
+    }
+    let code = fields.next().unwrap_or_default();
+    if code != "200" {
+        return Err(io::Error::other(format!(
+            "File download failed (HTTP {code})"
+        )));
+    }
+    let mut length = None;
+    let mut chunked = false;
+    loop {
+        let header = line(&mut reader).await?;
+        if header.is_empty() {
+            break;
+        }
+        let (name, value) = header
+            .split_once(':')
+            .ok_or_else(|| io::Error::other("Invalid header"))?;
+        if name.eq_ignore_ascii_case("content-length") {
+            length = Some(value.trim().parse::<u64>().map_err(io::Error::other)?);
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            chunked = value.trim().eq_ignore_ascii_case("chunked");
+        }
+    }
+    let mut received = 0;
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        let size = if chunked {
+            let header = line(&mut reader).await?;
+            let size = header.split(';').next().unwrap_or_default().trim();
+            u64::from_str_radix(size, 16).map_err(io::Error::other)?
+        } else {
+            length.ok_or_else(|| io::Error::other("Missing download length"))?
+        };
+        if size == 0 {
+            if chunked {
+                while !line(&mut reader).await?.is_empty() {}
+            }
+            return Ok(received);
+        }
+        let mut body = (&mut reader).take(size);
+        while body.limit() != 0 {
+            let n = time::timeout(DOWNLOAD_IDLE_TIMEOUT, body.read(&mut buffer)).await??;
+            if n == 0 {
+                return Err(io::Error::other("Incomplete download"));
+            }
+            writer.write_all(&buffer[..n]).await?;
+            received += n as u64;
+        }
+        if !chunked {
+            return Ok(received);
+        }
+        if !line(&mut reader).await?.is_empty() {
+            return Err(io::Error::other("Invalid download chunk"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn explorer_download_decodes_chunks_and_rejects_failed_or_incomplete_responses() {
+    let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n\xff\0\r\n1\r\nA\r\n0\r\n\r\n";
+    let mut bytes = Vec::new();
+    assert_eq!(
+        read_download_response(&response[..], &mut bytes).await.unwrap(),
+        3
+    );
+    assert_eq!(bytes, b"\xff\0A");
+    for bad in [
+        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".as_slice(),
+        b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nab".as_slice(),
+    ] {
+        assert!(read_download_response(bad, &mut bytes).await.is_err());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn explorer_download_over_unix_preserves_destination_on_short_body() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let dir = tempfile::tempdir().unwrap();
+    let destination = dir.path().join("saved");
+    std::fs::write(&destination, b"original").unwrap();
+    let (client, server) = tokio::net::UnixStream::pair().unwrap();
+    let serve = async {
+        let mut reader = BufReader::new(server);
+        let mut request = String::new();
+        reader.read_line(&mut request).await.unwrap();
+        assert_eq!(request, "GET /api/files/download?token=test HTTP/1.1\r\n");
+        reader
+            .get_mut()
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nab")
+            .await
+            .unwrap();
+    };
+    let download = http_download(client, "localhost", "test", &destination, Some(3));
+    let ((), result) = tokio::join!(serve, download);
+    assert!(result.is_err());
+    assert_eq!(std::fs::read(destination).unwrap(), b"original");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
 async fn download_explorer_file(
     client: &mut DaemonClient,
+    endpoint: &str,
     cwd: &str,
     path: &str,
     destination: &Path,
 ) -> Result<ExplorerReply, String> {
-    use base64::prelude::*;
-    const LIMIT: u64 = 64 * 1024 * 1024;
     let metadata = client
         .file_download_token(cwd, path)
         .await
@@ -1246,14 +1425,55 @@ async fn download_explorer_file(
     if let Some(error) = metadata.error.0 {
         return Err(error);
     }
-    if metadata.token.0.is_none() {
-        return Err("Missing file download token".into());
+    let token = metadata.token.0.ok_or("Missing file download token")?;
+    let size = metadata.size.0;
+    use paseo_client::DaemonTransport;
+    match download_transport(endpoint) {
+        Some(DaemonTransport::Tcp { authority, .. }) => {
+            let address = if authority.ends_with(']') || !authority.contains(':') {
+                format!("{authority}:80")
+            } else {
+                authority.clone()
+            };
+            let connect = tokio::net::TcpStream::connect(address);
+            let stream = time::timeout(DOWNLOAD_IDLE_TIMEOUT, connect)
+                .await
+                .map_err(|_| "File download timed out")?
+                .map_err(|e| e.to_string())?;
+            http_download(stream, &authority, &token, destination, size).await
+        }
+        #[cfg(unix)]
+        Some(DaemonTransport::Unix { socket_path }) => {
+            let connect = tokio::net::UnixStream::connect(socket_path);
+            let stream = time::timeout(DOWNLOAD_IDLE_TIMEOUT, connect)
+                .await
+                .map_err(|_| "File download timed out")?
+                .map_err(|e| e.to_string())?;
+            http_download(stream, "localhost", &token, destination, size).await
+        }
+        _ => {
+            if size.is_some_and(|size| size > EXPLORER_DOWNLOAD_LIMIT) {
+                return Err("File exceeds the 64 MB download limit".into());
+            }
+            let bytes = download_over_session(client, cwd, path).await?;
+            if size.is_some_and(|size| size != bytes.len() as u64) {
+                return Err("File transfer incomplete or file changed".into());
+            }
+            tokio::fs::write(destination, bytes).await
+        }
     }
-    if metadata.size.0.is_some_and(|size| size > LIMIT) {
-        return Err("File exceeds the 64 MB download limit".into());
-    }
+    .map_err(|e| e.to_string())?;
+    Ok(ExplorerReply::Downloaded)
+}
+
+async fn download_over_session(
+    client: &mut DaemonClient,
+    cwd: &str,
+    path: &str,
+) -> Result<Vec<u8>, String> {
+    use base64::prelude::*;
     let response = client
-        .read_file(cwd, path, Some(LIMIT))
+        .read_file(cwd, path, Some(EXPLORER_DOWNLOAD_LIMIT))
         .await
         .map_err(|e| e.to_string())?;
     if let Some(error) = response.error {
@@ -1265,17 +1485,15 @@ async fn download_explorer_file(
         ("base64", Some(data)) => BASE64_STANDARD.decode(data).map_err(|e| e.to_string())?,
         _ => return Err("The daemon did not return the file contents".into()),
     };
-    if file.size > LIMIT || bytes.len() as u64 != file.size {
+    if file.size > EXPLORER_DOWNLOAD_LIMIT || bytes.len() as u64 != file.size {
         return Err("File transfer incomplete or too large".into());
     }
-    tokio::fs::write(destination, bytes)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(ExplorerReply::Downloaded)
+    Ok(bytes)
 }
 
 async fn execute_explorer(
     client: &mut DaemonClient,
+    endpoint: &str,
     command: &BridgeCommand,
 ) -> Result<ExplorerReply, String> {
     use ExplorerReply::*;
@@ -1303,16 +1521,18 @@ async fn execute_explorer(
             let SessionOutboundMessage::CheckoutDiffGetResponse { payload } =
                 client.request(request, &id).await.map_err(failure)?
             else {
-                return Err("Missing checkout diff".into());
+                return Err("差分を取得できませんでした".into());
             };
             if let Some(error) = payload.error.0 {
                 return Err(match error.code {
-                    paseo_protocol::CheckoutErrorCode::NotGitRepo => "Not a git repository".into(),
+                    paseo_protocol::CheckoutErrorCode::NotGitRepo => {
+                        "Git リポジトリではありません".into()
+                    }
                     _ => error.message,
                 });
             }
-            if payload.diff_too_large == Some(true) {
-                return Err("Diff too large to display".into());
+            if payload.diff_too_large == Some(true) && payload.files.is_empty() {
+                return Err("差分が大きすぎるため表示できません".into());
             }
             let mut files = payload.files;
             // Only summaries are needed for the explorer.
@@ -1386,7 +1606,7 @@ async fn execute_explorer(
             path,
             destination,
             ..
-        } => download_explorer_file(client, cwd, path, destination).await,
+        } => download_explorer_file(client, endpoint, cwd, path, destination).await,
         BridgeCommand::ExplorerDuplicate { cwd, path, .. } => {
             let r = client
                 .fs_entry_duplicate(cwd, path)
@@ -6940,7 +7160,7 @@ async fn control_loop(
                 }
             }
             ControlCommand::Explorer(command) => {
-                let result = execute_explorer(&mut client, &command).await;
+                let result = execute_explorer(&mut client, &connector.endpoint, &command).await;
                 vec![ControlEvent::Emit(Box::new(explorer_event(
                     *command, result,
                 )))]

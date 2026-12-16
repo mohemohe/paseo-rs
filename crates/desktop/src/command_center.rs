@@ -635,6 +635,15 @@ pub(crate) enum CommandResult {
 }
 
 impl CommandResult {
+    pub(crate) fn plugin_section(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::Action(CommandAction { kind: ActionKind::Plugin { plugin_id, name, .. }, .. }) => {
+                Some((plugin_id, name))
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn key(&self) -> String {
         match self {
             Self::Workspace { workspace_id, .. } => {
@@ -856,7 +865,18 @@ pub(crate) fn command_results(state: &State) -> Vec<CommandResult> {
             }
         }
         matches.sort_by_key(|(rank, _)| *rank);
-        results.extend(matches.into_iter().map(|(_, result)| result));
+        // Upstream ranks sections by their best match, then Actions (0) before
+        // plugins (5), then plugin ID. Flatten once for both keys and rendering.
+        let mut groups = std::collections::BTreeMap::new();
+        for (rank, result) in matches {
+            let group = result.plugin_section().map(|(id, _)| id.to_owned());
+            groups.entry(group).or_insert_with(|| (rank, Vec::new())).1.push(result);
+        }
+        let mut sections: Vec<_> = groups.into_values().collect();
+        sections.sort_by_key(|(rank, _)| *rank);
+        for (_, section) in sections {
+            results.extend(section);
+        }
     }
     if center.sublist.is_some() || center.tab == CommandTab::Actions {
         return results;
@@ -1253,6 +1273,23 @@ mod tests {
             })
         };
         assert!(listed(&state));
+        let mut other = state.plugin_runtime_snapshots[0].clone();
+        state.plugin_runtime_snapshots[0].command_center_items[0].title = "Counter inspect".into();
+        other.plugin_id = "zz-other".into();
+        other.command_center_items[0].title = "Inspect".into();
+        let mut extra = other.command_center_items[0].clone();
+        extra.id = "more".into();
+        extra.title = "Reinspect".into();
+        other.command_center_items.push(extra);
+        state.plugin_runtime_snapshots.insert(0, other);
+        let results = command_results(&state);
+        let first = results.iter().position(|r| r.plugin_section().is_some()).unwrap();
+        assert!(matches!(results[first - 1], CommandResult::Action(_)));
+        assert_eq!(results[first].plugin_section(), Some((plugin_id.as_str(), "Acme Tools")));
+        state.command_center.as_mut().unwrap().query.text = "inspect".into();
+        let results = command_results(&state);
+        let ids: Vec<_> = results.iter().filter_map(|r| r.plugin_section().map(|s| s.0)).collect();
+        assert_eq!(ids, ["zz-other", "zz-other", plugin_id.as_str()]);
         state.command_center.as_mut().unwrap().query.text = "ACME counter".into();
         assert!(listed(&state));
         state.command_center.as_mut().unwrap().query.text = "unrelated".into();

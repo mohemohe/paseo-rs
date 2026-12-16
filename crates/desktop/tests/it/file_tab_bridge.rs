@@ -160,6 +160,10 @@ async fn file_tab_round_trip() {
     ));
     assert_eq!(std::fs::read_to_string(&disk).unwrap(), "saved ✓\n");
     request(5, FileOperation::Close);
+    let large = "x".repeat(2 * 1024 * 1024);
+    std::fs::write(&disk, &large).unwrap();
+    assert_eq!(read(6, true).content.as_deref(), Some(large.as_str()));
+    request(7, FileOperation::Close);
     assert!(bridge.shutdown(Duration::from_secs(4)));
     tokio::time::timeout(TIMEOUT, daemon.shutdown())
         .await

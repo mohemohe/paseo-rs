@@ -19,6 +19,7 @@ pub(crate) enum Action {
     Folder,
     Open,
     External,
+    DefaultApp,
     Copy,
     Relative,
     Download,
@@ -129,7 +130,7 @@ fn parent(path: &str) -> &str {
     path.rsplit_once('/').map_or(ROOT, |(dir, _)| dir)
 }
 
-fn under(path: &str, base: &str) -> bool {
+pub(crate) fn under(path: &str, base: &str) -> bool {
     path == base
         || path
             .strip_prefix(base)
@@ -764,9 +765,7 @@ impl State {
             return;
         }
         let edit = self.selected_composer_mut();
-        let start = edit.anchor.min(edit.focus);
-        let end = edit.anchor.max(edit.focus);
-        let mut text = edit.text[..start].to_owned();
+        let mut text = edit.text[..edit.focus].to_owned();
         if !text.is_empty() && !text.ends_with(char::is_whitespace) {
             text.push(' ');
         }
@@ -774,7 +773,7 @@ impl State {
         text.push_str(path);
         text.push(' ');
         let caret = text.len();
-        text.push_str(&edit.text[end..]);
+        text.push_str(&edit.text[edit.focus..]);
         edit.replace_text_recorded(text);
         edit.set_selection(caret, caret);
         self.compose.completion.close();
@@ -793,6 +792,43 @@ impl State {
         } else {
             format!("Open in {}", editor.label)
         })
+    }
+
+    pub(crate) fn explorer_open_default_app(&mut self, path: &str) {
+        if !self.row_actions.local {
+            return;
+        }
+        let path = self.explorer_copy_path(path, false);
+        if !self.live_mode {
+            self.outgoing_actions.push(crate::state::MockOutgoingAction::OpenFileRequested {
+                editor_id: None,
+                path,
+            });
+            return;
+        }
+        // Only this explicit action uses bare macOS open. Timeline links use
+        // open_file, which intentionally reveals files without a code editor.
+        let (send, receive) = std::sync::mpsc::channel();
+        let worker = std::thread::Builder::new()
+            .name("paseo-desktop-open-default".into())
+            .spawn(move || {
+                let result = crate::editors::resolve_file(None, &path).and_then(|file| {
+                    let output = std::process::Command::new("open")
+                        .arg(file)
+                        .output()
+                        .map_err(|error| error.to_string())?;
+                    if output.status.success() {
+                        Ok(())
+                    } else {
+                        Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+                    }
+                });
+                let _ = send.send(result);
+            });
+        match worker {
+            Ok(_) => self.pending_editors.push(receive),
+            Err(error) => self.explorer_model_mut().error = Some(error.to_string()),
+        }
     }
 
     pub(crate) fn explorer_open_external(&mut self, path: &str, directory: bool) {
@@ -829,6 +865,9 @@ impl State {
         let Some(kind) = kind else { return items };
         if *kind == Kind::File {
             items.push(Open);
+            if self.row_actions.local {
+                items.push(DefaultApp);
+            }
         }
         if external {
             items.push(External);
@@ -980,6 +1019,7 @@ impl State {
             }
             Ok(ExplorerReply::Renamed(new)) => {
                 descendants = m.invalidate(path, Some(&new));
+                self.rename_file_tabs(id, path, &new);
                 parent(path)
             }
             Ok(ExplorerReply::Deleted) => {

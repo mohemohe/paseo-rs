@@ -12,6 +12,45 @@ use rune::{Color, El, Key, ScrollSpec, col, el, icon, row, spacer, text};
 use rune_kit::{Dialog, Kit, MenuItem, TextInput, context_menu};
 
 pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
+    if let Some(pending) = &s.file_discard {
+        Dialog::new("tab-confirm", "未保存の変更")
+            .open(true)
+            .width(480.)
+            .fit()
+            .child(
+                text(format!("「{}」には未保存の変更があります。閉じると下書きが破棄されます。", pending.path))
+                    .wrap()
+                    .w_full()
+                    .color(t.foreground),
+            )
+            .footer(
+                row()
+                    .gap(8.)
+                    .child(action_button(
+                        "tab-cancel",
+                        "キャンセル",
+                        "キャンセル",
+                        true,
+                        t.surface3,
+                        t.foreground,
+                        |s, _| s.resolve_file_discard(false),
+                    ))
+                    .child(action_button(
+                        "tab-archive",
+                        "保存せずに閉じる",
+                        "保存せずに閉じる",
+                        true,
+                        t.destructive,
+                        Color::WHITE,
+                        |s, _| s.resolve_file_discard(true),
+                    )),
+            )
+            .on_close(|s: &mut State| s.resolve_file_discard(false))
+            .build(kit, layer);
+        if !pending.explorer_was_open {
+            return el().w(0.);
+        }
+    }
     let current = s.explorer_tab();
     let tab = |key: String, title: String, glyph: El, id: ExplorerTab| {
         let active = current == id;
@@ -50,7 +89,7 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El 
         ))
         .child(tab(
             "explorer-tab-changes".into(),
-            "Changes".into(),
+            "変更".into(),
             icon(&icons::GIT_BRANCH, 16.).color(t.foreground),
             ExplorerTab::Changes,
         ));
@@ -138,10 +177,10 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El 
                 .h(36.)
                 .px(8.)
                 .center_y()
-                .child(text("Uncommitted").font(type_scale::base()).color(t.foreground_muted))
+                .child(text("未コミット").font(type_scale::base()).color(t.foreground_muted))
                 .child(spacer())
                 .child(
-                    icon_button("explorer-refresh", &icons::ROTATE_CW, "Refresh", 28., 16., t.foreground_muted, t)
+                    icon_button("explorer-refresh", &icons::ROTATE_CW, "変更を更新", 28., 16., t.foreground_muted, t)
                         .on_press(State::explorer_refresh),
                 ),
         ).child(changes(s, t));
@@ -189,9 +228,9 @@ fn changes(s: &State, t: &Theme) -> El {
         .w_full()
         .scroll(ScrollSpec::default());
     let message = match s.explorer_model().and_then(|m| m.changes.as_ref()) {
-        None => "Loading changes…",
+        None => "変更を読み込み中...",
         Some(Err(message)) => message,
-        Some(Ok(files)) if files.is_empty() => "No changes to display",
+        Some(Ok(files)) if files.is_empty() => "表示する変更はありません",
         Some(Ok(files)) => {
             for file in files {
                 list.push_child(change_row(file, t));
@@ -210,11 +249,11 @@ fn change_row(file: &paseo_protocol::checkout::ParsedDiffFile, t: &Theme) -> El 
         None => name.to_owned(),
     };
     let (status, color) = if file.is_deleted {
-        ("Deleted", t.status_danger)
+        ("削除", t.status_danger)
     } else if file.is_new {
-        ("New", t.status_success)
+        ("新規", t.status_success)
     } else {
-        ("Modified", t.foreground_muted)
+        ("変更", t.foreground_muted)
     };
     let item = row()
         .key(format!("explorer-change-{path}"))
@@ -400,6 +439,7 @@ fn tree(s: &State, m: &Model, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
                 Action::File => ("file", "新規ファイル", &icons::FILE_PLUS),
                 Action::Folder => ("folder", "新規フォルダ", &icons::FOLDER_PLUS),
                 Action::Open => ("open", "Open file", &icons::FILE_TEXT),
+                Action::DefaultApp => ("default-app", "Open in default app", &icons::EXTERNAL_LINK),
                 Action::External => (
                     "external",
                     external.as_deref().unwrap_or_default(),
@@ -428,6 +468,7 @@ fn tree(s: &State, m: &Model, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
                             Action::File => s.explorer_begin_create(&path, Kind::File),
                             Action::Folder => s.explorer_begin_create(&path, Kind::Directory),
                             Action::Open => s.explorer_press_row(&path),
+                            Action::DefaultApp => s.explorer_open_default_app(&path),
                             Action::External => s.explorer_open_external(&path, directory),
                             Action::Download => s.explorer_download(&path),
                             Action::AddToChat => s.explorer_add_to_chat(&path, tx),

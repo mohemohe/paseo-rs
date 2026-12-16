@@ -31,7 +31,13 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
                 .truncate()
                 .help(path.to_owned()),
         );
-    if file.loaded() {
+    if file.read_only() {
+        toolbar.push_child(
+            text("読み取り専用")
+                .font(type_scale::sm())
+                .color(t.foreground_muted),
+        );
+    } else if file.loaded() {
         if file.saving() {
             toolbar.push_child(
                 text("保存中...")
@@ -87,7 +93,7 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
         .width(None)
         .spellcheck(false)
         .return_inserts_newline(true)
-        .read_only(file.reloading)
+        .read_only(file.reloading || file.read_only())
         .on_edit(move |s: &mut State| &mut s.files.get_mut(&key).expect("open file").edit)
         .build(&kit)
         .key(pane_key(id, "file-editor"));

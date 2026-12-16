@@ -46,7 +46,7 @@ async fn explorer_round_trip() {
         Arc::new(|| {}),
     )
     .unwrap();
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = Instant::now() + Duration::from_secs(30);
     let next = || {
         bridge
             .events
@@ -128,23 +128,41 @@ async fn explorer_round_trip() {
     );
     assert_eq!(listing(5), ["two"]);
     let downloads = tempfile::tempdir().unwrap();
-    let destination = downloads.path().join("saved.txt");
-    let contents = "Hello, 世界!\r\n";
-    std::fs::write(checkout.path().join("two"), contents).unwrap();
-    assert_eq!(
-        request(
-            Command::ExplorerDownload {
-                workspace: "test".into(),
-                cwd: cwd.clone(),
-                path: "two".into(),
-                generation: 50,
-                destination: destination.clone(),
-            },
-            50
-        ),
-        ExplorerReply::Downloaded
-    );
-    assert_eq!(std::fs::read(destination).unwrap(), contents.as_bytes());
+    let destination = downloads.path().join("saved.bin");
+    let block = vec![0xa5; 1024 * 1024];
+    for (generation, contents, repeats) in [
+        (50, "Hello, 世界!\r\n".as_bytes(), 1),
+        (51, b"PK\x03\x04\x00\xff\xfe\x80\r\n".as_slice(), 1),
+        (52, block.as_slice(), 65), // Above the session-only 64 MiB limit.
+    ] {
+        use std::io::{Read, Write};
+        let mut source = std::fs::File::create(checkout.path().join("two")).unwrap();
+        for _ in 0..repeats {
+            source.write_all(contents).unwrap();
+        }
+        drop(source);
+        assert_eq!(
+            request(
+                Command::ExplorerDownload {
+                    workspace: "test".into(),
+                    cwd: cwd.clone(),
+                    path: "two".into(),
+                    generation,
+                    destination: destination.clone(),
+                },
+                generation
+            ),
+            ExplorerReply::Downloaded
+        );
+        let mut saved = std::fs::File::open(&destination).unwrap();
+        let mut bytes = vec![0; contents.len()];
+        for _ in 0..repeats {
+            saved.read_exact(&mut bytes).unwrap();
+            assert_eq!(bytes, contents);
+        }
+        assert_eq!(saved.read(&mut bytes).unwrap(), 0);
+        assert_eq!(std::fs::read_dir(downloads.path()).unwrap().count(), 1);
+    }
     assert_eq!(
         request(
             Command::ExplorerDelete {

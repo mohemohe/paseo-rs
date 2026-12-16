@@ -344,6 +344,33 @@ fn schedule_row(s: &State, r: &ScheduleSummary, now: i64, t: &Theme, layer: &mut
         .child(kebab)
 }
 
+fn log_row(fields: &Fields, header: bool, t: &Theme) -> El {
+    row()
+        .w_full()
+        .gap(10.)
+        .py(8.)
+        .border_sides([0., 0., 1., 0.], t.border)
+        .children(fields.iter().map(|(name, value)| {
+            let label = if header {
+                (*name).to_owned()
+            } else {
+                value.replace(['\r', '\n'], " ")
+            };
+            let cell = text(label)
+                .font(type_scale::sm())
+                .color(if header { t.foreground_muted } else { t.foreground })
+                .min_w(0.)
+                .shrink()
+                .truncate();
+            match *name {
+                "Run ID" => cell.w(108.),
+                "Status" | "Started" => cell.w(82.),
+                "Agent" => cell.w(68.),
+                _ => cell.w(0.).grow(1.),
+            }
+        }))
+}
+
 fn details_dialog(details: &Details, now: i64, t: &Theme, layer: &mut Vec<El>) {
     let k = kit(t.dark);
     let logs = details.tab == DetailsTab::Logs;
@@ -374,6 +401,7 @@ fn details_dialog(details: &Details, now: i64, t: &Theme, layer: &mut Vec<El>) {
                 )
                 .child(
                     text(value)
+                        .selectable(logs)
                         .grow(1.)
                         .shrink()
                         .min_w(0.)
@@ -398,15 +426,46 @@ fn details_dialog(details: &Details, now: i64, t: &Theme, layer: &mut Vec<El>) {
         Some(Err(reason)) => body.child(error(reason, t)),
         Some(Ok(record)) if !logs => body.child(fields(inspect_fields(record, now))),
         Some(Ok(record)) if record.runs.is_empty() => body.child(message("No runs yet")),
-        Some(Ok(record)) => body.children(record.runs.iter().map(|run| {
-            fields(log_fields(run, now))
-                .pb(12.)
-                .border_sides([0., 0., 1., 0.], t.border)
-        })),
+        Some(Ok(record)) => {
+            let mut table = body.gap(0.);
+            for (index, run) in record.runs.iter().enumerate() {
+                let cells = log_fields(run, now);
+                if index == 0 {
+                    table.push_child(log_row(&cells, true, t));
+                }
+                let id = run.id.clone();
+                table.push_child(
+                    log_row(&cells, false, t)
+                        .key(format!("schedule-run-{id}"))
+                        .role("button")
+                        .label(format!("Toggle run {id}"))
+                        .hover_fill(t.surface_hover)
+                        .on_press(move |s: &mut State| {
+                            if let Some(details) = &mut s.schedules.details {
+                                details.toggle_run(&id);
+                            }
+                        }),
+                );
+                if details.expanded_run.as_ref() == Some(&run.id) {
+                    let full = |value: &Option<String>| value.clone().unwrap_or_else(|| "—".into());
+                    table.push_child(
+                        fields(vec![
+                            ("Run ID", run.id.clone()),
+                            ("Agent ID", full(&run.agent_id.0)),
+                            ("Output", full(&run.output.0)),
+                            ("Error", full(&run.error.0)),
+                        ])
+                        .py(12.)
+                        .border_sides([0., 0., 1., 0.], t.border),
+                    );
+                }
+            }
+            table
+        }
     };
     Dialog::new("schedule-details", "Schedule details")
         .open(true)
-        .width(560.)
+        .width(if logs { 800. } else { 560. })
         .fit()
         .child(
             col()

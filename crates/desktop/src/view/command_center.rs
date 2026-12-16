@@ -55,7 +55,7 @@ pub(super) fn command_center(state: &State, t: &Theme, kit: &Kit, layer: &mut Ve
                 .py(10.0),
         );
     }
-    let mut last_section = "";
+    let mut last_section = (None, "");
     for (index, result) in results.iter().enumerate() {
         let section = match result {
             CommandResult::Workspace { .. }
@@ -68,10 +68,11 @@ pub(super) fn command_center(state: &State, t: &Theme, kit: &Kit, layer: &mut Ve
             CommandResult::Action(_) if center.sublist.is_some() => "",
             CommandResult::Action(_) => "アクション",
         };
+        let section = result.plugin_section().map_or((None, section), |(id, name)| (Some(id), name));
         if section != last_section {
             last_section = section;
             list.push_child(
-                text(section)
+                text(section.1)
                     .font(type_scale::sm())
                     .color(t.foreground_extra_muted)
                     .px(12.0)
@@ -196,14 +197,14 @@ fn result_row(state: &State, result: &CommandResult, active: bool, t: &Theme) ->
         CommandResult::Action(action) => {
             let builtin = |glyph| (symbol(glyph), "");
             let (glyph, subtitle) = match &action.kind {
-                ActionKind::Plugin { name, icon, .. } => (
+                ActionKind::Plugin { icon, .. } => (
                     crate::plugin_icons::glyph(
                         state,
                         icon.as_ref(),
                         metrics::ICON_SM,
                         t.foreground_muted,
                     ),
-                    name.as_str(),
+                    "",
                 ),
                 ActionKind::Settings => builtin(&icons::SETTINGS),
                 ActionKind::Sidebar => builtin(&icons::PANEL_LEFT),

@@ -48,6 +48,43 @@ fn discovery_and_drop_preserve_filtered_keys_and_project_boundaries() {
     assert_eq!(ids(&s), ["pin2", "pin1", "c", "d", "a"]);
 }
 
+#[test]
+fn manual_drop_leaves_hoisted_selection_in_the_hidden_order() {
+    use crate::sidebar_layout::{SidebarDrag::Child, reorder};
+    use crate::state::{ServerInfoView, Workspace};
+    let mut s = State::default();
+    s.server_info = Some(ServerInfoView {
+        server_id: "host".into(),
+        ..Default::default()
+    });
+    s.projects.clear();
+    s.workspaces = (1..=9)
+        .map(|i| Workspace {
+            id: i.to_string(),
+            project_id: "p".into(),
+            ..Default::default()
+        })
+        .collect();
+    s.set_sidebar_sort(Sort::Manual);
+    s.selected_workspace = "9".into();
+    let ids = |s: &State| {
+        crate::sidebar_layout::blocks(s)
+            .into_iter()
+            .flat_map(|block| block.rows.leading.into_iter().chain(block.rows.visible))
+            .map(|row| row.id.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&s), ["9", "1", "2", "3", "4", "5", "6", "7"]);
+    let child = |id: &str| Child("p".into(), id.into());
+    reorder(&mut s, &child("2"), &child("1"), false);
+    s.selected_workspace = "1".into();
+    assert_eq!(ids(&s), ["2", "1", "3", "4", "5", "6", "7"]);
+    assert_eq!(
+        s.prefs.sidebar_order().workspace_order_by_project["p"],
+        ["host:2", "host:1", "host:3", "host:4", "host:5", "host:6", "host:7", "host:8", "host:9"]
+    );
+}
+
 fn runtime(state: State) -> Runtime<State> {
     let spec = crate::spec();
     let mut rt = Runtime::new(state, spec.view, (1280., 1600.), Env::new(true, 1.));

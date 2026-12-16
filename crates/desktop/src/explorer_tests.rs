@@ -257,6 +257,10 @@ fn mutations_relist_and_remap_only_descendants() {
     );
     assert_eq!(s.explorers[&id].selected.as_deref(), Some("new"));
     listing(&rx, ROOT);
+    for path in ["z/one", "zz/two", "z/sub/name"] {
+        s.open_file_tab(path);
+    }
+    rx.try_iter().for_each(drop);
     let m = s.explorer_model_mut();
     m.selected = Some("z/sub/name".into());
     m.expanded = ["z".into(), "z/sub".into(), "zz".into()].into();
@@ -273,6 +277,10 @@ fn mutations_relist_and_remap_only_descendants() {
         Ok(ExplorerReply::Renamed("moved".into())),
     );
     assert_eq!(s.explorers[&id].selected.as_deref(), Some("moved/sub/name"));
+    assert!(s.file_tab("z/one").is_none());
+    assert!(s.file_tab("moved/one").is_some());
+    assert!(s.file_tab("moved/sub/name").is_some());
+    assert!(s.file_tab("zz/two").is_some());
     assert_eq!(
         s.explorers[&id].expanded,
         ["moved".into(), "moved/sub".into(), "zz".into()].into()
@@ -303,8 +311,10 @@ fn explorer_menu_capabilities() {
     s.server_info.as_mut().unwrap().features.insert("fsEntryDuplicate".into());
     assert_eq!(
         s.explorer_actions(Some(&Kind::File), true),
-        [File, Folder, Open, External, Copy, Relative, Download, AddToChat, Rename, Duplicate, Delete]
+        [File, Folder, Open, DefaultApp, External, Copy, Relative, Download, AddToChat, Rename, Duplicate, Delete]
     );
+    assert!(s.explorer_actions(Some(&Kind::File), false).contains(&DefaultApp));
+    s.row_actions.local = false;
     s.active_tab = ActiveTab::Other(WorkspaceTab::File { path: "a".into() });
     s.server_info.as_mut().unwrap().features = ["fsEntryDuplicate".into()].into();
     assert!(s.explorer_actions(None, false).is_empty());
@@ -319,19 +329,19 @@ fn explorer_menu_capabilities() {
 }
 
 #[test]
-fn explorer_chat_replaces_selection_and_skips_non_chat_tabs() {
+fn explorer_chat_preserves_selection_text_and_skips_non_chat_tabs() {
     use crate::state::{ActiveTab, WorkspaceTab};
     let mut s = State::default();
     let edit = s.selected_composer_mut();
     edit.replace_text("See this now".to_owned());
-    edit.set_selection(3, 9);
+    edit.set_selection(3, 8);
     let mut tx = rune::Tx::default();
     s.explorer_add_to_chat("src/lib.rs", &mut tx);
-    assert_eq!(s.composer.text, "See @src/lib.rs now");
-    assert_eq!(s.composer.focus, "See @src/lib.rs ".len());
+    assert_eq!(s.composer.text, "See this @src/lib.rs  now");
+    assert_eq!(s.composer.focus, "See this @src/lib.rs ".len());
     s.active_tab = ActiveTab::Other(WorkspaceTab::Setup);
     s.explorer_add_to_chat("other", &mut tx);
-    assert_eq!(s.composer.text, "See @src/lib.rs now");
+    assert_eq!(s.composer.text, "See this @src/lib.rs  now");
 }
 
 #[test]
@@ -343,15 +353,19 @@ fn explorer_external_open_records_only_local_targets() {
     assert_eq!(s.explorer_external_label(true).as_deref(), Some("Open in VS Code"));
     s.explorer_open_external("src", true);
     s.explorer_open_external("src/lib.rs", false);
+    s.explorer_open_default_app("src/lib.rs");
     assert!(matches!(
         s.outgoing_actions.as_slice(),
         [MockOutgoingAction::OpenInEditorRequested { path: dir, .. },
-         MockOutgoingAction::OpenFileRequested { path, .. }] if dir == &folder && path == &file
+         MockOutgoingAction::OpenFileRequested { path, editor_id: Some(_) },
+         MockOutgoingAction::OpenFileRequested { path: default_path, editor_id: None }]
+            if dir == &folder && path == &file && default_path == &file
     ));
     s.row_actions.local = false;
     assert!(s.explorer_external_label(false).is_none());
     s.explorer_open_external("src", true);
-    assert_eq!(s.outgoing_actions.len(), 2);
+    s.explorer_open_default_app("src/lib.rs");
+    assert_eq!(s.outgoing_actions.len(), 3);
 }
 
 #[test]

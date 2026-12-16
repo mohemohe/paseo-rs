@@ -1363,6 +1363,7 @@ pub struct State {
     pub(crate) explorers: BTreeMap<String, crate::explorer::Model>,
     pub(crate) explorer_generation: u64,
     pub(crate) files: file_tab::Files,
+    pub(crate) file_discard: Option<file_tab::Discard>,
     file_events: Option<Receiver<crate::bridge::FileBridgeEvent>>,
     pub(crate) explorer_panels: BTreeMap<String, (String, String)>,
     pub(crate) plugin_rows: std::cell::RefCell<Vec<crate::view::session::PluginRow>>,
@@ -1744,6 +1745,7 @@ impl Default for State {
             explorers: Default::default(),
             explorer_generation: 0,
             files: Default::default(),
+            file_discard: None,
             file_events: None,
             explorer_panels: BTreeMap::new(),
             plugin_rows: Default::default(),
@@ -4928,6 +4930,16 @@ pub(crate) fn select_workspace_tab(state: &mut State, tab: &WorkspaceTab) {
 /// Closes one of the selected workspace's non-agent tabs; closing the active one returns to the
 /// tab before it, or to the agent tab.
 pub(crate) fn close_workspace_tab(state: &mut State, tab: &WorkspaceTab) {
+    if let WorkspaceTab::File { path } = tab
+        && state.file_tab(path).is_some_and(file_tab::Model::dirty)
+    {
+        state.request_file_discard(path);
+        return;
+    }
+    finish_workspace_tab_close(state, tab);
+}
+
+pub(crate) fn finish_workspace_tab_close(state: &mut State, tab: &WorkspaceTab) {
     let Some(layout) = state.workspace_tabs.get_mut(&state.selected_workspace) else {
         return;
     };
