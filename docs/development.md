@@ -89,7 +89,9 @@ In scenarios that support partial replies, the fake emits `stream_event` only wh
 - `resume-startup-error` exits with status 7 only when launched with `--resume`.
 - `interrupt-exit` exits after the first interrupt. `crates/desktop/tests/it/vertical_slice.rs` checks that the next send restarts Claude with the saved session ID.
 
-`crates/agent/tests/it/fake_upstream_shapes.rs` checks model discovery, schema-compliant JSON replies to branch naming prompts and the response to upstream’s `initialize` request. Discovery processes append their PIDs to `discoveries.log` without overwriting interactive session records. The fake’s MCP support is limited to acknowledging an `initialize` request that advertises MCP servers with `mcp_servers_applied: true`. It emulates neither `mcp_message` exchanges for SDK-hosted servers nor MCP tool execution.
+`crates/agent/tests/it/fake_upstream_shapes.rs` checks model discovery, schema-compliant JSON replies to branch naming prompts and the response to upstream’s `initialize` request. Discovery processes append their PIDs to `discoveries.log` without overwriting interactive session records. The fake acknowledges MCP configuration with `mcp_servers_applied: true`.
+
+With `PASEO_FAKE_CLAUDE_SCRIPT=mcp`, the fake discovers SDK servers from `mcpServers` entries with `type: "sdk"` and from `sdkMcpServers` names or objects with a `name`. It sends `initialize`, `notifications/initialized` and `tools/list` over `mcp_message` in server name order. Send `mcp:demo:echo {"text":"hello"}` to call the discovered server via `tools/call`. Other prompts use the normal stream reply. HTTP, stdio and SSE servers do not trigger SDK requests. The SDK host lives in `crates/agent/tests/it/fake_mcp.rs` only.
 
 The fake implements only the scripted cases the tests need. Running against a real Claude CLI is a manual, opt-in check outside the automated suite.
 
@@ -289,3 +291,13 @@ dist/macos/debug/Paseo.rs.app/Contents/MacOS/Paseo.rs --scene default --snap /tm
 ```
 
 The release bundle excludes the test-only tooling feature. Use the debug bundle for headless scenes.
+
+### Desktop login shell
+
+On macOS and Linux, the desktop app reads the login shell environment once before
+starting the live bridge. This lets the managed daemon find Claude on the shell's
+PATH when launched from Finder. Provider and launch overrides take precedence.
+Set `PASEO_SKIP_SHELL_ENV=1` to skip the probe or `PASEO_SHELL_ENV_TIMEOUT_MS` to
+a positive total timeout in milliseconds (default 30000). Failure leaves the
+inherited environment in use. Headless snapshots, the standalone daemon and
+the CLI skip the probe.
