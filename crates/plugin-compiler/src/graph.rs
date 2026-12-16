@@ -283,7 +283,7 @@ impl GraphCompiler {
                 ),
             }));
         }
-        self.compile_canonical(canonical_path, &key)?;
+        self.compile_canonical(canonical_path, &key, false)?;
         Ok(key)
     }
 
@@ -320,10 +320,19 @@ impl GraphCompiler {
 
     fn compile_local(&mut self, key: &str) -> Result<(), CompileError> {
         let (canonical_path, canonical_key) = self.canonicalize_module(key)?;
-        self.compile_canonical(canonical_path, &canonical_key)
+        self.compile_canonical(
+            canonical_path,
+            &canonical_key,
+            extension_of(key) == Some("svg"),
+        )
     }
 
-    fn compile_canonical(&mut self, absolute_path: PathBuf, key: &str) -> Result<(), CompileError> {
+    fn compile_canonical(
+        &mut self,
+        absolute_path: PathBuf,
+        key: &str,
+        allow_svg: bool,
+    ) -> Result<(), CompileError> {
         let local_specifier = ModuleSpecifier::Local(key.to_owned());
         if self.modules.contains_key(&local_specifier) || !self.visiting.insert(key.to_owned()) {
             return Ok(());
@@ -337,7 +346,7 @@ impl GraphCompiler {
                 message: error.to_string(),
             })
         })?;
-        let transformed = if extension_of(key) == Some("svg") {
+        let transformed = if allow_svg && extension_of(key) == Some("svg") {
             svg_module(&source)
         } else {
             transform_module(&absolute_path, key, &source)?

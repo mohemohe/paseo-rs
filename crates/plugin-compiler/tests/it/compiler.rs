@@ -1160,6 +1160,20 @@ fn validates_dynamic_import_targets() {
 const SVG: &str = "<svg id=\"icon\">\n<text>a\\b</text>\n</svg>\n";
 const ICON_MODULE: &str = "import icon from './icon.svg'; export default { icon: { svg: icon } };";
 
+#[cfg(unix)]
+#[test]
+fn rejects_entry_symlink_to_svg() {
+    let temporary = write_plugin(&[("client/icon.svg", SVG)]);
+    let root = temporary.path().join("plugin");
+    std::os::unix::fs::symlink("client/icon.svg", root.join("index.client.ts")).unwrap();
+    assert!(matches!(
+        compile_test_plugin(&temporary),
+        Err(CompileError::InvalidEntry(error))
+            if error.path.ends_with("client/icon.svg")
+                && error.reason.starts_with("unsupported module extension:")
+    ));
+}
+
 #[test]
 fn client_svg_preserves_markup_and_changes_bundle_hash() {
     let temporary = write_plugin(&[
