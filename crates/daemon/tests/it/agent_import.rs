@@ -211,22 +211,53 @@ async fn discovery_filters_by_directory_query_and_inclusive_activity_time() {
         let page = f.list(json!({"query":query,"limit":1})).await;
         assert_eq!(page["entries"], json!([entry]));
     }
-    let page = f
-        .list(json!({"cwd":f.cwd,"since":"2025-01-01T00:00:00Z"}))
-        .await;
-    assert_eq!(page["entries"], json!([entry]));
+    // Format the fixture's known Unix mtime in the host zone, independently
+    // of the parser's conversion from local wall time to Unix milliseconds.
+    let mut date = std::process::Command::new("/bin/date");
+    #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+    date.args(["-r", "1735689600"]);
+    #[cfg(not(any(target_vendor = "apple", target_os = "freebsd")))]
+    date.args(["-d", "@1735689600"]);
+    let output = date.arg("+%Y-%m-%dT%H:%M").output().unwrap();
+    assert!(output.status.success());
+    let local = std::str::from_utf8(&output.stdout).unwrap().trim();
+    assert_eq!(entry["lastActivityAt"], "2025-01-01T00:00:00.000Z");
+    for since in [
+        "",
+        "2025-01-01",
+        "2025-01-01T00:00:00Z",
+        "2025-01-01T09:00+09:00",
+        "2024-12-31T19:00:00.000-0500",
+        local,
+        &format!("{local}:00"),
+        &format!("{local}:00.0009"),
+    ] {
+        let page = f.list(json!({"cwd":f.cwd,"since":since})).await;
+        assert_eq!(page["entries"], json!([entry]), "{since}");
+    }
     for filters in [
         json!({"query":"unmatched"}),
         json!({"providers":["unknown"]}),
-        json!({"cwd":f.cwd,"since":"2025-01-01T00:00:01Z"}),
+        json!({"cwd":f.cwd,"since":"2025-01-01T00:00:00.001Z"}),
+        json!({"cwd":f.cwd,"since":format!("{local}:00.001")}),
+        json!({"cwd":f.cwd,"since":format!("{local}:01")}),
     ] {
         assert_eq!(f.list(filters).await["entries"], json!([]));
     }
-    let error = f
-        .client
-        .request(json!({"type":LIST,"since":"not-a-date"}), "rpc_error")
-        .await;
-    assert_eq!(error["code"], "invalid_since");
+    for bad in [
+        "not-a-date",
+        "2026-02-29",
+        "2026-12-15T09:60",
+        "2026-12-15T09:00.123",
+        "2026-12-15T09:00+09:60",
+        "2026-12-15T09:00-2400",
+    ] {
+        let error = f
+            .client
+            .request(json!({"type":LIST,"since":bad}), "rpc_error")
+            .await;
+        assert_eq!(error["code"], "invalid_since", "{bad}");
+    }
     f.daemon.shutdown().await.unwrap();
 }
 
