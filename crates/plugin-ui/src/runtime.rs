@@ -684,8 +684,8 @@ impl ClientWorker {
         {
             result = self.render_instance(instance_id, false);
         }
-        // A failed first render never hands the host an instance ID to unmount.
-        if result.is_err() && existing.is_none() {
+        // Failed first renders and timeline fallbacks leave the host without a tree.
+        if result.is_err() && (existing.is_none() || matches!(target, RenderTarget::Timeline(..))) {
             self.state.0.borrow_mut().unmount_instance(instance_id);
         }
         result

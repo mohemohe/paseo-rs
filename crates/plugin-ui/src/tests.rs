@@ -3801,6 +3801,29 @@ fn timeline_renderer_unavailable() {
 }
 
 #[test]
+fn timeline_renderer_fallback_retires_previous_instance() {
+    let runtime = timeline_renderer_runtime();
+    for value in ["reject", "throw", "fail"] {
+        let mut input = timeline_input("a");
+        let tree = runtime
+            .render_timeline_item(input.clone())
+            .unwrap()
+            .unwrap();
+        let handler = labeled_press_handler(&tree, "Load");
+        input.data = json!(value);
+        assert_eq!(runtime.render_timeline_item(input).unwrap(), None);
+        let error = runtime
+            .dispatch_ui_event(tree.revision, handler)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("stale or unknown UI event handler")
+        );
+    }
+}
+
+#[test]
 fn timeline_renderer_isolates_hook_state_and_handlers() {
     let runtime = timeline_renderer_runtime();
     let render = |id| {
