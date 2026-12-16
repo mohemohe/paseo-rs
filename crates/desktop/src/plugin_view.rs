@@ -103,10 +103,11 @@ pub(crate) fn screen_content(
         .iter()
         .find(|plugin| plugin.plugin_id == route.plugin_id);
     if let Some(plugin) = plugin {
-        let screen = plugin
-            .panels
-            .iter()
-            .find(|panel| panel.location == "screen" && panel.panel_id == route.screen_id);
+        let screen = state.plugin_surfaces.iter().find(|panel| {
+            panel.plugin_id == route.plugin_id
+                && panel.location == "screen"
+                && panel.panel_id == route.screen_id
+        });
         if screen.is_some() || plugin.error.is_some() {
             return (
                 screen.map_or_else(|| route.screen_id.clone(), |panel| panel.title.clone()),
@@ -129,6 +130,16 @@ pub(crate) fn sidebar_item(
     panel: &PluginWorkspacePanelSnapshot,
     t: &Theme,
 ) -> Option<El> {
+    if let Some(error) = &panel.error {
+        return Some(error_text(
+            format!(
+                "sidebar-plugin-error-{}-{}",
+                panel.plugin_id, panel.panel_id
+            ),
+            error.clone(),
+            &PluginPalette::new(t),
+        ));
+    }
     let tree = panel.tree.as_ref()?;
     if tree.root == NeutralNode::Empty {
         return None;

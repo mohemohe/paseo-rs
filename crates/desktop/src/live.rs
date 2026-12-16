@@ -141,7 +141,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     "The daemon bridge stopped before a response arrived",
                 );
                 state.requested_rows.clear();
-                state.plugin_runtime_snapshots.clear();
+                state.clear_plugin_snapshots();
                 changed = true;
                 break;
             }
@@ -389,7 +389,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                         "The daemon connection was lost before a response arrived: {reason}"
                     ));
                     state.requested_rows.clear();
-                    state.plugin_runtime_snapshots.clear();
+                    state.clear_plugin_snapshots();
                     state.fail_tab_archives(&reason);
                     state.fail_in_flight_sidebar_requests(&reason);
                     state.fail_explorer(&reason);
@@ -687,8 +687,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::OpenPluginScreen(route) => {
                 state.row_menu = None;
                 state.open_menu = None;
-                state.page = crate::state::Page::PluginScreen(route);
-                state.sync_settings_screen();
+                state.open_plugin_screen(route);
             }
             BridgeEvent::OpenPluginPanel {
                 plugin_id,

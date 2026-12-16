@@ -253,6 +253,20 @@ fn plugin_screen(
             .shrink()
             .truncate(),
     );
+    header.push_child(el().grow(1.0));
+    header.push_child(
+        icon_button(
+            "plugin-surface-close",
+            &crate::icons::X,
+            "プラグインを閉じる",
+            metrics::HEADER_BUTTON,
+            18.0,
+            t.foreground_muted,
+            t,
+        )
+        .help("閉じる")
+        .on_press(State::close_plugin_screen),
+    );
     col()
         .key("plugin-screen")
         .role("region")

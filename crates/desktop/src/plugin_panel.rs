@@ -1080,6 +1080,16 @@ impl SupervisorState {
                     );
                 }
                 Err(error) => {
+                    if matches!(location.as_str(), "screen" | "sidebar") {
+                        panel.tree = None;
+                        if let Some(active) = entry.active_panel_instances.remove(&key) {
+                            let _ = if location == "screen" {
+                                runtime.unmount_screen(active.instance_id)
+                            } else {
+                                runtime.unmount_sidebar_header_item(active.instance_id)
+                            };
+                        }
+                    }
                     panel.error = Some(format!("Plugin panel render failed: {error}"));
                 }
             }
@@ -1943,11 +1953,13 @@ mod tests {
         bundle["graph"]["modules"]["client.js"]["source"] = Value::from(
             r#"import {createElement} from "react";
             export default function contribute(client) {
-                client.addScreen({id:"z", title: params => params.name, Component() {
+                client.addScreen({id:"z", title: params => params.name, Component({params}) {
+                    if (params.name === "Missing") throw new Error("missing record");
                     return createElement("Pressable", {onPress: () => window.open("https://paseo.sh")});
                 }});
                 for (const id of ["z", "a"]) {
                     client.addSidebarHeaderItem({id, title:id, Component({openScreen, currentScreen}) {
+                        if (currentScreen?.params.name === "Missing") throw new Error("missing item");
                         return createElement("SidebarRow", {
                             active: currentScreen?.screenId === id,
                             onPress: () => openScreen({screenId:"z", params:{name:"Details"}})
@@ -2013,9 +2025,24 @@ mod tests {
             current_screen,
             sidebar_visible,
         };
-        state.process_command(nav(Some(route), true));
+        state.process_command(nav(Some(route.clone()), true));
         assert!(active(&state));
         assert_eq!(state.entries[ID].panels[&key("screen")].title, "Details");
+        press(&mut state, "screen");
+        assert!(updates.try_iter().any(|event| matches!(event,
+            BridgeEvent::OpenPluginUrl(url) if url == "https://paseo.sh")));
+        let mut missing = route.clone();
+        missing.params.insert("name".into(), "Missing".into());
+        state.process_command(nav(Some(missing), true));
+        for location in ["screen", "sidebar"] {
+            let entry = &state.entries[ID];
+            let panel = &entry.panels[&key(location)];
+            assert!(panel.error.is_some());
+            assert!(panel.tree.is_none());
+            assert!(!entry.active_panel_instances.contains_key(&key(location)));
+        }
+        state.process_command(nav(Some(route), true));
+        assert!(active(&state));
         press(&mut state, "screen");
         assert!(updates.try_iter().any(|event| matches!(event,
             BridgeEvent::OpenPluginUrl(url) if url == "https://paseo.sh")));

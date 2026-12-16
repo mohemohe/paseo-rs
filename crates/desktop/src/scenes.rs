@@ -591,11 +591,12 @@ pub(crate) fn plugin_greeting_screen_scene(state: &mut State) {
         }),
         error: None,
     };
+    state.plugin_surfaces = vec![panel("sidebar", 1, sidebar), panel("screen", 2, screen)];
     state.plugin_runtime_snapshots = vec![PluginRuntimeSnapshot {
         plugin_id: plugin_id.into(),
         error: None,
         last_shutdown_cleanup_invoked: false,
-        panels: vec![panel("sidebar", 1, sidebar), panel("screen", 2, screen)],
+        panels: vec![],
         diagnostics: vec![],
         command_center_items: vec![],
         attachment_sources: vec![],

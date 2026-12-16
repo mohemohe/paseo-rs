@@ -248,9 +248,8 @@ fn nav_rows(state: &State, t: &Theme) -> El {
     .on_press(State::open_schedules);
     // Follow installation order, retaining registration order within each plugin.
     let mut items: Vec<_> = state
-        .plugin_runtime_snapshots
+        .plugin_surfaces
         .iter()
-        .flat_map(|plugin| &plugin.panels)
         .filter(|panel| panel.location == "sidebar")
         .collect();
     items.sort_by_key(|panel| state.plugins.iter().position(|p| p.id == panel.plugin_id));

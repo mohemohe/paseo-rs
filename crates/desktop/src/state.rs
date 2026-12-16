@@ -1411,6 +1411,8 @@ pub struct State {
     pub(crate) plugin_theme: std::cell::Cell<crate::theme::PluginTheme>,
     pub(crate) requested_rows: PluginRows,
     pub plugin_runtime_details: BTreeMap<String, PluginRuntimeDetails>,
+    plugin_back_stack: Vec<Page>,
+    pub(crate) plugin_surfaces: Vec<PluginWorkspacePanelSnapshot>,
     pub plugin_runtime_snapshots: Vec<PluginRuntimeSnapshot>,
     pub counter: PluginCounterState,
     pub visible_error: Option<VisibleError>,
@@ -1800,6 +1802,8 @@ impl Default for State {
             plugin_theme: Default::default(),
             requested_rows: Default::default(),
             plugin_runtime_details: BTreeMap::new(),
+            plugin_back_stack: Vec::new(),
+            plugin_surfaces: Vec::new(),
             plugin_runtime_snapshots: Vec::new(),
             counter: PluginCounterState {
                 value: 0,
@@ -1971,7 +1975,7 @@ impl State {
         self.plugin_actions.clear();
         self.plugin_logs.clear();
         self.plugin_log_states.clear();
-        self.plugin_runtime_snapshots.clear();
+        self.clear_plugin_snapshots();
         self.plugin_runtime_details.clear();
         self.mounted_settings_screen = None;
         self.counter = PluginCounterState {
@@ -2162,6 +2166,26 @@ impl State {
         }
     }
 
+    pub(crate) fn open_plugin_screen(&mut self, route: PluginScreenRoute) {
+        if !matches!(self.page, Page::PluginScreen(_)) {
+            self.plugin_back_stack.clear();
+        }
+        self.plugin_back_stack
+            .push(std::mem::replace(&mut self.page, Page::PluginScreen(route)));
+        self.sync_settings_screen();
+    }
+
+    pub(crate) fn close_plugin_screen(&mut self) {
+        self.page = self.plugin_back_stack.pop().unwrap_or_default();
+        self.sync_settings_screen();
+    }
+
+    pub(crate) fn clear_plugin_snapshots(&mut self) {
+        self.plugin_runtime_snapshots.clear();
+        self.plugin_surfaces.clear();
+        self.plugin_back_stack.clear();
+    }
+
     /// Reconcile page and layout changes even when no workspace is selected.
     pub(crate) fn sync_plugin_navigation(&self, sidebar_visible: bool) {
         let Some(commands) = &self.bridge_commands else {
@@ -2178,9 +2202,8 @@ impl State {
         if current.is_none()
             && previous.1.is_none()
             && !self
-                .plugin_runtime_snapshots
+                .plugin_surfaces
                 .iter()
-                .flat_map(|plugin| &plugin.panels)
                 .any(|panel| panel.location == "sidebar")
         {
             return;
@@ -2324,6 +2347,8 @@ impl State {
         // A revoked plugin must also lose its open panels, including in inactive workspaces.
         self.plugin_runtime_details
             .retain(|id, _| allowed.contains(id));
+        self.plugin_surfaces
+            .retain(|panel| allowed.contains(&panel.plugin_id));
         self.plugin_runtime_snapshots
             .retain(|plugin| allowed.contains(&plugin.plugin_id));
         self.sync_settings_screen();
@@ -2563,6 +2588,14 @@ impl State {
             let previous = self.explorer_tab();
             self.plugin_runtime_details
                 .retain(|id, _| snapshots.iter().any(|plugin| &plugin.plugin_id == id));
+            // Settings lists all non-settings panels. Keep navigation surfaces separate.
+            self.plugin_surfaces.clear();
+            for plugin in &mut snapshots {
+                self.plugin_surfaces
+                    .extend(plugin.panels.extract_if(.., |panel| {
+                        matches!(panel.location.as_str(), "sidebar" | "screen")
+                    }));
+            }
             self.plugin_runtime_snapshots = snapshots;
             self.sync_settings_screen();
             self.retain_selected_workspace_plugin_panels();
@@ -2579,8 +2612,9 @@ impl State {
         let selected = self.selected_workspace.as_str();
         for plugin in &mut self.plugin_runtime_snapshots {
             plugin.panels.retain(|panel| {
-                matches!(panel.location.as_str(), "settings" | "screen" | "sidebar")
-                    || panel.workspace_id == selected
+                panel.location == "settings"
+                    || (matches!(panel.location.as_str(), "workspace" | "explorer")
+                        && panel.workspace_id == selected)
             });
         }
     }
@@ -4746,7 +4780,7 @@ pub(crate) fn apply_server_info(state: &mut State, info: ServerInfoView) {
     }
     state.sync_plugin_approvals();
     if changed_host {
-        state.plugin_runtime_snapshots.clear();
+        state.clear_plugin_snapshots();
         state.plugin_runtime_details.clear();
         state.mounted_settings_screen = None;
         state.plugin_registry = None;

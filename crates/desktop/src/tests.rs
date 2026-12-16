@@ -2045,6 +2045,15 @@ fn live_settings_plugins_show_runtime_errors_diagnostics_contributions_and_offli
     state.connection = crate::state::ConnectionStatus::Connected {
         endpoint: "test endpoint".to_owned(),
     };
+    let mut snapshots = state.plugin_runtime_snapshots.clone();
+    for location in ["explorer", "screen", "sidebar", "settings", "unknown"] {
+        let mut panel = snapshots[0].panels[0].clone();
+        panel.location = location.into();
+        panel.title = location.into();
+        snapshots[0].panels.push(panel);
+    }
+    state.replace_plugin_runtime_snapshots(snapshots);
+    assert_eq!(state.plugin_surfaces.len(), 2);
     let runtime_state = &mut state.plugin_runtime_snapshots[0];
     runtime_state.error = Some("client entry threw".to_owned());
     runtime_state.diagnostics = vec![PluginUiDiagnostic {
@@ -2113,7 +2122,7 @@ fn live_settings_plugins_show_runtime_errors_diagnostics_contributions_and_offli
         info(&rt, "plugin-runtime-panels-local-example")
             .text
             .as_deref(),
-        Some("Plugin counter")
+        Some("Plugin counter、explorer")
     );
     assert!(rt.find("plugin-logs-unrequested-local-example").is_some());
 
@@ -2851,7 +2860,7 @@ fn plugin_sidebar_navigation_only_sends_relevant_changes() {
 
     let mut greeting = State::default();
     scenes::plugin_greeting_screen_scene(&mut greeting);
-    state.plugin_runtime_snapshots = greeting.plugin_runtime_snapshots;
+    state.plugin_surfaces = greeting.plugin_surfaces;
     for (page, expected) in [(Page::Settings, false), (Page::Workspace, true)] {
         state.page = page;
         sync(&state);
@@ -2867,6 +2876,31 @@ fn plugin_sidebar_navigation_only_sends_relevant_changes() {
 }
 
 #[test]
+fn plugin_screen_close_restores_nested_routes_without_sidebar() {
+    let mut state = State::default();
+    scenes::plugin_greeting_screen_scene(&mut state);
+    let Page::PluginScreen(route) = state.page.clone() else {
+        unreachable!()
+    };
+    state.close_plugin_screen();
+    assert_eq!(state.page, Page::Workspace);
+    state.sidebar_open = false;
+    state.page = Page::History;
+    state.open_plugin_screen(route.clone());
+    let mut detail = route.clone();
+    detail.params.insert("name".into(), "Details".into());
+    state.open_plugin_screen(detail);
+    let mut rt = runtime(state);
+    rt.frame(0.016);
+    assert!(rt.find("sidebar-history").is_none());
+    for expected in [Page::PluginScreen(route), Page::History] {
+        rt.click("plugin-surface-close");
+        rt.frame(0.016);
+        assert_eq!(rt.state.page, expected);
+    }
+}
+
+#[test]
 fn plugin_sidebar_navigation_tracks_page_and_handles_removal() {
     let mut state = State::default();
     scenes::plugin_greeting_screen_scene(&mut state);
@@ -2875,7 +2909,7 @@ fn plugin_sidebar_navigation_tracks_page_and_handles_removal() {
     };
     route.params.insert("name".into(), "Paseo".into());
     state.page = Page::Workspace;
-    let panels = &mut state.plugin_runtime_snapshots[0].panels;
+    let panels = &mut state.plugin_surfaces;
     let mut second = panels[0].clone();
     second.panel_id = "another".into();
     panels.push(second);
