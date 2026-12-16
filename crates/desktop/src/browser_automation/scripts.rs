@@ -81,17 +81,25 @@ pub(super) fn watchdog(id: &str, deadline: u128) -> String {
 }
 
 pub(super) fn build(id: &str, command: Command, args: &Value, deadline: u128) -> String {
-    build_with_history(id, command, args, deadline, true)
+    build_mode(id, command, args, deadline, Mode::Normal)
 }
 
-pub(super) fn build_with_history(
+pub(super) enum Mode {
+    Normal,
+    Prepare,
+    KnownHistory,
+}
+
+pub(super) fn build_mode(
     id: &str,
     command: Command,
     args: &Value,
     deadline: u128,
-    fallback: bool,
+    mode: Mode,
 ) -> String {
     use Command::*;
+    let fallback = !matches!(mode, Mode::KnownHistory);
+    let prepare = matches!(mode, Mode::Prepare);
     let body = match command {
         Back | Forward => {
             let history = HISTORY
@@ -129,7 +137,10 @@ pub(super) fn build_with_history(
                 Evaluate => EVALUATE,
                 Snapshot => concat!(include_str!("snapshot.js"), "(args, runtime)"),
                 Click | Hover | Fill | Select | Drag | Scroll | Type | Keypress => {
-                    concat!(include_str!("actions.js"), "(command, args, resolve, fail)")
+                    concat!(
+                        include_str!("actions.js"),
+                        "(command, args, resolve, fail, prepare)"
+                    )
                 }
                 _ => unreachable!("native command"),
             };
@@ -146,7 +157,7 @@ pub(super) fn build_with_history(
       {setup}
       {mark_started}
       const command = {command}, args = {args};
-      const resolve = runtime.resolve;
+      const resolve = runtime.resolve, prepare = {prepare};
       function fail(code, message) {{ throw Object.assign(new Error(message), {{code}}); }}
       if (command === "wait") {{
         if (runtime.waits.has(callId)) return;

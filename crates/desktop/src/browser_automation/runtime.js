@@ -41,22 +41,24 @@
   }
   window.addEventListener("error", event => record("error", String(event.message ?? "")));
 
-  for (const type of ["alert", "confirm", "prompt"]) {
-    const original = window[type];
-    window[type] = function (...values) {
-      if (!captures.size) return original.apply(window, values);
-      // Attribute dialogs to the most recently started outstanding command.
-      const { dialogs } = Array.from(captures.values()).at(-1);
-      if (dialogs.length < 20) {
-        dialogs.push({
-          type, message: String(values[0] ?? ""),
-          ...(type === "prompt" ? { defaultValue: String(values[1] ?? "") } : {}),
-          action: type === "alert" ? "accepted" : "dismissed",
-          timestamp: Date.now()
-        });
-      }
-      return type === "confirm" ? false : type === "prompt" ? null : undefined;
-    };
+  if (window.__paseoNativeDialogs !== true) {
+    for (const type of ["alert", "confirm", "prompt"]) {
+      const original = window[type];
+      window[type] = function (...values) {
+        if (!captures.size) return original.apply(window, values);
+        // Attribute dialogs to the most recently started outstanding command.
+        const { dialogs } = Array.from(captures.values()).at(-1);
+        if (dialogs.length < 20) {
+          dialogs.push({
+            type, message: String(values[0] ?? ""),
+            ...(type === "prompt" ? { defaultValue: String(values[1] ?? "") } : {}),
+            action: type === "alert" ? "accepted" : "dismissed",
+            timestamp: Date.now()
+          });
+        }
+        return type === "confirm" ? false : type === "prompt" ? null : undefined;
+      };
+    }
   }
 
   const runtime = {

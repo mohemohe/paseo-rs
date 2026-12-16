@@ -250,7 +250,7 @@ impl BrowserTabs {
         Ok(())
     }
 
-    fn view(&self, id: &str) -> Result<&dyn BrowserWebview, String> {
+    pub(crate) fn view(&self, id: &str) -> Result<&dyn BrowserWebview, String> {
         self.live
             .get(id)
             .map(|live| live.view.as_ref())

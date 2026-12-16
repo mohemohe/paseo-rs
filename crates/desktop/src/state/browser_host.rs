@@ -1,5 +1,7 @@
 use super::{BridgeCommand, State, WorkspaceTab, WorkspaceTabSlot, close_workspace_tab};
-use crate::browser_automation::{AutomationHost, Capture, TabInfo};
+use crate::browser_automation::{
+    AutomationHost, Capture, DialogCapture, Input, SendInput, TabInfo,
+};
 use paseo_protocol::browser::{
     BrowserAutomationCommandName, BrowserAutomationExecuteRequest as Request,
     BrowserAutomationExecuteResponsePayload as Response,
@@ -69,8 +71,8 @@ impl State {
 
     pub(super) fn remove_browser(&mut self, id: &str) {
         self.browsers.remove(id);
-        self.browser_tabs.borrow_mut().remove(id);
         self.browser_tab_closed(id);
+        self.browser_tabs.borrow_mut().remove(id);
     }
 
     pub(crate) fn poll_browser_loads(&mut self) -> (bool, Option<Duration>) {
@@ -114,6 +116,37 @@ impl State {
 }
 
 impl AutomationHost for State {
+    fn native_input(&self, id: &str) -> Option<SendInput> {
+        if !self.browser_tabs.borrow().native_capabilities().input {
+            return None;
+        }
+        let tabs = self.browser_tabs.clone();
+        let id = id.to_owned();
+        Some(Box::new(move |input| {
+            let tabs = tabs.borrow();
+            let view = tabs.view(&id)?;
+            match input {
+                Input::Text(text) => view.insert_text(&text),
+                Input::Events(events) => view.send_input(&events),
+            }
+        }))
+    }
+
+    fn dialog_capture(&self, id: &str, restore: bool) -> Option<DialogCapture> {
+        if !self.browser_tabs.borrow().native_capabilities().dialogs {
+            return None;
+        }
+        self.ensure_browser_view(id, restore).ok()?;
+        let tabs = self.browser_tabs.clone();
+        tabs.borrow().view(id).ok()?.set_dialog_capture(true).ok()?;
+        let id = id.to_owned();
+        Some(DialogCapture(Box::new(move || {
+            if let Ok(view) = tabs.borrow().view(&id) {
+                let _ = view.set_dialog_capture(false);
+            }
+        })))
+    }
+
     fn capture(&self, id: &str, call_id: &str) -> Result<Option<Capture>, String> {
         if !self.browser_tabs.borrow().native_capabilities().screenshot {
             return Ok(None);
@@ -775,5 +808,288 @@ mod tests {
             [(id, FakeCall::SetBounds([0., 0., 500., 300.]))]
         );
         Ok(())
+    }
+    mod native_tests {
+        use super::*;
+
+        use crate::browser_webview::{
+            InputModifiers, MouseButton::*, NativeCapabilities, NativeDialog, NativeInput::*,
+            WebviewEvent, fake::FakeCall::*,
+        };
+        use paseo_protocol::browser::{
+            BrowserAutomationCommandName::{Click, Drag, Hover, Keypress, Logs, Navigate, Type},
+            BrowserAutomationErrorCode, BrowserDialogAction, BrowserDialogType,
+        };
+        use serde_json::{Value, json};
+
+        fn ipc(call: &str, result: Value) -> WebviewEvent {
+            WebviewEvent::Ipc(
+                json!({"paseoAutomation":1,"callId":call,"ok":true,"result":result}).to_string(),
+            )
+        }
+
+        #[test]
+        fn browser_native_input_sequences_and_results() -> Result<(), String> {
+            let (mut state, fake) = with_views();
+            let (id, _) = state.new_tab(None, None)?;
+            let reply = bridge(&mut state);
+            fake.set_native_capabilities(NativeCapabilities {
+                input: true,
+                ..Default::default()
+            });
+            let flags = InputModifiers {
+                alt: true,
+                control: true,
+                meta: true,
+                shift: true,
+            };
+            let modifiers = InputModifiers::default();
+            let point = json!({"ref":"@e1","x":2,"y":4});
+            let down = |click_count| MouseDown {
+                x: 2.,
+                y: 4.,
+                button: Right,
+                click_count,
+                modifiers: flags,
+            };
+            let up = |click_count| MouseUp {
+                x: 2.,
+                y: 4.,
+                button: Right,
+                click_count,
+                modifiers: flags,
+            };
+            for (cmd, mut args, mut result, expected) in [
+                (
+                    Click,
+                    json!({"ref":"@e1","button":"right","doubleClick":true,"modifiers":["Control","Alt","Meta","Shift"]}),
+                    point.clone(),
+                    SendInput(vec![
+                        MouseMove {
+                            x: 2.,
+                            y: 4.,
+                            pressed: None,
+                            modifiers: flags,
+                        },
+                        down(1),
+                        up(1),
+                        down(2),
+                        up(2),
+                    ]),
+                ),
+                (
+                    Hover,
+                    json!({"ref":"@e1"}),
+                    point.clone(),
+                    SendInput(vec![MouseMove {
+                        x: 2.,
+                        y: 4.,
+                        pressed: None,
+                        modifiers,
+                    }]),
+                ),
+                (
+                    Drag,
+                    json!({"sourceRef":"@e1","targetRef":"@e2"}),
+                    json!({"sourceRef":"@e1","targetRef":"@e2","sourceX":2,"sourceY":4,"targetX":7,"targetY":10}),
+                    SendInput(vec![
+                        MouseMove {
+                            x: 2.,
+                            y: 4.,
+                            pressed: None,
+                            modifiers,
+                        },
+                        MouseDown {
+                            x: 2.,
+                            y: 4.,
+                            button: Left,
+                            click_count: 1,
+                            modifiers,
+                        },
+                        MouseMove {
+                            x: 4.5,
+                            y: 7.,
+                            pressed: Some(Left),
+                            modifiers,
+                        },
+                        MouseMove {
+                            x: 7.,
+                            y: 10.,
+                            pressed: Some(Left),
+                            modifiers,
+                        },
+                        MouseUp {
+                            x: 7.,
+                            y: 10.,
+                            button: Left,
+                            click_count: 1,
+                            modifiers,
+                        },
+                    ]),
+                ),
+                (
+                    Keypress,
+                    json!({"key":"Control+Enter"}),
+                    json!({"key":"Control+Enter"}),
+                    SendInput(vec![Key {
+                        key: "Enter".into(),
+                        modifiers: InputModifiers {
+                            control: true,
+                            ..modifiers
+                        },
+                    }]),
+                ),
+                (
+                    Type,
+                    json!({"ref":"@e1","text":"日本語"}),
+                    point,
+                    InsertText("日本語".into()),
+                ),
+            ] {
+                fake.take_calls();
+                let mut req = request(cmd, &id, "input");
+                args["browserId"] = json!(id);
+                req.command.args = args;
+                state.start_browser_automation(req);
+                assert!(
+                    matches!(fake.take_calls().as_slice(),[(_,FakeCall::Evaluate(script))] if script.contains("prepare = true"))
+                );
+                state.apply_browser_event(&id, ipc("input", result.clone()));
+                assert_eq!(fake.take_calls(), [(id.clone(), expected)]);
+                result["browserId"] = json!(id);
+                result["command"] = json!(cmd);
+                assert_eq!(reply().outcome.unwrap(), result);
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn browser_input_fallback_and_no_capability() -> Result<(), String> {
+            let (mut state, fake) = with_views();
+            let (id, _) = state.new_tab(None, None)?;
+            let reply = bridge(&mut state);
+            for (cmd, input) in [(Click, false), (Click, true), (Type, true)] {
+                fake.set_native_capabilities(NativeCapabilities {
+                    input,
+                    ..Default::default()
+                });
+                fake.take_calls();
+                let mut req = request(cmd, &id, "fallback");
+                req.command.args["ref"] = json!("@e1");
+                if cmd == Type {
+                    req.command.args["text"] = json!("abc");
+                }
+                state.start_browser_automation(req);
+                assert!(
+                    matches!(fake.take_calls().as_slice(),[(_,FakeCall::Evaluate(script))] if script.contains(&format!("prepare = {input}")))
+                );
+                if input {
+                    fake.fail_next_native("failed");
+                    state.apply_browser_event(
+                        &id,
+                        ipc("fallback", json!({"ref":"@e1","x":1,"y":2})),
+                    );
+                    assert!(
+                        matches!(fake.take_calls().as_slice(),[(_,SendInput(_) | InsertText(_)),(_,FakeCall::Evaluate(script))] if script.contains("prepare = false"))
+                    );
+                }
+                state.apply_browser_event(&id, ipc("fallback", json!({"ref":"@e1","x":3,"y":4})));
+                assert_eq!(reply().outcome.unwrap()["x"], 3);
+                assert!(fake.take_calls().is_empty());
+            }
+            Ok(())
+        }
+        fn dialog(kind: BrowserDialogType, timestamp_ms: u64) -> WebviewEvent {
+            WebviewEvent::Dialog(NativeDialog {
+                kind,
+                action: BrowserDialogAction::Dismissed,
+                message: "message".into(),
+                default_value: Some("default".into()),
+                timestamp_ms,
+            })
+        }
+
+        #[test]
+        fn browser_dialog_fanout_cap_and_cancellation() -> Result<(), String> {
+            let (mut state, fake) = with_views();
+            let (id, _) = state.new_tab(None, None)?;
+            let (other, _) = state.new_tab(None, None)?;
+            let reply = bridge(&mut state);
+            fake.set_native_capabilities(NativeCapabilities {
+                dialogs: true,
+                ..Default::default()
+            });
+            fake.take_calls();
+            state.apply_browser_event(&id, dialog(BrowserDialogType::Prompt, 0));
+            state.start_browser_automation(request(Logs, &other, "other"));
+            state.start_browser_automation(request(Logs, &id, "logs"));
+            let mut nav = request(Navigate, &id, "nav");
+            nav.command.args["url"] = json!("https://example.org/");
+            state.start_browser_automation(nav);
+            assert_eq!(
+                fake.take_calls()
+                    .iter()
+                    .filter(|(tab, c)| tab == &id && *c == SetDialogCapture(true))
+                    .count(),
+                1
+            );
+            state.apply_browser_event(&id, dialog(BrowserDialogType::Prompt, 1));
+            state.apply_browser_event(&id, dialog(BrowserDialogType::BeforeUnload, 2));
+            let cancelled = reply();
+            assert_eq!(cancelled.request_id, "nav");
+            let err = cancelled.outcome.unwrap_err();
+            assert_eq!(err.code, BrowserAutomationErrorCode::BrowserUnknownError);
+            assert_eq!(
+                err.message,
+                "Navigation was cancelled by the page's beforeunload handler."
+            );
+            let dialogs = cancelled.dialogs.unwrap();
+            assert_eq!(dialogs.len(), 2);
+            assert_eq!(dialogs[0].timestamp, 1.);
+            assert_eq!(dialogs[0].default_value.as_deref(), Some("default"));
+            assert_eq!(dialogs[0].prompt_text, None);
+            assert!(fake.take_calls().is_empty());
+            state.apply_browser_event(&other, ipc("other", json!({})));
+            assert!(reply().dialogs.is_none());
+            assert_eq!(fake.take_calls(), [(other, SetDialogCapture(false))]);
+            for i in 3..=25 {
+                state.apply_browser_event(&id, dialog(BrowserDialogType::Prompt, i));
+            }
+            state.apply_browser_event(&id, ipc("logs", json!({})));
+            let dialogs = reply().dialogs.unwrap();
+            assert_eq!(dialogs.len(), 20);
+            assert_eq!(dialogs[19].timestamp, 20.);
+            assert_eq!(fake.take_calls(), [(id, SetDialogCapture(false))]);
+            Ok(())
+        }
+
+        #[test]
+        fn browser_dialog_merge_timeout_and_close() -> Result<(), String> {
+            let (mut state, fake) = with_views();
+            let (id, _) = state.new_tab(None, None)?;
+            let reply = bridge(&mut state);
+            fake.set_native_capabilities(NativeCapabilities {
+                dialogs: true,
+                ..Default::default()
+            });
+            state.start_browser_automation(request(Logs, &id, "merge"));
+            state.apply_browser_event(&id, dialog(BrowserDialogType::Prompt, 1));
+            state.apply_browser_event(&id,WebviewEvent::Ipc(json!({"paseoAutomation":1,"callId":"merge","ok":true,"result":{},"dialogs":[{"type":"alert","message":"page","timestamp":2,"action":"accepted"}]}).to_string()));
+            let dialogs = reply().dialogs.unwrap();
+            assert_eq!(dialogs.len(), 2);
+            assert_eq!(dialogs[1].message, "page");
+            state.start_browser_automation(request(Logs, &id, "timeout"));
+            fake.take_calls();
+            assert_eq!(state.browser_automation.tick(u64::MAX).len(), 1);
+            assert_eq!(fake.take_calls(), [(id.clone(), SetDialogCapture(false))]);
+            state.start_browser_automation(request(Logs, &id, "close"));
+            fake.take_calls();
+            state.remove_browser(&id);
+            assert_eq!(
+                fake.take_calls(),
+                [(id.clone(), SetDialogCapture(false)), (id, Drop)]
+            );
+            Ok(())
+        }
     }
 }

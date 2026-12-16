@@ -350,8 +350,13 @@ fn test_deadline() -> u128 {
 
 #[test]
 fn history_page_events() {
-    let native =
-        scripts::build_with_history("history", Forward, &json!({}), test_deadline(), false);
+    let native = scripts::build_mode(
+        "history",
+        Forward,
+        &json!({}),
+        test_deadline(),
+        scripts::Mode::KnownHistory,
+    );
     let script = scripts::build("history", Forward, &json!({}), test_deadline());
     node(&format!(
         r#"
@@ -738,5 +743,20 @@ const document = {{
 }};
 {script}.then(() => assert.deepEqual(reply.result, {{width:750,height:2000,scrollX:1.5,scrollY:15}}));
 "#
+    ));
+}
+
+#[test]
+fn native_dialog_flag_preserves_page_functions() {
+    node(&format!(
+        r#"
+const assert = require("node:assert/strict");
+const original = () => true;
+const window = {{__paseoNativeDialogs: true, addEventListener() {{}},
+  alert: original, confirm: original, prompt: original}};
+{}
+for (const name of ["alert", "confirm", "prompt"]) assert.equal(window[name], original);
+"#,
+        init_script()
     ));
 }

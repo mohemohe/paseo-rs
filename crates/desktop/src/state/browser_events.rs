@@ -33,10 +33,10 @@ impl State {
 
     pub(super) fn clear_browser_tabs(&mut self) {
         self.archived_browser_urls.clear();
-        self.browser_tabs.borrow_mut().clear();
         for id in std::mem::take(&mut self.browsers).into_keys() {
             self.browser_tab_closed(&id);
         }
+        self.browser_tabs.borrow_mut().clear();
         self.browser_ipc_inbox.clear();
         self.browser_page_loads.clear();
     }
@@ -91,7 +91,10 @@ impl State {
                 );
                 self.reply_browser(reply);
             }
-            WebviewEvent::Dialog(_) => {}
+            WebviewEvent::Dialog(dialog) => {
+                let replies = self.browser_automation.on_dialog(id, dialog);
+                self.reply_browser(replies);
+            }
             WebviewEvent::PageLoadStarted(_) => {
                 browser.load_started(super::browser_host::now_ms());
                 self.browser_load_started(id);

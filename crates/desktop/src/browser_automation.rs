@@ -1,24 +1,25 @@
 //! Browser automation over one-way script evaluation and page IPC.
-//! CDP's trusted input is approximated with DOM pointer, mouse, drag, wheel and
-//! keyboard events, focus, editing commands and explicit keyboard defaults.
-//! This cannot grant user activation or make synthetic events trusted.
+//! Native input uses page-prepared targets with a synthetic DOM fallback.
 
 mod args;
+mod input;
 mod scripts;
 #[cfg(test)]
 mod tests;
 mod upload;
 
-use crate::browser_webview::{ScreenshotError, ScreenshotImage};
+use crate::browser_webview::{NativeDialog, ScreenshotError, ScreenshotImage};
 use Command::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
+pub(crate) use input::{Input, SendInput};
 use paseo_protocol::browser::{
     BrowserAutomationCommandName as Command, BrowserAutomationError as Error,
     BrowserAutomationErrorCode as Code, BrowserAutomationExecuteRequest as Request,
-    BrowserAutomationExecuteResponsePayload as Response,
+    BrowserAutomationExecuteResponsePayload as Response, BrowserDialogAction, BrowserDialogEvent,
+    BrowserDialogType,
 };
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, rc::Rc};
 
 /// Commands this host implements, advertised in browser.host.register.request.
 pub(crate) const SUPPORTED_COMMANDS: &[Command] = &[
@@ -60,6 +61,12 @@ impl WaitEvaluator for crate::state::State {
 pub(crate) type Capture = Box<dyn Fn(Option<[f64; 4]>) -> Result<(), String>>;
 
 pub(crate) trait AutomationHost: WaitEvaluator {
+    fn native_input(&self, _id: &str) -> Option<SendInput> {
+        None
+    }
+    fn dialog_capture(&self, _id: &str, _restore: bool) -> Option<DialogCapture> {
+        None
+    }
     fn capture(&self, browser_id: &str, call_id: &str) -> Result<Option<Capture>, String>;
     fn upload_root(&self, workspace_id: &str) -> Option<&str>;
     fn resize(&mut self, browser_id: &str, width: u32, height: u32);
@@ -76,6 +83,7 @@ pub(crate) trait AutomationHost: WaitEvaluator {
     fn close_tab(&mut self, browser_id: &str) -> bool;
 }
 
+const MAX_DIALOGS: usize = 20;
 const WAIT_REPLY_GRACE_MS: u64 = 500;
 
 struct PendingWait {
@@ -84,7 +92,22 @@ struct PendingWait {
     evaluate: EvaluateWait,
 }
 
+// Shared by all outstanding commands on the same tab.
+pub(crate) struct DialogCapture(pub Box<dyn Fn()>);
+
+impl Drop for DialogCapture {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
 enum Step {
+    Prepare {
+        args: Value,
+        epoch_deadline: u128,
+        send: SendInput,
+        evaluate: EvaluateWait,
+    },
     Page,
     Wait(PendingWait),
     Measure(Capture),
@@ -98,9 +121,18 @@ struct Pending {
     command: Command,
     deadline: u64,
     step: Step,
+    capture: Option<Rc<DialogCapture>>,
+    dialogs: Vec<BrowserDialogEvent>,
 }
 
 impl Pending {
+    fn complete(&mut self, mut reply: Response) -> Response {
+        if !self.dialogs.is_empty() {
+            reply.dialogs = Some(std::mem::take(&mut self.dialogs));
+        }
+        reply
+    }
+
     fn navigation(&self) -> bool {
         matches!(self.command, Navigate | Back | Forward | Reload)
     }
@@ -240,6 +272,13 @@ impl AutomationRunner {
             .as_millis()
             + u128::from(duration);
         let call_id = &request.request_id;
+        let capture = if matches!(command, CloseTab | Resize) {
+            None
+        } else if let Some(other) = self.pending.values().find(|p| p.browser_id == id) {
+            other.capture.clone()
+        } else {
+            host.dialog_capture(id, command != Navigate).map(Rc::new)
+        };
         let mut step = Step::Page;
         match command {
             Resize => {
@@ -278,6 +317,10 @@ impl AutomationRunner {
                 )
             }
             CloseTab => {
+                // The host removes the view synchronously while State's runner is detached.
+                for pending in self.pending.values_mut().filter(|p| p.browser_id == id) {
+                    pending.capture = None;
+                }
                 if !host.close_tab(id) {
                     return Err(missing());
                 }
@@ -297,13 +340,34 @@ impl AutomationRunner {
                 }
                 host.evaluate(
                     id,
-                    &scripts::build_with_history(
+                    &scripts::build_mode(
                         call_id,
                         command,
                         args,
                         epoch_deadline,
-                        available.is_none(),
+                        if available.is_none() {
+                            scripts::Mode::Normal
+                        } else {
+                            scripts::Mode::KnownHistory
+                        },
                     ),
+                )
+            }
+            Click | Hover | Drag | Keypress | Type => {
+                let mode = if let Some(send) = host.native_input(id) {
+                    step = Step::Prepare {
+                        args: args.clone(),
+                        epoch_deadline,
+                        send,
+                        evaluate: host.wait_evaluator(id.to_owned()),
+                    };
+                    scripts::Mode::Prepare
+                } else {
+                    scripts::Mode::Normal
+                };
+                host.evaluate(
+                    id,
+                    &scripts::build_mode(call_id, command, args, epoch_deadline, mode),
                 )
             }
             _ => host.evaluate(id, &scripts::build(call_id, command, args, epoch_deadline)),
@@ -332,6 +396,8 @@ impl AutomationRunner {
                 command,
                 deadline: now_ms.saturating_add(duration + grace),
                 step,
+                capture,
+                dialogs: Vec::new(),
             },
         );
         Ok(None)
@@ -370,10 +436,39 @@ impl AutomationRunner {
         }
         wire["requestId"] = json!(id);
         let mut reply: Response = serde_json::from_value(wire).ok()?;
+        if let Some(dialogs) = &mut reply.dialogs {
+            let remaining = MAX_DIALOGS - pending.dialogs.len();
+            pending.dialogs.extend(dialogs.drain(..).take(remaining));
+        }
         if now_ms >= pending.deadline {
-            reply = response(id.clone(), Err(timeout()));
+            reply.outcome = Err(timeout());
         } else if let Err(e) = &mut reply.outcome {
             e.retryable = e.code == Code::BrowserTimeout;
+        } else if let (
+            Step::Prepare {
+                args,
+                epoch_deadline,
+                send,
+                evaluate,
+            },
+            Ok(result),
+        ) = (&pending.step, &reply.outcome)
+        {
+            match input::prepare(pending.command, args, result) {
+                None => reply.outcome = Err(unknown("Missing browser input coordinates.")),
+                Some(input) => {
+                    if send(input).is_err() {
+                        let script = scripts::build(&id, pending.command, args, *epoch_deadline);
+                        match evaluate(&script) {
+                            Ok(()) => {
+                                pending.step = Step::Page;
+                                return None;
+                            }
+                            Err(err) => reply.outcome = Err(unknown(err)),
+                        }
+                    }
+                }
+            }
         } else if let (Step::Measure(capture), Ok(metrics)) = (&pending.step, &reply.outcome) {
             match full_page_rect(metrics).and_then(|rect| capture(Some(rect)).map_err(unknown)) {
                 Ok(()) => {
@@ -383,8 +478,7 @@ impl AutomationRunner {
                 Err(err) => reply.outcome = Err(err),
             }
         }
-        self.pending.remove(&id);
-        Some(reply)
+        Some(self.pending.remove(&id)?.complete(reply))
     }
 
     pub(crate) fn on_screenshot(
@@ -415,8 +509,7 @@ impl AutomationRunner {
                 )),
             }
         };
-        self.pending.remove(&id);
-        Some(response(id, outcome))
+        Some(self.pending.remove(&id)?.complete(response(id, outcome)))
     }
 
     pub(crate) fn on_page_load_started(&mut self, browser_id: &str, now_ms: u64) -> Vec<Response> {
@@ -469,6 +562,32 @@ impl AutomationRunner {
         })
     }
 
+    pub(crate) fn on_dialog(&mut self, browser_id: &str, dialog: NativeDialog) -> Vec<Response> {
+        let cancelled = dialog.kind == BrowserDialogType::BeforeUnload
+            && dialog.action == BrowserDialogAction::Dismissed;
+        let event = BrowserDialogEvent {
+            kind: dialog.kind,
+            action: dialog.action,
+            message: dialog.message,
+            default_value: dialog.default_value,
+            timestamp: dialog.timestamp_ms as f64,
+            prompt_text: None,
+        };
+        self.finish(|_, p| {
+            if p.browser_id != browser_id {
+                return None;
+            }
+            if p.dialogs.len() < MAX_DIALOGS {
+                p.dialogs.push(event.clone());
+            }
+            (cancelled && p.navigation()).then(|| {
+                Err(unknown(
+                    "Navigation was cancelled by the page's beforeunload handler.",
+                ))
+            })
+        })
+    }
+
     pub(crate) fn on_tab_closed(&mut self, browser_id: &str) -> Vec<Response> {
         self.finish(|_, p| {
             (p.browser_id == browser_id)
@@ -482,12 +601,12 @@ impl AutomationRunner {
 
     fn finish(
         &mut self,
-        complete: impl Fn(&str, &Pending) -> Option<Result<Value, Error>>,
+        complete: impl Fn(&str, &mut Pending) -> Option<Result<Value, Error>>,
     ) -> Vec<Response> {
         let mut replies = Vec::new();
         self.pending.retain(|id, p| {
             if let Some(outcome) = complete(id, p) {
-                replies.push(response(id.clone(), outcome));
+                replies.push(p.complete(response(id.clone(), outcome)));
                 false
             } else {
                 true
