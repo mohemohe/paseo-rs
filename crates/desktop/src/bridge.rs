@@ -651,7 +651,7 @@ pub enum BridgeCommand {
         host_label: String,
         workspace_id: String,
         workspace_name: String,
-        open_panels: BTreeSet<(String, String, String)>,
+        open_panels: crate::state::OpenPluginPanels,
     },
     /// Dispatch one press against an exact previously rendered plugin tree revision.
     DispatchPluginUiEvent {
@@ -1973,6 +1973,7 @@ pub enum BridgeEvent {
         panel_id: String,
         workspace_id: Option<String>,
         agent_id: Option<String>,
+        agent_panel: bool,
         location: String,
     },
     OpenPluginBrowser {

@@ -73,6 +73,7 @@ impl TabId {
             WorkspaceTabSlot::Other(WorkspaceTab::PluginPanel {
                 plugin_id,
                 panel_id,
+                agent_id: None,
             }) => Some(Self::Panel {
                 plugin_id: plugin_id.clone(),
                 panel_id: panel_id.clone(),
@@ -93,6 +94,7 @@ impl TabId {
                 plugin_id,
                 panel_id,
             } => WorkspaceTabSlot::Other(WorkspaceTab::PluginPanel {
+                agent_id: None,
                 plugin_id: plugin_id.clone(),
                 panel_id: panel_id.clone(),
             }),

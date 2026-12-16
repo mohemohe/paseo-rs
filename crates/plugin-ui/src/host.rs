@@ -156,6 +156,7 @@ pub(crate) struct MutationSlot {
 
 #[derive(Clone)]
 pub(crate) enum HookSlot {
+    State { value: JsValue, setter: JsFunction },
     Memo { value: JsValue, deps: Vec<JsValue> },
     Callback { value: JsValue, deps: Vec<JsValue> },
     Workspace { value: JsValue },
@@ -1285,7 +1286,13 @@ pub(crate) fn host_module(specifier: &str, context: &mut Context) -> JsResult<Mo
         )),
         HOST_REACT => Ok(create_synthetic_module(
             specifier,
-            &["useMemo", "useCallback", "createElement", "default"],
+            &[
+                "useState",
+                "useMemo",
+                "useCallback",
+                "createElement",
+                "default",
+            ],
             init_react_module,
             context,
         )),
@@ -1614,6 +1621,7 @@ fn init_react_query_module(module: &SyntheticModule, context: &mut Context) -> J
 
 fn init_react_module(module: &SyntheticModule, context: &mut Context) -> JsResult<()> {
     for (name, function) in [
+        ("useState", use_state as NativeCallback),
         ("useMemo", use_memo as NativeCallback),
         ("useCallback", use_callback as NativeCallback),
         ("createElement", jsx_create_element as NativeCallback),
@@ -1622,6 +1630,11 @@ fn init_react_module(module: &SyntheticModule, context: &mut Context) -> JsResul
         module.set_export(&JsString::from(name), function.into())?;
     }
     let mut react = ObjectInitializer::new(context);
+    react.function(
+        NativeFunction::from_copy_closure(use_state),
+        js_string!("useState"),
+        1,
+    );
     react.function(
         NativeFunction::from_copy_closure(use_memo),
         js_string!("useMemo"),
@@ -2357,6 +2370,11 @@ pub(crate) fn create_client_context(context: &mut Context) -> JsResult<JsObject>
         1,
     );
     client.function(
+        NativeFunction::from_copy_closure(add_agent_panel),
+        js_string!("addAgentPanel"),
+        1,
+    );
+    client.function(
         NativeFunction::from_copy_closure(add_command_center_item),
         js_string!("addCommandCenterItem"),
         1,
@@ -2829,6 +2847,7 @@ fn extract_function(object: &JsObject, name: &str, context: &mut Context) -> JsR
 
 fn validate_panel(
     source: &JsObject,
+    panel_context: String,
     context: &mut Context,
 ) -> JsResult<(WorkspacePanelContribution, JsFunction)> {
     let id = required_string(source, "id", context)?;
@@ -2837,13 +2856,6 @@ fn validate_panel(
     }
     let title = required_string(source, "title", context)?;
     let icon = parse_icon(source, context)?;
-    let context_value =
-        optional_string(source, "context", context)?.unwrap_or_else(|| "workspace".to_owned());
-    if context_value != "workspace" {
-        return Err(type_error(
-            "workspace panels support only context \"workspace\"",
-        ));
-    }
     let locations_value = source.get(js_string!("locations"), context)?;
     let mut locations = Vec::new();
     if locations_value.is_undefined() || locations_value.is_null() {
@@ -2883,7 +2895,7 @@ fn validate_panel(
             id,
             title,
             icon,
-            context: context_value,
+            context: panel_context,
             locations,
         },
         component,
@@ -3113,7 +3125,49 @@ fn add_workspace_panel(
             "addWorkspacePanel expects a registration object",
         ));
     };
-    let (metadata, component) = validate_panel(&source, context)?;
+    let value = source.get(js_string!("context"), context)?;
+    let panel_context = if value.is_undefined() {
+        "workspace".to_owned()
+    } else {
+        value
+            .as_string()
+            .ok_or_else(|| type_error("workspace panel context must be a string"))?
+            .to_std_string_escaped()
+    };
+    if !matches!(panel_context.as_str(), "workspace" | "agent") {
+        let id = source.get(js_string!("id"), context)?.to_string(context)?;
+        let message = format!(
+            "[Plugins] Skipping workspace panel {}: unsupported context {panel_context:?}",
+            id.to_std_string_escaped()
+        );
+        emit_console(
+            &[JsString::from(message).into()],
+            ConsoleStream::Stderr,
+            context,
+        )?;
+        return Ok(
+            NativeFunction::from_copy_closure(|_, _, _| Ok(JsValue::undefined()))
+                .to_js_function(context.realm())
+                .into(),
+        );
+    }
+    register_panel(source, panel_context, context)
+}
+
+fn add_agent_panel(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let source = args
+        .first()
+        .and_then(JsValue::as_object)
+        .ok_or_else(|| type_error("addAgentPanel expects a registration object"))?;
+    register_panel(source, "agent".to_owned(), context)
+}
+
+fn register_panel(
+    source: JsObject,
+    panel_context: String,
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let (metadata, component) = validate_panel(&source, panel_context, context)?;
     let state = HostStateHandle::get(context)?;
     let id = {
         let mut state = state.0.borrow_mut();
@@ -3437,20 +3491,21 @@ fn registration_update(
             return Err(type_error("timeline renderers only support removal"));
         }
         RegistrationKind::WorkspacePanel => {
-            let (metadata, component) = validate_panel(&candidate, context)?;
-            let mut state = state.0.borrow_mut();
-            let existing = state
+            let (existing, panel_context) = state
+                .0
+                .borrow()
                 .workspace_panels
                 .values()
                 .find(|panel| panel.registration_id == *id)
-                .map(|panel| panel.metadata.id.clone())
+                .map(|panel| (panel.metadata.id.clone(), panel.metadata.context.clone()))
                 .ok_or_else(|| type_error("workspace panel registration is no longer active"))?;
+            let (metadata, component) = validate_panel(&candidate, panel_context, context)?;
             if metadata.id != existing {
                 return Err(type_error(
                     "registration update cannot change contribution id",
                 ));
             }
-            if let Some(panel) = state.workspace_panels.get_mut(&existing) {
+            if let Some(panel) = state.0.borrow_mut().workspace_panels.get_mut(&existing) {
                 panel.metadata = metadata;
                 panel.component = component;
             }
@@ -3511,11 +3566,28 @@ fn registration_update(
     Ok(JsValue::undefined())
 }
 
-pub(crate) fn client_open_panel(
+fn client_open_panel(
     _this: &JsValue,
     args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
+    open_panel(args, PanelAction::Client, context)
+}
+
+pub(crate) fn command_open_panel(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    open_panel(args, PanelAction::WorkspaceCommand, context)
+}
+
+enum PanelAction {
+    Client,
+    WorkspaceCommand,
+}
+
+fn open_panel(args: &[JsValue], action: PanelAction, context: &mut Context) -> JsResult<JsValue> {
     let panel_id = args
         .first()
         .and_then(|value| value.as_string())
@@ -3531,8 +3603,19 @@ pub(crate) fn client_open_panel(
             .map(|value| value.to_std_string_escaped().trim().to_owned())
             .filter(|value| !value.is_empty()))
     };
-    let workspace_id = option("workspaceId")?;
-    let agent_id = option("agentId")?;
+    let (workspace_id, agent_id) = match action {
+        PanelAction::Client => {
+            let Some(workspace_id) = option("workspaceId")? else {
+                eprintln!(
+                    "Ignoring openPanel for {panel_id:?}: Plugin panel context is unavailable"
+                );
+                return Ok(JsValue::undefined());
+            };
+            (Some(workspace_id), option("agentId")?)
+        }
+        // Command callbacks use the selected workspace and only accept a location.
+        PanelAction::WorkspaceCommand => (None, None),
+    };
     let location =
         option("location")?.filter(|value| matches!(value.as_str(), "workspace" | "explorer"));
     let state = HostStateHandle::get(context)?;
@@ -3860,6 +3943,79 @@ fn deps_equal(left: &[JsValue], right: &[JsValue]) -> bool {
             .iter()
             .zip(right)
             .all(|(left, right)| left.strict_equals(right))
+}
+
+fn use_state(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let (instance_id, index) = next_hook(context)?;
+    let state = HostStateHandle::get(context)?;
+    if let Some(HookSlot::State { value, setter }) = state
+        .0
+        .borrow()
+        .instances
+        .get(&instance_id)
+        .and_then(|instance| instance.hook_slots.get(index))
+    {
+        return Ok(JsArray::from_iter([value.clone(), setter.clone().into()], context).into());
+    }
+    let initial = args.first().cloned().unwrap_or_else(JsValue::undefined);
+    let value = match initial.as_callable() {
+        Some(init) => init.call(&JsValue::undefined(), &[], context)?,
+        None => initial,
+    };
+    let setter =
+        NativeFunction::from_copy_closure_with_captures(set_state, (instance_id, index as u64))
+            .to_js_function(context.realm());
+    let mut state = state.0.borrow_mut();
+    let slots = &mut state
+        .instances
+        .get_mut(&instance_id)
+        .ok_or_else(|| type_error("component instance is unavailable"))?
+        .hook_slots;
+    let slot = HookSlot::State {
+        value: value.clone(),
+        setter: setter.clone(),
+    };
+    if slots.len() == index {
+        slots.push(slot);
+    } else {
+        slots[index] = slot;
+    }
+    Ok(JsArray::from_iter([value, setter.into()], context).into())
+}
+
+fn set_state(
+    _this: &JsValue,
+    args: &[JsValue],
+    (instance_id, index): &(u64, u64),
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let state = HostStateHandle::get(context)?;
+    let update = args.first().cloned().unwrap_or_else(JsValue::undefined);
+    let next = if let Some(updater) = update.as_callable() {
+        let current = {
+            let state = state.0.borrow();
+            let Some(HookSlot::State { value, .. }) = state
+                .instances
+                .get(instance_id)
+                .and_then(|instance| instance.hook_slots.get(*index as usize))
+            else {
+                return Ok(JsValue::undefined());
+            };
+            value.clone()
+        };
+        updater.call(&JsValue::undefined(), &[current], context)?
+    } else {
+        update
+    };
+    let mut state = state.0.borrow_mut();
+    if let Some(instance) = state.instances.get_mut(instance_id)
+        && let Some(HookSlot::State { value, .. }) = instance.hook_slots.get_mut(*index as usize)
+        && !JsValue::same_value(value, &next)
+    {
+        *value = next;
+        state.dirty_instances.insert(*instance_id);
+    }
+    Ok(JsValue::undefined())
 }
 
 fn use_memo(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {

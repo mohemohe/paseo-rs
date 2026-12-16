@@ -33,7 +33,11 @@ pub(crate) enum Action {
 pub(crate) enum ExplorerTab {
     Files,
     Changes,
-    Plugin { plugin_id: String, panel_id: String },
+    Plugin {
+        plugin_id: String,
+        panel_id: String,
+        agent_id: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -328,14 +332,18 @@ impl State {
         }
         self.explorer_panels
             .get(&self.selected_workspace)
-            .filter(|(plugin, panel)| {
-                self.explorer_plugin_panels()
-                    .any(|p| p.plugin_id == *plugin && p.panel_id == *panel)
+            .filter(|(plugin, target)| {
+                // Agent panels only get a tree after we request their exact target.
+                target.agent_id.is_some()
+                    || self
+                        .plugin_panel(plugin, &target.panel_id, None, "explorer")
+                        .is_some()
             })
-            .map_or(ExplorerTab::Files, |(plugin_id, panel_id)| {
+            .map_or(ExplorerTab::Files, |(plugin_id, target)| {
                 ExplorerTab::Plugin {
                     plugin_id: plugin_id.clone(),
-                    panel_id: panel_id.clone(),
+                    panel_id: target.panel_id.clone(),
+                    agent_id: target.agent_id.clone(),
                 }
             })
     }
@@ -365,9 +373,11 @@ impl State {
             ExplorerTab::Plugin {
                 plugin_id,
                 panel_id,
+                agent_id,
             } => {
+                let target = crate::state::PluginPanelTarget { panel_id, agent_id };
                 self.explorer_panels
-                    .insert(self.selected_workspace.clone(), (plugin_id, panel_id));
+                    .insert(self.selected_workspace.clone(), (plugin_id, target));
             }
         }
         self.ensure_explorer_root();

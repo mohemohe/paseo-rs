@@ -1007,6 +1007,28 @@ fn epoch_reset_keeps_new_epoch_live_rows_and_merges_history_before_them() {
 }
 
 #[test]
+fn workspace_scripts_open_remote_service_in_system_browser() {
+    let mut state = State::default();
+    let app = spec();
+    let (_, apply) = app
+        .scenes
+        .iter()
+        .find(|s| s.0 == "workspace-scripts")
+        .unwrap();
+    apply(&mut state);
+    state.connection = crate::state::ConnectionStatus::Connected {
+        endpoint: "192.168.1.5:6767".into(),
+    };
+    state.live_mode = true;
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.click("workspace-service-open-api");
+    rt.frame(0.0);
+    assert_eq!(rt.take_url_requests(), ["http://192.168.1.5:8080"]);
+    assert!(rt.state.open_menu.is_none());
+}
+
+#[test]
 fn all_named_scenes_are_registered_and_render_deterministically() {
     let app = spec();
     let names: Vec<&str> = app.scenes.iter().map(|scene| scene.0).collect();
@@ -2814,6 +2836,112 @@ fn plugin_panel_location_prefers_supported_request_then_workspace_then_first() {
 }
 
 #[test]
+fn plugin_agent_tabs_validate_membership_focus_and_render_only_the_selected_target() {
+    use crate::state::{WorkspaceTab, open_requested_panel};
+
+    let mut state = State::default();
+    scenes::live_plugin_panel_scene(&mut state);
+    let panels = &mut state.plugin_runtime_snapshots[0].panels;
+    for agent in ["agent-claude", "agent-review"] {
+        let mut details = panels[0].clone();
+        details.panel_id = "details".into();
+        details.title = "Details".into();
+        details.agent_id = Some(agent.into());
+        panels.push(details);
+    }
+    let (commands, inputs) = std::sync::mpsc::channel();
+    state.bridge_commands = Some(commands);
+    let open = |s: &mut State, ws, agent| {
+        open_requested_panel(
+            s,
+            "local-example",
+            "details",
+            Some(ws),
+            agent,
+            true,
+            "workspace",
+        );
+    };
+    let original = state.active_tab.clone();
+    let count = state.selected_workspace_tabs().len();
+    open(&mut state, "missing", Some("agent-review"));
+    open(&mut state, "ws-plugins", Some("agent-review"));
+    open(&mut state, "ws-paseo", Some("missing"));
+    open(&mut state, "ws-paseo", None);
+    assert_eq!(state.selected_workspace, "ws-paseo");
+    assert_eq!(state.active_tab, original);
+    assert_eq!(state.selected_workspace_tabs().len(), count);
+    assert!(inputs.try_recv().is_err());
+
+    let tab = |agent: &str| WorkspaceTab::PluginPanel {
+        plugin_id: "local-example".into(),
+        panel_id: "details".into(),
+        agent_id: Some(agent.into()),
+    };
+    let a = tab("agent-claude");
+    let b = tab("agent-review");
+    open(&mut state, "ws-paseo", Some("agent-claude"));
+    open(&mut state, "ws-paseo", Some("agent-review"));
+    assert_ne!(a.key(), b.key());
+    assert_eq!(state.active_tab, ActiveTab::Other(b.clone()));
+    open(&mut state, "ws-paseo", Some("agent-claude"));
+    assert_eq!(state.active_tab, ActiveTab::Other(a.clone()));
+    assert_eq!(state.selected_workspace_tabs().len(), count + 2);
+    let mounted = inputs
+        .try_iter()
+        .filter_map(|command| match command {
+            BridgeCommand::PluginWorkspaceInput { open_panels, .. } => Some(open_panels),
+            _ => None,
+        })
+        .last()
+        .unwrap();
+    assert_eq!(
+        mounted
+            .into_iter()
+            .filter_map(|(_, target, _)| target.agent_id)
+            .collect::<Vec<_>>(),
+        ["agent-claude", "agent-review"]
+    );
+    assert_eq!(state.available_plugin_panels().len(), 1);
+    let mut rt = runtime(state);
+    rt.frame(0.016);
+    for key in [a.key(), b.key()] {
+        let chip = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_ref() == Some(&key))
+            .unwrap();
+        assert_eq!(chip.label.as_deref(), Some("Details"));
+    }
+    assert!(rt.find("tab-plugin-local-example-counter").is_some());
+    assert!(
+        rt.find("root-agent-agent-claude-panel-2-increment")
+            .is_some()
+    );
+    rt.click(&b.key());
+    rt.frame(0.016);
+    assert!(
+        rt.find("root-agent-agent-review-panel-2-increment")
+            .is_some()
+    );
+    rt.click("new-tab-button");
+    assert!(rt.find("new-tab-plugin-local-example-counter").is_some());
+    assert!(rt.find("new-tab-plugin-local-example-details").is_none());
+    rt.click("new-tab-button");
+    rt.update(|s, _| {
+        s.workspaces[0]
+            .agents
+            .retain(|agent| agent.id != "agent-review");
+    });
+    rt.frame(0.016);
+    assert!(rt.find("live-plugin-panels-empty").is_some());
+    assert!(
+        rt.find("root-agent-agent-review-panel-2-increment")
+            .is_none()
+    );
+}
+
+#[test]
 fn plugin_open_panel_selects_explorer_and_refocuses_workspace_tab() {
     let mut state = State::default();
     scenes::live_plugin_panel_scene(&mut state);
@@ -2844,8 +2972,9 @@ fn plugin_open_panel_selects_explorer_and_refocuses_workspace_tab() {
             .send(BridgeEvent::OpenPluginPanel {
                 plugin_id: "local-example".into(),
                 panel_id: "counter".into(),
-                workspace_id: None,
+                workspace_id: agent_id.map(|_| "ws-plugins".to_owned()),
                 agent_id: agent_id.map(str::to_owned),
+                agent_panel: false,
                 location: location.into(),
             })
             .unwrap();
@@ -2872,7 +3001,7 @@ fn plugin_open_panel_selects_explorer_and_refocuses_workspace_tab() {
     let tab = rt.state.active_tab.clone();
     assert!(matches!(
         tab,
-        ActiveTab::Other(crate::state::WorkspaceTab::PluginPanel { .. })
+        ActiveTab::Other(crate::state::WorkspaceTab::PluginPanel { agent_id: None, .. })
     ));
     let count = rt.state.selected_workspace_tabs().len();
     rt.update(|state, _| select_agent(state, "ws-plugins", "agent-counter"));
@@ -3856,6 +3985,7 @@ fn plugin_external_link_press_only_requests_web_urls() {
                     state,
                     "local-example",
                     "links",
+                    None,
                     PluginPalette::new(crate::theme::theme(true)),
                     None,
                 )
@@ -4520,7 +4650,7 @@ fn plugin_detail_mounts_only_the_selected_settings_screen_without_a_workspace() 
                     open_panels
                         .into_iter()
                         .find(|p| p.2 == "settings")
-                        .map(|p| p.1),
+                        .map(|p| p.1.panel_id),
                 ),
                 _ => None,
             })

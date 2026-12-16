@@ -24,9 +24,10 @@ use tokio::sync::mpsc as tokio_mpsc;
 use crate::plugin_bundle_cache::BundleCache;
 use crate::preferences::PreferenceStore;
 use crate::state::{
-    PluginActionKind, PluginActionOutcome, PluginConsoleEntry, PluginInstallation, PluginRowInput,
-    PluginRowKey, PluginRowSnapshot, PluginRows, PluginRuntimeDetails, PluginRuntimeSnapshot,
-    PluginStatus, PluginWorkspacePanelSnapshot,
+    OpenPluginPanels, PluginActionKind, PluginActionOutcome, PluginConsoleEntry,
+    PluginInstallation, PluginPanelTarget, PluginRowInput, PluginRowKey, PluginRowSnapshot,
+    PluginRows, PluginRuntimeDetails, PluginRuntimeSnapshot, PluginStatus,
+    PluginWorkspacePanelSnapshot,
 };
 
 use crate::bridge::{
@@ -125,7 +126,7 @@ pub(crate) enum PluginPanelCommand {
         host_label: String,
         workspace_id: String,
         workspace_name: String,
-        open_panels: BTreeSet<(String, String, String)>,
+        open_panels: OpenPluginPanels,
     },
     DispatchUiEvent {
         plugin_id: String,
@@ -314,8 +315,8 @@ struct RuntimeEntry {
     runtime: Option<PluginUiRuntime>,
     pending_start: Option<ClientPluginBundle>,
     timeline: BTreeMap<PluginRowKey, PluginRowSnapshot>,
-    panels: BTreeMap<(String, String), PluginWorkspacePanelSnapshot>,
-    active_panel_instances: BTreeMap<(String, String), ActivePanelInstance>,
+    panels: BTreeMap<(PluginPanelTarget, String), PluginWorkspacePanelSnapshot>,
+    active_panel_instances: BTreeMap<(PluginPanelTarget, String), ActivePanelInstance>,
 }
 
 impl RuntimeEntry {
@@ -359,6 +360,12 @@ impl RuntimeEntry {
     }
 }
 
+fn agent_in_workspace(agents: &[PluginAgent], id: &str, workspace: &str) -> bool {
+    agents
+        .iter()
+        .any(|agent| agent.id == id && agent.workspace_id.as_deref() == Some(workspace))
+}
+
 struct SupervisorState {
     workspace_ids: Arc<Mutex<BTreeSet<String>>>,
     server_id: String,
@@ -380,8 +387,7 @@ struct SupervisorState {
     agents: Vec<PluginAgent>,
     requested_rows: PluginRows,
     workspace_input: Option<PanelRenderInput>,
-    // (plugin id, panel id, location) in the selected workspace.
-    open_panels: BTreeSet<(String, String, String)>,
+    open_panels: OpenPluginPanels,
 }
 
 impl SupervisorState {
@@ -900,23 +906,41 @@ impl SupervisorState {
                 context: "settings".into(),
             }
         }));
-        let valid = contributions
-            .iter()
-            .flat_map(|panel| {
-                panel
-                    .locations
-                    .iter()
-                    .map(|location| (panel.id.clone(), location.clone()))
-            })
-            .collect::<BTreeSet<_>>();
-        entry.panels.retain(|key, _| valid.contains(key));
-        let requested = |(id, location): &(String, String)| {
+        // Workspace registrations also supply the parameterless launchers. Agent
+        // registrations have no such placeholder: only materialize requested targets.
+        let mut targets = BTreeMap::new();
+        for contribution in &contributions {
+            for location in &contribution.locations {
+                if contribution.context == "agent" {
+                    for (plugin, target, requested_location) in &self.open_panels {
+                        if plugin == plugin_id
+                            && target.panel_id == contribution.id
+                            && target.agent_id.is_some()
+                            && requested_location == location
+                        {
+                            targets.insert((target.clone(), location.clone()), contribution);
+                        }
+                    }
+                } else {
+                    targets.insert(
+                        (contribution.id.as_str().into(), location.clone()),
+                        contribution,
+                    );
+                }
+            }
+        }
+        let requested = |(target, location): &(PluginPanelTarget, String)| {
             self.open_panels
-                .contains(&(plugin_id.to_owned(), id.clone(), location.clone()))
+                .contains(&(plugin_id.to_owned(), target.clone(), location.clone()))
+                && target
+                    .agent_id
+                    .as_deref()
+                    .is_none_or(|id| agent_in_workspace(&self.agents, id, &input.workspace_id))
         };
+        entry.panels.retain(|key, _| targets.contains_key(key));
         entry.active_panel_instances.retain(|key, active| {
             if (key.1 == "settings" || active.workspace_id == input.workspace_id)
-                && valid.contains(key)
+                && targets.contains_key(key)
                 && requested(key)
             {
                 return true;
@@ -924,61 +948,65 @@ impl SupervisorState {
             let _ = runtime.unmount_workspace_panel(active.instance_id);
             false
         });
-        for contribution in contributions {
-            for location in &contribution.locations {
-                let panel_id = contribution.id.clone();
-                let key = (panel_id.clone(), location.clone());
-                let mut input = input.clone();
-                if location == "settings" {
-                    input.workspace_id.clear();
-                    input.workspace_name.clear();
-                }
-                input.location.clone_from(location);
-                let panel = entry.panels.entry(key.clone()).or_insert_with(|| {
-                    PluginWorkspacePanelSnapshot {
+        for (key, contribution) in targets {
+            let (target, location) = &key;
+            let mut input = input.clone();
+            if location == "settings" {
+                input.workspace_id.clear();
+                input.workspace_name.clear();
+            }
+            input.location.clone_from(location);
+            input.agent_id.clone_from(&target.agent_id);
+            let panel =
+                entry
+                    .panels
+                    .entry(key.clone())
+                    .or_insert_with(|| PluginWorkspacePanelSnapshot {
                         plugin_id: plugin_id.to_owned(),
                         location: location.clone(),
                         locations: contribution.locations.clone(),
-                        panel_id: panel_id.clone(),
+                        panel_id: target.panel_id.clone(),
+                        agent_id: target.agent_id.clone(),
                         workspace_id: input.workspace_id.clone(),
                         title: contribution.title.clone(),
                         icon: contribution.icon.clone(),
                         tree: None,
                         error: None,
-                    }
-                });
-                panel.locations.clone_from(&contribution.locations);
-                panel.title = contribution.title.clone();
-                panel.icon.clone_from(&contribution.icon);
-                panel.workspace_id.clone_from(&input.workspace_id);
-                if !entry.active_panel_instances.contains_key(&key) {
-                    panel.tree = None;
+                    });
+            panel.locations.clone_from(&contribution.locations);
+            panel.title.clone_from(&contribution.title);
+            panel.icon.clone_from(&contribution.icon);
+            panel.workspace_id.clone_from(&input.workspace_id);
+            if !entry.active_panel_instances.contains_key(&key) {
+                panel.tree = None;
+                panel.error = None;
+            }
+            if !requested(&key) {
+                if target.agent_id.is_some() {
+                    panel.error = Some("Plugin unavailable".into());
+                }
+                continue;
+            }
+            let result = if location == "settings" {
+                runtime.render_settings_screen(&target.panel_id, input.clone())
+            } else {
+                runtime.render_workspace_panel(&target.panel_id, input.clone())
+            };
+            match result {
+                Ok(tree) => {
+                    let instance_id = tree.instance_id;
+                    panel.tree = Some(tree);
                     panel.error = None;
+                    entry.active_panel_instances.insert(
+                        key,
+                        ActivePanelInstance {
+                            instance_id,
+                            workspace_id: input.workspace_id,
+                        },
+                    );
                 }
-                if !requested(&key) {
-                    continue;
-                }
-                let result = if location == "settings" {
-                    runtime.render_settings_screen(&panel_id, input.clone())
-                } else {
-                    runtime.render_workspace_panel(&panel_id, input.clone())
-                };
-                match result {
-                    Ok(tree) => {
-                        let instance_id = tree.instance_id;
-                        panel.tree = Some(tree);
-                        panel.error = None;
-                        entry.active_panel_instances.insert(
-                            key,
-                            ActivePanelInstance {
-                                instance_id,
-                                workspace_id: input.workspace_id.clone(),
-                            },
-                        );
-                    }
-                    Err(error) => {
-                        panel.error = Some(format!("Plugin panel render failed: {error}"));
-                    }
+                Err(error) => {
+                    panel.error = Some(format!("Plugin panel render failed: {error}"));
                 }
             }
         }
@@ -1010,7 +1038,8 @@ impl SupervisorState {
             self.emit_snapshot();
             return;
         }
-        // Handler ids are unique across instances, including simultaneous locations.
+        // Handler ids are unique across instances. Resolve the exact agent and location
+        // from the matching tree, then check that target is still mounted.
         let Some((key, panel)) = entry.panels.iter_mut().find(|(_, panel)| {
             panel.panel_id == panel_id
                 && panel.tree.as_ref().is_some_and(|tree| {
@@ -1125,6 +1154,7 @@ impl SupervisorState {
                                 panel_id,
                                 workspace_id,
                                 agent_id,
+                                agent_panel: panel.context == "agent",
                                 location,
                             },
                         );
@@ -1179,11 +1209,23 @@ impl SupervisorState {
         if self.agents == agents {
             return;
         }
+        let availability_changed = self.workspace_input.as_ref().is_some_and(|input| {
+            self.open_panels.iter().any(|(_, target, _)| {
+                target.agent_id.as_deref().is_some_and(|id| {
+                    agent_in_workspace(&self.agents, id, &input.workspace_id)
+                        != agent_in_workspace(&agents, id, &input.workspace_id)
+                })
+            })
+        });
         self.agents = agents.clone();
         for entry in self.entries.values() {
             if let Some(host) = &entry.host {
                 host.update_agents(agents.clone());
             }
+        }
+        if availability_changed {
+            self.render_all_panels();
+            self.emit_snapshot();
         }
     }
 
@@ -1224,7 +1266,7 @@ impl SupervisorState {
                         .values()
                         .filter(|p| p.location != "settings")
                         .chain(contributions.settings_screens.iter().filter_map(|screen| {
-                            entry.panels.get(&(screen.id.clone(), "settings".into()))
+                            entry.panels.get(&(screen.id.as_str().into(), "settings".into()))
                         }))
                         .cloned()
                         .collect(),
@@ -1764,6 +1806,116 @@ mod tests {
         );
         assert!(entry.apply_rendered_tree(next.clone()));
         assert_eq!(entry.timeline[&key].tree.as_deref(), Some(&next));
+    }
+
+    #[test]
+    fn agent_panel_dispatch_and_unmount_follow_the_exact_target() {
+        let (control, _requests) = tokio_mpsc::channel(8);
+        let (events, updates) = channel();
+        let mut state = SupervisorState::new(control, events, Arc::new(|| {}));
+        state.approved_plugins.insert(ID.into());
+        state.replace_plugins(vec![plugin()]);
+        let mut catalog = catalog_entry("agent");
+        let mut bundle: Value =
+            serde_json::from_str(catalog.client_bundle.as_ref().unwrap()).unwrap();
+        bundle["graph"]["modules"]["client.js"]["source"] = Value::from(
+            r#"import {createElement, useState} from "react";
+            export default function contribute(client) {
+                const remove = client.addAgentPanel({id: "details", title: "Details",
+                    Component({agentId}) {
+                        const [count, setCount] = useState(0);
+                        return createElement("Pressable", {onPress: () => setCount(count + 1)},
+                            agentId + ":" + count);
+                    }
+                });
+                client.openPanel("details", {workspaceId:" ws ", agentId:" a "});
+                return remove;
+            }"#,
+        );
+        catalog.client_bundle_hash = Some(crate::plugin_bundle_cache::digest(&bundle.to_string()));
+        catalog.client_bundle = Some(bundle.to_string());
+        let agents = |workspace: &str| {
+            vec![
+                PluginAgent {
+                    id: "a".into(),
+                    workspace_id: Some(workspace.into()),
+                },
+                PluginAgent {
+                    id: "b".into(),
+                    workspace_id: Some("ws".into()),
+                },
+            ]
+        };
+        state.replace_agents(agents("ws"));
+        state.catalog_loaded(vec![catalog]);
+        assert_eq!(state.entries[ID].error, None);
+        state.drain_runtime_events();
+        assert!(updates.try_iter().any(|event| matches!(event,
+            BridgeEvent::OpenPluginPanel {
+                agent_panel: true, workspace_id: Some(ws), agent_id: Some(agent), ..
+            } if ws == "ws" && agent == "a"
+        )));
+        assert!(state.entries[ID].panels.is_empty());
+        let key = |agent: &str| {
+            (
+                PluginPanelTarget {
+                    panel_id: "details".into(),
+                    agent_id: Some(agent.into()),
+                },
+                "workspace".to_owned(),
+            )
+        };
+        let mount = |ids: &[&str]| PluginPanelCommand::WorkspaceChanged {
+            theme: Default::default(),
+            host_label: "Local".into(),
+            workspace_id: "ws".into(),
+            workspace_name: "Workspace".into(),
+            open_panels: ids
+                .iter()
+                .map(|id| {
+                    let (target, location) = key(id);
+                    (ID.into(), target, location)
+                })
+                .collect(),
+        };
+        let tree =
+            |s: &SupervisorState, id: &str| s.entries[ID].panels[&key(id)].tree.clone().unwrap();
+        state.process_command(mount(&["a", "b"]));
+        let a = tree(&state, "a");
+        let b = tree(&state, "b");
+        assert_ne!(a.instance_id, b.instance_id);
+        let NeutralNode::Element { events, .. } = &b.root else {
+            panic!()
+        };
+        state.dispatch_ui_event(ID, "details", b.revision, events["onPress"]);
+        state.drain_runtime_events();
+        assert_eq!(tree(&state, "a"), a);
+        let b_updated = tree(&state, "b");
+        assert!(
+            serde_json::to_string(&b_updated.root)
+                .unwrap()
+                .contains("b:1")
+        );
+
+        state.replace_agents(agents("elsewhere"));
+        let entry = &state.entries[ID];
+        assert!(!entry.active_panel_instances.contains_key(&key("a")));
+        assert!(entry.panels[&key("a")].tree.is_none());
+        assert_eq!(
+            entry.panels[&key("a")].error.as_deref(),
+            Some("Plugin unavailable")
+        );
+        state.replace_agents(agents("ws"));
+        assert_ne!(tree(&state, "a").instance_id, a.instance_id);
+        state.process_command(mount(&["b"]));
+        assert!(!state.entries[ID].panels.contains_key(&key("a")));
+        assert_eq!(tree(&state, "b").instance_id, b.instance_id);
+        assert!(
+            serde_json::to_string(&tree(&state, "b").root)
+                .unwrap()
+                .contains("b:1")
+        );
+        state.shutdown_all_runtimes();
     }
 
     #[test]

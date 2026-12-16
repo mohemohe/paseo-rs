@@ -10,8 +10,8 @@ use rune::{Align, Color, El, ScrollSpec, Tx, col, el, row, text};
 use serde_json::Value;
 
 use crate::state::{
-    MOCK_COUNTER_PANEL_ID, MOCK_COUNTER_PLUGIN_ID, PluginRuntimeSnapshot, State,
-    dispatch_plugin_ui_event, increment_plugin_counter,
+    MOCK_COUNTER_PANEL_ID, MOCK_COUNTER_PLUGIN_ID, PluginRuntimeSnapshot,
+    PluginWorkspacePanelSnapshot, State, dispatch_plugin_ui_event, increment_plugin_counter,
 };
 use crate::theme::{self, Theme, type_scale};
 use crate::view::pane_key;
@@ -35,10 +35,17 @@ pub(crate) fn plugin_panel_tab(
     state: &State,
     plugin_id: &str,
     panel_id: &str,
+    agent_id: Option<&str>,
     palette: PluginPalette,
     pane: Option<u64>,
 ) -> El {
-    let content = if !state.live_mode
+    let content = if agent_id.is_some_and(|id| !state.plugin_agent_available(id)) {
+        inline_messages(vec![loading_text(
+            pane_key(pane, "live-plugin-panels-empty"),
+            "Plugin unavailable",
+            &palette,
+        )])
+    } else if !state.live_mode
         && plugin_id == MOCK_COUNTER_PLUGIN_ID
         && panel_id == MOCK_COUNTER_PANEL_ID
     {
@@ -56,7 +63,12 @@ pub(crate) fn plugin_panel_tab(
             .iter()
             .find(|plugin| plugin.plugin_id == plugin_id)
         {
-            Some(plugin) => root.children(plugin_runtime_content(plugin, panel_id, &palette, pane)),
+            Some(plugin) => root.children(plugin_runtime_content(
+                plugin,
+                state.plugin_panel(plugin_id, panel_id, agent_id, "workspace"),
+                &palette,
+                pane,
+            )),
             None => root.child(inline_messages(vec![
                 text("このプラグインパネルは実行されていません")
                     .key(pane_key(pane, "live-plugin-panels-empty"))
@@ -166,14 +178,10 @@ fn mock_counter_panel(state: &State, palette: &PluginPalette) -> El {
 /// プラグイン.
 fn plugin_runtime_content(
     plugin: &PluginRuntimeSnapshot,
-    panel_id: &str,
+    panel: Option<&PluginWorkspacePanelSnapshot>,
     palette: &PluginPalette,
     pane: Option<u64>,
 ) -> Vec<El> {
-    let panel = plugin
-        .panels
-        .iter()
-        .find(|panel| panel.panel_id == panel_id && panel.location == "workspace");
     let mut messages = Vec::new();
     if let Some(error) = &plugin.error {
         messages.push(error_text(
@@ -259,7 +267,13 @@ fn plugin_runtime_content(
                     tree,
                     &panel.plugin_id,
                     palette,
-                    &pane_key(pane, "root"),
+                    &pane_key(
+                        pane,
+                        &panel
+                            .agent_id
+                            .as_ref()
+                            .map_or_else(|| "root".to_owned(), |id| format!("root-agent-{id}")),
+                    ),
                 )),
         );
     }

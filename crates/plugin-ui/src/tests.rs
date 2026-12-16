@@ -531,11 +531,140 @@ fn start_synthetic_with_host(
 }
 
 #[test]
+fn plugin_agent_panel_registration_shares_ids_and_skips_unknown_contexts() {
+    let runtime = start_synthetic(
+        r#"export default client => {
+            const panel = { id: "details", title: "Details", Component() { return null; } };
+            const skipped = client.addWorkspacePanel({...panel, id: "skipped", context: "other"});
+            const remove = client.addAgentPanel(panel);
+            try {
+                client.addWorkspacePanel(panel);
+                throw new Error("duplicate accepted");
+            } catch (error) {
+                if (!String(error).includes("Duplicate contribution ID: details")) throw error;
+            }
+            const legacy = client.addWorkspacePanel({...panel, id: "legacy", context: "agent"});
+            client.addCommandCenterItem({id: "replace", title: "Replace", onSelect() {
+                remove();
+                client.addWorkspacePanel(panel);
+                remove();
+                legacy();
+            }});
+            return skipped;
+        }"#,
+    )
+    .unwrap();
+    let panels = runtime.contributions().workspace_panels;
+    assert_eq!(panels.len(), 2);
+    assert_eq!(panels[0].id, "details");
+    assert_eq!(panels[1].id, "legacy");
+    assert!(panels.iter().all(|panel| panel.context == "agent"));
+    assert!(runtime.drain_events().iter().any(|event| matches!(
+        event,
+        PluginUiEvent::Console { stream: crate::ConsoleStream::Stderr, message }
+            if message.contains("skipped") && message.contains("unsupported context \"other\"")
+    )));
+    runtime.select_command_center_item("replace").unwrap();
+    let panels = runtime.contributions().workspace_panels;
+    assert_eq!(panels.len(), 1);
+    assert_eq!(panels[0].id, "details");
+    assert_eq!(panels[0].context, "workspace");
+    assert!(runtime.shutdown().unwrap().cleanup_invoked);
+}
+
+#[test]
+fn plugin_agent_panel_props_and_hook_state_are_scoped_to_each_agent() {
+    let runtime = start_synthetic(
+        r#"import { createElement, useState } from "react";
+        export default client => {
+            function Component({workspaceId, context, params, agentId}) {
+                if (!Object.isFrozen(params)) throw new Error("mutable params");
+                const [count, setCount] = useState(() => 0);
+                return createElement("Pressable", {
+                    accessibilityLabel: "Increment", onPress() { setCount(n => n + 1); },
+                }, [workspaceId, context, agentId, JSON.stringify(params), count].join("/"));
+            }
+            client.addWorkspacePanel({id: "plain", title: "Plain", Component});
+            return client.addAgentPanel({id: "details", title: "Details", Component});
+        }"#,
+    )
+    .unwrap();
+    let plain = runtime.render_workspace_panel("plain", input()).unwrap();
+    assert_eq!(texts(&plain), ["workspace-1/workspace//{}/0"]);
+    assert!(runtime.render_workspace_panel("details", input()).is_err());
+    let render = |id: &str| {
+        let mut target = input();
+        target.agent_id = Some(id.into());
+        runtime.render_workspace_panel("details", target).unwrap()
+    };
+    let a = render("a");
+    let b = render("b");
+    assert_ne!(a.instance_id, b.instance_id);
+    let updated = runtime
+        .dispatch_ui_event(a.revision, labeled_press_handler(&a, "Increment"))
+        .unwrap();
+    assert_eq!(updated.instance_id, a.instance_id);
+    assert_eq!(
+        texts(&updated),
+        [r#"workspace-1/agent/a/{"agentId":"a"}/1"#]
+    );
+    assert_eq!(
+        texts(&render("b")),
+        [r#"workspace-1/agent/b/{"agentId":"b"}/0"#]
+    );
+    assert_eq!(texts(&render("a")), texts(&updated));
+    runtime.unmount_workspace_panel(b.instance_id).unwrap();
+    assert_ne!(render("b").instance_id, b.instance_id);
+    assert_eq!(texts(&render("a")), texts(&updated));
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn plugin_open_panel_requires_workspace_except_in_workspace_commands() {
+    let runtime = start_synthetic(
+        r#"export default client => {
+            client.addWorkspacePanel({id: "plain", title: "Plain", Component() { return null; }});
+            client.openPanel("plain");
+            client.openPanel("plain", { workspaceId: "  ", agentId: "a" });
+            client.openPanel("plain", { workspaceId: " ws ", agentId: "  " });
+            return client.addCommandCenterItem({ id: "show", title: "Show", onSelect({openPanel}) {
+                openPanel("plain", { location: "explorer" });
+            }});
+        }"#,
+    )
+    .unwrap();
+    runtime.select_command_center_item("show").unwrap();
+    let requests = runtime
+        .drain_events()
+        .into_iter()
+        .filter(|event| matches!(event, PluginUiEvent::OpenPanelRequested { .. }))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        requests,
+        [
+            PluginUiEvent::OpenPanelRequested {
+                panel_id: "plain".into(),
+                workspace_id: Some("ws".into()),
+                agent_id: None,
+                location: None,
+            },
+            PluginUiEvent::OpenPanelRequested {
+                panel_id: "plain".into(),
+                workspace_id: None,
+                agent_id: None,
+                location: Some("explorer".into()),
+            },
+        ]
+    );
+    runtime.shutdown().unwrap();
+}
+
+#[test]
 fn open_panel_normalizes_options_and_separates_location_instances() {
     let runtime = start_synthetic(r#"export default function contribute(client) {
         client.addWorkspacePanel({id:"both", title:"Both", locations:["explorer","workspace"], Component(){return null;}});
         client.addWorkspacePanel({id:"default", title:"Default", Component(){return null;}});
-        client.openPanel("missing");
+        client.openPanel("missing", {workspaceId:"ws"});
         client.openPanel("both", {workspaceId:" ws ", agentId:" agent ", location:"explorer"});
         return () => {};
     }"#).unwrap();

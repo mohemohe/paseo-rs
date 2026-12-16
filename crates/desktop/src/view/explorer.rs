@@ -186,29 +186,58 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El 
         ).child(changes(s, t));
     }
     for p in s.explorer_plugin_panels() {
-        let id = ExplorerTab::Plugin {
-            plugin_id: p.plugin_id.clone(),
-            panel_id: p.panel_id.clone(),
-        };
-        if current == id {
-            body = body.scroll(ScrollSpec::default());
-            if let Some(error) = &p.error {
-                body.push_child(text(error.clone()).color(t.status_danger).wrap());
-            } else if let Some(tree) = &p.tree {
-                body.push_child(crate::plugin_view::render_panel_tree(
-                    tree,
-                    &p.plugin_id,
-                    &PluginPalette::new(t),
-                    "explorer-root",
-                ));
-            }
-        }
         tabs.push_child(tab(
             format!("explorer-tab-{}-{}", p.plugin_id, p.panel_id),
             p.title.clone(),
             crate::plugin_icons::glyph(s, p.icon.as_ref(), 16., t.foreground),
-            id,
+            ExplorerTab::Plugin {
+                plugin_id: p.plugin_id.clone(),
+                panel_id: p.panel_id.clone(),
+                agent_id: None,
+            },
         ));
+    }
+    if let ExplorerTab::Plugin {
+        plugin_id,
+        panel_id,
+        agent_id,
+    } = &current
+    {
+        let panel = s.plugin_panel(plugin_id, panel_id, agent_id.as_deref(), "explorer");
+        // Only the selected agent target gets a chip. It is never a parameterless launcher.
+        if let Some(agent) = agent_id
+            && let Some(p) = panel
+        {
+            tabs.push_child(tab(
+                format!("explorer-tab-{plugin_id}:{panel_id}:agent:{agent}"),
+                p.title.clone(),
+                crate::plugin_icons::glyph(s, p.icon.as_ref(), 16., t.foreground),
+                current.clone(),
+            ));
+        }
+        body = body.scroll(ScrollSpec::default());
+        if let Some(p) = panel
+            && agent_id
+                .as_deref()
+                .is_none_or(|id| s.plugin_agent_available(id))
+        {
+            if let Some(error) = &p.error {
+                body.push_child(text(error.clone()).color(t.status_danger).wrap());
+            } else if let Some(tree) = &p.tree {
+                let root = agent_id.as_ref().map_or_else(
+                    || "explorer-root".to_owned(),
+                    |id| format!("explorer-root-agent-{id}"),
+                );
+                body.push_child(crate::plugin_view::render_panel_tree(
+                    tree,
+                    plugin_id,
+                    &PluginPalette::new(t),
+                    &root,
+                ));
+            }
+        } else {
+            body.push_child(text("Plugin unavailable").color(t.foreground_muted));
+        }
     }
     row()
         .key("explorer")

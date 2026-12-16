@@ -232,7 +232,15 @@ impl WorkspaceView<'_> {
             WorkspaceTab::PluginPanel {
                 plugin_id,
                 panel_id,
-            } => plugin_panel_tab(state, plugin_id, panel_id, PluginPalette::new(t), id),
+                agent_id,
+            } => plugin_panel_tab(
+                state,
+                plugin_id,
+                panel_id,
+                agent_id.as_deref(),
+                PluginPalette::new(t),
+                id,
+            ),
         }
     }
 }
@@ -1704,12 +1712,13 @@ fn other_tab(
         WorkspaceTab::PluginPanel {
             plugin_id,
             panel_id,
+            agent_id,
         } => (
-            state.plugin_panel_title(plugin_id, panel_id),
+            state.plugin_panel_title(plugin_id, panel_id, agent_id.as_deref()),
             TabGlyph::Plugin(
                 state,
                 state
-                    .plugin_panel(plugin_id, panel_id)
+                    .plugin_panel(plugin_id, panel_id, agent_id.as_deref(), "workspace")
                     .and_then(|panel| panel.icon.as_ref()),
             ),
         ),

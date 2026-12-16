@@ -487,6 +487,7 @@ pub(crate) fn live_plugin_panel_scene(state: &mut State) {
         error: None,
         last_shutdown_cleanup_invoked: false,
         panels: vec![PluginWorkspacePanelSnapshot {
+            agent_id: None,
             locations: vec!["workspace".into()],
             location: "workspace".into(),
             plugin_id: "local-example".to_owned(),
@@ -1112,7 +1113,8 @@ fn setup_scene(state: &mut State, failed: bool) {
 
 fn workspace_scripts_scene(state: &mut State) {
     use paseo_protocol::{
-        RequiredNullable, WorkspaceScript, WorkspaceScriptLifecycle, WorkspaceScriptType,
+        RequiredNullable, WorkspaceScript, WorkspaceScriptHealth::*, WorkspaceScriptLifecycle::*,
+        WorkspaceScriptType::*,
     };
 
     *state = State::default();
@@ -1120,25 +1122,27 @@ fn workspace_scripts_scene(state: &mut State) {
         features: ["workspaceScriptManagement".to_owned()].into(),
         ..Default::default()
     });
-    let script = |name: &str, lifecycle| WorkspaceScript {
+    let script = |name: &str, kind, lifecycle, port, health| WorkspaceScript {
         script_name: name.into(),
-        kind: WorkspaceScriptType::Script,
+        kind,
         hostname: "localhost".into(),
-        port: RequiredNullable::null(),
+        port: RequiredNullable(port),
         local_proxy_url: Default::default(),
         public_proxy_url: Default::default(),
         proxy_url: None,
         tunnel: Default::default(),
         lifecycle,
-        health: RequiredNullable::null(),
+        health: RequiredNullable(health),
         exit_code: None,
         terminal_id: None,
     };
     state.setup.scripts.insert(
         state.selected_workspace.clone(),
         vec![
-            script("dev", WorkspaceScriptLifecycle::Running),
-            script("test", WorkspaceScriptLifecycle::Stopped),
+            script("dev", Service, Running, Some(3000), Some(Healthy)),
+            script("api", Service, Running, Some(8080), Some(Unhealthy)),
+            script("preview", Service, Running, Some(4173), None),
+            script("test", Script, Stopped, None, None),
         ],
     );
     state.open_menu = Some(ShellMenu::Scripts);

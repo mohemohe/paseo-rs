@@ -686,6 +686,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 panel_id,
                 workspace_id,
                 agent_id,
+                agent_panel,
                 location,
             } => {
                 crate::state::open_requested_panel(
@@ -694,6 +695,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     &panel_id,
                     workspace_id.as_deref(),
                     agent_id.as_deref(),
+                    agent_panel,
                     &location,
                 );
             }

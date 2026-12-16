@@ -207,6 +207,8 @@ pub struct PanelRenderInput {
     pub location: String,
     pub workspace_id: String,
     pub workspace_name: String,
+    #[serde(default)]
+    pub agent_id: Option<String>,
     pub theme: PanelTheme,
     pub layout: PanelLayout,
     pub browser_available: bool,
@@ -221,6 +223,7 @@ impl PanelRenderInput {
             workspace_id,
             location: "workspace".into(),
             workspace_name: workspace_name.into(),
+            agent_id: None,
             theme: PanelTheme::default(),
             layout: PanelLayout::default(),
             browser_available: true,

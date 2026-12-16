@@ -17,7 +17,7 @@ use boa_engine::builtins::promise::PromiseState;
 use boa_engine::error::{EngineError, RuntimeLimitError};
 use boa_engine::job::JobExecutor;
 use boa_engine::object::builtins::{JsFunction, JsPromise};
-use boa_engine::object::{JsObject, ObjectInitializer};
+use boa_engine::object::{IntegrityLevel, JsObject, ObjectInitializer};
 use boa_engine::property::Attribute;
 use boa_engine::{Context, JsError, JsNativeError, JsString, JsValue, NativeFunction, js_string};
 use paseo_plugin_compiler::CompiledPlugin;
@@ -613,6 +613,11 @@ impl ClientWorker {
                             message: format!("unknown workspace panel {id:?}"),
                         }
                     })?;
+                    if (panel.metadata.context == "agent") != input.agent_id.is_some() {
+                        return Err(PluginError::ContributionValidation {
+                            message: format!("Plugin panel context is unavailable: {id:?}"),
+                        });
+                    }
                     (
                         id.clone(),
                         panel.registration_id,
@@ -642,6 +647,7 @@ impl ClientWorker {
                 .find(|instance| {
                     instance.registration_id == registration_id
                         && instance.input.workspace_id == input.workspace_id
+                        && instance.input.agent_id == input.agent_id
                         && instance.input.location == input.location
                         && timeline.as_ref().is_none_or(|(item, _)| {
                             instance.timeline.as_ref().is_some_and(|(old, _)| {
@@ -945,7 +951,7 @@ impl ClientWorker {
         let helpers = {
             let mut helpers = ObjectInitializer::new(&mut self.context);
             helpers.function(
-                NativeFunction::from_copy_closure(crate::host::client_open_panel),
+                NativeFunction::from_copy_closure(crate::host::command_open_panel),
                 js_string!("openPanel"),
                 2,
             );
@@ -1506,8 +1512,22 @@ fn create_panel_props(
         navigation.build()
     });
 
+    let params = JsObject::with_object_proto(context.intrinsics());
+    let agent_id = input.agent_id.as_deref().map(JsString::from);
+    if let Some(id) = &agent_id {
+        params.create_data_property_or_throw(js_string!("agentId"), id.clone(), context)?;
+    }
+    params.set_integrity_level(IntegrityLevel::Frozen, context)?;
     let mut props = ObjectInitializer::new(context);
     if !input.workspace_id.is_empty() {
+        let panel_context = if let Some(id) = agent_id {
+            props.property(js_string!("agentId"), id, Attribute::all());
+            js_string!("agent")
+        } else {
+            js_string!("workspace")
+        };
+        props.property(js_string!("context"), panel_context, Attribute::all());
+        props.property(js_string!("params"), params, Attribute::all());
         props.property(
             js_string!("workspaceId"),
             JsString::from(input.workspace_id.as_str()),

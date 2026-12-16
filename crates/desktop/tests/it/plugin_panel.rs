@@ -293,6 +293,7 @@ async fn palette_selection_opens_counter_tab() {
     assert_eq!(
         rt.state.active_tab,
         ActiveTab::Other(WorkspaceTab::PluginPanel {
+            agent_id: None,
             plugin_id: "local-example".into(),
             panel_id: "counter".into(),
         })
