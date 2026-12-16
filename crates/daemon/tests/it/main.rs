@@ -32,6 +32,10 @@ mod checkout_actions;
 mod checkout_watch;
 mod commit_message;
 mod connected_hosts;
+mod hosts_interop;
+#[allow(dead_code)]
+#[path = "../../../desktop/tests/support/upstream.rs"]
+mod interop;
 mod daemon_config_rpc;
 mod daemon_ops;
 mod directory_sync;
