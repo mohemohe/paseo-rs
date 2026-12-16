@@ -260,12 +260,12 @@ async fn register(
     record.labels.extend(input.labels);
     record.workspace_id = Some(workspace_id.to_owned());
     record.updated_at = now;
-    record.archived_at = StoredOptionalNullable::Null;
     record.last_status = paseo_core::agent_storage::AgentStatus::Idle;
     record.last_error = StoredOptionalNullable::Null;
     // Stage the entire restoration in memory. A failed replay leaves the archived
     // record, including its workspace and labels, untouched.
-    let history = resume::stage_history(&inner, &record, Ok(root)).await?;
+    let history = resume::stage_history(&inner, &record, Ok(root), archived.is_some()).await?;
+    record.archived_at = StoredOptionalNullable::Null;
     if archived.is_none() && record.title.as_option().is_none() {
         record.title = optional_string_to_stored(history.title);
     }
