@@ -100,6 +100,8 @@ type DaemonReader = SplitStream<DaemonWebSocket>;
 
 #[derive(Clone)]
 pub struct ClientIdentity {
+    /// Override system trust for TLS connections, including reconnects using this identity.
+    pub tls_config: Option<Arc<rustls::ClientConfig>>,
     pub password: Option<String>,
     #[doc(hidden)]
     pub ssh_program: Option<std::path::PathBuf>,
@@ -139,6 +141,7 @@ impl ClientIdentity {
             client_id_file_name: client_id_file_name.into(),
             timeline_rewind_operations: false,
             password: None,
+            tls_config: None,
             ssh_program: None,
             frame_codecs: None,
             warning_sink: None,
@@ -984,9 +987,7 @@ impl DaemonClient {
             .max_frame_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES));
         let password_supplied = password.is_some();
         let authenticated = auth.is_some();
-        let socket =
-            crate::transport::open(endpoint, password, identity.ssh_program.as_deref(), config)
-                .await?;
+        let socket = crate::transport::open(endpoint, password, identity, config).await?;
         let codecs = advertised_codecs(identity, endpoint.local);
         let hello = upstream_hello(client_id, identity, auth, &codecs);
         let (mut writer, mut reader) = socket.split();

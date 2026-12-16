@@ -32,6 +32,7 @@ mod branch_queries;
 mod browser_host;
 mod checkout_actions;
 mod checkout_watch;
+mod client_tls;
 mod client_transport;
 mod clients_frames;
 mod commit_message;

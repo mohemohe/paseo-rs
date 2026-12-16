@@ -169,7 +169,11 @@ pub fn normalize_host_target(raw: &str) -> Result<String, TargetError> {
     let endpoint = parse_daemon_endpoint(trimmed)?;
     // Preserve the original host:port API for simple TCP endpoints. Keep the
     // full target whenever shortening it would discard connection options.
-    if let DaemonTransport::Tcp { authority, path } = endpoint.transport
+    if let DaemonTransport::Tcp {
+        authority,
+        path,
+        tls: false,
+    } = endpoint.transport
         && endpoint.password.is_none()
         && path == "/ws"
         && parse_authority(&authority)?.1.is_some()
@@ -263,8 +267,12 @@ pub fn resolve_connection_target_with_env(
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum DaemonTransport {
-    /// Plain WebSocket authority and request path (including any remaining query).
-    Tcp { authority: String, path: String },
+    /// WebSocket authority and request path (including any remaining query).
+    Tcp {
+        authority: String,
+        path: String,
+        tls: bool,
+    },
     /// WebSocket over a Unix socket at request path /ws.
     Unix { socket_path: PathBuf },
     /// WebSocket over an SSH stdio tunnel.
@@ -306,13 +314,6 @@ impl fmt::Debug for DaemonEndpoint {
 
 fn invalid_endpoint() -> TargetError {
     TargetError::new("TARGET_INVALID", "Invalid daemon endpoint")
-}
-
-fn unsupported_tls() -> TargetError {
-    TargetError::new(
-        "TARGET_INVALID",
-        "TLS (wss) endpoints are not supported by paseo-rs",
-    )
 }
 
 fn port_number(raw: &str) -> Result<u16, TargetError> {
@@ -392,9 +393,6 @@ fn parse_endpoint_with_home(
     home: impl FnOnce() -> PathBuf,
 ) -> Result<DaemonEndpoint, TargetError> {
     let input = input.trim();
-    if input.starts_with("wss://") {
-        return Err(unsupported_tls());
-    }
     if input.contains(['\0', '\r', '\n']) {
         return Err(invalid_endpoint());
     }
@@ -418,12 +416,14 @@ fn parse_endpoint_with_home(
         return Err(invalid_endpoint());
     }
     let (scheme, rest) = input.split_once("://").unwrap_or(("", input));
-    if !matches!(scheme, "" | "tcp" | "ws" | "ssh") || input.starts_with("://") {
+    if !matches!(scheme, "" | "tcp" | "ws" | "wss" | "ssh") || input.starts_with("://") {
         return Err(invalid_endpoint());
     }
+    let websocket = matches!(scheme, "ws" | "wss");
+    let mut tcp_ssl = None;
     let (address, query) = rest.split_once('?').unwrap_or((rest, ""));
     let (authority, path) = address.split_at(address.find('/').unwrap_or(address.len()));
-    if (scheme.is_empty() && !path.is_empty()) || (scheme != "ws" && !matches!(path, "" | "/")) {
+    if (scheme.is_empty() && !path.is_empty()) || (!websocket && !matches!(path, "" | "/")) {
         return Err(invalid_endpoint());
     }
 
@@ -439,14 +439,14 @@ fn parse_endpoint_with_home(
             }
             _ if matches!(scheme, "ssh" | "") => return Err(invalid_endpoint()),
             "password" => {}
-            "ssl" if scheme == "tcp" && decode_component(value, true)? == "true" => {
-                return Err(unsupported_tls());
+            "ssl" if scheme == "tcp" && tcp_ssl.is_none() => {
+                tcp_ssl = Some(decode_component(value, true)? == "true");
             }
-            _ if scheme == "ws" => retained.push(pair),
+            _ if websocket => retained.push(pair),
             _ => {}
         }
     }
-    if scheme != "ws" {
+    if !websocket {
         password = password.filter(|s| !s.is_empty())
     }
     if scheme == "ssh" {
@@ -490,9 +490,11 @@ fn parse_endpoint_with_home(
         || host
             .parse::<std::net::Ipv4Addr>()
             .is_ok_and(|ip| ip.is_loopback());
+    let tls = scheme == "wss" || tcp_ssl == Some(true);
     let authority = match port {
+        Some(443) if tls => host,
         Some(port) => format!("{host}:{port}"),
-        None if scheme == "ws" => host,
+        None if websocket => host,
         None => return Err(invalid_endpoint()),
     };
     let mut path = if matches!(path, "" | "/") {
@@ -505,7 +507,11 @@ fn parse_endpoint_with_home(
         path.push_str(&retained.join("&"))
     }
     Ok(DaemonEndpoint {
-        transport: DaemonTransport::Tcp { authority, path },
+        transport: DaemonTransport::Tcp {
+            authority,
+            path,
+            tls,
+        },
         password,
         local,
     })
@@ -547,13 +553,13 @@ pub fn ssh_tunnel_args(
 }
 
 // Listener equivalence is narrower than locality, but includes wildcard binds.
-fn listener_key(authority: &str) -> Option<(String, u16)> {
+fn listener_key(authority: &str, tls: bool) -> Option<(String, u16)> {
     let (host, port) = parse_authority(authority).ok()?;
     let host = match host.as_str() {
         "127.0.0.1" | "0.0.0.0" | "[::1]" | "[::]" => "localhost".to_owned(),
         _ => host,
     };
-    Some((host, port.unwrap_or(80)))
+    Some((host, port.unwrap_or(if tls { 443 } else { 80 })))
 }
 
 /// Compare with the daemon's published paseo.pid listen value.
@@ -562,7 +568,7 @@ pub fn endpoint_matches_published_listen(
     published_listen: &str,
 ) -> bool {
     let listen = published_listen.trim();
-    if listen.starts_with("ws://") {
+    if listen.starts_with("ws://") || listen.starts_with("wss://") {
         return false;
     }
     let Ok(published) = parse_daemon_endpoint(listen) else {
@@ -575,9 +581,18 @@ pub fn endpoint_matches_published_listen(
                 (Ok(a), Ok(b)) if a == b
             )
         }
-        (DaemonTransport::Tcp { authority: a, .. }, DaemonTransport::Tcp { authority: b, .. }) => {
-            listener_key(a) == listener_key(b)
-        }
+        (
+            DaemonTransport::Tcp {
+                authority: a,
+                tls: at,
+                ..
+            },
+            DaemonTransport::Tcp {
+                authority: b,
+                tls: bt,
+                ..
+            },
+        ) => listener_key(a, *at) == listener_key(b, *bt),
         _ => false,
     }
 }
@@ -651,7 +666,8 @@ mod tests {
                 endpoint.transport,
                 DaemonTransport::Tcp {
                     authority: authority.into(),
-                    path: path.into()
+                    path: path.into(),
+                    tls: false,
                 },
                 "{raw}"
             );
@@ -767,14 +783,56 @@ mod tests {
             let err = parse_daemon_endpoint(raw).expect_err(raw);
             assert!(!format!("{err:?}").contains("secret"));
         }
-        for raw in ["wss://host", "tcp://host:443?password=secret&ssl=true"] {
-            assert!(
-                parse_daemon_endpoint(raw)
-                    .unwrap_err()
-                    .message
-                    .contains("TLS (wss) endpoints are not supported by paseo-rs")
+    }
+
+    #[test]
+    fn tls_targets_round_trip() {
+        for (raw, authority, path, password) in [
+            ("wss://host", "host", "/ws", None),
+            ("tcp://host:6767?ssl=true", "host:6767", "/ws", None),
+            (
+                "tcp://host:443?password=test&ssl=true",
+                "host",
+                "/ws",
+                Some("test"),
+            ),
+            (
+                "wss://host:8443/custom?password=test&x=1",
+                "host:8443",
+                "/custom?x=1",
+                Some("test"),
+            ),
+        ] {
+            let endpoint = parse_daemon_endpoint(raw).unwrap();
+            assert_eq!(
+                endpoint.transport,
+                DaemonTransport::Tcp {
+                    authority: authority.into(),
+                    path: path.into(),
+                    tls: true
+                }
+            );
+            assert_eq!(endpoint.password.as_deref(), password);
+            assert_eq!(
+                parse_daemon_endpoint(&normalize_host_target(raw).unwrap()).unwrap(),
+                endpoint
             );
         }
+        for raw in [
+            "host:443",
+            "tcp://host:443?ssl=1",
+            "tcp://host:443?ssl=True",
+            "tcp://host:443?ssl=false&ssl=true",
+            "ws://host:443",
+        ] {
+            assert!(matches!(
+                parse_daemon_endpoint(raw).unwrap().transport,
+                DaemonTransport::Tcp { tls: false, .. }
+            ));
+        }
+        let endpoint = parse_daemon_endpoint("wss://localhost").unwrap();
+        assert!(endpoint_matches_published_listen(&endpoint, "443"));
+        assert!(!endpoint_matches_published_listen(&endpoint, "80"));
     }
 
     #[test]
