@@ -280,6 +280,7 @@ enum ActorInput {
         action: String,
     },
     ModelConfigured(Option<String>),
+    ImageStore(crate::ProviderImageStore),
     InterruptStarted(String),
     InterruptFailed(String),
     ProtocolError(ClaudeProtocolError),
@@ -396,6 +397,7 @@ fn uses_daemon_login(
 }
 
 struct Relaunch {
+    image_store: Option<crate::ProviderImageStore>,
     spec: ClaudeCommandSpec,
     initialize_timeout: Duration,
     flags: ClaudeFlagSettings,
@@ -579,6 +581,7 @@ impl ClaudeAgentSession {
                     crate::login_shell::var(key).and_then(|v| v.into_string().ok())
                 }),
             launch: Box::new(Relaunch {
+                image_store: None,
                 spec,
                 initialize_timeout,
                 flags: ClaudeFlagSettings::default(),
@@ -748,6 +751,12 @@ impl ClaudeAgentSession {
         Ok(())
     }
 
+    /// Configure before the first prompt, and preserve the store across rewinds.
+    pub fn set_image_store(&mut self, store: crate::ProviderImageStore) {
+        self.launch.image_store = Some(store.clone());
+        let _ = self.actor_input.send(ActorInput::ImageStore(store));
+    }
+
     async fn ensure_running(&mut self) -> Result<(), ClaudeError> {
         if self.launch.pending {
             let mut next = Box::pin(Self::start_inner(
@@ -757,6 +766,9 @@ impl ClaudeAgentSession {
             ))
             .await?;
             next.control_request_timeout = self.control_request_timeout;
+            if let Some(store) = self.launch.image_store.clone() {
+                next.set_image_store(store);
+            }
             if !self.launch.flags.is_empty() {
                 next.control
                     .apply_flag_settings(&self.launch.flags, self.control_request_timeout)
@@ -1261,8 +1273,12 @@ fn spawn_control_response_write(control: &ClaudeControlClient, frame: ClaudeOutb
     });
 }
 
+// One padded base64 image plus room for the surrounding Claude JSON.
+const CLAUDE_STDOUT_MAX_LINE_BYTES: usize =
+    crate::provider_image::MAX_BYTES.div_ceil(3) * 4 + 4 * 1024 * 1024;
+
 async fn read_stdout(mut stdout: ChildStdout, sender: UnboundedSender<ActorInput>) {
-    let mut codec = ClaudeWireCodec::new();
+    let mut codec = ClaudeWireCodec::with_max_line_bytes(CLAUDE_STDOUT_MAX_LINE_BYTES);
     let mut buffer = [0_u8; 8192];
     loop {
         match stdout.read(&mut buffer).await {
@@ -1551,6 +1567,7 @@ async fn run_actor(
                 let _ = events.send(event);
             }
             ActorInput::ModelConfigured(model) => translator.set_configured_model(model),
+            ActorInput::ImageStore(store) => translator.image_store = Some(store),
             ActorInput::InterruptStarted(request_id) => {
                 if let Some(boundary) = shared.interrupt_boundary(&request_id) {
                     translator.note_interrupt_started_with_boundary(request_id, boundary);
@@ -2381,6 +2398,12 @@ mod tests {
     use paseo_protocol::{AgentTimelineItem, ToolCallStatus};
 
     #[test]
+    fn wire_stdout_budget_includes_padded_image_and_json() {
+        assert_eq!(CLAUDE_STDOUT_MAX_LINE_BYTES, 178_956_972 + 4 * 1024 * 1024);
+        assert_eq!(crate::wire::DEFAULT_MAX_LINE_BYTES, 8 * 1024 * 1024);
+    }
+
+    #[test]
     fn usage_launch_scope() {
         assert!(!stock_claude_launch("/bin/wrapper", &[]));
         for flag in ["--settings=x", "--setting-sources", "--bare"] {
@@ -2426,6 +2449,7 @@ mod tests {
 
     fn test_launch() -> Box<Relaunch> {
         Box::new(Relaunch {
+            image_store: None,
             spec: crate::ClaudeCliLauncher::new("test")
                 .build_spec(&Default::default())
                 .unwrap(),

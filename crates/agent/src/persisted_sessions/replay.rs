@@ -28,6 +28,13 @@ pub(super) struct Translator {
 }
 
 impl Translator {
+    fn new(images: Option<&crate::ProviderImageStore>) -> Self {
+        Self {
+            translator: ClaudeEventTranslator::with_image_store(images.cloned()),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn push(&mut self, row: Value, session: &str, root: bool) {
         if let Some(note) = Notification::parse(&row) {
             self.entries.push(note.entry(&row, &mut self.notifications));
@@ -71,8 +78,9 @@ impl Translator {
 pub(super) fn translate(
     rows: impl IntoIterator<Item = Value>,
     session: &str,
+    images: Option<&crate::ProviderImageStore>,
 ) -> Vec<SessionHistoryEntry> {
-    let mut translator = Translator::default();
+    let mut translator = Translator::new(images);
     for row in rows {
         translator.push(row, session, false);
     }
@@ -238,18 +246,31 @@ impl PersistedSession {
         session_id: &str,
         cwd: Option<&Path>,
     ) -> io::Result<SessionReplay> {
+        Self::read_replay_with_images(root, session_id, cwd, None)
+    }
+
+    pub fn read_replay_with_images(
+        root: &Path,
+        session_id: &str,
+        cwd: Option<&Path>,
+        images: Option<&crate::ProviderImageStore>,
+    ) -> io::Result<SessionReplay> {
         let Some((file, dir)) = transcript(root, session_id, cwd)? else {
             return Ok(SessionReplay::default());
         };
         let mut sources = Sources::default();
         replay_records(file, |row| sources.record(row, true))?;
         sources.discover(&dir.join(session_id));
-        Ok(sources.replay(session_id))
+        Ok(sources.replay(session_id, images))
     }
 }
 
 impl Sources {
-    fn replay(mut self, session: &str) -> SessionReplay {
+    fn replay(
+        mut self,
+        session: &str,
+        images: Option<&crate::ProviderImageStore>,
+    ) -> SessionReplay {
         let mut children = Vec::new();
         let mut owners = HashMap::new();
         let mut parents = vec![(None::<String>, Facts::read(&self.root, &self.meta))];
@@ -287,7 +308,7 @@ impl Sources {
                         owners.insert(id.to_owned(), state.id.clone());
                     }
                 }
-                observe(&mut state, rows, outcome, session, &mut children);
+                observe(&mut state, rows, outcome, session, images, &mut children);
             }
             if self.agents.len() == before {
                 break;
@@ -298,6 +319,7 @@ impl Sources {
             &self.runs,
             &self.summaries,
             session,
+            images,
             &mut children,
         );
         let restored: HashSet<_> = children
@@ -309,7 +331,7 @@ impl Sources {
                 _ => None,
             })
             .collect();
-        let mut root = Translator::default();
+        let mut root = Translator::new(images);
         for row in self.root {
             if let Some(note) = Notification::parse(&row) {
                 if let Some(id) = &note.tool {
@@ -349,6 +371,7 @@ fn observe(
     rows: Vec<Value>,
     outcome: Option<Status>,
     session: &str,
+    images: Option<&crate::ProviderImageStore>,
     out: &mut Vec<ChildHistoryEntry>,
 ) {
     let first = rows.first().and_then(timestamp);
@@ -413,7 +436,7 @@ fn observe(
         out.push(upsert(state, last.clone()));
     }
     out.extend(
-        translate(rows, session)
+        translate(rows, session, images)
             .into_iter()
             .map(|entry| timeline(&state.id, entry)),
     );

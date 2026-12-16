@@ -78,6 +78,7 @@ mod pr_checkout;
 mod project_add;
 mod project_config;
 mod project_manage;
+mod provider_image;
 mod provider_installation;
 mod provider_snapshot;
 mod provider_work;

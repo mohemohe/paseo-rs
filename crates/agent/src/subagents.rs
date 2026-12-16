@@ -416,7 +416,12 @@ impl Tracker {
         events
     }
 
-    pub fn sidechain(&mut self, parent: &str, frame: &ClaudeInboundFrame) -> Vec<Event> {
+    pub fn sidechain(
+        &mut self,
+        parent: &str,
+        frame: &ClaudeInboundFrame,
+        image_store: Option<&crate::ProviderImageStore>,
+    ) -> Vec<Event> {
         let mut events = vec![];
         let id = match self.resolve(parent) {
             Some(id) => id,
@@ -451,7 +456,11 @@ impl Tracker {
             .unwrap()
             .stream
             .take()
-            .unwrap_or_default();
+            .unwrap_or_else(|| {
+                Box::new(ClaudeEventTranslator::with_image_store(
+                    image_store.cloned(),
+                ))
+            });
         let mut translated = stream.translate_content(frame);
         // The tool translator retains the call id through streaming and acknowledgement.
         // Only the complete assistant block carries the final report.

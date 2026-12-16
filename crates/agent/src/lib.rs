@@ -32,6 +32,8 @@ mod persisted_sessions;
 pub use persisted_sessions::envelope;
 mod process;
 mod prompt;
+mod provider_image;
+pub use provider_image::ProviderImageStore;
 mod rewind;
 mod session;
 mod stderr;

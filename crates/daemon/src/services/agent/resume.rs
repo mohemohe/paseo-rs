@@ -310,6 +310,7 @@ pub(super) struct History {
 }
 
 fn read_history(
+    images: &paseo_agent::ProviderImageStore,
     root: &Path,
     session_id: &str,
     cwd: &Path,
@@ -320,8 +321,13 @@ fn read_history(
     ),
     String,
 > {
-    let replay = paseo_agent::PersistedSession::read_replay(root, session_id, Some(cwd))
-        .map_err(io_error_message)?;
+    let replay = paseo_agent::PersistedSession::read_replay_with_images(
+        root,
+        session_id,
+        Some(cwd),
+        Some(images),
+    )
+    .map_err(io_error_message)?;
     let children = replay
         .children
         .into_iter()
@@ -340,6 +346,7 @@ pub(super) async fn stage_history(
 ) -> Result<History, String> {
     let scope = TimelineScope::root(record.id.clone());
     let cwd = PathBuf::from(&record.cwd);
+    let images = super::config::provider_image_store(&inner.paseo_home);
     let session_id = stored_resume_session_id(record);
     with_agent_database(inner.paseo_home.clone(), move |database| {
         let backend = create_sqlite_timeline_backend(database);
@@ -352,14 +359,15 @@ pub(super) async fn stage_history(
         let Some(session_id) = session_id else {
             return Ok(history);
         };
-        let (rows, children) = match root.and_then(|root| read_history(&root, &session_id, &cwd)) {
-            Ok(replay) => replay,
-            Err(error) if head.is_some() && reconcile.is_none() => {
-                eprintln!("Failed to read child history for session {session_id}: {error}");
-                return Ok(history);
-            }
-            Err(error) => return Err(error),
-        };
+        let (rows, children) =
+            match root.and_then(|root| read_history(&images, &root, &session_id, &cwd)) {
+                Ok(replay) => replay,
+                Err(error) if head.is_some() && reconcile.is_none() => {
+                    eprintln!("Failed to read child history for session {session_id}: {error}");
+                    return Ok(history);
+                }
+                Err(error) => return Err(error),
+            };
         history.children = children;
         if let Some(head) = reconcile {
             let (_, commit) = reconcile_entries(&backend, &scope, head, replay_entries(rows)?)?;
@@ -495,6 +503,7 @@ async fn reconcile_history(inner: &Arc<AgentServiceInner>, agent_id: &str) -> Re
     let root = claude_root(&launch.env)?;
     let scope = TimelineScope::root(agent_id);
     let cwd = PathBuf::from(&record.cwd);
+    let images = super::config::provider_image_store(&inner.paseo_home);
     let (diverged, commit) = with_agent_database(inner.paseo_home.clone(), move |database| {
         let backend = create_sqlite_timeline_backend(database);
         let head = backend
@@ -504,7 +513,7 @@ async fn reconcile_history(inner: &Arc<AgentServiceInner>, agent_id: &str) -> Re
         if !can_reconcile(&head) {
             return Ok((false, None));
         }
-        let (history, children) = read_history(&root, &session_id, &cwd)?;
+        let (history, children) = read_history(&images, &root, &session_id, &cwd)?;
         let (diverged, commit) =
             reconcile_entries(&backend, &scope, &head, replay_entries(history)?)?;
         Ok((diverged, commit.map(|commit| (commit, children))))
@@ -626,6 +635,54 @@ pub(super) async fn publish_idle_session(inner: Arc<AgentServiceInner>, agent_id
 mod tests {
     use super::*;
     use paseo_core::agent_storage::AgentPersistenceHandle as StoredHandle;
+
+    #[test]
+    fn provider_image_replay_materializes_read_results_without_the_raw_tool_payload() {
+        use std::fs;
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("Paseo 猫");
+        let project = root.path().join("projects/test");
+        fs::create_dir_all(&project).unwrap();
+        let call = json!({"type":"assistant","message":{"content":[
+            {"type":"tool_use","id":"t","name":"Read","input":{"file_path":"screenshot.png"}}
+        ]}});
+        let result = json!({"type":"user","toolUseResult":{"type":"image","data":"iVBORw0KGgo="},
+        "message":{"content":[{"type":"tool_result","tool_use_id":"t","content":[
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}},
+            {"type":"text","text":" and "},
+            {"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"YWJj"}}
+        ]}]}});
+        fs::write(project.join("shot.jsonl"), format!("{call}\n{result}\n")).unwrap();
+        let store = config::provider_image_store(&home);
+        let (rows, _) = read_history(&store, root.path(), "shot", root.path()).unwrap();
+        let items: Vec<_> = rows.into_iter().map(|row| json!(row.item)).collect();
+        assert_eq!(items.len(), 4, "{items:?}");
+        assert_eq!(items[1]["detail"]["content"], "[image] and [image]");
+        let dir = home.join("paseo-attachments");
+        let png = dir.join("4c4b6a3be1314ab86138bef4314dde022e600960d8689a2c8f8631802d20dab6.png");
+        let jpg = dir.join("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad.jpg");
+        assert_eq!(fs::read(&png).unwrap(), b"\x89PNG\r\n\x1a\n");
+        assert_eq!(fs::read(&jpg).unwrap(), b"abc");
+        for (item, path) in items[2..].iter().zip([&png, &jpg]) {
+            assert_eq!(item["type"], "assistant_message");
+            let text = item["text"].as_str().unwrap();
+            assert!(text.starts_with("\n\n![Image](file:///"), "{text}");
+            assert!(
+                text.contains("Paseo%20%E7%8C%AB/paseo-attachments/"),
+                "{text}"
+            );
+            assert!(text.ends_with(&format!(
+                "{})\n\n",
+                path.file_name().unwrap().to_str().unwrap()
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(dir.metadata().unwrap().mode() & 0o777, 0o700);
+            assert_eq!(png.metadata().unwrap().mode() & 0o777, 0o600);
+        }
+    }
 
     #[test]
     fn matches_current_session_or_native_handle_by_update_then_creation_time() {

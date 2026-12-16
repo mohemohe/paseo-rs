@@ -727,12 +727,23 @@ pub(super) async fn claude_launch_for_record(
     Ok((spec, settings))
 }
 
+pub(super) fn provider_image_store(home: &Path) -> paseo_agent::ProviderImageStore {
+    use paseo_core::{NativePidLockSystem, PidLockSystem};
+    paseo_agent::ProviderImageStore::new(home, NativePidLockSystem.current_uid() as u32, |reader| {
+        let mut hash = Sha256::new();
+        io::copy(reader, &mut hash)?;
+        Ok(format!("{:x}", hash.finalize()))
+    })
+}
+
 /// Upstream sends the launch's fast mode / Ultracode flag settings again right after a query
 /// starts (`applyFlagSettings` after `query()`).
 pub(super) async fn apply_post_launch_settings(
+    home: &Path,
     session: &mut ClaudeAgentSession,
     settings: &ClaudeModelSettings,
 ) -> Result<(), String> {
+    session.set_image_store(provider_image_store(home));
     match settings.post_launch_flag_settings() {
         Some(flags) => session
             .apply_flag_settings(&flags)
@@ -801,7 +812,7 @@ pub(super) async fn relaunch(
     let mut relaunched = super::paseo_mcp::start_for_record(&inner, spec, &record)
         .await
         .map_err(|error| format!("Failed to restart Claude session: {error}"))?;
-    apply_post_launch_settings(&mut relaunched, &settings).await?;
+    apply_post_launch_settings(&inner.paseo_home, &mut relaunched, &settings).await?;
     *session = relaunched;
     if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
         live.runtime_opened_at = crate::router::unix_time_ms();

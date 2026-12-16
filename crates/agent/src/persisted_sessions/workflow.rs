@@ -10,6 +10,7 @@ pub(super) fn replay(
     runs: &BTreeMap<String, Vec<Value>>,
     summaries: &BTreeMap<String, Value>,
     session_id: &str,
+    images: Option<&crate::ProviderImageStore>,
     out: &mut Vec<ChildHistoryEntry>,
 ) {
     if summaries.is_empty() {
@@ -65,7 +66,7 @@ pub(super) fn replay(
 
         let mut result = result_text(&summary["result"]);
         if let Some(rows) = runs.get(run) {
-            for row in translate(rows.iter().cloned(), session_id) {
+            for row in translate(rows.iter().cloned(), session_id, images) {
                 if let AgentTimelineItem::AssistantMessage { text, .. } = &row.item
                     && result.as_deref() == Some(text.trim())
                 {

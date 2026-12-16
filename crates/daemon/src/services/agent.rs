@@ -1636,7 +1636,7 @@ impl AgentService {
         )
         .await
         .map_err(|error| format!("Failed to start Claude session: {error}"))?;
-        config::apply_post_launch_settings(&mut session, &settings).await?;
+        config::apply_post_launch_settings(&inner.paseo_home, &mut session, &settings).await?;
 
         let capabilities = claude_live_capabilities();
         let explicit_title = request
@@ -4315,7 +4315,7 @@ async fn resume_agent_session(
             )
             .resuming(resuming)
         })?;
-    config::apply_post_launch_settings(&mut session, &settings)
+    config::apply_post_launch_settings(&inner.paseo_home, &mut session, &settings)
         .await
         .map_err(|error| {
             AgentResumeError::new(Reason::ClaudeLaunchFailed, error).resuming(resuming)

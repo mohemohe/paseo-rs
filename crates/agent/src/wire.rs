@@ -1130,6 +1130,13 @@ impl ClaudeWireCodec {
             }
         }
         self.buffer.drain(..consumed);
+        // Release large image lines without reallocating as a partial frame grows.
+        if consumed > 0
+            && self.buffer.capacity() > DEFAULT_MAX_LINE_BYTES
+            && self.buffer.len() <= DEFAULT_MAX_LINE_BYTES
+        {
+            self.buffer.shrink_to(64 * 1024);
+        }
         if self.buffer.len() > self.max_line_bytes {
             self.poisoned = true;
             return (
@@ -1182,4 +1189,20 @@ pub(crate) fn btree_to_json_map(map: &BTreeMap<String, Value>) -> JsonMap {
     map.iter()
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect()
+}
+
+#[test]
+fn wire_releases_large_line_and_preserves_partial_frame() {
+    let mut codec = ClaudeWireCodec::with_max_line_bytes(DEFAULT_MAX_LINE_BYTES * 2);
+    let mut line = vec![b' '; DEFAULT_MAX_LINE_BYTES];
+    line.extend_from_slice(br#"{"type":"rate_limit_event"}"#);
+    assert!(codec.feed_chunk(&line).unwrap().is_empty());
+    assert!(codec.buffer.capacity() > DEFAULT_MAX_LINE_BYTES);
+    assert_eq!(codec.feed_chunk(b"\n{\"type\":").unwrap().len(), 1);
+    assert!(codec.buffer.capacity() <= DEFAULT_MAX_LINE_BYTES);
+    let frames = codec.feed_chunk(b"\"rate_limit_event\"}\n").unwrap();
+    assert!(matches!(
+        frames.as_slice(),
+        [ClaudeInboundFrame::RateLimitEvent(_)]
+    ));
 }

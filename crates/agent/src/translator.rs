@@ -87,6 +87,7 @@ fn timeline(item: AgentTimelineItem, turn_id: Option<String>) -> AgentStreamEven
 
 /// Parent and child streams each have independent timeline, tool and usage state.
 pub struct ClaudeEventTranslator {
+    pub(crate) image_store: Option<crate::ProviderImageStore>,
     subagents: crate::subagents::Tracker,
     session_id: Option<String>,
     configured_model: Option<String>,
@@ -588,6 +589,7 @@ impl Default for ClaudeEventTranslator {
 impl ClaudeEventTranslator {
     pub fn new() -> Self {
         Self {
+            image_store: None,
             subagents: Default::default(),
             session_id: None,
             configured_model: None,
@@ -624,6 +626,13 @@ impl ClaudeEventTranslator {
             retired_canceled_turns: Vec::new(),
             canceled_tool_evidence: VecDeque::new(),
             completed_result_turns: 0,
+        }
+    }
+
+    pub(crate) fn with_image_store(image_store: Option<crate::ProviderImageStore>) -> Self {
+        Self {
+            image_store,
+            ..Self::new()
         }
     }
 
@@ -1622,7 +1631,7 @@ impl ClaudeEventTranslator {
             .message
             .get("content")
             .and_then(Value::as_array)
-            .cloned()
+            .map(Vec::as_slice)
             .unwrap_or_default();
         for block in content.iter().filter_map(Value::as_object) {
             match block.get("type").and_then(Value::as_str) {
@@ -1647,9 +1656,7 @@ impl ClaudeEventTranslator {
                             .is_some_and(|id| !id.is_empty())
                             && kind.ends_with("tool_result")) =>
                 {
-                    if let Some(event) = self.finish_tool(block, user.tool_use_result.as_ref()) {
-                        events.push(event);
-                    }
+                    events.extend(self.finish_tool(block, user.tool_use_result.as_ref()));
                 }
                 _ => {}
             }
@@ -3386,7 +3393,9 @@ impl ClaudeEventTranslator {
                     _ => unreachable!(),
                 };
                 if let Some(id) = parent.as_deref().filter(|id| !id.is_empty()) {
-                    return self.subagents.sidechain(id, frame);
+                    return self
+                        .subagents
+                        .sidechain(id, frame, self.image_store.as_ref());
                 }
                 let mut events = self.translate_content(frame);
                 events.extend(self.subagents.observe(frame, None, &events, &self.tools));
@@ -4066,15 +4075,16 @@ impl ClaudeEventTranslator {
         &mut self,
         block: &Map<String, Value>,
         tool_use_result: Option<&Value>,
-    ) -> Option<AgentStreamEvent> {
-        let id = block
-            .get("tool_use_id")
-            .and_then(Value::as_str)?
-            .to_string();
-        if self.settled_tool_ids.contains(&id) {
-            return None;
+    ) -> Vec<AgentStreamEvent> {
+        let Some(id) = block.get("tool_use_id").and_then(Value::as_str) else {
+            return Vec::new();
+        };
+        if self.settled_tool_ids.contains(id) {
+            return Vec::new();
         }
-        let entry = self.settle_tool(&id)?;
+        let Some(entry) = self.settle_tool(id) else {
+            return Vec::new();
+        };
         let failed = block
             .get("is_error")
             .and_then(Value::as_bool)
@@ -4085,13 +4095,25 @@ impl ClaudeEventTranslator {
                     .and_then(Value::as_bool)
                     .unwrap_or(false)
             });
-        let output = tool_use_result
-            .cloned()
-            .or_else(|| block.get("content").cloned());
-        Some(timeline(
+        let content = block.get("content");
+        // tool_use_result can duplicate the image or contain a structured
+        // Read result. Never fall back to that raw payload after splitting.
+        let split = content
+            .and_then(crate::provider_image::split)
+            .or_else(|| tool_use_result.and_then(crate::provider_image::split))
+            .or_else(|| {
+                tool_use_result?
+                    .get("content")
+                    .and_then(crate::provider_image::split)
+            });
+        let (output, images) = match split {
+            Some((text, images)) => (Some(Value::String(text)), images),
+            None => (tool_use_result.or(content).cloned(), Vec::new()),
+        };
+        let mut events = vec![timeline(
             AgentTimelineItem::ToolCall {
                 agent_message: None,
-                call_id: id,
+                call_id: id.to_owned(),
                 name: entry.name.clone(),
                 detail: tool_detail(&entry.name, &entry.input, output.clone()),
                 metadata: None,
@@ -4108,7 +4130,19 @@ impl ClaudeEventTranslator {
             },
             // The turn the call started in, as its running updates carried it.
             entry.turn_id.clone(),
-        ))
+        )];
+        for image in images {
+            if let Some(text) = image.markdown(self.image_store.as_ref()) {
+                events.push(timeline(
+                    AgentTimelineItem::AssistantMessage {
+                        text,
+                        message_id: None,
+                    },
+                    entry.turn_id.clone(),
+                ));
+            }
+        }
+        events
     }
 }
 
