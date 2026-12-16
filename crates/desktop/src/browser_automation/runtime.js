@@ -1,10 +1,20 @@
 (() => {
   if (window.__PASEO_BROWSER_AUTOMATION__) return;
+  const nativeDowns = new Map();
   if (window === window.top) {
     let lastFocus = -Infinity;
     window.addEventListener("pointerdown", event => {
       if (!event.isTrusted) return;
       const now = performance.now();
+      // Native automation is trusted too. Consume it before throttling user clicks.
+      for (const [id, marker] of nativeDowns) {
+        if (now >= marker.until) {
+          nativeDowns.delete(id);
+          continue;
+        }
+        if (--marker.remaining === 0) nativeDowns.delete(id);
+        return;
+      }
       if (now - lastFocus < 250) return;
       lastFocus = now;
       window.ipc.postMessage(JSON.stringify({ paseoFocus: 1 }));
@@ -41,25 +51,39 @@
   }
   window.addEventListener("error", event => record("error", String(event.message ?? "")));
 
-  for (const type of ["alert", "confirm", "prompt"]) {
-    const original = window[type];
-    window[type] = function (...values) {
-      if (!captures.size) return original.apply(window, values);
-      // Attribute dialogs to the most recently started outstanding command.
-      const { dialogs } = Array.from(captures.values()).at(-1);
-      if (dialogs.length < 20) {
-        dialogs.push({
-          type, message: String(values[0] ?? ""),
-          ...(type === "prompt" ? { defaultValue: String(values[1] ?? "") } : {}),
-          action: type === "alert" ? "accepted" : "dismissed",
-          timestamp: Date.now()
-        });
-      }
-      return type === "confirm" ? false : type === "prompt" ? null : undefined;
-    };
+  if (window.__paseoNativeDialogs !== true) {
+    for (const type of ["alert", "confirm", "prompt"]) {
+      const original = window[type];
+      window[type] = function (...values) {
+        if (!captures.size) return original.apply(window, values);
+        // Attribute dialogs to the most recently started outstanding command.
+        const { dialogs } = Array.from(captures.values()).at(-1);
+        if (dialogs.length < 20) {
+          dialogs.push({
+            type, message: String(values[0] ?? ""),
+            ...(type === "prompt" ? { defaultValue: String(values[1] ?? "") } : {}),
+            action: type === "alert" ? "accepted" : "dismissed",
+            timestamp: Date.now()
+          });
+        }
+        return type === "confirm" ? false : type === "prompt" ? null : undefined;
+      };
+    }
   }
 
   const runtime = {
+    nativeDowns,
+    preparePointer(callId, command, args) {
+      if (command !== "click" && command !== "drag") return;
+      const marker = {
+        remaining: command === "click" && args.doubleClick ? 2 : 1,
+        until: performance.now() + 1000
+      };
+      nativeDowns.set(callId, marker);
+      setTimeout(() => {
+        if (nativeDowns.get(callId) === marker) nativeDowns.delete(callId);
+      }, 1000);
+    },
     waits: new Set(),
     started: Object.create(null),
     // A synchronous result may arrive before WebKit runs the watchdog.

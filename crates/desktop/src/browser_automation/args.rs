@@ -32,11 +32,10 @@ fn reference(args: &Args, field: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn limit(args: &mut Args, field: &str, default: u32, max: u32) -> Result<(), String> {
-    let value = args.entry(field).or_insert(json!(default));
-    match value.as_f64() {
+fn limit(args: &mut Args, field: &str, max: u32) -> Result<(), String> {
+    match args.get(field).and_then(Value::as_f64) {
         Some(n) if n.fract() == 0.0 && (1.0..=f64::from(max)).contains(&n) => {
-            *value = json!(n as u32);
+            args[field] = json!(n as u32);
             Ok(())
         }
         _ => Err(format!("{field} must be an integer from 1 to {max}")),
@@ -98,7 +97,9 @@ pub(super) fn validate(
         Hover => &["ref"],
         Drag => &["sourceRef", "targetRef"],
         Logs => &["maxEntries"],
-        Screenshot | Resize | Upload => return Err("Unsupported command".into()),
+        Screenshot => &["fullPage"],
+        Upload => &["ref", "filePaths"],
+        Resize => &["width", "height"],
     };
     for key in args.keys() {
         if !(fields.contains(&key.as_str()) || targeted && key == "browserId") {
@@ -124,7 +125,8 @@ pub(super) fn validate(
                 _ => return Err("browser_wait requires exactly one of text or url".into()),
             };
             nonempty(args, field)?;
-            limit(args, "timeoutMs", 5000, 30000)?;
+            args.entry("timeoutMs").or_insert(json!(5000));
+            limit(args, "timeoutMs", 30000)?;
         }
         Type => {
             string(args, "text")?;
@@ -136,7 +138,34 @@ pub(super) fn validate(
             reference(args, "sourceRef")?;
             reference(args, "targetRef")?;
         }
-        Logs => limit(args, "maxEntries", 50, 200)?,
+        Logs => {
+            args.entry("maxEntries").or_insert(json!(50));
+            limit(args, "maxEntries", 200)?;
+        }
+        Screenshot => {
+            if !args.entry("fullPage").or_insert(json!(false)).is_boolean() {
+                return Err("fullPage must be a boolean".into());
+            }
+        }
+        Upload => {
+            reference(args, "ref")?;
+            if !args
+                .get("filePaths")
+                .and_then(Value::as_array)
+                .is_some_and(|paths| {
+                    !paths.is_empty()
+                        && paths
+                            .iter()
+                            .all(|p| p.as_str().is_some_and(|s| !s.is_empty()))
+                })
+            {
+                return Err("filePaths must be a non-empty array of non-empty strings".into());
+            }
+        }
+        Resize => {
+            limit(args, "width", 16384)?;
+            limit(args, "height", 16384)?;
+        }
         Scroll => {
             for field in ["deltaX", "deltaY"] {
                 if !args.get(field).is_some_and(Value::is_number) {
@@ -192,6 +221,16 @@ mod tests {
             (Evaluate, json!({"function":""})),
             (Scroll, json!({"deltaX":"1","deltaY":3})),
             (Snapshot, json!({"unexpected":true})),
+            (Screenshot, json!({"fullPage":1})),
+            (Screenshot, json!({"format":"jpeg"})),
+            (Upload, json!({"ref":"e1","filePaths":["x"]})),
+            (Upload, json!({"ref":"@e1","filePaths":[]})),
+            (Upload, json!({"ref":"@e1","filePaths":["x",""]})),
+            (Upload, json!({"ref":"@e1","filePaths":[1]})),
+            (Resize, json!({"width":1})),
+            (Resize, json!({"width":0,"height":1})),
+            (Resize, json!({"width":1,"height":16385})),
+            (Resize, json!({"width":1.5,"height":1})),
         ] {
             if !matches!(command, ListTabs | NewTab) {
                 args["browserId"] = json!("1");
@@ -202,6 +241,13 @@ mod tests {
 
     #[test]
     fn defaults_and_upper_bounds() {
+        let mut screenshot = json!({"browserId":"1"});
+        validate(Screenshot, &mut screenshot).unwrap();
+        assert_eq!(screenshot["fullPage"], false);
+        let mut resize = json!({"browserId":"1","width":1.0,"height":16384});
+        validate(Resize, &mut resize).unwrap();
+        assert_eq!(resize["width"], 1);
+        assert_eq!(resize["height"], 16384);
         let mut click = json!({"browserId":"1","ref":"@e1"});
         validate(Click, &mut click).unwrap();
         assert_eq!(

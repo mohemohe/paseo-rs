@@ -81,17 +81,38 @@ pub(super) fn watchdog(id: &str, deadline: u128) -> String {
 }
 
 pub(super) fn build(id: &str, command: Command, args: &Value, deadline: u128) -> String {
-    build_with_history(id, command, args, deadline, true)
+    build_mode(id, command, args, deadline, Mode::Normal)
 }
 
-pub(super) fn build_with_history(
+pub(super) fn input_fallback(id: &str, command: Command, args: &Value, deadline: u128) -> String {
+    let script = build(id, command, args, deadline);
+    // Clear before the deadline guard, even if the fallback arrives late.
+    if matches!(command, Command::Click | Command::Drag) {
+        format!(
+            "window.__PASEO_BROWSER_AUTOMATION__?.nativeDowns.delete({});\n{script}",
+            json!(id)
+        )
+    } else {
+        script
+    }
+}
+
+pub(super) enum Mode {
+    Normal,
+    Prepare,
+    KnownHistory,
+}
+
+pub(super) fn build_mode(
     id: &str,
     command: Command,
     args: &Value,
     deadline: u128,
-    fallback: bool,
+    mode: Mode,
 ) -> String {
     use Command::*;
+    let fallback = !matches!(mode, Mode::KnownHistory);
+    let prepare = matches!(mode, Mode::Prepare);
     let body = match command {
         Back | Forward => {
             let history = HISTORY
@@ -113,17 +134,33 @@ pub(super) fn build_with_history(
         }
         _ => {
             let expression = match command {
+                Screenshot => {
+                    r#"(() => {
+                    const root = document.documentElement, body = document.body;
+                    return {
+                      scrollX: window.scrollX, scrollY: window.scrollY,
+                      width: Math.max(root.scrollWidth, root.clientWidth, body?.scrollWidth ?? 0, body?.clientWidth ?? 0),
+                      height: Math.max(root.scrollHeight, root.clientHeight, body?.scrollHeight ?? 0, body?.clientHeight ?? 0)
+                    };
+                })()"#
+                }
+                Upload => concat!(include_str!("upload.js"), "(args, resolve, fail)"),
                 Wait => WAIT,
                 Logs => LOGS,
                 Evaluate => EVALUATE,
                 Snapshot => concat!(include_str!("snapshot.js"), "(args, runtime)"),
                 Click | Hover | Fill | Select | Drag | Scroll | Type | Keypress => {
-                    concat!(include_str!("actions.js"), "(command, args, resolve, fail)")
+                    concat!(
+                        include_str!("actions.js"),
+                        "(command, args, resolve, fail, prepare)"
+                    )
                 }
                 _ => unreachable!("native command"),
             };
             format!(
-                "const result = await {expression}; runtime.reply(callId, {{ok:true, result}});"
+                "const result = await {expression};
+                 if (prepare) runtime.preparePointer(callId, command, args);
+                 runtime.reply(callId, {{ok:true, result}});"
             )
         }
     };
@@ -135,7 +172,7 @@ pub(super) fn build_with_history(
       {setup}
       {mark_started}
       const command = {command}, args = {args};
-      const resolve = runtime.resolve;
+      const resolve = runtime.resolve, prepare = {prepare};
       function fail(code, message) {{ throw Object.assign(new Error(message), {{code}}); }}
       if (command === "wait") {{
         if (runtime.waits.has(callId)) return;

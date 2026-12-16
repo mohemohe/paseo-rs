@@ -24,6 +24,15 @@ impl WaitEvaluator for Host {
 }
 
 impl AutomationHost for Host {
+    fn capture(&self, _: &str, _: &str) -> Result<Option<Capture>, String> {
+        Ok(None)
+    }
+    fn upload_root(&self, _: &str) -> Option<&str> {
+        None
+    }
+    fn resize(&mut self, _: &str, _: u32, _: u32) {
+        panic!("unexpected resize")
+    }
     fn tabs(&self) -> Vec<TabInfo> {
         vec![TabInfo {
             browser_id: "1".into(),
@@ -121,7 +130,8 @@ fn supported_and_rejected() {
         SUPPORTED_COMMANDS,
         &[
             ListTabs, NewTab, Snapshot, Click, Fill, Wait, Type, Keypress, Navigate, Back, Forward,
-            Reload, Select, Hover, Drag, Logs, Evaluate, Scroll, CloseTab
+            Reload, Screenshot, Upload, Select, Hover, Drag, Logs, Evaluate, Scroll, Resize,
+            CloseTab
         ]
     );
     let mut runner = AutomationRunner::default();
@@ -139,8 +149,16 @@ fn supported_and_rejected() {
             Code::BrowserUnknownError,
         ),
         (Screenshot, json!({}), Code::BrowserUnsupported),
-        (Upload, json!({}), Code::BrowserUnsupported),
-        (Resize, json!({}), Code::BrowserUnsupported),
+        (
+            Upload,
+            json!({"ref":"@e1","filePaths":["file"]}),
+            Code::BrowserUnsupported,
+        ),
+        (
+            Resize,
+            json!({"browserId":"missing","width":1,"height":1}),
+            Code::BrowserTabNotFound,
+        ),
     ] {
         let reply = runner.start(request(command, args), 0, &mut host).unwrap();
         assert_eq!(reply.outcome.unwrap_err().code, code);
@@ -178,6 +196,25 @@ fn navigation_waits_for_load() {
         assert_eq!(replies, [response("call-42".into(), Ok(expected))]);
         assert!(runner.is_idle());
     }
+}
+
+#[test]
+fn expired_navigation_times_out_before_dialog_cancellation() {
+    let mut runner = AutomationRunner::default();
+    runner.start(request(Back, json!({})), 0, &mut Host::default());
+    let deadline = runner.next_deadline_ms().unwrap();
+    let dialog = NativeDialog {
+        kind: BrowserDialogType::BeforeUnload,
+        action: BrowserDialogAction::Dismissed,
+        message: "Leave?".into(),
+        default_value: None,
+        timestamp_ms: 1,
+    };
+    assert_eq!(
+        runner.on_dialog("1", dialog, deadline),
+        [response("call-42".into(), Err(timeout()))]
+    );
+    assert!(runner.is_idle());
 }
 
 #[test]
@@ -332,8 +369,13 @@ fn test_deadline() -> u128 {
 
 #[test]
 fn history_page_events() {
-    let native =
-        scripts::build_with_history("history", Forward, &json!({}), test_deadline(), false);
+    let native = scripts::build_mode(
+        "history",
+        Forward,
+        &json!({}),
+        test_deadline(),
+        scripts::Mode::KnownHistory,
+    );
     let script = scripts::build("history", Forward, &json!({}), test_deadline());
     node(&format!(
         r#"
@@ -625,11 +667,32 @@ handlers.pointerdown({{isTrusted:false}});
 assert.equal(bodies.length,0);
 for (now of [0,249,250]) handlers.pointerdown({{isTrusted:true}});
 assert.deepEqual(bodies.splice(0),Array(2).fill(JSON.stringify({{paseoFocus:1}})));
+const runtime = window.__PASEO_BROWSER_AUTOMATION__;
+const down = () => handlers.pointerdown({{isTrusted:true}});
+for (const [command, count] of [["click",1],["click",2],["drag",1],["hover",0]]) {{
+  now += 300;
+  runtime.preparePointer("a",command,{{doubleClick:count===2}});
+  handlers.pointerdown({{isTrusted:false}});
+  for (let i=0;i<count;i++) down();
+  assert.equal(bodies.length,0);
+  down();
+  assert.deepEqual(bodies.splice(0),[JSON.stringify({{paseoFocus:1}})]);
+}}
+runtime.preparePointer("a","click",{{}});
+now += 1001;
+down();
+assert.equal(bodies.splice(0).length,1);
+runtime.preparePointer("a","drag",{{}});
+{fallback};
+now += 300;
+down();
+assert.equal(bodies.splice(0).length,1);
 history.pushState("one"); history.replaceState("two"); history.replaceState("two");
 location.href="three"; handlers.popstate(); handlers.hashchange();
 location.href="four"; handlers.hashchange();
 assert.deepEqual(bodies,["one","two","three","four"].map(href=>JSON.stringify({{paseoLocation:1,href}})));
-"#
+"#,
+        fallback = scripts::input_fallback("a", Drag, &json!({}), 0)
     ));
     let mut runner = AutomationRunner::default();
     runner.start(request(Back, json!({})), 0, &mut Host::default());
@@ -684,5 +747,56 @@ const document = {{
   assert.equal(window.__PASEO_BROWSER_AUTOMATION__.waits.size,0);
 }})();
 "#
+    ));
+}
+
+#[test]
+fn upload_page_script() {
+    let args = json!({"ref":"@e1","files":[
+        {"name":"a.png","type":"image/png","dataBase64":"AP8="},
+        {"name":"b","type":"","dataBase64":"QQ=="}
+    ]});
+    let script = scripts::build("upload", Upload, &args, test_deadline());
+    node(&format!(
+        "const run = () => {script};\n{}",
+        include_str!("upload.test.js")
+    ));
+}
+
+#[test]
+fn screenshot_measures_document_and_scroll_offset() {
+    let script = scripts::build(
+        "shot",
+        Screenshot,
+        &json!({"fullPage":true}),
+        test_deadline(),
+    );
+    node(&format!(
+        r#"
+const assert = require("node:assert/strict");
+let reply;
+const window = {{scrollX:1.5, scrollY:15, addEventListener() {{}},
+  ipc: {{postMessage(s) {{reply = JSON.parse(s);}}}}}};
+const document = {{
+  documentElement: {{scrollWidth:600, clientWidth:750, scrollHeight:500, clientHeight:450}},
+  body: {{scrollWidth:700, clientWidth:550, scrollHeight:2000, clientHeight:300}}
+}};
+{script}.then(() => assert.deepEqual(reply.result, {{width:750,height:2000,scrollX:1.5,scrollY:15}}));
+"#
+    ));
+}
+
+#[test]
+fn native_dialog_flag_preserves_page_functions() {
+    node(&format!(
+        r#"
+const assert = require("node:assert/strict");
+const original = () => true;
+const window = {{__paseoNativeDialogs: true, addEventListener() {{}},
+  alert: original, confirm: original, prompt: original}};
+{}
+for (const name of ["alert", "confirm", "prompt"]) assert.equal(window[name], original);
+"#,
+        init_script()
     ));
 }

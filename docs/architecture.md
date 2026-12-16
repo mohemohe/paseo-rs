@@ -128,9 +128,11 @@ A projected row keeps its first sequence for display identity and its last seque
 
 Each workspace owns a `WorkspaceLayout` with a split tree and a focused pane ID. Horizontal and vertical groups size their children by fraction. Each leaf owns its ordered `WorkspaceTabSlot` values and selection. Focus projects one leaf onto the desktop's active tab and single composer. The bridge subscribes to the visible agents together, with a separate history cursor and epoch for each agent. Only the focused agent drives attention clearing and history paging.
 
-The desktop writes `desktop-layout.json` version 2 in its home directory. Per server and workspace it saves the tree, sizes, focus and durable tabs (agents, plugin panels, setup and browser tabs with committed URLs). Version 1 loads as a single leaf. Restore drops transient drafts, pending creations and empty leaves. The file also records the last workspace and focus mode.
+The desktop writes `desktop-layout.json` version 2 in its home directory. Per server and workspace it saves the tree, sizes, focus and durable tabs (agents, plugin panels, setup and browser tabs with committed URLs and profiles). Version 1 loads as a single leaf. Restore drops transient drafts, pending creations and empty leaves. The file also records the last workspace and focus mode.
 
-On macOS, after each drawn frame, the `BrowserTabs` controller reconciles WKWebView child views with the workspace tabs and their visible element rectangles. Automation requests arrive from the daemon on the events socket. The bridge delivers each request as `BridgeEvent::BrowserAutomationRequest` to the desktop, which starts it in `AutomationRunner`. For commands that run JavaScript in the webview, the page returns the result over IPC. The bridge sends the response back on the events socket.
+On macOS, after each drawn frame, the `BrowserTabs` controller reconciles WKWebView child views with the workspace tabs and their visible element rectangles. Each window registers its own automation host on the daemon's events socket. The bridge delivers each request as `BridgeEvent::BrowserAutomationRequest` to the desktop, which starts it in `AutomationRunner`. For commands that run JavaScript in the webview, the page returns the result over IPC. The bridge sends the response back on the events socket.
+
+The desktop crate sets `#![deny(unsafe_code)]` and allows unsafe Rust only in `browser_webview/native_macos.rs`. This module handles native WKWebView screenshots, input and dialog capture.
 
 Initial agent order follows creation time and then ID. Directory updates append new agents and reconcile pending creations by ID so a draft keeps its slot among agent and plugin tabs regardless of response order.
 

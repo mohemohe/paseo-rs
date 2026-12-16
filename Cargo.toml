@@ -53,6 +53,12 @@ pulldown-cmark = { version = "0.13.6", default-features = false, features = ["ht
 rusqlite = { version = "=0.43.0", features = ["bundled", "hooks", "backup", "blob", "functions", "limits", "trace", "window", "column_decltype", "serde_json"] }
 tokio-tungstenite = { version = "0.30", features = ["url"] }
 objc2-foundation = "0.3"
+# Native WKWebView calls for desktop browser tabs (screenshot, input, dialogs). Same versions wry resolves.
+objc2 = "0.6.4"
+block2 = "0.6"
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "NSApplication", "NSBitmapImageRep", "NSEvent", "NSGraphics", "NSGraphicsContext", "NSImage", "NSImageRep", "NSResponder", "NSScreen", "NSText", "NSTextInputClient", "NSTextInputContext", "NSView", "NSWindow"] }
+objc2-web-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "objc2-app-kit", "block2", "WKFrameInfo", "WKNavigation", "WKNavigationAction", "WKNavigationDelegate", "WKOpenPanelParameters", "WKSecurityOrigin", "WKSnapshotConfiguration", "WKUIDelegate", "WKWebView", "WKWebViewConfiguration", "WKWebsiteDataStore", "WKWindowFeatures"] }
 clap = { version = "4.5", features = ["derive", "env", "string"] }
 # TLS (client side), password hashing, raw DEFLATE and OS randomness. rustls uses the ring
 # provider so the build needs no cmake/nasm.

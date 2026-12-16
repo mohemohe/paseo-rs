@@ -2,8 +2,48 @@
 use crate::i18n::{Lang, tr, trf};
 use paseo_core::http_url::{HttpUrlError, normalize_address_bar_input, parse_http_url};
 use rune::TextEdit;
+use sha2::{Digest, Sha256};
+
+pub(crate) const DEFAULT_PROFILE: &str = "default";
+
+pub(crate) fn normalize_profile(slug: &str) -> &str {
+    if slug.len() <= 48
+        && slug.split('-').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        })
+    {
+        slug
+    } else {
+        DEFAULT_PROFILE
+    }
+}
+
+/// Only expose a profile choice when the backend can honor it.
+pub(crate) fn available_profile(slug: &str, supported: bool) -> Option<&str> {
+    supported.then_some(slug)
+}
+
+/// Named profiles use a stable UUIDv8 derived from SHA-256.
+/// The default profile uses the system data store without an identifier.
+pub(crate) fn profile_identifier(slug: &str) -> Option<[u8; 16]> {
+    let slug = normalize_profile(slug);
+    if slug == DEFAULT_PROFILE {
+        return None;
+    }
+    let digest = Sha256::digest(format!("paseo-browser-profile:{slug}"));
+    let mut id = [0; 16];
+    id.copy_from_slice(&digest[..16]);
+    id[6] = (id[6] & 0x0f) | 0x80;
+    id[8] = (id[8] & 0x3f) | 0x80;
+    Some(id)
+}
 
 pub(crate) struct BrowserState {
+    pub profile: String,
+    pub profile_input: Option<TextEdit>,
     pub workspace_id: String,
     pub address: TextEdit,
     pub url: String,
@@ -24,6 +64,8 @@ impl BrowserState {
     pub fn new(workspace_id: &str, url: Option<String>) -> Self {
         let url = url.as_deref().and_then(validated_url).unwrap_or_default();
         Self {
+            profile: DEFAULT_PROFILE.into(),
+            profile_input: None,
             workspace_id: workspace_id.to_owned(),
             address: TextEdit::new(&url),
             url,
@@ -122,6 +164,78 @@ pub(crate) fn validated_url(input: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::state::{ActiveTab, State, WorkspaceTab, close_workspace_tab};
+
+    #[test]
+    fn browser_profile_picker_is_tab_local() {
+        use rune::{Env, Key, KeyEvent, Runtime};
+        let mut state = State::default();
+        state.open_browser_tab(None);
+        let first = state.browsers.keys().next().unwrap().clone();
+        state.set_browser_profile(&first, "other");
+        state.open_browser_tab(None);
+        let ActiveTab::Other(WorkspaceTab::Browser { browser_id }) = state.active_tab.clone()
+        else {
+            panic!()
+        };
+        let mut rt = Runtime::new(state, crate::view, (1280., 800.), Env::new(true, 1.));
+        rt.frame(0.);
+        rt.click("browser-profile");
+        rt.click("browser-profile-input");
+        for ch in "work".chars() {
+            rt.key(KeyEvent::from(Key::Text(ch.to_string())));
+            rt.frame(1. / 60.);
+        }
+        rt.key(KeyEvent::from(Key::Enter));
+        rt.frame(1. / 60.);
+        assert_eq!(rt.state.browsers[&browser_id].profile, "work");
+        assert_eq!(rt.state.browsers[&first].profile, "other");
+        rt.click("browser-profile");
+        rt.click("browser-profile-option-other");
+        assert_eq!(rt.state.browsers[&browser_id].profile, "other");
+    }
+
+    #[test]
+    fn browser_profile_slugs() {
+        for slug in ["a", "0", "work-2-x", &"x".repeat(48)] {
+            assert_eq!(normalize_profile(slug), slug);
+        }
+        for slug in [
+            "",
+            "A",
+            " x",
+            "x ",
+            "-x",
+            "x-",
+            "x--y",
+            "a_b",
+            "あ",
+            &"x".repeat(49),
+        ] {
+            assert_eq!(normalize_profile(slug), "default");
+        }
+    }
+
+    #[test]
+    fn browser_profile_uuid_v8() {
+        assert_eq!(available_profile("work", false), None);
+        assert_eq!(
+            available_profile("work", false).and_then(profile_identifier),
+            None
+        );
+        assert_eq!(available_profile("default", true), Some("default"));
+        assert_eq!(profile_identifier("default"), None);
+        assert_eq!(profile_identifier("x--y"), None);
+
+        let work = profile_identifier("work").unwrap();
+        assert_eq!(
+            work,
+            0x2dffba93_09e8_8fe6_8737_6374417d34ca_u128.to_be_bytes()
+        );
+        assert_eq!(profile_identifier("work"), Some(work));
+        assert_ne!(profile_identifier(&"x".repeat(48)).unwrap(), work);
+        assert_eq!(work[6] >> 4, 8);
+        assert_eq!(work[8] & 0xc0, 0x80);
+    }
 
     #[test]
     fn browser_keeps_input_spelling_and_titles_only_show_the_host() {

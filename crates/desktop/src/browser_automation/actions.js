@@ -1,4 +1,4 @@
-(async (command, args, resolve, fail) => {
+(async (command, args, resolve, fail, prepare = false) => {
   const { ref, value } = args;
 
   // Bypass framework value trackers, as in Paseo's snapshot-engine fill script.
@@ -102,6 +102,8 @@
     const source = await actionable(sourceRef);
     const target = await actionable(targetRef);
     resolve(sourceRef);
+    const result = { sourceRef, targetRef, sourceX: source.x, sourceY: source.y, targetX: target.x, targetY: target.y };
+    if (prepare) return result;
     let dataTransfer;
     try { dataTransfer = new DataTransfer(); } catch { /* Unavailable in older WebKit. */ }
     function drag(at, type) {
@@ -124,12 +126,13 @@
     drag(target, "drop");
     drag(source, "dragend");
     up(target, 1);
-    return { sourceRef, targetRef, sourceX: source.x, sourceY: source.y, targetX: target.x, targetY: target.y };
+    return result;
   }
 
   const target = ref ? await actionable(ref, command === "type") : null;
   const result = target ? { ref, x: target.x, y: target.y } : {};
   if (command === "hover" || command === "click") {
+    if (prepare) return result;
     const path = [];
     for (let hit = target.hit; hit; hit = hit.parentElement) {
       path.push(hit);
@@ -188,6 +191,8 @@
     fail("browser_timeout", `Browser element ${ref} did not accept focus for typing. Click it first and try again.`);
   }
 
+  if (prepare) return command === "keypress" ? { ...result, key: args.key } : result;
+
   function edit(text, action = "insertText") {
     if (!editable(active) || active.matches("select")) return;
     if (document.execCommand?.(action, false, text)) return;
@@ -241,7 +246,7 @@
   const parts = args.key.split("+");
   const rawKey = parts.pop() || "+";
   const flags = modifiers(parts);
-  const key = rawKey === "Space" ? " " : flags.shiftKey && rawKey.length === 1 ? rawKey.toUpperCase() : rawKey;
+  const key = rawKey === "Space" ? " " : flags.shiftKey && [...rawKey].length === 1 ? rawKey.toUpperCase() : rawKey;
   const code = /^[a-z]$/i.test(key) ? "Key" + key.toUpperCase() :
     /^[0-9]$/.test(key) ? "Digit" + key : key === " " ? "Space" : key;
   const send = type => active.dispatchEvent(new KeyboardEvent(type, { ...eventOptions, ...flags, key, code }));
@@ -268,7 +273,7 @@
       activateSpace = true;
     } else if (key === "Backspace" || key === "Delete") {
       edit("", key === "Backspace" ? "delete" : "forwardDelete");
-    } else if (key.length === 1 && !flags.altKey) {
+    } else if ([...key].length === 1 && !flags.altKey) {
       edit(key);
     }
   }

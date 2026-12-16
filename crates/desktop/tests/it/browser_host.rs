@@ -39,6 +39,10 @@ async fn connected(home: &Path, enabled: bool) -> (DaemonHandle, BridgeHandle) {
     .await
     .unwrap()
     .unwrap();
+    (daemon, connect_window(home, enabled).await)
+}
+
+async fn connect_window(home: &Path, enabled: bool) -> BridgeHandle {
     let bridge = spawn(
         BridgeOptions {
             home: home.into(),
@@ -72,7 +76,7 @@ async fn connected(home: &Path, enabled: bool) -> (DaemonHandle, BridgeHandle) {
     })
     .await
     .expect("bridge did not connect");
-    (daemon, bridge)
+    bridge
 }
 
 async fn shutdown(daemon: DaemonHandle, bridge: BridgeHandle) {
@@ -105,7 +109,7 @@ async fn lists_tabs_and_executes_snapshot() {
     .expect("no desktop browser host");
     let hosts = broker.list_hosts();
     assert_eq!(hosts.len(), 1);
-    assert_eq!(hosts[0].label, "Paseo desktop");
+    assert!(hosts[0].label.starts_with("Paseo desktop · Window "));
 
     // Keep the fixture workspace when the empty daemon publishes its directory.
     let mut state = State::default();
@@ -156,6 +160,31 @@ async fn lists_tabs_and_executes_snapshot() {
     assert_eq!(tabs[0]["workspaceId"], workspace);
     assert_eq!(tabs[0]["url"], URL);
 
+    // ListTabs established affinity for the first window before this one joined.
+    let other = connect_window(home.path(), true).await;
+    let mut other_state = State::default();
+    let other_views = FakeWebviews::new();
+    test_support::open_fake_browser(
+        &mut other_state,
+        &other_views,
+        "https://example.net/",
+        Arc::new(|_| {}),
+    );
+    other_state.live_mode = true;
+    let (other_ui, other_events) = mpsc::channel();
+    test_support::attach_bridge(&mut other_state, other.commands.clone(), other_events);
+    other_views.take_calls();
+    timeout(TIMEOUT, async {
+        while broker.list_hosts().len() != 2 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("second window did not register");
+    let both = broker.list_hosts();
+    assert_ne!(both[0].label, both[1].label);
+    assert_ne!(both[0].browser_host_id, both[1].browser_host_id);
+
     let snapshot = BrowserAutomationCommand {
         command: Command::Snapshot,
         args: json!({"browserId":id}),
@@ -182,6 +211,25 @@ async fn lists_tabs_and_executes_snapshot() {
     assert_eq!(result["command"], "snapshot");
     assert_eq!(result["browserId"], id);
     assert_eq!(result["snapshot"], expected);
+
+    let mut misrouted = false;
+    for event in other.events.try_iter() {
+        if matches!(event, BridgeEvent::BrowserAutomationRequest(_)) {
+            misrouted = true;
+            other_ui.send(event).unwrap();
+        }
+    }
+    test_support::poll(&mut other_state, 0., &mut Default::default());
+    assert!(other_views.calls().is_empty());
+    assert!(!misrouted);
+    assert!(other.shutdown(Duration::from_secs(4)));
+    timeout(TIMEOUT, async {
+        while broker.list_hosts().len() != 1 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("second host did not disconnect");
 
     let mut created = String::new();
     for command in [Command::NewTab, Command::ListTabs] {

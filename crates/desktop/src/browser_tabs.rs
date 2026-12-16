@@ -5,7 +5,8 @@
 use crate::{
     State,
     browser_webview::{
-        BrowserWebview, BrowserWebviewFactory, WebviewEvent, WebviewEventSink, WebviewSpec,
+        BrowserWebview, BrowserWebviewFactory, NativeCapabilities, WebviewEvent, WebviewEventSink,
+        WebviewSpec,
     },
     view::pane_key,
 };
@@ -31,24 +32,37 @@ pub(crate) struct TabView {
 struct Live {
     view: Box<dyn BrowserWebview>,
     bounds: Option<[f32; 4]>,
-    visible: bool,
+    // Keep the unclipped pane so a subsequent resize can grow without a new frame.
+    pane: Option<[f32; 4]>,
     url: Option<String>,
 }
 
+fn fixed_bounds(pane: Option<[f32; 4]>, [w, h]: [f32; 2]) -> [f32; 4] {
+    match pane {
+        Some([x, y, width, height]) => [x, y, w.min(width), h.min(height)],
+        None => [0., 0., w, h],
+    }
+}
+
 impl Live {
-    fn display(&mut self, rect: Option<[f32; 4]>) -> Result<(), String> {
-        if let Some(next) = rect
+    fn display(&mut self, pane: Option<[f32; 4]>, fixed: Option<[f32; 2]>) -> Result<(), String> {
+        if self.pane.is_some() && pane.is_none() {
+            self.view.set_visible(false)?;
+            self.pane = None;
+        }
+        let bounds = fixed.map(|size| fixed_bounds(pane, size)).or(pane);
+        if let Some(next) = bounds
             && self
                 .bounds
                 .is_none_or(|old| old.into_iter().zip(next).any(|(a, b)| (a - b).abs() > 0.5))
         {
             self.view.set_bounds(next)?;
-            self.bounds = rect;
+            self.bounds = bounds;
         }
-        if self.visible != rect.is_some() {
-            self.view.set_visible(rect.is_some())?;
-            self.visible = rect.is_some();
+        if self.pane.is_none() && pane.is_some() {
+            self.view.set_visible(true)?;
         }
+        self.pane = pane;
         Ok(())
     }
 }
@@ -93,6 +107,8 @@ fn queue_event(
 #[derive(Default)]
 pub(crate) struct BrowserTabs {
     live: BTreeMap<String, Live>,
+    stores: BTreeMap<String, [u8; 16]>,
+    fixed_sizes: BTreeMap<String, [f32; 2]>,
     failed: BTreeSet<String>,
     factory: Option<Box<dyn BrowserWebviewFactory>>,
     handle: Option<AppHandle<State>>,
@@ -101,7 +117,8 @@ pub(crate) struct BrowserTabs {
 
 impl BrowserTabs {
     pub fn set_factory(&mut self, factory: Option<Box<dyn BrowserWebviewFactory>>) {
-        self.clear();
+        self.live.clear();
+        self.failed.clear();
         self.factory = factory;
     }
 
@@ -109,19 +126,59 @@ impl BrowserTabs {
         self.factory.is_some()
     }
 
+    pub fn native_capabilities(&self) -> NativeCapabilities {
+        self.factory
+            .as_ref()
+            .map(|factory| factory.native_capabilities())
+            .unwrap_or_default()
+    }
+
+    pub fn resize(&mut self, id: &str, width: u32, height: u32) {
+        let size = [width as f32, height as f32];
+        self.fixed_sizes.insert(id.into(), size);
+        if let Some(live) = self.live.get_mut(id) {
+            // Reconcile retries any failed bounds change on the next frame.
+            let _ = live.display(live.pane, Some(size));
+        }
+    }
+
+    // Register restored stores before automation can ensure a background view.
+    pub fn set_profile(&mut self, id: &str, slug: &str) {
+        let store = crate::browser::available_profile(
+            slug,
+            crate::browser_webview::named_profiles_supported(),
+        )
+        .and_then(crate::browser::profile_identifier);
+        if self.stores.get(id).copied() == store {
+            return;
+        }
+        self.live.remove(id);
+        self.failed.remove(id);
+        if let Some(store) = store {
+            self.stores.insert(id.into(), store);
+        } else {
+            self.stores.remove(id);
+        }
+        // The next frame creates the replacement with current URL and geometry.
+    }
+
     pub fn remove(&mut self, id: &str) {
         self.live.remove(id);
+        self.stores.remove(id);
+        self.fixed_sizes.remove(id);
         self.failed.remove(id);
     }
 
     pub fn clear(&mut self) {
         self.live.clear();
+        self.stores.clear();
+        self.fixed_sizes.clear();
         self.failed.clear();
     }
 
     pub fn hide_all(&mut self) {
-        for live in self.live.values_mut() {
-            let _ = live.display(None);
+        for (id, live) in &mut self.live {
+            let _ = live.display(None, self.fixed_sizes.get(id).copied());
         }
     }
 
@@ -135,10 +192,15 @@ impl BrowserTabs {
             return Ok(());
         }
         let factory = self.factory.as_ref().ok_or("No browser backend")?;
+        let initial_bounds = self
+            .fixed_sizes
+            .get(id)
+            .map_or(HIDDEN_BOUNDS, |&size| fixed_bounds(None, size));
         let spec = WebviewSpec {
-            initial_bounds: HIDDEN_BOUNDS,
+            initial_bounds,
             browser_id: id.into(),
             url: url.clone(),
+            data_store_identifier: self.stores.get(id).copied(),
             init_script: init_script(),
         };
         let view = factory.create(spec, sink).inspect_err(|_| {
@@ -149,8 +211,8 @@ impl BrowserTabs {
             id.into(),
             Live {
                 view,
-                bounds: Some(HIDDEN_BOUNDS),
-                visible: false,
+                bounds: Some(initial_bounds),
+                pane: None,
                 url,
             },
         );
@@ -164,6 +226,8 @@ impl BrowserTabs {
     ) -> Vec<(String, String)> {
         let ids: BTreeSet<_> = tabs.iter().map(|t| t.browser_id.as_str()).collect();
         self.live.retain(|id, _| ids.contains(id.as_str()));
+        self.stores.retain(|id, _| ids.contains(id.as_str()));
+        self.fixed_sizes.retain(|id, _| ids.contains(id.as_str()));
         self.failed.retain(|id| ids.contains(id.as_str()));
         let mut errors = Vec::new();
         if !self.has_backend() {
@@ -184,7 +248,7 @@ impl BrowserTabs {
                 if live.url != tab.url {
                     live.url.clone_from(&tab.url);
                 }
-                if let Err(error) = live.display(tab.rect) {
+                if let Err(error) = live.display(tab.rect, self.fixed_sizes.get(id).copied()) {
                     errors.push((id.clone(), error));
                 }
             }
@@ -204,13 +268,13 @@ impl BrowserTabs {
 
     pub fn commit_address(&mut self, id: &str, url: &str) -> Result<(), String> {
         self.navigate(id, url)?;
-        if self.live.get(id).is_some_and(|live| live.visible) {
+        if self.live.get(id).is_some_and(|live| live.pane.is_some()) {
             self.focus(id)?;
         }
         Ok(())
     }
 
-    fn view(&self, id: &str) -> Result<&dyn BrowserWebview, String> {
+    pub(crate) fn view(&self, id: &str) -> Result<&dyn BrowserWebview, String> {
         self.live
             .get(id)
             .map(|live| live.view.as_ref())
@@ -229,6 +293,14 @@ impl BrowserTabs {
     pub fn evaluate(&self, id: &str, script: &str) -> Result<(), String> {
         self.view(id)?.evaluate(script)
     }
+    pub fn take_screenshot(
+        &self,
+        id: &str,
+        call_id: &str,
+        rect: Option<[f64; 4]>,
+    ) -> Result<(), String> {
+        self.view(id)?.take_screenshot(call_id, rect)
+    }
     pub fn back(&self, id: &str) -> Result<(), String> {
         self.evaluate(id, "history.back()")
     }
@@ -246,12 +318,18 @@ impl BrowserTabs {
             let pending = pending.clone();
             let handle = handle.clone();
             let id = id.to_owned();
+            // Replacements reuse the browser ID. Do not deliver queued events
+            // from a released view to its successor.
+            let lifetime = Arc::new(());
             Arc::new(move |event| {
                 if let Some(handle) = &handle {
                     queue_event(&pending, event, |event, slot| {
                         let id = id.clone();
+                        let source = Arc::downgrade(&lifetime);
                         handle.update(move |state, _| {
-                            state.apply_browser_event(&id, event);
+                            if source.upgrade().is_some() {
+                                state.apply_browser_event(&id, event);
+                            }
                             drop(slot);
                         });
                     });
@@ -416,6 +494,58 @@ mod tests {
     }
 
     #[test]
+    fn browser_profile_switch_replaces_only_target() -> Result<(), String> {
+        use crate::browser_automation::AutomationHost;
+        let mut state = State::default();
+        let fake = FakeWebviews::new();
+        state
+            .browser_tabs
+            .borrow_mut()
+            .set_factory(Some(fake.factory()));
+        let (id, _) = state.new_tab(None, Some(URL))?;
+        assert_eq!(state.browsers[&id].profile, "default");
+        assert!(
+            matches!(fake.take_calls().as_slice(), [(_, Create(spec))] if spec.data_store_identifier.is_none())
+        );
+        let current = "https://example.org/path";
+        let browser = state.browsers.get_mut(&id).unwrap();
+        browser.load_finished(current);
+        browser.address = rune::TextEdit::new("draft");
+        state.set_browser_profile(&id, "work");
+        let frame = TabView {
+            browser_id: id.clone(),
+            url: Some(state.browsers[&id].url.clone()),
+            rect: Some(RECT),
+        };
+        let mut tabs = state.browser_tabs.borrow_mut();
+        let sinks = tabs.sinks();
+        tabs.reconcile(&[frame], sinks);
+        let calls = fake.take_calls();
+        let [
+            (_, Drop),
+            (_, Create(spec)),
+            (_, SetBounds(RECT)),
+            (_, SetVisible(true)),
+        ] = calls.as_slice()
+        else {
+            panic!("unexpected profile switch calls: {calls:?}");
+        };
+        assert_eq!(spec.browser_id, id);
+        assert_eq!(spec.url.as_deref(), Some(current));
+        assert_eq!(
+            spec.data_store_identifier,
+            crate::browser::profile_identifier("work")
+        );
+        drop(tabs);
+        state.set_browser_profile(&id, "work");
+        state.set_browser_profile(&id, "bad slug");
+        assert!(fake.take_calls().is_empty());
+        state.set_browser_profile(&id, "default");
+        assert!(matches!(fake.take_calls().as_slice(), [(_, Drop)]));
+        Ok(())
+    }
+
+    #[test]
     fn browser_ensure_starts_hidden_with_a_viewport() -> Result<(), String> {
         let fake = FakeWebviews::new();
         let mut tabs = BrowserTabs::default();
@@ -426,7 +556,7 @@ mod tests {
         assert!(
             matches!(fake.take_calls().as_slice(), [(_, Create(spec))] if spec.initial_bounds == [0., 0., 1280., 800.])
         );
-        assert!(!tabs.live["a"].visible);
+        assert!(tabs.live["a"].pane.is_none());
         tabs.reconcile(&[tab(Some(RECT))], &sinks);
         assert_eq!(
             fake.take_calls(),
@@ -434,6 +564,43 @@ mod tests {
                 ("a".into(), SetBounds(RECT)),
                 ("a".into(), SetVisible(true))
             ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn browser_resize_tracks_tab_and_clips_only_while_visible() -> Result<(), String> {
+        let fake = FakeWebviews::new();
+        let mut tabs = BrowserTabs::default();
+        tabs.resize("a", 640, 480);
+        tabs.set_factory(Some(fake.factory()));
+        let sinks = tabs.sinks();
+        tabs.reconcile(&[tab(None)], &sinks);
+        assert!(fake.calls().is_empty());
+        tabs.ensure("a", None, sinks("a"))?;
+        assert!(
+            matches!(fake.take_calls().as_slice(), [(_, Create(spec))] if spec.initial_bounds == [0., 0., 640., 480.])
+        );
+
+        tabs.resize("a", 150, 400);
+        tabs.reconcile(&[tab(Some(RECT))], &sinks);
+        tabs.resize("a", 500, 100);
+        tabs.reconcile(&[tab(None)], &sinks);
+        assert_eq!(
+            fake.take_calls(),
+            [
+                ("a".into(), SetBounds([0., 0., 150., 400.])),
+                ("a".into(), SetBounds([1., 2., 150., 200.])),
+                ("a".into(), SetVisible(true)),
+                ("a".into(), SetBounds([1., 2., 300., 100.])),
+                ("a".into(), SetVisible(false)),
+                ("a".into(), SetBounds([0., 0., 500., 100.])),
+            ]
+        );
+        tabs.remove("a");
+        tabs.ensure("a", None, sinks("a"))?;
+        assert!(
+            matches!(fake.take_calls().as_slice(), [(_, Drop), (_, Create(spec))] if spec.initial_bounds == HIDDEN_BOUNDS)
         );
         Ok(())
     }
@@ -460,6 +627,7 @@ mod tests {
                     initial_bounds: HIDDEN_BOUNDS,
                     browser_id: "a".into(),
                     url: Some(URL.into()),
+                    data_store_identifier: None,
                     init_script: init_script()
                 }),
                 SetBounds(RECT),

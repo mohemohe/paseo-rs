@@ -1,6 +1,6 @@
 //! Workspace navigation and the durable subset of the desktop tab strip.
 use super::*;
-use crate::browser::BrowserState;
+use crate::browser::{BrowserState, DEFAULT_PROFILE, normalize_profile};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Write};
@@ -48,9 +48,15 @@ struct Tabs {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 enum TabId {
-    WorkingDiff { working_diff: () },
-    File { path: String },
-    Setup { setup: () },
+    WorkingDiff {
+        working_diff: (),
+    },
+    File {
+        path: String,
+    },
+    Setup {
+        setup: (),
+    },
     Agent(String),
     Panel {
         plugin_id: String,
@@ -58,7 +64,16 @@ enum TabId {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_id: Option<String>,
     },
-    Browser { browser_id: String, url: String },
+    Browser {
+        browser_id: String,
+        url: String,
+        #[serde(default = "default_profile")]
+        profile: String,
+    },
+}
+
+fn default_profile() -> String {
+    DEFAULT_PROFILE.into()
 }
 
 impl TabId {
@@ -78,6 +93,7 @@ impl TabId {
             WorkspaceTabSlot::Other(WorkspaceTab::Browser { browser_id }) => Some(Self::Browser {
                 browser_id: browser_id.clone(),
                 url: browsers.get(browser_id)?.url.clone(),
+                profile: browsers.get(browser_id)?.profile.clone(),
             }),
             WorkspaceTabSlot::Other(WorkspaceTab::PluginPanel {
                 plugin_id,
@@ -94,7 +110,9 @@ impl TabId {
 
     fn slot(&self) -> WorkspaceTabSlot {
         match self {
-            Self::File { path } => WorkspaceTabSlot::Other(WorkspaceTab::File { path: path.clone() }),
+            Self::File { path } => {
+                WorkspaceTabSlot::Other(WorkspaceTab::File { path: path.clone() })
+            }
             Self::WorkingDiff { .. } => WorkspaceTabSlot::Other(WorkspaceTab::WorkingDiff),
             Self::Setup { .. } => WorkspaceTabSlot::Other(WorkspaceTab::Setup),
             Self::Agent(id) => WorkspaceTabSlot::Agent(id.clone()),
@@ -276,15 +294,14 @@ impl State {
                         }
                         (
                             WorkspaceTabSlot::Other(WorkspaceTab::Browser { browser_id }),
-                            TabId::Browser { url, .. },
+                            TabId::Browser { url, profile, .. },
                         ) => {
                             if browser_id.is_empty() || self.browsers.contains_key(browser_id) {
                                 continue;
                             }
-                            browsers.insert(
-                                browser_id.clone(),
-                                BrowserState::new(&ws.id, Some(url.clone())),
-                            );
+                            let mut browser = BrowserState::new(&ws.id, Some(url.clone()));
+                            browser.profile = normalize_profile(profile).into();
+                            browsers.insert(browser_id.clone(), browser);
                         }
                         _ => (),
                     }
@@ -303,6 +320,11 @@ impl State {
                 continue;
             }
             self.layout.dirty |= !migrated.is_empty();
+            for (id, browser) in &browsers {
+                self.browser_tabs
+                    .borrow_mut()
+                    .set_profile(id, &browser.profile);
+            }
             self.browsers.extend(browsers);
             if !layout.panes().any(|(_, focused)| focused) {
                 let first = layout.panes().next().unwrap().0.id;
@@ -339,6 +361,26 @@ impl State {
             *previous = layout;
         }
         !self.layout.explicit
+    }
+
+    pub(crate) fn set_browser_profile(&mut self, id: &str, slug: &str) {
+        let Some(browser) = self.browsers.get_mut(id) else {
+            return;
+        };
+        let profile = normalize_profile(slug);
+        if profile != slug {
+            return;
+        }
+        browser.profile_input = None;
+        if profile == browser.profile {
+            return;
+        }
+        browser.profile = profile.into();
+        browser.page_title = None;
+        browser.loading = false;
+        browser.webview_error = None;
+        self.browser_tabs.borrow_mut().set_profile(id, profile);
+        self.layout.dirty = true;
     }
 
     pub(crate) fn flush_layout(&mut self) {
@@ -404,6 +446,12 @@ impl State {
 
     pub(super) fn remember_workspace_tab(&mut self) {
         let slot = self.active_slot();
+        for (id, browser) in &mut self.browsers {
+            if !matches!(&slot, Some(WorkspaceTabSlot::Other(WorkspaceTab::Browser { browser_id })) if browser_id == id)
+            {
+                browser.profile_input = None;
+            }
+        }
         if let Some(layout) = self.workspace_tabs.get_mut(&self.selected_workspace) {
             let pane = layout.focused_mut();
             if slot.as_ref().is_some_and(|s| pane.slots.contains(s)) {
@@ -715,9 +763,16 @@ mod tests {
         assert_eq!(restored.active_tab, s.active_tab);
         assert!(!restored.plugin_agent_available("agent-review"));
         assert_eq!(
-            restored.selected_workspace_tabs().iter().filter(|slot| {
-                matches!(slot, WorkspaceTabSlot::Other(WorkspaceTab::PluginPanel { .. }))
-            }).count(),
+            restored
+                .selected_workspace_tabs()
+                .iter()
+                .filter(|slot| {
+                    matches!(
+                        slot,
+                        WorkspaceTabSlot::Other(WorkspaceTab::PluginPanel { .. })
+                    )
+                })
+                .count(),
             2
         );
     }
@@ -744,6 +799,8 @@ mod tests {
         s.browsers.get_mut(&browser_id).unwrap().address =
             TextEdit::new("http://localhost:8080/test");
         s.commit_browser_address(&browser_id);
+        s.flush_layout();
+        s.set_browser_profile(&browser_id, "work");
         assert!(s.layout.dirty);
         s.browsers.get_mut(&browser_id).unwrap().address = TextEdit::new("draft");
         s.flush_layout();
@@ -757,6 +814,7 @@ mod tests {
         let browser = &restored.browsers[&browser_id];
         assert_eq!(browser.url, "http://localhost:8080/test");
         assert_eq!(browser.address.text, browser.url);
+        assert_eq!(browser.profile, "work");
         assert_eq!(restored.browsers.len(), 2);
         assert!(restored.browsers.values().any(|b| b.url.is_empty()));
         assert!(restored.select_adjacent_workspace_tab(1));
@@ -765,6 +823,16 @@ mod tests {
         assert!(restored.close_active_tab());
         restored.flush_layout();
         assert!(!restart().browsers.contains_key(&browser_id));
+    }
+
+    #[test]
+    fn browser_old_layout_defaults_profile() {
+        let TabId::Browser { profile, .. } =
+            serde_json::from_str(r#"{"browser_id":"1","url":""}"#).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(profile, "default");
     }
 
     #[test]
