@@ -1,6 +1,6 @@
 //! Password admission and live mutations share a registry so a connection
 //! cannot finish authenticating against a hash that was just replaced.
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -144,8 +144,7 @@ impl PasswordStore {
         let exempt = requester
             .and_then(|id| state.connections.get(&id))
             .map(|c| c.session.clone());
-        self.clients.revoke_except(exempt.as_ref());
-        let mut evicted = HashSet::new();
+        let mut evicted = self.clients.revoke_except(exempt.as_ref());
         for (_, connection) in state
             .connections
             .extract_if(|_, c| !c.session.is_local() && Some(&c.session) != exempt.as_ref())

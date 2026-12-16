@@ -113,13 +113,16 @@ impl Drop for Attachment {
 }
 
 impl Registry {
-    pub(super) fn revoke_except(&self, exempt: Option<&Key>) {
+    pub(super) fn revoke_except(&self, exempt: Option<&Key>) -> HashSet<Key> {
         let mut sessions = self.sessions.lock().expect("client registry");
-        let before = sessions.len();
-        sessions.retain(|key, _| key.is_local() || Some(key) == exempt);
-        if sessions.len() != before {
+        let revoked: HashSet<_> = sessions
+            .extract_if(|key, _| !key.is_local() && Some(key) != exempt)
+            .map(|(key, _)| key)
+            .collect();
+        if !revoked.is_empty() {
             self.changes.send_replace(());
         }
+        revoked
     }
 
     pub(crate) fn set_retention(&self, duration: Duration) {

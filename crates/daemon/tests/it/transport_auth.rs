@@ -282,6 +282,27 @@ async fn sessions(client: &mut ClientWebSocket) -> Vec<Value> {
         .clone()
 }
 
+async fn retain_idle_session(addr: std::net::SocketAddr, observer: &mut ClientWebSocket) -> Value {
+    let mut idle = connect_with_hello_message(addr, password_hello("idle", PASSWORD)).await;
+    check_info(&receive_text(&mut idle).await, true, false);
+    let idle_id = sessions(&mut idle).await[0]["sessionId"].clone();
+    drop(idle);
+    bounded(async {
+        loop {
+            if sessions(observer)
+                .await
+                .iter()
+                .any(|s| s["sessionId"] == idle_id && s["socketCount"] == 0)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    idle_id
+}
+
 #[tokio::test]
 async fn reload_revokes_sessions_only_when_the_saved_hash_changes() {
     let home = protected_home();
@@ -294,23 +315,7 @@ async fn reload_revokes_sessions_only_when_the_saved_hash_changes() {
     reload(&mut local).await;
     assert_alive(&mut remote).await;
     let active_id = sessions(&mut remote).await[0]["sessionId"].clone();
-    let mut idle = connect_with_hello_message(addr, password_hello("idle", PASSWORD)).await;
-    check_info(&receive_text(&mut idle).await, true, false);
-    let idle_id = sessions(&mut idle).await[0]["sessionId"].clone();
-    drop(idle);
-    bounded(async {
-        loop {
-            if sessions(&mut local)
-                .await
-                .iter()
-                .any(|s| s["sessionId"] == idle_id && s["socketCount"] == 0)
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await;
+    let idle_id = retain_idle_session(addr, &mut local).await;
 
     let mut config = persisted(&home);
     config["daemon"]["auth"]["password"] = json!(bcrypt_hash("replacement", 4).unwrap());
@@ -568,9 +573,16 @@ async fn change_validates_current_password_and_evicts_password_session() {
     let (mut bearer, _) = bounded(connect_async(request)).await.unwrap();
     send_json(&mut bearer, valid_hello()).await;
     check_info(&receive_text(&mut bearer).await, true, false);
+    let idle_id = retain_idle_session(addr, &mut owner).await;
     assert_eq!(
         set_password(&mut owner, Some("new"), Some(PASSWORD)).await,
-        json!({"requestId":"change","passwordConfigured":true,"disconnectedSessionCount":2})
+        json!({"requestId":"change","passwordConfigured":true,"disconnectedSessionCount":3})
+    );
+    assert!(
+        sessions(&mut owner)
+            .await
+            .iter()
+            .all(|s| s["sessionId"] != idle_id)
     );
     assert_alive(&mut owner).await;
     assert_alive(&mut sibling).await;

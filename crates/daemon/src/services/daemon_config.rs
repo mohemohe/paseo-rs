@@ -293,16 +293,16 @@ impl DaemonConfigStore {
         match result {
             Ok((mut state, response, changed, toggle, _gate, password_update)) => {
                 // Retain mutation order through response and notification delivery.
+                if let Some(hash) = password_update {
+                    self.password.install(hash, None);
+                    self.broadcast_server_info().await;
+                }
                 if let Some(plugin) = plugin.filter(|_| toggle) {
                     if let Err(error) = plugin.reconcile_plugins(&state.view).await {
                         ctx.send_handler_error(id, kind, &error).await;
                         return;
                     }
                     state.plugins_enabled = !state.plugins_enabled;
-                }
-                if let Some(hash) = password_update {
-                    self.password.install(hash, None);
-                    self.broadcast_server_info().await;
                 }
                 ctx.send_session(response).await;
                 if changed || toggle {
