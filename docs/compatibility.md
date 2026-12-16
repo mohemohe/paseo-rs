@@ -242,6 +242,8 @@ With `workspace.read`, owned subscribers receive `agent_attention_required` for 
 
 ### Timeline subscriptions and history
 
+The Rune desktop uses the existing timeline subscription set for all agent tabs visible in the selected workspace. Each gets initial history and live updates. Focusing a pane enables its composer, history paging and agent controls. Split direction, proportions, tab order and focus are local to the desktop. Its `desktop-layout.json` version 2 reader accepts version 1 tab lists as single panes.
+
 - With `timelineFreshnessCheck`, the client can send per-agent `cursors` in `agent.timeline.set_subscription.request`. The response reports `current` or `behind` in `timelines` and includes snapshots of current agents in `agents`.
 - With `wholeTurnTimeline`, the client can request `wholeTurns: true` for tail and `before` pages. Like upstream, the daemon accepts `projection: "canonical"` and returns projected rows. Fetch preserves stored JSON objects the Rust item type cannot decode, including their sequence metadata, subject to client capability filters.
 - `agent.timeline.append.request` requires `workspace.write` and a daemon-bound plugin socket. The hello must match the bound `plugin:<id>` identity. Ordinary WebSockets cannot claim this namespace. Clients advertising `plugin_timeline_items` receive live and stored items. Reusing an item id replaces that plugin’s projected row. See `crates/daemon/tests/it/agent_timeline_append.rs`.

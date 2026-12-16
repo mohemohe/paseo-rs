@@ -3455,7 +3455,7 @@ fn send_message(
                 },
             );
             if behavior != SendBehavior::Queue {
-                tx.scroll_to_bottom("timeline-scroll");
+                tx.scroll_to_bottom(state.timeline_scroll_key());
             }
         } else {
             state.visible_error = Some(VisibleError {
@@ -3484,7 +3484,7 @@ fn send_message(
     state.set_agent_status(&workspace_id, &agent_id, AgentStatus::Streaming);
     state.append_streaming_mock_reply(State::MOCK_PROMPT_REPLY);
     state.clear_composer_draft(&key);
-    tx.scroll_to_bottom("timeline-scroll");
+    tx.scroll_to_bottom(state.timeline_scroll_key());
 }
 
 fn create_agent(
@@ -3729,7 +3729,7 @@ fn create_mock_agent(
     );
     state.set_agent_status(&request.workspace_id, &agent_id, AgentStatus::Streaming);
     state.append_streaming_mock_reply(State::MOCK_PROMPT_REPLY);
-    tx.scroll_to_bottom("timeline-scroll");
+    tx.scroll_to_bottom(state.timeline_scroll_key());
 }
 
 /// Replace a draft in place. Follow it to its agent only if the user is still on that tab.

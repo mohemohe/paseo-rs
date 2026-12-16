@@ -159,12 +159,80 @@ fn tab_shortcuts_and_close_consumption() {
     });
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn pane_shortcuts_route_split_focus_move_and_close() {
+    let arrow = |key, alt| KeyEvent {
+        key,
+        mods: Mods {
+            cmd: true,
+            shift: true,
+            alt,
+            ..Default::default()
+        },
+    };
+    let mut down = cmd('|');
+    down.mods.shift = true;
+    for (split, previous, next) in [
+        (cmd('\\'), Key::Left, Key::Right),
+        (down, Key::Up, Key::Down),
+    ] {
+        let mut rt = runtime(State::default());
+        let focused = |state: &State| state.selected_workspace_layout().unwrap().focused_pane_id;
+        let source = focused(&rt.state);
+        rt.click(crate::view::COMPOSER_INPUT_KEY);
+        press(&mut rt, split.clone());
+        let dest = focused(&rt.state);
+        assert_ne!(source, dest);
+        rt.repeat_key(split.clone());
+        rt.frame(0.);
+        assert_eq!(focused(&rt.state), dest);
+
+        // Only focus changes yield to the editor's text selection keys.
+        rt.click(crate::view::COMPOSER_INPUT_KEY);
+        rt.update(|_, tx| assert!(tx.text_focused()));
+        press(&mut rt, arrow(previous.clone(), false));
+        assert_eq!(focused(&rt.state), dest);
+        rt.update(|_, tx| tx.blur());
+        rt.frame(0.);
+        press(&mut rt, arrow(previous.clone(), false));
+        assert_eq!(focused(&rt.state), source);
+        press(&mut rt, arrow(next.clone(), false));
+        assert_eq!(focused(&rt.state), dest);
+        press(&mut rt, arrow(previous.clone(), false));
+        rt.click(crate::view::COMPOSER_INPUT_KEY);
+        press(&mut rt, arrow(next.clone(), true));
+        assert_eq!(focused(&rt.state), dest);
+        assert_eq!(rt.state.selected_agent, "agent-claude");
+        assert_eq!(rt.state.selected_workspace_tabs().len(), 1);
+
+        rt.update(|s, tx| {
+            sidebar_actions::toggle_command_center(s);
+            for event in [
+                split,
+                arrow(previous.clone(), false),
+                arrow(previous, true),
+                cmd('W'),
+            ] {
+                assert!(!crate::shortcuts::on_key(s, &event, tx));
+            }
+            sidebar_actions::toggle_command_center(s);
+        });
+        rt.repeat_key(cmd('W'));
+        rt.frame(0.);
+        assert_eq!(focused(&rt.state), dest);
+        press(&mut rt, cmd('W'));
+        assert_eq!(focused(&rt.state), source);
+        assert_eq!(rt.state.selected_workspace_tabs().len(), 2);
+    }
+}
+
 #[test]
 fn exact_modifiers_and_command_center_guard() {
     let mut rt = runtime(State::default());
     rt.click(crate::view::COMPOSER_INPUT_KEY);
     rt.update(|s, tx| {
-        for e in [alt('w'), alt('P'), cmd('W'), cmd('O'), cmd('T')] {
+        for e in [alt('w'), alt('P'), alt('W'), cmd('O'), cmd('T')] {
             assert!(!crate::on_key(s, &e, tx));
         }
         sidebar_actions::toggle_command_center(s);

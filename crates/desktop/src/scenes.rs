@@ -27,6 +27,14 @@ pub(crate) fn default_scene(state: &mut State) {
     *state = State::default();
 }
 
+pub(crate) fn split_panes_scene(state: &mut State) {
+    use crate::state::PaneDirection;
+    default_scene(state);
+    state.split_pane(PaneDirection::Right);
+    open_plugin_panel_tab(state, MOCK_COUNTER_PLUGIN_ID, MOCK_COUNTER_PANEL_ID);
+    state.focus_adjacent_pane(PaneDirection::Left);
+}
+
 pub(crate) fn session_streaming_scene(state: &mut State) {
     default_scene(state);
     let workspace_id = state.selected_workspace.clone();
@@ -1051,6 +1059,7 @@ pub(crate) fn explorer_files(s: &mut State) {
 
 pub(crate) static SCENES: SceneTable = &[
     ("default", default_scene),
+    ("split-panes", split_panes_scene),
     ("explorer-files", explorer_files),
     ("explorer-rename", |s| {
         explorer_files(s);

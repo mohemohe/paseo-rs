@@ -33,6 +33,15 @@ pub(crate) use composer::COMPOSER_INPUT_KEY;
 use crate::state::{Page, State, VisibleError, dismiss_error};
 use crate::theme::{self, Theme, metrics, type_scale};
 
+/// Keep the original keys in an unsplit workspace. Rune resolves layout reads and
+/// popup anchors by key across the window, including elements outside the pane.
+pub(crate) fn pane_key(id: Option<u64>, key: &str) -> String {
+    match id {
+        Some(id) => format!("pane-{id}-{key}"),
+        None => key.to_owned(),
+    }
+}
+
 fn content_width(element: El) -> El {
     let element = element.w_full();
     match metrics::content_max_width() {

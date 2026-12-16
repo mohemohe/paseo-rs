@@ -202,6 +202,7 @@ fn result_row(result: &CommandResult, active: bool, t: &Theme) -> El {
                 ActionKind::File(_) => &icons::FILE,
                 ActionKind::Workspace(kind) => match kind {
                     WorkspaceAction::NewAgent => &icons::PLUS,
+                    WorkspaceAction::Pane(_) => &icons::SPLIT,
                     WorkspaceAction::Pin(true) => &icons::PIN,
                     WorkspaceAction::Pin(false) => &icons::PIN_OFF,
                     WorkspaceAction::Rename => &icons::PENCIL,

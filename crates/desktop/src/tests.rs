@@ -1014,6 +1014,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
         names,
         [
             "default",
+            "split-panes",
             "explorer-files",
             "explorer-rename",
             "session-streaming",
@@ -1103,6 +1104,14 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             rt.find("navigation-pane").is_some(),
             "{name} renders navigation"
         );
+        if name == "split-panes" {
+            assert!(rt.find("pane-0-workspace-tabs").is_some());
+            assert!(rt.find("pane-1-workspace-tabs").is_some());
+            assert!(rt.find("pane-0-timeline-scroll").is_some());
+            assert!(rt.find("plugin-counter-panel").is_some());
+            assert!(rt.find("composer-box").is_some());
+            continue;
+        }
         if name.starts_with("schedules-") {
             assert!(rt.find("schedules-pane").is_some());
             continue;
@@ -1420,6 +1429,131 @@ fn workspace_menu_toggles_and_copies_the_workspace_path() {
         Some("/workspaces/awayuki-desktop")
     );
     assert!(rt.state.outgoing_actions.is_empty());
+}
+
+#[test]
+fn split_panes_focus_before_click_and_keep_menus_local() {
+    let mut s = State::default();
+    scenes::split_panes_scene(&mut s);
+    let mut rt = runtime(s);
+    rt.frame(0.);
+    let ([left, top, width, height], _) = rt.presented("pane-1").unwrap();
+    let (x, y) = (left + width / 2., top + height * 0.8);
+    rt.pointer_down(x, y);
+    rt.frame(0.016);
+    assert_eq!(
+        rt.state
+            .selected_workspace_layout()
+            .unwrap()
+            .focused_pane_id,
+        1
+    );
+    assert!(rt.find("composer-box").is_none());
+    assert!(rt.find("pane-0-timeline-scroll").is_some());
+    rt.pointer_up(x, y);
+    rt.click("pane-0-new-tab-button");
+    assert!(rt.find("pane-1-new-tab-browser").is_none());
+    rt.click("pane-0-new-tab-browser");
+    assert!(rt.find("pane-0-browser-tab").is_some());
+    assert!(rt.find("plugin-counter-panel").is_some());
+    rt.click("pane-0-tab-agent-claude");
+    assert!(rt.find("composer-box").is_some());
+}
+
+#[test]
+fn split_panes_drag_targets_only_the_pressed_rail() {
+    let mut state = State::default();
+    scenes::split_panes_scene(&mut state);
+    let before = state.selected_workspace_tabs().to_vec();
+    assert!(state.focus_pane(1));
+    let other = state.selected_workspace_tabs().to_vec();
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    let ([x, y, w, h], _) = rt.presented("pane-0-tab-agent-review").unwrap();
+    let ([left, _, width, _], _) = rt.presented("pane-0-tab-agent-claude").unwrap();
+    let end = left + width / 2.;
+    let y = y + h / 2.;
+    rt.pointer_down(x + w / 2., y);
+    rt.frame(0.016);
+    rt.pointer_move(end, y);
+    rt.frame(0.016);
+    assert!(rt.find("pane-0-tab-drop-indicator").is_some());
+    assert!(rt.find("pane-1-tab-drop-indicator").is_none());
+    rt.pointer_up(end, y);
+    rt.frame(0.016);
+    let layout = rt.state.selected_workspace_layout().unwrap();
+    assert_eq!(
+        layout.focused().slots,
+        [before[1].clone(), before[0].clone()]
+    );
+    assert_eq!(layout.panes().nth(1).unwrap().0.slots, other);
+}
+
+#[test]
+fn split_panes_context_splits_empty_and_closes_without_archiving() {
+    let mut rt = tab_menu_runtime(State::default(), "tab-agent-review");
+    assert!(rt.find("tab-menu-close-pane").is_none());
+    rt.click("tab-menu-split-pane-right");
+    let layout = rt.state.selected_workspace_layout().unwrap();
+    assert_eq!(layout.focused().slots.len(), 1);
+    assert!(matches!(
+        rt.state.active_tab,
+        ActiveTab::Other(crate::state::WorkspaceTab::NewAgent { .. })
+    ));
+    let mut rt = tab_menu_runtime(rt.state, "pane-0-tab-agent-review");
+    assert_eq!(
+        rt.state
+            .selected_workspace_layout()
+            .unwrap()
+            .focused_pane_id,
+        0
+    );
+    rt.click("pane-0-tab-menu-close-pane");
+    assert_eq!(
+        rt.state
+            .selected_workspace_layout()
+            .unwrap()
+            .panes()
+            .count(),
+        1
+    );
+    assert!(rt.find("tab-agent-claude").is_some());
+    assert!(rt.find("tab-agent-review").is_some());
+}
+
+#[test]
+fn split_panes_nested_dividers_resize_only_their_neighbours() {
+    use crate::state::PaneDirection::{Down, Right};
+    let mut state = State::default();
+    assert!(state.split_pane(Right));
+    assert!(state.split_pane(Right));
+    assert!(state.split_pane(Down));
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    let rect = |rt: &Runtime<State>, key: &str| rt.presented(key).unwrap().0;
+    let first = rect(&rt, "pane-0");
+    let second = rect(&rt, "pane-1");
+    let third = rect(&rt, "pane-3");
+    let fourth = rect(&rt, "pane-4");
+    assert!((first[2] - 2. * second[2]).abs() <= 2.);
+    assert!((third[3] - fourth[3]).abs() <= 1.);
+    for (key, dx, dy) in [
+        ("split-divider-2-0", -60., 0.),
+        ("split-divider-5-0", 0., 50.),
+    ] {
+        let [left, top, w, h] = rect(&rt, key);
+        let (x, y) = (left + w / 2., top + h / 2.);
+        rt.pointer_down(x, y);
+        rt.pointer_move(x + dx, y + dy);
+        rt.frame(0.016);
+        rt.pointer_up(x + dx, y + dy);
+        rt.frame(0.016);
+    }
+    assert!((rect(&rt, "pane-0")[2] - first[2] + 60.).abs() <= 1.);
+    assert!((rect(&rt, "pane-1")[2] - second[2] - 60.).abs() <= 1.);
+    assert!((rect(&rt, "pane-3")[2] - third[2]).abs() <= 1.);
+    assert!((rect(&rt, "pane-3")[3] - third[3] - 50.).abs() <= 1.);
+    assert!((rect(&rt, "pane-4")[3] - fourth[3] + 50.).abs() <= 1.);
 }
 
 #[test]
@@ -3543,6 +3677,7 @@ fn plugin_external_link_press_only_requests_web_urls() {
                     "local-example",
                     "links",
                     PluginPalette::new(crate::theme::theme(true)),
+                    None,
                 )
             },
             (640.0, 480.0),
@@ -3857,6 +3992,8 @@ fn tab_menu_agent_actions_and_boundaries() {
             "tab-menu-resume",
             "tab-menu-id",
             "tab-menu-rename",
+            "tab-menu-split-pane-right",
+            "tab-menu-split-pane-down",
             "tab-menu-left",
             "tab-menu-right",
             "tab-menu-others",

@@ -16,7 +16,7 @@ use paseo_plugin_ui::{
 };
 use rune::{PointerPress, TextEdit};
 
-use crate::bridge::{BridgeCommand, BridgeEvent, PluginGalleryUpdate};
+use crate::bridge::{BridgeCommand, BridgeEvent, PluginGalleryUpdate, ViewedAgents};
 pub use crate::command_center::{ArchiveMetadata, CommandCenter};
 use crate::composer::{self, AgentConfig, ComposerStore, ConfigChange};
 use crate::preferences::{AppSettings, HOST_LABELS_KEY, PreferenceStore, ThemeSetting};
@@ -1337,8 +1337,8 @@ pub struct State {
     pub(crate) sidebar_drag_width: Option<f32>,
     /// The shell dropdown menu that is open, if any.
     pub open_menu: Option<ShellMenu>,
-    /// Workspace, source and current drop target during a horizontal tab drag.
-    pub(crate) tab_drag: Option<(String, WorkspaceTabSlot, WorkspaceTabSlot)>,
+    /// Workspace, pane (when split), source and drop target during a tab drag.
+    pub(crate) tab_drag: Option<(String, Option<u64>, WorkspaceTabSlot, WorkspaceTabSlot)>,
     pub(crate) browsers: BTreeMap<String, crate::browser::BrowserState>,
     next_browser_id: u64,
     /// Split tree and focused pane for each workspace.
@@ -1426,6 +1426,7 @@ pub struct State {
     pub(crate) attention: crate::notifications::Attention,
     /// UI → bridge command channel required by the live desktop bridge.
     pub(crate) bridge_commands: Option<Sender<BridgeCommand>>,
+    split_timelines: Option<ViewedAgents>,
     pub(crate) bridge_events: Option<Receiver<BridgeEvent>>,
     pub(crate) bridge_done: Option<Receiver<()>>,
     /// The composer's attachments, draft configs, optimistic control changes and catalogue.
@@ -1788,6 +1789,7 @@ impl Default for State {
             queue_supported: false,
             queues: Default::default(),
             bridge_commands: None,
+            split_timelines: None,
             bridge_events: None,
             bridge_done: None,
             compose: ComposerStore::mock(),
@@ -1923,17 +1925,42 @@ impl State {
         if !self.live_mode {
             return;
         }
-        let agent_id = self
-            .selected_agent()
-            .map(|agent| agent.id.clone())
-            .filter(|agent_id| !agent_id.is_empty());
-        if let Some(commands) = &self.bridge_commands {
-            let _ = commands.send(match agent_id {
-                Some(agent_id) => BridgeCommand::SelectAgent { agent_id },
-                None => BridgeCommand::DeselectAgent,
-            });
-        }
+        self.sync_timeline_selection(true);
         self.refresh_tracks();
+    }
+
+    /// Split panes can also change via a background agent creation, a restored layout
+    /// or a switch to a non-agent tab. Send the whole selection atomically.
+    fn sync_timeline_selection(&mut self, notify_single: bool) {
+        let Some(commands) = &self.bridge_commands else {
+            return;
+        };
+        if let Some(layout) = self.selected_workspace_layout()
+            && matches!(layout.root, SplitNode::Group { .. })
+        {
+            let viewed = ViewedAgents {
+                focused: layout
+                    .focused()
+                    .selected
+                    .as_ref()
+                    .and_then(WorkspaceTabSlot::listed_agent)
+                    .map(str::to_owned),
+                visible: self.visible_agent_ids().map(str::to_owned).collect(),
+            };
+            if self.split_timelines.as_ref() != Some(&viewed) {
+                let _ = commands.send(BridgeCommand::ViewAgents(viewed.clone()));
+                self.split_timelines = Some(viewed);
+            }
+        } else if self.split_timelines.take().is_some() || notify_single {
+            let _ = commands.send(
+                match self.selected_agent().filter(|agent| !agent.id.is_empty()) {
+                    Some(agent) => BridgeCommand::SelectAgent {
+                        agent_id: agent.id.clone(),
+                    },
+                    None => BridgeCommand::DeselectAgent,
+                },
+            );
+        }
     }
 
     pub(crate) fn plugin_settings_screens(&self) -> Vec<&PluginWorkspacePanelSnapshot> {
@@ -2602,22 +2629,40 @@ impl State {
             .map(|agent| &mut agent.timeline)
     }
 
-    /// Consume the last settled viewport report outside the render callback.
+    /// Every visible agent owns a distinct page. Track each one's scroll position,
+    /// but keep older-history requests exclusive to the focused agent.
     pub(crate) fn poll_timeline_viewport(&mut self) -> bool {
-        if self.page != Page::Workspace
-            || self.active_tab != ActiveTab::Agent
+        if self.page != Page::Workspace {
+            return false;
+        }
+        let mut changed = false;
+        if let Some(layout) = self.workspace_tabs.get(&self.selected_workspace)
+            && matches!(layout.root, SplitNode::Group { .. })
+        {
+            for (pane, focused) in layout.panes() {
+                if !focused
+                    && let Some(WorkspaceTabSlot::Agent(id)) = &pane.selected
+                    && let Some(page) = self.timeline_pages.get_mut(id)
+                    && let Some(view) = page.viewport.get()
+                {
+                    changed |= page.away != view.away;
+                    page.away = view.away;
+                }
+            }
+        }
+        if self.active_tab != ActiveTab::Agent
             || self.child_timeline().is_some()
             || self.compose.pending_selection.is_some()
         {
-            return false;
+            return changed;
         }
         let Some(page) = self.timeline_pages.get_mut(&self.selected_agent) else {
-            return false;
+            return changed;
         };
         let Some(view) = page.viewport.get() else {
-            return false;
+            return changed;
         };
-        let changed = page.away != view.away;
+        changed |= page.away != view.away;
         page.away = view.away;
         if view.near_top
             && page.jump.is_none()
@@ -3339,6 +3384,9 @@ impl State {
 
     pub(crate) fn sync_composer_owner(&mut self) {
         self.remember_workspace_tab();
+        if self.live_mode {
+            self.sync_timeline_selection(false);
+        }
         let selected = self.selected_composer_key();
         if self.composer_owner.as_ref() == selected.as_ref() {
             return;
@@ -4795,6 +4843,65 @@ pub(crate) fn sample_permission(state: &State) -> PendingPermission {
         summary: "Run cargo test -p paseo-desktop".to_owned(),
         detail: "The mock agent requests permission to run the desktop crate's test suite. Approving or denying only records UI intent.".to_owned(),
     }
+}
+
+#[test]
+fn split_timeline_selection_tracks_visible_tabs_and_focus() {
+    let mut state = State::default();
+    let (commands, received) = std::sync::mpsc::channel();
+    state.bridge_commands = Some(commands);
+    state.live_mode = true;
+    let selection = || {
+        received
+            .try_iter()
+            .find_map(|command| match command {
+                BridgeCommand::ViewAgents(viewed) => Some(viewed),
+                _ => None,
+            })
+            .expect("split timeline selection")
+    };
+    let a = state.selected_agent.clone();
+    assert!(state.split_pane(PaneDirection::Right));
+    assert_eq!(
+        selection(),
+        ViewedAgents {
+            focused: None,
+            visible: BTreeSet::from([a.clone()])
+        }
+    );
+    assert!(state.focus_adjacent_pane(PaneDirection::Left));
+    assert_eq!(selection().focused, Some(a.clone()));
+    assert!(state.move_active_tab_to_adjacent_pane(PaneDirection::Right));
+    let both = BTreeSet::from([a.clone(), "agent-review".to_owned()]);
+    assert_eq!(
+        selection(),
+        ViewedAgents {
+            focused: Some(a.clone()),
+            visible: both.clone()
+        }
+    );
+    assert!(state.focus_adjacent_pane(PaneDirection::Left));
+    assert_eq!(
+        selection(),
+        ViewedAgents {
+            focused: Some("agent-review".into()),
+            visible: both
+        }
+    );
+    open_new_agent_tab(&mut state);
+    assert_eq!(
+        selection(),
+        ViewedAgents {
+            focused: None,
+            visible: BTreeSet::from([a.clone()])
+        }
+    );
+    assert!(state.close_pane());
+    assert!(
+        received
+            .try_iter()
+            .any(|cmd| matches!(cmd, BridgeCommand::SelectAgent { agent_id } if agent_id == a))
+    );
 }
 
 #[cfg(test)]

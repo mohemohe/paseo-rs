@@ -177,6 +177,13 @@ impl State {
         self.next_timeline_request
     }
 
+    pub(crate) fn timeline_scroll_key(&self) -> String {
+        let pane_id = self.selected_workspace_layout().and_then(|layout| {
+            matches!(layout.root, super::SplitNode::Group { .. }).then_some(layout.focused_pane_id)
+        });
+        crate::view::pane_key(pane_id, "timeline-scroll")
+    }
+
     pub(crate) fn timeline_active(&self) -> bool {
         self.page == Page::Workspace
             && self.active_tab == ActiveTab::Agent
@@ -462,11 +469,12 @@ impl State {
             }
         }
         let key = format!("timeline-entry-{id}");
-        tx.release_stick_bottom("timeline-scroll");
+        let scroll = self.timeline_scroll_key();
+        tx.release_stick_bottom(&scroll);
         if find {
-            tx.scroll_center_highlight_in("timeline-scroll", key, "timeline-find-active");
+            tx.scroll_center_highlight_in(scroll, key, "timeline-find-active");
         } else {
-            tx.scroll_center_in("timeline-scroll", key);
+            tx.scroll_center_in(scroll, key);
         }
     }
 }

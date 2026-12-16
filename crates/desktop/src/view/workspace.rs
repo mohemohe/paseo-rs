@@ -1,4 +1,4 @@
-//! The main pane: the workspace header, the tab rail and the active tab's content (upstream
+//! Workspace header, split groups, tab rails and selected content (upstream
 //! `screens/workspace/workspace-screen.tsx` and `workspace-desktop-tabs-row.tsx`).
 
 use std::collections::HashMap;
@@ -9,15 +9,15 @@ use rune::{Color, El, Icon, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{Kit, Menu, MenuEntry, MenuItem, Placement, TextInput};
 
 use super::sidebar::{connection_status, sidebar_toggle};
-use super::{Chrome, error_banner, header_actions, icon_button, session};
+use super::{Chrome, error_banner, header_actions, icon_button, pane_key, session};
 use crate::composer::{NewWorkspaceForm, WorkspaceIsolation, choose_workspace_isolation};
 use crate::icons;
 use crate::import_session::{self, ImportSessionSource};
 use crate::plugin_view::{PluginPalette, plugin_panel_tab};
 use crate::state::{
-    ActiveTab, AgentSession, AgentStatus, ComposerDraftKey, ShellMenu, State, Workspace,
-    WorkspaceTab, WorkspaceTabSlot, open_new_agent_tab, open_plugin_panel_tab, select_agent,
-    select_workspace_tab, set_open_menu,
+    ActiveTab, AgentSession, AgentStatus, ComposerDraftKey, Pane, ShellMenu, SplitDirection,
+    SplitNode, State, Workspace, WorkspaceTab, WorkspaceTabSlot, open_new_agent_tab,
+    open_plugin_panel_tab, select_agent, select_workspace_tab, set_open_menu,
 };
 use crate::theme::{Theme, metrics, type_scale};
 
@@ -35,11 +35,15 @@ pub(super) fn main_pane(
         .min_w(0.0)
         .h_full()
         .fill(t.surface0);
-    let show_tabs = state.selected_workspace().is_some()
-        && !matches!(
-            state.active_tab,
-            ActiveTab::Other(WorkspaceTab::NewWorkspace { .. })
-        );
+    let split = state
+        .selected_workspace_layout()
+        .filter(|l| matches!(l.root, SplitNode::Group { .. }));
+    let show_tabs = split.is_some()
+        || state.selected_workspace().is_some()
+            && !matches!(
+                state.active_tab,
+                ActiveTab::Other(WorkspaceTab::NewWorkspace { .. })
+            );
     if !state.focus_mode() {
         pane.push_child(header(state, t, kit, chrome, layer));
     } else if !show_tabs {
@@ -50,54 +54,32 @@ pub(super) fn main_pane(
             pane.push_child(error_banner(error, t));
         }
         return pane.child(empty_state(
+            None,
             "empty-session",
             "ワークスペースが選択されていません",
             t,
         ));
     };
-    if show_tabs {
-        pane.push_child(tab_rail(state, workspace, t, kit, chrome, layer));
+    let view = WorkspaceView {
+        state,
+        t,
+        kit,
+        chrome,
+        workspace,
+    };
+    let content = if let Some(layout) = split {
+        view.node(&layout.root, layout.focused_pane_id, layer)
     } else {
-        // The new-workspace form hides the tab rail but can still discard a draft.
-        crate::tab_menu::dialogs(state, t, kit, layer);
-    }
-    if let Some(error) = &state.visible_error {
-        pane.push_child(error_banner(error, t));
-    }
-    let content = match &state.active_tab {
-        ActiveTab::Agent if state.compose.pending_selection.is_some() => {
-            empty_state("pending-agent", CREATING_AGENT, t)
+        // Preserve the original hierarchy, including the full-width rail above the explorer.
+        if show_tabs {
+            pane.push_child(view.tab_rail(None, true, layer));
+        } else {
+            crate::tab_menu::dialogs(state, t, kit, layer);
         }
-        ActiveTab::Agent => match state.selected_agent() {
-            Some(agent) => session::session_content(state, agent, t, chrome, layer),
-            None => draft_pane(
-                state,
-                "empty-session",
-                "このワークスペースにはエージェントがありません",
-                t,
-                chrome,
-                layer,
-            ),
-        },
-        ActiveTab::Other(WorkspaceTab::NewWorkspace { .. }) => {
-            draft_pane(state, "new-workspace-form", NEW_WORKSPACE, t, chrome, layer)
+        if let Some(error) = &state.visible_error {
+            pane.push_child(error_banner(error, t));
         }
-        ActiveTab::Other(WorkspaceTab::NewAgent { .. }) => draft_pane(
-            state,
-            "new-agent-title",
-            "新しいエージェント",
-            t,
-            chrome,
-            layer,
-        ),
-        ActiveTab::Other(WorkspaceTab::Setup) => super::setup::panel(state, t),
-        ActiveTab::Other(WorkspaceTab::Browser { browser_id }) => {
-            browser_tab(state, browser_id, t, kit)
-        }
-        ActiveTab::Other(WorkspaceTab::PluginPanel {
-            plugin_id,
-            panel_id,
-        }) => plugin_panel_tab(state, plugin_id, panel_id, PluginPalette::new(t)),
+        view.content(None, true, layer)
     };
     if show_tabs && state.explorer_open {
         return pane.child(
@@ -112,9 +94,205 @@ pub(super) fn main_pane(
     pane.child(content)
 }
 
-fn browser_tab(state: &State, browser_id: &str, t: &Theme, kit: &Kit) -> El {
+struct WorkspaceView<'a> {
+    state: &'a State,
+    t: &'a Theme,
+    kit: &'a Kit,
+    chrome: Chrome,
+    workspace: &'a Workspace,
+}
+
+impl WorkspaceView<'_> {
+    fn node(&self, node: &SplitNode, focus: u64, layer: &mut Vec<El>) -> El {
+        match node {
+            SplitNode::Pane(pane) => {
+                let id = pane.id;
+                let focused = id == focus;
+                let mut leaf = col()
+                    .key(format!("pane-{id}"))
+                    .min_w(0.)
+                    .min_h(0.)
+                    .clip_rounded(0.);
+                if !focused {
+                    // Rune's passive observer runs before child controls, including right-clicks.
+                    leaf = leaf.on_any_press(move |s: &mut State, _, p, _| {
+                        if (0.0..p.w).contains(&p.x) && (0.0..p.h).contains(&p.y) {
+                            s.focus_pane(id);
+                        }
+                    });
+                }
+                leaf.push_child(self.tab_rail(Some(pane), focused, layer));
+                if focused && let Some(error) = &self.state.visible_error {
+                    leaf.push_child(error_banner(error, self.t));
+                }
+                leaf.child(self.content(Some(pane), focused, layer))
+            }
+            SplitNode::Group {
+                id,
+                direction,
+                children,
+                sizes,
+            } => {
+                let horizontal = *direction == SplitDirection::Horizontal;
+                let key = format!("split-group-{id}");
+                let extent = rune::memo::layout(&key).map_or(0., |rect| {
+                    (if horizontal { rect[2] } else { rect[3] })
+                        - DIVIDER * (sizes.len() - 1) as f32
+                });
+                let mut group = if horizontal { row() } else { col() }
+                    .key(key)
+                    .w_full()
+                    .h_full()
+                    .min_w(0.)
+                    .min_h(0.)
+                    .grow(1.)
+                    .items_stretch();
+                for (i, (child, size)) in children.iter().zip(sizes).enumerate() {
+                    if i > 0 {
+                        group.push_child(divider(*id, i - 1, horizontal, sizes, extent, self.t));
+                    }
+                    group.push_child(self.node(child, focus, layer).grow(*size as f32));
+                }
+                group
+            }
+        }
+    }
+
+    fn content(&self, pane: Option<&Pane>, focused: bool, layer: &mut Vec<El>) -> El {
+        let Self {
+            state,
+            t,
+            kit,
+            chrome,
+            workspace,
+        } = *self;
+        let id = pane.map(|p| p.id);
+        let selected = pane.and_then(|p| p.selected.as_ref());
+        let other = if focused {
+            match &state.active_tab {
+                ActiveTab::Agent if state.compose.pending_selection.is_some() => {
+                    return empty_state(id, "pending-agent", CREATING_AGENT, t);
+                }
+                ActiveTab::Agent => {
+                    return match state.selected_agent() {
+                        Some(agent) => {
+                            session::session_content(state, agent, t, chrome, layer, true, id)
+                        }
+                        None => draft_pane(
+                            state,
+                            id,
+                            "empty-session",
+                            "このワークスペースにはエージェントがありません",
+                            t,
+                            chrome,
+                            layer,
+                        ),
+                    };
+                }
+                ActiveTab::Other(tab) => tab,
+            }
+        } else {
+            match selected {
+                Some(WorkspaceTabSlot::Agent(agent_id)) => {
+                    if let Some(agent) = workspace.agents.iter().find(|a| a.id == *agent_id) {
+                        return session::session_content(state, agent, t, chrome, layer, false, id);
+                    }
+                    return empty_state(id, "pending-agent", CREATING_AGENT, t);
+                }
+                Some(WorkspaceTabSlot::PendingAgent(_)) => {
+                    return empty_state(id, "pending-agent", CREATING_AGENT, t);
+                }
+                Some(WorkspaceTabSlot::Other(tab)) => tab,
+                None => return empty_state(id, "empty-session", NEW_AGENT, t),
+            }
+        };
+        match other {
+            WorkspaceTab::NewWorkspace { .. } if focused => draft_pane(
+                state,
+                id,
+                "new-workspace-form",
+                NEW_WORKSPACE,
+                t,
+                chrome,
+                layer,
+            ),
+            WorkspaceTab::NewAgent { .. } if focused => {
+                draft_pane(state, id, "new-agent-title", NEW_AGENT, t, chrome, layer)
+            }
+            WorkspaceTab::NewWorkspace { .. } => empty_state(id, "draft", NEW_WORKSPACE, t),
+            WorkspaceTab::NewAgent { .. } => empty_state(id, "draft", NEW_AGENT, t),
+            WorkspaceTab::Setup => {
+                super::setup::panel(state, t).key(pane_key(id, "workspace-setup-panel"))
+            }
+            WorkspaceTab::Browser { browser_id } => browser_tab(state, browser_id, t, kit, id),
+            WorkspaceTab::PluginPanel {
+                plugin_id,
+                panel_id,
+            } => plugin_panel_tab(state, plugin_id, panel_id, PluginPalette::new(t), id),
+        }
+    }
+}
+
+const DIVIDER: f32 = 5.0;
+
+fn divider(
+    group: u64,
+    index: usize,
+    horizontal: bool,
+    sizes: &[f64],
+    extent: f32,
+    t: &Theme,
+) -> El {
+    let (handle, line) = if horizontal {
+        (
+            el().w(DIVIDER).h_full().cursor(rune::Cursor::ResizeEw),
+            el().w(1.).h_full(),
+        )
+    } else {
+        (
+            el().h(DIVIDER).w_full().cursor(rune::Cursor::ResizeNs),
+            el().h(1.).w_full(),
+        )
+    };
+    let sizes = sizes.to_vec();
+    handle
+        .key(format!("split-divider-{group}-{index}"))
+        .role("separator")
+        .label("ペインのサイズを変更")
+        .hit()
+        .center()
+        .hover_fill(t.interaction_highlight)
+        .child(line.fill(t.border))
+        .claims_drag_axis(horizontal)
+        .on_drag(move |s: &mut State, drag, _| {
+            if drag.phase == rune::Phase::Down {
+                drag.data = sizes[index] as f32;
+                return;
+            }
+            if extent <= 0. {
+                return;
+            }
+            let delta = if drag.cancelled() {
+                0.
+            } else if horizontal {
+                drag.dx
+            } else {
+                drag.dy
+            };
+            let pair = sizes[index] + sizes[index + 1];
+            let min = 0.05_f64.min(0.5 / sizes.len() as f64).min(pair / 2.);
+            let left = f64::from(drag.data + delta / extent).clamp(min, pair - min);
+            let mut next = sizes.clone();
+            next[index] = left;
+            next[index + 1] = pair - left;
+            s.resize_split(group, &next);
+        })
+}
+
+fn browser_tab(state: &State, browser_id: &str, t: &Theme, kit: &Kit, id: Option<u64>) -> El {
     let Some(browser) = state.browsers.get(browser_id) else {
         return empty_state(
+            id,
             "browser-unavailable",
             "ブラウザタブを復元できませんでした",
             t,
@@ -134,13 +312,13 @@ fn browser_tab(state: &State, browser_id: &str, t: &Theme, kit: &Kit) -> El {
             tx.blur();
         })
         .build(kit)
-        .key(format!("browser-address-{browser_id}"))
+        .key(pane_key(id, &format!("browser-address-{browser_id}")))
         .grow(1.0)
         .shrink()
         .min_w(0.0);
     let open = "システムブラウザで開く";
     let mut pane = col()
-        .key("browser-tab")
+        .key(pane_key(id, "browser-tab"))
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -154,7 +332,7 @@ fn browser_tab(state: &State, browser_id: &str, t: &Theme, kit: &Kit) -> El {
                 .gap(8.0)
                 .child(input)
                 .child(super::action_button(
-                    "browser-open",
+                    pane_key(id, "browser-open"),
                     open,
                     open,
                     !browser.url.is_empty(),
@@ -166,7 +344,7 @@ fn browser_tab(state: &State, browser_id: &str, t: &Theme, kit: &Kit) -> El {
     if let Some(error) = &browser.error {
         pane.push_child(
             text(error.clone())
-                .key("browser-address-error")
+                .key(pane_key(id, "browser-address-error"))
                 .role("alert")
                 .font(type_scale::sm())
                 .color(t.destructive),
@@ -188,16 +366,16 @@ fn browser_tab(state: &State, browser_id: &str, t: &Theme, kit: &Kit) -> El {
     )
 }
 
-fn empty_state(key: &str, message: &str, t: &Theme) -> El {
+fn empty_state(id: Option<u64>, key: &str, message: &str, t: &Theme) -> El {
     col()
-        .key("session-pane")
+        .key(pane_key(id, "session-pane"))
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .center()
         .child(
             text(message.to_owned())
-                .key(key)
+                .key(pane_key(id, key))
                 .font(type_scale::base())
                 .color(t.foreground_muted),
         )
@@ -209,6 +387,7 @@ fn empty_state(key: &str, message: &str, t: &Theme) -> El {
 /// timeline); otherwise it is empty, as upstream's, and only named for assistive technology.
 fn draft_pane(
     state: &State,
+    id: Option<u64>,
     key: &str,
     title: &str,
     t: &Theme,
@@ -220,7 +399,7 @@ fn draft_pane(
         .as_ref()
         .and_then(|key| state.compose.drafts.get(key)?.fork.as_deref());
     let mut conversation = col()
-        .key(key.to_owned())
+        .key(pane_key(id, key))
         .label(title.to_owned())
         .w_full()
         .grow(1.0)
@@ -287,7 +466,7 @@ fn draft_pane(
         conversation.push_child(super::content_width(row()).px(12.0).pt(8.0).child(pill));
     }
     let mut pane = col()
-        .key("session-pane")
+        .key(pane_key(id, "session-pane"))
         .role("region")
         .label(title.to_owned())
         .w_full()
@@ -963,102 +1142,126 @@ fn exit_focus(t: &Theme) -> El {
         .on_press(State::toggle_focus_mode)
 }
 
-/// Agents, drafts and panels share the same scrolling strip. The "+" menu stays in view.
-fn tab_rail(
-    state: &State,
-    workspace: &Workspace,
-    t: &Theme,
-    kit: &Kit,
-    chrome: Chrome,
-    layer: &mut Vec<El>,
-) -> El {
-    let mut tabs = row()
-        .key("workspace-tab-strip")
-        .h_full()
-        .gap(4.0)
-        .center_y();
-    let agents: HashMap<_, _> = workspace
-        .agents
-        .iter()
-        .map(|agent| (&agent.id, agent))
-        .collect();
-    let pending = state.compose.pending_selection.as_ref().map(|(_, id)| id);
-    for slot in state.selected_workspace_tabs() {
-        match slot {
-            WorkspaceTabSlot::Agent(id) => {
-                if let Some(agent) = agents.get(id) {
-                    let active = state.active_tab == ActiveTab::Agent
-                        && pending.is_none()
-                        && *id == state.selected_agent;
-                    tabs.push_child(agent_tab(workspace, agent, active, t));
+impl WorkspaceView<'_> {
+    /// Agents, drafts and panels share the same scrolling strip. The "+" menu stays in view.
+    fn tab_rail(&self, pane: Option<&Pane>, focused: bool, layer: &mut Vec<El>) -> El {
+        let Self {
+            state,
+            workspace,
+            t,
+            kit,
+            chrome,
+        } = *self;
+        let pane_id = pane.map(|p| p.id);
+        let slots = pane.map_or_else(|| state.selected_workspace_tabs(), |p| p.slots.as_slice());
+        let selected = pane.and_then(|p| p.selected.as_ref());
+        let mut tabs = row()
+            .key(pane_key(pane_id, "workspace-tab-strip"))
+            .h_full()
+            .gap(4.0)
+            .center_y();
+        let agents: HashMap<_, _> = workspace
+            .agents
+            .iter()
+            .map(|agent| (&agent.id, agent))
+            .collect();
+        let pending = state.compose.pending_selection.as_ref().map(|(_, id)| id);
+        for slot in slots {
+            let selected_here = selected == Some(slot);
+            match slot {
+                WorkspaceTabSlot::Agent(id) => {
+                    if let Some(agent) = agents.get(id) {
+                        let active = if focused {
+                            state.active_tab == ActiveTab::Agent
+                                && pending.is_none()
+                                && *id == state.selected_agent
+                        } else {
+                            selected_here
+                        };
+                        tabs.push_child(agent_tab(workspace, agent, active, focused, t, pane_id));
+                    }
+                }
+                WorkspaceTabSlot::PendingAgent(id) => {
+                    tabs.push_child(
+                        tab_chip(
+                            pane_key(pane_id, &format!("tab-{id}")),
+                            CREATING_AGENT.to_owned(),
+                            ChipParts {
+                                glyph: TabGlyph::Static(&icons::SQUARE_PEN),
+                                status: AgentStatus::Streaming,
+                                close: None,
+                            },
+                            if focused {
+                                pending == Some(id)
+                            } else {
+                                selected_here
+                            },
+                            focused,
+                            t,
+                        )
+                        .focusable(false),
+                    );
+                }
+                WorkspaceTabSlot::Other(tab) => {
+                    let active = if focused {
+                        matches!(&state.active_tab, ActiveTab::Other(open) if open == tab)
+                    } else {
+                        selected_here
+                    };
+                    tabs.push_child(other_tab(state, tab, active, focused, t, pane_id));
                 }
             }
-            WorkspaceTabSlot::PendingAgent(id) => {
-                tabs.push_child(
-                    tab_chip(
-                        format!("tab-{id}"),
-                        CREATING_AGENT.to_owned(),
-                        ChipParts {
-                            glyph: TabGlyph::Static(&icons::SQUARE_PEN),
-                            status: AgentStatus::Streaming,
-                            close: None,
-                        },
-                        pending == Some(id),
-                        t,
-                    )
-                    .focusable(false),
-                );
-            }
-            WorkspaceTabSlot::Other(tab) => {
-                let active = matches!(&state.active_tab, ActiveTab::Other(open) if open == tab);
-                tabs.push_child(other_tab(state, tab, active, t));
-            }
         }
+        let tabs = reorderable_strip(state, tabs, t, slots, pane_id);
+        let tabs = crate::tab_menu::wrap(state, tabs, t, kit, layer, pane_id, focused);
+        let mut rail = row()
+            .key(pane_key(pane_id, "workspace-tabs"))
+            .role("tablist")
+            .label("Workspace tabs")
+            .w_full()
+            .h(metrics::HEADER_HEIGHT)
+            .pl(if state.focus_mode() {
+                chrome.content_start()
+            } else {
+                4.0
+            })
+            .pr(4.0)
+            .gap(4.0)
+            .center_y()
+            .fill(t.surface0)
+            .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
+            .window_drag()
+            .child(
+                row()
+                    .key(pane_key(pane_id, "workspace-tab-scroll"))
+                    .h_full()
+                    .shrink()
+                    .min_w(0.0)
+                    .center_y()
+                    .scroll_x()
+                    .scroll_edge_fade(16.0)
+                    .child(tabs),
+            )
+            .child(new_tab_menu(state, t, kit, layer, pane_id, focused))
+            .child(spacer());
+        if focused && state.focus_mode() {
+            rail.push_child(exit_focus(t));
+        }
+        rail
     }
-    let tabs = reorderable_strip(state, tabs, t);
-    let tabs = crate::tab_menu::wrap(state, tabs, t, kit, layer);
-    let mut rail = row()
-        .key("workspace-tabs")
-        .role("tablist")
-        .label("Workspace tabs")
-        .w_full()
-        .h(metrics::HEADER_HEIGHT)
-        .pl(if state.focus_mode() {
-            chrome.content_start()
-        } else {
-            4.0
-        })
-        .pr(4.0)
-        .gap(4.0)
-        .center_y()
-        .fill(t.surface0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
-        .window_drag()
-        .child(
-            row()
-                .key("workspace-tab-scroll")
-                .h_full()
-                .shrink()
-                .min_w(0.0)
-                .center_y()
-                .scroll_x()
-                .scroll_edge_fade(16.0)
-                .child(tabs),
-        )
-        .child(new_tab_menu(state, t, kit, layer))
-        .child(spacer());
-    if state.focus_mode() {
-        rail.push_child(exit_focus(t));
-    }
-    rail
 }
 
 // Layout reads and Drag coordinates are both relative to the unscrolled strip once
 // its origin is removed. Keep identities across updates, resolving indices only at drop.
-fn reorderable_strip(state: &State, mut strip: El, t: &Theme) -> El {
-    let origin = rune::memo::layout("workspace-tab-strip").map_or(0.0, |r| r[0]);
-    let slots: Vec<_> = state
-        .selected_workspace_tabs()
+fn reorderable_strip(
+    state: &State,
+    mut strip: El,
+    t: &Theme,
+    slots: &[WorkspaceTabSlot],
+    id: Option<u64>,
+) -> El {
+    let origin = rune::memo::layout(&pane_key(id, "workspace-tab-strip")).map_or(0.0, |r| r[0]);
+    let slots: Vec<_> = slots
         .iter()
         .filter_map(|slot| {
             let key = match slot {
@@ -1067,11 +1270,12 @@ fn reorderable_strip(state: &State, mut strip: El, t: &Theme) -> El {
                 }
                 WorkspaceTabSlot::Other(tab) => tab.key(),
             };
-            let [x, _, w, _] = rune::memo::layout(&key)?;
+            let [x, _, w, _] = rune::memo::layout(&pane_key(id, &key))?;
             Some((slot.clone(), x - origin, w))
         })
         .collect();
-    if let Some((ws, source, target)) = &state.tab_drag
+    if let Some((ws, pane, source, target)) = &state.tab_drag
+        && *pane == id
         && ws == &state.selected_workspace
         && source != target
         && let Some(from) = slots.iter().position(|s| &s.0 == source)
@@ -1080,7 +1284,7 @@ fn reorderable_strip(state: &State, mut strip: El, t: &Theme) -> El {
         let (_, x, w) = slots[to];
         let edge = if to > from { x + w - 2.0 } else { x };
         strip.push_child(
-            el().key("tab-drop-indicator")
+            el().key(pane_key(id, "tab-drop-indicator"))
                 .absolute(edge, 4.0)
                 .size(2.0, metrics::TAB_HEIGHT)
                 .fill(t.accent),
@@ -1099,22 +1303,24 @@ fn reorderable_strip(state: &State, mut strip: El, t: &Theme) -> El {
             match drag.phase {
                 rune::Phase::Down => {
                     s.tab_drag = slot_at(drag.start_x)
-                        .map(|(slot, _, _)| (workspace.clone(), slot.clone(), slot.clone()));
+                        .map(|(slot, _, _)| (workspace.clone(), id, slot.clone(), slot.clone()));
                 }
                 rune::Phase::Move => {
-                    if let Some((_, _, target)) = &mut s.tab_drag
+                    if let Some((_, pane, _, target)) = &mut s.tab_drag
+                        && *pane == id
                         && let Some(slot) = slot_at(drag.x)
                     {
                         *target = slot.0.clone();
                     }
                 }
                 rune::Phase::Up => {
-                    let Some((ws, source, target)) = s.tab_drag.take() else {
+                    let Some((ws, pane, source, target)) = s.tab_drag.take() else {
                         return;
                     };
                     let tabs = s.selected_workspace_tabs();
                     if !drag.cancelled()
                         && ws == s.selected_workspace
+                        && pane == id
                         && let Some(from) = tabs.iter().position(|slot| slot == &source)
                         && let Some(to) = tabs.iter().position(|slot| slot == &target)
                     {
@@ -1210,8 +1416,21 @@ struct ChipParts<'a> {
 /// A 28 pt tab chip: 14 pt glyph (with the agent's status mark), truncated title,
 /// `surfaceSelected` while active. A closable chip shows its close control only while hovered
 /// or focused, over a fade at its trailing edge, so the title keeps the chip's whole width.
-fn tab_chip(key: String, label: String, parts: ChipParts<'_>, active: bool, t: &Theme) -> El {
-    let ink = if active {
+fn tab_chip(
+    key: String,
+    label: String,
+    parts: ChipParts<'_>,
+    active: bool,
+    focused: bool,
+    t: &Theme,
+) -> El {
+    // Upstream keeps the selected tab in a background pane at its hover fill.
+    let selected = if focused {
+        t.surface_selected
+    } else {
+        t.surface_hover
+    };
+    let ink = if active && focused {
         t.foreground
     } else {
         t.foreground_muted
@@ -1220,11 +1439,7 @@ fn tab_chip(key: String, label: String, parts: ChipParts<'_>, active: bool, t: &
         Some(status) => format!("{label}, {status}"),
         None => label.clone(),
     };
-    let rest = if active {
-        t.surface_selected
-    } else {
-        t.surface0
-    };
+    let rest = if active { selected } else { t.surface0 };
     let mut glyph = el()
         .size(metrics::ICON_SM, metrics::ICON_SM)
         .center()
@@ -1253,16 +1468,8 @@ fn tab_chip(key: String, label: String, parts: ChipParts<'_>, active: bool, t: &
         .gap(4.0)
         .center_y()
         .radius(6.0)
-        .fill(if active {
-            t.surface_selected
-        } else {
-            Color::TRANSPARENT
-        })
-        .hover_fill(if active {
-            t.surface_selected
-        } else {
-            t.surface_hover
-        })
+        .fill(if active { selected } else { Color::TRANSPARENT })
+        .hover_fill(if active { selected } else { t.surface_hover })
         .child(glyph)
         .child(
             text(label)
@@ -1273,11 +1480,7 @@ fn tab_chip(key: String, label: String, parts: ChipParts<'_>, active: bool, t: &
         );
     if let Some((tab, close_label)) = parts.close {
         // The chip's fill under the pointer: what the fade blends the title into.
-        let backdrop = if active {
-            t.surface_selected
-        } else {
-            t.surface_hover
-        };
+        let backdrop = if active { selected } else { t.surface_hover };
         let target = tab.clone();
         chip = chip
             .on_secondary_press(move |s: &mut State, point, _| {
@@ -1319,7 +1522,14 @@ fn tab_chip(key: String, label: String, parts: ChipParts<'_>, active: bool, t: &
 }
 
 /// Closing an agent tab archives its session.
-fn agent_tab(workspace: &Workspace, agent: &AgentSession, active: bool, t: &Theme) -> El {
+fn agent_tab(
+    workspace: &Workspace,
+    agent: &AgentSession,
+    active: bool,
+    focused: bool,
+    t: &Theme,
+    id: Option<u64>,
+) -> El {
     let workspace_id = workspace.id.clone();
     let agent_id = agent.id.clone();
     let help = match status_text(agent.status) {
@@ -1327,7 +1537,7 @@ fn agent_tab(workspace: &Workspace, agent: &AgentSession, active: bool, t: &Them
         None => format!("{} · {}", agent.provider, agent.title),
     };
     tab_chip(
-        format!("tab-{}", agent.id),
+        pane_key(id, &format!("tab-{}", agent.id)),
         agent.title.clone(),
         ChipParts {
             glyph: TabGlyph::Static(provider_icon(&agent.provider)),
@@ -1338,6 +1548,7 @@ fn agent_tab(workspace: &Workspace, agent: &AgentSession, active: bool, t: &Them
             )),
         },
         active,
+        focused,
         t,
     )
     .help(help)
@@ -1349,7 +1560,14 @@ const NEW_AGENT: &str = "新しいエージェント";
 const NEW_WORKSPACE: &str = "新しいワークスペース";
 const CREATING_AGENT: &str = "エージェントを作成中";
 
-fn other_tab(state: &State, tab: &WorkspaceTab, active: bool, t: &Theme) -> El {
+fn other_tab(
+    state: &State,
+    tab: &WorkspaceTab,
+    active: bool,
+    focused: bool,
+    t: &Theme,
+    id: Option<u64>,
+) -> El {
     let mut status = AgentStatus::Idle;
     let mut help = None;
     let (title, glyph) = match tab {
@@ -1396,7 +1614,7 @@ fn other_tab(state: &State, tab: &WorkspaceTab, active: bool, t: &Theme) -> El {
     };
     let select = tab.clone();
     tab_chip(
-        tab.key(),
+        pane_key(id, &tab.key()),
         title.clone(),
         ChipParts {
             glyph,
@@ -1407,6 +1625,7 @@ fn other_tab(state: &State, tab: &WorkspaceTab, active: bool, t: &Theme) -> El {
             )),
         },
         active,
+        focused,
         t,
     )
     .help(help.unwrap_or(title))
@@ -1415,10 +1634,17 @@ fn other_tab(state: &State, tab: &WorkspaceTab, active: bool, t: &Theme) -> El {
 
 /// The "+" button after the last tab and its new-tab menu: a draft agent tab, a browser, then the plugin
 /// workspace panels available for this workspace.
-fn new_tab_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
-    let open = state.open_menu == Some(ShellMenu::NewTab);
+fn new_tab_menu(
+    state: &State,
+    t: &Theme,
+    kit: &Kit,
+    layer: &mut Vec<El>,
+    id: Option<u64>,
+    focused: bool,
+) -> El {
+    let open = focused && state.open_menu == Some(ShellMenu::NewTab);
     let trigger = icon_button(
-        "new-tab-button",
+        pane_key(id, "new-tab-button"),
         &icons::PLUS,
         "新しいタブ",
         metrics::TAB_HEIGHT,
@@ -1427,21 +1653,26 @@ fn new_tab_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El 
         t,
     )
     .expanded(open)
-    .on_press(move |state: &mut State| toggle_menu(state, ShellMenu::NewTab));
-    let mut menu = Menu::new("new-tab-menu")
+    .on_press(move |state: &mut State| {
+        if let Some(id) = id {
+            state.focus_pane(id);
+        }
+        toggle_menu(state, ShellMenu::NewTab);
+    });
+    let mut menu = Menu::new(pane_key(id, "new-tab-menu"))
         .label("新しいタブ")
         .trigger(trigger)
         .open(open)
         .min_width(200.0)
         .item(
             MenuItem::new("エージェント")
-                .key("new-tab-agent")
+                .key(pane_key(id, "new-tab-agent"))
                 .icon(&icons::SQUARE_PEN)
                 .on_select(open_new_agent_tab),
         )
         .item(
             MenuItem::new("ブラウザ")
-                .key("new-tab-browser")
+                .key(pane_key(id, "new-tab-browser"))
                 .icon(&icons::GLOBE)
                 .on_select(|s: &mut State| s.open_browser_tab(None)),
         );
@@ -1453,9 +1684,9 @@ fn new_tab_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El 
             let panel_id = panel.panel_id.clone();
             menu = menu.item(
                 MenuItem::new(panel.title.clone())
-                    .key(format!(
-                        "new-tab-plugin-{}-{}",
-                        panel.plugin_id, panel.panel_id
+                    .key(pane_key(
+                        id,
+                        &format!("new-tab-plugin-{}-{}", panel.plugin_id, panel.panel_id),
                     ))
                     .lead(crate::plugin_icons::glyph(
                         state,

@@ -3,7 +3,7 @@ use crate::{
     State,
     composer::{self, ConfigChange},
     sidebar_actions,
-    state::{self, ActiveTab, Page, ShellMenu, WorkspaceTab},
+    state::{self, ActiveTab, Page, PaneDirection, ShellMenu, WorkspaceTab},
     workspace_switcher,
 };
 use rune::{Chord, Key, KeyEvent, Tx};
@@ -32,7 +32,121 @@ fn adjacent(state: &mut State, reverse: bool) {
     sidebar_actions::open_workspace(state, &rows[index]);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PaneAction {
+    Split(PaneDirection),
+    FocusPane(PaneDirection),
+    MoveTab(PaneDirection),
+    ClosePane,
+}
+
+impl PaneAction {
+    pub(crate) fn run(self, state: &mut State) {
+        match self {
+            Self::Split(dir) => state.split_pane(dir),
+            Self::FocusPane(dir) => state.focus_adjacent_pane(dir),
+            Self::MoveTab(dir) => state.move_active_tab_to_adjacent_pane(dir),
+            Self::ClosePane => state.close_pane(),
+        };
+    }
+}
+
+pub(crate) fn panes_available(state: &State) -> bool {
+    state.page == Page::Workspace
+        && state.selected_workspace().is_some()
+        && state.selected_workspace_layout().is_some()
+        && !matches!(
+            state.active_tab,
+            ActiveTab::Other(WorkspaceTab::NewWorkspace { .. })
+        )
+}
+
+pub(crate) struct PaneBinding {
+    pub(crate) id: &'static str,
+    pub(crate) label: &'static str,
+    pub(crate) chord: Chord,
+    pub(crate) action: PaneAction,
+}
+
+// Keep command search, help, settings and the macOS keyboard map in sync.
+pub(crate) static PANE_BINDINGS: LazyLock<Vec<PaneBinding>> = LazyLock::new(|| {
+    use PaneAction::*;
+    use PaneDirection::*;
+    [
+        (
+            "split-pane-right",
+            "右にペインを分割",
+            "mod+backslash",
+            Split(Right),
+        ),
+        (
+            "split-pane-down",
+            "下にペインを分割",
+            "mod+shift+backslash",
+            Split(Down),
+        ),
+        (
+            "focus-pane-left",
+            "左のペインにフォーカス",
+            "mod+shift+left",
+            FocusPane(Left),
+        ),
+        (
+            "focus-pane-right",
+            "右のペインにフォーカス",
+            "mod+shift+right",
+            FocusPane(Right),
+        ),
+        (
+            "focus-pane-up",
+            "上のペインにフォーカス",
+            "mod+shift+up",
+            FocusPane(Up),
+        ),
+        (
+            "focus-pane-down",
+            "下のペインにフォーカス",
+            "mod+shift+down",
+            FocusPane(Down),
+        ),
+        (
+            "move-tab-left",
+            "タブを左に移動",
+            "mod+alt+shift+left",
+            MoveTab(Left),
+        ),
+        (
+            "move-tab-right",
+            "タブを右に移動",
+            "mod+alt+shift+right",
+            MoveTab(Right),
+        ),
+        (
+            "move-tab-up",
+            "タブを上に移動",
+            "mod+alt+shift+up",
+            MoveTab(Up),
+        ),
+        (
+            "move-tab-down",
+            "タブを下に移動",
+            "mod+alt+shift+down",
+            MoveTab(Down),
+        ),
+        ("close-pane", "ペインを閉じる", "mod+shift+w", ClosePane),
+    ]
+    .into_iter()
+    .map(|(id, label, spec, action)| PaneBinding {
+        id,
+        label,
+        chord: Chord::parse(spec).unwrap(),
+        action,
+    })
+    .collect()
+});
+
 enum Action {
+    Pane(&'static PaneBinding),
     Workspace(usize),
     Adjacent(bool),
     Switch(bool),
@@ -86,6 +200,13 @@ static BINDINGS: LazyLock<Vec<(Chord, Action)>> = LazyLock::new(|| {
     .into_iter()
     .map(|(spec, action)| (Chord::parse(spec).unwrap(), action))
     .collect::<Vec<_>>();
+    if cfg!(target_os = "macos") {
+        bindings.extend(
+            PANE_BINDINGS
+                .iter()
+                .map(|binding| (binding.chord, Pane(binding))),
+        );
+    }
     for n in 1..=INDEX_KEYS {
         bindings.push((Chord::parse(&format!("mod+{n}")).unwrap(), Workspace(n - 1)));
         bindings.push((Chord::parse(&format!("mod+alt+{n}")).unwrap(), Tab(n - 1)));
@@ -138,6 +259,7 @@ pub(crate) fn help_rows() -> Vec<(&'static str, &'static str, String)> {
             Adjacent(true) => (WORKSPACES, "前のワークスペース"),
             Adjacent(false) => (WORKSPACES, "次のワークスペース"),
             Pin => (WORKSPACES, "ピン留めを切り替え"),
+            Pane(binding) => (TABS, binding.label),
             NewTab => (TABS, "新しいタブ"),
             Draft => (TABS, "新しいエージェント"),
             Close => (TABS, "現在のタブを閉じる"),
@@ -304,6 +426,16 @@ pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             }
         }
         Find => return state.open_find(tx),
+        Pane(binding) => {
+            if !panes_available(state)
+                || (matches!(binding.action, PaneAction::FocusPane(_)) && tx.text_focused())
+            {
+                return false;
+            }
+            if !tx.key_repeat() || matches!(binding.action, PaneAction::FocusPane(_)) {
+                binding.action.run(state);
+            }
+        }
         NewTab | Explorer
             if state.selected_workspace().is_none()
                 || matches!(

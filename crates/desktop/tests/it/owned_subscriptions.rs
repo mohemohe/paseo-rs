@@ -1,7 +1,7 @@
 //! The desktop bridge subscribes like the upstream modern client: it never chooses a
 //! subscription id (a modern daemon rejects that with "Subscription IDs are assigned by the
 //! host"), routes updates by the id the daemon assigned in its response, and owns the session
-//! events and the selected agent's timeline, which a modern daemon delivers only through such
+//! events and the visible agents' timelines, which a modern daemon delivers only through such
 //! subscriptions. Everything runs against an in-process daemon under a temporary home; every wait
 //! is bounded.
 
@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 
 use paseo_client::{ClientIdentity, DaemonClient, new_request_id};
 use paseo_daemon::{DaemonConfig, DaemonHandle};
-use paseo_desktop::bridge::{self, BridgeCommand, BridgeEvent, BridgeHandle, BridgeOptions};
+use paseo_desktop::bridge::{
+    self, BridgeCommand, BridgeEvent, BridgeHandle, BridgeOptions, ViewedAgents,
+};
 use paseo_desktop::state::{ConnectionStatus, TimelineEntry, TimelineKind};
 use paseo_protocol::{
     AgentCreateFields, AgentCreateRequest, AgentSessionConfig, OptionalNullable,
@@ -253,6 +255,29 @@ fn agent_create_request(
     }))
 }
 
+async fn create_agent(
+    client: &mut DaemonClient,
+    workspace_id: &str,
+    workspace_path: &Path,
+    script: &str,
+) -> String {
+    let request_id = new_request_id();
+    let response = bounded(client.request(
+        agent_create_request(request_id.clone(), workspace_id, workspace_path, script),
+        &request_id,
+    ))
+    .await
+    .expect("agent create should be answered");
+    let SessionOutboundMessage::AgentCreateResponse { payload } = response else {
+        panic!("unexpected agent create response: {response:?}");
+    };
+    payload
+        .agent
+        .as_option()
+        .map(|agent| agent.id.clone())
+        .unwrap_or_else(|| panic!("agent create failed: {:?}", payload.error))
+}
+
 /// Waits for a matching event; any disconnect or error event fails the test.
 fn wait_without_errors(
     events: &Receiver<BridgeEvent>,
@@ -306,7 +331,7 @@ fn shows_timeline_entry(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn bridge_shows_the_selected_agents_live_timeline_and_permission_requests() {
+async fn bridge_shows_both_visible_agents_live_timelines_and_focused_permissions() {
     let Ok(fake_claude) = fake_claude::find() else {
         eprintln!(
             "skipping owned live delivery test: paseo-agent-fake-claude is not present next to the test target directory"
@@ -359,27 +384,13 @@ async fn bridge_shows_the_selected_agents_live_timeline_and_permission_requests(
         .as_option()
         .map(|workspace| workspace.id.clone())
         .expect("created workspace descriptor");
-    let request_id = new_request_id();
-    let response = bounded(client.request(
-        agent_create_request(
-            request_id.clone(),
-            &workspace_id,
-            &workspace_path,
-            "permission-allow",
-        ),
-        &request_id,
-    ))
-    .await
-    .expect("agent create should be answered");
-    let SessionOutboundMessage::AgentCreateResponse { payload } = response else {
-        panic!("unexpected agent create response: {response:?}");
-    };
-    let agent_id = payload
-        .agent
-        .as_option()
-        .map(|agent| agent.id.clone())
-        .unwrap_or_else(|| panic!("agent create failed: {:?}", payload.error));
-
+    let agent_id = create_agent(
+        &mut client,
+        &workspace_id,
+        &workspace_path,
+        "permission-allow",
+    )
+    .await;
     wait_without_errors(
         &bridge.events,
         "the agent in the directory",
@@ -397,6 +408,39 @@ async fn bridge_shows_the_selected_agents_live_timeline_and_permission_requests(
             agent_id: agent_id.clone(),
         })
         .expect("select the agent");
+    wait_without_errors(
+        &bridge.events,
+        "initial focused history",
+        |event| matches!(event, BridgeEvent::AgentTimelineHistory { agent_id: actual, .. } if *actual == agent_id),
+    );
+
+    // Expand the existing subscription without changing focus. Send both prompts
+    // after the initial reads so a history fetch cannot mask missing live delivery.
+    let secondary = create_agent(&mut client, &workspace_id, &workspace_path, "stream").await;
+    bridge
+        .commands
+        .send(BridgeCommand::ViewAgents(ViewedAgents {
+            focused: Some(agent_id.clone()),
+            visible: [agent_id.clone(), secondary.clone()].into(),
+        }))
+        .expect("show two panes");
+    wait_without_errors(
+        &bridge.events,
+        "initial secondary history",
+        |event| matches!(event, BridgeEvent::AgentTimelineHistory { agent_id: actual, .. } if *actual == secondary),
+    );
+    bridge
+        .commands
+        .send(BridgeCommand::SendPrompt {
+            agent_id: secondary.clone(),
+            text: "visible without focus".into(),
+        })
+        .expect("send to the secondary agent");
+    wait_without_errors(&bridge.events, "secondary live response", |event| {
+        matches!(event, BridgeEvent::AgentTimeline { agent_id: actual, entry }
+            if *actual == secondary && entry.kind == TimelineKind::Assistant)
+    });
+
     bridge
         .commands
         .send(BridgeCommand::SendPrompt {
@@ -436,7 +480,7 @@ async fn bridge_shows_the_selected_agents_live_timeline_and_permission_requests(
                 if *actual == agent_id && *permission_id == request.id
         )
     });
-    // The tool call of the turn reaches the selected agent's timeline.
+    // The tool call of the turn reaches the visible agents' timelines.
     wait_without_errors(&bridge.events, "the tool call in the timeline", |event| {
         shows_timeline_entry(event, &agent_id, |entry| {
             entry.kind == TimelineKind::Tool && entry.title == "Bash"
