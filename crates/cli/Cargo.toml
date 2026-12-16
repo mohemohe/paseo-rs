@@ -28,4 +28,8 @@ yaml_serde = "0.10.7"
 workspace = true
 
 [dev-dependencies]
+rcgen = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
 tempfile = "3"
+tokio-rustls = { workspace = true }

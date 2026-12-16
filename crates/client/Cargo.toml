@@ -10,12 +10,16 @@ publish = false
 futures-util = { workspace = true }
 paseo-core = { version = "0.1.0", path = "../core" }
 paseo-protocol = { version = "0.1.0", path = "../protocol" }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
+tokio-rustls = { workspace = true }
 tokio-tungstenite = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+rcgen = { workspace = true }
 tempfile = "3"
 
 [lints]
