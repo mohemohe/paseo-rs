@@ -117,6 +117,15 @@ fn checkout(workspace: &WorkspaceRecord) -> &str {
     workspace.worktree_root.as_deref().unwrap_or(&workspace.cwd)
 }
 
+pub(super) fn skipped_reason(workspace: &WorkspaceRecord) -> Option<String> {
+    let source = workspace.untrusted_source.as_ref()?;
+    let noun = if source.forge == "gitlab" { "MR" } else { "PR" };
+    Some(format!(
+        "Scripts are blocked for {noun} #{} from {}. Run setup to allow them.",
+        source.number, source.head_repository
+    ))
+}
+
 fn initial_snapshot(workspace: &WorkspaceRecord) -> WorkspaceSetupSnapshot {
     let blocked_source = workspace.untrusted_source.as_ref().map(|source| {
         paseo_protocol::WorkspaceSetupBlockedSource {

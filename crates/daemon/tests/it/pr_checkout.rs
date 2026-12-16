@@ -141,6 +141,10 @@ esac
     }
 
     async fn check_fork(&mut self, reply: &Value, branch: &str) {
+        assert_eq!(
+            reply["setupSkippedReason"],
+            "Scripts are blocked for PR #7 from Dev/widgets. Run setup to allow them."
+        );
         let path = self.check_head(reply, branch);
         let meta = metadata(&path);
         assert_eq!(
@@ -430,5 +434,79 @@ async fn forge_errors_precede_pr_lookup() {
         "{reply}"
     );
     assert!(!f.root.path().join("argv").exists());
+    f.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn ordinary_checkout_and_branch_off_inherit_fork_block() {
+    let mut f = Fixture::new(true).await;
+    let fork = f.create(json!({"checkoutSource":source()})).await;
+    f.check_fork(&fork, "dev/feature").await;
+    let expected = metadata(Path::new(
+        fork["workspace"]["workspaceDirectory"].as_str().unwrap(),
+    ))["untrustedSource"]
+        .clone();
+    for (request, branch) in [
+        (
+            json!({"action":"checkout","refName":"dev/feature"}),
+            "dev/feature-1",
+        ),
+        (
+            json!({"action":"branch-off","refName":"refs/heads/dev/feature","branchName":"review"}),
+            "review",
+        ),
+    ] {
+        let reply = f.create(request).await;
+        let path = f.check_head(&reply, branch);
+        assert_eq!(metadata(&path)["untrustedSource"], expected);
+        assert_eq!(reply["setupSkippedReason"], fork["setupSkippedReason"]);
+        let id = &reply["workspace"]["id"];
+        let records: Vec<Value> = serde_json::from_slice(
+            &fs::read(f.root.path().join("home/projects/workspaces.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            records.iter().find(|r| r["workspaceId"] == *id).unwrap()["untrustedSource"],
+            expected
+        );
+        let snapshot = setup_status(&mut f.client, id).await;
+        assert_eq!(snapshot["status"], "blocked", "{snapshot}");
+        assert_eq!(snapshot["blockedSource"], expected);
+        assert!(!path.join("setup-marker").exists());
+    }
+    f.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn pr_branch_collision_keeps_fetched_tip() {
+    let mut f = Fixture::new(false).await;
+    git(&f.repo, &["branch", "stacked"]);
+    let reply = f
+        .create(json!({"action":"branch-off","branchName":"stacked","checkoutSource":source()}))
+        .await;
+    f.check_head(&reply, "stacked-1");
+    assert_eq!(
+        git(&f.repo, &["rev-parse", "stacked"]),
+        git(&f.repo, &["rev-parse", "main"])
+    );
+    f.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn suffixed_checkout_tracks_and_pushes_to_serving_remote() {
+    let mut f = Fixture::new(false).await;
+    git(&f.repo, &["remote", "rename", "origin", "upstream"]);
+    git(&f.repo, &["remote", "add", "origin", "../seed"]);
+    git(&f.repo, &["branch", "feature"]);
+    let reply = f.create(json!({"checkoutSource":source()})).await;
+    let path = f.check_head(&reply, "feature-1");
+    assert_eq!(
+        git(&path, &["rev-parse", "--abbrev-ref", "@{upstream}"]),
+        "upstream/feature"
+    );
+    assert_eq!(
+        git(&path, &["remote", "get-url", "--push", "paseo-pr-7"]),
+        git(&path, &["remote", "get-url", "--push", "upstream"])
+    );
     f.daemon.shutdown().await.unwrap();
 }

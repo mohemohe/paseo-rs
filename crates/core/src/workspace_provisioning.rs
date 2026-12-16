@@ -904,6 +904,7 @@ pub struct CreatedWorktree {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct WorktreeAddPlan {
+    serving_remote: Option<String>,
     branch_name: String,
     add_arguments: Vec<String>,
     created_branch_tip: Option<String>,
@@ -1436,6 +1437,115 @@ fn resolve_checkout_branch_comparison_base<R: ProcessRunner>(
     comparison_base_from_reference(&fallback)
 }
 
+impl<R: ProcessRunner> GitClient<R> {
+    /// Match worktree-core's intent lookup before handing the request to a manager or Git.
+    pub fn worktree_ref_untrusted_source(
+        &self,
+        cwd: &Path,
+        source: &WorktreeSource,
+    ) -> io::Result<Option<UntrustedWorkspaceSource>> {
+        let config = |key: &str| self.git_optional(cwd, &["config", "--get", "--", key]);
+        let marker = |key: &str| -> io::Result<Option<UntrustedWorkspaceSource>> {
+            config(&format!("{key}.paseoUntrustedSource"))?.map(|raw| {
+                serde_json::from_str(&raw).map_err(|_| io::Error::other(format!("Invalid untrusted source provenance in git config key {key}.paseoUntrustedSource")))
+            }).transpose()
+        };
+        let remote = |name: &str| -> io::Result<Option<UntrustedWorkspaceSource>> {
+            if let Some(source) = marker(&format!("remote.{name}"))? {
+                return Ok(Some(source));
+            }
+            // v0.20.3 fork remotes had a fetch refspec but no explicit marker.
+            let Some(number) = name.strip_prefix("paseo-pr-").and_then(|n| n.parse().ok()) else {
+                return Ok(None);
+            };
+            if config(&format!("remote.{name}.fetch"))?.is_none() {
+                return Ok(None);
+            }
+            let url = config(&format!("remote.{name}.url"))?.unwrap_or_default();
+            let mut parts = url
+                .trim_end_matches(".git")
+                .rsplit(['/', ':'])
+                .filter(|s| !s.is_empty());
+            let head_repository = match (parts.next(), parts.next()) {
+                (Some(repo), Some(owner)) => format!("{owner}/{repo}"),
+                _ => "unknown repository".into(),
+            };
+            Ok(Some(UntrustedWorkspaceSource {
+                kind: UntrustedWorkspaceSourceKind::ChangeRequest,
+                forge: "github".into(),
+                number,
+                head_repository,
+            }))
+        };
+        let lookup = |reference: &str| -> io::Result<Option<UntrustedWorkspaceSource>> {
+            let reference = reference.trim();
+            if reference.is_empty() || reference.chars().any(char::is_control) {
+                return Ok(None);
+            }
+            let qualified = reference.strip_prefix("refs/remotes/");
+            if qualified.is_none() {
+                let mut branch = match reference.strip_prefix("refs/heads/") {
+                    Some(name) => name.to_owned(),
+                    None if reference.starts_with("refs/") => return Ok(None),
+                    None => reference.to_owned(),
+                };
+                let mut visited = HashSet::new();
+                while visited.insert(branch.clone()) && self.local_branch_exists(cwd, &branch)? {
+                    if let Some(source) = marker(&format!("branch.{branch}"))? {
+                        return Ok(Some(source));
+                    }
+                    let Some(tracked) = config(&format!("branch.{branch}.remote"))? else {
+                        break;
+                    };
+                    if tracked != "." {
+                        return remote(&tracked);
+                    }
+                    let Some(merge) = config(&format!("branch.{branch}.merge"))? else {
+                        break;
+                    };
+                    let Some(next) = merge.strip_prefix("refs/heads/") else {
+                        break;
+                    };
+                    branch = next.to_owned();
+                }
+                if reference.starts_with("refs/")
+                    || !reference.contains('/')
+                    || !self.ref_exists(cwd, &format!("refs/remotes/{reference}"))?
+                {
+                    return Ok(None);
+                }
+            }
+            let name = qualified.unwrap_or(reference);
+            if let Some(len) = configured_remote_prefix_len(name, &self.remote_names(cwd)?) {
+                return remote(&name[..len]);
+            }
+            if let Some((name, _)) = qualified.and_then(|s| s.split_once('/')) {
+                return remote(name);
+            }
+            Ok(None)
+        };
+        match source {
+            WorktreeSource::CheckoutBranch { branch_name } => lookup(branch_name),
+            WorktreeSource::BranchOff {
+                branch_name,
+                base_ref,
+                start_point,
+            } => {
+                for reference in [Some(branch_name), start_point.as_ref(), Some(base_ref)]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(source) = lookup(reference)? {
+                        return Ok(Some(source));
+                    }
+                }
+                Ok(None)
+            }
+            WorktreeSource::ChangeRequest { .. } => Ok(None),
+        }
+    }
+}
+
 fn prepare_branch_off_plan<R: ProcessRunner>(
     git: &GitClient<R>,
     repo_cwd: &Path,
@@ -1454,7 +1564,9 @@ fn prepare_branch_off_plan<R: ProcessRunner>(
     {
         git.refresh_remote_base_ref(repo_cwd, start_point)?;
     }
-    let branch_exists = git.local_branch_exists(repo_cwd, branch_name)?;
+    // A PR start point is authoritative even when the requested name is taken.
+    let branch_exists = !start_point.is_some_and(|r| r.starts_with("refs/paseo/change-requests/"))
+        && git.local_branch_exists(repo_cwd, branch_name)?;
     let candidate_branch = if branch_exists {
         desired_slug
     } else {
@@ -1470,6 +1582,7 @@ fn prepare_branch_off_plan<R: ProcessRunner>(
     };
     let created_branch_tip = git.commit_tip(repo_cwd, &checkout_ref)?;
     Ok(WorktreeAddPlan {
+        serving_remote: None,
         branch_name: unique_branch.clone(),
         add_arguments: vec![
             "-b".into(),
@@ -1586,6 +1699,7 @@ fn prepare_change_request_plan<R: ProcessRunner>(
         );
     }
     Ok(WorktreeAddPlan {
+        serving_remote: Some(remote.to_owned()),
         add_arguments: vec![branch.clone()],
         branch_name: branch,
         created_branch_tip,
@@ -1644,14 +1758,15 @@ fn configure_change_request_remote<R: ProcessRunner>(
     cwd: &Path,
     branch: &str,
     target: &ChangeRequestCheckoutTarget,
+    serving_remote: &str,
     untrusted: Option<&UntrustedWorkspaceSource>,
 ) -> io::Result<()> {
     let head = &target.head_ref;
     let mut push_url = target.push_remote_url.clone();
     if target.track_origin_head {
-        try_track_change_request_head(git, cwd, "origin", branch, head)?;
+        try_track_change_request_head(git, cwd, serving_remote, branch, head)?;
         if branch != head {
-            push_url = git.git_optional(cwd, &["remote", "get-url", "--push", "origin"])?;
+            push_url = git.git_optional(cwd, &["remote", "get-url", "--push", serving_remote])?;
         }
     }
     if let Some(url) = push_url {
@@ -1715,6 +1830,7 @@ fn prepare_checkout_branch_plan<R: ProcessRunner>(
         let checkout_ref = format!("refs/heads/{branch_name}");
         let created_branch_tip = git.commit_tip(repo_cwd, &checkout_ref)?;
         return Ok(WorktreeAddPlan {
+            serving_remote: None,
             branch_name: unique.clone(),
             add_arguments: vec!["-b".into(), unique, "--no-track".into(), checkout_ref],
             created_branch_tip: Some(created_branch_tip),
@@ -1723,6 +1839,7 @@ fn prepare_checkout_branch_plan<R: ProcessRunner>(
         });
     }
     Ok(WorktreeAddPlan {
+        serving_remote: None,
         branch_name: branch_name.to_owned(),
         add_arguments: vec![branch_name.to_owned()],
         created_branch_tip: None,
@@ -2001,6 +2118,7 @@ pub fn resolve_default_worktree_path<R: ProcessRunner>(
 /// repository can be adopted or rolled back.
 #[derive(Clone)]
 pub struct WorktreeManagerSnapshot {
+    serving_remote: Option<String>,
     existing: HashSet<String>,
     pub head_sha: Option<String>,
     pub base_ref: Option<String>,
@@ -2018,6 +2136,7 @@ pub fn snapshot_worktree_manager<R: ProcessRunner>(
         .filter_map(|field| field.strip_prefix("worktree "))
         .map(normalize_path_for_identity)
         .collect();
+    let mut serving_remote = None;
     let mut head_sha = None;
     let base_ref = match source {
         WorktreeSource::BranchOff {
@@ -2037,6 +2156,7 @@ pub fn snapshot_worktree_manager<R: ProcessRunner>(
         WorktreeSource::ChangeRequest { target, .. } => {
             let destination = format!("refs/paseo/change-requests/{}", target.number);
             let remote = fetch_change_request(git, repo_root, &target.checkout_refs, &destination)?;
+            serving_remote = Some(remote.to_owned());
             head_sha = Some(git.commit_tip(repo_root, &destination)?);
             let reference = format!("refs/remotes/{remote}/{}", target.base_ref);
             git.ref_exists(repo_root, &reference)?.then_some(reference)
@@ -2044,6 +2164,7 @@ pub fn snapshot_worktree_manager<R: ProcessRunner>(
         WorktreeSource::CheckoutBranch { .. } => None,
     };
     Ok(WorktreeManagerSnapshot {
+        serving_remote,
         existing,
         head_sha,
         base_ref,
@@ -2157,6 +2278,7 @@ impl WorktreeManagerSnapshot {
             ),
         };
         Ok(WorktreeAddPlan {
+            serving_remote: self.serving_remote.clone(),
             branch_name,
             base_ref,
             base_ref_name,
@@ -2303,6 +2425,9 @@ fn provision_worktree<R: ProcessRunner>(
                     repo_root,
                     branch,
                     target,
+                    plan.serving_remote
+                        .as_deref()
+                        .ok_or_else(|| io::Error::other("Missing PR fetch remote"))?,
                     untrusted_source.as_ref(),
                 )?;
                 hint["headRef"] = target.head_ref.clone().into();
@@ -2360,7 +2485,10 @@ fn provision_worktree<R: ProcessRunner>(
                 &provisioning_root.root_path,
                 slug,
             )?;
-            (reservation, None)
+            (
+                reservation,
+                git.worktree_ref_untrusted_source(repo_root, &source)?,
+            )
         }
         WorktreePlacement::Explicit(options) => {
             let WorktreeStageOptions {

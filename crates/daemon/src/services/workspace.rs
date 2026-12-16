@@ -594,6 +594,31 @@ async fn run_create_request(
             tokio::spawn(creation::forward(updates, ctx.outbound(), None, None)),
         )
     });
+    let prepared = if let WorkspaceCreateSource::Worktree {
+        cwd,
+        project_id,
+        ref_name,
+        checkout_source,
+        github_pr_number,
+        ..
+    } = &payload.source
+    {
+        worktree::prepare_pr(
+            &inner,
+            worktree::ChangeRequest::from_source(
+                &inner.git,
+                checkout_source.as_ref(),
+                *github_pr_number,
+            ),
+            cwd.clone(),
+            project_id.clone(),
+            ref_name.clone().map(String::from),
+            Some(identity.clone()),
+        )
+        .await
+    } else {
+        None
+    };
     let provisioning = inner.operation_lock.lock().await;
     let live_caller = match payload.caller_agent_id.as_deref() {
         Some(id) => agents.has_live_agent(id).await,
@@ -603,12 +628,13 @@ async fn run_create_request(
     let provision_inner = Arc::clone(&inner);
     let outcome = tokio::task::spawn_blocking(move || {
         (
-            run_create_flow(
+            run_create_flow_with_pr(
                 &provision_inner,
                 &payload,
                 &identity,
                 live_caller,
                 lifecycle_response,
+                prepared,
             ),
             payload,
         )
@@ -1389,6 +1415,24 @@ fn run_create_flow(
     live_caller: bool,
     lifecycle_response: bool,
 ) -> Result<CreationOutcome, CreateError> {
+    run_create_flow_with_pr(
+        inner,
+        payload,
+        identity,
+        live_caller,
+        lifecycle_response,
+        None,
+    )
+}
+
+fn run_create_flow_with_pr(
+    inner: &WorkspaceServiceInner,
+    payload: &WorkspaceCreateRequestPayload,
+    identity: &str,
+    live_caller: bool,
+    lifecycle_response: bool,
+    prepared: Option<worktree::ChangeRequest>,
+) -> Result<CreationOutcome, CreateError> {
     let directory_cwd = match &payload.source {
         WorkspaceCreateSource::Directory { path, .. } => Some(resolve_directory_path(path)),
         WorkspaceCreateSource::Worktree { .. } => None,
@@ -1593,7 +1637,7 @@ fn run_create_flow(
                     &workspace_id,
                 )
             }
-            _ => provision_worktree_source(inner, payload, &workspace_id, inheritance),
+            _ => provision_worktree_source(inner, payload, &workspace_id, inheritance, prepared),
         }
     });
 
@@ -1627,6 +1671,7 @@ fn run_create_flow(
     };
     record.in_flight = None;
 
+    record.snapshot.setup_skipped_reason = setup::skipped_reason(&workspace_record);
     let project_ref = project_record.as_ref();
     let descriptor = describe_workspace_record(
         &workspace_record,
@@ -1687,6 +1732,7 @@ fn provision_worktree_source(
     payload: &WorkspaceCreateRequestPayload,
     workspace_id: &str,
     inheritance: WorkspaceInheritance,
+    prepared: Option<worktree::ChangeRequest>,
 ) -> Result<(WorkspaceRecord, Option<ProjectRecord>), CreateError> {
     let WorkspaceCreateSource::Worktree {
         cwd,
@@ -1710,11 +1756,13 @@ fn provision_worktree_source(
         ref_name: ref_name.clone().map(String::from),
         base_branch: base_branch.clone(),
         branch_name: branch_name.clone().map(String::from),
-        change_request: worktree::ChangeRequest::from_source(
-            &inner.git,
-            checkout_source.as_ref(),
-            *github_pr_number,
-        ),
+        change_request: prepared.or_else(|| {
+            worktree::ChangeRequest::from_source(
+                &inner.git,
+                checkout_source.as_ref(),
+                *github_pr_number,
+            )
+        }),
         workspace_id: workspace_id.to_owned(),
         title: workspace_title(payload),
         metadata: payload.metadata.clone(),

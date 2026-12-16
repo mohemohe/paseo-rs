@@ -99,6 +99,7 @@ pub(crate) struct ChangeRequest {
     git: GitRuntimeService,
     forge: Option<String>,
     number: u64,
+    resolved: Option<Result<Box<ChangeRequestCheckoutTarget>, String>>,
 }
 
 impl ChangeRequest {
@@ -108,11 +109,80 @@ impl ChangeRequest {
         legacy: Option<u64>,
     ) -> Option<Self> {
         Some(Self {
+            resolved: None,
             git: git.clone(),
             forge: source.and_then(|source| source.forge.clone()),
             number: source.map(|source| source.number).or(legacy)?,
         })
     }
+}
+
+fn resolve_repo(
+    git: &GitClient<SystemProcessRunner>,
+    source_cwd: &Path,
+    paseo_home: &Path,
+) -> Result<(provisioning::GitCheckout, String, Option<String>), WorktreeError> {
+    // Upstream `WorkspaceGitService.resolveRepoRoot` (workspace-git-service.ts:1107).
+    let checkout = git
+        .checkout(source_cwd)
+        .map_err(|_| WorktreeError::unknown("Create worktree requires a git repository"))?;
+    let worktrees_root = crate::services::worktrees_root(paseo_home);
+    let paseo_owned = is_owned_checkout(&checkout.root_path, paseo_home, worktrees_root.as_deref());
+    let repo_root = if paseo_owned {
+        checkout
+            .main_repo_root
+            .clone()
+            .unwrap_or_else(|| checkout.root_path.clone())
+    } else {
+        checkout.root_path.clone()
+    };
+
+    Ok((checkout, repo_root, worktrees_root))
+}
+
+// Resolve forge metadata on a blocking worker before serializing registry mutations.
+// Keep failures on the normal provisioning path so creation receipts capture them.
+pub(super) async fn prepare_pr(
+    inner: &std::sync::Arc<super::WorkspaceServiceInner>,
+    pr: Option<ChangeRequest>,
+    cwd: Option<String>,
+    project_id: Option<String>,
+    reference: Option<String>,
+    identity: Option<String>,
+) -> Option<ChangeRequest> {
+    let mut pr = pr?;
+    let inner = inner.clone();
+    let git = pr.git.clone();
+    let number = pr.number;
+    let forge = pr.forge.clone();
+    pr.resolved = tokio::task::spawn_blocking(move || {
+        if let Some(identity) = identity
+            && let Ok(Some(record)) = inner.creations.read(&identity)
+            && (record.snapshot.workspace.is_some()
+                || record.in_flight.is_some()
+                || record.snapshot.outcome_unknown == Some(true))
+        {
+            return None;
+        }
+        let client = GitClient {
+            runner: SystemProcessRunner,
+        };
+        let root = resolve_source_cwd(&inner.projects, cwd.as_deref(), project_id.as_deref())
+            .and_then(|cwd| resolve_repo(&client, &cwd, &inner.paseo_home))
+            .map_err(|e| e.message);
+        Some(root.and_then(|(_, root, _)| {
+            git.resolve_worktree_pr(
+                Path::new(&root),
+                forge.as_deref(),
+                number,
+                reference.as_deref(),
+            )
+            .map(Box::new)
+        }))
+    })
+    .await
+    .unwrap_or_else(|e| Some(Err(e.to_string())));
+    Some(pr)
 }
 
 pub(crate) fn is_owned_checkout(path: &str, home: &Path, root: Option<&str>) -> bool {
@@ -141,25 +211,15 @@ pub(crate) fn provision_worktree_workspace(
     workspaces: &WorkspaceRegistry,
     request: &WorktreeRequest,
 ) -> Result<ProvisionedWorktree, WorktreeError> {
-    let source_cwd = resolve_source_cwd(projects, request)?;
+    let source_cwd = resolve_source_cwd(
+        projects,
+        request.cwd.as_deref(),
+        request.project_id.as_deref(),
+    )?;
     let git = GitClient {
         runner: SystemProcessRunner,
     };
-    // Upstream `WorkspaceGitService.resolveRepoRoot` (workspace-git-service.ts:1107).
-    let checkout = git
-        .checkout(&source_cwd)
-        .map_err(|_| WorktreeError::unknown("Create worktree requires a git repository"))?;
-    let worktrees_root = crate::services::worktrees_root(paseo_home);
-    let paseo_owned = is_owned_checkout(&checkout.root_path, paseo_home, worktrees_root.as_deref());
-    let repo_root = if paseo_owned {
-        checkout
-            .main_repo_root
-            .clone()
-            .unwrap_or_else(|| checkout.root_path.clone())
-    } else {
-        checkout.root_path.clone()
-    };
-
+    let (checkout, repo_root, worktrees_root) = resolve_repo(&git, &source_cwd, paseo_home)?;
     // Upstream resolves the creation intent, and with it the default base, from the repository
     // root (worktree-core.ts:85-110) and runs the git provisioning there too (worktree-core.ts:
     // 169-179); the source cwd only selects the mapped subdirectory and the seeded config.
@@ -305,9 +365,13 @@ impl PluginCreation<'_> {
             .map_err(WorktreeError::unknown)?;
         let source = transformed_intent(&request);
         let auto_name = matches!(source, WorktreeSource::BranchOff { .. });
-        let untrusted_source = original_distrust
-            .or_else(|| source_distrust(&source))
-            .or_else(|| self.ref_distrust(&source));
+        let untrusted_source = match original_distrust.or_else(|| source_distrust(&source)) {
+            Some(source) => Some(source),
+            None => self
+                .git
+                .worktree_ref_untrusted_source(self.repo, &source)
+                .map_err(map_create_error)?,
+        };
         let untrusted = untrusted_source.is_some();
         let mut path = PathBuf::from(request["path"].as_str().unwrap_or_default());
         let mut manager = None;
@@ -367,46 +431,6 @@ impl PluginCreation<'_> {
                 }
                 Err(error)
             }
-        }
-    }
-
-    fn ref_distrust(&self, source: &WorktreeSource) -> Option<UntrustedWorkspaceSource> {
-        let read = |key: &str| {
-            let value = git_stdout(
-                self.repo,
-                &[
-                    "config",
-                    "--get",
-                    "--",
-                    &format!("{key}.paseoUntrustedSource"),
-                ],
-            )
-            .ok()?;
-            serde_json::from_str(&value).ok()
-        };
-        let lookup = |reference: &str| {
-            if let Some(name) = reference.strip_prefix("refs/heads/") {
-                return read(&format!("branch.{name}"));
-            }
-            let remote = if let Some(rest) = reference.strip_prefix("refs/remotes/") {
-                rest
-            } else if reference.starts_with("refs/") {
-                return None;
-            } else if let Some(source) = read(&format!("branch.{reference}")) {
-                return Some(source);
-            } else {
-                reference
-            };
-            read(&format!("remote.{}", remote.split_once('/')?.0))
-        };
-        match source {
-            WorktreeSource::BranchOff {
-                branch_name,
-                base_ref,
-                ..
-            } => read(&format!("branch.{branch_name}")).or_else(|| lookup(base_ref)),
-            WorktreeSource::CheckoutBranch { branch_name } => lookup(branch_name),
-            WorktreeSource::ChangeRequest { .. } => None,
         }
     }
 }
@@ -567,12 +591,13 @@ fn remove_worktree(repo_cwd: &Path, worktree_root: &Path) {
 /// Upstream `resolveWorktreeSourceCwd` (packages/server/src/server/workspace-source.ts:9).
 fn resolve_source_cwd(
     projects: &ProjectRegistry,
-    request: &WorktreeRequest,
+    cwd: Option<&str>,
+    project_id: Option<&str>,
 ) -> Result<PathBuf, WorktreeError> {
-    if let Some(cwd) = request.cwd.as_deref().filter(|cwd| !cwd.is_empty()) {
+    if let Some(cwd) = cwd.filter(|cwd| !cwd.is_empty()) {
         return Ok(PathBuf::from(super::resolve_directory_path(cwd)));
     }
-    let Some(project_id) = request.project_id.as_deref().filter(|id| !id.is_empty()) else {
+    let Some(project_id) = project_id.filter(|id| !id.is_empty()) else {
         return Err(WorktreeError::new(
             "cwd or projectId is required for a worktree-backed workspace",
             SOURCE_REQUIRED_CODE,
@@ -610,14 +635,18 @@ fn resolve_creation_intent(
         .change_request
         .as_ref()
         .map(|pr| {
-            pr.git
-                .resolve_worktree_pr(
-                    repo_root,
-                    pr.forge.as_deref(),
-                    pr.number,
-                    request.ref_name.as_deref(),
-                )
-                .map(Box::new)
+            pr.resolved
+                .clone()
+                .unwrap_or_else(|| {
+                    pr.git
+                        .resolve_worktree_pr(
+                            repo_root,
+                            pr.forge.as_deref(),
+                            pr.number,
+                            request.ref_name.as_deref(),
+                        )
+                        .map(Box::new)
+                })
                 .map_err(WorktreeError::unknown)
         })
         .transpose()?;
