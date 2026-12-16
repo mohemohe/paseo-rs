@@ -2838,10 +2838,6 @@ fn agent_failure_event(agent_id: &str, kind: ControlFailureKind, message: &str) 
 pub(crate) enum ControlCommand {
     Schedule(ScheduleRequest),
     Explorer(Box<BridgeCommand>),
-    ListImportSessions {
-        generation: u64,
-        options: paseo_protocol::FetchRecentProviderSessionsOptions,
-    },
     ImportSession {
         generation: u64,
         options: paseo_protocol::ImportAgentOptions,
@@ -4156,6 +4152,7 @@ async fn run_connected(
     let (control_events, mut control_event_receiver) = tokio_mpsc::channel(16);
     let (composer_commands, composer_command_receiver) = tokio_mpsc::unbounded_channel();
     let checkout_connector = composer_connector.clone();
+    let mut import_listings = JoinSet::new();
     let mut schedule_runs = JoinSet::new();
     let mut checkout_tasks = JoinSet::new();
     let composer_task = tokio::spawn(composer_loop(
@@ -4642,6 +4639,16 @@ async fn run_connected(
                 }
             }
             Some(_) = cache.host_tasks.join_next() => {}
+            Some(finished) = import_listings.join_next() => {
+                match finished {
+                    Ok(event) => {
+                        if !emit(events, waker, event) {
+                            break 'connected LoopExit::Shutdown;
+                        }
+                    }
+                    Err(error) => break 'connected LoopExit::Disconnected(format!("import listing task failed: {error}")),
+                }
+            }
             Some(finished) = schedule_runs.join_next() => {
                 match finished {
                     Ok(event) => {
@@ -5564,12 +5571,17 @@ async fn run_connected(
                             }
                         }
                         Ok(BridgeCommand::ListImportSessions { generation, options }) => {
-                            if control_commands.try_send(ControlCommand::ListImportSessions { generation, options }).is_err() {
-                                emit(events, waker, BridgeEvent::ImportSessionsListed {
-                                    generation,
-                                    result: Err("The daemon command queue is full".into()),
-                                });
-                            }
+                            // Dropping the previous set aborts its scan and discards any queued
+                            // result. The connection owns the replacement, just like schedule runs.
+                            import_listings = JoinSet::new();
+                            let connector = checkout_connector.clone();
+                            import_listings.spawn(async move {
+                                let result = async {
+                                    let mut client = connector.connect().await?;
+                                    client.fetch_recent_provider_sessions(options).await
+                                }.await.map_err(|error| error.to_string());
+                                BridgeEvent::ImportSessionsListed { generation, result }
+                            });
                         }
                         Ok(BridgeCommand::ImportSession { generation, options }) => {
                             if control_commands.try_send(ControlCommand::ImportSession { generation, options }).is_err() {
@@ -6651,18 +6663,6 @@ async fn control_loop(
                 })
                 .into_iter()
                 .collect(),
-            ControlCommand::ListImportSessions {
-                generation,
-                options,
-            } => {
-                let result = client
-                    .fetch_recent_provider_sessions(options)
-                    .await
-                    .map_err(|error| error.to_string());
-                vec![ControlEvent::Emit(Box::new(
-                    BridgeEvent::ImportSessionsListed { generation, result },
-                ))]
-            }
             ControlCommand::ImportSession {
                 generation,
                 options,

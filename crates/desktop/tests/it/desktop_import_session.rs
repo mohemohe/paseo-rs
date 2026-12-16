@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use paseo_client::{ClientIdentity, DaemonClient};
 use paseo_daemon::{DaemonConfig, start_daemon_with_integrations};
 use paseo_desktop::State;
-use paseo_desktop::bridge::{self, BridgeCommand, BridgeOptions};
+use paseo_desktop::bridge::{self, BridgeCommand, BridgeEvent, BridgeOptions};
 use paseo_desktop::state::{ActiveTab, Page, TimelineKind};
 use paseo_protocol::ClientType;
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
@@ -56,6 +56,23 @@ fn seed(home: &Path, cwd: &Path) {
         rows.map(|row| row.to_string()).join("\n") + "\n",
     )
     .unwrap();
+}
+
+#[test]
+fn listing_bypasses_the_serial_control_queue() {
+    // The offline daemon has no barrier for provider scans. Check the connected
+    // dispatch path directly so the assertion does not depend on scan timing.
+    let source = include_str!("../../src/bridge.rs");
+    let (_, connected) = source
+        .rsplit_once("Ok(BridgeCommand::ListImportSessions")
+        .unwrap();
+    let (listing, import) = connected
+        .split_once("Ok(BridgeCommand::ImportSession")
+        .unwrap();
+    assert!(!listing.contains("control_commands"));
+    assert!(listing.contains("connector.connect().await"));
+    assert!(listing.contains("fetch_recent_provider_sessions"));
+    assert!(import.contains("control_commands.try_send(ControlCommand::ImportSession"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
@@ -115,7 +132,8 @@ async fn command_center_import_opens_the_external_session_timeline() {
     )
     .unwrap();
     let mut state = State::default();
-    let poll = bridge::composer_test_channels(&mut state, handle.commands.clone(), handle.events);
+    let (events, received) = std::sync::mpsc::channel();
+    let poll = bridge::composer_test_channels(&mut state, handle.commands.clone(), received);
     let spec = paseo_desktop::spec();
     let mut rt = Runtime::new(state, spec.view, spec.size, Env::new(true, 1.0));
     rt.on_key = spec.on_key;
@@ -131,6 +149,19 @@ async fn command_center_import_opens_the_external_session_timeline() {
                 .filter_map(|el| el.label.as_deref())
                 .collect::<Vec<_>>()
         );
+        for event in handle.events.try_iter() {
+            // A stale failure must leave the sheet loading so the current result
+            // can still populate the row and complete the import.
+            if let BridgeEvent::ImportSessionsListed { generation, .. } = &event {
+                events
+                    .send(BridgeEvent::ImportSessionsListed {
+                        generation: generation - 1,
+                        result: Err("superseded search".into()),
+                    })
+                    .unwrap();
+            }
+            events.send(event).unwrap();
+        }
         rt.update(poll);
         rt.frame(1.0 / 60.0);
         std::thread::sleep(Duration::from_millis(10));
