@@ -21,10 +21,107 @@ impl HostManagement {
     }
 }
 
+/// Never mix routed capabilities or plugin config with the workspace runtime.
+#[derive(Default)]
+pub(crate) struct RemoteSettings {
+    pub info: Option<ServerInfoView>,
+    pub plugins_enabled: Option<bool>,
+    pub busy: bool,
+    pub error: Option<String>,
+    pub confirm_update: bool,
+}
+
+impl ServerInfoView {
+    pub(crate) fn version_mismatch(&self) -> bool {
+        self.version
+            .as_deref()
+            .is_some_and(|version| !version.is_empty() && version != env!("CARGO_PKG_VERSION"))
+    }
+}
+
 impl State {
-    /// T08: route through hosts.route when this differs from the connected daemon.
     pub fn settings_target_server_id(&self) -> Option<&str> {
         self.managed_host.as_deref().or_else(|| host_id(self))
+    }
+
+    pub(crate) fn settings_supports(&self, feature: &str) -> bool {
+        if self.managed_host.is_some() {
+            self.remote_settings
+                .info
+                .as_ref()
+                .is_some_and(|info| info.features.contains(feature))
+        } else {
+            self.host_supports(feature)
+        }
+    }
+
+    pub(crate) fn selected_remote(&self) -> Option<&ConnectedHost> {
+        let id = self.managed_host.as_ref()?;
+        self.connected_hosts
+            .iter()
+            .filter(|h| h.enabled && h.server_id.as_option() == Some(id))
+            .max_by_key(|h| h.status == paseo_protocol::HostStatus::Online)
+    }
+
+    pub(crate) fn settings_online(&self) -> bool {
+        self.is_connected()
+            && (self.managed_host.is_none()
+                || self
+                    .selected_remote()
+                    .is_some_and(|h| h.status == paseo_protocol::HostStatus::Online))
+    }
+
+    pub(super) fn reset_settings_name(&mut self) {
+        let name = self
+            .settings_target_server_id()
+            .and_then(|id| custom_host_label(self, id))
+            .unwrap_or_default();
+        self.host_name = TextEdit::new(name);
+    }
+
+    pub(crate) fn select_settings_host(&mut self, id: Option<String>) {
+        self.host_management.picker_open = false;
+        if id == self.managed_host {
+            return;
+        }
+        self.managed_host = id;
+        self.remote_settings = RemoteSettings::default();
+        self.daemon_action = DaemonAction::Idle;
+        self.restart_deadline = None;
+        self.confirm_restart = false;
+        self.pending_plugin_removal = None;
+        self.reset_settings_name();
+        self.host_providers = None;
+        self.provider_settings = ProviderSettings::default();
+        self.sync_settings_screen();
+        self.refresh_settings_host();
+    }
+
+    pub(crate) fn refresh_settings_host(&mut self) {
+        if self.managed_host.is_some() {
+            self.request_remote_settings(None);
+        } else if self.settings_section == SettingsSection::Plugins {
+            send_host_command(self, BridgeCommand::RefreshPlugins);
+        }
+        if self.settings_section == SettingsSection::Providers {
+            request_host_providers(self);
+        }
+    }
+
+    pub(super) fn request_remote_settings(&mut self, enabled: Option<bool>) {
+        let Some(server_id) = self.managed_host.clone() else {
+            return;
+        };
+        if self.remote_settings.busy {
+            return;
+        }
+        let command = match enabled {
+            Some(enabled) => BridgeCommand::SetRemotePluginsEnabled { server_id, enabled },
+            None => BridgeCommand::FetchRemoteSettings { server_id },
+        };
+        let sent = self.settings_online() && send_host_command(self, command);
+        self.remote_settings.busy = sent;
+        self.remote_settings.error = (!sent).then(|| "ホストが利用できません".into());
     }
 }
 
@@ -38,6 +135,7 @@ pub(crate) fn apply_connected_hosts(
     }
     match result {
         Ok(directory) => {
+            let was_online = state.settings_online();
             state.connected_hosts = directory.hosts;
             if let Some(id) = &state.host_management.removing
                 && !state
@@ -47,13 +145,12 @@ pub(crate) fn apply_connected_hosts(
             {
                 state.host_management.removing = None;
             }
-            if let Some(id) = &state.managed_host
-                && !state
-                    .connected_hosts
-                    .iter()
-                    .any(|h| h.enabled && h.server_id.as_option() == Some(id))
-            {
-                state.managed_host = None;
+            if state.managed_host.is_some() {
+                if state.selected_remote().is_none() {
+                    state.select_settings_host(None);
+                } else if !was_online && state.settings_online() {
+                    state.refresh_settings_host();
+                }
             }
         }
         Err(error) => state.host_management.error = Some(error),

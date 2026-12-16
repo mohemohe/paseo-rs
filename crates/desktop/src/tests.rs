@@ -4179,9 +4179,7 @@ fn plugin_gallery_requires_confirmation_and_sends_device_decisions_to_the_right_
     };
     state.server_info = Some(ServerInfoView {
         server_id: "test-host".into(),
-        hostname: None,
-        version: None,
-        features: Default::default(),
+        ..Default::default()
     });
     state.client_plugins.insert("local-example".into());
     let (commands, received) = std::sync::mpsc::channel();

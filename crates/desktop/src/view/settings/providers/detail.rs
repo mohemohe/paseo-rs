@@ -1,12 +1,12 @@
 use super::*;
 use crate::bridge::BridgeCommand;
-use crate::state::{host_id, send_host_command};
+use crate::state::send_host_command;
 use crate::view::action_button;
 use rune_kit::{Dialog, Kit, TextInput};
 use serde_json::{Value, json};
 
 fn send(state: &mut State, command: BridgeCommand) {
-    if host_id(state).is_none() {
+    if state.settings_target_server_id().is_none() || !state.settings_online() {
         state.provider_settings.error = Some("ホストが利用できません".into());
         return;
     }
@@ -19,7 +19,10 @@ fn send(state: &mut State, command: BridgeCommand) {
 }
 
 fn patch(state: &mut State, value: Value) {
-    let server_id = host_id(state).unwrap_or_default().to_owned();
+    let server_id = state
+        .settings_target_server_id()
+        .unwrap_or_default()
+        .to_owned();
     let patch = serde_json::from_value(value).expect("provider patch");
     send(
         state,
@@ -41,12 +44,7 @@ pub(super) fn render(
     layer: &mut Vec<El>,
 ) -> El {
     let settings = &state.provider_settings;
-    let feature = |name: &str| {
-        state
-            .server_info
-            .as_ref()
-            .is_some_and(|info| info.features.contains(name))
-    };
+    let feature = |name: &str| state.settings_supports(name);
     let config = settings.config.as_ref().and_then(|all| all.get(&p.id));
     let enabled = p.enabled.unwrap_or(true);
     let mut body = page("provider-detail", &p.label, p.description.as_deref(), t)
@@ -72,7 +70,8 @@ pub(super) fn render(
                     t.surface1,
                     t.foreground,
                     |s, _| {
-                        let server_id = host_id(s).unwrap_or_default().to_owned();
+                        let server_id =
+                            s.settings_target_server_id().unwrap_or_default().to_owned();
                         if let Some(provider) = s.provider_settings.selected.clone() {
                             send(
                                 s,

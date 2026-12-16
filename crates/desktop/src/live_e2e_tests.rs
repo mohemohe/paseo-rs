@@ -931,29 +931,123 @@ fn run_scenario(backend: &Backend) -> String {
 
 #[test]
 fn connected_hosts_observes_a_second_offline_test_daemon_going_online() {
+    with_connected_hosts(|_, _, _, _| {});
+}
+
+#[test]
+fn connected_hosts_routes_provider_settings_and_plugin_toggle() {
+    with_connected_hosts(|rt, tokio, remote, home| {
+        let ConnectionStatus::Connected { endpoint } = &rt.state.connection else {
+            panic!("manager disconnected");
+        };
+        let mut a = tokio.block_on(test_client(endpoint, home));
+        let mut b = tokio.block_on(test_client(&remote.local_addr().to_string(), home));
+        let id = b.server_info().server_id.as_str().to_owned();
+        let before = tokio.block_on(a.get_daemon_config()).unwrap();
+        assert_eq!(before.plugins_enabled, Some(false));
+        tokio
+            .block_on(
+                b.set_daemon_config(
+                    serde_json::from_value(json!({
+                        "providers": {"claude": {"label": "Remote Claude", "enabled": false}}
+                    }))
+                    .unwrap(),
+                ),
+            )
+            .unwrap();
+
+        let started = Instant::now();
+        rt.update(|s, _| {
+            s.onboarding = crate::state::Onboarding::Hidden;
+            crate::state::open_settings(s);
+            s.select_settings_host(Some(id.clone()));
+        });
+        rt.frame(0.);
+        rt.click("settings-nav-providers");
+        assert_eq!(
+            rt.state.settings_section,
+            crate::state::SettingsSection::Providers
+        );
+        pump_until(rt, started, "routed provider catalogue", |rt| {
+            assert_eq!(rt.state.remote_settings.error, None);
+            rt.state.host_providers.is_some() && rt.state.remote_settings.info.is_some()
+        });
+        let entries = rt.state.host_providers.as_ref().unwrap().as_ref().unwrap();
+        assert!(entries.iter().any(|entry| entry.id == "claude"
+            && entry.label == "Remote Claude"
+            && entry.enabled == Some(false)));
+        assert_eq!(
+            rt.state.provider_settings.config.as_ref().unwrap()["claude"]["label"],
+            "Remote Claude"
+        );
+        assert_eq!(
+            rt.state.remote_settings.info.as_ref().unwrap().server_id,
+            id
+        );
+        rt.click("settings-nav-plugins");
+        pump_until(rt, started, "routed plugin settings", |rt| {
+            !rt.state.remote_settings.busy && rt.find("plugin-global-toggle").is_some()
+        });
+        assert!(rt.find("settings-remote-unavailable").is_some());
+        assert!(rt.find("plugin-tabs").is_none());
+        assert_eq!(rt.state.remote_settings.plugins_enabled, Some(false));
+        rt.click("plugin-global-toggle");
+        pump_until(rt, started, "routed plugin change", |rt| {
+            assert_eq!(rt.state.remote_settings.error, None);
+            rt.state.remote_settings.plugins_enabled == Some(true)
+        });
+        assert_eq!(
+            tokio
+                .block_on(b.get_daemon_config())
+                .unwrap()
+                .plugins_enabled,
+            Some(true)
+        );
+        assert_eq!(tokio.block_on(a.get_daemon_config()).unwrap(), before);
+        eprintln!("verified routed provider catalogue and pluginsEnabled on B; A unchanged");
+    });
+}
+
+const OFFLINE_HOST_CONFIG: &str =
+    r#"{"daemon":{"listen":"0"},"agents":{"providers":{"claude":{"enabled":false}}}}"#;
+
+async fn start_test_host(home: &Path, listen: String) -> DaemonHandle {
+    tokio::time::timeout(
+        WAIT,
+        paseo_daemon::start_daemon_with_integrations(
+            DaemonConfig {
+                paseo_home: home.to_owned(),
+                listen,
+            },
+            offline_daemon::integrations(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+}
+
+fn with_connected_hosts(
+    check: impl FnOnce(&mut Runtime<State>, &tokio::runtime::Runtime, &DaemonHandle, &Path),
+) {
     let tokio = test_tokio();
     let remote_home = tempfile::tempdir().unwrap();
-    let remote = tokio.block_on(async {
-        tokio::time::timeout(
-            WAIT,
-            paseo_daemon::start_daemon_with_integrations(
-                DaemonConfig {
-                    paseo_home: remote_home.path().to_owned(),
-                    listen: "0".to_owned(),
-                },
-                offline_daemon::integrations(),
-            ),
-        )
-        .await
-        .unwrap()
-        .unwrap()
+    std::fs::write(remote_home.path().join("config.json"), OFFLINE_HOST_CONFIG).unwrap();
+    let remote = tokio.block_on(start_test_host(remote_home.path(), "0".into()));
+    with_connected_manager(remote.local_addr().to_string(), |rt, home| {
+        check(rt, &tokio, &remote, home);
     });
+    tokio.block_on(async {
+        tokio::time::timeout(WAIT, remote.shutdown())
+            .await
+            .unwrap()
+            .unwrap();
+    });
+}
+
+fn with_connected_manager(address: String, check: impl FnOnce(&mut Runtime<State>, &Path)) {
     let home = tempfile::tempdir().unwrap();
-    std::fs::write(
-        home.path().join("config.json"),
-        r#"{"daemon":{"listen":"0"}}"#,
-    )
-    .unwrap();
+    std::fs::write(home.path().join("config.json"), OFFLINE_HOST_CONFIG).unwrap();
     let handle = bridge::spawn(
         BridgeOptions {
             daemon_integrations: offline_daemon::integrations(),
@@ -974,7 +1068,7 @@ fn connected_hosts_observes_a_second_offline_test_daemon_going_online() {
     });
     rt.update(|state, _| {
         crate::state::open_add_host(state);
-        state.host_management.connection = rune::TextEdit::new(remote.local_addr().to_string());
+        state.host_management.connection = rune::TextEdit::new(address);
         state.host_management.label = rune::TextEdit::new("Second daemon");
         crate::state::submit_connected_host(state);
     });
@@ -987,10 +1081,85 @@ fn connected_hosts_observes_a_second_offline_test_daemon_going_online() {
                     && host.status == paseo_protocol::HostStatus::Online
             })
     });
-    handle.commands.send(bridge::BridgeCommand::Shutdown).unwrap();
+    check(&mut rt, home.path());
+    handle
+        .commands
+        .send(bridge::BridgeCommand::Shutdown)
+        .unwrap();
     handle.done.recv_timeout(WAIT).unwrap();
-    tokio.block_on(async {
-        tokio::time::timeout(WAIT, remote.shutdown()).await.unwrap().unwrap();
+}
+
+// The first worker runs in a child so the replacement can reuse its home and
+// endpoint while reporting a genuinely different PID to daemon.getStatus.
+#[test]
+fn connected_hosts_restarts_remote_worker() {
+    const CHILD: &str = "PASEO_DESKTOP_TEST_RESTART_HOME";
+    let tokio = test_tokio();
+    if let Some(home) = std::env::var_os(CHILD) {
+        tokio.block_on(async {
+            let daemon = start_test_host(Path::new(&home), "0".into()).await;
+            let request = tokio::time::timeout(WAIT, daemon.wait_restart_request())
+                .await
+                .unwrap();
+            assert!(
+                request
+                    .reason
+                    .unwrap()
+                    .starts_with("settings_daemon_restart_")
+            );
+            tokio::time::timeout(WAIT, daemon.shutdown())
+                .await
+                .unwrap()
+                .unwrap();
+        });
+        return;
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("config.json"), OFFLINE_HOST_CONFIG).unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "live_e2e_tests::connected_hosts_restarts_remote_worker",
+        ])
+        .env(CHILD, home.path())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    let address = loop {
+        if let Ok((_, address)) = paseo_client::running_daemon_listen(home.path()) {
+            break address;
+        }
+        assert!(child.try_wait().unwrap().is_none() && started.elapsed() < WAIT);
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    with_connected_manager(address.clone(), |rt, _| {
+        let id = rt.state.connected_hosts[0].server_id.0.clone().unwrap();
+        rt.update(|s, _| {
+            s.select_settings_host(Some(id.clone()));
+            crate::state::request_daemon_restart(s);
+        });
+        assert!(child.wait().unwrap().success());
+        pump(rt, started);
+        assert_eq!(
+            rt.state.daemon_action,
+            crate::state::DaemonAction::Restarting(id.clone())
+        );
+        let replacement = tokio.block_on(start_test_host(home.path(), address));
+        pump_until(rt, started, "remote PID replacement", |rt| {
+            if let crate::state::DaemonAction::Error(message) = &rt.state.daemon_action {
+                panic!("{message}");
+            }
+            rt.state.daemon_action == crate::state::DaemonAction::Restarted
+        });
+        assert_eq!(rt.state.managed_host.as_ref(), Some(&id));
+        assert!(rt.state.is_connected());
+        tokio.block_on(async {
+            tokio::time::timeout(WAIT, replacement.shutdown())
+                .await
+                .unwrap()
+                .unwrap();
+        });
     });
 }
 

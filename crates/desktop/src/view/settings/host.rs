@@ -1,5 +1,5 @@
 use super::*;
-use crate::state::{host_display_label, open_add_host};
+use crate::state::{custom_host_label, host_display_label, open_add_host};
 use paseo_protocol::{ConnectedHost, HostStatus};
 use rune_kit::{Kit, Placement, Popover};
 
@@ -10,6 +10,20 @@ pub(super) fn display_label(host: &ConnectedHost) -> &str {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(&host.target_description)
+}
+
+fn remote_label<'a>(state: &'a State, host: &'a ConnectedHost) -> &'a str {
+    host.server_id
+        .as_option()
+        .and_then(|id| custom_host_label(state, id))
+        .unwrap_or_else(|| display_label(host))
+}
+
+pub(super) fn selected_label(state: &State) -> String {
+    state.selected_remote().map_or_else(
+        || host_display_label(state),
+        |host| remote_label(state, host).to_owned(),
+    )
 }
 
 pub(super) fn status_label(status: HostStatus) -> &'static str {
@@ -55,7 +69,7 @@ fn option(state: &State, host: Option<&ConnectedHost>, local_status: HostStatus,
     let selectable = host.is_none_or(|h| h.enabled && status == HostStatus::Online);
     let label = host.map_or_else(
         || host_display_label(state),
-        |h| display_label(h).to_owned(),
+        |h| remote_label(state, h).to_owned(),
     );
     let key = host.map_or("self", |h| h.registration_id.as_str());
     let mut item = picker_row(t)
@@ -86,9 +100,7 @@ fn option(state: &State, host: Option<&ConnectedHost>, local_status: HostStatus,
         );
     }
     item.on_press(move |s: &mut State| {
-        s.managed_host = id.clone();
-        s.host_management.picker_open = false;
-        s.provider_settings.select(None);
+        s.select_settings_host(id.clone());
     })
 }
 
@@ -98,18 +110,24 @@ pub(super) fn header(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -
         ConnectionStatus::Connecting { .. } => HostStatus::Connecting,
         ConnectionStatus::Disconnected { .. } => HostStatus::Offline,
     };
-    let remote = state.managed_host.as_ref().and_then(|id| {
-        state
-            .connected_hosts
-            .iter()
-            .filter(|h| h.enabled && h.server_id.as_option() == Some(id))
-            .max_by_key(|h| h.status == HostStatus::Online)
-    });
+    let remote = state.selected_remote();
     let (label, status, version) = match remote {
         Some(h) => (
-            display_label(h).to_owned(),
-            dot(h.status, t),
-            h.version.as_value(),
+            remote_label(state, h).to_owned(),
+            dot(
+                if state.is_connected() {
+                    h.status
+                } else {
+                    local_status
+                },
+                t,
+            ),
+            state
+                .remote_settings
+                .info
+                .as_ref()
+                .and_then(|info| info.version.as_ref())
+                .or_else(|| h.version.as_value()),
         ),
         None => (
             host_display_label(state),

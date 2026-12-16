@@ -74,6 +74,8 @@ use crate::timeline::{
     UnknownDetail, UnknownValue,
 };
 
+mod host_settings;
+use host_settings::{host_client, manager_client, remote_settings, restart_host, server_info_view, update_host};
 mod queue;
 
 #[cfg(test)]
@@ -505,6 +507,8 @@ pub enum BridgeCommand {
         server_id: String,
         registration_id: String,
     },
+    FetchRemoteSettings { server_id: String },
+    SetRemotePluginsEnabled { server_id: String, enabled: bool },
     FetchHostProviders { server_id: String },
     RefreshHostProvider { server_id: String, provider: String },
     PatchHostProviders {
@@ -862,6 +866,8 @@ impl std::fmt::Debug for BridgeCommand {
                 .field("server_id", server_id)
                 .finish(),
             Self::UpdateDaemon { .. } => formatter.write_str("UpdateDaemon"),
+            Self::FetchRemoteSettings { .. } => formatter.write_str("FetchRemoteSettings"),
+            Self::SetRemotePluginsEnabled { .. } => formatter.write_str("SetRemotePluginsEnabled"),
             Self::FetchHostProviders { .. } => formatter.write_str("FetchHostProviders"),
             Self::RefreshHostProvider { .. } => formatter.write_str("RefreshHostProvider"),
             Self::AddConnectedHost { .. } => formatter.write_str("AddConnectedHost"),
@@ -1208,9 +1214,14 @@ pub enum BridgeEvent {
         server_id: String,
         endpoint: String,
     },
-    DaemonRestart(Result<(), String>),
-    DaemonUpdateProgress(paseo_protocol::DaemonUpdatePhase),
-    DaemonUpdate(Result<String, String>),
+    DaemonRestart { server_id: String, result: Result<(), String> },
+    DaemonUpdateProgress { server_id: String, phase: paseo_protocol::DaemonUpdatePhase },
+    DaemonUpdate { server_id: String, result: Result<String, String> },
+    RemoteSettings {
+        server_id: String,
+        info: Option<crate::state::ServerInfoView>,
+        plugins_enabled: Result<bool, String>,
+    },
     HostProviders {
         server_id: String,
         entries: Result<Vec<crate::state::HostProviderView>, String>,
@@ -2929,6 +2940,7 @@ const MAX_IDLE_COMPOSER_CONNECTIONS: usize = 1;
 /// Opens the extra composer connections requests of different lanes run on.
 #[derive(Clone)]
 struct ComposerConnector {
+    manager_id: String,
     endpoint: String,
     home: PathBuf,
     timeout: Duration,
@@ -3231,18 +3243,7 @@ async fn run_bridge(
         let _ = emit(
             &events,
             &waker,
-            BridgeEvent::ServerInfo(crate::state::ServerInfoView {
-                server_id: info.server_id.as_str().to_owned(),
-                hostname: info.hostname.clone(),
-                version: info.version.clone(),
-                features: info
-                    .features
-                    .iter()
-                    .flatten()
-                    .filter(|(_, value)| value.as_bool() == Some(true))
-                    .map(|(name, _)| name.clone())
-                    .collect(),
-            }),
+            BridgeEvent::ServerInfo(server_info_view(&session.events_client)),
         );
         emit(
             &events,
@@ -3562,6 +3563,8 @@ fn drain_disconnected_commands(
             Ok(
                 command @ (BridgeCommand::RestartDaemon { .. }
                 | BridgeCommand::UpdateDaemon { .. }
+                | BridgeCommand::FetchRemoteSettings { .. }
+                | BridgeCommand::SetRemotePluginsEnabled { .. }
                 | BridgeCommand::FetchHostProviders { .. }
                 | BridgeCommand::RefreshHostProvider { .. }
                 | BridgeCommand::AddConnectedHost { .. }
@@ -3571,8 +3574,13 @@ fn drain_disconnected_commands(
             ) => {
                 let message = "デーモンに接続されていません".to_owned();
                 let event = match command {
-                    BridgeCommand::RestartDaemon { .. } => BridgeEvent::DaemonRestart(Err(message)),
-                    BridgeCommand::UpdateDaemon { .. } => BridgeEvent::DaemonUpdate(Err(message)),
+                    BridgeCommand::RestartDaemon { server_id } =>
+                        BridgeEvent::DaemonRestart { server_id, result: Err(message) },
+                    BridgeCommand::UpdateDaemon { server_id } =>
+                        BridgeEvent::DaemonUpdate { server_id, result: Err(message) },
+                    BridgeCommand::FetchRemoteSettings { server_id }
+                    | BridgeCommand::SetRemotePluginsEnabled { server_id, .. } =>
+                        BridgeEvent::RemoteSettings { server_id, info: None, plugins_enabled: Err(message) },
                     BridgeCommand::AddConnectedHost { server_id, .. }
                     | BridgeCommand::UpdateConnectedHost { server_id, .. }
                     | BridgeCommand::RemoveConnectedHost { server_id, .. } =>
@@ -3855,6 +3863,7 @@ async fn establish_session(
 
     Ok(Box::new(ConnectedSession {
         composer_connector: ComposerConnector {
+            manager_id: events_client.server_info().server_id.as_str().to_owned(),
             endpoint: endpoint.clone(),
             home: options.home.clone(),
             timeout: options.connect_timeout,
@@ -3930,49 +3939,6 @@ async fn directory_retry_due(due: Option<time::Instant>) {
     }
 }
 
-async fn host_client(
-    connector: &ComposerConnector,
-    server_id: &str,
-) -> Result<DaemonClient, String> {
-    let client = connector.connect().await.map_err(|e| e.to_string())?;
-    if client.server_info().server_id.as_str() != server_id {
-        return Err("接続先のホストが変更されました".into());
-    }
-    Ok(client)
-}
-
-async fn restart_host(connector: &ComposerConnector, server_id: &str) -> Result<(), String> {
-    host_client(connector, server_id)
-        .await?
-        .restart_server(Some(format!("settings_daemon_restart_{server_id}")))
-        .await
-        .map(|_| ())
-        .map_err(|e| e.to_string())
-}
-
-async fn update_host(
-    connector: &ComposerConnector,
-    server_id: &str,
-    progress: impl FnMut(paseo_protocol::DaemonUpdatePhase) + Send,
-) -> Result<String, String> {
-    let mut client = host_client(connector, server_id).await?;
-    if !client.supports_daemon_self_update() {
-        return Err("このデーモンは更新に対応していません".into());
-    }
-    let result = client
-        .daemon_update_with_progress(progress)
-        .await
-        .map_err(|e| e.to_string())?;
-    if result.success {
-        Ok(result.new_version.0.unwrap_or_default())
-    } else {
-        Err(result
-            .error
-            .0
-            .unwrap_or_else(|| "更新に失敗しました".into()))
-    }
-}
-
 fn provider_config(mut config: paseo_protocol::MutableDaemonConfig) -> serde_json::Value {
     config.extra.remove("providers").unwrap_or_default()
 }
@@ -3984,12 +3950,18 @@ fn connected_host_error(error: paseo_client::ClientError) -> String {
 
 async fn settings_command(connector: &ComposerConnector, command: BridgeCommand) -> BridgeEvent {
     match command {
+        BridgeCommand::FetchRemoteSettings { server_id } => {
+            remote_settings(connector, server_id, None).await
+        }
+        BridgeCommand::SetRemotePluginsEnabled { server_id, enabled } => {
+            remote_settings(connector, server_id, Some(enabled)).await
+        }
         BridgeCommand::AddConnectedHost { server_id, connection, label } => {
             let input = paseo_protocol::HostsAddInput {
                 connection, label, metadata: None, source_key: None,
             };
             let result = async {
-                host_client(connector, &server_id).await?.hosts_add(input).await
+                manager_client(connector, &server_id).await?.hosts_add(input).await
                     .map(|_| ()).map_err(connected_host_error)
             }.await;
             BridgeEvent::ConnectedHostChange { server_id, result }
@@ -4001,14 +3973,14 @@ async fn settings_command(connector: &ComposerConnector, command: BridgeCommand)
                 ..Default::default()
             };
             let result = async {
-                host_client(connector, &server_id).await?.hosts_update(&registration_id, patch).await
+                manager_client(connector, &server_id).await?.hosts_update(&registration_id, patch).await
                     .map(|_| ()).map_err(connected_host_error)
             }.await;
             BridgeEvent::ConnectedHostChange { server_id, result }
         }
         BridgeCommand::RemoveConnectedHost { server_id, registration_id } => {
             let result = async {
-                host_client(connector, &server_id).await?.hosts_remove(&registration_id).await
+                manager_client(connector, &server_id).await?.hosts_remove(&registration_id).await
                     .map(|_| ()).map_err(connected_host_error)
             }.await;
             BridgeEvent::ConnectedHostChange { server_id, result }
@@ -5021,15 +4993,17 @@ async fn run_connected(
                                 waker,
                             );
                         }
-                        Ok(BridgeCommand::RestartDaemon { server_id }) => {
+                        Ok(BridgeCommand::RestartDaemon { server_id }) if server_id == checkout_connector.manager_id => {
                             // Keep the acknowledgement ordered before any subsequent handshake.
                             if cache.daemon.owned.is_none() {
                                 cache.daemon.suppress_start_until = Some(time::Instant::now() + Duration::from_secs(60));
                             }
                             let result = restart_host(&checkout_connector, &server_id).await;
-                            emit(events, waker, BridgeEvent::DaemonRestart(result));
+                            emit(events, waker, BridgeEvent::DaemonRestart { server_id, result });
                         }
-                        Ok(command @ (BridgeCommand::UpdateDaemon { .. } | BridgeCommand::FetchHostProviders { .. }
+                        Ok(command @ (BridgeCommand::UpdateDaemon { .. } | BridgeCommand::RestartDaemon { .. }
+                            | BridgeCommand::FetchRemoteSettings { .. } | BridgeCommand::SetRemotePluginsEnabled { .. }
+                            | BridgeCommand::FetchHostProviders { .. }
                             | BridgeCommand::AddConnectedHost { .. } | BridgeCommand::UpdateConnectedHost { .. }
                             | BridgeCommand::RemoveConnectedHost { .. }
                             | BridgeCommand::RefreshHostProvider { .. } | BridgeCommand::PatchHostProviders { .. })) => {
@@ -5038,13 +5012,20 @@ async fn run_connected(
                             let events = events.clone();
                             let waker = waker.clone();
                             cache.host_tasks.spawn(async move {
-                                let event = if let BridgeCommand::UpdateDaemon { server_id } = command {
-                                    let result = update_host(&connector, &server_id, |phase| {
-                                        emit(&events, &waker, BridgeEvent::DaemonUpdateProgress(phase));
-                                    }).await;
-                                    BridgeEvent::DaemonUpdate(result)
-                                } else {
-                                    settings_command(&connector, command).await
+                                let event = match command {
+                                    BridgeCommand::RestartDaemon { server_id } => {
+                                        let result = restart_host(&connector, &server_id).await;
+                                        BridgeEvent::DaemonRestart { server_id, result }
+                                    }
+                                    BridgeCommand::UpdateDaemon { server_id } => {
+                                        let result = update_host(&connector, &server_id, |phase| {
+                                            emit(&events, &waker, BridgeEvent::DaemonUpdateProgress {
+                                                server_id: server_id.clone(), phase,
+                                            });
+                                        }).await;
+                                        BridgeEvent::DaemonUpdate { server_id, result }
+                                    }
+                                    command => settings_command(&connector, command).await,
                                 };
                                 emit(&events, &waker, event);
                             });
@@ -12279,7 +12260,7 @@ fn desktop_owned_daemon_restarts_on_same_endpoint() {
                 BridgeEvent::ConnectionChanged(ConnectionStatus::Connected { endpoint }) => {
                     return (id.unwrap(), endpoint);
                 }
-                BridgeEvent::DaemonRestart(Err(message)) => panic!("{message}"),
+                BridgeEvent::DaemonRestart { result: Err(message), .. } => panic!("{message}"),
                 _ => {}
             }
         }

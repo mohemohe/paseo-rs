@@ -50,6 +50,12 @@ pub(super) fn settings_page(
         SettingsSection::Shortcuts => shortcuts::shortcuts_page(state, t),
         SettingsSection::About => about::about_page(t),
         SettingsSection::Providers => providers::providers_page(state, t, kit, layer),
+        SettingsSection::Projects if state.managed_host.is_some() => {
+            page("settings-projects", "プロジェクト", None, t).child(remote_unavailable(t))
+        }
+        SettingsSection::Usage if state.managed_host.is_some() => {
+            page("settings-usage", "使用状況", None, t).child(remote_unavailable(t))
+        }
         SettingsSection::Projects => projects::projects_page(state, t),
         SettingsSection::Usage => usage::usage_page(state, t),
         SettingsSection::Appearance => {
@@ -610,6 +616,15 @@ fn sidebar_footer_rows(state: &State, t: &Theme) -> Vec<El> {
     rows
 }
 
+fn remote_unavailable(t: &Theme) -> El {
+    value_text(
+        "settings-remote-unavailable",
+        "リモートホストではまだ利用できません",
+        t,
+    )
+    .role("status")
+}
+
 fn plugins_page(state: &State, t: &Theme, kit: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
     let mut page = page(
         "plugin-panel",
@@ -618,6 +633,13 @@ fn plugins_page(state: &State, t: &Theme, kit: &rune_kit::Kit, layer: &mut Vec<E
         t,
     )
     .label("Plugin settings");
+
+    if state.managed_host.is_some() {
+        return page.child(gallery::remote_controls(state, t)).child(
+            section("plugin-remote-list", "インストール済みプラグインとギャラリー", t)
+                .child(remote_unavailable(t)),
+        );
+    }
 
     if state.live_mode && !state.is_connected() {
         page.push_child(
