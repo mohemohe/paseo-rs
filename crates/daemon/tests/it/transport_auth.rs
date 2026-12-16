@@ -82,6 +82,26 @@ async fn unix_socket_replaces_stale_file_and_is_removed_on_shutdown() {
     let pid: Value =
         serde_json::from_slice(&fs::read(home.path().join("paseo.pid")).unwrap()).unwrap();
     assert_eq!(pid["listen"], handle.listen_address());
+    check_upgrade(
+        UnixStream::connect(&socket).await.unwrap(),
+        "evil.example",
+        None,
+        Some("Host not allowed"),
+    )
+    .await;
+    check_upgrade(
+        UnixStream::connect(&socket).await.unwrap(),
+        "localhost",
+        Some("http://evil.example"),
+        Some("Origin not allowed"),
+    )
+    .await;
+    check_download_host(
+        UnixStream::connect(&socket).await.unwrap(),
+        400,
+        "Missing download token",
+    )
+    .await;
     let stream = UnixStream::connect(&socket).await.unwrap();
     let (mut client, _) = bounded(client_async("ws://localhost/ws", stream))
         .await
@@ -592,5 +612,125 @@ async fn change_validates_current_password_and_evicts_password_session() {
             (4401, "Incorrect password".into())
         );
     }
+    shutdown_cleanly(handle).await;
+}
+
+async fn check_download_host(
+    mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    status: u16,
+    error: &str,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    bounded(stream.write_all(b"GET /api/files/download HTTP/1.1\r\nHost: evil.example\r\n\r\n"))
+        .await
+        .unwrap();
+    let mut response = String::new();
+    bounded(stream.read_to_string(&mut response)).await.unwrap();
+    assert!(
+        response.starts_with(&format!("HTTP/1.1 {status} ")),
+        "{response}"
+    );
+    assert!(
+        response.ends_with(&json!({"error":error}).to_string()),
+        "{response}"
+    );
+}
+
+async fn check_upgrade(
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    host: &str,
+    origin: Option<&str>,
+    rejection: Option<&str>,
+) {
+    use tokio_tungstenite::tungstenite::{Error, client::IntoClientRequest};
+    let mut request = "ws://localhost/ws".into_client_request().unwrap();
+    request.headers_mut().insert("Host", host.parse().unwrap());
+    if let Some(origin) = origin {
+        request
+            .headers_mut()
+            .insert("Origin", origin.parse().unwrap());
+    }
+    match bounded(tokio_tungstenite::client_async(request, stream)).await {
+        Ok((_, response)) => {
+            assert_eq!(rejection, None);
+            assert_eq!(response.status(), 101);
+        }
+        Err(Error::Http(response)) => {
+            assert_eq!(response.status(), 403);
+            assert_eq!(
+                response.body().as_deref(),
+                Some(rejection.unwrap().as_bytes())
+            );
+        }
+        Err(error) => panic!("{error}"),
+    }
+}
+
+#[tokio::test]
+async fn upgrade_checks_host_before_origin() {
+    let home = tempfile::tempdir().unwrap();
+    let handle = start_test_daemon(&home).await;
+    check_download_host(
+        tokio::net::TcpStream::connect(handle.local_addr())
+            .await
+            .unwrap(),
+        403,
+        "Invalid Host header",
+    )
+    .await;
+    for (host, origin, rejection) in [
+        ("localhost", Some("https://app.paseo.sh"), None),
+        ("localhost", None, None),
+        ("127.0.0.1:1234", Some("http://[::1]:1234"), None),
+        ("dev.localhost", Some("https://dev.localhost"), None),
+        ("192.168.1.2", Some("paseo://app"), None),
+        (
+            "localhost",
+            Some("http://evil.example"),
+            Some("Origin not allowed"),
+        ),
+        (
+            "localhost",
+            Some("http://127.0.0.2"),
+            Some("Origin not allowed"),
+        ),
+        ("evil.example:1234", None, Some("Host not allowed")),
+        (
+            "evil.example",
+            Some("http://evil.example"),
+            Some("Host not allowed"),
+        ),
+    ] {
+        check_upgrade(
+            tokio::net::TcpStream::connect(handle.local_addr())
+                .await
+                .unwrap(),
+            host,
+            origin,
+            rejection,
+        )
+        .await;
+    }
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test]
+async fn upgrade_accepts_configured_hosts_and_origins() {
+    let home = tempfile::tempdir().unwrap();
+    let config = json!({"daemon": {
+        "allowedHosts": [".example.org"],
+        "cors": {"allowedOrigins": ["https://app.example"]}
+    }});
+    fs::write(home.path().join("config.json"), config.to_string()).unwrap();
+    let handle = start_test_daemon(&home).await;
+    check_upgrade(
+        tokio::net::TcpStream::connect(handle.local_addr())
+            .await
+            .unwrap(),
+        "Daemon.Example.org:1234",
+        Some("https://app.example"),
+        None,
+    )
+    .await;
     shutdown_cleanly(handle).await;
 }

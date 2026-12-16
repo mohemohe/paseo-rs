@@ -587,6 +587,11 @@ async fn start_daemon_internal(
     .await
     .map_err(join_error)??;
 
+    let main_tcp = match &main {
+        listener::Target::Tcp(host, port) => Some((host.clone(), *port)),
+        #[cfg(unix)]
+        listener::Target::Unix(_) => None,
+    };
     let listener = match Listener::bind(main).await {
         Ok(listener) => listener,
         Err(source) => {
@@ -615,6 +620,7 @@ async fn start_daemon_internal(
     info.password_managed_by_env = Some(password.managed_by_env());
     let server_info = Arc::new(info);
     let launch = crate::services::LaunchState {
+        main_tcp,
         extra_listeners: extras
             .into_iter()
             .map(|address| {
@@ -1349,7 +1355,10 @@ async fn run_connection(
         listener::Incoming::Unix(_) => None,
     };
     let mut user_agent = None;
-    let Some(stream) = stream.websocket(&services.download_tokens).await else {
+    let Some(stream) = stream
+        .websocket(&services.download_tokens, &services.daemon_config.policy)
+        .await
+    else {
         return;
     };
     let mut bearer = None;
@@ -1363,6 +1372,22 @@ async fn run_connection(
                     .expect("static handshake rejection response is valid"));
             }
 
+            let policy = services.daemon_config.policy.borrow();
+            let forbidden = |reason: &str| {
+                tungstenite::http::Response::builder()
+                    .status(StatusCode::FORBIDDEN)
+                    .body(Some(reason.to_owned()))
+                    .expect("valid forbidden response")
+            };
+            let header = |name: &str| request.headers().get(name).map_or(Ok(""), |v| v.to_str());
+            let host = header("host").map_err(|_| forbidden("Host not allowed"))?;
+            if !host.is_empty() && !policy.allows_host(host) {
+                return Err(forbidden("Host not allowed"));
+            }
+            let origin = header("origin").map_err(|_| forbidden("Origin not allowed"))?;
+            if !origin.is_empty() && !policy.allows_origin(origin, host) {
+                return Err(forbidden("Origin not allowed"));
+            }
             let mut response = response;
             let (protocol, token) =
                 admission::upgrade_credentials(request, services.password.configured());

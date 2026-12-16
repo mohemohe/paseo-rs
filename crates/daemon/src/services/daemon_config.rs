@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use paseo_core::config::{
-    PersistedConfig, default_persisted_config, parse_persisted_config_str,
+    PersistedConfig, RequestPolicy, default_persisted_config, parse_persisted_config_str,
     read_persisted_config_document, resolve_managed_listen_address,
 };
 use paseo_core::write_private_file_atomic;
@@ -28,6 +28,7 @@ use view::wire_config;
 
 #[derive(Clone)]
 pub(crate) struct DaemonConfigStore {
+    pub(crate) policy: tokio::sync::watch::Receiver<RequestPolicy>,
     home: PathBuf,
     state: Arc<Mutex<Snapshots>>,
     config_gate: Arc<RwLock<()>>,
@@ -37,6 +38,8 @@ pub(crate) struct DaemonConfigStore {
 }
 
 struct Snapshots {
+    policy: tokio::sync::watch::Sender<RequestPolicy>,
+    main_tcp: Option<(String, u16)>,
     plugins_enabled: bool,
     startup: PersistedConfig,
     last: Value,
@@ -126,9 +129,16 @@ impl DaemonConfigStore {
         // Startup already runs on the blocking pool. As with the plugin service,
         // an unreadable config must not prevent fixing it and retrying via RPC.
         let initial = Document::read(&home).unwrap_or_else(|_| Document::missing());
+        let (sender, policy) = tokio::sync::watch::channel(RequestPolicy::resolve(
+            &initial.persisted,
+            launch.main_tcp.as_ref().map(|(h, p)| (h.as_str(), *p)),
+        ));
         Self {
+            policy,
             home,
             state: Arc::new(Mutex::new(Snapshots {
+                policy: sender,
+                main_tcp: launch.main_tcp.clone(),
                 plugins_enabled: initial.persisted.plugins_enabled.unwrap_or(false),
                 last: json!(initial.persisted),
                 startup: initial.persisted,
@@ -380,6 +390,13 @@ impl DaemonConfigStore {
 }
 
 impl Snapshots {
+    fn update_policy(&self, config: &PersistedConfig) {
+        self.policy.send_replace(RequestPolicy::resolve(
+            config,
+            self.main_tcp.as_ref().map(|(h, p)| (h.as_str(), *p)),
+        ));
+    }
+
     fn set(
         &mut self,
         home: &Path,
@@ -400,6 +417,7 @@ impl Snapshots {
                     && persisted["daemon"]["agentProfiles"] != before["daemon"]["agentProfiles"]);
         if changed || hidden_change {
             Document::save(home, data)?;
+            self.update_policy(&parsed);
             // Only acknowledge this patch. Concurrent edits already on disk
             // still belong in the next reload's path report.
             record_changes(&mut self.last, &before, &persisted);
@@ -475,6 +493,7 @@ impl Snapshots {
         }
         // A compacted owner is fully live only when all its edits are.
         applied.retain(|path| !restart.contains(path));
+        self.update_policy(&doc.persisted);
         self.last = persisted;
         self.view = doc.view;
         DaemonConfigReloadResponsePayload {
@@ -488,7 +507,10 @@ impl Snapshots {
 
 fn live_owner(path: &str) -> Option<&str> {
     match path {
-        "daemon.usage.enabled" | "worktrees.root" => Some(path),
+        "daemon.hostnames"
+        | "daemon.cors.allowedOrigins"
+        | "daemon.usage.enabled"
+        | "worktrees.root" => Some(path),
         _ if belongs(path, "agents.skills.selection") => Some("agents.skills.selection"),
         _ if live_provider_field(path) => Some("agents.providers"),
         _ => None,

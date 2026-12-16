@@ -75,6 +75,7 @@ pub(crate) struct ExtraListener {
 }
 
 pub(crate) struct LaunchState {
+    pub(crate) main_tcp: Option<(String, u16)>,
     pub(crate) extra_listeners: Vec<Arc<ExtraListener>>,
     pub(crate) password: Arc<password::PasswordStore>,
     pub(crate) local_credential: String,
