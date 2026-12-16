@@ -449,8 +449,129 @@ async fn routed_binary_upload_and_plugin_response() {
     let (id, data) = decode_host_route_frame(&frame).unwrap();
     assert_eq!(id, route);
     assert_eq!(data, [0x21, 3, b'o', b'u', b't', 0, 255]);
+
+    // The client adapter must preserve both directions of the binary protocol.
+    let mut routed = routed_client(&a, server.as_str().unwrap()).await.unwrap();
+    let file = routed
+        .upload_file("bytes.bin", mime, &bytes, Some(modified))
+        .await
+        .unwrap();
+    assert!(std::path::Path::new(&file.path).starts_with(bh.path()));
+    assert_eq!(std::fs::read(file.path).unwrap(), bytes);
+    assert_eq!(
+        routed
+            .invoke_plugin_rpc_output("subscriptions", "bytes", Some(json!({})))
+            .await
+            .unwrap(),
+        paseo_client::PluginRpcOutput::Binary(vec![0, 255])
+    );
+    routed.close().await;
     a.shutdown().await.unwrap();
     b.shutdown().await.unwrap();
+}
+
+async fn routed_client(
+    manager: &paseo_daemon::DaemonHandle,
+    server_id: &str,
+) -> Result<paseo_client::DaemonClient, paseo_client::ClientError> {
+    use paseo_client::{ClientIdentity, DaemonClient};
+    let home = tempfile::tempdir().unwrap();
+    let identity = ClientIdentity::new(
+        paseo_protocol::ClientType::Cli,
+        "cli",
+        "1.0.0",
+        "cli-client-id",
+    );
+    DaemonClient::connect_routed(
+        &manager.local_addr().to_string(),
+        home.path(),
+        Duration::from_secs(10),
+        &identity,
+        server_id,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn routed_client_config_subscription_and_disconnect() {
+    use paseo_client::ClientError;
+    use paseo_protocol::{
+        MutableDaemonConfigPatch, SessionEventSubscription, SessionOutboundMessage,
+    };
+
+    let (ah, bh) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = start(ah.path()).await;
+    let b = start(bh.path()).await;
+    let mut admin = Client::connect(&a, None).await;
+    let mut direct = Client::connect(&b, None).await;
+    let server = connect_host(&mut admin, &b).await;
+    let id = server.as_str().unwrap();
+    assert!(matches!(
+        routed_client(&a, "missing").await,
+        Err(ClientError::Rpc { code: Some(code), message, .. })
+            if code == "host_unknown" && message == "Unknown host missing"
+    ));
+    let mut client = routed_client(&a, id).await.unwrap();
+    assert_eq!(client.server_info().server_id.as_str(), id);
+    assert_eq!(
+        client.get_daemon_config().await.unwrap().plugins_enabled,
+        Some(false)
+    );
+    let subscription = client
+        .observe_events(&[SessionEventSubscription::StatusDaemonConfigChanged], None)
+        .await
+        .unwrap()
+        .unwrap()
+        .subscription_id
+        .unwrap();
+    let updated = client
+        .set_daemon_config(MutableDaemonConfigPatch {
+            plugins_enabled: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(updated.plugins_enabled, Some(true));
+    let event = timeout(Duration::from_secs(5), client.next_session_message())
+        .await
+        .unwrap()
+        .unwrap();
+    let SessionOutboundMessage::OtherStatus { payload } = event else {
+        panic!("expected config event from B");
+    };
+    assert_eq!(
+        payload.str_field("subscriptionId"),
+        Some(subscription.as_str())
+    );
+    assert_eq!(
+        payload.daemon_config_changed().unwrap().unwrap().config["pluginsEnabled"],
+        true
+    );
+    for (target, expected) in [(&mut direct, true), (&mut admin, false)] {
+        let reply = target
+            .request(
+                json!({"type":"get_daemon_config_request"}),
+                "get_daemon_config_response",
+            )
+            .await;
+        assert_eq!(reply["config"]["pluginsEnabled"], expected);
+    }
+
+    b.shutdown().await.unwrap();
+    let error = timeout(Duration::from_secs(5), client.next_session_message())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(&error, ClientError::Closed { message } if message.starts_with("host_offline: ")),
+        "{error:?}"
+    );
+    assert!(client.is_closed());
+    assert!(matches!(
+        client.get_daemon_config().await,
+        Err(ClientError::Closed { .. })
+    ));
+    a.shutdown().await.unwrap();
 }
 
 async fn connect_host(admin: &mut Client, b: &paseo_daemon::DaemonHandle) -> Value {

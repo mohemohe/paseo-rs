@@ -5,8 +5,9 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::time::Duration;
 
-use futures_util::stream::{SplitSink, SplitStream};
-use futures_util::{SinkExt, StreamExt};
+mod transport;
+use transport::Transport;
+
 use paseo_core::{
     NativePidLockSystem, PidLockSystem, ensure_private_directory, write_new_private_file_atomic,
 };
@@ -29,17 +30,15 @@ use paseo_protocol::{
     WORKSPACE_ARCHIVE_UNDO_FEATURE, WORKSPACE_LABELS_FEATURE, WORKSPACE_MARK_UNREAD_FEATURE,
     WS_PROTOCOL_VERSION, WSInboundMessage, WSOutboundMessage, WorkspaceLabelListResponsePayload,
     WorkspaceLabelSyncCursor, decode_ws_outbound, encode_file_begin, encode_file_chunk,
-    encode_file_end, encode_ws_inbound, is_response_message_type, read_ws_outbound_lenient,
+    encode_file_end, is_response_message_type, read_ws_outbound_lenient,
 };
 use paseo_protocol::{
     OptionalNullable, PluginId, PluginRpcInvokeRequestPayload, PluginRpcSubscribeRequestPayload,
 };
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
-use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 use uuid::Uuid;
 
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -86,10 +85,6 @@ const LEGACY_SESSION_EVENTS: [SessionEventSubscription; 5] = [
     SessionEventSubscription::AgentPermissionRequest,
     SessionEventSubscription::AgentPermissionResolved,
 ];
-
-type DaemonWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
-type DaemonWriter = SplitSink<DaemonWebSocket, Message>;
-type DaemonReader = SplitStream<DaemonWebSocket>;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ClientIdentity {
@@ -819,16 +814,13 @@ impl Reply {
 }
 
 pub struct DaemonClient {
-    writer: Option<DaemonWriter>,
-    reader: Option<DaemonReader>,
+    transport: Option<Box<Transport>>,
     plugin_subscriptions: BTreeMap<String, SharedPluginQueue>,
     plugin_sequence: u64,
     pending_events: VecDeque<SessionOutboundMessage>,
     server_info: ServerInfoStatusPayload,
     request_timeout: Duration,
     unrecognized_frames: u64,
-    /// The transport failed or the daemon closed the connection.
-    transport_lost: bool,
 }
 
 /// An accepted `agent.timeline.set_subscription.request` or
@@ -848,52 +840,85 @@ impl DaemonClient {
         timeout_duration: Duration,
         identity: &ClientIdentity,
     ) -> Result<Self, ClientError> {
+        Self::connect_target(listen, client_home, timeout_duration, identity, None).await
+    }
+
+    /// Open a logical session on `server_id` via the managing daemon at `listen`.
+    /// The deadline covers both handshakes and the route.open request.
+    pub async fn connect_routed(
+        listen: &str,
+        client_home: &Path,
+        timeout_duration: Duration,
+        identity: &ClientIdentity,
+        server_id: &str,
+    ) -> Result<Self, ClientError> {
+        Self::connect_target(
+            listen,
+            client_home,
+            timeout_duration,
+            identity,
+            Some(server_id),
+        )
+        .await
+    }
+
+    async fn connect_target(
+        listen: &str,
+        client_home: &Path,
+        timeout_duration: Duration,
+        identity: &ClientIdentity,
+        destination: Option<&str>,
+    ) -> Result<Self, ClientError> {
         let client_id = get_or_create_client_id(client_home, identity)?;
         let hello = upstream_hello(&client_id, identity);
-        timeout(
-            timeout_duration,
-            Self::connect_and_hello(listen, hello, timeout_duration, identity),
-        )
+        timeout(timeout_duration, async {
+            let mut transport = Transport::connect(listen).await?;
+            let server_info = Self::handshake(&mut transport, &hello, identity).await?;
+            let mut client = Self {
+                transport: Some(transport),
+                server_info,
+                request_timeout: timeout_duration,
+                pending_events: VecDeque::new(),
+                plugin_subscriptions: BTreeMap::new(),
+                plugin_sequence: 0,
+                unrecognized_frames: 0,
+            };
+            if let Some(id) = destination {
+                if !server_feature(client.server_info(), "connectedHosts") {
+                    return Err(ClientError::protocol(
+                        "managing daemon does not advertise connectedHosts",
+                    ));
+                }
+                let opened = client.hosts_route_open(id, &new_request_id()).await?;
+                // Discard carrier events queued while waiting for route.open.
+                client.pending_events.clear();
+                let transport = client.transport()?;
+                transport.route_id = Some(opened.route_id);
+                let info = Self::handshake(transport, &hello, identity).await?;
+                if info.server_id.as_str() != id {
+                    return Err(ClientError::protocol(format!(
+                        "expected routed host {id}, got {}",
+                        info.server_id.as_str()
+                    )));
+                }
+                client.server_info = info;
+            }
+            Ok(client)
+        })
         .await
         .map_err(|_| ClientError::Timeout {
             message: format!("timed out connecting to daemon at {listen}"),
         })?
     }
 
-    async fn connect_and_hello(
-        listen: &str,
-        hello: WSInboundMessage,
-        request_timeout: Duration,
+    async fn handshake(
+        transport: &mut Transport,
+        hello: &WSInboundMessage,
         identity: &ClientIdentity,
-    ) -> Result<Self, ClientError> {
-        let url = format!("ws://{listen}/ws");
-        use paseo_protocol::binary_frames::MAX_WEBSOCKET_MESSAGE_BYTES;
-        use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-        let config = WebSocketConfig::default()
-            .max_message_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES))
-            .max_frame_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES));
-        let (socket, _response) = connect_async_with_config(url.as_str(), Some(config), false)
-            .await
-            .map_err(|error| {
-                ClientError::connect(format!("cannot connect to daemon at {listen}: {error}"))
-            })?;
-        let (mut writer, mut reader) = socket.split();
-        let hello_text = encode_ws_inbound(&hello)
-            .map_err(|error| ClientError::protocol(format!("failed to encode hello: {error}")))?;
-        writer
-            .send(Message::text(hello_text))
-            .await
-            .map_err(|error| ClientError::connect(format!("failed to send hello: {error}")))?;
-
+    ) -> Result<ServerInfoStatusPayload, ClientError> {
+        transport.send(hello).await?;
         loop {
-            let Some(incoming) = reader.next().await else {
-                return Err(ClientError::closed(
-                    "daemon closed the connection before server_info",
-                ));
-            };
-            let message = incoming.map_err(|error| {
-                ClientError::connect(format!("failed while waiting for server_info: {error}"))
-            })?;
+            let message = transport.receive().await?;
             match message {
                 Message::Text(text) => {
                     let outbound = decode_ws_outbound(text.as_str()).map_err(|error| {
@@ -905,19 +930,7 @@ impl DaemonClient {
                     match outbound {
                         WSOutboundMessage::Session {
                             message: SessionOutboundMessage::Status { payload },
-                        } => {
-                            return Ok(Self {
-                                writer: Some(writer),
-                                reader: Some(reader),
-                                server_info: *payload,
-                                request_timeout,
-                                pending_events: VecDeque::new(),
-                                plugin_subscriptions: BTreeMap::new(),
-                                plugin_sequence: 0,
-                                unrecognized_frames: 0,
-                                transport_lost: false,
-                            });
-                        }
+                        } => return Ok(*payload),
                         WSOutboundMessage::HelloRejected {
                             reason, message, ..
                         } => {
@@ -1983,12 +1996,16 @@ impl DaemonClient {
         self.unrecognized_frames
     }
 
-    /// Send a session message without waiting for a response. Used by
-    /// streaming commands that interleave requests with unsolicited frames.
     /// Whether the transport failed or the daemon closed the connection: every later request
     /// on this client fails, and only a new connection can reach the daemon again.
     pub fn is_closed(&self) -> bool {
-        self.transport_lost
+        self.transport.is_none()
+    }
+
+    fn transport(&mut self) -> Result<&mut Transport, ClientError> {
+        self.transport
+            .as_deref_mut()
+            .ok_or_else(|| ClientError::closed("daemon connection is already closed"))
     }
 
     /// Notes a failure of the connection itself (not of one request) in `result`.
@@ -1997,11 +2014,13 @@ impl DaemonClient {
             result,
             Err(ClientError::Closed { .. } | ClientError::Connect { .. })
         ) {
-            self.transport_lost = true;
+            self.disconnect();
         }
         result
     }
 
+    /// Send a session message without waiting for a response. Used by
+    /// streaming commands that interleave requests with unsolicited frames.
     pub async fn send(&mut self, message: SessionInboundMessage) -> Result<(), ClientError> {
         let result = self
             .write_message(WSInboundMessage::Session { message })
@@ -2016,34 +2035,13 @@ impl DaemonClient {
     }
 
     async fn write_message(&mut self, outbound: WSInboundMessage) -> Result<(), ClientError> {
-        let text = encode_ws_inbound(&outbound).map_err(|error| {
-            ClientError::protocol(format!("failed to encode daemon request: {error}"))
-        })?;
-        let writer = self
-            .writer
-            .as_mut()
-            .ok_or_else(|| ClientError::closed("daemon connection is already closed"))?;
-        writer.send(Message::text(text)).await.map_err(|error| {
-            ClientError::connect(format!("failed to send daemon request: {error}"))
-        })?;
-        Ok(())
+        self.transport()?.send(&outbound).await
     }
 
     /// Send one binary frame (a file-transfer frame) without waiting for anything.
     pub async fn send_binary(&mut self, bytes: Vec<u8>) -> Result<(), ClientError> {
-        let result = self.write_binary(bytes).await;
+        let result = self.transport()?.send_binary(bytes).await;
         self.note_transport(result)
-    }
-
-    async fn write_binary(&mut self, bytes: Vec<u8>) -> Result<(), ClientError> {
-        let writer = self
-            .writer
-            .as_mut()
-            .ok_or_else(|| ClientError::closed("daemon connection is already closed"))?;
-        writer.send(Message::binary(bytes)).await.map_err(|error| {
-            ClientError::connect(format!("failed to send daemon file frame: {error}"))
-        })?;
-        Ok(())
     }
 
     /// Upload a file to the daemon (upstream `uploadFile`): `file.upload.request`, then the
@@ -2415,16 +2413,7 @@ impl DaemonClient {
 
     async fn read_live_frame(&mut self) -> Result<Option<WSOutboundMessage>, ClientError> {
         let result = async {
-            let reader = self
-                .reader
-                .as_mut()
-                .ok_or_else(|| ClientError::closed("daemon connection is already closed"))?;
-            let Some(incoming) = reader.next().await else {
-                return Err(ClientError::closed("daemon closed the connection"));
-            };
-            let frame = incoming.map_err(|error| {
-                ClientError::connect(format!("failed while reading daemon frames: {error}"))
-            })?;
+            let frame = self.transport()?.receive().await?;
             match frame {
                 Message::Text(text) => match read_ws_outbound_lenient(text.as_str()) {
                     OutboundRead::Decoded(read) => {
@@ -2545,20 +2534,7 @@ impl DaemonClient {
     ) -> Result<Reply, ClientError> {
         let response = async {
             loop {
-                let reader = self
-                    .reader
-                    .as_mut()
-                    .ok_or_else(|| ClientError::closed("daemon connection is already closed"))?;
-                let Some(incoming) = reader.next().await else {
-                    return Err(ClientError::closed(
-                        "daemon closed the connection before the request completed",
-                    ));
-                };
-                let frame = incoming.map_err(|error| {
-                    ClientError::connect(format!(
-                        "failed while waiting for a daemon response: {error}"
-                    ))
-                })?;
+                let frame = self.transport()?.receive().await?;
                 match frame {
                     Message::Text(text) => {
                         let message = match classify_response_frame(text.as_str(), request_id)? {
@@ -2618,22 +2594,23 @@ impl DaemonClient {
     }
 
     pub async fn close(mut self) {
-        if let Some(mut writer) = self.writer.take() {
-            let _ = timeout(CLOSE_TIMEOUT, writer.close()).await;
+        if let Some(mut transport) = self.transport.take() {
+            transport.close().await;
         }
-        self.reader.take();
+    }
+
+    fn disconnect(&mut self) {
+        if let Some(mut transport) = self.transport.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            drop(runtime.spawn(async move { transport.close().await }));
+        }
     }
 }
 
 impl Drop for DaemonClient {
     fn drop(&mut self) {
-        if let Some(mut writer) = self.writer.take()
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
-        {
-            drop(runtime.spawn(async move {
-                let _ = writer.close().await;
-            }));
-        }
+        self.disconnect();
     }
 }
 
@@ -3051,6 +3028,7 @@ fn default_capabilities(identity: &ClientIdentity) -> HelloCapabilities {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::{SinkExt, StreamExt};
 
     fn hello_json(identity: &ClientIdentity) -> serde_json::Value {
         serde_json::to_value(upstream_hello("client-1", identity)).expect("hello serializes")
@@ -3638,6 +3616,64 @@ mod tests {
             received
         });
         (listen, server)
+    }
+
+    #[tokio::test]
+    async fn routed_handshake_filters_carrier_frames_pins_the_destination_and_closes() {
+        use serde_json::json;
+        const MANAGER: &str = r#"{"type":"session","message":{"type":"status","payload":{"status":"server_info","protocolVersion":1,"serverId":"manager","features":{"connectedHosts":true}}}}"#;
+        let home = tempfile::tempdir().unwrap();
+        let identity = ClientIdentity::new(ClientType::Cli, "cli", "1.0.0", "cli-client-id");
+        for target in ["srv_1", "wrong"] {
+            let (listen, server) = scripted_daemon(MANAGER, |request| {
+                let (kind, id) = request_message(request);
+                match kind {
+                    "hosts.route.open.request" => {
+                        Uuid::parse_str(request["message"]["scopeId"].as_str().unwrap()).unwrap();
+                        vec![
+                            ACTIVITY_LOG_FRAME.to_string(),
+                            session_frame(json!({"type":"hosts.route.open.response","payload":{"requestId":id,"routeId":"chosen"}})),
+                        ]
+                    }
+                    "hosts.route.frame.request" => {
+                        let hello: Value = serde_json::from_str(request["message"]["data"].as_str().unwrap()).unwrap();
+                        assert_eq!(hello["type"], "hello");
+                        assert!(hello.get("auth").is_none());
+                        vec![
+                            MANAGER.into(),
+                            session_frame(json!({"type":"hosts.route.closed","payload":{"subscriptionId":"other","code":"host_offline","message":"offline"}})),
+                            session_frame(json!({"type":"hosts.route.frame","payload":{"subscriptionId":"chosen","data":OWNED_SERVER_INFO_FRAME,"binary":false}})),
+                            session_frame(json!({"type":"hosts.route.frame","payload":{"subscriptionId":"chosen","data":r#"{"type":"pong"}"#,"binary":false}})),
+                        ]
+                    }
+                    "hosts.route.close.request" => vec![],
+                    _ => panic!("unexpected carrier request {kind}"),
+                }
+            }).await;
+            let result =
+                DaemonClient::connect_routed(&listen, home.path(), TEST_TIMEOUT, &identity, target)
+                    .await;
+            if target == "srv_1" {
+                let mut client = result.unwrap();
+                assert!(matches!(
+                    timeout(TEST_TIMEOUT, client.next_frame())
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    Some(WSOutboundMessage::Pong)
+                ));
+                drop(client);
+            } else {
+                assert!(
+                    matches!(result, Err(ClientError::Protocol { message }) if message.contains("wrong"))
+                );
+            }
+            let requests = timeout(TEST_TIMEOUT, server).await.unwrap().unwrap();
+            assert_eq!(
+                requests.last().unwrap()["message"],
+                json!({"type":"hosts.route.close.request","routeId":"chosen"})
+            );
+        }
     }
 
     #[test]
