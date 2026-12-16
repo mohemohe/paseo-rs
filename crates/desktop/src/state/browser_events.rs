@@ -82,6 +82,7 @@ impl State {
             return;
         };
         match event {
+            WebviewEvent::Screenshot { .. } | WebviewEvent::Dialog(_) => {}
             WebviewEvent::PageLoadStarted(_) => {
                 browser.load_started(super::browser_host::now_ms());
                 self.browser_load_started(id);

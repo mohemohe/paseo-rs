@@ -6,7 +6,8 @@
 //!
 //! MVP boundary: plugin client execution is confined to dedicated worker threads. Network,
 //! agent, daemon, Boa, and blocking work must never move onto the Rune UI thread.
-#![forbid(unsafe_code)]
+// Only the macOS native webview module may opt out.
+#![deny(unsafe_code)]
 
 mod agent_profile_appearance;
 mod autocomplete;

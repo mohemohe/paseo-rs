@@ -1,6 +1,9 @@
 //! Native browser views and a recording implementation for headless tests.
 
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod native_macos;
+#[cfg(target_os = "macos")]
 mod wry_backend;
 #[cfg(target_os = "macos")]
 pub use wry_backend::WryWebviewFactory;
@@ -15,6 +18,83 @@ pub struct WebviewSpec {
     pub url: Option<String>,
     /// JavaScript injected at document start on every page load.
     pub init_script: String,
+    /// Persistent website data store, or None for the default store.
+    pub data_store_identifier: Option<[u8; 16]>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NativeCapabilities {
+    pub screenshot: bool,
+    pub input: bool,
+    pub dialogs: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenshotImage {
+    pub png: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScreenshotError {
+    NoFrame,
+    Failed(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct InputModifiers {
+    pub alt: bool,
+    pub control: bool,
+    pub meta: bool,
+    pub shift: bool,
+}
+
+/// Points are CSS pixels relative to the top-left of the page viewport.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NativeInput {
+    MouseMove {
+        x: f64,
+        y: f64,
+        pressed: Option<MouseButton>,
+        modifiers: InputModifiers,
+    },
+    MouseDown {
+        x: f64,
+        y: f64,
+        button: MouseButton,
+        click_count: u32,
+        modifiers: InputModifiers,
+    },
+    MouseUp {
+        x: f64,
+        y: f64,
+        button: MouseButton,
+        click_count: u32,
+        modifiers: InputModifiers,
+    },
+    /// DOM `KeyboardEvent.key` value. Sends keyDown then keyUp.
+    Key {
+        key: String,
+        modifiers: InputModifiers,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeDialog {
+    pub kind: paseo_protocol::browser::BrowserDialogType,
+    pub message: String,
+    pub default_value: Option<String>,
+    pub action: paseo_protocol::browser::BrowserDialogAction,
+    /// Unix epoch milliseconds.
+    pub timestamp_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,10 +106,17 @@ pub enum WebviewEvent {
     TitleChanged(String),
     /// The page asked for a new window/tab (window.open, target=_blank). Always denied natively.
     NewWindowRequested(String),
+    Screenshot {
+        call_id: String,
+        result: Result<ScreenshotImage, ScreenshotError>,
+    },
+    Dialog(NativeDialog),
 }
 
 /// Called on the UI thread by the real backend; must be cheap and must not re-enter the webview.
 pub type WebviewEventSink = std::sync::Arc<dyn Fn(WebviewEvent) + Send + Sync>;
+
+const UNSUPPORTED: &str = "not supported by this webview backend";
 
 /// One native webview. UI-thread only (not Send).
 pub trait BrowserWebview {
@@ -43,6 +130,24 @@ pub trait BrowserWebview {
     fn set_bounds(&self, rect: [f32; 4]) -> Result<(), String>;
     fn set_visible(&self, visible: bool) -> Result<(), String>;
     fn focus(&self) -> Result<(), String>;
+    /// Start a PNG capture. The optional `[x, y, width, height]` in viewport CSS
+    /// pixels may extend beyond the viewport. None captures the visible viewport.
+    /// Completion arrives as `WebviewEvent::Screenshot` with the same call ID.
+    fn take_screenshot(&self, _call_id: &str, _rect: Option<[f64; 4]>) -> Result<(), String> {
+        Err(UNSUPPORTED.into())
+    }
+    /// Deliver native input synchronously, in order.
+    fn send_input(&self, _input: &[NativeInput]) -> Result<(), String> {
+        Err(UNSUPPORTED.into())
+    }
+    /// Insert text through the native text input system into the focused element.
+    fn insert_text(&self, _text: &str) -> Result<(), String> {
+        Err(UNSUPPORTED.into())
+    }
+    /// Dismiss beforeunload prompts while active (stay on page), accept otherwise.
+    fn set_dialog_capture(&self, _active: bool) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 pub trait BrowserWebviewFactory {
@@ -51,12 +156,16 @@ pub trait BrowserWebviewFactory {
         spec: WebviewSpec,
         events: WebviewEventSink,
     ) -> Result<Box<dyn BrowserWebview>, String>;
+    fn native_capabilities(&self) -> NativeCapabilities {
+        NativeCapabilities::default()
+    }
 }
 
 #[doc(hidden)]
 pub mod fake {
     use super::{
-        BrowserWebview, BrowserWebviewFactory, WebviewEvent, WebviewEventSink, WebviewSpec,
+        BrowserWebview, BrowserWebviewFactory, NativeCapabilities, NativeInput, WebviewEvent,
+        WebviewEventSink, WebviewSpec,
     };
     use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
@@ -69,6 +178,10 @@ pub mod fake {
         SetBounds([f32; 4]),
         SetVisible(bool),
         Focus,
+        TakeScreenshot(String, Option<[f64; 4]>),
+        SendInput(Vec<NativeInput>),
+        InsertText(String),
+        SetDialogCapture(bool),
         Drop,
     }
 
@@ -78,6 +191,8 @@ pub mod fake {
         live: BTreeMap<String, WebviewEventSink>,
         history: BTreeMap<String, (bool, bool)>,
         failure: Option<String>,
+        native_capabilities: NativeCapabilities,
+        native_failure: Option<String>,
     }
 
     /// Cloneable handle sharing one log and the live webviews' event sinks.
@@ -118,9 +233,20 @@ pub mod fake {
         pub fn fail_next_create(&self, error: &str) {
             self.0.borrow_mut().failure = Some(error.into());
         }
+        pub fn set_native_capabilities(&self, capabilities: NativeCapabilities) {
+            self.0.borrow_mut().native_capabilities = capabilities;
+        }
+        /// Fail the next screenshot, input batch, or text insertion, after recording it.
+        pub fn fail_next_native(&self, error: &str) {
+            self.0.borrow_mut().native_failure = Some(error.into());
+        }
     }
 
     impl BrowserWebviewFactory for FakeWebviews {
+        fn native_capabilities(&self) -> NativeCapabilities {
+            self.0.borrow().native_capabilities
+        }
+
         fn create(
             &self,
             spec: WebviewSpec,
@@ -151,6 +277,15 @@ pub mod fake {
                 .borrow_mut()
                 .calls
                 .push((self.id.clone(), call));
+        }
+        fn record_native(&self, call: FakeCall) -> Result<(), String> {
+            self.record(call);
+            self.shared
+                .0
+                .borrow_mut()
+                .native_failure
+                .take()
+                .map_or(Ok(()), Err)
         }
     }
     impl Drop for View {
@@ -202,27 +337,47 @@ pub mod fake {
             self.record(FakeCall::Focus);
             Ok(())
         }
+        fn take_screenshot(&self, call_id: &str, rect: Option<[f64; 4]>) -> Result<(), String> {
+            self.record_native(FakeCall::TakeScreenshot(call_id.into(), rect))
+        }
+        fn send_input(&self, input: &[NativeInput]) -> Result<(), String> {
+            self.record_native(FakeCall::SendInput(input.to_vec()))
+        }
+        fn insert_text(&self, text: &str) -> Result<(), String> {
+            self.record_native(FakeCall::InsertText(text.into()))
+        }
+        fn set_dialog_capture(&self, active: bool) -> Result<(), String> {
+            self.record(FakeCall::SetDialogCapture(active));
+            Ok(())
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
+        InputModifiers, NativeCapabilities, NativeDialog, NativeInput, ScreenshotError,
         WebviewEvent, WebviewSpec,
         fake::{FakeCall, FakeWebviews},
     };
+    use paseo_protocol::browser::{BrowserDialogAction, BrowserDialogType};
     use std::sync::{Arc, mpsc};
+
+    fn spec() -> WebviewSpec {
+        WebviewSpec {
+            initial_bounds: [0., 0., 1280., 800.],
+            browser_id: "a".into(),
+            url: None,
+            init_script: String::new(),
+            data_store_identifier: None,
+        }
+    }
 
     #[test]
     fn records_calls_and_routes_events_until_drop() -> Result<(), String> {
         let fake = FakeWebviews::new();
         let factory = fake.factory();
-        let spec = WebviewSpec {
-            initial_bounds: [0., 0., 1280., 800.],
-            browser_id: "a".into(),
-            url: None,
-            init_script: String::new(),
-        };
+        let spec = spec();
         fake.fail_next_create("failed");
         assert_eq!(
             factory
@@ -264,6 +419,102 @@ mod tests {
         assert_eq!(fake.calls(), expected);
         assert_eq!(fake.take_calls(), expected);
         assert!(fake.calls().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn native_calls_are_recorded_and_events_are_explicit() -> Result<(), String> {
+        let fake = FakeWebviews::new();
+        let factory = fake.factory();
+        assert_eq!(factory.native_capabilities(), NativeCapabilities::default());
+        let capabilities = NativeCapabilities {
+            screenshot: true,
+            input: true,
+            dialogs: true,
+        };
+        fake.set_native_capabilities(capabilities);
+        assert_eq!(factory.native_capabilities(), capabilities);
+        let (tx, rx) = mpsc::channel();
+        let view = factory.create(spec(), Arc::new(move |event| tx.send(event).unwrap()))?;
+        let rect = Some([-15., -25., 2000., 3000.]);
+        let input = vec![
+            NativeInput::MouseMove {
+                x: 10.,
+                y: 20.,
+                pressed: None,
+                modifiers: InputModifiers::default(),
+            },
+            NativeInput::Key {
+                key: "Tab".into(),
+                modifiers: InputModifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+            },
+        ];
+        view.set_dialog_capture(true)?;
+        view.take_screenshot("full", rect)?;
+        view.send_input(&input)?;
+        view.insert_text("日本語")?;
+        view.set_dialog_capture(false)?;
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        for event in [
+            WebviewEvent::Screenshot {
+                call_id: "full".into(),
+                result: Err(ScreenshotError::NoFrame),
+            },
+            WebviewEvent::Dialog(NativeDialog {
+                kind: BrowserDialogType::Prompt,
+                message: "Name?".into(),
+                default_value: Some("A".into()),
+                action: BrowserDialogAction::Dismissed,
+                timestamp_ms: 123,
+            }),
+        ] {
+            assert!(fake.emit("a", event.clone()));
+            assert_eq!(rx.try_recv(), Ok(event));
+        }
+        let expected = [
+            FakeCall::Create(spec()),
+            FakeCall::SetDialogCapture(true),
+            FakeCall::TakeScreenshot("full".into(), rect),
+            FakeCall::SendInput(input),
+            FakeCall::InsertText("日本語".into()),
+            FakeCall::SetDialogCapture(false),
+        ]
+        .map(|call| ("a".into(), call));
+        assert_eq!(fake.calls(), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn native_failures_are_one_shot_and_still_recorded() -> Result<(), String> {
+        let fake = FakeWebviews::new();
+        let view = fake
+            .factory()
+            .create(spec(), Arc::new(|_| panic!("unexpected event")))?;
+        fake.fail_next_native("capture");
+        view.set_dialog_capture(true)?;
+        assert_eq!(view.take_screenshot("id", None), Err("capture".into()));
+        view.take_screenshot("retry", None)?;
+        fake.fail_next_native("input");
+        assert_eq!(view.send_input(&[]), Err("input".into()));
+        view.send_input(&[])?;
+        fake.fail_next_native("text");
+        assert_eq!(view.insert_text("a"), Err("text".into()));
+        view.insert_text("b")?;
+        let expected = [
+            FakeCall::Create(spec()),
+            FakeCall::SetDialogCapture(true),
+            FakeCall::TakeScreenshot("id".into(), None),
+            FakeCall::TakeScreenshot("retry".into(), None),
+            FakeCall::SendInput(vec![]),
+            FakeCall::SendInput(vec![]),
+            FakeCall::InsertText("a".into()),
+            FakeCall::InsertText("b".into()),
+        ]
+        .map(|call| ("a".into(), call));
+        assert_eq!(fake.calls(), expected);
         Ok(())
     }
 }

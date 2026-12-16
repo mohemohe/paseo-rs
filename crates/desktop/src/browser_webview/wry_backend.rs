@@ -1,6 +1,11 @@
-use super::{BrowserWebview, BrowserWebviewFactory, WebviewEvent, WebviewEventSink, WebviewSpec};
+use super::{
+    BrowserWebview, BrowserWebviewFactory, NativeCapabilities, NativeInput, WebviewEvent,
+    WebviewEventSink, WebviewSpec, native_macos,
+};
+use objc2::rc::Retained;
 use wry::{
-    NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder,
+    NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder, WebViewBuilderExtDarwin,
+    WebViewExtMacOS,
     dpi::{LogicalPosition, LogicalSize},
 };
 
@@ -22,6 +27,14 @@ fn bounds([x, y, width, height]: [f32; 4]) -> Rect {
 }
 
 impl BrowserWebviewFactory for WryWebviewFactory {
+    fn native_capabilities(&self) -> NativeCapabilities {
+        NativeCapabilities {
+            screenshot: true,
+            input: true,
+            dialogs: true,
+        }
+    }
+
     fn create(
         &self,
         spec: WebviewSpec,
@@ -30,14 +43,22 @@ impl BrowserWebviewFactory for WryWebviewFactory {
         let ipc = events.clone();
         let page = events.clone();
         let title = events.clone();
+        let new_window = events.clone();
         let view = self
             .window
             .with_raw_handle(|handle| {
-                WebViewBuilder::new()
+                let mut builder = WebViewBuilder::new();
+                if let Some(id) = spec.data_store_identifier {
+                    builder = builder.with_data_store_identifier(id);
+                }
+                builder
                     .with_url(spec.url.as_deref().unwrap_or("about:blank"))
                     .with_bounds(bounds(spec.initial_bounds))
                     .with_visible(false)
-                    .with_initialization_script(spec.init_script)
+                    .with_initialization_script(format!(
+                        "window.__paseoNativeDialogs = true;\n{}",
+                        spec.init_script
+                    ))
                     .with_ipc_handler(move |request| ipc(WebviewEvent::Ipc(request.into_body())))
                     .with_on_page_load_handler(move |event, url| {
                         page(match event {
@@ -49,7 +70,7 @@ impl BrowserWebviewFactory for WryWebviewFactory {
                         title(WebviewEvent::TitleChanged(value))
                     })
                     .with_new_window_req_handler(move |url, _| {
-                        events(WebviewEvent::NewWindowRequested(url));
+                        new_window(WebviewEvent::NewWindowRequested(url));
                         NewWindowResponse::Deny
                     })
                     .with_navigation_handler(|url| {
@@ -63,33 +84,68 @@ impl BrowserWebviewFactory for WryWebviewFactory {
                     .build_as_child(&handle)
             })?
             .map_err(|e| e.to_string())?;
-        Ok(Box::new(view))
+        let dialogs = native_macos::DialogProxy::install(&view.webview(), events.clone());
+        Ok(Box::new(WryBrowserWebview {
+            view,
+            dialogs,
+            events,
+        }))
     }
 }
 
-impl BrowserWebview for WebView {
+struct WryBrowserWebview {
+    view: WebView,
+    // WKWebView holds its delegate weakly. Drop the view first.
+    dialogs: Retained<native_macos::DialogProxy>,
+    events: WebviewEventSink,
+}
+
+impl BrowserWebview for WryBrowserWebview {
     fn load_url(&self, url: &str) -> Result<(), String> {
-        WebView::load_url(self, url).map_err(|e| e.to_string())
+        self.view.load_url(url).map_err(|e| e.to_string())
     }
     fn can_go_back(&self) -> Result<bool, String> {
-        WebView::can_go_back(self).map_err(|e| e.to_string())
+        self.view.can_go_back().map_err(|e| e.to_string())
     }
     fn can_go_forward(&self) -> Result<bool, String> {
-        WebView::can_go_forward(self).map_err(|e| e.to_string())
+        self.view.can_go_forward().map_err(|e| e.to_string())
     }
     fn reload(&self) -> Result<(), String> {
-        WebView::reload(self).map_err(|e| e.to_string())
+        self.view.reload().map_err(|e| e.to_string())
     }
     fn evaluate(&self, script: &str) -> Result<(), String> {
-        self.evaluate_script(script).map_err(|e| e.to_string())
+        self.view.evaluate_script(script).map_err(|e| e.to_string())
     }
     fn set_bounds(&self, rect: [f32; 4]) -> Result<(), String> {
-        WebView::set_bounds(self, bounds(rect)).map_err(|e| e.to_string())
+        self.view
+            .set_bounds(bounds(rect))
+            .map_err(|e| e.to_string())
     }
     fn set_visible(&self, visible: bool) -> Result<(), String> {
-        WebView::set_visible(self, visible).map_err(|e| e.to_string())
+        self.view.set_visible(visible).map_err(|e| e.to_string())
     }
     fn focus(&self) -> Result<(), String> {
-        WebView::focus(self).map_err(|e| e.to_string())
+        self.view.focus().map_err(|e| e.to_string())
+    }
+    fn take_screenshot(&self, call_id: &str, rect: Option<[f64; 4]>) -> Result<(), String> {
+        let events = self.events.clone();
+        let call_id = call_id.to_owned();
+        native_macos::take_screenshot(&self.view.webview(), rect, move |result| {
+            events(WebviewEvent::Screenshot {
+                call_id: call_id.clone(),
+                result,
+            });
+        });
+        Ok(())
+    }
+    fn send_input(&self, input: &[NativeInput]) -> Result<(), String> {
+        native_macos::send_input(&self.view.webview(), input)
+    }
+    fn insert_text(&self, text: &str) -> Result<(), String> {
+        native_macos::insert_text(&self.view.webview(), text)
+    }
+    fn set_dialog_capture(&self, active: bool) -> Result<(), String> {
+        self.dialogs.set_capture(active);
+        Ok(())
     }
 }

@@ -139,6 +139,7 @@ impl BrowserTabs {
             initial_bounds: HIDDEN_BOUNDS,
             browser_id: id.into(),
             url: url.clone(),
+            data_store_identifier: None,
             init_script: init_script(),
         };
         let view = factory.create(spec, sink).inspect_err(|_| {
@@ -460,6 +461,7 @@ mod tests {
                     initial_bounds: HIDDEN_BOUNDS,
                     browser_id: "a".into(),
                     url: Some(URL.into()),
+                    data_store_identifier: None,
                     init_script: init_script()
                 }),
                 SetBounds(RECT),
