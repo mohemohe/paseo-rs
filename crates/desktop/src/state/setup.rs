@@ -90,13 +90,21 @@ impl State {
 
     pub(crate) fn poll_setup(&mut self) -> bool {
         let mut changed = false;
-        while let Some(update) = self
-            .setup
-            .updates
-            .as_ref()
-            .and_then(|rx| rx.try_recv().ok())
-        {
-            self.setup.apply(update);
+        while let Some(rx) = &self.setup.updates {
+            match rx.try_recv() {
+                Ok(update) => self.setup.apply(update),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    // Commands queued just before disconnect may never reach the socket.
+                    self.setup.updates = None;
+                    for id in std::mem::take(&mut self.setup.pending_runs) {
+                        self.setup.apply(SetupUpdate::RunResult(
+                            id,
+                            Some("ホストとの接続が切れました".into()),
+                        ));
+                    }
+                }
+            }
             changed = true;
         }
         // Restored tabs and reconnects also need a subscription on the new socket.
@@ -190,14 +198,22 @@ mod desktop_setup {
         assert!(matches!(rx.try_recv(), Ok(BridgeCommand::Setup(SetupCommand::Run(w))) if w == id));
         assert!(rx.try_recv().is_err());
         assert!(state.setup.pending_runs.contains(&id));
-        state.setup.apply(SetupUpdate::RunResult(
+        let (reply, updates) = ProjectReply::channel();
+        state.setup.updates = Some(updates);
+        reply.clone().send(SetupUpdate::RunResult(
             id.clone(),
             Some("cannot write metadata".into()),
         ));
+        assert!(state.poll_setup());
         assert!(!state.setup.pending_runs.contains(&id));
         assert_eq!(state.setup.run_errors[&id], "cannot write metadata");
         state.setup_action(SetupCommand::Run(id.clone()));
         assert!(!state.setup.run_errors.contains_key(&id));
+        drop(reply);
+        assert!(state.poll_setup());
+        assert!(!state.setup.pending_runs.contains(&id));
+        assert_eq!(state.setup.run_errors[&id], "ホストとの接続が切れました");
+        state.setup_action(SetupCommand::Run(id.clone()));
         state.setup.apply(SetupUpdate::RunResult(id.clone(), None));
         assert!(!state.setup.pending_runs.contains(&id));
     }
