@@ -11,6 +11,7 @@ pub(super) struct Layout {
     pub(super) visits: Vec<String>,
     pub(super) explicit: bool,
     pub(super) dirty: bool,
+    pub(super) maximized_pane: Option<(String, u64)>,
     focus: Option<bool>,
     pending_path: Option<PathBuf>,
     store: Option<Store>,
@@ -594,6 +595,7 @@ impl State {
         {
             set_open_menu(self, None);
         }
+        self.layout.maximized_pane = None;
         self.layout.focus = Some(!self.focus_mode());
         self.layout.dirty = true;
     }

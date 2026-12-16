@@ -941,6 +941,8 @@ static EN: &[(&str, &str)] = &[
     ("ペアリングリンクはパスワードと同様に扱ってください。リンクを知っている人は誰でもこのデーモンにアクセスできます。", "Treat this pairing link like a password. Anyone with it can access this daemon."),
     ("ペアリングリンクまたはネットワークアクセスを持つ誰でもパスワードなしで接続できるようになります。", "Anyone with a pairing link or network access will be able to connect without a password."),
     ("ペインのサイズを変更", "Resize pane"),
+    ("ペインを元に戻す", "Restore pane"),
+    ("ペインを最大化", "Maximize pane"),
     ("ペインを閉じますか？", "Close pane?"),
     ("ペインを閉じる", "Close pane"),
     ("ペイン内を検索", "Find in pane"),

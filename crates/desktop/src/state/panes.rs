@@ -178,9 +178,16 @@ impl SplitNode {
     }
 
     pub(super) fn pane(&self, target: u64) -> Option<&Pane> {
+        match self.pane_node(target)? {
+            Self::Pane(pane) => Some(pane),
+            Self::Group { .. } => None,
+        }
+    }
+
+    fn pane_node(&self, target: u64) -> Option<&Self> {
         match self {
-            Self::Pane(pane) => (pane.id == target).then_some(pane),
-            Self::Group { children, .. } => children.iter().find_map(|c| c.pane(target)),
+            Self::Pane(pane) => (pane.id == target).then_some(self),
+            Self::Group { children, .. } => children.iter().find_map(|c| c.pane_node(target)),
         }
     }
 
@@ -425,14 +432,47 @@ impl State {
         self.workspace_tabs.get(&self.selected_workspace)
     }
 
+    // Explorer is separate from the workspace split tree.
+    pub(crate) fn can_maximize_pane(&self) -> bool {
+        !self.focus_mode()
+            && self
+                .selected_workspace_layout()
+                .is_some_and(|l| matches!(l.root, SplitNode::Group { .. }))
+    }
+
+    pub(crate) fn maximized_pane(&self) -> Option<&SplitNode> {
+        let (ws, id) = self.layout.maximized_pane.as_ref()?;
+        if ws != &self.selected_workspace || !self.can_maximize_pane() {
+            return None;
+        }
+        self.selected_workspace_layout()?.root.pane_node(*id)
+    }
+
+    pub(crate) fn toggle_pane_maximized(&mut self, id: u64) {
+        if self.can_maximize_pane()
+            && self
+                .selected_workspace_layout()
+                .is_some_and(|l| l.focused_pane_id == id)
+        {
+            self.layout.maximized_pane = (self.maximized_pane().map(SplitNode::id) != Some(id))
+                .then(|| (self.selected_workspace.clone(), id));
+        }
+    }
+
     pub fn visible_agent_ids(&self) -> impl Iterator<Item = &str> {
         self.selected_workspace_layout()
             .into_iter()
-            .flat_map(|layout| layout.panes())
-            .filter_map(|(p, _)| p.selected.as_ref()?.listed_agent())
+            .flat_map(|layout| self.maximized_pane().unwrap_or(&layout.root).leaves())
+            .filter_map(|p| p.selected.as_ref()?.listed_agent())
     }
 
     pub(crate) fn pane_changed(&mut self) {
+        if let Some((ws, _)) = &self.layout.maximized_pane
+            && ws == &self.selected_workspace
+            && self.maximized_pane().is_none()
+        {
+            self.layout.maximized_pane = None;
+        }
         self.history_controls.reopening = None;
         self.reconcile_pane_focus();
     }
@@ -651,6 +691,46 @@ mod tests {
         assert_eq!(s.visible_agent_ids().collect::<Vec<_>>(), [B, A]);
         assert_eq!(s.selected_workspace_tabs(), [Slot::Agent(A.into())]);
         s
+    }
+
+    #[test]
+    fn split_panes_maximize_is_transient_and_workspace_scoped() {
+        let mut s = two_agents();
+        let id = focused(&s);
+        s.toggle_pane_maximized(id);
+        assert_eq!(s.visible_agent_ids().collect::<Vec<_>>(), [A]);
+        s.workspace_tabs
+            .insert("other".into(), s.workspace_tabs[WS].clone());
+        s.selected_workspace = "other".into();
+        assert!(s.maximized_pane().is_none());
+        s.selected_workspace = WS.into();
+        assert!(s.maximized_pane().is_some());
+        s.toggle_focus_mode();
+        assert!(!s.can_maximize_pane());
+        s.toggle_focus_mode();
+        assert!(s.maximized_pane().is_none());
+    }
+
+    #[test]
+    fn split_panes_maximize_clears_on_collapse_or_target_removal() {
+        for remove_target in [false, true] {
+            let mut s = State::default();
+            assert!(s.split_pane(Right));
+            if remove_target {
+                assert!(s.split_pane(Down));
+            }
+            let id = focused(&s);
+            s.toggle_pane_maximized(id);
+            assert!(s.maximized_pane().is_some());
+            s.workspace_tabs
+                .get_mut(WS)
+                .unwrap()
+                .remove_pane(if remove_target { id } else { 0 })
+                .unwrap();
+            s.pane_changed();
+            assert!(s.layout.maximized_pane.is_none());
+            assert_eq!(s.can_maximize_pane(), remove_target);
+        }
     }
 
     #[test]

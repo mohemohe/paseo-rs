@@ -624,6 +624,23 @@ pub(crate) fn wrap(
             }
             menu = menu.separator();
         }
+        if let Some(id) = pane
+            && s.can_maximize_pane()
+        {
+            let label = if s.maximized_pane().is_some() {
+                "ペインを元に戻す"
+            } else {
+                "ペインを最大化"
+            };
+            menu = menu.item(
+                MenuItem::new(tr(lang, label))
+                    .key(pane_key(pane, "tab-menu-maximize-pane"))
+                    .on_select(move |s: &mut State| {
+                        s.tab_actions.menu = None;
+                        s.toggle_pane_maximized(id);
+                    }),
+            );
+        }
         // Upstream's tab rail splits to an empty pane, leaving the target tab in place.
         for binding in PANE_BINDINGS.iter().filter(|b| match b.action {
             PaneAction::Split(_) => true,

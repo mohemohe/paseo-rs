@@ -1710,6 +1710,28 @@ fn split_panes_drag_targets_only_the_pressed_rail() {
 }
 
 #[test]
+fn split_panes_maximize_and_restore_preserve_geometry() {
+    use crate::state::{PaneDirection, SplitNode};
+    let mut s = State::default();
+    assert!(s.split_pane(PaneDirection::Right));
+    let SplitNode::Group { id, .. } = s.selected_workspace_layout().unwrap().root else {
+        panic!()
+    };
+    assert!(s.resize_split(id, &[0.65, 0.35]));
+    let root = s.selected_workspace_layout().unwrap().root.clone();
+    let mut rt = tab_menu_runtime(s, "pane-0-tab-agent-review");
+    rt.click("pane-0-tab-menu-maximize-pane");
+    rt.frame(0.4);
+    assert!(rt.find("pane-0").is_some());
+    assert!(rt.find("pane-1").is_none());
+    let mut rt = tab_menu_runtime(rt.state, "pane-0-tab-agent-review");
+    rt.click("pane-0-tab-menu-maximize-pane");
+    rt.frame(0.4);
+    assert!(rt.find("pane-1").is_some());
+    assert_eq!(rt.state.selected_workspace_layout().unwrap().root, root);
+}
+
+#[test]
 fn split_panes_context_confirms_before_archiving_agents() {
     let mut rt = tab_menu_runtime(State::default(), "tab-agent-review");
     assert!(rt.find("tab-menu-close-pane").is_none());
