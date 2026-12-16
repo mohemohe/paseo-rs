@@ -530,6 +530,10 @@ pub fn has_paseo_worktree_metadata(worktree_root: &Path) -> bool {
 /// Check the creation marker in a specific Git registration. A symlink to
 /// another registration's marker does not establish ownership of this one.
 pub fn has_paseo_worktree_metadata_in_git_dir(git_dir: &Path) -> bool {
+    read_paseo_worktree_metadata_in_git_dir(git_dir).is_some()
+}
+
+fn read_paseo_worktree_metadata_in_git_dir(git_dir: &Path) -> Option<serde_json::Value> {
     let directory = git_dir.join("paseo");
     let path = directory.join("worktree.json");
     if !directory.symlink_metadata().is_ok_and(|m| m.is_dir())
@@ -537,14 +541,9 @@ pub fn has_paseo_worktree_metadata_in_git_dir(git_dir: &Path) -> bool {
             .symlink_metadata()
             .is_ok_and(|m| m.is_file() && m.len() <= 64 * 1024)
     {
-        return false;
+        return None;
     }
-    let Ok(text) = fs::read_to_string(path) else {
-        return false;
-    };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return false;
-    };
+    let value: serde_json::Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
     let valid_version = value
         .get("version")
         .and_then(serde_json::Value::as_u64)
@@ -553,7 +552,7 @@ pub fn has_paseo_worktree_metadata_in_git_dir(git_dir: &Path) -> bool {
         .get("baseRefName")
         .and_then(serde_json::Value::as_str)
         .is_some_and(|base_ref| !base_ref.is_empty());
-    valid_version && valid_base_ref
+    (valid_version && valid_base_ref).then_some(value)
 }
 
 fn is_default_paseo_worktree_path(path: &str) -> bool {
@@ -1519,6 +1518,64 @@ struct PaseoWorktreeMetadata<'a> {
     base_ref: Option<&'a str>,
 }
 
+/// Record the actual placeholder after Git resolves any branch collisions.
+/// The caller serializes metadata mutations by worktree root.
+pub fn write_first_agent_branch_auto_name_pending(
+    worktree_root: &Path,
+    placeholder_branch_name: &str,
+) -> io::Result<()> {
+    let placeholder = placeholder_branch_name.trim();
+    if placeholder.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Placeholder branch name is required",
+        ));
+    }
+    let git_dir = git_dir_for_worktree_root(worktree_root)?;
+    let mut metadata = read_paseo_worktree_metadata_in_git_dir(&git_dir).ok_or_else(|| {
+        io::Error::other(
+            "Cannot persist first-agent branch auto-name metadata: missing base metadata",
+        )
+    })?;
+    metadata["version"] = 2.into();
+    metadata["firstAgentBranchAutoName"] = serde_json::json!({
+        "status": "pending",
+        "placeholderBranchName": placeholder,
+    });
+    write_json_file_atomic(&git_dir.join("paseo/worktree.json"), &metadata)
+}
+
+/// Return the placeholder only on the pending-to-attempted transition.
+/// The caller serializes metadata mutations by worktree root.
+pub fn mark_first_agent_branch_auto_name_attempted(
+    worktree_root: &Path,
+) -> io::Result<Option<String>> {
+    let git_dir = git_dir_for_worktree_root(worktree_root)?;
+    let Some(mut metadata) = read_paseo_worktree_metadata_in_git_dir(&git_dir) else {
+        return Ok(None);
+    };
+    if metadata["version"] != 2 || metadata["firstAgentBranchAutoName"]["status"] != "pending" {
+        return Ok(None);
+    }
+    let marker = &mut metadata["firstAgentBranchAutoName"];
+    let Some(placeholder) = marker["placeholderBranchName"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+    else {
+        return Ok(None);
+    };
+    let timestamp = time::OffsetDateTime::now_utc()
+        .format(time::macros::format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
+        ))
+        .map_err(io::Error::other)?;
+    marker["status"] = "attempted".into();
+    marker["attemptedAt"] = timestamp.into();
+    write_json_file_atomic(&git_dir.join("paseo/worktree.json"), &metadata)?;
+    Ok(Some(placeholder))
+}
+
 /// Change only the base fields, restoring the previous metadata if publishing
 /// the corresponding workspace records fails. The caller serializes by root.
 pub fn update_paseo_worktree_base(
@@ -1981,6 +2038,72 @@ pub fn create_git_worktree<R: ProcessRunner>(
 mod tests {
     use super::{compare_remote_head_fallback_names, fixed_locale_compare};
     use std::cmp::Ordering;
+
+    #[test]
+    fn workspace_naming_metadata_preserves_existing_fields_and_claims_once() -> std::io::Result<()>
+    {
+        use super::{
+            mark_first_agent_branch_auto_name_attempted, write_first_agent_branch_auto_name_pending,
+        };
+        use serde_json::{Value, json};
+        use std::fs;
+
+        let root = tempfile::tempdir()?;
+        let root = root.path();
+        fs::write(root.join(".git"), "gitdir: admin\n")?;
+        fs::create_dir_all(root.join("admin/paseo"))?;
+        let path = root.join("admin/paseo/worktree.json");
+        assert!(write_first_agent_branch_auto_name_pending(root, "placeholder").is_err());
+        let mut expected = json!({
+            "version": 1,
+            "baseRefName": "main",
+            "baseRef": "refs/heads/main",
+            "changeRequestLookupTarget": {"number": 12},
+            "runtime": {"worktreePort": 3000},
+            "future": ["preserved"]
+        });
+        fs::write(&path, expected.to_string())?;
+        assert_eq!(mark_first_agent_branch_auto_name_attempted(root)?, None);
+        assert!(write_first_agent_branch_auto_name_pending(root, " ").is_err());
+        write_first_agent_branch_auto_name_pending(root, " placeholder ")?;
+        expected["version"] = 2.into();
+        expected["firstAgentBranchAutoName"] = json!({
+            "status": "pending", "placeholderBranchName": "placeholder"
+        });
+        let read = || -> std::io::Result<Value> { Ok(serde_json::from_slice(&fs::read(&path)?)?) };
+        assert_eq!(read()?, expected);
+        assert_eq!(
+            mark_first_agent_branch_auto_name_attempted(root)?.as_deref(),
+            Some("placeholder")
+        );
+        let attempted = read()?;
+        let timestamp = attempted["firstAgentBranchAutoName"]["attemptedAt"]
+            .as_str()
+            .expect("attemptedAt");
+        assert_eq!(timestamp.len(), 24);
+        assert!(
+            time::OffsetDateTime::parse(timestamp, &time::format_description::well_known::Rfc3339)
+                .is_ok()
+        );
+        expected["firstAgentBranchAutoName"]["status"] = "attempted".into();
+        expected["firstAgentBranchAutoName"]["attemptedAt"] = timestamp.into();
+        assert_eq!(attempted, expected);
+        assert_eq!(mark_first_agent_branch_auto_name_attempted(root)?, None);
+        assert_eq!(read()?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_naming_branch_slug_limits() {
+        use super::validate_branch_slug;
+
+        assert!(validate_branch_slug("feature/issue-123").is_ok());
+        assert!(validate_branch_slug(&"a".repeat(100)).is_ok());
+        assert!(validate_branch_slug(&"a".repeat(101)).is_err());
+        for invalid in ["", "Upper", "a_b", "a.b", "a b", "-a", "a-", "a--b", "é"] {
+            assert!(validate_branch_slug(invalid).is_err(), "{invalid}");
+        }
+    }
 
     #[test]
     fn fixed_locale_collation_matches_en_us_punctuation_and_case_order() {

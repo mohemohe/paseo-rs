@@ -592,7 +592,7 @@ impl AgentService {
     ) -> Self {
         let storage = workspace_updates.agent_storage();
         workspace_actions::reconcile_startup_status(&storage);
-        Self {
+        let service = Self {
             inner: Arc::new(AgentServiceInner {
                 usage: Some(usage),
                 attention: Default::default(),
@@ -619,7 +619,34 @@ impl AgentService {
                 #[cfg(test)]
                 subscription_hooks: SubscriptionTestHooks::default(),
             }),
-        }
+        };
+        // Scheduled creation has only the publisher. Avoid a strong cycle back to agents.
+        let weak = Arc::downgrade(&service.inner);
+        service
+            .inner
+            .workspace_updates
+            .set_naming_launch(Box::new(move |cwd, env| {
+                let inner = weak.upgrade().ok_or("Agent service closed")?;
+                let config = read_persisted_config(&inner.paseo_home, true)
+                    .map_err(|e| e.to_string())?
+                    .agents
+                    .unwrap_or_default();
+                let provider = config
+                    .providers
+                    .and_then(|mut providers| providers.remove("claude"))
+                    .unwrap_or_default();
+                let launch = resolve_claude_launch(&inner, &provider, env)?;
+                Ok((
+                    paseo_agent::StructuredGenerationSpec {
+                        executable: launch.executable,
+                        command_args: launch.args,
+                        env: launch.env,
+                        cwd,
+                    },
+                    config.metadata_generation.and_then(|m| m.instructions),
+                ))
+            }));
+        service
     }
 
     /// Only an open Claude session using the daemon login has a report scope.
@@ -1282,12 +1309,24 @@ impl AgentService {
             cwd: provisioned.workspace.cwd.clone(),
             created_workspace: true,
         };
+        let seed = super::workspace::naming::Seed::agent(
+            &request.fields,
+            prepared.as_ref().map_or_else(
+                || request.attachments.as_deref().unwrap_or_default(),
+                |p| &p.prompt.attachments,
+            ),
+            prepared.as_ref().map(|p| p.prompt.images.len()),
+        );
         let created = self
             .create_agent_in_workspace(request, resolved, prepared)
             .await;
         if created.is_err() {
             rollback_agent_worktree(self.inner.clone(), provisioned).await;
         } else {
+            self.inner
+                .workspace_updates
+                .schedule_naming(&provisioned.workspace.workspace_id, seed, true)
+                .await;
             self.inner
                 .workspace_updates
                 .schedule_worktree_setup(&provisioned.workspace.workspace_id)

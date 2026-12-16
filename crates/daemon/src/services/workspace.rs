@@ -19,6 +19,7 @@ mod cursor;
 mod describe;
 pub(crate) mod import_workspace;
 mod labels;
+pub(super) mod naming;
 mod paseo_worktree;
 #[path = "project.rs"]
 mod project;
@@ -152,6 +153,7 @@ impl KeyedLocks {
 }
 
 struct WorkspaceServiceInner {
+    naming_launch: std::sync::OnceLock<Box<naming::ResolveLaunch>>,
     paseo_home: PathBuf,
     projects: ProjectRegistry,
     workspaces: WorkspaceRegistry,
@@ -255,6 +257,7 @@ impl WorkspaceService {
         let service = Self {
             agents: None,
             inner: Arc::new(WorkspaceServiceInner {
+                naming_launch: Default::default(),
                 scripts: scripts::Scripts::default(),
                 setups: setup::Setups::default(),
                 creations: CreationStore::new(&paseo_home),
@@ -631,16 +634,21 @@ async fn run_create_request(
                         update.status = paseo_protocol::WorkspaceStatus::Running;
                     }
                     broadcast_created(&inner, &ctx, &update).await;
-                    if matches!(payload.source, WorkspaceCreateSource::Worktree { .. }) {
-                        WorkspaceUpdatePublisher {
-                            inner: inner.clone(),
-                        }
-                        .schedule_worktree_setup(&descriptor.id)
-                        .await;
-                    }
                 }
             }
             drop(provisioning);
+            if created && let Some(descriptor) = workspace.as_deref() {
+                let publisher = WorkspaceUpdatePublisher {
+                    inner: inner.clone(),
+                };
+                let worktree = matches!(payload.source, WorkspaceCreateSource::Worktree { .. });
+                publisher
+                    .schedule_naming(&descriptor.id, naming::Seed::workspace(&payload), worktree)
+                    .await;
+                if worktree {
+                    publisher.schedule_worktree_setup(&descriptor.id).await;
+                }
+            }
             if snapshot.phase == CreationPhase::WorkspaceReady
                 && let (Some((receipt, prompt)), Some(agent), Some(id), Some(descriptor)) = (
                     pending,

@@ -445,6 +445,13 @@ fn register_worktree_workspace(
     repo_root: &str,
     created: &paseo_core::workspace_provisioning::CreatedWorktree,
 ) -> Result<(WorkspaceRecord, ProjectRecord), WorktreeError> {
+    if request.action != Some(WorktreeAction::Checkout) && request.branch_name.is_none() {
+        paseo_core::workspace_provisioning::write_first_agent_branch_auto_name_pending(
+            &created.worktree_root,
+            &created.branch_name,
+        )
+        .map_err(|error| WorktreeError::unknown(error.to_string()))?;
+    }
     let project = resolve_source_project(
         paseo_home,
         projects,
@@ -709,7 +716,7 @@ impl RefSnapshot {
     }
 }
 
-fn current_branch(cwd: &Path) -> io::Result<Option<String>> {
+pub(super) fn current_branch(cwd: &Path) -> io::Result<Option<String>> {
     let output = run_git(cwd, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
     if !output.status.success() {
         return Ok(None);

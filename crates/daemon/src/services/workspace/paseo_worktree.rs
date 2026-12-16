@@ -173,6 +173,12 @@ impl WorkspaceService {
     ) {
         let _provisioning = self.inner.operation_lock.lock().await;
         let request_id = request.request_id.clone();
+        let context = request.first_agent_context.clone().unwrap_or_else(|| {
+            paseo_protocol::FirstAgentContext {
+                prompt: request.name_context.clone(),
+                attachments: request.attachments.clone(),
+            }
+        });
         let (workspace, error, error_code) = match self.create_paseo_worktree(request).await {
             Ok(workspace) => (Some(workspace), None, None),
             Err(error) => (None, Some(error.message), error.code),
@@ -190,6 +196,10 @@ impl WorkspaceService {
         .await;
         if let Some(descriptor) = workspace {
             broadcast_created(&self.inner, ctx, &descriptor).await;
+            drop(_provisioning);
+            self.update_publisher()
+                .schedule_naming(&descriptor.id, super::naming::Seed::context(&context), true)
+                .await;
             if let Err(error) = self.start_setup(&descriptor.id).await {
                 eprintln!("Failed to start workspace setup: {error}");
             }

@@ -72,6 +72,7 @@ mod workspace_base_branch;
 mod workspace_creation_progress;
 mod workspace_labels_manage;
 mod workspace_manage;
+mod workspace_naming;
 mod workspace_recovery;
 mod workspace_scripts;
 mod workspace_setup;
