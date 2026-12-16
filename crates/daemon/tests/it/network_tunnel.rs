@@ -134,6 +134,39 @@ async fn toggle_persist_restart_and_confirm() {
         assert_eq!(saved()["daemon"]["listen"], format!("0,{address}"));
         assert_eq!(saved()["pluginsEnabled"], false);
     }
+    // A waiting extra must coexist with the Tailscale entry across reloads.
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let waiting = occupied.local_addr().unwrap().to_string();
+    for (listen, count) in [
+        (format!("0,{address},{waiting}"), 2),
+        (format!("0,{address}"), 1),
+    ] {
+        let mut config = saved();
+        config["daemon"]["listen"] = json!(listen);
+        std::fs::write(&path, config.to_string()).unwrap();
+        let result = client
+            .request(
+                json!({"type":"daemon.config.reload.request"}),
+                "daemon.config.reload.response",
+            )
+            .await;
+        assert_eq!(result["appliedPaths"], json!(["daemon.listen"]));
+        assert_eq!(result["restartRequiredPaths"], json!([]));
+        let result = client
+            .request(
+                json!({"type":"daemon.get_status.request","includeProviders":false}),
+                "daemon.get_status.response",
+            )
+            .await;
+        assert_eq!(result["tailscale"]["address"], address);
+        let extras = result["extraListeners"].as_array().unwrap();
+        assert_eq!(extras.len(), count);
+        assert_eq!(extras[0]["address"], address);
+        if count == 2 {
+            assert_eq!(extras[1], json!({"address":waiting,"state":"waiting"}));
+        }
+    }
+    drop(occupied);
     let main = daemon.local_addr();
     config.listen = main.to_string();
     daemon.shutdown().await.unwrap();

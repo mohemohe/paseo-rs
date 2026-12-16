@@ -43,6 +43,7 @@ struct Snapshots {
     request_policy_env: RequestPolicyEnv,
     plugins_enabled: bool,
     startup: PersistedConfig,
+    listen_fallback: Option<String>,
     last: Value,
     view: Value,
 }
@@ -67,9 +68,12 @@ impl Document {
 
     fn missing() -> Self {
         // Match the defaults seeded by the first config save on either side of a reload.
-        let defaults = default_persisted_config();
+        let mut defaults = default_persisted_config();
+        let raw = json!(defaults);
+        // Only a save actually persists the seeded listen address.
+        defaults.daemon.get_or_insert_default().listen = None;
         Self {
-            raw: json!(defaults),
+            raw,
             view: wire_config(&defaults),
             persisted: defaults,
         }
@@ -130,6 +134,26 @@ impl DaemonConfigStore {
         // Startup already runs on the blocking pool. As with the plugin service,
         // an unreadable config must not prevent fixing it and retrying via RPC.
         let initial = Document::read(&home).unwrap_or_else(|_| Document::missing());
+        // With no configured listen, the launch string itself records the default.
+        // Otherwise capture the fallback for a later deletion of daemon.listen.
+        let listen_fallback = initial
+            .persisted
+            .daemon
+            .as_ref()
+            .and_then(|d| d.listen.as_ref())
+            .map(|_| {
+                paseo_core::config::resolve_listen_address(
+                    None,
+                    |key| {
+                        if key == "PORT" && !launch.options.desktop_managed {
+                            std::env::var(key).ok()
+                        } else {
+                            None
+                        }
+                    },
+                    &Default::default(),
+                )
+            });
         let (sender, policy) = tokio::sync::watch::channel(RequestPolicy::resolve(
             &initial.persisted,
             launch.main_tcp.as_ref().map(|(h, p)| (h.as_str(), *p)),
@@ -145,6 +169,7 @@ impl DaemonConfigStore {
                 plugins_enabled: initial.persisted.plugins_enabled.unwrap_or(false),
                 last: json!(initial.persisted),
                 startup: initial.persisted,
+                listen_fallback,
                 view: initial.view,
             })),
             config_gate,
@@ -164,16 +189,24 @@ impl DaemonConfigStore {
         tokio::task::spawn_blocking(move || {
             let _gate = gate;
             let document = read_persisted_config_document(&home).map_err(|e| e.to_string())?;
-            let next = update(document.as_ref().and_then(|(raw, _)| raw["daemon"]["listen"].as_str()))?;
-            let mut raw = document.map_or_else(|| json!(default_persisted_config()), |(raw, _)| raw);
+            let next = update(
+                document
+                    .as_ref()
+                    .and_then(|(raw, _)| raw["daemon"]["listen"].as_str()),
+            )?;
+            let mut raw =
+                document.map_or_else(|| json!(default_persisted_config()), |(raw, _)| raw);
             raw["daemon"]["listen"] = json!(next);
             let data = serde_json::to_string_pretty(&raw).map_err(|e| e.to_string())? + "\n";
             parse_persisted_config_str(&data).map_err(|e| e.to_string())?;
-            write_private_file_atomic(&home.join("config.json"), data).map_err(|e| e.to_string())?;
+            write_private_file_atomic(&home.join("config.json"), data)
+                .map_err(|e| e.to_string())?;
             state.last["daemon"]["listen"] = json!(next);
             // Live extras need no restart. Keep pending main-listener edits visible.
             let startup = resolve_managed_listen_address(&state.startup);
-            if paseo_core::get_main_listen_address(&startup) == paseo_core::get_main_listen_address(&next) {
+            if paseo_core::get_main_listen_address(&startup)
+                == paseo_core::get_main_listen_address(&next)
+            {
                 state.startup.daemon.get_or_insert_default().listen = Some(next);
             }
             Ok(())
@@ -206,7 +239,7 @@ impl DaemonConfigStore {
     }
 
     pub(crate) async fn get(&self, ctx: &SessionContext, id: String) {
-        self.handle(ctx, id, Operation::Get, None).await;
+        self.handle(ctx, id, Operation::Get, None, None).await;
     }
 
     pub(crate) async fn set(
@@ -216,7 +249,7 @@ impl DaemonConfigStore {
         config: Value,
         plugin: &PluginService,
     ) {
-        self.handle(ctx, id, Operation::Set(config), Some(plugin))
+        self.handle(ctx, id, Operation::Set(config), Some(plugin), None)
             .await;
     }
 
@@ -224,13 +257,25 @@ impl DaemonConfigStore {
         &self,
         ctx: &SessionContext,
         id: String,
-        listen_override: bool,
-        plugin: &PluginService,
+        services: &super::DaemonServices,
     ) {
         // Match password.set lock order so a slow hash cannot overwrite a reload.
         let _mutation = self.password.mutations.lock().await;
-        self.handle(ctx, id, Operation::Reload { listen_override }, Some(plugin))
-            .await;
+        let listen_override = services.launch_options().listen_override;
+        // Tailscale also takes the listener lock before the config gate.
+        let listeners = if listen_override {
+            None
+        } else {
+            Some(services.network.begin_reload().await)
+        };
+        self.handle(
+            ctx,
+            id,
+            Operation::Reload { listen_override },
+            Some(&services.plugin),
+            listeners,
+        )
+        .await;
     }
 
     async fn handle(
@@ -239,6 +284,7 @@ impl DaemonConfigStore {
         id: String,
         op: Operation,
         plugin: Option<&PluginService>,
+        listeners: Option<super::network_tunnel::ListenerReload<'_>>,
     ) {
         let kind = match op {
             Operation::Get => "get_daemon_config_request",
@@ -332,7 +378,23 @@ impl DaemonConfigStore {
         .map_err(|e| e.to_string())
         .and_then(|result| result);
         match result {
-            Ok((mut state, response, changed, toggle, _gate, password_update)) => {
+            Ok((mut state, mut response, changed, toggle, _gate, password_update)) => {
+                // Keep removed connections alive until the response has been queued.
+                let (removed, disconnect) =
+                    if let (Some(listeners), Response::DaemonConfigReloadResponse { payload }) =
+                        (listeners, &mut response)
+                    {
+                        listeners
+                            .apply(
+                                state.listen_fallback.as_deref(),
+                                ctx.local_endpoint,
+                                state.last["daemon"]["listen"].as_str(),
+                                payload,
+                            )
+                            .await
+                    } else {
+                        (Vec::new(), false)
+                    };
                 // Retain mutation order through response and notification delivery.
                 if let Some(hash) = password_update {
                     self.password.install(hash, None);
@@ -346,6 +408,11 @@ impl DaemonConfigStore {
                     state.plugins_enabled = !state.plugins_enabled;
                 }
                 ctx.send_session(response).await;
+                if disconnect {
+                    // As in tailscale.set, drain the reply before ending the reader.
+                    ctx.outbound().send_close(1001, "Listener stopped").await;
+                }
+                drop(removed);
                 if changed || toggle {
                     self.broadcast(&state.view).await;
                 }
@@ -517,12 +584,6 @@ impl Snapshots {
             .into_iter()
             .find(|owner| belongs(&path, owner));
             restart.insert(owner.unwrap_or(&path).to_owned());
-        }
-        if !listen_override
-            && resolve_managed_listen_address(&doc.persisted)
-                != resolve_managed_listen_address(&self.startup)
-        {
-            restart.insert("daemon.listen".to_owned());
         }
         // A compacted owner is fully live only when all its edits are.
         applied.retain(|path| !restart.contains(path));

@@ -15,8 +15,8 @@ use paseo_protocol::{
 };
 use std::{net::SocketAddr, sync::Arc, time::SystemTime};
 use ticket_store::{Identity, TicketStore};
-use tokio::sync::Mutex;
 use tokio::sync::mpsc;
+use tokio::sync::{Mutex, MutexGuard, watch};
 
 pub(crate) struct Network {
     pub(crate) tickets: Mutex<TicketStore>,
@@ -29,6 +29,57 @@ pub(crate) struct Network {
 struct ListenerState {
     startup: String,
     stopped: bool,
+}
+
+pub(super) struct ListenerReload<'a> {
+    state: MutexGuard<'a, ListenerState>,
+    manager: &'a Manager,
+}
+
+impl ListenerReload<'_> {
+    pub(super) async fn apply(
+        &self,
+        fallback: Option<&str>,
+        endpoint: Option<SocketAddr>,
+        persisted: Option<&str>,
+        payload: &mut paseo_protocol::DaemonConfigReloadResponsePayload,
+    ) -> (Vec<watch::Sender<()>>, bool) {
+        if self.state.stopped {
+            return (Vec::new(), false);
+        }
+        let main = paseo_core::get_main_listen_address(&self.state.startup);
+        let entries = match persisted {
+            Some(listen) => split_listen(listen).expect("validated listen"),
+            None => vec![fallback.unwrap_or(&main).to_owned()],
+        };
+        if entries[0] != main {
+            payload.restart_required_paths.push("daemon.listen".into());
+            payload.restart_required_paths.sort();
+        }
+        let desired = if self.manager.main.is_some() {
+            &entries[1..]
+        } else {
+            &[]
+        };
+        let before = self.manager.status();
+        // split_listen deduplicates extras, and retained listeners keep their order.
+        if before.len() == desired.len() && before.iter().all(|l| desired.contains(&l.address)) {
+            return (Vec::new(), false);
+        }
+        let disconnect = endpoint.is_some_and(|addr| self.manager.removing_endpoint(addr, desired));
+        let removed = self
+            .manager
+            .remove(|addr| !desired.iter().any(|a| a == addr))
+            .await;
+        for address in desired {
+            if !before.iter().any(|l| l.address == *address) {
+                self.manager.add(address.clone()).await;
+            }
+        }
+        payload.applied_paths.push("daemon.listen".into());
+        payload.applied_paths.sort();
+        (removed, disconnect)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -141,6 +192,13 @@ impl Network {
             listen.push_str(&extra.address);
         }
         listen
+    }
+
+    pub(super) async fn begin_reload(&self) -> ListenerReload<'_> {
+        ListenerReload {
+            state: self.changes.lock().await,
+            manager: &self.listeners,
+        }
     }
 
     pub(crate) async fn shutdown(&self) {

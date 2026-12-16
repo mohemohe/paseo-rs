@@ -61,6 +61,16 @@ impl Manager {
             .collect()
     }
 
+    pub fn removing_endpoint(&self, endpoint: SocketAddr, desired: &[String]) -> bool {
+        self.active.read().unwrap().iter().any(|listener| {
+            !desired.contains(&listener.extra.address)
+                && listener.extra.bound.get().is_some_and(|addr| {
+                    addr.port() == endpoint.port()
+                        && (addr.ip().is_unspecified() || addr.ip() == endpoint.ip())
+                })
+        })
+    }
+
     fn bound_addresses(&self) -> impl Iterator<Item = SocketAddr> {
         self.main.into_iter().chain(self.extras())
     }
