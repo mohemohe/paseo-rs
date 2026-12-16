@@ -1,3 +1,6 @@
+#[path = "script_health.rs"]
+mod script_health;
+
 use super::{
     KeyedLocks, WorkspaceRecord, WorkspaceUpdatePublisher,
     service_port_allocator::Allocator,
@@ -123,14 +126,14 @@ impl WorkspaceService {
 #[derive(Default)]
 struct Runtime {
     stop: Option<watch::Sender<bool>>,
-    service_cwd: Option<String>,
-    port: Option<u16>,
+    service: Option<script_health::Service>,
     exit_code: Option<i32>,
 }
 
 #[derive(Default)]
 struct State {
     shutdown: bool,
+    monitor: Option<tokio::task::AbortHandle>,
     plans: HashMap<String, Plan>,
     workspaces: HashMap<String, HashMap<String, Runtime>>,
 }
@@ -244,7 +247,7 @@ impl Scripts {
                 Kind::Script
             },
             port: (if running && config.service {
-                runtime.and_then(|r| r.port)
+                runtime.and_then(|r| r.service.as_ref()).map(|s| s.port)
             } else {
                 configured_port(config)
             })
@@ -257,7 +260,10 @@ impl Scripts {
             },
             exit_code: runtime.and_then(|r| r.exit_code).map(f64::from),
             terminal_id: None,
-            health: None.into(),
+            health: runtime
+                .filter(|_| running && config.service)
+                .and_then(|r| r.service.as_ref()?.health)
+                .into(),
             public_proxy_url: proxy_url
                 .clone()
                 .map_or(OptionalNullable::Null, OptionalNullable::Value),
@@ -298,7 +304,7 @@ impl Scripts {
                         name,
                         &ScriptConfig {
                             command: String::new(),
-                            service: r.port.is_some(),
+                            service: r.service.is_some(),
                             port: None,
                         },
                         Some(r),
@@ -314,6 +320,11 @@ impl Scripts {
         let stops = {
             let mut state = self.state();
             state.shutdown |= id.is_none();
+            if state.shutdown
+                && let Some(task) = state.monitor.take()
+            {
+                task.abort();
+            }
             if let Some(id) = id {
                 state.plans.remove(id);
             } else {
@@ -423,7 +434,7 @@ impl WorkspaceService {
                     .workspaces
                     .get(id)
                     .and_then(|m| m.get(name))
-                    .and_then(|r| r.service_cwd.clone());
+                    .and_then(|r| r.service.as_ref().map(|s| s.cwd.clone()));
                 if let Some(cwd) = cwd {
                     // Capture this transition before a provider can report its next one.
                     let publisher = WorkspaceUpdatePublisher { inner };
@@ -513,21 +524,13 @@ impl WorkspaceService {
                 .workspaces
                 .get(id)
                 .and_then(|m| m.get(name))
-                .filter(|r| r.service_cwd.is_some())
-                .and_then(|r| r.port.zip(r.stop.clone()))
+                .and_then(|r| Some((r.service.as_ref()?.port, r.stop.clone()?)))
                 .ok_or_else(not_running)?;
-            let host = if tokio::net::TcpStream::connect(("127.0.0.1", port))
+            let host = script_health::loopback_host(port, script_health::Config::default().timeout)
                 .await
-                .is_ok()
-            {
-                "127.0.0.1"
-            } else if tokio::net::TcpStream::connect(("::1", port)).await.is_ok() {
-                "::1"
-            } else {
-                return Err(format!(
-                    "Service '{name}' is not accepting connections on port {port}"
-                ));
-            };
+                .ok_or_else(|| {
+                    format!("Service '{name}' is not accepting connections on port {port}")
+                })?;
             if stop.is_closed() || *stop.borrow() {
                 return Err(not_running());
             }
@@ -756,13 +759,17 @@ impl WorkspaceService {
             state.plans.insert(id.into(), plan);
             port
         });
+        if service_port.is_some() {
+            state.monitor.get_or_insert_with(|| {
+                script_health::start(Arc::downgrade(&self.inner), Default::default())
+            });
+        }
         let entries = state.workspaces.entry(id.into()).or_default();
         let pid = child.id().expect("just spawned");
         let (cancel, mut stop) = watch::channel(false);
         let r = entries.entry(name.into()).or_default();
-        r.port = service_port;
+        r.service = service_port.and_then(|port| script_health::Service::new(port, w.cwd.clone()));
         r.stop = Some(cancel);
-        r.service_cwd = c.service.then(|| w.cwd.clone());
         r.exit_code = None;
         let script = self.inner.scripts.project(id, name, c, Some(r));
         let publisher = self.update_publisher();
@@ -805,7 +812,7 @@ impl WorkspaceService {
                     .get_mut(&name)
                     .unwrap();
                 r.stop = None;
-                r.service_cwd = None;
+                r.service = None;
                 r.exit_code = status.ok().and_then(|s| s.code());
             }
             publisher.script_changed(&w).await;
