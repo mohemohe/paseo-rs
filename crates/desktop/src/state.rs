@@ -252,15 +252,23 @@ impl Workspace {
     }
 }
 
-/// Which page fills the window: the workspace shell, or Settings (which, as upstream's settings
-/// route does, replaces the sidebar, header and tabs).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// A plugin route belongs to the current daemon connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginScreenRoute {
+    pub plugin_id: String,
+    pub screen_id: String,
+    pub params: BTreeMap<String, String>,
+}
+
+/// Settings replaces the entire shell. Other pages share the sidebar.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Page {
     #[default]
     Workspace,
     /// 履歴: the agent history list beside the sidebar (upstream's `/sessions` route).
     History,
     Schedules,
+    PluginScreen(PluginScreenRoute),
     Settings,
 }
 
@@ -1399,6 +1407,7 @@ pub struct State {
     pub(crate) explorer_agent_tabs: BTreeMap<String, BTreeSet<(String, PluginPanelTarget)>>,
     pub(crate) explorer_panels: BTreeMap<String, (String, PluginPanelTarget)>,
     pub(crate) plugin_rows: std::cell::RefCell<Vec<crate::view::session::PluginRow>>,
+    pub(crate) plugin_navigation: std::cell::RefCell<(bool, Option<PluginScreenRoute>)>,
     pub(crate) plugin_theme: std::cell::Cell<crate::theme::PluginTheme>,
     pub(crate) requested_rows: PluginRows,
     pub plugin_runtime_details: BTreeMap<String, PluginRuntimeDetails>,
@@ -1787,6 +1796,7 @@ impl Default for State {
             explorer_agent_tabs: BTreeMap::new(),
             explorer_panels: BTreeMap::new(),
             plugin_rows: Default::default(),
+            plugin_navigation: std::cell::RefCell::new((true, None)),
             plugin_theme: Default::default(),
             requested_rows: Default::default(),
             plugin_runtime_details: BTreeMap::new(),
@@ -2149,6 +2159,30 @@ impl State {
         if next != self.mounted_settings_screen {
             self.mounted_settings_screen = next;
             self.notify_plugin_workspace();
+        }
+    }
+
+    /// Reconcile page and layout changes even when no workspace is selected.
+    pub(crate) fn sync_plugin_navigation(&self, sidebar_visible: bool) {
+        let Some(commands) = &self.bridge_commands else {
+            return;
+        };
+        let current = match &self.page {
+            Page::PluginScreen(route) => Some(route),
+            _ => None,
+        };
+        let mut previous = self.plugin_navigation.borrow_mut();
+        if previous.0 == sidebar_visible && previous.1.as_ref() == current {
+            return;
+        }
+        if commands
+            .send(BridgeCommand::PluginNavigation {
+                sidebar_visible,
+                current_screen: current.cloned(),
+            })
+            .is_ok()
+        {
+            *previous = (sidebar_visible, current.cloned());
         }
     }
 
@@ -2534,9 +2568,10 @@ impl State {
     fn retain_selected_workspace_plugin_panels(&mut self) {
         let selected = self.selected_workspace.as_str();
         for plugin in &mut self.plugin_runtime_snapshots {
-            plugin
-                .panels
-                .retain(|panel| panel.location == "settings" || panel.workspace_id == selected);
+            plugin.panels.retain(|panel| {
+                matches!(panel.location.as_str(), "settings" | "screen" | "sidebar")
+                    || panel.workspace_id == selected
+            });
         }
     }
 

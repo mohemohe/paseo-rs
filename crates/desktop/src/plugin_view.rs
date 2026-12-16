@@ -10,7 +10,7 @@ use rune::{Align, Color, El, ScrollSpec, Tx, col, el, row, text};
 use serde_json::Value;
 
 use crate::state::{
-    MOCK_COUNTER_PANEL_ID, MOCK_COUNTER_PLUGIN_ID, PluginRuntimeSnapshot,
+    MOCK_COUNTER_PANEL_ID, MOCK_COUNTER_PLUGIN_ID, PluginRuntimeSnapshot, PluginScreenRoute,
     PluginWorkspacePanelSnapshot, State, dispatch_plugin_ui_event, increment_plugin_counter,
 };
 use crate::theme::{self, Theme, type_scale};
@@ -90,6 +90,56 @@ pub(crate) fn plugin_panel_tab(
         .min_h(0.0)
         .scroll(ScrollSpec::default())
         .child(content)
+}
+
+pub(crate) fn screen_content(
+    state: &State,
+    route: &PluginScreenRoute,
+    t: &Theme,
+) -> (String, Vec<El>) {
+    let palette = PluginPalette::new(t);
+    let plugin = state
+        .plugin_runtime_snapshots
+        .iter()
+        .find(|plugin| plugin.plugin_id == route.plugin_id);
+    if let Some(plugin) = plugin {
+        let screen = plugin
+            .panels
+            .iter()
+            .find(|panel| panel.location == "screen" && panel.panel_id == route.screen_id);
+        if screen.is_some() || plugin.error.is_some() {
+            return (
+                screen.map_or_else(|| route.screen_id.clone(), |panel| panel.title.clone()),
+                plugin_runtime_content(plugin, screen, &palette, None),
+            );
+        }
+    }
+    (
+        route.screen_id.clone(),
+        vec![inline_messages(vec![loading_text(
+            "plugin-screen-unavailable".into(),
+            "Plugin unavailable",
+            &palette,
+        )])],
+    )
+}
+
+pub(crate) fn sidebar_item(
+    state: &State,
+    panel: &PluginWorkspacePanelSnapshot,
+    t: &Theme,
+) -> Option<El> {
+    let tree = panel.tree.as_ref()?;
+    if tree.root == NeutralNode::Empty {
+        return None;
+    }
+    Some(render_tree(
+        tree,
+        &panel.plugin_id,
+        &PluginPalette::new(t),
+        &format!("sidebar-plugin-{}-{}", panel.plugin_id, panel.panel_id),
+        Some(state),
+    ))
 }
 
 /// The runtime messages shown above a plugin tab's panel.
@@ -238,7 +288,11 @@ fn plugin_runtime_content(
                         "live-plugin-panel-loading-{}-{}",
                         panel.plugin_id, panel.panel_id
                     ),
-                    "パネルはワークスペースの入力を待っています",
+                    if panel.location == "screen" {
+                        "読み込み中..."
+                    } else {
+                        "パネルはワークスペースの入力を待っています"
+                    },
                     palette,
                 ));
             }
@@ -259,7 +313,11 @@ fn plugin_runtime_content(
                     panel.plugin_id, panel.panel_id
                 ))
                 .role("region")
-                .label(format!("Plugin workspace panel {}", panel.title))
+                .label(if panel.location == "screen" {
+                    panel.title.clone()
+                } else {
+                    format!("Plugin workspace panel {}", panel.title)
+                })
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
@@ -301,10 +359,21 @@ pub(crate) fn render_panel_tree(
     palette: &PluginPalette,
     path: &str,
 ) -> El {
+    render_tree(tree, plugin_id, palette, path, None)
+}
+
+fn render_tree(
+    tree: &NeutralUiTree,
+    plugin_id: &str,
+    palette: &PluginPalette,
+    path: &str,
+    sidebar: Option<&State>,
+) -> El {
     neutral_node(
         &tree.root,
         NeutralContext {
             tree,
+            sidebar,
             plugin_id,
             palette,
             path: path.to_owned(),
@@ -316,6 +385,7 @@ pub(crate) fn render_panel_tree(
 }
 
 struct NeutralContext<'a> {
+    sidebar: Option<&'a State>,
     tree: &'a NeutralUiTree,
     plugin_id: &'a str,
     palette: &'a PluginPalette,
@@ -410,6 +480,7 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
         ),
     ];
     let child_context = |index: usize| NeutralContext {
+        sidebar: context.sidebar,
         tree,
         plugin_id,
         palette,
@@ -603,7 +674,28 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
             }
             container
         }
-        HostComponentKind::View | HostComponentKind::Pressable | HostComponentKind::SidebarRow => {
+        HostComponentKind::SidebarRow => {
+            let label = style_string(props, "label").unwrap_or_default();
+            let active = props.get("active") == Some(&Value::Bool(true));
+            if let Some(state) = context.sidebar {
+                let glyph = props
+                    .get("icon")
+                    .and_then(|value| serde_json::from_value(value.clone()).ok());
+                crate::view::nav_row_with_icon(&path, label, active, &palette.theme, |ink| {
+                    glyph.as_ref().map(|icon| {
+                        crate::plugin_icons::glyph(state, Some(icon), theme::metrics::ICON_SM, ink)
+                    })
+                })
+                .expanded(active)
+            } else {
+                row().key(path.clone()).label(label.to_owned()).child(
+                    text(label.to_owned())
+                        .font(type_scale::base())
+                        .color(context.ink),
+                )
+            }
+        }
+        HostComponentKind::View | HostComponentKind::Pressable => {
             let scroll = props.get("scrollEnabled") == Some(&Value::Bool(true));
             let horizontal_scroll = scroll && props.get("horizontal") == Some(&Value::Bool(true));
             let horizontal = horizontal_scroll
@@ -643,8 +735,10 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
         element = element.label(label.to_owned());
     }
 
-    if component == HostComponentKind::Pressable
-        && let Some(handler_id) = events.get("onPress").copied()
+    if matches!(
+        component,
+        HostComponentKind::Pressable | HostComponentKind::SidebarRow
+    ) && let Some(handler_id) = events.get("onPress").copied()
     {
         let plugin_id = plugin_id.to_owned();
         let panel_id = tree.panel_id.clone();

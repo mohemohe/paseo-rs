@@ -1059,6 +1059,8 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "pending-permission",
             "plugin-counter",
             "live-plugin-panel",
+            "plugin-provider-icons",
+            "plugin-greeting-screen",
             "browser",
             "disconnected",
             "visible-error",
@@ -1148,6 +1150,11 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             rt.find("navigation-pane").is_some(),
             "{name} renders navigation"
         );
+        if name == "plugin-greeting-screen" {
+            assert!(rt.find("plugin-screen").is_some());
+            assert!(rt.find("workspace-tabs").is_none());
+            continue;
+        }
         if name == "split-panes" {
             assert!(rt.find("pane-0-workspace-tabs").is_some());
             assert!(rt.find("pane-1-workspace-tabs").is_some());
@@ -1199,7 +1206,10 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             rt.find("plugin-panel").is_none(),
             "{name} has no permanent plugin pane"
         );
-        let plugin_tab = matches!(name, "plugin-counter" | "live-plugin-panel");
+        let plugin_tab = matches!(
+            name,
+            "plugin-counter" | "live-plugin-panel" | "plugin-provider-icons"
+        );
         let setup_tab = matches!(name, "setup-completed" | "setup-failed");
         assert_eq!(rt.find("workspace-setup-panel").is_some(), setup_tab);
         assert_eq!(
@@ -2819,6 +2829,70 @@ fn pending_permission_scene_constructor_is_deterministic() {
     assert_eq!(request.workspace_id, "ws-paseo");
     assert_eq!(request.agent_id, "agent-claude");
     assert_eq!(request.tool_name, "Bash");
+}
+
+#[test]
+fn plugin_sidebar_navigation_tracks_page_and_handles_removal() {
+    let mut state = State::default();
+    scenes::plugin_greeting_screen_scene(&mut state);
+    let Page::PluginScreen(mut route) = state.page else {
+        unreachable!()
+    };
+    route.params.insert("name".into(), "Paseo".into());
+    state.page = Page::Workspace;
+    let panels = &mut state.plugin_runtime_snapshots[0].panels;
+    let mut second = panels[0].clone();
+    second.panel_id = "another".into();
+    panels.push(second);
+    let (commands, inputs) = std::sync::mpsc::channel();
+    let (events, received) = std::sync::mpsc::channel();
+    state.bridge_commands = Some(commands);
+    state.bridge_events = Some(received);
+    let mut rt = runtime(state);
+    rt.frame(0.016);
+    let keys = rt
+        .elements()
+        .into_iter()
+        .filter_map(|e| e.key)
+        .filter(|k| k == "sidebar-schedules" || k.starts_with("sidebar-plugin-"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        keys,
+        [
+            "sidebar-schedules",
+            "sidebar-plugin-greeting-example-greeting",
+            "sidebar-plugin-greeting-example-another"
+        ]
+    );
+    let poll = |rt: &mut Runtime<State>| {
+        rt.update(|state, tx| {
+            crate::live::poll(state, 0.0, tx);
+        });
+        rt.frame(0.016);
+    };
+    events
+        .send(BridgeEvent::OpenPluginScreen(route.clone()))
+        .unwrap();
+    poll(&mut rt);
+    assert_eq!(rt.state.page, Page::PluginScreen(route.clone()));
+    assert!(inputs.try_iter().any(|c| matches!(c, BridgeCommand::PluginNavigation { current_screen: Some(r), sidebar_visible: true } if r == route)));
+    assert!(rt.find("plugin-screen-title").is_some());
+    events
+        .send(BridgeEvent::PluginPanelsUpdated { plugins: vec![] })
+        .unwrap();
+    poll(&mut rt);
+    assert!(rt.find("plugin-screen-unavailable").is_some());
+    assert!(rt.find(&keys[1]).is_none());
+    rt.click("sidebar-history");
+    rt.frame(0.016);
+    assert_eq!(rt.state.page, Page::History);
+    assert!(inputs.try_iter().any(|c| matches!(
+        c,
+        BridgeCommand::PluginNavigation {
+            current_screen: None,
+            sidebar_visible: true
+        }
+    )));
 }
 
 #[test]
@@ -4632,6 +4706,13 @@ fn plugin_gallery_requires_confirmation_and_sends_device_decisions_to_the_right_
     rt.frame(0.0);
     assert!(rt.find("plugin-global-toggle").is_none());
     assert!(rt.find("plugin-deny-local-example").is_some());
+    assert!(matches!(
+        received.try_recv(),
+        Ok(BridgeCommand::PluginNavigation {
+            sidebar_visible: false,
+            current_screen: None,
+        })
+    ));
     rt.click("plugin-allow-local-example");
     assert!(matches!(
         received.try_recv(),

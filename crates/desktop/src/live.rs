@@ -377,6 +377,8 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     state.reconnect_explorer();
                     composer::retry_uploads(state);
                     state.notify_selected_agent();
+                    // The new supervisor starts on the default visible sidebar.
+                    *state.plugin_navigation.get_mut() = (true, None);
                     state.notify_plugin_workspace();
                     composer::ensure_draft_controls(state);
                 } else if let Some(reason) = disconnected_reason {
@@ -680,6 +682,13 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     crate::state::select_workspace(state, &workspace_id);
                     state.open_browser_tab(Some(url));
                 }
+            }
+            BridgeEvent::OpenPluginUrl(url) => sidebar_actions::open_plugin_link(state, tx, &url),
+            BridgeEvent::OpenPluginScreen(route) => {
+                state.row_menu = None;
+                state.open_menu = None;
+                state.page = crate::state::Page::PluginScreen(route);
+                state.sync_settings_screen();
             }
             BridgeEvent::OpenPluginPanel {
                 plugin_id,

@@ -645,6 +645,10 @@ pub enum BridgeCommand {
         plugin_id: String,
     },
     PluginTimelineRows(crate::state::PluginRows),
+    PluginNavigation {
+        sidebar_visible: bool,
+        current_screen: Option<crate::state::PluginScreenRoute>,
+    },
     /// Update the workspace identity supplied to plugin workspace-panel rendering.
     PluginWorkspaceInput {
         theme: crate::theme::PluginTheme,
@@ -857,6 +861,7 @@ impl std::fmt::Debug for BridgeCommand {
                 .debug_struct("FetchPluginLogs")
                 .field("plugin_id", plugin_id)
                 .finish(),
+            Self::PluginNavigation { .. } => formatter.write_str("PluginNavigation"),
             Self::PluginTimelineRows(rows) => formatter
                 .debug_tuple("PluginTimelineRows")
                 .field(&rows.len())
@@ -1967,7 +1972,8 @@ pub enum BridgeEvent {
         code: Option<String>,
         message: String,
     },
-    /// Owned UI-safe projection for all live plugin client runtimes and workspace panels.
+    OpenPluginScreen(crate::state::PluginScreenRoute),
+    OpenPluginUrl(String),
     OpenPluginPanel {
         plugin_id: String,
         panel_id: String,
@@ -4325,6 +4331,7 @@ fn drain_disconnected_commands(
             | Ok(BridgeCommand::DisablePlugin { .. })
             | Ok(BridgeCommand::ReloadPlugin { .. })
             | Ok(BridgeCommand::FetchPluginLogs { .. })
+            | Ok(BridgeCommand::PluginNavigation { .. })
             | Ok(BridgeCommand::PluginTimelineRows(_))
             | Ok(BridgeCommand::PluginWorkspaceInput { .. })
             | Ok(BridgeCommand::DispatchPluginUiEvent { .. })
@@ -6052,6 +6059,14 @@ async fn run_connected(
                                 events,
                                 waker,
                             );
+                        }
+                        Ok(BridgeCommand::PluginNavigation { sidebar_visible, current_screen }) => {
+                            if let Some(supervisor) = &plugin_panels {
+                                supervisor.send(PluginPanelCommand::NavigationChanged {
+                                    sidebar_visible,
+                                    current_screen,
+                                });
+                            }
                         }
                         Ok(BridgeCommand::PluginTimelineRows(rows)) => {
                             if let Some(supervisor) = &plugin_panels {

@@ -507,6 +507,103 @@ pub(crate) fn live_plugin_panel_scene(state: &mut State) {
     open_plugin_panel_tab(state, "local-example", "counter");
 }
 
+/// The CLI scaffold's neutral trees after its greeting mutation succeeds.
+pub(crate) fn plugin_greeting_screen_scene(state: &mut State) {
+    default_scene(state);
+    state.live_mode = true;
+    let plugin_id = "greeting-example";
+    state.page = crate::state::Page::PluginScreen(crate::state::PluginScreenRoute {
+        plugin_id: plugin_id.into(),
+        screen_id: "greeting".into(),
+        params: BTreeMap::new(),
+    });
+    let sidebar = NeutralNode::Element {
+        component: HostComponentKind::SidebarRow,
+        key: None,
+        props: BTreeMap::from([
+            ("label".into(), json!("Greeting")),
+            ("active".into(), json!(true)),
+            (
+                "icon".into(),
+                json!(paseo_plugin_ui::PluginIcon::Named("MessageCircle".into())),
+            ),
+        ]),
+        style: BTreeMap::new(),
+        accessibility_role: None,
+        accessibility_label: None,
+        events: BTreeMap::from([("onPress".into(), 1)]),
+        children: vec![],
+    };
+    let colors = state.plugin_theme.get().panel_theme().colors;
+    let label = |key: &str, text: &str, color: &str| {
+        neutral_text_element(
+            HostComponentKind::Text,
+            key,
+            text,
+            BTreeMap::from([("color".into(), json!(colors[color]))]),
+        )
+    };
+    let button = |role: &str, name: &str, text, handler| NeutralNode::Element {
+        component: HostComponentKind::Pressable,
+        key: None,
+        props: BTreeMap::new(),
+        style: BTreeMap::from([
+            ("padding".into(), json!(12)),
+            ("backgroundColor".into(), json!(colors["accent"])),
+        ]),
+        accessibility_role: Some(role.into()),
+        accessibility_label: Some(name.into()),
+        events: BTreeMap::from([("onPress".into(), handler)]),
+        children: vec![label(role, text, "accentForeground")],
+    };
+    let screen = NeutralNode::Element {
+        component: HostComponentKind::View,
+        key: None,
+        props: BTreeMap::new(),
+        style: BTreeMap::from([
+            ("flex".into(), json!(1)),
+            ("padding".into(), json!(24)),
+            ("backgroundColor".into(), json!(colors["surface0"])),
+        ]),
+        accessibility_role: None,
+        accessibility_label: None,
+        events: BTreeMap::new(),
+        children: vec![
+            label("message", "Hello, Paseo!", "foreground"),
+            button("button", "Create greeting", "Create greeting", 2),
+            button("link", "Open the Paseo website", "Open paseo.sh", 3),
+        ],
+    };
+    let panel = |location: &str, instance_id, root| PluginWorkspacePanelSnapshot {
+        agent_id: None,
+        locations: vec![location.into()],
+        location: location.into(),
+        plugin_id: plugin_id.into(),
+        panel_id: "greeting".into(),
+        workspace_id: String::new(),
+        title: "Greeting".into(),
+        icon: None,
+        tree: Some(NeutralUiTree {
+            panel_id: "greeting".into(),
+            instance_id,
+            revision: instance_id,
+            root,
+        }),
+        error: None,
+    };
+    state.plugin_runtime_snapshots = vec![PluginRuntimeSnapshot {
+        plugin_id: plugin_id.into(),
+        error: None,
+        last_shutdown_cleanup_invoked: false,
+        panels: vec![panel("sidebar", 1, sidebar), panel("screen", 2, screen)],
+        diagnostics: vec![],
+        command_center_items: vec![],
+        attachment_sources: vec![],
+        timeline: Default::default(),
+        composer_pills: vec![],
+    }];
+}
+
 fn plugin_provider_icons_scene(state: &mut State) {
     live_plugin_panel_scene(state);
     let panel = &mut state.plugin_runtime_snapshots[0].panels[0];
@@ -1330,6 +1427,7 @@ pub(crate) static SCENES: SceneTable = &[
     ("plugin-counter", plugin_counter_scene),
     ("live-plugin-panel", live_plugin_panel_scene),
     ("plugin-provider-icons", plugin_provider_icons_scene),
+    ("plugin-greeting-screen", plugin_greeting_screen_scene),
     ("browser", |state| {
         default_scene(state);
         state.open_browser_tab(Some("https://example.org/docs".to_owned()));

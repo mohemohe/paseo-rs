@@ -27,7 +27,7 @@ async fn bounded<T>(future: impl Future<Output = T>) -> T {
         .expect("test operation timed out")
 }
 
-async fn start_test_daemon(home: &TempDir) -> DaemonHandle {
+pub async fn start_test_daemon(home: &TempDir) -> DaemonHandle {
     bounded(start_daemon(DaemonConfig {
         paseo_home: home.path().to_path_buf(),
         listen: "0".to_owned(),

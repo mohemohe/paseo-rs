@@ -156,7 +156,7 @@ fn neutralize_element(
                 .get(&instance_id)
                 .and_then(|i| state.sidebar_header_items.get(&i.registration_id))
                 .map(|item| item.metadata.title.clone())
-                .ok_or_else(|| type_error("SidebarRow requires a sidebar item"))?
+                .unwrap_or_default()
         };
         let label = props_object
             .get(js_string!("label"), context)?
