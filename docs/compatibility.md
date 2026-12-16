@@ -190,17 +190,25 @@ These paths are covered by `crates/agent/tests/it/claude_provider.rs`, `crates/a
 
 ## Paseo agent tools
 
-Upstream v0.20.3 injects an `http` MCP server named `paseo` at `/mcp/agents?callerAgentId=...`. Claude is the only provider in paseo-rs and the daemon has no general HTTP server stack. It uses Claude's SDK MCP control channel (`sdkMcpServers` at initialization, `mcp_message` for JSON-RPC), so the in-process session supplies the caller's identity independently of any query parameter. The server name `paseo` preserves the model-visible names `mcp__paseo__<tool>`. There is no HTTP `/mcp/agents` endpoint, external MCP client access or top-level (non-agent) scope.
+Claude sessions use the SDK MCP control channel (`sdkMcpServers` and `mcp_message`) so the session supplies the caller identity. The server name `paseo` preserves `mcp__paseo__<tool>`.
 
-The daemon applies these filters on every `tools/list` and `tools/call`:
+External MCP clients use stateless HTTP at `/mcp/agents` on the daemon listener. The endpoint returns 404 only when `daemon.mcp.enabled` is `false` and `daemon.tools.enabled` is unset. Setting the latter to either value keeps the endpoint available.
+
+- TCP requests require an allowed `Host` (403). `OPTIONS` returns 204 without authentication. Only allowed origins receive CORS headers. For `POST`, `GET` and `DELETE`, the daemon rejects a disallowed `Origin` (403). If a daemon password is set, requests other than preflight require `Authorization: Bearer <password>` (401).
+- Only `POST` carries MCP messages. Other methods except `OPTIONS` return 405. The daemon requires `Content-Type: application/json` (415) and rejects malformed bodies (400), reads over 10 seconds (408) and bodies over 4 MiB (413). Internal failures return 500.
+- Both transports handle `initialize`, `ping`, `tools/list` and `tools/call`. HTTP accepts single JSON-RPC messages and batches. It returns 202 without a body when no reply is due, otherwise 200 with JSON (an array for batches). If `Accept` includes `text/event-stream` but neither `application/json` nor `*/*`, each reply is a separate SSE `message` event.
+
+The first `callerAgentId` query parameter selects agent scope. An unknown ID keeps agent filtering and fails operations that require the caller. An absent or empty ID selects top-level scope. Top-level clients use only the group filters and cannot access heartbeats, change request watches, browser tools or plugin tools.
+
+In agent scope the daemon applies these filters on every `tools/list` and `tools/call`:
 
 1. `daemon.tools.enabled` takes precedence. If unset, tools are enabled unless either `daemon.mcp.enabled` or `daemon.mcp.injectIntoAgents` is `false`.
 2. Under `daemon.tools.groups`, `orchestration`, `schedules` and `changeRequests` default to `true`. `browser` falls back to `daemon.browserTools.enabled`, then `false`.
 3. `agents.providers.claude.paseoTools.enabled: false` or a malformed provider policy disables all tools. `disabledTools` in that policy excludes exact tool names (for example `kill_agent`).
 
-At session launch (create, resume or reload), the daemon advertises `paseo` only if at least one tool passes the filters. A session launched without it needs a relaunch to gain the server. Calling an unknown or disabled tool returns JSON-RPC error `-32602`. Execution errors return `isError: true` and a text message.
+At session launch (create, resume or reload), the daemon advertises `paseo` if a built-in passes the filters or a plugin attaches a tool. A session launched without it needs a relaunch to gain the server. Calling an unknown or disabled tool returns JSON-RPC error `-32602`. Execution errors return `isError: true` and a text message.
 
-The default catalog contains 37 tools (26 orchestration and 11 schedules). Enabling the browser group brings the total to 60.
+The default agent catalog contains 39 built-in tools (26 orchestration, 11 schedules and 2 change requests). Enabling the browser group brings the total to 62.
 
 | Group | Registered tools |
 | --- | --- |
@@ -208,13 +216,30 @@ The default catalog contains 37 tools (26 orchestration and 11 schedules). Enabl
 | `orchestration` (providers) | `list_providers`, `list_models`, `list_profiles`, `inspect_provider` |
 | `orchestration` (hosts and workspaces) | `list_hosts`, `create_workspace`, `list_workspaces`, `inspect_workspace`, `archive_workspace`, `rename_workspace`, `update_workspace`, `list_workspace_scripts`, `start_workspace_script`, `stop_workspace_script` |
 | `schedules` | `create_schedule`, `list_schedules`, `inspect_schedule`, `pause_schedule`, `resume_schedule`, `delete_schedule`, `update_schedule`, `schedule_logs`, `run_schedule_once`, `create_heartbeat`, `delete_heartbeat` |
+| `changeRequests` | `subscribe_change_request`, `unsubscribe_change_request` |
 | `browser` | `browser_list_hosts`, `browser_list_tabs`, `browser_new_tab`, `browser_close_tab`, `browser_navigate`, `browser_back`, `browser_forward`, `browser_reload`, `browser_resize`, `browser_snapshot`, `browser_screenshot`, `browser_click`, `browser_hover`, `browser_drag`, `browser_scroll`, `browser_fill`, `browser_type`, `browser_keypress`, `browser_select`, `browser_upload`, `browser_wait`, `browser_evaluate`, `browser_logs` |
+| `plugin` | Tools attached by installed plugins through `agent.open.before` |
 
-- The daemon omits `list_terminals`, `create_terminal`, `kill_terminal`, `capture_terminal`, `send_terminal_keys`, `speak` and plugin tools. Without `subscribe_change_request` and `unsubscribe_change_request`, `changeRequests` controls no tools.
-- `list_hosts` reports only this daemon. Host-aware tools return this daemon’s `serverId` on success and reject any other host. Permission tools cover only descendants. An agent can cancel its own run. It cannot prompt, archive or kill itself, or write reserved `paseo.*` labels.
-- `create_agent` requires `claude/<model>` and defaults to a child in the caller's workspace. It does not accept the legacy placement arguments `relationship` and `workspace`. It rejects explicit `fast_mode` or `ultracode` enablement unsupported by the model, thinking option or CLI version. Mode changes reject `bypassPermissions`. Unless already unattended, a caller cannot switch itself to a more permissive, unattended or unclassified mode. `update_agent` accepts only `modeId`, `model`, `thinkingOptionId` and `features` under `settings`. Only `fast_mode` and `ultracode` can change through `features`.
-- `create_agent` and `send_agent_prompt` default to `notifyOnFinish: true`. Subscriptions for completion, error and permission notifications live in memory and are lost on daemon restart. If a watched child reports back with `send_agent_prompt`, the caller also receives the automatic finish notice. Upstream suppresses that duplicate.
+- The daemon omits `list_terminals`, `create_terminal`, `kill_terminal`, `capture_terminal`, `send_terminal_keys` and `speak`.
+- `list_hosts` reports only this daemon. Host-aware tools return this daemon’s `serverId` on success and reject any other host. In agent scope, permission tools cover only descendants. An agent can cancel its own run. It cannot prompt, archive or kill itself, or write reserved `paseo.*` labels.
+- `create_agent` requires `claude/<model>`. In agent scope it defaults to a child in the caller's workspace and rejects legacy `relationship` and `workspace` arguments. Top-level creation defaults to a new local workspace and accepts legacy `cwd` or a detached relationship with an existing workspace or a new directory-based workspace. `create_agent` rejects explicit `fast_mode` or `ultracode` enablement unsupported by the model, thinking option or CLI version. Mode changes reject `bypassPermissions`. Unless already unattended, a caller cannot switch itself to a more permissive, unattended or unclassified mode. `update_agent` accepts only `modeId`, `model`, `thinkingOptionId` and `features` under `settings`. Only `fast_mode` and `ultracode` can change through `features`.
+- In agent scope, `create_agent` and `send_agent_prompt` default to `notifyOnFinish: true` for completion, error and permission notifications. An explicit reply to the caller via `send_agent_prompt` suppresses the automatic completion notice. Detaching a child drops its creation callback. Top-level prompts start direct turns without callbacks.
+- The daemon restores subscriptions from `finish-subscriptions.json` and retries failed deliveries with stable message IDs and exponential backoff from 1 to 5 seconds. Delivery counts as acknowledged when the durable queue accepts the message. The daemon does not follow pending work for 24 hours.
 - Schedule tools operate on new-agent schedules. The heartbeat tools create and delete schedules targeting the caller only. Repeating `create_schedule` or `create_heartbeat` with the same name and target refreshes a non-completed schedule in place, preserving its ID and run history.
+
+### Change request watches
+
+`subscribe_change_request` returns the current state of a GitHub pull request. Other forges return an error. The daemon polls each URL once every 15 seconds via `gh`, sharing results across subscribers. Repeated failures trigger exponential backoff up to 5 minutes. Rate limits pause polling for the host until reset (60 seconds if the reset time is unavailable).
+
+The daemon groups updates per recipient over 30 seconds and queues them for delivery after the current turn. The first line reads `Paseo change request update for <url>`. Each subsequent line reports a failed check, passing checks, a comment, inline comment, review (including approvals), closure or merge. Closure or merge ends the watch. The daemon persists watches and pending digests in `change-request-watches.json` and removes an agent's subscriptions on archive.
+
+### Plugin tools
+
+Server plugins return `defineAgentTool` definitions in `tools` from `agent.open.before`. The daemon ignores `env`, `mcpServers`, `appendSystemPrompt` and `wrap`. Listing or calling tools refreshes attachments for added, replaced or removed plugin instances. Daemon and provider filters apply, including `disabledTools`. There is no plugin group switch. Built-in names stay reserved even when disabled. The first plugin definition wins duplicate names. Calls time out after 10 minutes.
+
+The runtime supports a `zod` subset with objects, arrays, enums, literals, unions, strings, numbers, booleans, `null`, `void`, `unknown`, `any` and `instanceof(Uint8Array)`. It supports `optional`, `nullable`, `refine`, `describe`, numeric `int` and string or numeric `min` and `max`.
+
+Tests cover these behaviors in `crates/daemon/tests/it/{mcp_http,paseo_tools_change_requests,paseo_tools_plugins,paseo_tools_messaging}.rs` and `crates/plugin-runtime/tests/it/{agent_tools,refinements}.rs`.
 
 ## Agent skills
 
