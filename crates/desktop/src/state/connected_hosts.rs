@@ -209,6 +209,7 @@ pub(crate) fn apply_connected_hosts(
         Ok(directory) => {
             let was_online = state.settings_online();
             state.connected_hosts = directory.hosts;
+            state.reconcile_schedules(false);
             if let Some(id) = &state.host_management.removing
                 && !state
                     .connected_hosts

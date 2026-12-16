@@ -18,8 +18,57 @@ pub struct PluginAttachmentItem {
     pub resource_type: String,
 }
 
+pub(super) fn workspace_file_wire(
+    name: &str,
+    path: &str,
+    selection: WorkspaceFileSelection,
+) -> AgentAttachment {
+    let mut text = format!("Workspace file: {path}");
+    if let WorkspaceFileSelection::LineRange { start, end } = selection {
+        text.push_str(&format!("\nLines: {start}-{end}"));
+    }
+    AgentAttachment::Text {
+        mime_type: TextMime,
+        context_kind: None,
+        title: OptionalNullable::Value(name.into()),
+        text,
+        external_resource: None,
+    }
+}
+
+// Only reinterpret text that can be sent back unchanged by the queue editor.
+fn restored_workspace_file(id: u64, value: &AgentAttachment) -> Option<ComposerAttachment> {
+    let AgentAttachment::Text { text, .. } = value else {
+        return None;
+    };
+    let body = text.strip_prefix("Workspace file: ")?;
+    let (path, selection) = match body.split_once('\n') {
+        None => (body, WorkspaceFileSelection::WholeFile),
+        Some((path, lines)) => {
+            let (start, end) = lines.strip_prefix("Lines: ")?.split_once('-')?;
+            let start = start.parse().ok()?;
+            let end = end.parse().ok()?;
+            if start == 0 || end < start {
+                return None;
+            }
+            (path, WorkspaceFileSelection::LineRange { start, end })
+        }
+    };
+    let attachment = ComposerAttachment::workspace_file(id, path, selection);
+    let AttachmentKind::WorkspaceFile { path, .. } = &attachment.kind else {
+        return None;
+    };
+    (!path.is_empty() && workspace_file_wire(&attachment.name, path, selection) == *value)
+        .then_some(attachment)
+}
+
 impl ComposerAttachment {
     pub(super) fn from_wire(id: u64, value: AgentAttachment, source_id: Option<String>) -> Self {
+        if source_id.is_none()
+            && let Some(file) = restored_workspace_file(id, &value)
+        {
+            return file;
+        }
         let (name, size, mime_type) = match &value {
             AgentAttachment::UploadedFile {
                 file_name,

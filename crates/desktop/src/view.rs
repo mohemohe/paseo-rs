@@ -10,6 +10,7 @@ pub(crate) mod add_project;
 mod command_center;
 mod composer;
 mod diagnostics;
+mod diff;
 mod explorer;
 mod header_actions;
 mod history;
@@ -194,6 +195,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     {
         wake();
     }
+    crate::tab_menu::quit_dialog(state, t, &kit, &mut layer);
     rune_kit::root(root, layer)
         .on_wheel(|state: &mut State, _, _| {
             state.attention.activity();

@@ -390,6 +390,26 @@ pub struct CheckoutDiffGetRequestPayload {
     pub request_id: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscribeCheckoutDiffRequestPayload {
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub subscription_id: Option<String>,
+    pub cwd: String,
+    pub compare: CheckoutDiffCompare,
+    pub request_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UnsubscribeCheckoutDiffRequestPayload {
+    pub subscription_id: String,
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckoutSwitchBranchSource {
@@ -540,4 +560,35 @@ pub struct CheckoutDiffGetResponsePayload {
     )]
     pub diff_too_large: Option<bool>,
     pub request_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscribeCheckoutDiffResponsePayload {
+    pub subscription_id: String,
+    pub cwd: String,
+    pub files: Vec<ParsedDiffFile>,
+    pub error: RequiredNullable<CheckoutError>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub diff_too_large: Option<bool>,
+    pub request_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutDiffSubscriptionPayload {
+    pub subscription_id: String,
+    pub cwd: String,
+    pub files: Vec<ParsedDiffFile>,
+    pub error: RequiredNullable<CheckoutError>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub diff_too_large: Option<bool>,
 }

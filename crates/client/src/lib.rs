@@ -8,12 +8,13 @@ mod target;
 mod transport;
 
 pub use client::{
-    ClientError, ClientIdentity, DEFAULT_REQUEST_TIMEOUT, DaemonClient, MAX_UPLOAD_BYTES,
-    OMITTED_SUBSCRIPTION_ID, ObservedSubscription, PluginRpcEvent, PluginRpcOutput,
-    PluginRpcReceiver, UPLOAD_CHUNK_BYTES, WarningSink, browser_host_register_request,
-    events_subscription_request, new_request_id, subscription_release_request,
-    timeline_subscription_request,
+    ClientError, ClientIdentity, DEFAULT_REQUEST_TIMEOUT, DaemonClient, FileBytes,
+    MAX_UPLOAD_BYTES, OMITTED_SUBSCRIPTION_ID, ObservedSubscription, PluginRpcEvent,
+    PluginRpcOutput, PluginRpcReceiver, UPLOAD_CHUNK_BYTES, WarningSink,
+    browser_host_register_request, events_subscription_request, new_request_id,
+    subscription_release_request, timeline_subscription_request,
 };
+pub use paseo_protocol::FileTransferEncoding;
 pub use requests::{
     ScheduleCreateOptions, SchedulePatch, agent_config_apply_request, agent_fork_context_request,
     agent_queue_promote_request, agent_queue_sync_request, agent_queue_withdraw_request,
@@ -46,8 +47,9 @@ pub use requests::{
     schedule_run_once_request, schedule_update_request, set_agent_mode_request,
     set_agent_model_request, set_agent_thinking_request, set_daemon_config_request,
     shutdown_server_request, start_workspace_script_request, stash_list_request, stash_pop_request,
-    stash_save_request, stop_background_work_request, usage_list_reports_request,
-    validate_branch_request, workspace_archive_list_request, workspace_archive_undo_request,
+    stash_save_request, stop_background_work_request, subscribe_checkout_diff_request,
+    unsubscribe_checkout_diff_request, usage_list_reports_request, validate_branch_request,
+    workspace_archive_list_request, workspace_archive_undo_request,
     workspace_base_branch_set_request, workspace_clear_attention_request,
     workspace_github_search_repositories_request, workspace_label_assignment_set_request,
     workspace_label_delete_inspect_request, workspace_label_delete_request,

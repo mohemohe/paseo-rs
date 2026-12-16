@@ -25,7 +25,9 @@ impl ClaudeUsageBackend for NoClaudeLogin {
 /// External integrations that never reach the real `gh`, Keychain or network.
 fn offline_integrations(home: &TempDir) -> DaemonIntegrations {
     DaemonIntegrations {
-        network_interfaces: std::sync::Arc::new(paseo_daemon::integrations::OfflineNetworkInterfaces::default()),
+        network_interfaces: std::sync::Arc::new(
+            paseo_daemon::integrations::OfflineNetworkInterfaces::default(),
+        ),
         tunnels: Vec::new(),
         gh_program: home.path().join("missing-gh"),
         ssh_program: "/nonexistent/paseo-tests/ssh".into(),
@@ -127,7 +129,7 @@ async fn exercise_reads() {
     ] {
         let request = json!({"type":"session","message":{
             "type":"file_explorer_request", "cwd":cwd, "path":path, "mode":mode,
-            "requestId":id, "acceptBinary":true, "maxBytes":max
+            "requestId":id, "maxBytes":max
         }});
         ws.send(Message::text(request.to_string())).await.unwrap();
         let frame = ws.next().await.unwrap().unwrap();
@@ -263,5 +265,77 @@ async fn list_immediate_children_in_modified_order() {
         }
     }
     drop(ws);
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn negotiated_file_streams() {
+    use crate::workspace_rpc::{Client, start};
+    use paseo_protocol::{FileTransferEncoding, FileTransferFrame, decode_file_transfer_frame};
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    let text = format!("{}雪", "a".repeat(256 * 1024 - 1));
+    for (path, data, mime, encoding) in [
+        (
+            "text.txt",
+            text.as_bytes(),
+            "text/plain",
+            FileTransferEncoding::Utf8,
+        ),
+        ("image.png", PNG, "image/png", FileTransferEncoding::Binary),
+        (
+            "empty",
+            b"".as_slice(),
+            "text/plain",
+            FileTransferEncoding::Utf8,
+        ),
+    ] {
+        fs::write(cwd.join(path), data).unwrap();
+        client.send_session(json!({"type":"file_explorer_request","cwd":cwd,"mode":"file","path":path,"requestId":path,"acceptBinary":true,"maxBytes":data.len().max(1)})).await;
+        let FileTransferFrame::Begin {
+            request_id,
+            metadata,
+        } = decode_file_transfer_frame(&client.binary().await).unwrap()
+        else {
+            panic!("expected begin")
+        };
+        assert_eq!(request_id, path);
+        assert_eq!(metadata.mime, mime);
+        assert_eq!(metadata.encoding, encoding);
+        assert_eq!(metadata.size, data.len() as u64);
+        assert!(metadata.modified_at.ends_with('Z'));
+        #[cfg(unix)]
+        assert!(metadata.revision.is_some());
+        assert!(metadata.file_name.is_none());
+        let mut bytes = Vec::new();
+        loop {
+            let frame = decode_file_transfer_frame(&client.binary().await).unwrap();
+            assert_eq!(frame.request_id(), path);
+            match frame {
+                FileTransferFrame::Chunk { payload, .. } => {
+                    assert!((1..=256 * 1024).contains(&payload.len()));
+                    bytes.extend(payload);
+                }
+                FileTransferFrame::End { .. } => break,
+                _ => panic!("duplicate begin"),
+            }
+        }
+        assert_eq!(bytes, data);
+    }
+    for path in ["missing", "image.png"] {
+        let reply = client.request(json!({"type":"file_explorer_request","cwd":cwd,"mode":"file","path":path,"acceptBinary":true,"maxBytes":1}),"file_explorer_response").await;
+        assert!(reply["error"].is_string());
+        assert!(reply["file"].is_null());
+    }
+    assert!(
+        !client
+            .events
+            .iter()
+            .any(|event| event["type"] == "file_explorer_response")
+    );
+    drop(client);
     daemon.shutdown().await.unwrap();
 }

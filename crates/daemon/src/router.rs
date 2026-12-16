@@ -1056,6 +1056,8 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::WorkspaceLabelDeleteInspect(_)
         | SessionInboundMessage::CheckoutRefresh { .. }
         | SessionInboundMessage::CheckoutDiffGet(_)
+        | SessionInboundMessage::SubscribeCheckoutDiffRequest(_)
+        | SessionInboundMessage::UnsubscribeCheckoutDiffRequest(_)
         | SessionInboundMessage::StashList(_)
         | SessionInboundMessage::CheckoutStatus { .. }
         | SessionInboundMessage::ForgeSearch(_)
@@ -1300,6 +1302,10 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::CheckoutMergeFromBase(_) => "checkout_merge_from_base_request",
         SessionInboundMessage::WorkspaceBaseBranchSet(_) => "workspace.base_branch.set.request",
         SessionInboundMessage::CheckoutDiffGet(_) => "checkout.diff.get.request",
+        SessionInboundMessage::SubscribeCheckoutDiffRequest(_) => "subscribe_checkout_diff_request",
+        SessionInboundMessage::UnsubscribeCheckoutDiffRequest(_) => {
+            "unsubscribe_checkout_diff_request"
+        }
         SessionInboundMessage::CheckoutPull { .. } => "checkout_pull_request",
         SessionInboundMessage::CheckoutPush { .. } => "checkout_push_request",
         SessionInboundMessage::SetAgentMode(_) => "set_agent_mode_request",
@@ -2384,6 +2390,12 @@ fn request_handler(
         SessionInboundMessage::CheckoutDiffGet(payload) => {
             services.workspace.git().handle_diff(&ctx, *payload).await;
         }
+        SessionInboundMessage::SubscribeCheckoutDiffRequest(payload) => {
+            services.workspace.git().subscribe_diff(&ctx, *payload).await;
+        }
+        SessionInboundMessage::UnsubscribeCheckoutDiffRequest(payload) => {
+            services.workspace.git().unsubscribe_diff(&ctx, &payload.subscription_id).await;
+        }
         SessionInboundMessage::StashSave(payload) => {
             services
                 .workspace
@@ -2872,12 +2884,14 @@ fn request_handler(
             .await;
         }
         SessionInboundMessage::FileExplorer(request) => {
-            let payload =
-                crate::services::file_explorer::handle(services.paseo_home.clone(), *request).await;
-            ctx.send_session(SessionOutboundMessage::FileExplorerResponse {
-                payload: Box::new(payload),
-            })
-            .await;
+            if let Some(payload) = crate::services::file_explorer::handle(
+                services.paseo_home.clone(), *request, ctx.outbound(),
+            ).await {
+                ctx.send_session(SessionOutboundMessage::FileExplorerResponse {
+                    payload: Box::new(payload),
+                })
+                .await;
+            }
         }
         SessionInboundMessage::ListProviderSubagents {
             request_id,

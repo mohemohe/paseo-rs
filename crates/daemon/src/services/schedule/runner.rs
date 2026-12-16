@@ -1,5 +1,6 @@
 use std::{future::Future, io::ErrorKind, pin::Pin};
 
+use paseo_core::registry::WorkspaceRegistry;
 use paseo_protocol::{
     AgentCreateRequest, AgentSessionConfig, CreationSnapshot, ScheduleIsolation,
     ScheduleNewAgentConfig, ScheduleTarget, StoredSchedule, WaitForFinishStatus,
@@ -7,12 +8,15 @@ use paseo_protocol::{
 use serde_json::json;
 use uuid::Uuid;
 
-use super::service::{RunProgress, ScheduleRunError, ScheduleRunOutcome, ScheduleRunner};
+use super::service::{
+    RunProgress, ScheduleRunError, ScheduleRunOutcome, ScheduleRunner, should_archive_run_workspace,
+};
 use crate::services::{agent::AgentService, workspace::WorkspaceUpdatePublisher};
 
 pub(crate) struct AgentRunner {
     agents: AgentService,
     workspaces: WorkspaceUpdatePublisher,
+    registry: WorkspaceRegistry,
 }
 
 impl From<String> for ScheduleRunError {
@@ -32,6 +36,29 @@ fn gone(message: String) -> ScheduleRunError {
 }
 
 impl ScheduleRunner for AgentRunner {
+    fn archive_workspace(
+        &self,
+        id: String,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+        Box::pin(async move {
+            self.workspaces
+                .auto_archive_workspace(self.agents.clone(), id.clone())
+                .await;
+            // Auto-archive logs its own errors. Check the registry stamp separately
+            // because a retained worktree can still be a successful archive.
+            let registry = self.registry.clone();
+            let record = tokio::task::spawn_blocking(move || registry.get(&id))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            match record {
+                Some(record) if record.archived_at.as_option().is_some() => Ok(()),
+                Some(_) => Err("Workspace is still active".into()),
+                None => Err("Workspace was not found".into()),
+            }
+        })
+    }
+
     fn run(
         &self,
         schedule: StoredSchedule,
@@ -80,8 +107,16 @@ fn schedule_prompt(schedule: &StoredSchedule, run_id: &str) -> String {
 }
 
 impl AgentRunner {
-    pub(crate) fn new(agents: AgentService, workspaces: WorkspaceUpdatePublisher) -> Self {
-        Self { agents, workspaces }
+    pub(crate) fn new(
+        agents: AgentService,
+        workspaces: WorkspaceUpdatePublisher,
+        registry: WorkspaceRegistry,
+    ) -> Self {
+        Self {
+            agents,
+            workspaces,
+            registry,
+        }
     }
 
     async fn run_new_agent(
@@ -146,7 +181,7 @@ impl AgentRunner {
                 (None, None) => Err("Scheduled agent creation failed".to_owned().into()),
             },
         };
-        if config.archive_on_finish != Some(false) || agent.is_none() {
+        if should_archive_run_workspace(agent.map(|a| a.id.as_str()), config.archive_on_finish) {
             self.workspaces
                 .auto_archive_workspace(self.agents.clone(), workspace.id)
                 .await;

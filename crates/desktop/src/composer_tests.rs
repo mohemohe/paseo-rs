@@ -5207,3 +5207,29 @@ fn plus_menu_opens_forge_search_and_discards_superseded_results() {
         );
     });
 }
+
+#[test]
+fn explorer_d1_workspace_file_normalization_dedup_and_wire_roundtrip() {
+    use WorkspaceFileSelection::{LineRange, WholeFile};
+    let mut state = State::default();
+    let key = state.selected_composer_key().unwrap();
+    for selection in [WholeFile, LineRange { start: 4, end: 12 }] {
+        for path in [" ./src/main.rs ", "src/main.rs"] {
+            attach_workspace_file(&mut state, &key, path, selection);
+        }
+    }
+    let list = &state.compose.attachments[&key];
+    assert_eq!(list.len(), 2);
+    let (images, ready) = outgoing_attachments(list);
+    assert!(images.is_empty());
+    assert_eq!(
+        serde_json::to_value(&ready).unwrap(),
+        serde_json::json!([
+            {"type":"text","mimeType":"text/plain","title":"main.rs","text":"Workspace file: src/main.rs"},
+            {"type":"text","mimeType":"text/plain","title":"main.rs","text":"Workspace file: src/main.rs\nLines: 4-12"}
+        ])
+    );
+    for (item, value) in list.iter().zip(ready) {
+        assert_eq!(ComposerAttachment::from_wire(item.id, value, None), *item);
+    }
+}

@@ -47,12 +47,13 @@ async fn explorer_round_trip() {
     )
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
-    let next = || {
+    let next_until = |deadline: Instant| {
         bridge
             .events
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .unwrap()
     };
+    let next = || next_until(deadline);
     loop {
         match next() {
             BridgeEvent::ConnectionChanged(ConnectionStatus::Connected { .. }) => break,
@@ -62,10 +63,9 @@ async fn explorer_round_trip() {
             _ => {}
         }
     }
-    let request = |command: Command, expected: u64| {
-        bridge.commands.send(command).unwrap();
+    let receive_until = |until| {
         loop {
-            match next() {
+            match next_until(until) {
                 BridgeEvent::Explorer {
                     workspace,
                     generation,
@@ -73,8 +73,7 @@ async fn explorer_round_trip() {
                     ..
                 } => {
                     assert_eq!(workspace, "test");
-                    assert_eq!(generation, expected);
-                    break result.unwrap();
+                    break (generation, result.unwrap());
                 }
                 BridgeEvent::ConnectionChanged(ConnectionStatus::Disconnected { reason }) => {
                     panic!("{reason}")
@@ -82,6 +81,15 @@ async fn explorer_round_trip() {
                 _ => {}
             }
         }
+    };
+    let receive = |expected: u64| {
+        let (generation, result) = receive_until(deadline);
+        assert_eq!(generation, expected);
+        result
+    };
+    let request = |command: Command, expected: u64| {
+        bridge.commands.send(command).unwrap();
+        receive(expected)
     };
     let listing = |generation| {
         let ExplorerReply::Listed(entries) = request(
@@ -197,6 +205,51 @@ async fn explorer_round_trip() {
     );
     assert!(listing(7).is_empty());
     assert!(!checkout.path().join("two").exists());
+    // A queued delete must follow the copy, but a listing can pass both.
+    {
+        let tree = tempfile::tempdir().unwrap();
+        let source = tree.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        for i in 0..2048 {
+            std::fs::write(source.join(i.to_string()), b"data").unwrap();
+        }
+        let cwd = tree.path().to_string_lossy().into_owned();
+        bridge.commands.send(Command::ExplorerDuplicate {
+            workspace: "test".into(),
+            cwd: cwd.clone(),
+            path: "source".into(),
+            generation: 100,
+        }).unwrap();
+        bridge.commands.send(Command::ExplorerDelete {
+            workspace: "test".into(),
+            cwd: cwd.clone(),
+            path: "source".into(),
+            generation: 101,
+        }).unwrap();
+        let list_deadline = Instant::now() + Duration::from_secs(5);
+        bridge.commands.send(Command::ExplorerList {
+            workspace: "test".into(),
+            cwd,
+            path: ".".into(),
+            generation: 102,
+        }).unwrap();
+        let mut listed = false;
+        let mut copy = None;
+        let mut deleted = false;
+        for _ in 0..3 {
+            match receive_until(if listed { deadline } else { list_deadline }) {
+                (102, ExplorerReply::Listed(_)) if !listed => listed = true,
+                (100, ExplorerReply::Duplicated(path)) if copy.is_none() => copy = Some(path),
+                (101, ExplorerReply::Deleted) if copy.is_some() && !deleted => deleted = true,
+                other => panic!("unexpected explorer reply: {other:?}"),
+            }
+        }
+        let copy = copy.unwrap();
+        assert!(!source.exists());
+        let copy = tree.path().join(copy);
+        assert_eq!(std::fs::read_dir(&copy).unwrap().count(), 2048);
+        assert_eq!(std::fs::read(copy.join("2047")).unwrap(), b"data");
+    }
     std::fs::create_dir(checkout.path().join("needle")).unwrap();
     std::fs::write(checkout.path().join("needle/needle.txt"), "test").unwrap();
     let ExplorerReply::Matches(matches) = request(
@@ -233,9 +286,13 @@ async fn explorer_round_trip() {
     std::fs::write(&tracked, "before\n").unwrap();
     git(&["add", "tracked.txt"]);
     git(&["commit", "-m", "initial"]);
-    std::fs::write(tracked, "after\n").unwrap();
+    std::fs::write(&tracked, "after\n").unwrap();
     std::fs::write(repo.path().join("new.txt"), "added\n").unwrap();
-    let ExplorerReply::Changes(files) = request(
+    let ExplorerReply::Changes {
+        files,
+        diff_too_large: false,
+        subscribed: true,
+    } = request(
         Command::ExplorerChanges {
             workspace: "test".into(),
             cwd: repo.path().to_string_lossy().into_owned(),
@@ -249,7 +306,34 @@ async fn explorer_round_trip() {
     let modified = files.iter().find(|f| f.path == "tracked.txt").unwrap();
     assert!(!modified.is_new && !modified.is_deleted);
     assert_eq!((modified.additions, modified.deletions), (1., 1.));
+    assert!(modified.hunks[0].lines.iter().any(|line| line.content == "after"));
     assert!(files.iter().any(|f| f.is_new && f.path == "new.txt"));
+
+    // Restore the tracked file without requesting a refresh. The unsolicited snapshot
+    // must still include the unchanged, untracked file and its full diff.
+    std::fs::write(&tracked, "before\n").unwrap();
+    loop {
+        let ExplorerReply::Changes {
+            files,
+            diff_too_large: false,
+            subscribed: true,
+        } = receive(100)
+        else {
+            panic!("expected live changes");
+        };
+        if files.iter().any(|file| file.path == "tracked.txt") {
+            continue;
+        }
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "new.txt");
+        assert!(
+            files[0].hunks[0]
+                .lines
+                .iter()
+                .any(|line| line.content == "added")
+        );
+        break;
+    }
     assert!(bridge.shutdown(Duration::from_secs(4)));
     tokio::time::timeout(TIMEOUT, daemon.shutdown())
         .await

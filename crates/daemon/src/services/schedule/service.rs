@@ -23,7 +23,25 @@ use tokio::{
 };
 use uuid::Uuid;
 
+pub(super) fn should_archive_run_workspace(
+    agent_id: Option<&str>,
+    archive_on_finish: Option<bool>,
+) -> bool {
+    agent_id.is_none() || archive_on_finish != Some(false)
+}
+
+struct InterruptedWorkspace {
+    workspace_id: String,
+    agent_id: Option<String>,
+    run_id: String,
+}
+
 pub trait ScheduleRunner: Send + Sync + 'static {
+    fn archive_workspace(
+        &self,
+        id: String,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>>;
+
     fn run(
         &self,
         schedule: StoredSchedule,
@@ -417,44 +435,76 @@ impl ScheduleService {
     }
     pub(crate) async fn recover(&self) -> Result<(), String> {
         for record in self.disk(Store::list).await? {
-            if let Err(error) = self.mutate(record.id.clone(), |s, now| {
-                let interrupted = s.runs.iter_mut().find(|r| r.status == RunStatus::Running);
-                let dirty = interrupted.is_some();
-                if let Some(run) = interrupted {
-                    run.status = RunStatus::Failed;
-                    run.ended_at = Nullable::value(iso(now)?);
-                    run.error = Nullable::value(
-                        "Daemon restarted before the scheduled run completed".into(),
-                    );
-                    s.updated_at = iso(now)?;
-                }
-                if (dirty || s.status == Status::Active) && expired(s, now) {
-                    return complete(s, now);
-                }
-                if s.status == Status::Active
-                    && let Some(cursor) = &s.next_run_at.0
-                {
-                    let recovered = millis(cursor).and_then(|at| {
-                        if at > now {
-                            next(&s.cadence, now).map(|_| cursor.clone())
-                        } else {
-                            advance(&s.cadence, cursor, now)
+            let id = record.id.clone();
+            let clock = self.clock.clone();
+            let recovered = self.disk(move |store| {
+                let mut archive = None;
+                store.update(&id, |s| {
+                    let now = clock();
+                    let interrupted = s.runs.iter_mut().find(|r| r.status == RunStatus::Running);
+                    let dirty = interrupted.is_some();
+                    if let Some(run) = interrupted {
+                        if let ScheduleTarget::NewAgent { config, .. } = &s.target
+                            && let OptionalNullable::Value(id) = &run.workspace_id
+                            && !id.is_empty()
+                            && should_archive_run_workspace(run.agent_id.0.as_deref(), config.archive_on_finish)
+                        {
+                            archive = Some(InterruptedWorkspace {
+                                workspace_id: id.clone(),
+                                agent_id: run.agent_id.0.clone(),
+                                run_id: run.id.clone(),
+                            });
                         }
-                    });
-                    match recovered {
-                        Ok(next) if next == *cursor => return Ok(()),
-                        Ok(next) => s.next_run_at = Nullable::value(next),
-                        Err(error) => {
-                            tracing::warn!(%error, id=%s.id, "Could not advance schedule during recovery");
-                            s.next_run_at = Nullable::null();
-                        }
+                        run.status = RunStatus::Failed;
+                        run.ended_at = Nullable::value(iso(now)?);
+                        run.error = Nullable::value(
+                            "Daemon restarted before the scheduled run completed".into(),
+                        );
+                        s.updated_at = iso(now)?;
                     }
-                    s.updated_at = iso(now)?;
+                    if (dirty || s.status == Status::Active) && expired(s, now) {
+                        return complete(s, now);
+                    }
+                    if s.status == Status::Active
+                        && let Some(cursor) = &s.next_run_at.0
+                    {
+                        let recovered = millis(cursor).and_then(|at| {
+                            if at > now {
+                                next(&s.cadence, now).map(|_| cursor.clone())
+                            } else {
+                                advance(&s.cadence, cursor, now)
+                            }
+                        });
+                        match recovered {
+                            Ok(next) if next == *cursor => return Ok(()),
+                            Ok(next) => s.next_run_at = Nullable::value(next),
+                            Err(error) => {
+                                tracing::warn!(%error, id=%s.id, "Could not advance schedule during recovery");
+                                s.next_run_at = Nullable::null();
+                            }
+                        }
+                        s.updated_at = iso(now)?;
+                    }
+                    Ok(())
+                })?;
+                Ok(archive)
+            }).await;
+            let workspace = match recovered {
+                Ok(Some(workspace)) => workspace,
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::warn!(%error, id=%record.id, "Could not recover schedule");
+                    continue;
                 }
-                Ok(())
-            })
-            .await {
-                tracing::warn!(%error, id=%record.id, "Could not recover schedule");
+            };
+            if let Err(error) = self
+                .runner
+                .archive_workspace(workspace.workspace_id.clone())
+                .await
+            {
+                tracing::warn!(%error, schedule_id = %record.id, run_id = %workspace.run_id,
+                    agent_id = ?workspace.agent_id, workspace_id = %workspace.workspace_id,
+                    "Failed to archive interrupted scheduled workspace after daemon restart");
             }
         }
         Ok(())
@@ -631,10 +681,26 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         now: AtomicI64,
+        archived: Mutex<Vec<String>>,
         started: Notify,
         finish: Notify,
     }
     impl ScheduleRunner for Fake {
+        fn archive_workspace(
+            &self,
+            id: String,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+            Box::pin(async move {
+                let fail = id == "broken";
+                self.archived.lock().unwrap().push(id);
+                if fail {
+                    Err("archive failed".into())
+                } else {
+                    Ok(())
+                }
+            })
+        }
+
         fn run(
             &self,
             s: StoredSchedule,
@@ -975,6 +1041,56 @@ mod tests {
             }
         }
     }
+    #[tokio::test]
+    async fn recovery_archives_only_eligible_interrupted_workspaces_once() {
+        let (_dir, svc, runner) = setup();
+        let retain = json!({"target":{"type":"new-agent","config":{"provider":"claude","cwd":"/tmp","archiveOnFinish":false}}});
+        let existing = json!({"target":{"type":"agent","agentId":Uuid::nil().to_string()}});
+        let mut ids = Vec::new();
+        for (fields, workspace, associated) in [
+            (json!({}), Some("broken"), true),
+            (json!({"maxRuns":1}), Some("final"), true),
+            (retain.clone(), Some("retained"), true),
+            (retain, Some("unassociated"), false),
+            (existing, Some("existing"), true),
+            (json!({}), None, true),
+        ] {
+            let id = svc.create(create(fields)).await.unwrap().id;
+            svc.mutate(id.clone(), move |s, now| {
+                claim(s, now, false, "interrupted".into())?;
+                let run = &mut s.runs[0];
+                if associated {
+                    run.agent_id = Nullable::value(Uuid::nil().to_string());
+                }
+                if let Some(id) = workspace {
+                    run.workspace_id = OptionalNullable::Value(id.into());
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+            ids.push(id);
+        }
+
+        svc.recover().await.unwrap();
+        for id in ids {
+            let s = svc.inspect(id).await.unwrap();
+            let run = &s.runs[0];
+            assert_eq!(run.status, RunStatus::Failed);
+            assert_eq!(
+                run.error.0.as_deref(),
+                Some("Daemon restarted before the scheduled run completed")
+            );
+            if run.workspace_id.as_value().is_some_and(|id| id == "final") {
+                assert_eq!(s.status, Status::Completed);
+            }
+        }
+        svc.recover().await.unwrap();
+        let mut archived = runner.archived.lock().unwrap().clone();
+        archived.sort();
+        assert_eq!(archived, ["broken", "final", "unassociated"]);
+    }
+
     #[tokio::test]
     async fn restart_and_failure_modes() {
         let (_dir, svc, clock) = setup();

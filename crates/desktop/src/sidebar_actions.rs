@@ -60,6 +60,7 @@ pub(crate) fn open_project_window(state: &mut State, project_id: String) {
     if state.live_mode {
         rune::open_window(crate::project_window(
             crate::live_app(),
+            state.quit_guard.project(),
             project_id,
             workspace_id,
         ));
