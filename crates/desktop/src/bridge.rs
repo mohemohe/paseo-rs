@@ -932,6 +932,7 @@ pub enum PluginGalleryUpdate {
     Registry(Option<Vec<crate::state::PluginRegistryEntry>>),
     Descriptions(BTreeMap<String, String>),
     Clients(BTreeSet<String>),
+    RuntimeDetails(String, crate::plugin_panel::PendingRuntimeDetails),
     Enabled(bool),
     Installed,
     Removed(String),

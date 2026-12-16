@@ -1210,6 +1210,7 @@ fn plugin_detail(state: &State, plugin: &PluginInstallation, t: &Theme) -> El {
                 t,
             )),
         )
+        .children(client_console(state, plugin, t))
         .child(
             section("plugin-logs-section", "最近のログ", t)
                 .child(plugin_logs_panel(state, plugin, t)),
@@ -1270,6 +1271,26 @@ fn runtime_rows(state: &State, plugin: &PluginInstallation, t: &Theme) -> Vec<El
         Some(value_text(key("panels"), panels, t)),
         t,
     )];
+    if runtime.last_shutdown_cleanup_invoked {
+        let error = state
+            .plugin_runtime_details
+            .get(&plugin.id)
+            .and_then(|details| details.cleanup_error.as_deref());
+        let status = match error {
+            Some(error) => format!("failed: {error}"),
+            None => "completed".to_owned(),
+        };
+        rows.push(message_row(
+            format!("plugin-cleanup-status-{}", plugin.id),
+            format!("Previous runtime cleanup: {status}"),
+            if error.is_some() {
+                t.status_danger
+            } else {
+                t.foreground_muted
+            },
+            error.is_some(),
+        ));
+    }
     if let Some(error) = &runtime.error {
         rows.push(message_row(
             key("error"),
@@ -1325,6 +1346,42 @@ fn message_row(key: String, message: String, color: Color, alert: bool) -> El {
         line
     };
     col().w_full().px(16.0).py(12.0).child(line)
+}
+
+fn client_console(state: &State, plugin: &PluginInstallation, t: &Theme) -> Option<El> {
+    let entries = &state.plugin_runtime_details.get(&plugin.id)?.console;
+    if entries.is_empty() {
+        return None;
+    }
+    let mut panel = col()
+        .w_full()
+        .padding(16.0)
+        .gap(8.0)
+        .radius(8.0)
+        .fill(t.surface1)
+        .border(1.0, t.border);
+    for entry in entries {
+        let (stream, color) = match entry.stream {
+            paseo_plugin_ui::ConsoleStream::Stdout => ("stdout", t.foreground_muted),
+            paseo_plugin_ui::ConsoleStream::Stderr => ("stderr", t.status_danger),
+        };
+        panel.push_child(
+            text(format!("{stream} {}", entry.message))
+                .role("log")
+                .font(type_scale::code())
+                .color(color)
+                .w_full()
+                .wrap(),
+        );
+    }
+    Some(
+        section(
+            format!("plugin-client-console-{}", plugin.id),
+            "Client console",
+            t,
+        )
+        .child(panel),
+    )
 }
 
 fn plugin_logs_panel(state: &State, plugin: &PluginInstallation, t: &Theme) -> El {
