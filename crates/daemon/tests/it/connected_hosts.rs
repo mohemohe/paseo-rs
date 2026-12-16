@@ -1,3 +1,8 @@
+// client_tls also loads this fixture in its own private module.
+mod tls_proxy {
+    include!("../../../client/tests/support/tls_proxy.rs");
+}
+
 use crate::workspace_rpc::{Client, start};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -109,6 +114,72 @@ async fn persistence_and_crud() {
         serde_json::from_slice::<Value>(&std::fs::read(file).unwrap()).unwrap(),
         json!([])
     );
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn trusted_tls_forwards_with_password() {
+    let (ah, bh) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let hash = paseo_core::auth::bcrypt_hash("private", 4).unwrap();
+    std::fs::write(
+        bh.path().join("config.json"),
+        json!({"daemon":{"auth":{"password":hash}}}).to_string(),
+    )
+    .unwrap();
+    let b = super::transport::start_test_daemon(&bh).await;
+    let proxy = tls_proxy::TlsProxy::start(b.local_addr(), &["localhost"]).await;
+    let a = paseo_daemon::start_daemon_with_options(
+        super::transport::daemon_config(&ah),
+        paseo_daemon::DaemonLaunchOptions {
+            connected_hosts_tls_config: Some(
+                paseo_core::tls::client_config_with_roots(proxy.roots()).unwrap(),
+            ),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let (mut client, _) = Client::connect_with_options(&a, None, true).await;
+    let sid = observe(&mut client).await;
+    let origin = format!("wss://localhost:{}", proxy.addr().port());
+    let id = add(&mut client, format!("{origin}?password=private")).await;
+    let online = wait(&mut client, &sid, &id, "online").await;
+    assert_eq!(online["targetDescription"], origin);
+    let route = open(&mut client, &online["serverId"], "tls").await;
+    assert_eq!(
+        handshake(&mut client, &route).await["serverId"],
+        online["serverId"]
+    );
+    rpc(&mut client, &route, json!({"type":"ping"}), "pong").await;
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn untrusted_tls_stays_offline_and_retries() {
+    let (ah, bh) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = start(ah.path()).await;
+    let b = start(bh.path()).await;
+    let proxy = tls_proxy::TlsProxy::start(b.local_addr(), &["localhost"]).await;
+    let mut client = Client::connect(&a, None).await;
+    let sid = observe(&mut client).await;
+    let id = add(
+        &mut client,
+        format!("wss://localhost:{}", proxy.addr().port()),
+    )
+    .await;
+    let host = wait(&mut client, &sid, &id, "offline").await;
+    assert!(host["lastOnlineAt"].is_null());
+    assert_eq!(host["error"]["code"], "host_offline");
+    assert!(
+        host["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("UnknownIssuer"),
+        "{host}"
+    );
+    assert!(host["nextRetryAt"].is_string());
     a.shutdown().await.unwrap();
     b.shutdown().await.unwrap();
 }

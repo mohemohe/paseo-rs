@@ -104,6 +104,8 @@ pub struct DaemonConfig {
 
 #[derive(Clone, Default)]
 pub struct DaemonLaunchOptions {
+    /// Override system trust for outbound connected-host TLS links.
+    pub connected_hosts_tls_config: Option<Arc<rustls::ClientConfig>>,
     /// Deployment override from the launcher. Ignored for managed launches.
     pub password_env: Option<String>,
     pub request_policy_env: paseo_core::config::RequestPolicyEnv,

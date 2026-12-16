@@ -197,6 +197,7 @@ impl DaemonServices {
             connected_hosts: connected_hosts::ConnectedHostsService::new(
                 &paseo_home,
                 &launch.server_info,
+                launch.options.connected_hosts_tls_config.clone(),
             ),
             network: network_tunnel::Network::new(
                 integrations.network_interfaces,
