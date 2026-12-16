@@ -1141,8 +1141,7 @@ fn archive_confirm(state: &mut State) {
     crate::sidebar_archive::scene(state);
 }
 
-fn timeline_lightbox(state: &mut State) {
-    *state = State::default();
+fn sunset() -> Vec<u8> {
     // A small sunset landscape with an asymmetric aspect ratio to exercise fitting.
     let mut pixels = Vec::new();
     for y in 0i32..36 {
@@ -1159,9 +1158,59 @@ fn timeline_lightbox(state: &mut State) {
             pixels.extend_from_slice(&color);
         }
     }
-    state.compose.lightbox = Some(composer::Lightbox::Ready(
-        state.compose.image_cache.rgba(64, 36, pixels),
-    ));
+    pixels
+}
+
+fn timeline_lightbox(state: &mut State) {
+    *state = State::default();
+    state.compose.lightbox = Some(composer::Lightbox::Ready(state.compose.image_cache.rgba(
+        64,
+        36,
+        sunset(),
+    )));
+}
+
+fn timeline_image(state: &mut State) {
+    default_scene(state);
+    let landscape = sunset();
+    let mut rgba = Vec::new();
+    for y in 0..180 {
+        for x in 0..320 {
+            let offset = (y / 5 * 64 + x / 5) * 4;
+            rgba.extend_from_slice(&landscape[offset..offset + 4]);
+        }
+    }
+    let png = rune::FramePixels {
+        width: 320,
+        height: 180,
+        scale: 1.0,
+        rgba: rgba.into(),
+    }
+    .to_png()
+    .expect("valid sunset pixels");
+    let src = state
+        .compose
+        .markdown_images
+        .preload_scene_png(&state.compose.image_cache, png);
+    let workspace = state.selected_workspace.clone();
+    let agent = state.selected_agent.clone();
+    let agent = state.agent_mut(&workspace, &agent).unwrap();
+    agent.timeline = vec![
+        TimelineEntry {
+            id: "sunset-prompt".into(),
+            kind: TimelineKind::User,
+            title: "You".into(),
+            body: "ブラウザで夕焼けのプレビューを撮ってください。".into(),
+            ..Default::default()
+        },
+        TimelineEntry {
+            id: "sunset-reply".into(),
+            kind: TimelineKind::Assistant,
+            title: "Assistant".into(),
+            body: format!("プレビューのスクリーンショットです。\n\n![Image]({src})\n\n"),
+            ..Default::default()
+        },
+    ];
 }
 
 #[cfg(test)]
@@ -1643,6 +1692,7 @@ pub(crate) static SCENES: SceneTable = &[
     }),
     ("session-streaming", session_streaming_scene),
     ("timeline-lightbox", timeline_lightbox),
+    ("timeline-image", timeline_image),
     ("timeline-history-error", history_error_scene),
     ("timeline-initial-loading", history_loading_scene),
     ("timeline-scroll-to-bottom", scroll_to_bottom_scene),

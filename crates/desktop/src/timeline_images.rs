@@ -1,0 +1,345 @@
+//! Markdown images are resolved lazily by the row that actually renders them.
+//! A file source always belongs to the session's daemon, never the UI filesystem.
+use crate::bridge::{BridgeCommand, MarkdownImageRequest, ProjectReply};
+use crate::bridge_composer::{MAX_MESSAGE_IMAGE_BYTES, image_root};
+use crate::file_links;
+use base64::prelude::*;
+use rune::{Image, ImageCache, ImageLimits};
+use sha2::{Digest, Sha256};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+
+#[derive(Clone, Default)]
+pub(crate) struct Images(Rc<RefCell<Cache>>);
+
+#[derive(Default)]
+struct Cache {
+    placeholder: Option<Image>,
+    pending: HashMap<Source, Pending>,
+    finished: VecDeque<(Source, Option<Image>)>,
+    versions: HashMap<u64, u64>,
+    decoder: Option<Sender<DecodeJob>>,
+}
+
+#[derive(Eq, PartialEq, Hash)]
+enum Source {
+    // Keep a digest rather than a second copy of each embedded image.
+    Data([u8; 32]),
+    File {
+        server_id: String,
+        cwd: String,
+        path: String,
+    },
+}
+
+struct Pending {
+    replies: HashSet<u64>,
+    load: Load,
+}
+
+enum Load {
+    Fetching(Receiver<Option<Vec<u8>>>),
+    Decoding(Image),
+}
+
+fn load_preview(cache: &ImageCache, bytes: Vec<u8>) -> Image {
+    // Browser captures can span 16,384 CSS px at 2x. Allow that long edge but
+    // retain Rune's 8192² pixel and 256 MiB allocation caps for wide captures.
+    let limits = ImageLimits::new().with_max_source_side(32_768);
+    cache.load_scaled_with_limits(bytes, 960.0, 2.0, limits)
+}
+
+fn file_target(source: &str, cwd: &str) -> Option<(String, String)> {
+    let mut path = file_links::file_link_path(source)?;
+    // A Windows file URL spells the drive as file:///C:/...
+    if source.starts_with("file:")
+        && matches!(path.as_bytes(), [b'/', drive, b':', b'/', ..] if drive.is_ascii_alphabetic())
+    {
+        path.remove(0);
+    }
+    let root = image_root(&path);
+    let normalized = path.replace('\\', "/");
+    let workspace = cwd.replace('\\', "/");
+    let inside = !workspace.is_empty()
+        && normalized
+            .strip_prefix(workspace.trim_end_matches('/'))
+            .is_some_and(|rest| rest.starts_with('/'));
+    if normalized.starts_with("//") && !inside {
+        return None;
+    }
+    let base = if inside || root.is_none() {
+        image_root(cwd)?;
+        cwd.to_owned()
+    } else {
+        root?
+    };
+    Some((base, path))
+}
+
+fn data_payload(source: &str) -> Option<&str> {
+    let (header, data) = source.split_once(',')?;
+    let kind = header
+        .strip_prefix("data:image/")?
+        .strip_suffix(";base64")?;
+    (!kind.is_empty() && data.len() as u64 <= MAX_MESSAGE_IMAGE_BYTES.div_ceil(3) * 4)
+        .then_some(data)
+}
+
+type DecodeJob = (String, ProjectReply<Option<Vec<u8>>>);
+
+fn decoder(wake: Option<rune::Waker>) -> Sender<DecodeJob> {
+    let (tx, rx) = mpsc::channel::<DecodeJob>();
+    // One worker per window, started only for embedded images.
+    std::thread::spawn(move || {
+        for (data, reply) in rx {
+            reply.send(
+                BASE64_STANDARD
+                    .decode(data)
+                    .ok()
+                    .filter(|v| v.len() as u64 <= MAX_MESSAGE_IMAGE_BYTES),
+            );
+            if let Some(wake) = &wake {
+                wake();
+            }
+        }
+    });
+    tx
+}
+
+impl Cache {
+    // Rune Kit treats unready handles as broken, and MissingImage is document-wide.
+    fn placeholder(&mut self, cache: &ImageCache) -> Image {
+        self.placeholder
+            .get_or_insert_with(|| {
+                let image = cache.rgba(64, 24, [128, 128, 128, 64].repeat(64 * 24));
+                image.wait().expect("valid placeholder pixels");
+                image
+            })
+            .clone()
+    }
+}
+
+impl Images {
+    /// Only deterministic scenes block on decoding before the first frame.
+    pub(crate) fn preload_scene_png(&self, cache: &ImageCache, png: Vec<u8>) -> String {
+        let data = BASE64_STANDARD.encode(&png);
+        let key = Source::Data(Sha256::digest(data.as_bytes()).into());
+        let image = load_preview(cache, png);
+        image.wait().expect("valid scene PNG");
+        self.0.borrow_mut().finished.push_back((key, Some(image)));
+        format!("data:image/png;base64,{data}")
+    }
+
+    /// Rune Kit decides whether to build the glyph or the picture during render.
+    /// Only rows that received a placeholder need to invalidate their Markdown memo.
+    pub(crate) fn version(&self, reply: u64) -> u64 {
+        self.0
+            .borrow()
+            .versions
+            .get(&reply)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn resolver(
+        &self,
+        reply_id: u64,
+        server: Option<&str>,
+        cwd: &str,
+        state: &crate::State,
+    ) -> impl Fn(&str) -> Option<Image> + 'static {
+        let image_cache = state.compose.image_cache.clone();
+        let images = self.clone();
+        let commands = state.bridge_commands.clone();
+        let wake = state.compose.waker.clone();
+        let server = server.map(str::to_owned);
+        let cwd = cwd.to_owned();
+        move |src| {
+            let src = src.trim();
+            let data = data_payload(src);
+            let key = if let Some(data) = data {
+                Source::Data(Sha256::digest(data.as_bytes()).into())
+            } else {
+                if src.starts_with("data:")
+                    || src.starts_with("blob:")
+                    || file_links::is_web_link(src)
+                {
+                    return None;
+                }
+                let (cwd, path) = file_target(src, &cwd)?;
+                Source::File {
+                    server_id: server.clone()?,
+                    cwd,
+                    path,
+                }
+            };
+            let mut cache = images.0.borrow_mut();
+            if let Some((_, image)) = cache.finished.iter().find(|(k, _)| k == &key) {
+                return image.clone();
+            }
+            if let Some(pending) = cache.pending.get_mut(&key) {
+                pending.replies.insert(reply_id);
+                return Some(cache.placeholder(&image_cache));
+            }
+            let (reply, rx) = ProjectReply::channel();
+            match &key {
+                Source::Data(_) => cache
+                    .decoder
+                    .get_or_insert_with(|| decoder(wake.clone()))
+                    .send((data?.into(), reply))
+                    .ok()?,
+                Source::File {
+                    server_id,
+                    cwd,
+                    path,
+                } => commands
+                    .as_ref()?
+                    .send(BridgeCommand::FetchMarkdownImage(MarkdownImageRequest {
+                        server_id: server_id.clone(),
+                        cwd: cwd.clone(),
+                        path: path.clone(),
+                        reply,
+                    }))
+                    .ok()?,
+            }
+            cache.pending.insert(
+                key,
+                Pending {
+                    replies: HashSet::from([reply_id]),
+                    load: Load::Fetching(rx),
+                },
+            );
+            Some(cache.placeholder(&image_cache))
+        }
+    }
+
+    pub(crate) fn poll(&self, cache: &ImageCache) -> bool {
+        let mut images = self.0.borrow_mut();
+        let Cache {
+            pending,
+            finished,
+            versions,
+            ..
+        } = &mut *images;
+        let mut changed = false;
+        for (key, request) in pending.extract_if(|_, request| {
+            if let Load::Fetching(rx) = &request.load {
+                match rx.try_recv() {
+                    Err(TryRecvError::Empty) => return false,
+                    Err(TryRecvError::Disconnected) | Ok(None) => return true,
+                    Ok(Some(bytes)) => {
+                        // Keep screenshots legible at timeline width on a Retina screen.
+                        request.load = Load::Decoding(load_preview(cache, bytes));
+                    }
+                }
+            }
+            matches!(&request.load, Load::Decoding(image) if image.is_ready())
+        }) {
+            for reply in request.replies {
+                *versions.entry(reply).or_default() += 1;
+            }
+            changed = true;
+            let image = match request.load {
+                Load::Decoding(image) if image.error().is_none() => Some(image),
+                _ => None,
+            };
+            finished.push_back((key, image));
+            while finished.len() > 64
+                || finished
+                    .iter()
+                    .filter_map(|(_, image)| image.as_ref())
+                    .map(Image::decoded_bytes)
+                    .sum::<usize>()
+                    > 64 * 1024 * 1024
+            {
+                finished.pop_front();
+            }
+        }
+        changed
+    }
+}
+
+#[test]
+fn daemon_read_targets() {
+    for (src, expected_cwd, expected_path) in [
+        ("file:///tmp/a%20b.png", "/", "/tmp/a b.png"),
+        (
+            "file:///Paseo%20%28Work%29/a.png",
+            "/",
+            "/Paseo (Work)/a.png",
+        ),
+        ("file://localhost/repo/x.png", "/repo", "/repo/x.png"),
+        ("/repo-other/x.png", "/", "/repo-other/x.png"),
+        ("img/a%20b.png", "/repo", "img/a b.png"),
+        ("file:///D:/shots/x.png", "D:/", "D:/shots/x.png"),
+    ] {
+        assert_eq!(
+            file_target(src, "/repo"),
+            Some((expected_cwd.into(), expected_path.into()))
+        );
+    }
+    assert!(file_target("file://foreign/x.png", "/repo").is_none());
+    assert!(file_target("a.png", "").is_none());
+    assert_eq!(
+        file_target("/tmp/a.png", ""),
+        Some(("/".into(), "/tmp/a.png".into()))
+    );
+}
+
+#[test]
+fn tall_screenshot_fits_retina_preview() {
+    let png = rune::FramePixels {
+        width: 64,
+        height: 9000,
+        scale: 1.0,
+        rgba: vec![255; 64 * 9000 * 4].into(),
+    }
+    .to_png()
+    .unwrap();
+    let cache = ImageCache::new(std::sync::Arc::new(|| {}));
+    let [width, height] = load_preview(&cache, png).wait().unwrap();
+    assert!(width > 0 && width < 64);
+    assert_eq!(height, 1920);
+}
+
+#[test]
+fn file_requests_deduplicate_within_one_daemon_and_directory() {
+    let mut state = crate::State::default();
+    let (tx, rx) = mpsc::channel();
+    state.bridge_commands = Some(tx);
+    let images = &state.compose.markdown_images;
+    let resolve = |reply, server, cwd| images.resolver(reply, Some(server), cwd, &state);
+    let first = resolve(1, "a", "/one");
+    for unsupported in [
+        "https://host/image",
+        "blob:test",
+        "data:text/plain;base64,eA==",
+    ] {
+        assert!(first(unsupported).is_none());
+    }
+    assert!(rx.try_recv().is_err());
+    assert!(first("x.png").is_some());
+    assert!(resolve(2, "a", "/one")("x.png").is_some());
+    assert!(resolve(3, "b", "/one")("x.png").is_some());
+    assert!(resolve(4, "a", "/two")("x.png").is_some());
+
+    let mut requests = rx.try_iter();
+    for (server, cwd) in [("a", "/one"), ("b", "/one"), ("a", "/two")] {
+        let Some(BridgeCommand::FetchMarkdownImage(request)) = requests.next() else {
+            panic!("missing file request")
+        };
+        assert_eq!(request.server_id, server);
+        assert_eq!(request.cwd, cwd);
+        assert_eq!(request.path, "x.png");
+        request.reply.send(None);
+    }
+    assert!(requests.next().is_none());
+    assert!(images.poll(&state.compose.image_cache));
+    for reply in 1..=4 {
+        assert_eq!(images.version(reply), 1);
+    }
+    assert!(first("x.png").is_none());
+    assert!(rx.try_recv().is_err(), "a failed read stays a glyph");
+}

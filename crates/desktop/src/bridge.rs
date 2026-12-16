@@ -460,6 +460,15 @@ impl ViewedAgents {
     }
 }
 
+/// Unlike a user attachment, a Markdown image may be relative to the agent's cwd.
+#[derive(Clone, PartialEq)]
+pub struct MarkdownImageRequest {
+    pub(crate) server_id: String,
+    pub(crate) cwd: String,
+    pub(crate) path: String,
+    pub(crate) reply: ProjectReply<Option<Vec<u8>>>,
+}
+
 /// Commands sent by the UI thread to the daemon bridge.
 #[derive(Clone, PartialEq)]
 pub enum BridgeCommand {
@@ -835,6 +844,7 @@ pub enum BridgeCommand {
         seq: u64,
         change: ConfigChange,
     },
+    FetchMarkdownImage(MarkdownImageRequest),
     FetchMessageImage {
         path: String,
     },
@@ -1105,6 +1115,7 @@ impl std::fmt::Debug for BridgeCommand {
                 .field("seq", seq)
                 .field("change", change)
                 .finish_non_exhaustive(),
+            Self::FetchMarkdownImage(_) => formatter.write_str("FetchMarkdownImage"),
             Self::FetchMessageImage { .. } => formatter.write_str("FetchMessageImage"),
             Self::UploadFile {
                 attachment_id,
@@ -3946,6 +3957,7 @@ enum ComposerCommand {
     DirectorySuggestions(DirectorySuggestionsRequest),
     SearchAttachments(Search),
     ListCommands(ListCommandsRequest),
+    FetchMarkdownImage(MarkdownImageRequest, BridgeWaker),
     FetchMessageImage {
         path: String,
     },
@@ -4012,7 +4024,7 @@ impl ComposerCommand {
             Self::DirectorySuggestions(_) => ComposerLane::DirectorySuggestions,
             Self::SearchAttachments(_) => ComposerLane::AttachmentSearch,
             Self::ListCommands(_) => ComposerLane::ListCommands,
-            Self::FetchMessageImage { .. } => ComposerLane::Images,
+            Self::FetchMessageImage { .. } | Self::FetchMarkdownImage(..) => ComposerLane::Images,
             Self::UploadFile { .. } => ComposerLane::Uploads,
         }
     }
@@ -4830,6 +4842,10 @@ fn drain_disconnected_commands(
                     _ => unreachable!(),
                 };
                 emit(events, waker, event);
+            }
+            Ok(BridgeCommand::FetchMarkdownImage(request)) => {
+                request.reply.send(None);
+                waker();
             }
             Ok(BridgeCommand::AddProject { reply, .. }) => {
                 reply.send(Err(tr(lang, "ホストが接続されていません").into()));
@@ -6690,6 +6706,15 @@ async fn run_connected(
                                 waker,
                             );
                         }
+                        Ok(BridgeCommand::FetchMarkdownImage(request)) => {
+                            queue_composer_command(
+                                lang.get(),
+                                &composer_commands,
+                                ComposerCommand::FetchMarkdownImage(request, waker.clone()),
+                                events,
+                                waker,
+                            );
+                        }
                         Ok(BridgeCommand::FetchMessageImage { path }) => {
                             queue_composer_command(
                                 lang.get(),
@@ -7290,6 +7315,11 @@ fn failed_composer_command_events(
             request_id: request.request_id,
             commands: None,
         }],
+        ComposerCommand::FetchMarkdownImage(request, wake) => {
+            request.reply.send(None);
+            wake();
+            vec![]
+        }
         ComposerCommand::FetchMessageImage { path } => {
             vec![BridgeEvent::MessageImageFailed { path }]
         }
@@ -7891,6 +7921,25 @@ async fn run_composer_command(
         ComposerCommand::ListCommands(request) => vec![ControlEvent::Emit(Box::new(
             bridge_composer::list_commands(&mut client, request).await,
         ))],
+        ComposerCommand::FetchMarkdownImage(request, wake) => {
+            // A reconnect may have switched daemons since the row was rendered.
+            let bytes = if client.server_info().server_id.as_str() == request.server_id {
+                client
+                    .read_file_bytes(
+                        &request.cwd,
+                        &request.path,
+                        Some(bridge_composer::MAX_MESSAGE_IMAGE_BYTES),
+                    )
+                    .await
+                    .ok()
+                    .map(|file| file.bytes)
+            } else {
+                None
+            };
+            request.reply.send(bytes);
+            wake();
+            vec![]
+        }
         ComposerCommand::FetchMessageImage { path } => vec![ControlEvent::Emit(Box::new(
             bridge_composer::fetch_message_image(&mut client, path).await,
         ))],

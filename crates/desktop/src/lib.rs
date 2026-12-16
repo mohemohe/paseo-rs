@@ -64,6 +64,7 @@ mod tab_menu;
 pub mod test_support;
 pub mod theme;
 pub mod timeline;
+mod timeline_images;
 mod tracks;
 #[cfg(test)]
 mod tracks_tests;
@@ -128,7 +129,8 @@ fn poll_ui(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     shortcuts::expire(state, seconds);
     let expired = state.timeline_copy.expire(seconds);
     let math_changed = view::session::math_changed();
-    workspace_switcher::poll(state, seconds, tx) || expired || math_changed
+    let images_changed = state.compose.markdown_images.poll(&state.compose.image_cache);
+    workspace_switcher::poll(state, seconds, tx) || expired || math_changed || images_changed
 }
 
 fn focus_on_defer(response: rune::QuitResponse, tx: &mut rune::Tx) -> rune::QuitResponse {

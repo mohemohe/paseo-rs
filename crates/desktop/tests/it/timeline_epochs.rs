@@ -369,6 +369,10 @@ impl Relay {
         rx
     }
 
+    pub(super) fn set_history(&self, epoch: &str, entries: Value) {
+        self.edit(|script| script.timeline = Some((epoch.to_owned(), entries)));
+    }
+
     fn edit(&self, change: impl FnOnce(&mut Script)) {
         change(&mut self.script.0.lock().expect("relay script"));
     }
@@ -432,7 +436,7 @@ impl Relay {
     }
 
     /// Sends a session message to the bridge's events connection.
-    fn inject_event(&self, message: Value) {
+    pub(super) fn inject_event(&self, message: Value) {
         let frame = text_frame(&json!({ "type": "session", "message": message }).to_string());
         let connections = self.connections.lock().expect("connections");
         let events: Vec<_> = connections
@@ -641,17 +645,17 @@ fn write_fake_claude_config(home: &TempDir, fake_claude: &Path) {
         .expect("write fake Claude daemon config");
 }
 
-struct Harness {
-    daemon: DaemonHandle,
-    relay: Relay,
-    bridge: BridgeHandle,
-    _daemon_home: TempDir,
+pub(super) struct Harness {
+    pub(super) daemon: DaemonHandle,
+    pub(super) relay: Relay,
+    pub(super) bridge: BridgeHandle,
+    pub(super) _daemon_home: TempDir,
     _bridge_home: TempDir,
     workspace_dir: TempDir,
 }
 
 impl Harness {
-    async fn start(fake_claude: &Path, legacy: bool, request_timeout: Duration) -> Self {
+    pub(super) async fn start(fake_claude: &Path, legacy: bool, request_timeout: Duration) -> Self {
         let daemon_home = tempfile::tempdir().expect("temporary daemon home");
         let bridge_home = tempfile::tempdir().expect("temporary bridge home");
         let workspace_dir = tempfile::tempdir().expect("temporary workspace directory");
@@ -698,7 +702,11 @@ impl Harness {
     }
 
     /// Waits for a matching event; a disconnect fails the test.
-    fn wait_for(&self, waiting_for: &str, predicate: impl Fn(&BridgeEvent) -> bool) -> BridgeEvent {
+    pub(super) fn wait_for(
+        &self,
+        waiting_for: &str,
+        predicate: impl Fn(&BridgeEvent) -> bool,
+    ) -> BridgeEvent {
         self.wait_for_within(TEST_TIMEOUT, waiting_for, predicate)
     }
 
@@ -760,7 +768,7 @@ impl Harness {
 
     /// Creates a workspace and an agent through a direct daemon connection and waits until the
     /// bridge lists the agent.
-    async fn create_agent(&self) -> String {
+    pub(super) async fn create_agent(&self) -> String {
         let mut client = bounded(DaemonClient::connect(
             &self.daemon.local_addr().to_string(),
             self._daemon_home.path(),
@@ -867,7 +875,7 @@ impl Harness {
         agent_id
     }
 
-    async fn shutdown(self) {
+    pub(super) async fn shutdown(self) {
         assert!(
             self.bridge.shutdown(BRIDGE_SHUTDOWN_TIMEOUT),
             "bridge should shut down within its bounded timeout"
@@ -879,7 +887,7 @@ impl Harness {
 }
 
 /// One projected timeline row as a host sends it.
-fn timeline_row(seq: u64, text: &str) -> Value {
+pub(super) fn timeline_row(seq: u64, text: &str) -> Value {
     json!({
         "provider": "claude",
         "item": { "type": "assistant_message", "text": text },
@@ -2744,7 +2752,7 @@ async fn a_history_reply_does_not_revert_a_newer_directory_update() {
 }
 
 /// A live row of the agent's turn `turn-1`.
-fn live_turn_row(agent_id: &str, seq: u64, item: Value) -> Value {
+pub(super) fn live_turn_row(agent_id: &str, seq: u64, item: Value) -> Value {
     let mut row = live_timeline_row(agent_id, seq, item);
     row["payload"]["event"]["turnId"] = json!("turn-1");
     row

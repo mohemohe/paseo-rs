@@ -646,7 +646,9 @@ pub(crate) async fn fetch_message_image(client: &mut DaemonClient, path: String)
     }
 }
 
-async fn read_message_image(client: &mut DaemonClient, path: &str) -> Option<Vec<u8>> {
+pub(crate) const MAX_MESSAGE_IMAGE_BYTES: u64 = 11 * 1024 * 1024;
+
+pub(crate) fn image_root(path: &str) -> Option<String> {
     // Resolve the daemon's filesystem root independently of the desktop's OS.
     let cwd = if path.starts_with('/') {
         "/".to_owned()
@@ -662,6 +664,11 @@ async fn read_message_image(client: &mut DaemonClient, path: &str) -> Option<Vec
         let share = parts.next().filter(|s| !s.is_empty())?;
         format!("\\\\{host}\\{share}")
     };
+    Some(cwd)
+}
+
+async fn read_message_image(client: &mut DaemonClient, path: &str) -> Option<Vec<u8>> {
+    let cwd = image_root(path)?;
     let request_id = new_request_id();
     let request = paseo_protocol::FileExplorerRequest {
         cwd,
@@ -671,7 +678,7 @@ async fn read_message_image(client: &mut DaemonClient, path: &str) -> Option<Vec
         accept_binary: None,
         // DaemonClient uses connect_async defaults (16 MiB frame, 64 MiB message).
         // 4 * ceil(11 MiB / 3) = 15,379,116 bytes, leaving >1 MiB for JSON.
-        max_bytes: Some(11 * 1024 * 1024),
+        max_bytes: Some(MAX_MESSAGE_IMAGE_BYTES),
     };
     let SessionOutboundMessage::FileExplorerResponse { payload } = client
         .request_with_timeout(

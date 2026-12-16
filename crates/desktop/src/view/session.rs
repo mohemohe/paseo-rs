@@ -62,6 +62,7 @@ struct SessionPane<'a> {
     id: Option<u64>,
     focused: bool,
     agent_id: &'a str,
+    cwd: &'a str,
     viewport: &'a rune::Live<[f32; 4]>,
     child: Option<&'a ChildTimeline>,
 }
@@ -87,6 +88,7 @@ pub(super) fn session_content(
     let before = state.plugin_rows.borrow().len();
     let session = SessionPane {
         agent_id: child.map_or(&agent.id, |child| &child.id),
+        cwd: &agent.config.cwd,
         viewport: &viewport_rect,
         id: pane_id,
         focused,
@@ -658,7 +660,7 @@ fn stream_item(
             entry,
             streaming,
             footer_below,
-        } => assistant_message(state, entry, *streaming, *footer_below, t),
+        } => assistant_message(state, entry, session.cwd, *streaming, *footer_below, t),
         StreamItem::Summary {
             key,
             folded,
@@ -866,21 +868,30 @@ mod prompt_preview;
 fn assistant_message(
     state: &State,
     entry: &TimelineEntry,
+    cwd: &str,
     streaming: bool,
     footer_below: bool,
     t: &Theme,
 ) -> El {
-    let workspace = state.selected_workspace().map(|w| w.path.clone());
+    let workspace = state.selected_workspace().map(|w| w.path.as_str());
     let key = format!("timeline-entry-{}", entry.id);
     let lang = state.settings.lang();
     let reply_id = body_digest(&key);
     let controls = markdown::version(state, reply_id);
+    let cwd = if cwd.trim().is_empty() {
+        workspace.unwrap_or_default()
+    } else {
+        cwd
+    };
+    let server = crate::state::host_id(state);
+    let images = &state.compose.markdown_images;
     let (query, active) = state.find_marks(entry);
     let version = (
         (controls, lang == Lang::En),
         (body_digest(query), active),
         rune_kit::math::version(&key),
-        workspace.clone(),
+        (server, cwd, images.version(reply_id)),
+        workspace,
         body_digest(&entry.body),
         streaming,
         footer_below,
@@ -907,7 +918,10 @@ fn assistant_message(
                     (range, chip)
                 })
                 .collect();
+            let workspace = workspace.map(str::to_owned);
+            let resolve = images.resolver(reply_id, server, cwd, state);
             let markdown = Markdown::new(entry.body.clone())
+                .images(resolve)
                 .highlights(highlights::assistant(&entry.body, query, active, t, chips))
                 .streaming(streaming)
                 .hard_breaks(true)

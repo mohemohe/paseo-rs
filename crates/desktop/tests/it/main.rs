@@ -37,6 +37,7 @@ mod project_sync;
 mod schedules_bridge;
 mod timeline_epochs;
 mod timeline_find;
+mod timeline_images;
 mod timeline_turn;
 mod unknown_frames;
 mod upstream_interop;

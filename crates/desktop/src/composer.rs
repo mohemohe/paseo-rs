@@ -1271,6 +1271,7 @@ pub struct ComposerStore {
     fetching_images: HashSet<String>,
     retry_images: HashSet<String>,
     pub(crate) image_cache: Rc<ImageCache>,
+    pub(crate) markdown_images: crate::timeline_images::Images,
     pub(crate) picker_override: Option<FilePicker>,
     picked_sender: Sender<PickedFiles>,
     picked: Receiver<PickedFiles>,
@@ -1321,6 +1322,7 @@ impl Default for ComposerStore {
             fetching_images: HashSet::new(),
             retry_images: HashSet::new(),
             image_cache: Rc::new(ImageCache::new(Arc::new(|| {}))),
+            markdown_images: Default::default(),
             picker_override: None,
             picked_sender,
             picked,
@@ -1422,6 +1424,7 @@ impl ComposerStore {
         self.drop_hover = false;
         self.thumbnails.clear();
         self.message_thumbnails.clear();
+        self.markdown_images = Default::default();
         self.lightbox = None;
         self.fetching_images.clear();
         self.retry_images.clear();

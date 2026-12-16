@@ -21,7 +21,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// Every scene `paseo_desktop::spec()` registers, in registration order.
-const SCENES: [&str; 76] = [
+const SCENES: [&str; 77] = [
     "default",
     "split-panes",
     "explorer-files",
@@ -32,6 +32,7 @@ const SCENES: [&str; 76] = [
     "explorer-rename",
     "session-streaming",
     "timeline-lightbox",
+    "timeline-image",
     "timeline-history-error",
     "timeline-initial-loading",
     "timeline-scroll-to-bottom",
@@ -190,9 +191,8 @@ fn snap(scene: &str, view: View, name: &str, dir: &Path) -> Option<Vec<u8>> {
         // The disclosure button appears after Rune measures the unclipped bubble.
         args.push("--settle".to_owned());
     }
-    let run = paseo_desktop::app(paseo_desktop::spec())
-        .args(args)
-        .try_run();
+    let spec = paseo_desktop::spec();
+    let run = paseo_desktop::app(spec).args(args).try_run();
     if let Err(error) = run {
         rune_gpu::skip_without_gpu_adapter(&format!("headless snap of {name}"), &error);
         return None;
@@ -519,6 +519,15 @@ fn history_snapshots() {
     }
 }
 
+mod timeline_image {
+    #[test]
+    fn snapshot() {
+        if crate::isolated::in_child("headless_snapshots::timeline_image::snapshot", |_, _| {}) {
+            super::check_snapshots("timeline-image");
+        }
+    }
+}
+
 fn check_golden(scene: &str, bytes: &[u8], actual: &Decoded, update: bool) -> Result<(), String> {
     let path = golden_dir().join(format!("{scene}.png"));
     let file = path.display();
@@ -569,6 +578,7 @@ fn check_snapshots(group: &str) {
                 "setup-completed" | "setup-failed" | "workspace-scripts" => "setup",
                 "new-workspace-form" | "new-workspace-form-ref-picker" => "new-workspace",
                 "history" => "history",
+                "timeline-image" => "timeline-image",
                 "settings-devices"
                 | "settings-agent-profiles"
                 | "settings-remote-daemon"
