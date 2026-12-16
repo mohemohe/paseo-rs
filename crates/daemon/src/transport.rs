@@ -2031,11 +2031,15 @@ async fn handle_text_message(
             ctx.set_effective_permissions(negotiated_permissions);
             // Queue server_info before a concurrent observer can send this
             // connection its initial checkout snapshot.
-            if !outbound.send_server_info(server_info, config.clone()).await {
+            let send_hello = outbound.send_server_info(server_info, config.clone());
+            if !services
+                .agent
+                .register_agent_event_connection(ctx, send_hello)
+                .await
+            {
                 return false;
             }
             connection.decoder = FrameDecoder::new(config);
-            services.agent.register_agent_event_connection(ctx).await;
             if !ctx.owned_subscriptions()
                 && ctx.has_any_permission(&[DaemonPermission::WorkspaceWrite])
                 && let Some(value) = capabilities

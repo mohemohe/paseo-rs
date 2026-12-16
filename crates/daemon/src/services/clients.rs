@@ -344,6 +344,10 @@ impl Identity {
         info: Option<&HelloClientInfo>,
         previous: Option<DaemonSessionSummary>,
     ) -> DaemonSessionSummary {
+        let serves_host_link = self
+            .host_link
+            .then_some(true)
+            .or_else(|| previous.as_ref().and_then(|s| s.serves_host_link));
         let (session_id, connected_at, mut app_version) = match previous {
             Some(s) => (s.session_id, s.connected_at, s.app_version),
             None => (
@@ -403,7 +407,7 @@ impl Identity {
             ip_source: OptionalNullable::Null,
             auth_method: OptionalNullable::Value(auth.into()),
             via_session_id: self.via_session_id,
-            serves_host_link: self.host_link.then_some(true),
+            serves_host_link,
             permissions: self.permissions,
             socket_count: 0,
         }
@@ -508,14 +512,11 @@ fn apply_user_agent(s: &mut DaemonSessionSummary, ua: &str) {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn clients_snapshot_uses_attach_order_then_retains_last_attachment() {
-        let registry = Arc::new(Registry::default());
-        let key = Key::new(AuthMethod::Unprotected, "shared");
-        let summary = Identity {
-            client_id: key.client_id.clone(),
+    fn identity(host_link: bool) -> Identity {
+        Identity {
+            client_id: "shared".into(),
             via_session_id: None,
-            host_link: true,
+            host_link,
             client_type: ClientType::Browser,
             client_info: None,
             app_version: None,
@@ -523,7 +524,33 @@ mod tests {
             user_agent: None,
             permissions: vec![],
         }
-        .summary(AuthMethod::Unprotected, None, None);
+    }
+
+    #[tokio::test]
+    async fn clients_non_host_sibling_preserves_host_link_after_host_disconnects() {
+        let registry = Arc::new(Registry::default());
+        let attach = |id, host_link| {
+            let (_tx, rx) = watch::channel(false);
+            let (outbound, _frames) = crate::router::outbound_channel(4, rx.clone());
+            let ctx = SessionContext::new(id, outbound, rx);
+            ctx.set_auth_method(AuthMethod::Unprotected);
+            registry.attach(&ctx, identity(host_link))
+        };
+        let host = attach(1, true);
+        let sibling = attach(2, false);
+        for (socket, remaining) in [(host, 1), (sibling, 0)] {
+            drop(socket);
+            let snapshot = registry.snapshot(0, false).pop().unwrap();
+            assert_eq!(snapshot.socket_count, remaining);
+            assert_eq!(snapshot.serves_host_link, Some(true));
+        }
+    }
+
+    #[tokio::test]
+    async fn clients_snapshot_uses_attach_order_then_retains_last_attachment() {
+        let registry = Arc::new(Registry::default());
+        let key = Key::new(AuthMethod::Unprotected, "shared");
+        let summary = identity(true).summary(AuthMethod::Unprotected, None, None);
         let socket = |peer_ip, host_link| {
             Arc::new(SocketIdentity {
                 peer_ip,

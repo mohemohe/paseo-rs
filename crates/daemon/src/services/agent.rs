@@ -756,12 +756,16 @@ impl AgentService {
             .map_err(|e| e.to_string())
     }
 
-    pub(crate) async fn register_agent_event_connection(&self, ctx: &SessionContext) {
-        register_agent_event_connection(self.inner.clone(), ctx).await;
+    pub(crate) async fn register_agent_event_connection(
+        &self,
+        ctx: &SessionContext,
+        send_hello: impl Future<Output = bool>,
+    ) -> bool {
+        register_after_hello(self.inner.clone(), ctx, send_hello).await
     }
 
     pub(crate) async fn handle(&self, ctx: &SessionContext, message: AgentRequest) {
-        self.register_agent_event_connection(ctx).await;
+        register_agent_event_connection(self.inner.clone(), ctx).await;
         match message {
             AgentRequest::Create(payload) => {
                 self.handle_create(ctx, *payload, AgentCreateReplyKind::Modern)
@@ -3112,9 +3116,17 @@ async fn register_agent_observer(
 
 /// Legacy sources opt out of permission events and timeline streams independently.
 async fn register_agent_event_connection(inner: Arc<AgentServiceInner>, ctx: &SessionContext) {
+    register_after_hello(inner, ctx, std::future::ready(true)).await;
+}
+
+async fn register_after_hello(
+    inner: Arc<AgentServiceInner>,
+    ctx: &SessionContext,
+    send_hello: impl Future<Output = bool>,
+) -> bool {
     let implicit = implicit_agent_delivery(ctx);
     if !implicit.events && !implicit.streams {
-        return;
+        return send_hello.await;
     }
     let connection_id = ctx.connection_id();
     let connection = AgentEventConnection {
@@ -3124,13 +3136,18 @@ async fn register_agent_event_connection(inner: Arc<AgentServiceInner>, ctx: &Se
     };
     let should_watch = {
         let mut state = inner.state.lock().await;
+        // Queue server_info first in the socket FIFO. Fan-out needs this lock,
+        // so even an immediate write cannot expose a gap before registration.
+        if !send_hello.await {
+            return false;
+        }
         state
             .agent_event_connections
             .insert(connection_id, connection)
             .is_none()
     };
     if !should_watch {
-        return;
+        return true;
     }
     let disconnect_watch = ctx.disconnect_watch();
     tokio::spawn(async move {
@@ -3145,6 +3162,7 @@ async fn register_agent_event_connection(inner: Arc<AgentServiceInner>, ctx: &Se
             .agent_event_connections
             .remove(&connection_id);
     });
+    true
 }
 
 /// Registers a source that owns timeline or event subscriptions, so agent events reach them
