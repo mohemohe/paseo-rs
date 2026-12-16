@@ -183,6 +183,7 @@ impl DaemonServices {
             Arc::new(schedule::runner::AgentRunner::new(
                 agent.clone(),
                 workspace.update_publisher(),
+                registries.workspaces.clone(),
             )),
         ));
         agent.set_schedule_service(Arc::downgrade(&schedule));
