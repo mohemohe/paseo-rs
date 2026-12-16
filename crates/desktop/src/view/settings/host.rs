@@ -259,6 +259,10 @@ mod tests {
         let online_id = hosts[0].server_id.0.clone().unwrap();
         hosts[1].label = paseo_protocol::RequiredNullable::null();
         assert_eq!(display_label(&hosts[1]), "studio.local:6767");
+        hosts[1].error = paseo_protocol::RequiredNullable::value(paseo_protocol::HostErrorInfo {
+            code: "offline".into(),
+            message: "Connection refused".into(),
+        });
         let mut unknown = hosts[1].clone();
         unknown.registration_id = "unknown".into();
         unknown.server_id = paseo_protocol::RequiredNullable::null();
@@ -272,7 +276,35 @@ mod tests {
         assert!(rt.find("settings-host-option-self").is_some());
         rt.click("settings-host-option-reg-offline");
         assert_eq!(rt.state.managed_host.as_ref(), Some(&offline_id));
-        for section in ["daemon", "plugins", "usage", "projects", "providers"] {
+        rt.click("settings-nav-daemon");
+        assert!(rt.find("settings-connection-status").is_some());
+        assert!(rt.find("host-connection-error").is_some());
+        assert!(rt.find("settings-runtime-section").is_none());
+        assert!(rt.find("settings-daemon-update").is_none());
+        rt.update(|s, _| {
+            s.remote_settings.info = Some(ServerInfoView {
+                server_id: offline_id.clone(),
+                features: ["daemonSelfUpdate".into()].into(),
+                version: Some("1.2.3".into()),
+                ..Default::default()
+            });
+        });
+        rt.frame(0.);
+        for key in [
+            "settings-host-rename",
+            "settings-daemon-restart",
+            "settings-daemon-restart-close-terminals",
+            "settings-daemon-update",
+        ] {
+            assert!(
+                rt.accessibility_tree()
+                    .nodes
+                    .iter()
+                    .any(|(_, node)| { node.author_id() == Some(key) && node.is_disabled() }),
+                "{key}"
+            );
+        }
+        for section in ["plugins", "usage", "projects", "providers"] {
             rt.click(&format!("settings-nav-{section}"));
             assert!(rt.find("settings-host-offline").is_some());
         }
@@ -294,6 +326,9 @@ mod tests {
                 server_id: offline_id
             }
         );
+        rt.click("settings-nav-daemon");
+        assert!(rt.find("settings-runtime-section").is_some());
+        assert!(rt.find("host-connection-error").is_none());
         rt.click("settings-host-header");
         rt.click("settings-host-option-reg-online");
         assert_eq!(rt.state.managed_host.as_deref(), Some(online_id.as_str()));

@@ -11,7 +11,8 @@ const CLOSE_TERMINALS: &str = "再起動してターミナルを閉じる";
 
 pub(super) fn daemon_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
     let lang = state.settings.lang();
-    if state.confirm_restart || state.remote_settings.confirm_update {
+    let online = state.settings_online();
+    if online && (state.confirm_restart || state.remote_settings.confirm_update) {
         restart_dialog(state, t, kit, layer);
     }
     let remote = state.selected_remote();
@@ -102,11 +103,28 @@ pub(super) fn daemon_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<E
             )),
         )
         .children(
+            remote
+                .and_then(|host| host.error.as_option())
+                .map(|error| error.message.trim())
+                .filter(|message| !message.is_empty())
+                .map(|message| {
+                    message_row(
+                        "host-connection-error".into(),
+                        message.into(),
+                        t.status_danger,
+                        true,
+                    )
+                }),
+        )
+        .children(
             (state.host_supports("connectedHosts") && state.managed_host.is_none())
                 .then(|| connected_hosts::host_card(state, t)),
         )
-        .child(host_controls(state, t, kit))
-        .child(agent_runtime(state, t, kit));
+        .child(host_controls(state, t, kit));
+    if remote.is_some() && !online {
+        return page;
+    }
+    let page = page.child(agent_runtime(state, t, kit));
     let (summary, workspaces, agents, plugins) = if remote.is_some() {
         let data = &state.remote_settings.data;
         (
@@ -273,12 +291,13 @@ fn save_resume_prompt(state: &mut State) {
 fn host_controls(state: &State, t: &Theme, kit: &Kit) -> El {
     let lang = state.settings.lang();
     let known = state.settings_target_server_id().is_some();
+    let can_rename = known && (state.managed_host.is_none() || state.settings_online());
     let input = TextInput::new(&state.host_name)
         .label(tr(lang, "ホストの名前を変更"))
         .placeholder(tr(lang, "マイホスト"))
         .width(Some(210.0))
         .text_style(type_scale::base())
-        .read_only(!known)
+        .read_only(!can_rename)
         .on_edit(|s: &mut State| &mut s.host_name)
         .on_submit(|s: &mut State, tx| {
             rename_host(s);
@@ -286,7 +305,7 @@ fn host_controls(state: &State, t: &Theme, kit: &Kit) -> El {
         })
         .build(kit)
         .key("settings-host-name")
-        .disabled(!known)
+        .disabled(!can_rename)
         .shrink()
         .min_w(0.0);
     let rename = row()
@@ -299,7 +318,7 @@ fn host_controls(state: &State, t: &Theme, kit: &Kit) -> El {
             "settings-host-rename",
             tr(lang, "名前を変更"),
             tr(lang, "名前を変更"),
-            known,
+            can_rename,
             t.surface3,
             t.foreground,
             |s, _| rename_host(s),

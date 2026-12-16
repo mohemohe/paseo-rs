@@ -59,6 +59,7 @@ pub(super) fn settings_page(
         SettingsSection::Appearance => {
             appearance::appearance_page(state, t, system_dark, kit, layer)
         }
+        SettingsSection::Daemon => daemon::daemon_page(state, t, kit, layer),
         _ if state.managed_host.is_some() && !state.settings_online() => page(
             "settings-host-offline",
             &host::selected_label(state),
@@ -101,7 +102,6 @@ pub(super) fn settings_page(
         SettingsSection::Projects => projects::projects_page(state, t),
         SettingsSection::Usage => usage::usage_page(state, t),
         SettingsSection::Devices => devices::devices_page(state, t, kit, layer),
-        SettingsSection::Daemon => daemon::daemon_page(state, t, kit, layer),
         SettingsSection::Plugins => plugins_page(state, t, kit, layer),
     };
     connected_hosts::dialogs(state, t, kit, layer);
