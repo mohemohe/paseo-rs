@@ -2845,9 +2845,24 @@ impl DaemonClient {
         mode: BinaryMode,
     ) -> Result<Reply, ClientError> {
         let mut transfer = None;
+        let timed_out = || ClientError::Timeout {
+            message: format!("daemon request {request_id} timed out"),
+        };
+        let mut file_deadline = None;
+        let deadline = if matches!(mode, BinaryMode::File(_)) {
+            file_deadline = deadline.map(|duration| tokio::time::Instant::now() + duration);
+            None
+        } else {
+            deadline
+        };
         let response = async {
             loop {
-                let frame = self.read_logical().await?;
+                let frame = match file_deadline {
+                    Some(at) => tokio::time::timeout_at(at, self.read_logical())
+                        .await
+                        .map_err(|_| timed_out())??,
+                    None => self.read_logical().await?,
+                };
                 match frame {
                     Message::Text(text) => {
                         let read = self.read_outbound(text.as_str());
@@ -2894,10 +2909,12 @@ impl DaemonClient {
                                 .ok_or_else(|| {
                                     ClientError::protocol("invalid file transfer frame")
                                 })?;
-                            if frame.request_id() == request_id
-                                && let Some(file) = FileBytes::receive(&mut transfer, frame, limit)?
-                            {
-                                return Ok(Reply::File(file));
+                            if frame.request_id() == request_id {
+                                if let Some(file) = FileBytes::receive(&mut transfer, frame, limit)? {
+                                    return Ok(Reply::File(file));
+                                }
+                                // Only progress on this download renews the idle timeout.
+                                file_deadline = Some(tokio::time::Instant::now() + self.request_timeout);
                             }
                             continue;
                         }
@@ -2916,13 +2933,7 @@ impl DaemonClient {
             }
         };
         match deadline {
-            Some(duration) => {
-                timeout(duration, response)
-                    .await
-                    .map_err(|_| ClientError::Timeout {
-                        message: format!("daemon request {request_id} timed out"),
-                    })?
-            }
+            Some(duration) => timeout(duration, response).await.map_err(|_| timed_out())?,
             None => response.await,
         }
     }
@@ -3003,6 +3014,8 @@ fn response_timeout(message: &SessionInboundMessage, default: Duration) -> Optio
     match message {
         // Upstream waits for queued checkout and teardown until the response or disconnect.
         SessionInboundMessage::ArchiveWorkspace { .. } => None,
+        // The workspace lane must wait for filesystem work that outlives a socket timeout.
+        SessionInboundMessage::FsEntryDuplicate(_) | SessionInboundMessage::FsEntryDelete(_) => None,
         SessionInboundMessage::AgentForkContext { .. } => Some(Duration::from_secs(15)),
         SessionInboundMessage::FetchRecentProviderSessions(_) => Some(Duration::from_secs(100)),
         SessionInboundMessage::PushUnregister { .. } => Some(Duration::from_secs(2)),
@@ -3717,6 +3730,16 @@ mod tests {
             payload["features"] = features;
         }
         serde_json::from_value(payload).expect("server_info decodes")
+    }
+
+    #[test]
+    fn entry_mutations_wait_for_terminal_reply() {
+        for message in [
+            crate::fs_entry_duplicate_request("r", "/w", "x"),
+            crate::fs_entry_delete_request("r", "/w", "x"),
+        ] {
+            assert_eq!(response_timeout(&message, Duration::from_secs(5)), None);
+        }
     }
 
     #[test]
@@ -4686,6 +4709,7 @@ mod tests {
     #[tokio::test]
     async fn read_file_bytes_routes_stream_and_keeps_events() {
         let (mut client, mut socket) = framed_pair(false).await;
+        client.request_timeout = Duration::from_millis(500);
         let serve = async {
             let request = socket.next().await.unwrap().unwrap().into_text().unwrap();
             let request: Value = serde_json::from_str(&request).unwrap();
@@ -4708,7 +4732,10 @@ mod tests {
                 Message::binary(encode_file_chunk(id, &[7]).unwrap()),
                 Message::binary(encode_file_end(id).unwrap()),
             ] {
-                socket.send(frame).await.unwrap();
+                socket.send(frame.clone()).await.unwrap();
+                if frame.is_binary() {
+                    tokio::time::sleep(Duration::from_millis(160)).await;
+                }
             }
         };
         let (result, ()) = tokio::join!(client.read_file_bytes("/w", "x", Some(3)), serve);

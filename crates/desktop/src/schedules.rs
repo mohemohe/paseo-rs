@@ -70,6 +70,8 @@ impl Request {
 pub enum ScheduleList {
     #[default]
     NotLoaded,
+    Connecting,
+    Offline,
     Loading,
     Loaded(Vec<ScheduleSummary>),
     Failed(String),
@@ -381,6 +383,12 @@ pub struct ScheduleHostState {
     pub(crate) catalogs: Vec<composer::ProviderCatalog>,
 }
 
+impl ScheduleHostState {
+    fn online(&self) -> bool {
+        !matches!(self.list, ScheduleList::Connecting | ScheduleList::Offline)
+    }
+}
+
 #[derive(Default)]
 pub struct Schedules {
     pub hosts: BTreeMap<String, ScheduleHostState>,
@@ -486,7 +494,9 @@ impl State {
     }
 
     fn send_schedule(&mut self, server_id: &str, request: Request) {
-        if !send_host_command(
+        if self.schedules.hosts.get(server_id).is_some_and(|h| !h.online()) {
+            self.schedules_received(server_id, request, Err("Host is offline".into()));
+        } else if !send_host_command(
             self,
             BridgeCommand::Schedule(server_id.into(), request.clone()),
         ) {
@@ -517,10 +527,10 @@ impl State {
         let Some(primary) = host_id(self).map(str::to_owned) else {
             return;
         };
-        let mut names = BTreeMap::from([(primary.clone(), host_display_label(self))]);
+        use paseo_protocol::HostStatus;
+        let mut names = BTreeMap::from([(primary, (host_display_label(self), HostStatus::Online))]);
         for h in &self.connected_hosts {
             if h.enabled
-                && h.status == paseo_protocol::HostStatus::Online
                 && let Some(id) = h.server_id.as_option().filter(|id| !id.is_empty())
             {
                 let label = custom_host_label(self, id)
@@ -529,7 +539,7 @@ impl State {
                     .unwrap_or(&h.target_description);
                 names
                     .entry(id.to_owned())
-                    .or_insert_with(|| label.to_owned());
+                    .or_insert_with(|| (label.to_owned(), h.status));
             }
         }
         let s = &mut self.schedules;
@@ -560,13 +570,25 @@ impl State {
         {
             s.form = None;
         }
-        for (id, name) in names {
+        for (id, (name, status)) in names {
             let host = self.schedules.hosts.entry(id.clone()).or_default();
             host.name = name;
-            if refresh || matches!(host.list, ScheduleList::NotLoaded) {
+            if status != HostStatus::Online {
+                // Invalidate outstanding list and metadata replies until we reconnect.
+                host.generation = 0;
+                host.list = if status == HostStatus::Connecting {
+                    ScheduleList::Connecting
+                } else {
+                    ScheduleList::Offline
+                };
+            } else if refresh || !host.online() || matches!(host.list, ScheduleList::NotLoaded) {
+                if !host.online() {
+                    host.list = ScheduleList::NotLoaded;
+                }
                 self.refresh_schedule_host(&id);
             }
         }
+        self.bind_single_schedule_host();
     }
 
     fn refresh_schedule_host(&mut self, id: &str) {
@@ -574,6 +596,9 @@ impl State {
         let Some(host) = s.hosts.get_mut(id) else {
             return;
         };
+        if !host.online() {
+            return;
+        }
         s.generation += 1;
         let generation = s.generation;
         host.generation = generation;
@@ -687,11 +712,16 @@ impl State {
             .find(|c| c.error.is_none())
             .map_or_else(|| composer::PROVIDER_CLAUDE.into(), |c| c.provider.clone());
         self.schedules_change(|f| {
+            let switching = !f.server_id.is_empty();
             f.server_id = id;
-            f.cwd = cwd.unwrap_or_default();
-            f.provider = provider;
-            f.model = None;
-            f.mode_id = None;
+            if switching || f.cwd.is_empty() {
+                f.cwd = cwd.unwrap_or_default();
+            }
+            if switching || (f.provider == composer::PROVIDER_CLAUDE && f.model.is_none() && f.mode_id.is_none()) {
+                f.provider = provider;
+                f.model = None;
+                f.mode_id = None;
+            }
         });
         if primary {
             composer::ensure_catalog(self);
@@ -716,7 +746,14 @@ impl State {
 
     pub(crate) fn schedules_open_create(&mut self) {
         self.schedules_show_form(ScheduleForm::default());
+        self.bind_single_schedule_host();
+    }
+
+    fn bind_single_schedule_host(&mut self) {
         if self.schedules.hosts.len() == 1
+            && self.schedules.form.as_ref().is_some_and(|f| {
+                matches!(f.mode, FormMode::Create) && f.server_id.is_empty()
+            })
             && let Some(id) = self.schedules.hosts.keys().next().cloned()
         {
             self.schedules_set_host(id);
@@ -1465,6 +1502,58 @@ mod tests {
         });
         state.schedules.hosts.entry("primary".into()).or_default();
         state
+    }
+
+    #[test]
+    fn configured_hosts_stay_filterable_until_disabled() {
+        use paseo_protocol::HostStatus;
+        let mut state = primary_state();
+        state.page = Page::Schedules;
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.bridge_commands = Some(tx);
+        state.schedules.hosts.get_mut("primary").unwrap().list = ScheduleList::Loaded(vec![
+            summary(json!({"type":"new-agent","config":{"provider":"claude","cwd":"/repo"}})),
+        ]);
+        state.connected_hosts.push(serde_json::from_value(json!({
+            "registrationId":"r", "serverId":"remote", "label":"Build",
+            "source":{"id":"test","key":"test"}, "metadata":{}, "enabled":true,
+            "status":"offline", "targetDescription":"remote", "lastOnlineAt":null,
+            "nextRetryAt":null, "error":null
+        })).unwrap());
+        state.schedules.filter = Some("remote".into());
+        state.reconcile_schedules(false);
+        assert_eq!(state.schedules.hosts.len(), 2);
+        assert_eq!(state.schedules.filter.as_deref(), Some("remote"));
+        assert!(matches!(state.schedules.hosts["remote"].list, ScheduleList::Offline));
+        state.schedules.filter = None;
+        state.connected_hosts[0].status = HostStatus::Connecting;
+        state.reconcile_schedules(false);
+        assert_eq!(state.schedules.rows(0).len(), 1);
+        let remote = &state.schedules.hosts["remote"];
+        assert_eq!(remote.name, "Build");
+        assert!(matches!(remote.list, ScheduleList::Connecting));
+        assert!(rx.try_recv().is_err());
+        state.connected_hosts[0].status = HostStatus::Online;
+        state.reconcile_schedules(false);
+        assert!(matches!(rx.try_recv(), Ok(BridgeCommand::Schedule(id, Request::List(_))) if id == "remote"));
+        state.connected_hosts[0].enabled = false;
+        state.reconcile_schedules(false);
+        assert_eq!(state.schedules.hosts.len(), 1);
+    }
+
+    #[test]
+    fn pending_create_binds_first_host_without_losing_draft() {
+        let mut state = State::default();
+        state.open_schedules();
+        state.schedules_open_create();
+        state.schedules_set_name("Nightly".into());
+        state.schedules_set_prompt("Run checks".into());
+        state.server_info = primary_state().server_info;
+        state.reconcile_schedules(false);
+        let form = state.schedules.form.as_ref().unwrap();
+        assert_eq!(form.server_id, "primary");
+        assert_eq!(form.name, "Nightly");
+        assert_eq!(form.prompt, "Run checks");
     }
 
     #[test]

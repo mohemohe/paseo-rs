@@ -77,7 +77,8 @@ pub(crate) fn schedules_pane(s: &State, t: &Theme, chrome: Chrome) -> El {
             ScheduleList::Failed(_) => {
                 warnings.push(format!("{}: Could not load schedules", host.name))
             }
-            ScheduleList::NotLoaded | ScheduleList::Loading => {
+            ScheduleList::Offline => {}
+            ScheduleList::Connecting | ScheduleList::NotLoaded | ScheduleList::Loading => {
                 loading = true;
                 warnings.push(format!("{}: Still connecting", host.name));
             }

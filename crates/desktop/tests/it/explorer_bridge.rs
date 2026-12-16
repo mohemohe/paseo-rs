@@ -47,12 +47,13 @@ async fn explorer_round_trip() {
     )
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
-    let next = || {
+    let next_until = |deadline: Instant| {
         bridge
             .events
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .unwrap()
     };
+    let next = || next_until(deadline);
     loop {
         match next() {
             BridgeEvent::ConnectionChanged(ConnectionStatus::Connected { .. }) => break,
@@ -62,9 +63,9 @@ async fn explorer_round_trip() {
             _ => {}
         }
     }
-    let receive = |expected: u64| {
+    let receive_until = |until| {
         loop {
-            match next() {
+            match next_until(until) {
                 BridgeEvent::Explorer {
                     workspace,
                     generation,
@@ -72,8 +73,7 @@ async fn explorer_round_trip() {
                     ..
                 } => {
                     assert_eq!(workspace, "test");
-                    assert_eq!(generation, expected);
-                    break result.unwrap();
+                    break (generation, result.unwrap());
                 }
                 BridgeEvent::ConnectionChanged(ConnectionStatus::Disconnected { reason }) => {
                     panic!("{reason}")
@@ -81,6 +81,11 @@ async fn explorer_round_trip() {
                 _ => {}
             }
         }
+    };
+    let receive = |expected: u64| {
+        let (generation, result) = receive_until(deadline);
+        assert_eq!(generation, expected);
+        result
     };
     let request = |command: Command, expected: u64| {
         bridge.commands.send(command).unwrap();
@@ -221,17 +226,25 @@ async fn explorer_round_trip() {
             path: "source".into(),
             generation: 101,
         }).unwrap();
-        let reply = request(Command::ExplorerList {
+        let list_deadline = Instant::now() + Duration::from_secs(5);
+        bridge.commands.send(Command::ExplorerList {
             workspace: "test".into(),
             cwd,
             path: ".".into(),
             generation: 102,
-        }, 102);
-        assert!(matches!(reply, ExplorerReply::Listed(_)));
-        let ExplorerReply::Duplicated(copy) = receive(100) else {
-            panic!("expected duplicate")
-        };
-        assert_eq!(receive(101), ExplorerReply::Deleted);
+        }).unwrap();
+        let mut listed = false;
+        let mut copy = None;
+        let mut deleted = false;
+        for _ in 0..3 {
+            match receive_until(if listed { deadline } else { list_deadline }) {
+                (102, ExplorerReply::Listed(_)) if !listed => listed = true,
+                (100, ExplorerReply::Duplicated(path)) if copy.is_none() => copy = Some(path),
+                (101, ExplorerReply::Deleted) if copy.is_some() && !deleted => deleted = true,
+                other => panic!("unexpected explorer reply: {other:?}"),
+            }
+        }
+        let copy = copy.unwrap();
         assert!(!source.exists());
         let copy = tree.path().join(copy);
         assert_eq!(std::fs::read_dir(&copy).unwrap().count(), 2048);
