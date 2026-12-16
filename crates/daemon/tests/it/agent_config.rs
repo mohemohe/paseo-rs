@@ -1725,7 +1725,18 @@ async fn draft_options_replace_params_and_merge_owned_values() {
     fixture.shutdown().await;
 }
 
-fn assert_claude_launch_options(argv: &[String]) {
+async fn set_daemon_prompt(fixture: &mut Fixture, prompt: &str) {
+    fixture
+        .send(json!({
+            "type":"set_daemon_config_request","requestId":"prompt",
+            "config":{"appendSystemPrompt":prompt}
+        }))
+        .await;
+    let response = fixture.response("set_daemon_config_response", "prompt").await;
+    assert_eq!(response["config"]["appendSystemPrompt"], prompt);
+}
+
+fn assert_claude_launch_options(argv: &[String], prompt: &str) {
     assert_eq!(&argv[..2], ["--fake-wrapper", "--output-format"]);
     for flag in [
         "--allowedTools=Read,mcp__docs__search",
@@ -1748,7 +1759,7 @@ fn assert_claude_launch_options(argv: &[String]) {
     assert_eq!(denied, ["Bash", "Write"]);
     assert!(
         argv.windows(2)
-            .any(|pair| pair == ["--append-system-prompt", "Use the local docs."])
+            .any(|pair| pair == ["--append-system-prompt", prompt])
     );
     assert!(!argv.iter().any(|arg| arg.starts_with("--json-schema")));
     assert_eq!(
@@ -1800,6 +1811,7 @@ async fn claude_launch_options_survive_persistence_and_resume() {
         "settings": {"permissions":{"ask":["WebFetch"]}, "sandbox":{"network":{"allowedDomains":["example.org"]}}},
         "sandbox": {"enabled":true}
     });
+    set_daemon_prompt(&mut fixture, "  First daemon rule.\n").await;
     let cwd = fixture.cwd();
     let agent = fixture
         .create_agent(json!({
@@ -1815,7 +1827,11 @@ async fn claude_launch_options_survive_persistence_and_resume() {
     let dir = fixture.record_dir();
     wait_for_user_frames(&dir, 1).await;
     fixture.wait_for_status(id, "idle").await;
-    assert_claude_launch_options(&recorded_argv(&dir));
+    assert!(!agent.to_string().contains("First daemon rule."));
+    assert_claude_launch_options(
+        &recorded_argv(&dir),
+        "Use the local docs.\n\nFirst daemon rule.",
+    );
     let path = fixture
         .home
         .path()
@@ -1823,10 +1839,19 @@ async fn claude_launch_options_survive_persistence_and_resume() {
         .join(paseo_core::agent_storage::project_dir_name_from_cwd(&cwd))
         .join(format!("{id}.json"));
     let stored: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert!(!stored["config"].to_string().contains("First daemon rule."));
     assert_eq!(stored["config"]["systemPrompt"], "Use the local docs.");
     assert_eq!(stored["config"]["toolPolicy"], policy);
     assert_eq!(stored["config"]["providerOptions"], options);
 
+    set_daemon_prompt(&mut fixture, "Second daemon rule.").await;
+    // An edit on disk must not replace the applied prompt until reload.
+    paseo_core::config::set_persisted_config_value(
+        fixture.home.path(),
+        "daemon.appendSystemPrompt",
+        json!("Pending daemon rule."),
+    )
+    .unwrap();
     // Resetting effort forces a fresh process with the previous turn's session ID.
     fixture.send(json!({"type":"set_agent_thinking_request","requestId":"reset","agentId":id,"thinkingOptionId":null})).await;
     assert_accepted(
@@ -1847,7 +1872,7 @@ async fn claude_launch_options_survive_persistence_and_resume() {
             .then_some(argv)
     })
     .await;
-    assert_claude_launch_options(&resumed);
+    assert_claude_launch_options(&resumed, "Use the local docs.\n\nSecond daemon rule.");
     fixture.shutdown().await;
 }
 

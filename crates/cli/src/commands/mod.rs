@@ -39,7 +39,7 @@ pub fn root_command() -> Command {
             Arg::new("host")
                 .long("host")
                 .value_name("endpoint")
-                .help("Connect to host:port, tcp://, ws://, a Unix socket path (or unix://), or ssh://")
+                .help("Connect to host:port, tcp://host:port, tcp://host:port?ssl=true, ws://host, wss://host, a Unix socket path (or unix://), or ssh://")
                 .global(true)
                 .num_args(1)
                 .action(ArgAction::Set),

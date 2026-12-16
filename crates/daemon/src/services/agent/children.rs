@@ -38,6 +38,14 @@ fn update(payload: ProviderSubagentUpdatePayload) -> SessionOutboundMessage {
 }
 
 impl ChildStore {
+    pub(super) fn has_running(&self, parent: &str) -> bool {
+        self.parents.get(parent).is_some_and(|children| {
+            children
+                .values()
+                .any(|child| child.status == ProviderSubagentStatus::Running)
+        })
+    }
+
     pub(super) fn retire(
         &mut self,
         parent: &str,

@@ -131,13 +131,18 @@ impl WorkspaceService {
         &self,
         request: CreatePaseoWorktreeRequestPayload,
         change_request: Option<worktree::ChangeRequest>,
-    ) -> Result<(WorkspaceDescriptor, Option<String>), CreateError> {
+    ) -> Result<
+        (
+            WorkspaceDescriptor,
+            Option<String>,
+            tokio::sync::OwnedMutexGuard<()>,
+        ),
+        CreateError,
+    > {
         let inner = self.inner.clone();
-        let (mut descriptor, reason) = tokio::task::spawn_blocking(move || {
-            let provisioned = worktree::provision_worktree_workspace(
-                &inner.paseo_home,
-                &inner.projects,
-                &inner.workspaces,
+        let (mut descriptor, reason, publication) = tokio::task::spawn_blocking(move || {
+            let (provisioned, publication) = worktree::provision_worktree_workspace(
+                &inner,
                 &worktree::WorktreeRequest {
                     cwd: Some(request.cwd),
                     project_id: request.project_id,
@@ -153,6 +158,7 @@ impl WorkspaceService {
                     background: false,
                     parent_workspace_id: None,
                 },
+                None,
             )?;
             Ok::<_, CreateError>((
                 inner.describe_active(
@@ -161,12 +167,13 @@ impl WorkspaceService {
                     &super::WorkspaceActivity::default(),
                 ),
                 super::setup::skipped_reason(&provisioned.workspace),
+                publication,
             ))
         })
         .await
         .map_err(|error| CreateError::internal(error.to_string()))??;
-        runtime::warm_descriptor(&self.inner.git, &mut descriptor).await;
-        Ok((descriptor, reason))
+        runtime::apply_cached_git(&self.inner.git, &mut descriptor);
+        Ok((descriptor, reason, publication))
     }
 
     pub(crate) async fn handle_create_paseo_worktree(
@@ -187,7 +194,6 @@ impl WorkspaceService {
             None,
         )
         .await;
-        let _provisioning = self.inner.operation_lock.lock().await;
         let request_id = request.request_id.clone();
         let context = request.first_agent_context.clone().unwrap_or_else(|| {
             paseo_protocol::FirstAgentContext {
@@ -195,11 +201,13 @@ impl WorkspaceService {
                 attachments: request.attachments.clone(),
             }
         });
-        let (workspace, setup_skipped_reason, error, error_code) =
-            match self.create_paseo_worktree(request, pr).await {
-                Ok((workspace, reason)) => (Some(workspace), reason, None, None),
-                Err(error) => (None, None, Some(error.message), error.code),
-            };
+        let (workspace, setup_skipped_reason, error, error_code, publication) = match self
+            .create_paseo_worktree(request, pr)
+            .await
+        {
+            Ok((workspace, reason, guard)) => (Some(workspace), reason, None, None, Some(guard)),
+            Err(error) => (None, None, Some(error.message), error.code, None),
+        };
         ctx.send_session(SessionOutboundMessage::CreatePaseoWorktreeResponse {
             payload: Box::new(CreatePaseoWorktreeResponsePayload {
                 request_id,
@@ -213,7 +221,7 @@ impl WorkspaceService {
         .await;
         if let Some(descriptor) = workspace {
             broadcast_created(&self.inner, ctx, &descriptor).await;
-            drop(_provisioning);
+            drop(publication);
             self.update_publisher()
                 .schedule_naming(&descriptor.id, super::naming::Seed::context(&context), true)
                 .await;

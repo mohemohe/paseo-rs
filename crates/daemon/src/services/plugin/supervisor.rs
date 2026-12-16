@@ -118,7 +118,13 @@ struct Request {
     reply: oneshot::Sender<Reply>,
 }
 
+enum Cancellation {
+    Hook,
+    Worktree,
+}
+
 struct Pending {
+    cancellation: Option<Cancellation>,
     method: String,
     deadline: Instant,
     reply: oneshot::Sender<Reply>,
@@ -238,6 +244,10 @@ impl Process {
                     payload,
                 },
                 WorktreeCall::Create => PluginHostCommand::WorktreeCreate {
+                    request_id,
+                    payload,
+                },
+                WorktreeCall::Restore => PluginHostCommand::WorktreeRestore {
                     request_id,
                     payload,
                 },
@@ -517,6 +527,8 @@ impl Supervisor {
         // Dropping the set cancels outstanding work on a worker restart.
         let mut host_calls = tokio::task::JoinSet::new();
         let mut subscriptions = BTreeMap::<u64, Events>::new();
+        // Only a blocked worker needs escalation. The caller never waits for this ack.
+        let mut cancel_deadlines = BTreeMap::<u64, Instant>::new();
         let init_deadline = Instant::now() + INITIALIZE_TIMEOUT;
         let mut reason = None;
         loop {
@@ -527,6 +539,7 @@ impl Supervisor {
             let deadline = stopping
                 .or_else(|| (!initialized).then_some(init_deadline))
                 .or_else(|| first.map(|(_, at)| at));
+            let cancel_deadline = cancel_deadlines.values().min().copied();
             tokio::select! {
                 biased;
                 changed = self.stop.changed() => {
@@ -538,6 +551,10 @@ impl Supervisor {
                     stopping = *self.stop.borrow_and_update();
                 }
                 _ = self.shutting_down.changed(), if !initialized && stopping.is_none() => break,
+                _ = sleep_until(cancel_deadline.unwrap_or(init_deadline)), if cancel_deadline.is_some() && stopping.is_none() => {
+                    reason = Some("plugin lifecycle cancellation timed out".into());
+                    break;
+                }
                 _ = sleep_until(deadline.unwrap_or(init_deadline)), if deadline.is_some() => {
                     if stopping.is_some() {
                         reason = Some("plugin shutdown timed out".to_string());
@@ -546,6 +563,14 @@ impl Supervisor {
                         let message = format!("Plugin RPC timed out: {}.{}", self.bundle.plugin_id, call.method);
                         self.log.emit(PluginLogStream::Stderr, format!("[paseo] {message}"));
                         let _ = call.reply.send(Reply::Error(message));
+                        if let Some(kind) = call.cancellation {
+                            let _ = commands.send(match kind {
+                                Cancellation::Hook => PluginHostCommand::HookCancel { request_id: id },
+                                Cancellation::Worktree => PluginHostCommand::WorktreeCancel { request_id: id },
+                            });
+                            cancel_deadlines.insert(id, Instant::now() + Duration::from_millis(250));
+                            continue;
+                        }
                         reason = Some("RPC deadline exceeded".into());
                     } else {
                         reason = Some("plugin host initialization timed out".into());
@@ -608,6 +633,9 @@ impl Supervisor {
                                 }
                                 false
                             });
+                        }
+                        Some(PluginHostEvent::LifecycleCanceled { request_id }) => {
+                            cancel_deadlines.remove(&request_id);
                         }
                         Some(PluginHostEvent::LifecycleResult { request_id, reply }) => {
                             if let Some(call) = pending.remove(&request_id) {
@@ -692,7 +720,15 @@ impl Supervisor {
                         continue;
                     }
                     let Request { request_id, method, command, events, deadline, reply, .. } = call;
+                    let cancellation = match &*command {
+                        PluginHostCommand::Hook { .. } => Some(Cancellation::Hook),
+                        PluginHostCommand::WorktreeCreate { .. }
+                        | PluginHostCommand::WorktreeRemove { .. }
+                        | PluginHostCommand::WorktreeRestore { .. } => Some(Cancellation::Worktree),
+                        _ => None,
+                    };
                     pending.insert(request_id, Pending {
+                        cancellation,
                         method, deadline, reply,
                     });
                     if let Some(events) = events {

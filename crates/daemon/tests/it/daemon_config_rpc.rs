@@ -108,15 +108,74 @@ async fn empty_home_returns_upstream_defaults_without_writing() {
 }
 
 #[tokio::test]
-async fn first_save_only_applies_the_edited_path() {
+async fn idle_runtime_cleanup_defaults_on_and_reloads_without_restart() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    assert_eq!(get(&mut client).await["idleRuntimeCleanup"], true);
+    let config = set(&mut client, json!({"idleRuntimeCleanup":false})).await;
+    assert_eq!(config["idleRuntimeCleanup"], false);
+    reload(&mut client, &[], &[], &[]).await;
+    let path = "agents.idleRuntimeCleanup";
+    set_persisted_config_value(home.path(), path, json!(true)).unwrap();
+    set_persisted_config_value(home.path(), "agents.resumeOnStartup", json!(true)).unwrap();
+    set_persisted_config_value(home.path(), "agents.resumePrompt", json!("Continue now")).unwrap();
+    reload(
+        &mut client,
+        &[path, "agents.resumeOnStartup", "agents.resumePrompt"],
+        &[],
+        &[],
+    )
+    .await;
+    let view = get(&mut client).await;
+    assert_eq!(view["resumeOnStartup"], true);
+    assert_eq!(view["resumePrompt"], "Continue now");
+    assert_eq!(get(&mut client).await["idleRuntimeCleanup"], true);
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn terminal_agent_hooks_persist_explicit_values_across_reload() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    for enabled in [true, false] {
+        let config = set(&mut client, json!({"enableTerminalAgentHooks":enabled})).await;
+        assert_eq!(config["enableTerminalAgentHooks"], enabled);
+        let saved: Value =
+            serde_json::from_slice(&fs::read(home.path().join("config.json")).unwrap()).unwrap();
+        assert_eq!(saved["daemon"]["enableTerminalAgentHooks"], enabled);
+        // Both explicit values differ from the absent startup key.
+        reload(&mut client, &[], &["daemon.enableTerminalAgentHooks"], &[]).await;
+        assert_eq!(get(&mut client).await["enableTerminalAgentHooks"], enabled);
+    }
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn first_save_on_empty_home_applies_usage_without_restart() {
     let home = tempfile::tempdir().unwrap();
     let daemon = start(home.path()).await;
     let mut client = Client::connect(&daemon, None).await;
     assert!(!home.path().join("config.json").exists());
     let usage = "daemon.usage.enabled";
     set_persisted_config_value(home.path(), usage, json!(false)).unwrap();
+    // The seeded main matches the managed default at startup.
     reload(&mut client, &[usage], &[], &[]).await;
     reload(&mut client, &[], &[], &[]).await;
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn reload_compares_main_to_startup_config_even_when_launch_listen_matches_edit() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("config.json");
+    fs::write(&path, "{}").unwrap();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    fs::write(&path, r#"{"daemon":{"listen":"0"}}"#).unwrap();
+    reload(&mut client, &[], &["daemon.listen"], &[]).await;
+    reload(&mut client, &[], &["daemon.listen"], &[]).await;
     daemon.shutdown().await.unwrap();
 }
 
@@ -300,7 +359,6 @@ async fn unrelated_set_preserves_pending_reload_and_compacts_changed_paths() {
     set(&mut client, json!({"appendSystemPrompt":"new"})).await;
     let pending = &[
         "agents.metadataGeneration",
-        "daemon.appendSystemPrompt",
         "daemon.enableTerminalAgentHooks",
     ];
     reload(
@@ -316,6 +374,7 @@ async fn unrelated_set_preserves_pending_reload_and_compacts_changed_paths() {
         &mut client,
         &[
             "agents.skills.selection",
+            "daemon.appendSystemPrompt",
             "pluginsEnabled",
             "worktrees.root",
         ],
@@ -370,6 +429,115 @@ async fn ignored_unchanged_and_invalid_patches_preserve_bytes_and_emit_nothing()
     daemon.shutdown().await.unwrap();
 }
 
+fn free_address() -> std::net::SocketAddr {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn reload_reconciles_extra_listeners_without_interrupting_retained_connections() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("config.json");
+    let save =
+        |listen: &str| fs::write(&path, json!({"daemon":{"listen":listen}}).to_string()).unwrap();
+    save("0");
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    let extra = free_address();
+    save(&format!("0,{extra}"));
+    reload(&mut client, &["daemon.listen"], &[], &[]).await;
+    let (mut socket, _) = connect_async(format!("ws://{extra}/ws")).await.unwrap();
+    reload(&mut client, &[], &[], &[]).await;
+
+    let other = free_address();
+    save(&format!("0,{extra},{other},{extra}"));
+    reload(&mut client, &["daemon.listen"], &[], &[]).await;
+    assert_eq!(daemon.extra_local_addrs(), vec![extra, other]);
+    save(&format!("0,{other},{extra}"));
+    reload(&mut client, &[], &[], &[]).await;
+    reload(&mut client, &[], &[], &[]).await;
+    socket
+        .send(Message::text(
+            r#"{"type":"hello","clientId":"retained","clientType":"cli","protocolVersion":1}"#,
+        ))
+        .await
+        .unwrap();
+    let frame = timeout(Duration::from_secs(5), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(frame.to_text().unwrap().contains("server_info"));
+
+    save("0");
+    reload(&mut client, &["daemon.listen"], &[], &[]).await;
+    assert!(tokio::net::TcpStream::connect(extra).await.is_err());
+    timeout(Duration::from_secs(5), async {
+        while let Some(Ok(frame)) = socket.next().await {
+            if frame.is_close() {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    reload(&mut client, &[], &[], &[]).await;
+    save(&free_address().to_string());
+    reload(&mut client, &[], &["daemon.listen"], &[]).await;
+    let _fresh = Client::connect(&daemon, None).await;
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn reload_replies_before_closing_its_own_extra_listener() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("config.json");
+    fs::write(&path, "{}").unwrap();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    reload(&mut client, &[], &[], &[]).await;
+    let extra = free_address();
+    let listen = format!("127.0.0.1:6767,{extra}");
+    fs::write(&path, json!({"daemon":{"listen":listen}}).to_string()).unwrap();
+    reload(&mut client, &["daemon.listen"], &[], &[]).await;
+
+    let (mut socket, _) = connect_async(format!("ws://{extra}/ws")).await.unwrap();
+    socket
+        .send(Message::text(
+            r#"{"type":"hello","clientId":"remove-self","clientType":"cli","protocolVersion":1}"#,
+        ))
+        .await
+        .unwrap();
+    fs::write(&path, "{}").unwrap();
+    socket.send(Message::text(
+        r#"{"type":"session","message":{"type":"daemon.config.reload.request","requestId":"remove"}}"#,
+    )).await.unwrap();
+    timeout(Duration::from_secs(5), async {
+        let mut replied = false;
+        loop {
+            let frame = socket.next().await.unwrap().unwrap();
+            if frame.is_close() {
+                assert!(replied, "closed before reload response");
+                break;
+            }
+            let value: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            let message = &value["message"];
+            if message["payload"]["requestId"] == "remove" {
+                assert_eq!(message["type"], "daemon.config.reload.response");
+                assert_eq!(message["payload"]["appliedPaths"], json!(["daemon.listen"]));
+                assert_eq!(message["payload"]["restartRequiredPaths"], json!([]));
+                replied = true;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    reload(&mut client, &[], &[], &[]).await;
+    daemon.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn listen_restart_is_sticky_but_override_is_only_reported_on_change() {
     for listen_override in [false, true] {
@@ -417,17 +585,24 @@ async fn listen_restart_is_sticky_but_override_is_only_reported_on_change() {
             fs::write(&path, original.to_string()).unwrap();
             reload(&mut client, &[], &[], &[]).await;
         }
-        for listen in [
-            "0.0.0.0:6767",
-            "/tmp/paseo.sock",
-            "127.0.0.1:6767,localhost:6768",
-        ] {
+        for listen in ["0.0.0.0:6767", "/tmp/paseo.sock"] {
             fs::write(&path, json!({"daemon":{"listen":listen}}).to_string()).unwrap();
             if listen_override {
                 reload(&mut client, &[], &[], &["daemon.listen"]).await;
             } else {
                 reload(&mut client, &[], &["daemon.listen"], &[]).await;
             }
+        }
+        let extra = free_address();
+        let listen = format!("127.0.0.1:6767,{extra}");
+        fs::write(&path, json!({"daemon":{"listen":listen}}).to_string()).unwrap();
+        if listen_override {
+            reload(&mut client, &[], &[], &["daemon.listen"]).await;
+            assert!(daemon.extra_local_addrs().is_empty());
+        } else {
+            reload(&mut client, &["daemon.listen"], &["daemon.listen"], &[]).await;
+            assert_eq!(daemon.extra_local_addrs(), vec![extra]);
+            reload(&mut client, &[], &["daemon.listen"], &[]).await;
         }
         daemon.shutdown().await.unwrap();
     }

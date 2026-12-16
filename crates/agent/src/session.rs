@@ -636,6 +636,15 @@ impl ClaudeAgentSession {
         self.shared.session_id()
     }
 
+    /// A permission remains reserved through its response write. Also allow the
+    /// daemon to consume buffered events before it decides to retire this session.
+    pub fn can_stop_runtime(&self) -> bool {
+        matches!(self.process_state(), ClaudeProcessState::Ready { .. })
+            && self.events.is_empty()
+            && self.shared.user_turn_ids().is_empty()
+            && !lock_control(&self.shared.control).has_pending_work()
+    }
+
     pub fn stderr_tail(&self) -> String {
         self.shared.stderr_tail()
     }

@@ -174,11 +174,19 @@ impl DaemonServices {
         let mut workspace =
             WorkspaceService::new_with_listener(paseo_home.clone(), &registries, git, bound_host);
         workspace.configure_tunnels(integrations.tunnels);
+        let config_gate = Arc::new(tokio::sync::RwLock::new(()));
+        let daemon_config = daemon_config::DaemonConfigStore::new(
+            paseo_home.clone(),
+            config_gate.clone(),
+            events.clone(),
+            &launch,
+        );
         let agent = AgentService::new(
             paseo_home.clone(),
             &registries,
             workspace.update_publisher(),
             usage.clone(),
+            daemon_config.clone(),
         );
         workspace.agents = Some(agent.clone());
         let schedule = Arc::new(schedule::service::ScheduleService::new(
@@ -190,19 +198,13 @@ impl DaemonServices {
             )),
         ));
         agent.set_schedule_service(Arc::downgrade(&schedule));
-        let config_gate = Arc::new(tokio::sync::RwLock::new(()));
-        let daemon_config = daemon_config::DaemonConfigStore::new(
-            paseo_home.clone(),
-            config_gate.clone(),
-            events.clone(),
-            &launch,
-        );
         let browser = browser::BrowserToolsBroker::default();
         agent.set_browser_mcp(browser.clone(), daemon_config.clone());
         Self {
             connected_hosts: connected_hosts::ConnectedHostsService::new(
                 &paseo_home,
                 &launch.server_info,
+                launch.options.connected_hosts_tls_config.clone(),
             ),
             network: network_tunnel::Network::new(
                 integrations.network_interfaces,

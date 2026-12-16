@@ -5,16 +5,19 @@ use paseo_protocol::binary_frames::MAX_WEBSOCKET_MESSAGE_BYTES;
 use serde_json::{Value, json};
 use std::{sync::Mutex as StdMutex, time::Duration};
 use tokio::{
+    io::{AsyncRead, AsyncWrite},
     net::TcpStream,
     sync::{mpsc, oneshot, watch},
     time::{sleep, timeout},
 };
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async_with_config,
+    WebSocketStream, client_async_with_config,
     tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig},
 };
 
-type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
+type Socket = WebSocketStream<Box<dyn Stream>>;
 type Handler = mpsc::Sender<Result<Message, Error>>;
 
 fn authentication_failed() -> Error {
@@ -212,7 +215,36 @@ impl ConnectedHostsService {
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES))
             .max_frame_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES));
-        let (mut socket, _) = connect_async_with_config(request, Some(config), false)
+        let host = request.uri().host().ok_or_else(offline)?;
+        let port = request
+            .uri()
+            .port_u16()
+            .unwrap_or(if target.tls { 443 } else { 80 });
+        let tcp = TcpStream::connect(format!("{host}:{port}"))
+            .await
+            .map_err(|_| offline())?;
+        let stream: Box<dyn Stream> = if target.tls {
+            let tls_error = |e: std::io::Error| {
+                error(
+                    "host_offline",
+                    format!("TLS connection to {host}:{port} failed: {e}"),
+                )
+            };
+            let name = paseo_core::tls::server_name(host).map_err(tls_error)?;
+            let cfg = match &self.tls_config {
+                Some(cfg) => Arc::clone(cfg),
+                None => paseo_core::tls::client_config().map_err(tls_error)?,
+            };
+            Box::new(
+                tokio_rustls::TlsConnector::from(cfg)
+                    .connect(name, tcp)
+                    .await
+                    .map_err(tls_error)?,
+            )
+        } else {
+            Box::new(tcp)
+        };
+        let (mut socket, _) = client_async_with_config(request, stream, Some(config))
             .await
             .map_err(|_| offline())?;
         socket

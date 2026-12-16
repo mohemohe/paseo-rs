@@ -3,7 +3,7 @@ use super::*;
 use paseo_protocol::{ProviderSubagentState, ProviderSubagentStatus as Status};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-mod envelope;
+pub mod envelope;
 mod facts;
 use facts::{Facts, Notification};
 

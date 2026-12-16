@@ -29,6 +29,8 @@ use view::wire_config;
 #[derive(Clone)]
 pub(crate) struct DaemonConfigStore {
     pub(crate) policy: tokio::sync::watch::Receiver<RequestPolicy>,
+    pub(super) archive_after_merge: tokio::sync::watch::Receiver<bool>,
+    pub(super) idle_runtime_cleanup: tokio::sync::watch::Receiver<bool>,
     home: PathBuf,
     state: Arc<Mutex<Snapshots>>,
     config_gate: Arc<RwLock<()>>,
@@ -39,6 +41,8 @@ pub(crate) struct DaemonConfigStore {
 
 struct Snapshots {
     policy: tokio::sync::watch::Sender<RequestPolicy>,
+    archive_after_merge: tokio::sync::watch::Sender<bool>,
+    idle_runtime_cleanup: tokio::sync::watch::Sender<bool>,
     main_tcp: Option<(String, u16)>,
     request_policy_env: RequestPolicyEnv,
     plugins_enabled: bool,
@@ -67,9 +71,12 @@ impl Document {
 
     fn missing() -> Self {
         // Match the defaults seeded by the first config save on either side of a reload.
-        let defaults = default_persisted_config();
+        let mut defaults = default_persisted_config();
+        let raw = json!(defaults);
+        // Only a save actually persists the seeded listen address.
+        defaults.daemon.get_or_insert_default().listen = None;
         Self {
-            raw: json!(defaults),
+            raw,
             view: wire_config(&defaults),
             persisted: defaults,
         }
@@ -135,11 +142,19 @@ impl DaemonConfigStore {
             launch.main_tcp.as_ref().map(|(h, p)| (h.as_str(), *p)),
             &launch.options.request_policy_env,
         ));
+        let (merge, archive_after_merge) =
+            tokio::sync::watch::channel(initial.view["autoArchiveAfterMerge"] == true);
+        let (cleanup, idle_runtime_cleanup) =
+            tokio::sync::watch::channel(initial.view["idleRuntimeCleanup"] == true);
         Self {
             policy,
+            archive_after_merge,
+            idle_runtime_cleanup,
             home,
             state: Arc::new(Mutex::new(Snapshots {
                 policy: sender,
+                archive_after_merge: merge,
+                idle_runtime_cleanup: cleanup,
                 main_tcp: launch.main_tcp.clone(),
                 request_policy_env: launch.options.request_policy_env.clone(),
                 plugins_enabled: initial.persisted.plugins_enabled.unwrap_or(false),
@@ -154,6 +169,20 @@ impl DaemonConfigStore {
         }
     }
 
+    pub(super) async fn restart_prompt(&self) -> Option<String> {
+        let state = self.state.lock().await;
+        if state.view["resumeOnStartup"] != true {
+            return None;
+        }
+        state.view["resumePrompt"].as_str().map(str::to_owned)
+    }
+
+    pub(super) async fn append_system_prompt(&self) -> Option<String> {
+        self.state.lock().await.last["daemon"]["appendSystemPrompt"]
+            .as_str()
+            .map(str::to_owned)
+    }
+
     pub(super) async fn update_listen(
         &self,
         update: impl FnOnce(Option<&str>) -> Result<String, String> + Send + 'static,
@@ -164,16 +193,24 @@ impl DaemonConfigStore {
         tokio::task::spawn_blocking(move || {
             let _gate = gate;
             let document = read_persisted_config_document(&home).map_err(|e| e.to_string())?;
-            let next = update(document.as_ref().and_then(|(raw, _)| raw["daemon"]["listen"].as_str()))?;
-            let mut raw = document.map_or_else(|| json!(default_persisted_config()), |(raw, _)| raw);
+            let next = update(
+                document
+                    .as_ref()
+                    .and_then(|(raw, _)| raw["daemon"]["listen"].as_str()),
+            )?;
+            let mut raw =
+                document.map_or_else(|| json!(default_persisted_config()), |(raw, _)| raw);
             raw["daemon"]["listen"] = json!(next);
             let data = serde_json::to_string_pretty(&raw).map_err(|e| e.to_string())? + "\n";
             parse_persisted_config_str(&data).map_err(|e| e.to_string())?;
-            write_private_file_atomic(&home.join("config.json"), data).map_err(|e| e.to_string())?;
+            write_private_file_atomic(&home.join("config.json"), data)
+                .map_err(|e| e.to_string())?;
             state.last["daemon"]["listen"] = json!(next);
             // Live extras need no restart. Keep pending main-listener edits visible.
             let startup = resolve_managed_listen_address(&state.startup);
-            if paseo_core::get_main_listen_address(&startup) == paseo_core::get_main_listen_address(&next) {
+            if paseo_core::get_main_listen_address(&startup)
+                == paseo_core::get_main_listen_address(&next)
+            {
                 state.startup.daemon.get_or_insert_default().listen = Some(next);
             }
             Ok(())
@@ -206,7 +243,7 @@ impl DaemonConfigStore {
     }
 
     pub(crate) async fn get(&self, ctx: &SessionContext, id: String) {
-        self.handle(ctx, id, Operation::Get, None).await;
+        self.handle(ctx, id, Operation::Get, None, None).await;
     }
 
     pub(crate) async fn set(
@@ -216,7 +253,7 @@ impl DaemonConfigStore {
         config: Value,
         plugin: &PluginService,
     ) {
-        self.handle(ctx, id, Operation::Set(config), Some(plugin))
+        self.handle(ctx, id, Operation::Set(config), Some(plugin), None)
             .await;
     }
 
@@ -224,13 +261,25 @@ impl DaemonConfigStore {
         &self,
         ctx: &SessionContext,
         id: String,
-        listen_override: bool,
-        plugin: &PluginService,
+        services: &super::DaemonServices,
     ) {
         // Match password.set lock order so a slow hash cannot overwrite a reload.
         let _mutation = self.password.mutations.lock().await;
-        self.handle(ctx, id, Operation::Reload { listen_override }, Some(plugin))
-            .await;
+        let listen_override = services.launch_options().listen_override;
+        // Tailscale also takes the listener lock before the config gate.
+        let listeners = if listen_override {
+            None
+        } else {
+            Some(services.network.begin_reload().await)
+        };
+        self.handle(
+            ctx,
+            id,
+            Operation::Reload { listen_override },
+            Some(&services.plugin),
+            listeners,
+        )
+        .await;
     }
 
     async fn handle(
@@ -239,6 +288,7 @@ impl DaemonConfigStore {
         id: String,
         op: Operation,
         plugin: Option<&PluginService>,
+        listeners: Option<super::network_tunnel::ListenerReload<'_>>,
     ) {
         let kind = match op {
             Operation::Get => "get_daemon_config_request",
@@ -332,7 +382,22 @@ impl DaemonConfigStore {
         .map_err(|e| e.to_string())
         .and_then(|result| result);
         match result {
-            Ok((mut state, response, changed, toggle, _gate, password_update)) => {
+            Ok((mut state, mut response, changed, toggle, _gate, password_update)) => {
+                // Keep removed connections alive until the response has been queued.
+                let (removed, disconnect) =
+                    if let (Some(listeners), Response::DaemonConfigReloadResponse { payload }) =
+                        (listeners, &mut response)
+                    {
+                        listeners
+                            .apply(
+                                ctx.local_endpoint,
+                                state.last["daemon"]["listen"].as_str(),
+                                payload,
+                            )
+                            .await
+                    } else {
+                        (Vec::new(), false)
+                    };
                 // Retain mutation order through response and notification delivery.
                 if let Some(hash) = password_update {
                     self.password.install(hash, None);
@@ -346,6 +411,11 @@ impl DaemonConfigStore {
                     state.plugins_enabled = !state.plugins_enabled;
                 }
                 ctx.send_session(response).await;
+                if disconnect {
+                    // As in tailscale.set, drain the reply before ending the reader.
+                    ctx.outbound().send_close(1001, "Listener stopped").await;
+                }
+                drop(removed);
                 if changed || toggle {
                     self.broadcast(&state.view).await;
                 }
@@ -423,6 +493,20 @@ impl DaemonConfigStore {
 
 impl Snapshots {
     fn update_policy(&self, config: &PersistedConfig) {
+        let merge = config
+            .daemon
+            .as_ref()
+            .and_then(|d| d.auto_archive_after_merge)
+            .unwrap_or(false);
+        self.archive_after_merge
+            .send_if_modified(|current| std::mem::replace(current, merge) != merge);
+        let enabled = config
+            .agents
+            .as_ref()
+            .and_then(|agents| agents.idle_runtime_cleanup)
+            .unwrap_or(true);
+        self.idle_runtime_cleanup
+            .send_if_modified(|current| std::mem::replace(current, enabled) != enabled);
         self.policy.send_replace(RequestPolicy::resolve(
             config,
             self.main_tcp.as_ref().map(|(h, p)| (h.as_str(), *p)),
@@ -518,9 +602,10 @@ impl Snapshots {
             .find(|owner| belongs(&path, owner));
             restart.insert(owner.unwrap_or(&path).to_owned());
         }
+        // Compare persisted mains even when the launcher bound an ephemeral port.
         if !listen_override
-            && resolve_managed_listen_address(&doc.persisted)
-                != resolve_managed_listen_address(&self.startup)
+            && paseo_core::get_main_listen_address(&resolve_managed_listen_address(&doc.persisted))
+                != paseo_core::get_main_listen_address(&resolve_managed_listen_address(&self.startup))
         {
             restart.insert("daemon.listen".to_owned());
         }
@@ -540,9 +625,14 @@ impl Snapshots {
 
 fn live_owner(path: &str) -> Option<&str> {
     match path {
-        "daemon.hostnames"
+        "daemon.appendSystemPrompt"
+        | "daemon.autoArchiveAfterMerge"
+        | "daemon.hostnames"
         | "daemon.cors.allowedOrigins"
         | "daemon.usage.enabled"
+        | "agents.idleRuntimeCleanup"
+        | "agents.resumeOnStartup"
+        | "agents.resumePrompt"
         | "worktrees.root" => Some(path),
         _ if belongs(path, "agents.skills.selection") => Some("agents.skills.selection"),
         _ if live_provider_field(path) => Some("agents.providers"),

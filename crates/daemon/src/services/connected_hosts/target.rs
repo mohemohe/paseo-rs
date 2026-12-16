@@ -3,6 +3,7 @@ use tokio_tungstenite::tungstenite::http::Uri;
 
 pub(super) struct Target {
     pub url: String,
+    pub tls: bool,
     pub origin: String,
     pub password: Option<String>,
 }
@@ -35,7 +36,8 @@ fn decode(s: &str) -> String {
 
 pub(super) fn parse(connection: &str) -> Result<Target, Error> {
     let raw = connection.trim();
-    let explicit = raw.starts_with("ws://");
+    let wss = raw.starts_with("wss://");
+    let explicit = wss || raw.starts_with("ws://");
     let tcp = raw.starts_with("tcp://");
     let address = if explicit {
         raw.to_owned()
@@ -87,10 +89,7 @@ pub(super) fn parse(connection: &str) -> Result<Target, Error> {
         }
         raw_host.to_ascii_lowercase()
     };
-    let origin = match port {
-        Some(p) if p != 80 => format!("ws://{host}:{p}"),
-        _ => format!("ws://{host}"),
-    };
+    let mut tcp_ssl = None;
     let path = match uri.path() {
         "" | "/" => "/ws",
         _ if tcp => return Err(invalid()),
@@ -109,17 +108,23 @@ pub(super) fn parse(connection: &str) -> Result<Target, Error> {
             "password" => {
                 password.get_or_insert_with(|| decode(value));
             }
-            "ssl" if tcp && decode(value) == "true" => return Err(invalid()),
+            "ssl" if tcp && tcp_ssl.is_none() => tcp_ssl = Some(decode(value) == "true"),
             _ if tcp => (),
             _ => query.push(part),
         }
     }
+    let tls = wss || tcp_ssl == Some(true);
+    let (scheme, default_port) = if tls { ("wss", 443) } else { ("ws", 80) };
+    let origin = match port {
+        Some(p) if p != default_port => format!("{scheme}://{host}:{p}"),
+        _ => format!("{scheme}://{host}"),
+    };
     let mut url = format!("{origin}{path}");
     if !query.is_empty() {
         url.push('?');
         url.push_str(&query.join("&"));
     }
-    let origin = if explicit {
+    let origin = if explicit || tls {
         origin
     } else {
         // Only explicit TCP URLs canonicalize IPv6 before normalizeHostPort.
@@ -132,6 +137,7 @@ pub(super) fn parse(connection: &str) -> Result<Target, Error> {
     };
     Ok(Target {
         url,
+        tls,
         origin,
         password: password.filter(|s| !tcp || !s.is_empty()),
     })
@@ -160,6 +166,50 @@ mod tests {
     }
 
     #[test]
+    fn tls_targets() {
+        for (raw, url, origin, password) in [
+            ("wss://host", "wss://host/ws", "wss://host", None),
+            (
+                "wss://host:8443/custom?password=a%2Bb+c&x=1",
+                "wss://host:8443/custom?x=1",
+                "wss://host:8443",
+                Some("a+b c"),
+            ),
+            (
+                "tcp://host:443?ssl=true&password=test",
+                "wss://host/ws",
+                "wss://host",
+                Some("test"),
+            ),
+            (
+                "tcp://[::1]:80/?ssl=true",
+                "wss://[::1]:80/ws",
+                "wss://[::1]:80",
+                None,
+            ),
+        ] {
+            let target = parse(raw).unwrap();
+            assert!(target.tls);
+            assert_eq!(target.url, url);
+            assert_eq!(target.origin, origin);
+            assert!(parse(&target.origin).unwrap().tls);
+            assert_eq!(target.password.as_deref(), password);
+        }
+        for raw in [
+            "host:443",
+            "ws://host:443",
+            "tcp://host:443",
+            "tcp://host:443?ssl=false",
+            "tcp://host:443?ssl=True",
+            "tcp://host:443?ssl=false&ssl=true",
+        ] {
+            let target = parse(raw).unwrap();
+            assert!(!target.tls);
+            assert_eq!(target.url, "ws://host:443/ws");
+        }
+    }
+
+    #[test]
     fn targets() {
         for raw in [
             "1234",
@@ -180,13 +230,11 @@ mod tests {
         assert_eq!(t.password.as_deref(), Some("a+b c"));
         for raw in [
             "tcp://host:1234/path",
-            "tcp://host:1234/?ssl=true",
             "tcp://host",
             "host:1234?password=secret",
             "ws://u@host",
             "ws://host/#foo",
             "ssh://x",
-            "wss://host",
             "unix:///a",
             "pipe://foo",
             "https://example",

@@ -51,6 +51,16 @@ rusqlite = { version = "=0.43.0", features = ["bundled", "hooks", "backup", "blo
 tokio-tungstenite = { version = "0.30", features = ["url"] }
 objc2-foundation = "0.3"
 clap = { version = "4.5", features = ["derive", "env", "string"] }
+# TLS (client side), password hashing, raw DEFLATE and OS randomness. rustls uses the ring
+# provider so the build needs no cmake/nasm.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
+rustls-pki-types = { version = "1.16", features = ["std"] }
+rustls-native-certs = "0.8.5"
+rcgen = { version = "0.14.12", default-features = false, features = ["ring", "pem"] }
+bcrypt = "0.19.3"
+flate2 = "1.1.11"
+getrandom = "0.4.4"
 
 [patch.crates-io]
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "3884ddc3da28702fd2fb3eb5b737c866e07c69f8" }

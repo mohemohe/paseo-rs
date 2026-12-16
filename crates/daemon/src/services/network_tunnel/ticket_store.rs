@@ -1,6 +1,5 @@
 use paseo_protocol::{DaemonPermission, NetworkTunnelCreateTicketResponsePayload};
 use std::collections::HashMap;
-use uuid::Uuid;
 
 #[derive(Debug)]
 pub(crate) struct Identity {
@@ -26,7 +25,10 @@ impl TicketStore {
         request_id: String,
         identity: Identity,
         now: i64,
-    ) -> NetworkTunnelCreateTicketResponsePayload {
+    ) -> Result<NetworkTunnelCreateTicketResponsePayload, getrandom::Error> {
+        let mut bytes = [0; 32];
+        getrandom::fill(&mut bytes)?;
+
         self.entries.retain(|_, entry| entry.expires > now);
         if self.entries.len() >= 1024 {
             let oldest = self
@@ -38,7 +40,6 @@ impl TicketStore {
                 .clone();
             self.entries.remove(&oldest);
         }
-        let bytes = [Uuid::new_v4().into_bytes(), Uuid::new_v4().into_bytes()].concat();
         let ticket = super::super::upload::base64_encode(&bytes)
             .trim_end_matches('=')
             .replace('+', "-")
@@ -53,11 +54,11 @@ impl TicketStore {
                 order: self.sequence,
             },
         );
-        NetworkTunnelCreateTicketResponsePayload {
+        Ok(NetworkTunnelCreateTicketResponsePayload {
             request_id,
             ticket,
             expires_at_ms,
-        }
+        })
     }
     pub(crate) fn redeem(&mut self, ticket: &str, now: i64) -> Option<Identity> {
         self.entries
@@ -74,18 +75,47 @@ impl TicketStore {
 mod tests {
     use super::*;
     fn issue(store: &mut TicketStore, now: i64) -> String {
-        let response = store.issue(
-            "id".into(),
-            Identity {
-                principal_id: "owner".into(),
-                permissions: vec![DaemonPermission::WorkspaceWrite],
-                session_id: 7,
-            },
-            now,
-        );
+        let response = store
+            .issue(
+                "id".into(),
+                Identity {
+                    principal_id: "owner".into(),
+                    permissions: vec![DaemonPermission::WorkspaceWrite],
+                    session_id: 7,
+                },
+                now,
+            )
+            .unwrap();
         assert_eq!(response.expires_at_ms, now + 30_000);
         response.ticket
     }
+    #[test]
+    fn distinct_url_safe_tickets_encode_32_bytes() {
+        let mut store = TicketStore::default();
+        let first = issue(&mut store, 1);
+        let second = issue(&mut store, 1);
+        assert_ne!(first, second);
+        for ticket in [first, second] {
+            assert_eq!(ticket.len(), 43);
+            const ALPHABET: &[u8] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+            let mut decoded = Vec::new();
+            let mut buffer = 0u16;
+            let mut bits = 0;
+            for byte in ticket.bytes() {
+                let digit = ALPHABET.iter().position(|&ch| ch == byte).unwrap();
+                buffer = (buffer << 6) | digit as u16;
+                bits += 6;
+                if bits >= 8 {
+                    bits -= 8;
+                    decoded.push((buffer >> bits) as u8);
+                }
+            }
+            assert_eq!(decoded.len(), 32);
+            assert_eq!(buffer & 3, 0); // Two unused bits in the last digit.
+        }
+    }
+
     #[test]
     fn single_use_and_deadline() {
         let mut store = TicketStore::default();

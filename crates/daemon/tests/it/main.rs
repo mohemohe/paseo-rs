@@ -35,6 +35,7 @@ mod browser_tools_agent;
 mod checkout_actions;
 mod checkout_diff_subscription;
 mod checkout_watch;
+mod client_tls;
 mod client_transport;
 mod clients_frames;
 mod commit_message;

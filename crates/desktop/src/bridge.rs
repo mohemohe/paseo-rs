@@ -79,6 +79,8 @@ mod host_devices;
 mod host_remote_data;
 mod host_settings;
 mod schedule_host;
+#[cfg(test)]
+mod tls_endpoints;
 pub(crate) use host_settings::{RestartEvidence, restart_complete};
 use host_settings::{host_client, manager_client, remote_settings, restart_host, server_info_view, update_host};
 mod queue;
@@ -1624,20 +1626,57 @@ async fn download_explorer_file(
     destination: &Path,
     lang: &LangHandle,
 ) -> Result<ExplorerReply, String> {
+    download_with_config(
+        transport,
+        token,
+        size,
+        destination,
+        lang,
+        paseo_core::tls::client_config,
+    )
+    .await
+}
+
+fn download_address(authority: &str, tls: bool) -> (&str, String) {
+    if !authority.ends_with(']')
+        && let Some((host, _)) = authority.rsplit_once(':')
+    {
+        (host, authority.to_owned())
+    } else {
+        let port = if tls { 443 } else { 80 };
+        (authority, format!("{authority}:{port}"))
+    }
+}
+
+async fn download_with_config(
+    transport: paseo_client::DaemonTransport,
+    token: String,
+    size: Option<u64>,
+    destination: &Path,
+    lang: &LangHandle,
+    config: impl FnOnce() -> io::Result<Arc<rustls::ClientConfig>>,
+) -> Result<ExplorerReply, String> {
     use paseo_client::DaemonTransport;
     match transport {
-        DaemonTransport::Tcp { authority, .. } => {
-            let address = if authority.ends_with(']') || !authority.contains(':') {
-                format!("{authority}:80")
-            } else {
-                authority.clone()
-            };
+        DaemonTransport::Tcp { authority, tls, .. } => {
+            let (host, address) = download_address(&authority, tls);
             let connect = tokio::net::TcpStream::connect(address);
             let stream = time::timeout(DOWNLOAD_IDLE_TIMEOUT, connect)
                 .await
                 .map_err(|_| tr(lang.get(), "ファイルのダウンロードがタイムアウトしました"))?
                 .map_err(|e| e.to_string())?;
-            http_download(stream, &authority, &token, destination, size, lang).await
+            if tls {
+                let name = paseo_core::tls::server_name(host).map_err(|e| e.to_string())?;
+                let connector =
+                    tokio_rustls::TlsConnector::from(config().map_err(|e| e.to_string())?);
+                let stream = time::timeout(DOWNLOAD_IDLE_TIMEOUT, connector.connect(name, stream))
+                    .await
+                    .map_err(|_| tr(lang.get(), "ファイルのダウンロードがタイムアウトしました"))?
+                    .map_err(|e| format!("TLS handshake with {authority} failed: {e}"))?;
+                http_download(stream, &authority, &token, destination, size, lang).await
+            } else {
+                http_download(stream, &authority, &token, destination, size, lang).await
+            }
         }
         #[cfg(unix)]
         DaemonTransport::Unix { socket_path } => {

@@ -104,6 +104,8 @@ pub struct DaemonConfig {
 
 #[derive(Clone, Default)]
 pub struct DaemonLaunchOptions {
+    /// Override system trust for outbound connected-host TLS links.
+    pub connected_hosts_tls_config: Option<Arc<rustls::ClientConfig>>,
     /// Deployment override from the launcher. Ignored for managed launches.
     pub password_env: Option<String>,
     pub request_policy_env: paseo_core::config::RequestPolicyEnv,
@@ -2065,6 +2067,10 @@ async fn handle_text_message(
                 capabilities
                     .as_ref()
                     .and_then(|caps| caps.extra.get("workspace_setup_observation"))
+                    == Some(&Value::Bool(true)),
+                capabilities
+                    .as_ref()
+                    .and_then(|caps| caps.extra.get("workspace_setup_blocked"))
                     == Some(&Value::Bool(true)),
             );
             services.agent.bind_provider_events(&services.events);

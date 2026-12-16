@@ -29,6 +29,7 @@ pub mod login_shell;
 mod metrics;
 mod models;
 mod persisted_sessions;
+pub use persisted_sessions::envelope;
 mod process;
 mod prompt;
 mod rewind;

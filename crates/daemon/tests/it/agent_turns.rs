@@ -2030,7 +2030,11 @@ async fn direct_human_bypasses_peers_and_queued_human_flushes_them_in_order() {
     assert_eq!(frames.len(), 2);
     let text = frames[1]["message"]["content"][0]["text"].as_str().unwrap();
     assert!(text.starts_with("pending\n\n<paseo-message "), "{text}");
-    assert!(text.ends_with("\n\nhuman queued"), "{text}");
+    assert!(
+        text.contains("\n\nhuman queued\n\n<paseo-message kind=\"user-message\" message-id=\"")
+            && text.ends_with(" length=\"12\"/>"),
+        "{text}"
+    );
     shutdown_cleanly(handle).await;
 }
 

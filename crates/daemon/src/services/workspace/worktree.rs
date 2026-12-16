@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use crate::services::plugin;
 use paseo_core::get_pid_lock_info;
-use paseo_core::paths::{are_equivalent_paths, last_path_segment};
+use paseo_core::paths::{are_equivalent_paths, last_path_segment, normalize_path_for_identity};
 use paseo_core::registry::UntrustedWorkspaceSource;
 use paseo_core::registry::{
     ProjectAllocationInput, ProjectKind, ProjectRecord, ProjectRegistry, WorkspaceKind,
@@ -32,6 +32,7 @@ use paseo_core::workspace_provisioning::{
 };
 use paseo_protocol::{EntityMetadata, WorktreeAction};
 use serde_json::{Value, json};
+use tokio::sync::OwnedMutexGuard;
 
 use super::{GitRuntimeService, derive_project_key_for_checkout};
 use crate::router::iso8601_utc_now;
@@ -203,14 +204,193 @@ pub(crate) fn is_owned_checkout(path: &str, home: &Path, root: Option<&str>) -> 
         })
 }
 
-/// Create the worktree and register its workspace. A failure after the worktree exists removes
-/// it again, like upstream `rollbackCreatedPaseoWorktree` (paseo-worktree-service.ts:138).
-pub(crate) fn provision_worktree_workspace(
+// All provisioning runs on a blocking worker. The requested slug stays locked
+// even if a hook redirects the checkout or a manager returns a different path.
+struct CheckoutGuard<'a> {
+    locks: &'a super::KeyedLocks,
+    _target: OwnedMutexGuard<()>,
+    checkout: Option<(String, OwnedMutexGuard<()>)>,
+}
+
+impl CheckoutGuard<'_> {
+    fn follow(&mut self, path: &Path) {
+        let key = normalize_path_for_identity(&path.to_string_lossy());
+        if self.checkout.as_ref().is_some_and(|(held, _)| held == &key) {
+            return;
+        }
+        // Never wait for a second checkout while holding the first.
+        self.checkout = None;
+        let guard = self.locks.gate(key.clone()).blocking_lock_owned();
+        self.checkout = Some((key, guard));
+    }
+}
+
+struct PreparedWorktree<'a> {
+    _guard: CheckoutGuard<'a>,
+    project: SourceProject,
+    repo_root: String,
+    created: CreatedWorktree,
+}
+
+fn rollback_unclaimed(
+    workspaces: &WorkspaceRegistry,
+    root: &Path,
+    error: WorktreeError,
+    rollback: impl FnOnce() -> io::Result<()>,
+) -> WorktreeError {
+    match workspaces.reserve_checkout_removal(root) {
+        Ok(Some(_reservation)) => with_rollback(error, rollback()),
+        Ok(None) => error,
+        Err(failure) => with_rollback(error, Err(failure)),
+    }
+}
+
+fn rollback_created(
+    workspaces: &WorkspaceRegistry,
+    home: &Path,
+    repo: &str,
+    created: &CreatedWorktree,
+    error: WorktreeError,
+) -> WorktreeError {
+    rollback_unclaimed(workspaces, &created.worktree_root, error, || {
+        rollback_checkout(
+            home,
+            Path::new(repo),
+            &created.worktree_root,
+            created.worktree_manager_plugin_id.as_deref(),
+            Some(&created.branch_name),
+            created.untrusted_source.is_some(),
+        )
+    })
+}
+
+impl PreparedWorktree<'_> {
+    fn ensure_unclaimed(&self, workspaces: &WorkspaceRegistry) -> Result<(), WorktreeError> {
+        let root = self.created.worktree_root.to_string_lossy();
+        if workspaces
+            .list_active()
+            .map_err(map_create_error)?
+            .iter()
+            .any(|record| super::backing::checkout_identity(record) == root)
+        {
+            return Err(WorktreeError::unknown(format!(
+                "Worktree already registered: {root}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn register(
+        &self,
+        home: &Path,
+        projects: &ProjectRegistry,
+        workspaces: &WorkspaceRegistry,
+        request: &WorktreeRequest,
+    ) -> Result<ProvisionedWorktree, WorktreeError> {
+        if workspaces
+            .get(&request.workspace_id)
+            .map_err(map_create_error)?
+            .is_some()
+        {
+            return Err(WorktreeError::unknown("workspace_id_conflict"));
+        }
+        let project = self.project.register(projects)?;
+        let workspace = register_worktree_workspace(
+            &project,
+            workspaces,
+            request,
+            &self.repo_root,
+            &self.created,
+        )?;
+        Ok(ProvisionedWorktree {
+            workspace,
+            project,
+            paseo_home: home.to_owned(),
+            repo_cwd: PathBuf::from(&self.repo_root),
+            worktree_root: self.created.worktree_root.clone(),
+        })
+    }
+}
+
+/// Keep the bootstrap gate only from revalidation through the caller's publication.
+/// A failed commit must release it before invoking a manager's rollback callback.
+pub(super) fn provision_worktree_workspace(
+    inner: &super::WorkspaceServiceInner,
+    request: &WorktreeRequest,
+    receipt: Option<(&str, &super::CreationRecord)>,
+) -> Result<(ProvisionedWorktree, OwnedMutexGuard<()>), WorktreeError> {
+    let staged = prepare_worktree_workspace(
+        &inner.paseo_home,
+        &inner.projects,
+        &inner.workspaces,
+        &inner.archives.checkouts,
+        request,
+    )?;
+    tokio::runtime::Handle::current().block_on(inner.git.warm(
+        &staged.created.workspace_cwd.to_string_lossy(),
+        super::runtime::GIT_WARM_BUDGET,
+    ));
+    let publication = inner.operation_lock.clone().blocking_lock_owned();
+    // A directory workspace may have adopted the checkout during the after hook.
+    // Check under the publication gate, outside the rollback path.
+    staged.ensure_unclaimed(&inner.workspaces)?;
+    let registered = (|| {
+        if let Some((identity, expected)) = receipt {
+            if inner
+                .creations
+                .read(identity)
+                .map_err(map_create_error)?
+                .as_ref()
+                != Some(expected)
+            {
+                return Err(WorktreeError::unknown(
+                    "Workspace creation receipt changed during provisioning",
+                ));
+            }
+            inner
+                .creations
+                .claim(identity, "workspace", &request.workspace_id, false)
+                .map_err(WorktreeError::unknown)?;
+        }
+        staged.register(
+            &inner.paseo_home,
+            &inner.projects,
+            &inner.workspaces,
+            request,
+        )
+    })();
+    match registered {
+        Ok(worktree) => Ok((worktree, publication)),
+        Err(error) => {
+            drop(publication);
+            Err(rollback_created(
+                &inner.workspaces,
+                &inner.paseo_home,
+                &staged.repo_root,
+                &staged.created,
+                error,
+            ))
+        }
+    }
+}
+
+impl super::WorkspaceUpdatePublisher {
+    pub(in crate::services) fn provision_agent_worktree(
+        &self,
+        request: &WorktreeRequest,
+    ) -> Result<ProvisionedWorktree, WorktreeError> {
+        // Standalone agents publish later, once their launch succeeds.
+        provision_worktree_workspace(&self.inner, request, None).map(|(worktree, _)| worktree)
+    }
+}
+
+fn prepare_worktree_workspace<'a>(
     paseo_home: &Path,
     projects: &ProjectRegistry,
     workspaces: &WorkspaceRegistry,
+    locks: &'a super::KeyedLocks,
     request: &WorktreeRequest,
-) -> Result<ProvisionedWorktree, WorktreeError> {
+) -> Result<PreparedWorktree<'a>, WorktreeError> {
     let source_cwd = resolve_source_cwd(
         projects,
         request.cwd.as_deref(),
@@ -225,9 +405,33 @@ pub(crate) fn provision_worktree_workspace(
     // 169-179); the source cwd only selects the mapped subdirectory and the seeded config.
     let repo_cwd = PathBuf::from(&repo_root);
     let (slug, source) = resolve_creation_intent(&repo_cwd, request)?;
+    // Pick the destination before waiting. Two overlapping requests for the
+    // same path must not turn into a second, suffixed checkout after the wait.
+    let default_path = provisioning::resolve_default_worktree_path(
+        &git,
+        &repo_cwd,
+        paseo_home,
+        worktrees_root.as_deref(),
+        &slug,
+    )
+    .map_err(map_create_error)?;
+    let target = format!("create:{}/{}", git.worktree_project_hash(&repo_cwd), slug);
+    let mut guard = CheckoutGuard {
+        locks,
+        _target: locks.gate(target).blocking_lock_owned(),
+        checkout: None,
+    };
+    guard.follow(&default_path);
+    if default_path.exists() {
+        return Err(WorktreeError::unknown(format!(
+            "Worktree already exists: {}",
+            default_path.display()
+        )));
+    }
     let plugins = plugin::worktree_plugins(paseo_home);
     let (created, auto_name) = if let Some(plugins) = &plugins {
         PluginCreation {
+            workspaces,
             git: &git,
             plugins,
             repo: &repo_cwd,
@@ -235,7 +439,7 @@ pub(crate) fn provision_worktree_workspace(
             source_cwd: &source_cwd,
             source_checkout: &checkout.root_path,
         }
-        .stage(worktrees_root.as_deref(), &slug, source)?
+        .stage(&mut guard, &default_path, &slug, source)?
     } else {
         let auto_name = !matches!(
             source,
@@ -260,7 +464,8 @@ pub(crate) fn provision_worktree_workspace(
         )
     };
 
-    let registered = (|| {
+    guard.follow(&created.worktree_root);
+    let post_create = (|| {
         if let Some(plugins) = &plugins {
             plugins
                 .run_worktree_create_after(json!({
@@ -285,39 +490,27 @@ pub(crate) fn provision_worktree_workspace(
             provisioning::seed_paseo_config_file(&source_cwd, &created.workspace_cwd)
                 .map_err(map_create_error)?;
         }
-        register_worktree_workspace(
+        prepare_source_project(
             paseo_home,
             projects,
             workspaces,
-            request,
-            &source_cwd,
+            request.project_id.as_deref(),
+            &source_cwd.to_string_lossy(),
             &repo_root,
-            &created,
         )
     })();
-    match registered {
-        Ok((workspace, project)) => Ok(ProvisionedWorktree {
-            workspace,
-            project,
-            paseo_home: paseo_home.to_owned(),
-            repo_cwd,
-            worktree_root: created.worktree_root,
-        }),
-        Err(error) => Err(with_rollback(
-            error,
-            rollback_checkout(
-                paseo_home,
-                &repo_cwd,
-                &created.worktree_root,
-                created.worktree_manager_plugin_id.as_deref(),
-                Some(&created.branch_name),
-                created.untrusted_source.is_some(),
-            ),
-        )),
-    }
+    let project = post_create
+        .map_err(|error| rollback_created(workspaces, paseo_home, &repo_root, &created, error))?;
+    Ok(PreparedWorktree {
+        _guard: guard,
+        project,
+        repo_root,
+        created,
+    })
 }
 
 struct PluginCreation<'a> {
+    workspaces: &'a WorkspaceRegistry,
     git: &'a GitClient<SystemProcessRunner>,
     plugins: &'a plugin::WorktreePlugins,
     repo: &'a Path,
@@ -329,7 +522,8 @@ struct PluginCreation<'a> {
 impl PluginCreation<'_> {
     fn stage(
         &self,
-        worktrees_root: Option<&str>,
+        guard: &mut CheckoutGuard<'_>,
+        default_path: &Path,
         slug: &str,
         source: WorktreeSource,
     ) -> Result<(CreatedWorktree, bool), WorktreeError> {
@@ -346,14 +540,6 @@ impl PluginCreation<'_> {
             *base_ref = provisioning::resolve_plugin_base_ref(self.git, self.repo, base_ref)
                 .map_err(map_create_error)?;
         }
-        let default_path = provisioning::resolve_default_worktree_path(
-            self.git,
-            self.repo,
-            self.home,
-            worktrees_root,
-            slug,
-        )
-        .map_err(map_create_error)?;
         let mut request = describe_intent(&intent);
         request["repoRoot"] = json!(self.repo);
         request["sourceCheckout"] = json!(self.source_checkout);
@@ -374,6 +560,7 @@ impl PluginCreation<'_> {
         };
         let untrusted = untrusted_source.is_some();
         let mut path = PathBuf::from(request["path"].as_str().unwrap_or_default());
+        guard.follow(&path);
         let mut manager = None;
         if self.plugins.has_worktree_managers() {
             let snapshot = provisioning::snapshot_worktree_manager(self.git, self.repo, &source)
@@ -393,6 +580,7 @@ impl PluginCreation<'_> {
                     .map_err(|err| {
                         WorktreeError::unknown(format!("Plugin {id} worktree.create failed: {err}"))
                     })?;
+                guard.follow(&path);
                 manager = Some((id, snapshot));
             }
         }
@@ -417,8 +605,7 @@ impl PluginCreation<'_> {
                     && snapshot.can_rollback(self.git, self.repo, &path)
                 {
                     let branch = current_branch(&path).ok().flatten();
-                    return Err(with_rollback(
-                        error,
+                    return Err(rollback_unclaimed(self.workspaces, &path, error, || {
                         rollback_checkout(
                             self.home,
                             self.repo,
@@ -426,8 +613,8 @@ impl PluginCreation<'_> {
                             Some(&id),
                             branch.as_deref(),
                             untrusted,
-                        ),
-                    ));
+                        )
+                    }));
                 }
                 Err(error)
             }
@@ -540,7 +727,7 @@ fn with_rollback(mut error: WorktreeError, result: io::Result<()>) -> WorktreeEr
     error
 }
 
-fn rollback_checkout(
+pub(super) fn rollback_checkout(
     home: &Path,
     repo: &Path,
     root: &Path,
@@ -873,22 +1060,12 @@ fn map_create_error(error: io::Error) -> WorktreeError {
 /// Upstream `createWorkspaceForWorktree` (workspace-provisioning-service.ts:324) with the
 /// `created_worktree` placement (workspace-registry-model.ts:83).
 fn register_worktree_workspace(
-    paseo_home: &Path,
-    projects: &ProjectRegistry,
+    project: &ProjectRecord,
     workspaces: &WorkspaceRegistry,
     request: &WorktreeRequest,
-    source_cwd: &Path,
     repo_root: &str,
-    created: &paseo_core::workspace_provisioning::CreatedWorktree,
-) -> Result<(WorkspaceRecord, ProjectRecord), WorktreeError> {
-    let project = resolve_source_project(
-        paseo_home,
-        projects,
-        workspaces,
-        request.project_id.as_deref(),
-        &source_cwd.to_string_lossy(),
-        repo_root,
-    )?;
+    created: &CreatedWorktree,
+) -> Result<WorkspaceRecord, WorktreeError> {
     let now = iso8601_utc_now();
     let cwd = created.workspace_cwd.to_string_lossy().into_owned();
     let branch = Some(created.branch_name.clone()).filter(|branch| !branch.is_empty());
@@ -926,7 +1103,7 @@ fn register_worktree_workspace(
     workspaces.upsert(record.clone()).map_err(|error| {
         WorktreeError::unknown(format!("failed to update workspace registry: {error}"))
     })?;
-    Ok((record, project))
+    Ok(record)
 }
 
 /// Upstream `resolveSourceProjectForWorktree` (workspace-provisioning-service.ts:369).
@@ -938,103 +1115,124 @@ pub(super) fn resolve_source_project(
     source_cwd: &str,
     repo_root: &str,
 ) -> Result<ProjectRecord, WorktreeError> {
-    let registry_error = |error: io::Error| {
-        WorktreeError::unknown(format!("failed to update project registry: {error}"))
-    };
-    if let Some(project_id) = project_id {
-        let project = projects
-            .get(project_id)
-            .map_err(registry_error)?
-            .ok_or_else(|| {
-                WorktreeError::new(
-                    format!("Unknown project: {project_id}"),
-                    PROJECT_NOT_FOUND_CODE,
-                )
-            })?;
-        if project.archived_at.as_option().is_some() {
-            return Err(WorktreeError::new(
-                format!("Archived project: {project_id}"),
-                PROJECT_NOT_FOUND_CODE,
-            ));
-        }
-        return refresh_project(paseo_home, projects, project);
-    }
-
-    let active = workspaces.list_active().map_err(|error| {
-        WorktreeError::unknown(format!("failed to read workspace registry: {error}"))
-    })?;
-    let source_workspace = active
-        .iter()
-        .find(|workspace| are_equivalent_paths(&workspace.cwd, source_cwd))
-        .or_else(|| {
-            active
-                .iter()
-                .find(|workspace| are_equivalent_paths(&workspace.cwd, repo_root))
-        });
-    if let Some(workspace) = source_workspace
-        && let Some(project) = projects
-            .get(&workspace.project_id)
-            .map_err(registry_error)?
-    {
-        return refresh_project(paseo_home, projects, project);
-    }
-
-    get_or_create_active_project(
-        projects,
-        ProjectAllocationInput {
-            root_path: repo_root.to_owned(),
-            kind: ProjectKind::Git,
-            display_name: last_path_segment(repo_root),
-            project_key: project_key_for_root(paseo_home, repo_root),
-            timestamp: iso8601_utc_now(),
-        },
-    )
-    .map_err(registry_error)
+    prepare_source_project(
+        paseo_home, projects, workspaces, project_id, source_cwd, repo_root,
+    )?
+    .register(projects)
 }
 
-/// Upstream `refreshProjectKind` (workspace-provisioning-service.ts:638).
-fn refresh_project(
-    paseo_home: &Path,
+// Probe Git before entering the registration critical section. Re-read the
+// selected project there so a concurrent rename survives and removal wins.
+struct SourceProject {
+    id: Option<String>,
+    root: String,
+    kind: ProjectKind,
+    key: Option<String>,
+}
+
+fn prepare_source_project(
+    home: &Path,
     projects: &ProjectRegistry,
-    project: ProjectRecord,
-) -> Result<ProjectRecord, WorktreeError> {
-    let git = GitClient {
-        runner: SystemProcessRunner,
-    };
-    let is_git = git.checkout(Path::new(&project.root_path)).is_ok();
-    let kind = if is_git {
-        ProjectKind::Git
+    workspaces: &WorkspaceRegistry,
+    project_id: Option<&str>,
+    source_cwd: &str,
+    repo_root: &str,
+) -> Result<SourceProject, WorktreeError> {
+    let existing = if let Some(id) = project_id {
+        Some(active_project(projects, id)?)
     } else {
-        ProjectKind::NonGit
+        let active = workspaces.list_active().map_err(map_create_error)?;
+        let source = active
+            .iter()
+            .find(|workspace| are_equivalent_paths(&workspace.cwd, source_cwd))
+            .or_else(|| {
+                active
+                    .iter()
+                    .find(|workspace| are_equivalent_paths(&workspace.cwd, repo_root))
+            });
+        match source {
+            Some(workspace) => projects
+                .get(&workspace.project_id)
+                .map_err(map_create_error)?,
+            None => None,
+        }
     };
-    let project_key = project_key_for_root(paseo_home, &project.root_path);
-    if project.kind == kind && project.project_key == project_key {
-        return Ok(project);
-    }
-    let now = iso8601_utc_now();
-    projects
-        .update_with(&project.project_id, |record| {
-            record.kind = kind;
-            record.project_key = project_key.clone();
-            record.updated_at = now.clone();
-        })
-        .map_err(|error| {
-            WorktreeError::unknown(format!("failed to update project registry: {error}"))
-        })?
-        .ok_or_else(|| WorktreeError::new("Project not found", PROJECT_NOT_FOUND_CODE))
-}
-
-fn project_key_for_root(paseo_home: &Path, root: &str) -> Option<String> {
+    let (id, root) = match existing {
+        Some(project) => (Some(project.project_id), project.root_path),
+        None => (None, repo_root.to_owned()),
+    };
     let git = GitClient {
         runner: SystemProcessRunner,
     };
-    let checkout = git.checkout(Path::new(root)).ok();
-    let server_id = get_pid_lock_info(paseo_home)
+    let checkout = git.checkout(Path::new(&root)).ok();
+    let server_id = get_pid_lock_info(home)
         .ok()
         .flatten()
         .and_then(|info| info.server_id)
         .flatten();
-    derive_project_key_for_checkout(root, checkout.as_ref(), server_id.as_deref())
+    let key = derive_project_key_for_checkout(&root, checkout.as_ref(), server_id.as_deref());
+    let kind = if id.is_none() || checkout.is_some() {
+        ProjectKind::Git
+    } else {
+        ProjectKind::NonGit
+    };
+    Ok(SourceProject {
+        id,
+        root,
+        kind,
+        key,
+    })
+}
+
+fn active_project(projects: &ProjectRegistry, id: &str) -> Result<ProjectRecord, WorktreeError> {
+    let project = projects.get(id).map_err(map_create_error)?.ok_or_else(|| {
+        WorktreeError::new(format!("Unknown project: {id}"), PROJECT_NOT_FOUND_CODE)
+    })?;
+    if project.archived_at.as_option().is_some() {
+        return Err(WorktreeError::new(
+            format!("Archived project: {id}"),
+            PROJECT_NOT_FOUND_CODE,
+        ));
+    }
+    Ok(project)
+}
+
+impl SourceProject {
+    fn register(&self, projects: &ProjectRegistry) -> Result<ProjectRecord, WorktreeError> {
+        let registry_error = |error: io::Error| {
+            WorktreeError::unknown(format!("failed to update project registry: {error}"))
+        };
+        let Some(id) = &self.id else {
+            return get_or_create_active_project(
+                projects,
+                ProjectAllocationInput {
+                    root_path: self.root.clone(),
+                    kind: self.kind,
+                    display_name: last_path_segment(&self.root),
+                    project_key: self.key.clone(),
+                    timestamp: iso8601_utc_now(),
+                },
+            )
+            .map_err(registry_error);
+        };
+        let project = active_project(projects, id)?;
+        if project.root_path != self.root {
+            return Err(WorktreeError::unknown(
+                "Project root changed during provisioning",
+            ));
+        }
+        if project.kind == self.kind && project.project_key == self.key {
+            return Ok(project);
+        }
+        projects
+            .update_with(id, |record| {
+                record.kind = self.kind;
+                record.project_key.clone_from(&self.key);
+                record.updated_at = iso8601_utc_now();
+            })
+            .map_err(registry_error)?
+            .ok_or_else(|| WorktreeError::new("Project not found", PROJECT_NOT_FOUND_CODE))
+    }
 }
 
 /// Every git command here is bounded, so a hung checkout (a stalled
@@ -1326,7 +1524,26 @@ mod tests {
         registries: &crate::services::SharedRegistries,
         request: &WorktreeRequest,
     ) -> Result<ProvisionedWorktree, WorktreeError> {
-        provision_worktree_workspace(home, &registries.projects, &registries.workspaces, request)
+        let locks = super::super::KeyedLocks::default();
+        let staged = prepare_worktree_workspace(
+            home,
+            &registries.projects,
+            &registries.workspaces,
+            &locks,
+            request,
+        )?;
+        staged.ensure_unclaimed(&registries.workspaces)?;
+        staged
+            .register(home, &registries.projects, &registries.workspaces, request)
+            .map_err(|error| {
+                rollback_created(
+                    &registries.workspaces,
+                    home,
+                    &staged.repo_root,
+                    &staged.created,
+                    error,
+                )
+            })
     }
 
     fn registered_worktree_count(repo: &Path) -> usize {

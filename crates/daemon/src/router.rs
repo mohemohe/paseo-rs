@@ -2567,12 +2567,7 @@ fn request_handler(
             tokio::spawn(async move {
                 services
                     .daemon_config
-                    .reload(
-                        &ctx,
-                        payload.request_id,
-                        services.launch_options().listen_override,
-                        &services.plugin,
-                    )
+                    .reload(&ctx, payload.request_id, &services)
                     .await;
             })
             .await
