@@ -20,6 +20,7 @@ pub(super) fn shortcuts_page(state: &State, t: &Theme) -> El {
             t.surface3,
             t.foreground,
             |s, _| {
+                s.shortcut_pending = None;
                 s.shortcut_capture = None;
                 s.prefs.reset_shortcut(None);
             },
@@ -72,6 +73,7 @@ fn shortcut_row(state: &State, binding: &Binding, t: &Theme) -> El {
             t.surface3,
             t.foreground,
             move |s, tx| {
+                s.shortcut_pending = None;
                 s.shortcut_capture = None;
                 handler(s, id);
                 if s.shortcut_capture.is_some() {
@@ -99,6 +101,7 @@ fn shortcut_row(state: &State, binding: &Binding, t: &Theme) -> El {
                 move |s, _| {
                     if let Some(combo) = &combo {
                         s.prefs.set_shortcut(id, Some(combo.clone()));
+                        s.shortcut_pending = None;
                         s.shortcut_capture = None;
                     }
                 },
@@ -127,10 +130,7 @@ fn shortcut_row(state: &State, binding: &Binding, t: &Theme) -> El {
             } else {
                 "変更"
             },
-            |s, id| {
-                s.shortcut_pending = None;
-                s.shortcut_capture = Some(bindings::Capture::new(id))
-            },
+            |s, id| s.shortcut_capture = Some(bindings::Capture::new(id)),
         ));
         if keys.is_some() {
             controls.push_child(button("clear", "クリア", |s, id| {
@@ -274,5 +274,33 @@ mod tests {
         rt.click(&clear);
         rt.click("shortcut-reset-all");
         assert!(rt.state.prefs.shortcut_overrides().is_none());
+    }
+
+    #[test]
+    fn clearing_or_resetting_discards_a_pending_sequence() {
+        let id = bindings::COMMAND_CENTER;
+        for button in [
+            format!("shortcut-clear-{id}"),
+            format!("shortcut-reset-{id}"),
+            "shortcut-reset-all".into(),
+        ] {
+            let mut state = State::default();
+            crate::scenes::settings_scene(&mut state);
+            state.settings_section = SettingsSection::Shortcuts;
+            state.prefs.set_shortcut(id, Some("Mod+K J".into()));
+            let mut rt = Runtime::new(state, crate::view, (1280., 800.), Env::new(true, 1.));
+            rt.on_key = crate::spec().on_key;
+            rt.frame(0.);
+            let mut first = KeyEvent::from(Key::Command('k'));
+            first.mods.cmd = true;
+            rt.key(first);
+            rt.frame(0.);
+            assert!(rt.state.shortcut_pending.is_some());
+            rt.click(&button);
+            assert!(rt.state.shortcut_pending.is_none(), "{button}");
+            rt.key(Key::Text("j".into()).into());
+            rt.frame(0.);
+            assert!(rt.state.command_center.is_none());
+        }
     }
 }

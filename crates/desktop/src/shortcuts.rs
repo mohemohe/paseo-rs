@@ -254,11 +254,60 @@ const INPUT: &str = "エージェント入力";
 
 pub(crate) const SECTIONS: [&str; 5] = [GENERAL, WORKSPACES, TABS, LAYOUT, INPUT];
 
+#[derive(Clone)]
+struct Stroke {
+    chord: Chord,
+    alternatives: Vec<Chord>,
+}
+
+impl Stroke {
+    fn single(chord: Chord) -> Self {
+        Self {
+            chord,
+            alternatives: Vec::new(),
+        }
+    }
+
+    fn parse(part: &str) -> Option<Self> {
+        if let Some(prefix) = part.strip_suffix("Digit") {
+            let mut stroke = Self::single(Chord::parse(&format!("{prefix}1")).ok()?);
+            for digit in 2..=INDEX_KEYS {
+                stroke
+                    .alternatives
+                    .push(Chord::parse(&format!("{prefix}{digit}")).ok()?);
+            }
+            Some(stroke)
+        } else {
+            Chord::parse(part).ok().map(Self::single)
+        }
+    }
+
+    fn chords(&self) -> impl Iterator<Item = &Chord> {
+        std::iter::once(&self.chord).chain(&self.alternatives)
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        self.chords().any(|a| {
+            other
+                .chords()
+                .any(|b| a.same_keys(b, rune::KeyPlatform::current()))
+        })
+    }
+
+    fn label(&self) -> String {
+        let mut label = self.chord.label();
+        if !self.alternatives.is_empty() {
+            label.push_str(&format!("–{INDEX_KEYS}"));
+        }
+        label
+    }
+}
+
 pub(crate) struct Binding {
     pub id: &'static str,
     pub section: &'static str,
     pub label: &'static str,
-    default: Chord,
+    default: Stroke,
     action: Action,
 }
 
@@ -267,7 +316,9 @@ impl Binding {
         matches!(self.action, Workspace(_) | Tab(_))
     }
 
-    fn parse(&self, spec: &str) -> Option<Vec<Chord>> {
+    fn parse(&self, spec: &str) -> Option<Vec<Stroke>> {
+        // Each numbered action owns its final digit. Earlier wildcards match
+        // independently, so the prefix never chooses the destination.
         let indexed;
         let spec = if let Workspace(i) | Tab(i) = self.action {
             let prefix = spec.strip_suffix("Digit")?;
@@ -276,13 +327,11 @@ impl Binding {
         } else {
             spec
         };
-        spec.split(' ')
-            .map(|part| Chord::parse(part).ok())
-            .collect()
+        spec.split(' ').map(Stroke::parse).collect()
     }
 
     // Borrow the shipped stroke on the common path (including invalid overrides).
-    fn effective(&self, prefs: &PreferenceStore) -> Option<Cow<'_, [Chord]>> {
+    fn effective(&self, prefs: &PreferenceStore) -> Option<Cow<'_, [Stroke]>> {
         if let Some(value) = prefs.shortcut_overrides().and_then(|map| map.get(self.id)) {
             if value.is_null() {
                 return None;
@@ -295,7 +344,7 @@ impl Binding {
     }
 
     pub fn labels(&self, prefs: &PreferenceStore) -> Option<Vec<String>> {
-        let mut labels: Vec<_> = self.effective(prefs)?.iter().map(Chord::label).collect();
+        let mut labels: Vec<_> = self.effective(prefs)?.iter().map(Stroke::label).collect();
         if self.indexed()
             && let Some(last) = labels.last_mut()
         {
@@ -320,6 +369,18 @@ impl Binding {
         if overrides.is_empty() {
             return None;
         }
+        // Settings groups all nine destinations into the first numbered row.
+        if self.indexed() {
+            return BINDINGS
+                .iter()
+                .filter(|b| b.id == self.id)
+                .find_map(|b| b.stroke_conflict(prefs));
+        }
+        self.stroke_conflict(prefs)
+    }
+
+    fn stroke_conflict(&self, prefs: &PreferenceStore) -> Option<&'static str> {
+        let overrides = prefs.shortcut_overrides()?;
         let keys = self.effective(prefs)?;
         BINDINGS
             .iter()
@@ -327,11 +388,7 @@ impl Binding {
                 other.id != self.id
                     && (overrides.contains_key(self.id) || overrides.contains_key(other.id))
                     && other.effective(prefs).is_some_and(|other| {
-                        keys.len() == other.len()
-                            && keys
-                                .iter()
-                                .zip(other.iter())
-                                .all(|(a, b)| a.same_keys(b, rune::KeyPlatform::current()))
+                        keys.iter().zip(other.iter()).all(|(a, b)| a.overlaps(b))
                     })
             })
             .map(|other| other.label)
@@ -345,9 +402,11 @@ fn typing(event: &KeyEvent, tx: &Tx) -> bool {
         && tx.text_focused()
 }
 
-fn stroke_matches(chord: &Chord, event: &KeyEvent, tx: &Tx) -> bool {
+fn stroke_matches(stroke: &Stroke, event: &KeyEvent, tx: &Tx) -> bool {
     // Rune also accepts implicit Shift for punctuation. Keep [ and ⇧[ distinct.
-    chord.has(rune::ChordMod::Shift) == event.mods.shift && chord.matches_tx(event, tx)
+    stroke.chords().any(|chord| {
+        chord.has(rune::ChordMod::Shift) == event.mods.shift && chord.matches_tx(event, tx)
+    })
 }
 
 pub(crate) fn binding(id: &str) -> &'static Binding {
@@ -363,8 +422,8 @@ pub(crate) fn caps(id: &str, state: &State) -> Vec<String> {
     binding(id)
         .effective(&state.prefs)
         .map(|strokes| match strokes.as_ref() {
-            [only] => only.keycaps_on(rune::KeyPlatform::current()),
-            sequence => sequence.iter().map(Chord::label).collect(),
+            [only] => only.chord.keycaps_on(rune::KeyPlatform::current()),
+            sequence => sequence.iter().map(Stroke::label).collect(),
         })
         .unwrap_or_default()
 }
@@ -376,7 +435,7 @@ static BINDINGS: LazyLock<Vec<Binding>> = LazyLock::new(|| {
             id,
             section,
             label,
-            default: Chord::parse(spec).unwrap(),
+            default: Stroke::single(Chord::parse(spec).unwrap()),
             action,
         });
     };
@@ -641,7 +700,7 @@ static BINDINGS: LazyLock<Vec<Binding>> = LazyLock::new(|| {
             id: pane.binding_id,
             section: TABS,
             label: pane.label,
-            default: pane.chord,
+            default: Stroke::single(pane.chord),
             action: Pane(pane),
         }));
     }
@@ -700,27 +759,26 @@ impl Capture {
         }
     }
 
+    fn push(&mut self, mut combo: String) {
+        if binding(self.id).indexed()
+            && matches!(combo.rsplit('+').next().unwrap().as_bytes(), [b'1'..=b'9'])
+        {
+            combo.pop();
+            combo.push_str("Digit");
+        }
+        self.strokes.push(combo);
+    }
+
     pub fn labels(&self) -> Vec<String> {
         self.strokes
             .iter()
-            .map(|s| Chord::parse(s).unwrap().label())
+            .map(|s| Stroke::parse(s).unwrap().label())
             .collect()
     }
 
     pub fn combo(&self) -> Option<String> {
         let last = self.strokes.last()?;
-        if !binding(self.id).indexed() {
-            return Some(self.strokes.join(" "));
-        }
-        // Only the final digit is a wildcard. A digit in a prefix stays literal.
-        let digit = last.rsplit('+').next()?;
-        if !matches!(digit.as_bytes(), [b'1'..=b'9']) {
-            return None;
-        }
-        let mut combo = self.strokes.join(" ");
-        combo.pop();
-        combo.push_str("Digit");
-        Some(combo)
+        (!binding(self.id).indexed() || last.ends_with("Digit")).then(|| self.strokes.join(" "))
     }
 }
 
@@ -773,7 +831,7 @@ fn capture(event: &KeyEvent, tx: &Tx) -> Option<String> {
 
 struct Candidate {
     binding: &'static Binding,
-    strokes: Vec<Chord>,
+    strokes: Vec<Stroke>,
 }
 
 pub(crate) struct Pending {
@@ -914,10 +972,8 @@ pub(crate) fn preview(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool 
 pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     // Rune previews a focused key before the app fallback. Without focus
     // there is no preview and the window handler gets the first look.
-    // Modifiers bypass previews, as do keys inside the command center dialog.
-    let first = tx.focused().is_none()
-        || matches!(event.key, Key::Modifier { .. })
-        || tx.focus_within("command-center-query");
+    // Modifiers bypass previews. The command center has its own dialog preview.
+    let first = tx.focused().is_none() || matches!(event.key, Key::Modifier { .. });
     handle_key(state, event, tx, first)
 }
 
@@ -940,7 +996,7 @@ fn handle_key(state: &mut State, event: &KeyEvent, tx: &mut Tx, first: bool) -> 
                 if event.key == Key::Backspace && event.mods == rune::Mods::default() {
                     recording.strokes.pop();
                 } else if let Some(combo) = capture(event, tx) {
-                    recording.strokes.push(combo);
+                    recording.push(combo);
                 }
             }
             return true;
@@ -1139,7 +1195,7 @@ mod tests {
     fn help_includes_dispatch_chords_and_groups_numbered_bindings() {
         let rows = help_rows();
         for binding in BINDINGS.iter() {
-            let chord = binding.default;
+            let chord = binding.default.chord;
             let action = &binding.action;
             let keys = match action {
                 Workspace(0) | Tab(0) => format!("{}–{INDEX_KEYS}", chord.label()),

@@ -687,6 +687,12 @@ fn capture_consumes_global_shortcuts_and_normalizes_digits() {
     press(&mut rt, KeyEvent::from(Key::Backspace));
     press(&mut rt, KeyEvent::from(Key::Backspace));
     press(&mut rt, cmd('4'));
+    press(&mut rt, letter('2'));
+    assert_eq!(
+        rt.state.shortcut_capture.as_ref().unwrap().combo(),
+        Some(format!("{prefix}+Digit Digit"))
+    );
+    press(&mut rt, KeyEvent::from(Key::Backspace));
     let combo = rt.state.shortcut_capture.take().unwrap().combo();
     assert_eq!(combo, Some(format!("{prefix}+Digit")));
     rt.state.prefs.set_shortcut(id, combo);
@@ -856,4 +862,68 @@ fn sequence_prefix_requires_an_active_action_and_expires_without_opening_search(
     assert!(rt.state.command_center.is_none());
     press(&mut rt, letter('m'));
     assert_eq!(rt.state.composer.text, "m");
+}
+
+#[test]
+fn sequence_digit_prefix_is_independent_of_destination() {
+    let mut rt = runtime(State::default());
+    let binding = crate::shortcuts::rows().find(|b| b.indexed()).unwrap();
+    let ids = sidebar_workspace_order(&rt.state);
+    rt.state
+        .prefs
+        .set_shortcut(binding.id, Some("Mod+Digit Digit".into()));
+    assert!(
+        binding
+            .labels(&rt.state.prefs)
+            .unwrap()
+            .iter()
+            .all(|s| s.ends_with("1–9"))
+    );
+    press(&mut rt, cmd('7'));
+    assert!(rt.state.shortcut_pending.is_some());
+    press(&mut rt, letter('2'));
+    assert_eq!(rt.state.selected_workspace, ids[1]);
+}
+
+#[test]
+fn sequence_conflicts_cover_both_prefix_directions_but_allow_distinct_suffixes() {
+    use crate::shortcuts::{COMMAND_CENTER, SIDEBAR, binding};
+    let mut state = State::default();
+    let prefs = &mut state.prefs;
+    prefs.set_shortcut(COMMAND_CENTER, Some("Mod+J".into()));
+    prefs.set_shortcut(SIDEBAR, Some("Mod+J K".into()));
+    assert_eq!(
+        binding(COMMAND_CENTER).conflict(prefs),
+        Some(binding(SIDEBAR).label)
+    );
+    assert_eq!(
+        binding(SIDEBAR).conflict(prefs),
+        Some(binding(COMMAND_CENTER).label)
+    );
+    prefs.set_shortcut(COMMAND_CENTER, Some("Mod+J L".into()));
+    assert_eq!(binding(SIDEBAR).conflict(prefs), None);
+
+    let numbered = crate::shortcuts::rows().find(|b| b.indexed()).unwrap();
+    prefs.set_shortcut(numbered.id, Some("Mod+Digit Digit".into()));
+    prefs.set_shortcut(SIDEBAR, Some("Mod+7 2 K".into()));
+    assert_eq!(numbered.conflict(prefs), Some(binding(SIDEBAR).label));
+    assert_eq!(binding(SIDEBAR).conflict(prefs), Some(numbered.label));
+}
+
+#[test]
+fn command_center_sequence_previews_query_keys_and_passes_mismatches_through() {
+    let mut rt = runtime(State::default());
+    rt.state
+        .prefs
+        .set_shortcut(crate::shortcuts::COMMAND_CENTER, Some("Mod+K J".into()));
+    press(&mut rt, cmd('k'));
+    press(&mut rt, letter('j'));
+    assert!(rt.state.command_center.is_some());
+    press(&mut rt, cmd('k'));
+    press(&mut rt, letter('x'));
+    assert_eq!(rt.state.command_center.as_ref().unwrap().query.text, "x");
+    assert!(rt.state.shortcut_pending.is_none());
+    press(&mut rt, cmd('k'));
+    press(&mut rt, letter('j'));
+    assert!(rt.state.command_center.is_none());
 }
