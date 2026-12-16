@@ -356,6 +356,26 @@ fn tab_confirmation_blocks_shortcuts_and_workspace_archive() {
 }
 
 #[test]
+fn pane_shortcuts_keep_split_workspace_form_reachable() {
+    let mut rt = runtime(State::default());
+    rt.update(|s, tx| {
+        assert!(s.split_pane(crate::state::PaneDirection::Right));
+        crate::composer::open_workspace_form(s);
+        let ActiveTab::Other(form) = s.active_tab.clone() else {
+            panic!()
+        };
+        s.selected_composer_mut().replace_text("keep form");
+        assert!(crate::shortcuts::panes_available(s));
+        assert!(crate::on_key(s, &cmd('W'), tx));
+        assert_eq!(s.selected_workspace_layout().unwrap().panes().count(), 1);
+        crate::state::select_workspace_tab(s, &form);
+        assert_eq!(s.composer.text, "keep form");
+        assert!(!crate::shortcuts::panes_available(s));
+        assert!(!crate::on_key(s, &cmd('W'), tx));
+    });
+}
+
+#[test]
 fn new_tab_requires_a_mounted_rail() {
     let mut rt = runtime(State::default());
     rt.update(|s, tx| {

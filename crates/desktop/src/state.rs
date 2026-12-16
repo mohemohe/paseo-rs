@@ -3047,6 +3047,7 @@ impl State {
                 .map(|agent| agent.id.as_str())
                 .collect::<BTreeSet<_>>();
             let old_focus = layout.focused_pane_id;
+            let old_selection = layout.focused().selected.clone();
             layout.update_panes(|pane| {
                 pane.slots.retain_mut(|slot| match slot {
                     WorkspaceTabSlot::Agent(id) => missing.remove(id.as_str()),
@@ -3085,8 +3086,9 @@ impl State {
                 }
                 pane.repair_selection();
             }
-            focus_changed |=
-                workspace.id == self.selected_workspace && old_focus != layout.focused_pane_id;
+            focus_changed |= workspace.id == self.selected_workspace
+                && (old_focus != layout.focused_pane_id
+                    || old_selection != layout.focused().selected);
         }
         if focus_changed {
             self.pane_changed();

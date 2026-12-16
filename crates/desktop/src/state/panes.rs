@@ -459,7 +459,26 @@ impl State {
         if max > u64::MAX - 2 || !layout.root.split(layout.focused_pane_id, axis, max + 1, 1) {
             return false;
         }
-        layout.focused_pane_id = max + 1;
+        // Give the implicit composer a transferable slot once the split succeeds.
+        if layout.focused().slots.is_empty() {
+            let key = ComposerDraftKey::empty_workspace(&self.selected_workspace);
+            if !self.compose.creating.contains_key(&key) && !self.pristine_draft(&key) {
+                let draft = self.compose.drafts.remove(&key);
+                let attachments = self.compose.attachments.remove(&key);
+                open_draft_tab(self, draft);
+                let owner = self.selected_composer_key().unwrap();
+                if let Some(text) = self.composer_drafts.remove(&key) {
+                    self.composer.replace_text(text);
+                }
+                if let Some(attachments) = attachments {
+                    self.compose.attachments.insert(owner, attachments);
+                }
+            }
+        }
+        self.workspace_tabs
+            .get_mut(&self.selected_workspace)
+            .unwrap()
+            .focused_pane_id = max + 1;
         self.selected_agent.clear();
         self.tab_actions = Default::default();
         self.tab_drag = None;
@@ -493,17 +512,19 @@ impl State {
             return None;
         };
         let key = ComposerDraftKey::draft_tab(&self.selected_workspace, *id);
-        (self.composer_is_empty(&key)
-            && !self.compose.creating.contains_key(&key)
-            && self.compose.drafts.get(&key).is_none_or(|d| {
+        (self.pristine_draft(&key) && !self.compose.creating.contains_key(&key)).then_some(key)
+    }
+
+    fn pristine_draft(&self, key: &ComposerDraftKey) -> bool {
+        self.composer_is_empty(key)
+            && self.compose.drafts.get(key).is_none_or(|d| {
                 d.fork.is_none()
                     && d.provider.is_none()
                     && d.model.is_none()
                     && d.thinking_option_id.is_none()
                     && d.mode_id.is_none()
                     && d.options.is_empty()
-            }))
-        .then_some(key)
+            })
     }
 
     pub fn move_active_tab_to_adjacent_pane(&mut self, direction: PaneDirection) -> bool {
@@ -817,6 +838,69 @@ mod tests {
         assert!(s.focus_adjacent_pane(Right));
         assert!(s.close_pane());
         assert_eq!(s.composer.text, "workspace draft");
+    }
+
+    #[test]
+    fn closing_original_pane_keeps_implicit_draft_after_agent_arrives() {
+        let mut s = State::default();
+        let rows = s.workspaces.clone();
+        let mut empty = rows.clone();
+        empty[0].agents.clear();
+        s.replace_live_workspaces(empty);
+        s.selected_composer_mut().replace_text("keep me");
+        let attachment = composer::ComposerAttachment {
+            id: 1,
+            name: "note.txt".into(),
+            size: 3,
+            mime_type: "text/plain".into(),
+            kind: composer::AttachmentKind::File {
+                path: "note.txt".into(),
+                status: composer::UploadStatus::Waiting,
+            },
+        };
+        s.compose.attachments.insert(
+            ComposerDraftKey::empty_workspace(WS),
+            vec![attachment.clone()],
+        );
+        assert!(s.split_pane(Right));
+        assert!(s.focus_adjacent_pane(Left));
+        let ActiveTab::Other(tab) = s.active_tab.clone() else {
+            panic!()
+        };
+        assert!(s.close_pane());
+        s.replace_live_workspaces(rows);
+        assert!(
+            s.selected_workspace_tabs()
+                .contains(&Slot::Other(tab.clone()))
+        );
+        select_workspace_tab(&mut s, &tab);
+        assert_eq!(s.composer.text, "keep me");
+        assert_eq!(
+            s.compose.attachments[&s.selected_composer_key().unwrap()],
+            [attachment]
+        );
+    }
+
+    #[test]
+    fn directory_removal_projects_browser_without_changing_focus() {
+        for split in [false, true] {
+            let mut s = if split {
+                two_agents()
+            } else {
+                State::default()
+            };
+            let pane = focused(&s);
+            s.open_browser_tab(None);
+            let browser = s.active_tab.clone();
+            select_agent(&mut s, WS, A);
+            let mut rows = s.workspaces.clone();
+            rows[0].agents.retain(|a| split && a.id == B);
+            s.replace_live_workspaces(rows);
+            assert_eq!(focused(&s), pane);
+            assert_eq!(s.active_tab, browser);
+            assert!(s.selected_agent.is_empty());
+            assert_eq!(s.composer_owner, s.selected_composer_key());
+        }
     }
 
     #[test]

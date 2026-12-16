@@ -54,11 +54,13 @@ impl PaneAction {
 pub(crate) fn panes_available(state: &State) -> bool {
     state.page == Page::Workspace
         && state.selected_workspace().is_some()
-        && state.selected_workspace_layout().is_some()
-        && !matches!(
-            state.active_tab,
-            ActiveTab::Other(WorkspaceTab::NewWorkspace { .. })
-        )
+        && state.selected_workspace_layout().is_some_and(|layout| {
+            matches!(layout.root, state::SplitNode::Group { .. })
+                || !matches!(
+                    state.active_tab,
+                    ActiveTab::Other(WorkspaceTab::NewWorkspace { .. })
+                )
+        })
 }
 
 pub(crate) struct PaneBinding {
