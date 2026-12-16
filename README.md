@@ -8,14 +8,14 @@ This is not a drop-in replacement for upstream Paseo. Compatibility is limited t
 
 The MVP vertical slice for macOS contains:
 
-- a loopback WebSocket daemon (`paseo-daemon`) with a `paseo.pid` singleton lock per `PASEO_HOME`, a subset of protocol-v1 workspace/agent/plugin requests, subscription fan-out, and persisted local state. It also fills each workspace's git, PR and CI state, and serves usage reports for the local Claude Code login, including live agents using that login (see [External tools and accounts](#external-tools-and-accounts));
+- a WebSocket daemon (`paseo-daemon`) with TCP and Unix socket listeners, a `paseo.pid` singleton lock per `PASEO_HOME`, a subset of protocol-v1 workspace/agent/plugin requests, subscription fan-out, and persisted local state. It also fills each workspace's git, PR and CI state, and serves usage reports for the local Claude Code login, including live agents using that login (see [External tools and accounts](#external-tools-and-accounts));
 - the `paseo-rs` CLI for daemon, project, workspace, agent, permission, provider, usage, and plugin operations;
 - a Rune desktop app (`paseo-desktop`) that connects to a running daemon or starts an in-process one, with an upstream-style sidebar (新しいワークスペース, 履歴 and 検索 rows, a 固定済み section, project groups with workspace rows showing status, branch, diff, PR and CI state, labels, and usage meters in the footer), header split buttons for open-in-editor and Git actions, a searchable timeline with a prompt outline, Markdown replies, collapsible turns, Thinking and tool rows, and turn statistics, an upstream-style composer (model, effort, permission-mode, Fast and Ultracode controls, image and file attachments, a context ring, send/stop) that also creates Claude agents from a draft tab, interrupt, permission responses, a Settings page (一般, 外観 with a light/dark/system theme choice, チャットとペイン with timeline preferences, デーモン, and プラグイン with plugin enable/disable/reload controls, runtime state and logs), and plugin panels in workspace tabs and the explorer;
 - daemon RPCs to check, select, install, update and uninstall bundled Paseo agent skills;
 - a Claude Code CLI provider that builds its model list from the manifest, CLI discovery, Claude settings and provider overrides, spawns the configured executable directly and speaks the stream-json/control protocol verified for Claude Agent SDK `0.3.326` / Claude Code `2.1.326`;
 - an in-memory Oxc compiler that emits CommonJS client factories, a desktop Boa runtime, and a supervised `paseo-plugin-host` process per server plugin. Plugin RPCs support subscriptions and binary results and events.
 
-Not implemented: arbitrary npm packages, general Node.js/CommonJS support, general React/React Native compatibility, community plugins, remote plugin sources, relay/Hub/pairing, SSH or TLS transport, and non-Claude providers.
+Not implemented: arbitrary npm packages, general Node.js/CommonJS support, general React/React Native compatibility, community plugins, remote plugin sources, relay/Hub/pairing, E2EE, TLS (`wss://`, `?ssl=true`), Windows named pipes, and non-Claude providers.
 
 ## Dependency pins
 
@@ -68,7 +68,13 @@ target/debug/paseo-rs daemon run
 3. `daemon.listen` in `config.json`;
 4. `127.0.0.1:${PORT:-6767}`.
 
-`PORT` therefore only matters when `config.json` exists but has no `daemon.listen`; a missing `config.json` resolves to `127.0.0.1:6767`. An empty `PASEO_LISTEN` or `PORT` is not treated as unset and is rejected. `config.json` is always read, so an invalid file fails with `CONFIG_INVALID` even when `--listen` or `PASEO_LISTEN` is set. Only a single loopback TCP `host:port` is accepted (see [Error codes](#error-codes)).
+`PORT` therefore only matters when `config.json` exists but has no `daemon.listen`; a missing `config.json` resolves to `127.0.0.1:6767`. An empty `PASEO_LISTEN` or `PORT` is not treated as unset and is rejected. `config.json` is always read, so an invalid file fails with `CONFIG_INVALID` even when `--listen` or `PASEO_LISTEN` is set.
+
+Listen on TCP (including non-loopback addresses) or a Unix socket (`/path`, `~/path`, `unix:///path`). Use a dedicated socket path because the daemon removes any existing file there before binding. For multiple TCP listeners, separate addresses with commas, for example `127.0.0.1:6768,[::1]:6768`. The first address goes in `paseo.pid`. Port `0` asks the OS to choose the main TCP port.
+
+Use `target/debug/paseo-rs daemon set-password` to protect the selected home, or add `--remove` to clear the password. Enter it twice at the terminal or pipe one line (1–72 UTF-8 bytes). The command prefers the local credential for live changes and saves a bcrypt hash in `daemon.auth.password` when stopped. A nonempty `PASEO_PASSWORD` overrides the saved hash for foreground launches and prevents live changes.
+
+Direct TCP connections are unencrypted and the daemon does not throttle password attempts. For remote access, keep the listener on loopback and use SSH, for example `target/debug/paseo-rs --host 'ssh://user@host?daemonPort=6768' daemon status`.
 
 To run in the background, use `target/debug/paseo-rs daemon start`. It appends output to `<home>/daemon.log` and waits up to 600 seconds for the child to publish its listener. Managed launches use `daemon.listen` or `127.0.0.1:6767` and ignore `PASEO_LISTEN` and `PORT`. Only `daemon run` accepts `--listen`.
 
@@ -80,7 +86,7 @@ Use `target/debug/paseo-rs daemon status` to compare `configuredListen` with the
 
 `daemon config get [path]` prints only the redacted local value. Add `--json` for `source`, `path`, `set` and `value`. Use dot paths such as `daemon config set daemon.usage.enabled false` or `daemon config unset daemon.usage.enabled`. Values parse as JSON or fall back to text (`--string` forces text). Edits cannot change `daemon.auth`.
 
-Both edits save atomically and request a reload if the local daemon is reachable. Otherwise check `nextCommand` in the saved result. The first save in a fresh home seeds defaults without restart warnings for those defaults. Both `daemon config set` and reload reject malformed `daemon.listen` values. Valid upstream targets such as Unix sockets can be saved, but the Rust daemon cannot start on them.
+Both edits save atomically and request a reload if the local daemon is reachable. Otherwise check `nextCommand` in the saved result. The first save in a fresh home seeds defaults without restart warnings for those defaults. Both `daemon config set` and reload reject malformed `daemon.listen` values. Stop and start the daemon to apply listener changes, including changes to extra TCP listeners.
 
 After editing the file yourself, run `daemon reload --json`:
 
@@ -192,7 +198,7 @@ See [`docs/development.md`](docs/development.md#macos-app-bundles) for details.
 Global options (accepted at any subcommand level):
 
 - `--home <dir>`: local daemon home (otherwise `PASEO_HOME`, then `~/.paseo`)
-- `--host <host:port>`: connect directly to a daemon endpoint (`PASEO_HOST` is also read; `--home`/`--host` and `PASEO_HOME`/`PASEO_HOST` cannot be combined)
+- `--host <target>` or `PASEO_HOST` selects a daemon endpoint such as `host:port`, `tcp://host:port`, `ws://host/ws`, `unix:///path` or `ssh://[user@]host[:port]?daemonPort=N`. Choose either a home or a host. A target password (`?password=…`) takes precedence over `PASEO_PASSWORD`. If neither is set, clients use the local credential for a matching home endpoint.
 - `-o` / `--format table|json|yaml` selects the output format. Tables (the default) widen to fit cells without truncation, as upstream does.
 - `--json` overrides `--format`.
 - `-q` / `--quiet` prints only IDs for commands with ID output, one per line (`agent ls` uses the first seven characters), regardless of format.
@@ -201,7 +207,8 @@ Global options (accepted at any subcommand level):
 Subcommands (you can omit `agent` before `ls`, `run`, `send`, `wait`, `stop`, `inspect`, `logs` and `attach`):
 
 - `daemon start [--timeout <seconds>]`, `daemon stop [--timeout <seconds>] [--force] [--kill-timeout <seconds>]`
-- `daemon run [--listen <host:port>]` (`--listen` overrides `PASEO_LISTEN`, `config.json` `daemon.listen`, and `127.0.0.1:${PORT:-6767}`), `daemon status`
+- `daemon run [--listen <address>]` (`--listen` overrides `PASEO_LISTEN`, `config.json` `daemon.listen`, and `127.0.0.1:${PORT:-6767}`), `daemon status`
+- `daemon set-password [--remove]` (local home only, rejects `--host`)
 - `daemon config get [path]`, `daemon config set <path> <value> [--string]`, `daemon config unset <path>`, `daemon reload`
 - `project ls`
 - `workspace create [path]` (also `--path`, `--title`, `--project`, `--background`/`--no-background`, and `--isolation local|worktree` with the worktree options `--mode`, `--worktree-slug`, `--new-branch`, `--base`, `--branch`, `--pr-number`, `--forge`), `workspace ls [--background]`, `workspace rename <workspace-id> <title>`, `workspace rename <workspace-id> --reset` (restore the derived name), `workspace archive <workspace-id> [--force]` (keeps dirty worktrees unless forced)
@@ -258,7 +265,7 @@ Errors are printed to stderr as `Error [CODE]: message`, or as an `error` object
 - `UNKNOWN_ERROR` includes local config path, validation and write failures and unexpected shutdown replies. `CONFIG_SAVED_RELOAD_FAILED` means the edit was saved but the reload request failed. Fix the reported error and retry `daemon reload`. An invalid file on explicit reload returns the daemon's `handler_error`.
 - `CONFIG_INVALID` (`daemon run` or local `daemon status`): `config.json` could not be read or parsed.
 - `LISTEN_INVALID` (`daemon run`): a malformed listen value, such as a bad or out-of-range port, an invalid extra listener, or an unparseable string.
-- `LISTEN_UNSUPPORTED` (`daemon run`): a listen value upstream accepts but paseo-rs does not: multiple addresses, Unix sockets, Windows named pipes, or non-loopback hosts. The message names the loopback `host:port` alternative.
+- `LISTEN_UNSUPPORTED` (`daemon run`): Windows named pipes, or Unix sockets on platforms without Unix socket support.
 - `AGENT_RESUME_FAILED` (`agent send`): the daemon could not resume the agent. The CLI checks `errorCode: "agent_resume_failed"` first and falls back to the `Failed to resume agent:` prefix for upstream and older daemons. Other rejected sends use `SEND_FAILED`.
 - `MISSING_AGENT_ID` (`agent reload`): the id is missing or blank.
 - `AGENT_NOT_FOUND` (`agent reload`): the id, prefix or title did not match an agent.
