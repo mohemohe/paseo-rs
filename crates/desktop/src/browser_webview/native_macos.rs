@@ -29,6 +29,14 @@ use super::{
     WebviewEvent, WebviewEventSink,
 };
 
+// WebKit can preserve lone JavaScript surrogates that have no UTF-8 encoding.
+fn decode_string(value: &NSString) -> String {
+    let units: Vec<_> = (0..value.length())
+        .map(|i| value.characterAtIndex(i))
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
 pub(super) fn take_screenshot(
     webview: &WKWebView,
     rect: Option<[f64; 4]>,
@@ -52,9 +60,9 @@ pub(super) fn take_screenshot(
         // of this main-thread callback. Only owned bytes or text escape it.
         let (image, error) = unsafe { (image.as_ref(), error.as_ref()) };
         done(match (image, error) {
-            (_, Some(error)) => Err(ScreenshotError::Failed(
-                error.localizedDescription().to_string(),
-            )),
+            (_, Some(error)) => Err(ScreenshotError::Failed(decode_string(
+                &error.localizedDescription(),
+            ))),
             (None, None) => Err(ScreenshotError::NoFrame),
             (Some(image), None) => encode_png(image),
         });
@@ -113,6 +121,60 @@ fn window_point(webview: &WKWebView, x: f64, y: f64) -> NSPoint {
     webview.convertPoint_toView(point, None)
 }
 
+// macOS US-ANSI virtual key codes. Shifted characters share the physical key.
+fn printable_code(ch: char) -> Option<u16> {
+    Some(match ch {
+        '`' | '~' => 50,
+        '1' | '!' => 18,
+        '2' | '@' => 19,
+        '3' | '#' => 20,
+        '4' | '$' => 21,
+        '5' | '%' => 23,
+        '6' | '^' => 22,
+        '7' | '&' => 26,
+        '8' | '*' => 28,
+        '9' | '(' => 25,
+        '0' | ')' => 29,
+        '-' | '_' => 27,
+        '=' | '+' => 24,
+        'q' | 'Q' => 12,
+        'w' | 'W' => 13,
+        'e' | 'E' => 14,
+        'r' | 'R' => 15,
+        't' | 'T' => 17,
+        'y' | 'Y' => 16,
+        'u' | 'U' => 32,
+        'i' | 'I' => 34,
+        'o' | 'O' => 31,
+        'p' | 'P' => 35,
+        '[' | '{' => 33,
+        ']' | '}' => 30,
+        '\\' | '|' => 42,
+        'a' | 'A' => 0,
+        's' | 'S' => 1,
+        'd' | 'D' => 2,
+        'f' | 'F' => 3,
+        'g' | 'G' => 5,
+        'h' | 'H' => 4,
+        'j' | 'J' => 38,
+        'k' | 'K' => 40,
+        'l' | 'L' => 37,
+        ';' | ':' => 41,
+        '\'' | '"' => 39,
+        'z' | 'Z' => 6,
+        'x' | 'X' => 7,
+        'c' | 'C' => 8,
+        'v' | 'V' => 9,
+        'b' | 'B' => 11,
+        'n' | 'N' => 45,
+        'm' | 'M' => 46,
+        ',' | '<' => 43,
+        '.' | '>' => 47,
+        '/' | '?' => 44,
+        _ => return None,
+    })
+}
+
 fn key_mapping(key: &str) -> Result<(u16, char), String> {
     let (code, scalar) = match key {
         "Enter" => (36, '\r' as u32),
@@ -130,11 +192,12 @@ fn key_mapping(key: &str) -> Result<(u16, char), String> {
         "PageUp" => (116, NSPageUpFunctionKey),
         "PageDown" => (121, NSPageDownFunctionKey),
         _ => {
-            let mut chars = key.chars();
-            return match (chars.next(), chars.next()) {
-                (Some(ch), None) => Ok((0, ch)),
-                _ => Err(format!("unsupported key: {key}")),
-            };
+            return key
+                .chars()
+                .next()
+                .filter(|ch| ch.len_utf8() == key.len())
+                .and_then(|ch| printable_code(ch).map(|code| (code, ch)))
+                .ok_or_else(|| format!("unsupported key: {key}"));
         }
     };
     char::from_u32(scalar)
@@ -175,12 +238,38 @@ fn send_key(
 
 const NO_WINDOW: &str = "Webview is not attached to a window";
 
+const MIDDLE_UNSUPPORTED: &str = "middle button is not supported by native input";
+
+// The caller retries the whole batch synthetically. Reject unsupported input
+// before sending even the first event.
+fn validate_input(input: &[NativeInput]) -> Result<(), String> {
+    for item in input {
+        let button = match item {
+            NativeInput::MouseMove { pressed, .. } => *pressed,
+            NativeInput::MouseDown { button, .. } | NativeInput::MouseUp { button, .. } => {
+                Some(*button)
+            }
+            NativeInput::Key { .. } => None,
+        };
+        if button == Some(MouseButton::Middle) {
+            return Err(MIDDLE_UNSUPPORTED.into());
+        }
+    }
+    for item in input {
+        if let NativeInput::Key { key, .. } = item {
+            key_mapping(key)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn send_input(webview: &WKWebView, input: &[NativeInput]) -> Result<(), String> {
     use MouseButton::{Left, Middle, Right};
     use NSEventType as Event;
 
     type MouseDispatch = (Event, fn(&NSResponder, &NSEvent));
 
+    validate_input(input)?;
     let window = webview.window().ok_or(NO_WINDOW)?;
     let window_number = window.windowNumber();
     for item in input {
@@ -199,7 +288,7 @@ pub(super) fn send_input(webview: &WKWebView, input: &[NativeInput]) -> Result<(
                     None => (Event::MouseMoved, NSResponder::mouseMoved),
                     Some(Left) => (Event::LeftMouseDragged, NSResponder::mouseDragged),
                     Some(Right) => (Event::RightMouseDragged, NSResponder::rightMouseDragged),
-                    Some(Middle) => (Event::OtherMouseDragged, NSResponder::otherMouseDragged),
+                    Some(Middle) => return Err(MIDDLE_UNSUPPORTED.into()),
                 };
                 (
                     x,
@@ -220,7 +309,7 @@ pub(super) fn send_input(webview: &WKWebView, input: &[NativeInput]) -> Result<(
                 let mouse: MouseDispatch = match button {
                     Left => (Event::LeftMouseDown, NSResponder::mouseDown),
                     Right => (Event::RightMouseDown, NSResponder::rightMouseDown),
-                    Middle => (Event::OtherMouseDown, NSResponder::otherMouseDown),
+                    Middle => return Err(MIDDLE_UNSUPPORTED.into()),
                 };
                 (x, y, modifiers, click_count, 1., mouse)
             }
@@ -234,7 +323,7 @@ pub(super) fn send_input(webview: &WKWebView, input: &[NativeInput]) -> Result<(
                 let mouse: MouseDispatch = match button {
                     Left => (Event::LeftMouseUp, NSResponder::mouseUp),
                     Right => (Event::RightMouseUp, NSResponder::rightMouseUp),
-                    Middle => (Event::OtherMouseUp, NSResponder::otherMouseUp),
+                    Middle => return Err(MIDDLE_UNSUPPORTED.into()),
                 };
                 (x, y, modifiers, click_count, 0., mouse)
             }
@@ -407,8 +496,8 @@ impl DialogProxy {
     ) {
         (self.ivars().events)(WebviewEvent::Dialog(NativeDialog {
             kind,
-            message: message.to_string(),
-            default_value: default_text.map(ToString::to_string),
+            message: decode_string(message),
+            default_value: default_text.map(decode_string),
             action,
             timestamp_ms: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -420,7 +509,10 @@ impl DialogProxy {
 
 #[cfg(test)]
 mod tests {
-    use super::{InputModifiers, NSEventModifierFlags as Flags, key_mapping, modifier_flags};
+    use super::{
+        InputModifiers, MouseButton, NSEventModifierFlags as Flags, NativeInput, key_mapping,
+        modifier_flags, validate_input,
+    };
 
     #[test]
     fn maps_dom_keys_and_rejects_unknown_names() {
@@ -441,12 +533,66 @@ mod tests {
             ("PageUp", 116, '\u{f72c}'),
             ("PageDown", 121, '\u{f72d}'),
             ("a", 0, 'a'),
-            ("字", 0, '字'),
         ] {
             assert_eq!(key_mapping(key), Ok((code, ch)), "{key}");
         }
-        for key in ["", "F1", "abc"] {
+        for key in ["", "F1", "abc", "字", "😀"] {
             assert_eq!(key_mapping(key), Err(format!("unsupported key: {key}")));
+        }
+    }
+
+    #[test]
+    fn maps_printable_keys_in_virtual_code_order() {
+        // Gaps include ISO section, Return, Tab and Space.
+        for keys in [
+            "asdfhgzxcv bqweryt123465=97-80]ou[ip lj'k;\\,/nm.  `",
+            "ASDFHGZXCV BQWERYT!@#$^%+(&_*)}OU{IP LJ\"K:|<?NM>  ~",
+        ] {
+            for (code, ch) in keys.chars().enumerate() {
+                if ch != ' ' {
+                    assert_eq!(key_mapping(&ch.to_string()), Ok((code as u16, ch)), "{ch}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_middle_button_anywhere_in_batch() {
+        let modifiers = InputModifiers::default();
+        let first = NativeInput::MouseMove {
+            x: 0.,
+            y: 0.,
+            pressed: None,
+            modifiers,
+        };
+        assert_eq!(validate_input(std::slice::from_ref(&first)), Ok(()));
+        let button = MouseButton::Middle;
+        for event in [
+            NativeInput::MouseMove {
+                x: 1.,
+                y: 1.,
+                pressed: Some(button),
+                modifiers,
+            },
+            NativeInput::MouseDown {
+                x: 1.,
+                y: 1.,
+                button,
+                click_count: 1,
+                modifiers,
+            },
+            NativeInput::MouseUp {
+                x: 1.,
+                y: 1.,
+                button,
+                click_count: 1,
+                modifiers,
+            },
+        ] {
+            assert_eq!(
+                validate_input(&[first.clone(), event]),
+                Err("middle button is not supported by native input".into())
+            );
         }
     }
 
