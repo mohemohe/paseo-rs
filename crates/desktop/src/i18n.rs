@@ -956,6 +956,8 @@ static EN: &[(&str, &str)] = &[
     ("ホストを切り替え", "Switch host"),
     ("ホストを切り替え · {0}", "Switch host · {0}"),
     ("ホストを削除", "Remove host"),
+    ("ホストを検索...", "Search hosts..."),
+    ("ホストを管理", "Manage hosts"),
     ("ホストを追加", "Add host"),
     ("ホストを選択", "Select host"),
     ("ホストを選択してください", "Choose a host"),

@@ -1513,6 +1513,7 @@ fn footer_buttons_open_usage_hosts_and_the_new_workspace_flow() {
 
     let mut rt = runtime(State::default());
     rt.click("sidebar-hosts");
+    rt.click("settings-host-option-self");
     assert_eq!(rt.state.page, Page::Settings);
     assert_eq!(rt.state.settings_section, SettingsSection::Daemon);
 
@@ -3093,4 +3094,42 @@ fn sidebar_archived_visibility_language_and_navigation() {
     rt.click("sidebar-show-all-archived");
     assert_eq!(rt.state.page, Page::History);
     assert!(rt.state.history_controls.query.text.is_empty());
+}
+
+#[test]
+fn hosts_button_toggles_filters_and_opens_offline_host() {
+    let mut state = State::default();
+    state.connected_hosts = crate::state::sample_connected_hosts();
+    let offline = state.connected_hosts[1].server_id.0.clone();
+    let mut rt = runtime(state);
+    rt.click("sidebar-hosts");
+    assert!(rt.find("sidebar-host-search").is_some());
+    rt.click("sidebar-hosts");
+    assert!(rt.find("sidebar-host-search").is_none());
+    rt.click("sidebar-hosts");
+    assert!(rt.find("settings-host-option-self").is_some());
+    assert!(rt.find("settings-host-option-reg-online").is_some());
+    rt.click("sidebar-host-search");
+    type_text(&mut rt, "STUDIO");
+    assert!(rt.find("settings-host-option-self").is_none());
+    assert!(rt.find("settings-host-option-reg-online").is_none());
+    rt.click("settings-host-option-reg-offline");
+    assert_eq!(rt.state.page, Page::Settings);
+    assert_eq!(rt.state.settings_section, SettingsSection::Daemon);
+    assert_eq!(rt.state.managed_host, offline);
+    assert!(rt.find("sidebar-host-search").is_none());
+}
+
+#[test]
+fn hosts_button_add_opens_form() {
+    let mut state = State::default();
+    state.server_info = Some(crate::state::ServerInfoView {
+        features: ["connectedHosts".into()].into(),
+        ..Default::default()
+    });
+    let mut rt = runtime(state);
+    rt.click("sidebar-hosts");
+    rt.click("sidebar-host-add");
+    assert_eq!(rt.state.settings_section, SettingsSection::Daemon);
+    assert!(rt.find("connected-host-connection").is_some());
 }

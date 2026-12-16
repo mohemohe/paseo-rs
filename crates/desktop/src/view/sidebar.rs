@@ -2067,7 +2067,7 @@ fn footer(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
         .center_y()
         .child(add_project)
         .child(usage)
-        .child(connection_status(state, t))
+        .child(host_picker(state, t, kit, layer))
         .child(spacer())
         .child(help)
         .child(
@@ -2207,10 +2207,91 @@ fn help_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
         .build(kit, layer)
 }
 
-/// The hosts button: the hosts glyph with the daemon connection's status dot, labelled with the
-/// endpoint (or the reason it is down). As upstream's hosts button opens host management, it
-/// opens Settings on デーモン.
+fn host_picker(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
+    use super::settings::host;
+    use paseo_protocol::HostStatus;
+
+    let lang = state.settings.lang();
+    let open = state.open_menu == Some(ShellMenu::Hosts);
+    let mut picker = Popover::new("sidebar-host-picker")
+        .label(tr(lang, "ホスト"))
+        .trigger(host_button(state, t).expanded(open).on_press(open_hosts))
+        .open(open)
+        .placement(Placement::TopStart)
+        .width(328.)
+        .padding(6.);
+    if open {
+        let placeholder = tr(lang, "ホストを検索...");
+        let search = rune_kit::TextInput::new(&state.sidebar_host_search)
+            .label(placeholder)
+            .placeholder(placeholder)
+            .on_edit(|s: &mut State| &mut s.sidebar_host_search)
+            .build(kit)
+            .key("sidebar-host-search")
+            .w_full();
+        let status = match state.connection {
+            ConnectionStatus::Connected { .. } => HostStatus::Online,
+            ConnectionStatus::Connecting { .. } => HostStatus::Connecting,
+            ConnectionStatus::Disconnected { .. } => HostStatus::Offline,
+        };
+        let query = state.sidebar_host_search.text.trim().to_lowercase();
+        let options = std::iter::once(None)
+            .chain(
+                state
+                    .connected_hosts
+                    .iter()
+                    .filter(|h| !h.server_id.is_null())
+                    .map(Some),
+            )
+            .filter_map(|h| {
+                host::option(
+                    state,
+                    h,
+                    status,
+                    t,
+                    &query,
+                    sidebar_actions::open_host_settings,
+                )
+            });
+        picker = picker.child(search).child(
+            col()
+                .w_full()
+                .max_h(288.)
+                .scroll(ScrollSpec::default())
+                .children(options),
+        );
+        for (key, label, action) in [
+            (
+                "sidebar-host-add",
+                "ホストを追加",
+                sidebar_actions::add_host as fn(&mut State),
+            ),
+            (
+                "sidebar-host-manage",
+                "ホストを管理",
+                sidebar_actions::manage_hosts,
+            ),
+        ] {
+            let label = tr(lang, label);
+            picker = picker.child(
+                host::picker_row(t)
+                    .key(key)
+                    .label(label)
+                    .child(text(label).font(type_scale::base()).color(t.foreground))
+                    .on_press(action),
+            );
+        }
+    }
+    picker
+        .on_close(|s: &mut State| set_open_menu(s, None))
+        .build(kit, layer)
+}
+
 pub(super) fn connection_status(state: &State, t: &Theme) -> El {
+    host_button(state, t).on_press(sidebar_actions::manage_hosts)
+}
+
+fn host_button(state: &State, t: &Theme) -> El {
     let lang = state.settings.lang();
     let label = state.connection.label(lang);
     let dot = match state.connection {
@@ -2248,7 +2329,6 @@ pub(super) fn connection_status(state: &State, t: &Theme) -> El {
                         .border(1.5, t.surface_sidebar),
                 ),
         )
-        .on_press(open_hosts)
 }
 
 #[test]

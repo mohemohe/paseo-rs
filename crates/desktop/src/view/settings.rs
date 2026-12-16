@@ -12,7 +12,7 @@ mod daemon;
 mod devices;
 mod gallery;
 mod general;
-mod host;
+pub(super) mod host;
 mod notifications;
 mod projects;
 mod providers;

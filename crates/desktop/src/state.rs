@@ -455,6 +455,7 @@ pub enum ShellMenu {
     Git,
     /// The footer's usage details popover.
     Usage,
+    Hosts,
     /// The footer's ヘルプとサポート menu.
     Help,
     /// The composer's "+" attachment menu.
@@ -1472,6 +1473,7 @@ pub struct State {
     pub sidebar_open: bool,
     /// Preview only. A cancelled drag leaves the saved preference untouched.
     pub(crate) sidebar_drag_width: Option<f32>,
+    pub(crate) sidebar_host_search: TextEdit,
     /// The shell dropdown menu that is open, if any.
     pub open_menu: Option<ShellMenu>,
     /// Workspace, pane (when split), source and drop target during a tab drag.
@@ -1879,6 +1881,7 @@ impl Default for State {
             theme_preference: ThemePreference::System,
             sidebar_open: true,
             sidebar_drag_width: None,
+            sidebar_host_search: TextEdit::new(""),
             open_menu: None,
             switcher: None,
             layout: Default::default(),

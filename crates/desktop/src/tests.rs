@@ -2354,10 +2354,11 @@ fn live_settings_plugins_show_runtime_errors_diagnostics_contributions_and_offli
 }
 
 #[test]
-fn hosts_button_opens_settings_on_the_daemon_section() {
+fn hosts_button_manage_opens_settings_on_the_daemon_section() {
     let mut rt = runtime(State::default());
     rt.frame(0.0);
     rt.click("sidebar-hosts");
+    rt.click("sidebar-host-manage");
     assert_eq!(rt.state.page, Page::Settings);
     assert_eq!(rt.state.settings_section, SettingsSection::Daemon);
     assert!(rt.find("settings-daemon").is_some());

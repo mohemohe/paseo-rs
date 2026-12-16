@@ -1679,9 +1679,24 @@ pub(crate) fn refresh_usage(state: &mut State) {
     }
 }
 
-/// The footer's hosts button: Settings on デーモン, as upstream's host management.
 pub(crate) fn open_hosts(state: &mut State) {
+    let open = state.open_menu == Some(ShellMenu::Hosts);
+    state.sidebar_host_search = rune::TextEdit::new("");
+    crate::state::set_open_menu(state, (!open).then_some(ShellMenu::Hosts));
+}
+
+pub(crate) fn manage_hosts(state: &mut State) {
+    open_host_settings(state, None);
+}
+
+pub(crate) fn add_host(state: &mut State) {
+    manage_hosts(state);
+    crate::state::open_add_host(state);
+}
+
+pub(crate) fn open_host_settings(state: &mut State, id: Option<String>) {
     open_settings(state);
+    state.select_settings_host(id);
     select_settings_section(state, SettingsSection::Daemon);
 }
 
