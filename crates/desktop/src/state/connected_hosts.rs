@@ -24,11 +24,44 @@ impl HostManagement {
 /// Never mix routed capabilities or plugin config with the workspace runtime.
 #[derive(Default)]
 pub(crate) struct RemoteSettings {
+    pub devices: HostDevices,
     pub info: Option<ServerInfoView>,
+    pub data: host_remote_data::HostRemoteData,
     pub plugins_enabled: Option<bool>,
     pub busy: bool,
     pub error: Option<String>,
     pub confirm_update: bool,
+    pub kill_terminals: bool,
+    pub daemon_config: Option<serde_json::Value>,
+    pub daemon_config_error: Option<String>,
+    pub daemon_config_saving: bool,
+    pub resume_prompt: TextEdit,
+    pub append_system_prompt: TextEdit,
+    pub agent_profile: crate::view::settings::agent_profiles::AgentProfileEdit,
+    pub terminal_profile: crate::view::settings::terminals::TerminalProfileEdit,
+}
+
+impl RemoteSettings {
+    pub(crate) fn apply_config(&mut self, config: serde_json::Value) {
+        let prompt = config["resumePrompt"].as_str().unwrap_or_default();
+        if self
+            .daemon_config
+            .as_ref()
+            .and_then(|c| c["resumePrompt"].as_str())
+            != Some(prompt)
+        {
+            self.resume_prompt = TextEdit::new(prompt);
+        }
+        let appended = config["appendSystemPrompt"].as_str().unwrap_or_default();
+        if self.daemon_config.as_ref().is_none_or(|old| {
+            old["appendSystemPrompt"].as_str().unwrap_or_default() != appended
+        }) {
+            self.append_system_prompt = TextEdit::new(appended);
+        }
+        self.plugins_enabled = Some(config["pluginsEnabled"].as_bool().unwrap_or(false));
+        self.daemon_config = Some(config);
+        self.daemon_config_error = None;
+    }
 }
 
 impl ServerInfoView {
@@ -40,6 +73,40 @@ impl ServerInfoView {
 }
 
 impl State {
+    pub(crate) fn host_config_bool(&self, pointer: &str) -> Option<bool> {
+        self.remote_settings
+            .daemon_config
+            .as_ref()?
+            .pointer(pointer)?
+            .as_bool()
+    }
+
+    pub(crate) fn host_config_str(&self, pointer: &str) -> Option<&str> {
+        self.remote_settings
+            .daemon_config
+            .as_ref()?
+            .pointer(pointer)?
+            .as_str()
+    }
+
+    pub(crate) fn set_host_daemon_config(&mut self, patch: serde_json::Value) {
+        let Some(server_id) = self.settings_target_server_id().map(str::to_owned) else {
+            return;
+        };
+        if self.remote_settings.daemon_config_saving || self.remote_settings.busy {
+            return;
+        }
+        let relay = patch.pointer("/relay/enabled").is_some();
+        let sent = self.settings_online()
+            && send_host_command(
+                self,
+                BridgeCommand::SetHostDaemonConfig { server_id, patch },
+            );
+        self.remote_settings.daemon_config_saving = sent;
+        self.remote_settings.devices.relay_pending = sent && relay;
+        self.remote_settings.daemon_config_error = (!sent).then(|| "ホストが利用できません".into());
+    }
+
     pub fn settings_target_server_id(&self) -> Option<&str> {
         self.managed_host.as_deref().or_else(|| host_id(self))
     }
@@ -98,21 +165,25 @@ impl State {
     }
 
     pub(crate) fn refresh_settings_host(&mut self) {
-        if self.managed_host.is_some() {
+        if self.settings_section == SettingsSection::Devices {
+            self.fetch_host_devices();
+        }
+        if self.managed_host.is_some() || self.settings_section.uses_daemon_config() {
             self.request_remote_settings(None);
         } else if self.settings_section == SettingsSection::Plugins {
             send_host_command(self, BridgeCommand::RefreshPlugins);
         }
-        if self.settings_section == SettingsSection::Providers {
+        self.fetch_host_remote_data();
+        if matches!(self.settings_section, SettingsSection::Providers | SettingsSection::AgentProfiles) {
             request_host_providers(self);
         }
     }
 
     pub(super) fn request_remote_settings(&mut self, enabled: Option<bool>) {
-        let Some(server_id) = self.managed_host.clone() else {
+        let Some(server_id) = self.settings_target_server_id().map(str::to_owned) else {
             return;
         };
-        if self.remote_settings.busy {
+        if self.remote_settings.busy || self.remote_settings.daemon_config_saving {
             return;
         }
         let command = match enabled {
@@ -121,6 +192,7 @@ impl State {
         };
         let sent = self.settings_online() && send_host_command(self, command);
         self.remote_settings.busy = sent;
+        self.remote_settings.daemon_config_error = (!sent).then(|| "ホストが利用できません".into());
         self.remote_settings.error = (!sent).then(|| "ホストが利用できません".into());
     }
 }

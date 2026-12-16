@@ -9,6 +9,7 @@ use paseo_protocol::{
 use rune::{Color, El, Icon, SurfaceFit, el, icon, row, text};
 use rune_kit::{Kit, Menu, MenuItem};
 
+use crate::i18n::{tr, trf};
 use crate::icons;
 use crate::sidebar_actions::{
     choose_editor, git_action_unavailable, open_in_editor, preferred_editor, primary_git_action,
@@ -96,8 +97,9 @@ pub(super) fn open_in_editor_button(
     kit: &Kit,
     layer: &mut Vec<El>,
 ) -> Option<El> {
+    let lang = state.settings.lang();
     let preferred = preferred_editor(state)?;
-    let label = format!("{}でワークスペースを開く", preferred.label);
+    let label = trf(lang, "{0}でワークスペースを開く", &[&preferred.label]);
     let primary = el()
         .key("workspace-open-in-editor-primary")
         .role("button")
@@ -113,10 +115,15 @@ pub(super) fn open_in_editor_button(
     let mut frame = split_frame("workspace-open-in-editor", t).child(primary);
     if state.available_editors().nth(1).is_some() {
         let open = state.open_menu == Some(ShellMenu::Editor);
-        let caret = split_caret("workspace-open-in-editor-caret", "エディタを選択", open, t)
-            .on_press(|state: &mut State| toggle_menu(state, ShellMenu::Editor));
+        let caret = split_caret(
+            "workspace-open-in-editor-caret",
+            tr(lang, "エディタを選択"),
+            open,
+            t,
+        )
+        .on_press(|state: &mut State| toggle_menu(state, ShellMenu::Editor));
         let mut menu = Menu::new("workspace-open-in-editor-menu")
-            .label("エディタを選択")
+            .label(tr(lang, "エディタを選択"))
             .trigger(caret)
             .open(open)
             .min_width(148.0);
@@ -168,20 +175,26 @@ pub(super) fn git_actions_button(
     kit: &Kit,
     layer: &mut Vec<El>,
 ) -> Option<El> {
+    let lang = state.settings.lang();
     let git = workspace.git.as_ref()?;
     let primary = primary_git_action(workspace);
     let progress = state.git_actions.get(&workspace.id);
     let pending = progress.is_some_and(|entry| entry.status == GitActionStatus::Pending);
     let caption = |action: GitAction| match progress {
         Some(entry) if entry.action == action => match entry.status {
-            GitActionStatus::Pending => action.pending_label().to_owned(),
-            GitActionStatus::Succeeded => action.success_label().to_owned(),
+            GitActionStatus::Pending => tr(lang, action.pending_label()).to_owned(),
+            GitActionStatus::Succeeded => tr(lang, action.success_label()).to_owned(),
         },
-        _ if action == GitAction::UpdateFromBase => format!(
-            "{}から更新",
-            git.base_ref.as_deref().map(base_label).unwrap_or("ベース")
+        _ if action == GitAction::UpdateFromBase => trf(
+            lang,
+            "{0}から更新",
+            &[git
+                .base_ref
+                .as_deref()
+                .map(base_label)
+                .unwrap_or(tr(lang, "ベース"))],
         ),
-        _ => action.label().to_owned(),
+        _ => tr(lang, action.label()).to_owned(),
     };
     let mut frame = split_frame("changes-actions", t);
     let open = state.open_menu == Some(ShellMenu::Git);
@@ -209,12 +222,17 @@ pub(super) fn git_actions_button(
         } else {
             button.on_press(move |state: &mut State| run_git_action(state, action))
         });
-        split_caret("changes-primary-cta-caret", "その他のオプション", open, t)
+        split_caret(
+            "changes-primary-cta-caret",
+            tr(lang, "その他のオプション"),
+            open,
+            t,
+        )
     } else {
         row()
             .key("changes-primary-cta-caret")
             .role("button")
-            .label("Git 操作")
+            .label(tr(lang, "Git 操作"))
             .focusable(true)
             .expanded(open)
             .h_full()
@@ -227,7 +245,7 @@ pub(super) fn git_actions_button(
     }
     .on_press(|state: &mut State| toggle_menu(state, ShellMenu::Git));
     let mut menu = Menu::new("changes-primary-cta-menu")
-        .label("その他のオプション")
+        .label(tr(lang, "その他のオプション"))
         .trigger(caret)
         .open(open)
         .min_width(200.0);
@@ -240,7 +258,7 @@ pub(super) fn git_actions_button(
         let item = match git_action_unavailable(git, action) {
             Some(message) => item
                 .lead(icon(git_icon(action), metrics::ICON_SM).color(t.foreground_extra_muted))
-                .help(message),
+                .help(tr(lang, message)),
             None => item.icon(git_icon(action)),
         };
         menu = menu.item(if pending {
@@ -251,9 +269,9 @@ pub(super) fn git_actions_button(
     }
     // Archive has its own preflight and pending state, independent of checkout actions.
     let label = if crate::sidebar_archive::row_busy(state, workspace) {
-        "アーカイブ中..."
+        tr(lang, "アーカイブ中...")
     } else {
-        "ワークスペースをアーカイブ"
+        tr(lang, "ワークスペースをアーカイブ")
     };
     let archive = MenuItem::new(label)
         .key("workspace-archive-action")
@@ -359,6 +377,7 @@ pub(super) fn scripts_button(
     kit: &Kit,
     layer: &mut Vec<El>,
 ) -> Option<El> {
+    let lang = state.settings.lang();
     use crate::bridge::SetupCommand;
     let scripts = state.workspace_scripts()?;
     let open = state.open_menu == Some(ShellMenu::Scripts);
@@ -369,7 +388,7 @@ pub(super) fn scripts_button(
     };
     let mut trigger = split_frame("workspace-scripts", t)
         .role("button")
-        .label("スクリプト")
+        .label(tr(lang, "スクリプト"))
         .focusable(true)
         .expanded(open)
         .center_y()
@@ -392,7 +411,7 @@ pub(super) fn scripts_button(
     }
     trigger.push_child(icon(&icons::CHEVRON_DOWN, metrics::ICON_MD).color(t.foreground_muted));
     let mut menu = Menu::new("workspace-scripts-menu")
-        .label("スクリプト")
+        .label(tr(lang, "スクリプト"))
         .trigger(trigger)
         .open(open)
         .min_width(208.0);
@@ -401,10 +420,10 @@ pub(super) fn scripts_button(
         let running = script.lifecycle == Running;
         let tone = script_status(script);
         let action = match tone {
-            ScriptTone::Idle => "開始",
-            ScriptTone::Running => "実行中 · 停止",
-            ScriptTone::Healthy => "正常 · 停止",
-            ScriptTone::Unhealthy => "異常 · 停止",
+            ScriptTone::Idle => tr(lang, "開始"),
+            ScriptTone::Running => tr(lang, "実行中 · 停止"),
+            ScriptTone::Healthy => tr(lang, "正常 · 停止"),
+            ScriptTone::Unhealthy => tr(lang, "異常 · 停止"),
         };
         let glyph = if script.kind == Service {
             &icons::GLOBE

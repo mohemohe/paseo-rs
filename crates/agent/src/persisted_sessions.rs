@@ -1,4 +1,8 @@
 //! Blocking, offline discovery and replay of Claude Code project transcripts.
+mod replay;
+mod workflow;
+use replay::{ChildHistoryEntry, subtitle, translate};
+
 use std::cmp::Reverse;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, ErrorKind};
@@ -30,15 +34,7 @@ pub struct SessionHistoryEntry {
 }
 
 pub fn claude_config_dir() -> io::Result<PathBuf> {
-    std::env::var_os("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .or_else(|| std::env::home_dir().map(|home| home.join(".claude")))
-        .ok_or_else(|| {
-            io::Error::new(
-                ErrorKind::NotFound,
-                "Cannot resolve Claude config directory",
-            )
-        })
+    crate::login_shell::claude_config_dir(&Default::default())
 }
 
 pub fn claude_project_dir(root: &Path, cwd: &Path) -> PathBuf {
@@ -194,10 +190,17 @@ fn collect_candidates(
 }
 
 pub(crate) fn records(file: File, mut visit: impl FnMut(Value)) -> io::Result<()> {
+    all_records(file, |row| {
+        if row["isSidechain"] != true {
+            visit(row);
+        }
+    })
+}
+
+fn all_records(file: File, mut visit: impl FnMut(Value)) -> io::Result<()> {
     for line in BufReader::new(file).split(b'\n') {
         if let Ok(row) = serde_json::from_slice::<Value>(&line?)
             && row.is_object()
-            && row["isSidechain"] != true
         {
             visit(row);
         }
@@ -385,6 +388,9 @@ fn content_frame(mut row: Value, session_id: &str) -> Option<ClaudeInboundFrame>
         let prompt = attachment.get_mut("prompt")?.take();
         row = json!({"type":"user","uuid":attachment["source_uuid"],"message":{"content":prompt}});
     }
+    if row["type"] == "system" && row["subtype"] == "compact_boundary" {
+        return crate::ClaudeWireCodec::decode_line(&row.to_string()).ok();
+    }
     let user = match row["type"].as_str()? {
         "user" => true,
         "assistant" => false,
@@ -410,8 +416,13 @@ fn content_frame(mut row: Value, session_id: &str) -> Option<ClaudeInboundFrame>
                 }
             }
         }
+        // Live image-only submissions have an empty text prompt. Keep its
+        // identity without replaying the base64 payload or nested tool images.
+        let image_only = !synthetic(&row)
+            && !blocks.is_empty()
+            && blocks.iter().all(|block| block["type"] == "image");
         blocks.retain(|b| b["type"] == "tool_result");
-        if !parts.is_empty() {
+        if image_only || !parts.is_empty() {
             blocks.insert(0, json!({"type":"text","text":parts.join("\n\n")}));
         }
         *content = Value::Array(blocks);
@@ -449,33 +460,9 @@ pub fn read_session_history(
     let Some((file, _)) = transcript(root, session_id, cwd)? else {
         return Ok(Vec::new());
     };
-    let mut translator = ClaudeEventTranslator::new();
-    let mut history = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    records(file, |row| {
-        if row["isCompactSummary"] == true {
-            return;
-        }
-        let timestamp = trimmed(&row["timestamp"]);
-        let uuid = trimmed(&row["uuid"]);
-        let Some(frame) = content_frame(row, session_id) else {
-            return;
-        };
-        if let Some(id) = uuid
-            && !seen.insert(id)
-        {
-            return;
-        }
-        for event in translator.translate_content(&frame) {
-            if let AgentStreamEvent::Timeline { item, .. } = event {
-                history.push(SessionHistoryEntry {
-                    timestamp: timestamp.clone(),
-                    item: *item,
-                });
-            }
-        }
-    })?;
-    Ok(history)
+    let mut history = replay::Translator::default();
+    records(file, |row| history.push(row, session_id, true))?;
+    Ok(history.entries)
 }
 
 #[cfg(test)]

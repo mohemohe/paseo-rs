@@ -31,6 +31,7 @@ pub async fn discover_claude_models(
     let cwd = env
         .get("HOME")
         .map(Into::into)
+        .or_else(|| crate::login_shell::var("HOME").map(Into::into))
         .or_else(std::env::home_dir)
         .ok_or_else(|| {
             ClaudeError::io("resolve home", std::io::Error::other("no home directory"))
@@ -91,6 +92,7 @@ async fn discover(
     let mut command = Command::new(&spec.program);
     command
         .args(spec.args)
+        .envs(crate::login_shell::child_env())
         .envs(spec.env)
         .current_dir(spec.cwd)
         .stdin(Stdio::piped())

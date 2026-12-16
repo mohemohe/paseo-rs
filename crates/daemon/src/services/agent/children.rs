@@ -1,5 +1,5 @@
 use std::cell::OnceCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use paseo_core::database::{DaemonDatabase, DatabaseResult, open_daemon_database};
 use paseo_core::timeline::{
@@ -8,7 +8,7 @@ use paseo_core::timeline::{
     create_sqlite_timeline_backend,
 };
 use paseo_protocol::{
-    AgentTimelineCursor, AgentTimelineDirection as Direction, AgentTimelineItem,
+    AgentStreamEvent, AgentTimelineCursor, AgentTimelineDirection as Direction, AgentTimelineItem,
     AgentTimelineSeqRange, AgentTimelineWindow, OptionalNullable, ProviderSubagentDescriptor,
     ProviderSubagentListResponsePayload, ProviderSubagentState, ProviderSubagentStatus,
     ProviderSubagentTimelineProjection, ProviderSubagentTimelineResponsePayload,
@@ -18,9 +18,14 @@ use paseo_protocol::{
 
 use super::iso8601_utc_now;
 
+pub(super) type ChildHistory = Vec<(Option<String>, AgentStreamEvent)>;
+
+pub(super) type Children = std::sync::Arc<tokio::sync::Mutex<ChildStore>>;
+
 #[derive(Default)]
-pub(super) struct Children {
+pub(super) struct ChildStore {
     parents: HashMap<String, HashMap<String, ProviderSubagentDescriptor>>,
+    retired: HashMap<String, HashSet<String>>,
     // Use the same incremental projection and cursor rules as the main timeline,
     // while keeping child history scoped to the lifetime of the descriptors.
     timelines: OnceCell<Result<DaemonDatabase, String>>,
@@ -32,7 +37,7 @@ fn update(payload: ProviderSubagentUpdatePayload) -> SessionOutboundMessage {
     }
 }
 
-impl Children {
+impl ChildStore {
     pub(super) fn retire(
         &mut self,
         parent: &str,
@@ -53,6 +58,10 @@ impl Children {
         let mut messages = Vec::new();
         for subagent_id in super::rewind::spawned_children(rows, &descriptors) {
             children.remove(&subagent_id);
+            self.retired
+                .entry(parent.to_owned())
+                .or_default()
+                .insert(subagent_id.clone());
             if let Some(Ok(database)) = self.timelines.get()
                 && let Err(error) = create_sqlite_timeline_backend(database)
                     .delete(&TimelineScope::child(parent, &subagent_id))
@@ -94,14 +103,65 @@ impl Children {
         operation(&backend, &scope).map_err(|e| e.to_string())
     }
 
+    pub(super) fn apply_history(
+        &mut self,
+        parent: &str,
+        history: ChildHistory,
+    ) -> Vec<SessionOutboundMessage> {
+        // Snapshot once so the declaration of a new child doesn't suppress its own rows.
+        let mut held = self.retired.get(parent).cloned().unwrap_or_default();
+        if let Some(children) = self.parents.get(parent) {
+            held.extend(children.keys().cloned());
+        }
+        let mut messages = Vec::new();
+        for (timestamp, event) in history {
+            match event {
+                AgentStreamEvent::ProviderSubagentUpserted { provider, subagent }
+                    if !held.contains(&subagent.id) =>
+                {
+                    messages.extend(self.upsert_at(
+                        parent,
+                        provider,
+                        subagent,
+                        timestamp.unwrap_or_else(iso8601_utc_now),
+                    ));
+                }
+                AgentStreamEvent::ProviderSubagentTimeline {
+                    provider,
+                    subagent_id,
+                    item,
+                } if !held.contains(&subagent_id) => {
+                    messages.extend(self.append_at(
+                        parent,
+                        provider,
+                        subagent_id,
+                        item,
+                        timestamp.unwrap_or_else(iso8601_utc_now),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        messages
+    }
+
     pub(super) fn upsert(
         &mut self,
         parent: &str,
         provider: String,
         state: ProviderSubagentState,
     ) -> Vec<SessionOutboundMessage> {
+        self.upsert_at(parent, provider, state, iso8601_utc_now())
+    }
+
+    fn upsert_at(
+        &mut self,
+        parent: &str,
+        provider: String,
+        state: ProviderSubagentState,
+        now: String,
+    ) -> Vec<SessionOutboundMessage> {
         let children = self.parents.entry(parent.to_owned()).or_default();
-        let now = iso8601_utc_now();
         let previous = children.get(&state.id);
         let descriptor = ProviderSubagentDescriptor {
             id: state.id,
@@ -135,13 +195,24 @@ impl Children {
         id: String,
         item: AgentTimelineItem,
     ) -> Vec<SessionOutboundMessage> {
+        self.append_at(parent, provider, id, item, iso8601_utc_now())
+    }
+
+    fn append_at(
+        &mut self,
+        parent: &str,
+        provider: String,
+        id: String,
+        item: AgentTimelineItem,
+        timestamp: String,
+    ) -> Vec<SessionOutboundMessage> {
         let mut pushes = Vec::new();
         if !self
             .parents
             .get(parent)
             .is_some_and(|children| children.contains_key(&id))
         {
-            pushes = self.upsert(
+            pushes = self.upsert_at(
                 parent,
                 provider.clone(),
                 ProviderSubagentState {
@@ -154,9 +225,9 @@ impl Children {
                     subtitle: None,
                     cwd: None,
                 },
+                timestamp.clone(),
             );
         }
-        let timestamp = iso8601_utc_now();
         let appended = self.with_timeline(TimelineScope::child(parent, &id), |backend, scope| {
             let mut entry = TimelineEntry::new(serde_json::to_value(&item)?);
             entry.provider = Some(provider.clone());
@@ -348,7 +419,7 @@ mod tests {
 
     #[test]
     fn rewind_deletes_descendant_history_and_preserves_unrelated_children() {
-        let mut children = Children::default();
+        let mut children = ChildStore::default();
         for (id, parent, tool) in [
             ("child", None, "retired"),
             ("nested", Some("child"), "inner"),
@@ -384,8 +455,33 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(children.retire("root", &[row]).len(), 2);
+        // Neither a retired child (including descendants) nor the retained sibling
+        // may be changed. All rows for a new id in this same batch are accepted.
+        let history = ["child", "nested", "sibling", "new", "new"].map(|id| {
+            (
+                None,
+                AgentStreamEvent::ProviderSubagentTimeline {
+                    provider: "claude".into(),
+                    subagent_id: id.into(),
+                    item: AgentTimelineItem::AssistantMessage {
+                        text: id.into(),
+                        message_id: None,
+                    },
+                },
+            )
+        });
+        let updates = children.apply_history("root", history.into());
+        assert_eq!(updates.len(), 3); // implicit upsert and two rows
         let db = children.timelines.get().unwrap().as_ref().unwrap();
         let backend = create_sqlite_timeline_backend(db);
+        assert_eq!(
+            backend
+                .head(&TimelineScope::child("root", "new"))
+                .unwrap()
+                .unwrap()
+                .seq,
+            2
+        );
         for id in ["child", "nested", "sibling"] {
             let retained = id == "sibling";
             assert_eq!(children.parents["root"].contains_key(id), retained);
@@ -397,7 +493,7 @@ mod tests {
     #[test]
     fn pages_folded_tool_calls_and_assistant_chunks_by_source_cursor() {
         use paseo_protocol::{ToolCallDetail, ToolCallStatus};
-        let mut children = Children::default();
+        let mut children = ChildStore::default();
         let tool = |status| AgentTimelineItem::ToolCall {
             agent_message: None,
             call_id: "call".into(),
@@ -424,7 +520,7 @@ mod tests {
         }
         let page = |direction, cursor| {
             let SessionOutboundMessage::ProviderSubagentTimelineResponse { payload } =
-                Children::timeline(
+                ChildStore::timeline(
                     Some(&children),
                     "r".into(),
                     "parent".into(),
@@ -475,7 +571,7 @@ mod tests {
 
     #[test]
     fn implicit_child_preserves_descriptor_and_pages_across_upserts() {
-        let mut children = Children::default();
+        let mut children = ChildStore::default();
         for i in 1..=4 {
             let pushes = children.append(
                 "parent",
@@ -522,7 +618,7 @@ mod tests {
         assert_eq!(descriptor.created_at, created);
         let page = |direction, cursor, limit| {
             let SessionOutboundMessage::ProviderSubagentTimelineResponse { payload } =
-                Children::timeline(
+                ChildStore::timeline(
                     Some(&children),
                     "r".into(),
                     "parent".into(),
@@ -564,7 +660,7 @@ mod tests {
         assert_eq!(stale.rows[0].seq, 4);
         let gap = page(None, cursor(8), Some(1));
         assert!(gap.gap && gap.reset && !gap.stale_cursor);
-        let missing = Children::timeline(
+        let missing = ChildStore::timeline(
             Some(&children),
             "r".into(),
             "other".into(),

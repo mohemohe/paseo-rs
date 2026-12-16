@@ -60,41 +60,41 @@ pub(super) async fn remote_settings(
     enabled: Option<bool>,
 ) -> BridgeEvent {
     let mut info = None;
-    let plugins_enabled = async {
+    let config = async {
         let mut client = host_client(connector, &server_id).await?;
         info = Some(server_info_view(&client));
-        match enabled {
-            Some(enabled) => set_plugins_enabled(&mut client, enabled).await,
+        let config = match enabled {
+            Some(enabled) => client
+                .set_daemon_config(paseo_protocol::MutableDaemonConfigPatch {
+                    plugins_enabled: Some(enabled),
+                    ..Default::default()
+                })
+                .await
+                .map_err(plugin_error_message)?,
             None => client
                 .get_daemon_config()
                 .await
-                .map(|config| config.plugins_enabled.unwrap_or(false))
-                .map_err(connected_host_error),
-        }
+                .map_err(connected_host_error)?,
+        };
+        serde_json::to_value(config).map_err(|e| e.to_string())
     }
     .await;
     BridgeEvent::RemoteSettings {
         server_id,
         info,
-        plugins_enabled,
+        config,
     }
 }
 
-async fn status(client: &mut DaemonClient) -> Result<Box<DaemonGetStatusResponsePayload>, String> {
-    let id = new_request_id();
-    let request = paseo_client::daemon_status_request(&id, false);
-    match client
-        .request(request, &id)
+pub(super) async fn status(client: &mut DaemonClient) -> Result<DaemonGetStatusResponsePayload, String> {
+    let status = client
+        .daemon_status(false)
         .await
-        .map_err(connected_host_error)?
-    {
-        SessionOutboundMessage::DaemonGetStatusResponse { payload }
-            if payload.server_id == client.server_info().server_id.as_str() =>
-        {
-            Ok(payload)
-        }
-        _ => Err("デーモンの状態を確認できませんでした".into()),
+        .map_err(connected_host_error)?;
+    if status.server_id != client.server_info().server_id.as_str() {
+        return Err("デーモンの状態を確認できませんでした".into());
     }
+    Ok(status)
 }
 
 #[derive(Clone, Copy)]
@@ -126,9 +126,9 @@ pub(crate) fn restart_complete(
     expected: &str,
     actual: &str,
     evidence: RestartEvidence<'_>,
-) -> Result<bool, String> {
+) -> Result<bool, &'static str> {
     if expected != actual {
-        return Err("再接続先のホストが異なります。".into());
+        return Err("再接続先のホストが異なります。");
     }
     Ok(match evidence {
         RestartEvidence::ManagerHandshake { acknowledged } => acknowledged,
@@ -181,6 +181,7 @@ async fn wait_for_replacement(
 pub(super) async fn restart_host(
     connector: &ComposerConnector,
     server_id: &str,
+    kill_terminals: bool,
 ) -> Result<(), String> {
     let mut client = host_client(connector, server_id).await?;
     let remote = server_id != connector.manager_id;
@@ -190,7 +191,10 @@ pub(super) async fn restart_host(
         None
     };
     match client
-        .restart_server(Some(format!("settings_daemon_restart_{server_id}")))
+        .restart_server_with(
+            Some(format!("settings_daemon_restart_{server_id}")),
+            kill_terminals.then_some(true),
+        )
         .await
     {
         Ok(_) => {}

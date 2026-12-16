@@ -2,7 +2,7 @@ use super::*;
 use crate::preferences::{SendBehavior, SendShortcut, TurnDisplayMode};
 use crate::state::update_settings;
 
-fn segments<T: Copy + Eq + 'static, const N: usize>(
+pub(super) fn segments<T: Copy + Eq + 'static, const N: usize>(
     key: &'static str,
     label: &'static str,
     current: T,
@@ -56,9 +56,10 @@ fn segments<T: Copy + Eq + 'static, const N: usize>(
 
 pub(super) fn chat_page(state: &State, t: &Theme) -> El {
     let s = &state.settings;
+    let lang = s.lang();
     let shortcut = segments(
         "settings-send-shortcut",
-        "送信ショートカット",
+        tr(lang, "送信ショートカット"),
         s.send_shortcut,
         [
             (SendShortcut::Enter, "enter", "Enter"),
@@ -69,12 +70,12 @@ pub(super) fn chat_page(state: &State, t: &Theme) -> El {
     );
     let behavior = segments(
         "settings-send-behavior",
-        "デフォルトの送信",
+        tr(lang, "デフォルトの送信"),
         s.send_behavior,
         [
-            (SendBehavior::Interrupt, "interrupt", "中断"),
-            (SendBehavior::Steer, "steer", "指示"),
-            (SendBehavior::Queue, "queue", "キュー"),
+            (SendBehavior::Interrupt, "interrupt", tr(lang, "中断")),
+            (SendBehavior::Steer, "steer", tr(lang, "指示")),
+            (SendBehavior::Queue, "queue", tr(lang, "キュー")),
         ],
         |state, value| update_settings(state, |s| s.send_behavior = value),
         t,
@@ -82,22 +83,34 @@ pub(super) fn chat_page(state: &State, t: &Theme) -> El {
     let (key, suffix) = match s.send_shortcut {
         SendShortcut::Enter if !state.supports_agent_message_queue() => ("Enter", ""),
         SendShortcut::Enter if s.send_behavior == SendBehavior::Queue => {
-            ("Enter", "Command/Ctrl+Enterで送信。")
+            ("Enter", tr(lang, "Command/Ctrl+Enterで送信。"))
         }
-        SendShortcut::Enter => ("Enter", "Command/Ctrl+Enterでキューに追加。"),
-        SendShortcut::ModEnter => ("⌘+Enter", "Enterで改行します。"),
+        SendShortcut::Enter => ("Enter", tr(lang, "Command/Ctrl+Enterでキューに追加。")),
+        SendShortcut::ModEnter => ("⌘+Enter", tr(lang, "Enterで改行します。")),
     };
     let hint = match s.send_behavior {
-        SendBehavior::Interrupt => format!("エージェント実行中、{key}で中断します。{suffix}"),
-        SendBehavior::Steer => {
-            format!("エージェント実行中、{key}で現在のターンに指示を送ります。{suffix}")
-        }
-        SendBehavior::Queue if !state.supports_agent_message_queue() => {
-            "キュー非対応のホストでは現在のターンに指示を送ります。".into()
-        }
-        SendBehavior::Queue => format!("エージェント実行中、{key}でキューに追加します。{suffix}"),
+        SendBehavior::Interrupt => trf(
+            lang,
+            "エージェント実行中、{0}で中断します。{1}",
+            &[key, suffix],
+        ),
+        SendBehavior::Steer => trf(
+            lang,
+            "エージェント実行中、{0}で現在のターンに指示を送ります。{1}",
+            &[key, suffix],
+        ),
+        SendBehavior::Queue if !state.supports_agent_message_queue() => tr(
+            lang,
+            "キュー非対応のホストでは現在のターンに指示を送ります。",
+        )
+        .into(),
+        SendBehavior::Queue => trf(
+            lang,
+            "エージェント実行中、{0}でキューに追加します。{1}",
+            &[key, suffix],
+        ),
     };
-    let label = "常に思考プロセスを展開";
+    let label = tr(lang, "常に思考プロセスを展開");
     let reasoning = switch(
         "settings-auto-expand-reasoning",
         label,
@@ -112,25 +125,25 @@ pub(super) fn chat_page(state: &State, t: &Theme) -> El {
     );
     let display = segments(
         "settings-chat-display",
-        "チャットの表示",
+        tr(lang, "チャットの表示"),
         s.turn_display_mode,
         [
-            (TurnDisplayMode::All, "full", "すべて"),
+            (TurnDisplayMode::All, "full", tr(lang, "すべて")),
             (
                 TurnDisplayMode::CollapseToolCalls,
                 "tools",
-                "ツール呼び出しを折りたたむ",
+                tr(lang, "ツール呼び出しを折りたたむ"),
             ),
             (
                 TurnDisplayMode::CollapseTurns,
                 "turns",
-                "ターンを折りたたむ",
+                tr(lang, "ターンを折りたたむ"),
             ),
         ],
         |state, value| update_settings(state, |s| s.turn_display_mode = value),
         t,
     );
-    let outline_label = "チャットのアウトライン";
+    let outline_label = tr(lang, "チャットのアウトライン");
     let outline = switch(
         "settings-chat-outline",
         outline_label,
@@ -139,37 +152,37 @@ pub(super) fn chat_page(state: &State, t: &Theme) -> El {
         t,
         |state| update_settings(state, |s| s.chat_outline_enabled = !s.chat_outline_enabled),
     );
-    page("settings-chat", "チャットとペイン", None, t)
-        .child(section("settings-sending", "送信", t).child(card(
+    page("settings-chat", tr(lang, "チャットとペイン"), None, t)
+        .child(section("settings-sending", tr(lang, "送信"), t).child(card(
             "settings-sending-card",
             vec![
-                setting_row("送信ショートカット", None, Some(shortcut), t),
-                setting_row("デフォルトの送信", Some(hint), Some(behavior), t),
+                setting_row(tr(lang, "送信ショートカット"), None, Some(shortcut), t),
+                setting_row(tr(lang, "デフォルトの送信"), Some(hint), Some(behavior), t),
             ],
             t,
         )))
         .child(
-            section("settings-detail-level", "詳細レベル", t).child(card(
+            section("settings-detail-level", tr(lang, "詳細レベル"), t).child(card(
                 "settings-detail-level-card",
                 vec![
                     setting_row(
                         label,
                         Some(
-                            "デフォルトでAIのエージェント思考・推論ブロックを完全に展開して表示します"
+                            tr(lang, "デフォルトでAIのエージェント思考・推論ブロックを完全に展開して表示します")
                                 .into(),
                         ),
                         Some(reasoning),
                         t,
                     ),
                     setting_row(
-                        "チャットの表示",
-                        Some("チャットに表示するエージェントの作業量".into()),
+                        tr(lang, "チャットの表示"),
+                        Some(tr(lang, "チャットに表示するエージェントの作業量").into()),
                         Some(display),
                         t,
                     ),
                     setting_row(
                         outline_label,
-                        Some("プロンプト間を移動するためのアウトラインを表示します".into()),
+                        Some(tr(lang, "プロンプト間を移動するためのアウトラインを表示します").into()),
                         Some(outline),
                         t,
                     ),

@@ -1,5 +1,6 @@
 //! セッションをインポート. Like the command center, keep the search field outside the scroll area.
 
+use crate::i18n::{Lang, tr, trf};
 use paseo_protocol::{RecentProviderSessionDescriptor, RequiredNullable};
 use rune::{El, ScrollSpec, col, icon, row, spacer, text};
 use rune_kit::{Dialog, Kit, TextInput};
@@ -12,12 +13,13 @@ use crate::theme::{Theme, type_scale};
 use crate::view::{action_button, icon_button, provider_icon};
 
 pub(crate) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
+    let lang = state.settings.lang();
     let Some(sheet) = &state.import_session else {
         return;
     };
     let ready = state.is_connected() && state.import_supported;
     let busy = sheet.pending.is_some();
-    let header = sheet_header(sheet, ready, t);
+    let header = sheet_header(lang, sheet, ready, t);
     let mut body = col().key("import-session").w_full().child(header);
     if ready && state.import_search {
         body.push_child(
@@ -28,8 +30,8 @@ pub(crate) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
                 .border_sides([0., 0., 1., 0.], t.border)
                 .child(
                     TextInput::new(&sheet.query)
-                        .label("セッションを検索")
-                        .placeholder("セッションを検索...")
+                        .label(tr(lang, "セッションを検索"))
+                        .placeholder(tr(lang, "セッションを検索..."))
                         .leading_icon(&icons::SEARCH)
                         .plain()
                         .width(None)
@@ -45,7 +47,7 @@ pub(crate) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
         );
     }
     add_results(&mut body, state, sheet, t);
-    Dialog::new("import-session-dialog", TITLE)
+    Dialog::new("import-session-dialog", tr(lang, TITLE))
         .open(true)
         .header(false)
         .width(580.)
@@ -56,7 +58,7 @@ pub(crate) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
         .build(kit, layer);
 }
 
-fn sheet_header(sheet: &ImportSession, ready: bool, t: &Theme) -> El {
+fn sheet_header(lang: Lang, sheet: &ImportSession, ready: bool, t: &Theme) -> El {
     let busy = sheet.pending.is_some();
     let mut header = row()
         .w_full()
@@ -64,19 +66,26 @@ fn sheet_header(sheet: &ImportSession, ready: bool, t: &Theme) -> El {
         .gap(6.)
         .px(14.)
         .py(10.)
-        .child(text(TITLE).font(type_scale::lg()).color(t.foreground))
+        .child(
+            text(tr(lang, TITLE))
+                .font(type_scale::lg())
+                .color(t.foreground),
+        )
         .child(spacer());
     if ready {
         if sheet.workspace.is_some() {
             let scope = if sheet.scoped {
-                "このワークスペース"
+                tr(lang, "このワークスペース")
             } else {
-                "すべて"
+                match lang {
+                    Lang::Ja => "すべて",
+                    Lang::En => "All",
+                }
             };
             let change = if sheet.scoped {
-                "すべて表示"
+                tr(lang, "すべて表示")
             } else {
-                "このワークスペース"
+                tr(lang, "このワークスペース")
             };
             header.push_child(text(scope).font(type_scale::sm()).color(t.foreground_muted));
             header.push_child(action_button(
@@ -93,7 +102,7 @@ fn sheet_header(sheet: &ImportSession, ready: bool, t: &Theme) -> El {
             icon_button(
                 "import-session-refresh",
                 &icons::ROTATE_CW,
-                "セッションを更新",
+                tr(lang, "セッションを更新"),
                 28.,
                 16.,
                 t.foreground_muted,
@@ -107,7 +116,7 @@ fn sheet_header(sheet: &ImportSession, ready: bool, t: &Theme) -> El {
         icon_button(
             "import-session-close",
             &icons::X,
-            "閉じる",
+            tr(lang, "閉じる"),
             28.,
             16.,
             t.foreground_muted,
@@ -120,28 +129,39 @@ fn sheet_header(sheet: &ImportSession, ready: bool, t: &Theme) -> El {
 }
 
 fn add_results(body: &mut El, state: &State, sheet: &ImportSession, t: &Theme) {
+    let lang = state.settings.lang();
     if !state.is_connected() {
         body.push_child(message(
-            "セッションをインポートするにはホストに接続してください",
+            tr(
+                lang,
+                "セッションをインポートするにはホストに接続してください",
+            ),
             false,
             t,
         ));
     } else if !state.import_supported {
         body.push_child(message(
-            "セッションをインポートするにはホストを更新してください。",
+            tr(
+                lang,
+                "セッションをインポートするにはホストを更新してください。",
+            ),
             false,
             t,
         ));
     } else {
         if sheet.failed_import {
             body.push_child(message(
-                "選択したセッションをインポートできませんでした。",
+                tr(lang, "選択したセッションをインポートできませんでした。"),
                 true,
                 t,
             ));
         }
         if sheet.failed_list {
-            body.push_child(message("最近のセッションを読み込めませんでした", true, t));
+            body.push_child(message(
+                tr(lang, "最近のセッションを読み込めませんでした"),
+                true,
+                t,
+            ));
         }
         for error in &sheet.errors {
             let provider = if error.provider == "claude" {
@@ -151,7 +171,7 @@ fn add_results(body: &mut El, state: &State, sheet: &ImportSession, t: &Theme) {
             };
             body.push_child(
                 message(
-                    format!("{provider} のセッションを読み込めませんでした"),
+                    trf(lang, "{0} のセッションを読み込めませんでした", &[provider]),
                     true,
                     t,
                 )
@@ -159,14 +179,21 @@ fn add_results(body: &mut El, state: &State, sheet: &ImportSession, t: &Theme) {
             );
         }
         if sheet.loading {
-            body.push_child(message("最近のセッションを読み込み中...", false, t));
+            body.push_child(message(
+                tr(lang, "最近のセッションを読み込み中..."),
+                false,
+                t,
+            ));
         } else if sheet.entries.is_empty() && !sheet.failed_list && sheet.errors.is_empty() {
             let empty = if !sheet.query.text.trim().is_empty() {
-                "検索に一致するセッションがありません。"
+                tr(lang, "検索に一致するセッションがありません。")
             } else if sheet.filtered > 0 {
-                "最近のセッションはすでにすべてインポートされています。"
+                tr(
+                    lang,
+                    "最近のセッションはすでにすべてインポートされています。",
+                )
             } else {
-                "インポートする最近のセッションがありません。"
+                tr(lang, "インポートする最近のセッションがありません。")
             };
             body.push_child(message(empty, false, t));
         }
@@ -177,16 +204,16 @@ fn add_results(body: &mut El, state: &State, sheet: &ImportSession, t: &Theme) {
                     .unwrap_or_default()
                     .as_millis() as i64
             });
-            let mut list = col().role("list").label(TITLE).w_full().gap(2.);
+            let mut list = col().role("list").label(tr(lang, TITLE)).w_full().gap(2.);
             for (index, entry) in sheet.entries.iter().enumerate() {
-                list.push_child(session_row(entry, index, sheet, now, t));
+                list.push_child(session_row(lang, entry, index, sheet, now, t));
             }
             if sheet.more {
                 list.push_child(
                     action_button(
                         "import-session-load-more",
-                        "さらに読み込む",
-                        "さらに読み込む",
+                        tr(lang, "さらに読み込む"),
+                        tr(lang, "さらに読み込む"),
                         sheet.pending.is_none() && !sheet.loading,
                         t.surface2,
                         t.foreground,
@@ -223,7 +250,7 @@ fn message(label: impl Into<String>, error: bool, t: &Theme) -> El {
         })
 }
 
-fn session_labels(entry: &RecentProviderSessionDescriptor) -> (&str, &str) {
+fn session_labels(lang: Lang, entry: &RecentProviderSessionDescriptor) -> (&str, &str) {
     fn trimmed(value: &RequiredNullable<String>) -> Option<&str> {
         value.0.as_deref().map(str::trim).filter(|s| !s.is_empty())
     }
@@ -231,40 +258,41 @@ fn session_labels(entry: &RecentProviderSessionDescriptor) -> (&str, &str) {
     (
         trimmed(&entry.title)
             .or(first)
-            .unwrap_or("無題のセッション"),
+            .unwrap_or(tr(lang, "無題のセッション")),
         trimmed(&entry.last_prompt_preview)
             .or(first)
-            .unwrap_or("プロンプトのプレビューなし"),
+            .unwrap_or(tr(lang, "プロンプトのプレビューなし")),
     )
 }
 
-fn activity_label(date: &str, now: i64) -> String {
+fn activity_label(lang: Lang, date: &str, now: i64) -> String {
     let Some(ms) = iso_millis(date) else {
         return String::new();
     };
     let minutes = now.saturating_sub(ms) / 60_000;
     match minutes {
-        ..=0 => "たった今".into(),
-        1..=59 => format!("{minutes}分前"),
-        60..=1439 => format!("{}時間前", minutes / 60),
-        _ => format!("{}日前", minutes / 1440),
+        ..=0 => tr(lang, "たった今").into(),
+        1..=59 => trf(lang, "{0}分前", &[&minutes.to_string()]),
+        60..=1439 => trf(lang, "{0}時間前", &[&(minutes / 60).to_string()]),
+        _ => trf(lang, "{0}日前", &[&(minutes / 1440).to_string()]),
     }
 }
 
 fn session_row(
+    lang: Lang,
     entry: &RecentProviderSessionDescriptor,
     index: usize,
     sheet: &ImportSession,
     now: i64,
     t: &Theme,
 ) -> El {
-    let (title, preview) = session_labels(entry);
+    let (title, preview) = session_labels(lang, entry);
     let importing = sheet.pending == Some(index);
     let enabled = sheet.pending.is_none() && !sheet.loading;
     let status = if importing {
-        "インポート中...".into()
+        tr(lang, "インポート中...").into()
     } else {
-        activity_label(&entry.last_activity_at, now)
+        activity_label(lang, &entry.last_activity_at, now)
     };
     let heading = row()
         .w_full()
@@ -382,13 +410,13 @@ mod tests {
         entry.title = RequiredNullable::value("  title  ".into());
         entry.first_prompt_preview = RequiredNullable::value(" first ".into());
         entry.last_prompt_preview = RequiredNullable::value(" last ".into());
-        assert_eq!(session_labels(entry), ("title", "last"));
+        assert_eq!(session_labels(Lang::Ja, entry), ("title", "last"));
         entry.title = RequiredNullable::value(" ".into());
         entry.last_prompt_preview = RequiredNullable::null();
-        assert_eq!(session_labels(entry), ("first", "first"));
+        assert_eq!(session_labels(Lang::Ja, entry), ("first", "first"));
         entry.first_prompt_preview = RequiredNullable::null();
         assert_eq!(
-            session_labels(entry),
+            session_labels(Lang::Ja, entry),
             ("無題のセッション", "プロンプトのプレビューなし")
         );
     }

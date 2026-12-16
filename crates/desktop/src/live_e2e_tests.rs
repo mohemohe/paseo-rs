@@ -940,6 +940,154 @@ fn connected_hosts_observes_a_second_offline_test_daemon_going_online() {
 }
 
 #[test]
+fn manager_host_profiles_and_tools_round_trip() {
+    with_connected_hosts(|rt, _, _, _| {
+        let started = Instant::now();
+        rt.set_viewport((1280., 1400.), 1.);
+        rt.update(|s, _| {
+            s.onboarding = crate::state::Onboarding::Hidden;
+            crate::state::open_settings(s);
+        });
+        rt.frame(0.);
+        let ready = |rt: &Runtime<State>| {
+            let settings = &rt.state.remote_settings;
+            assert_eq!(settings.daemon_config_error, None);
+            settings.daemon_config.is_some() && !settings.busy && !settings.daemon_config_saving
+        };
+        rt.click("settings-nav-agent-profiles");
+        pump_until(rt, started, "profile providers", |rt| {
+            ready(rt) && matches!(&rt.state.host_providers, Some(Ok(list)) if !list.is_empty())
+        });
+        rt.click("agent-profile-add");
+        rt.click("agent-profile-name");
+        rt.paste("Reviewer");
+        rt.click("agent-profile-save");
+        pump_until(rt, started, "agent profile", |rt| {
+            ready(rt) && rt.state.host_config_str("/agentProfiles/0/name") == Some("Reviewer")
+        });
+
+        rt.click("settings-nav-terminals");
+        pump_until(rt, started, "terminal config", ready);
+        rt.click("terminal-profile-add");
+        rt.click("terminal-profile-name");
+        rt.paste("Shell");
+        rt.click("terminal-profile-command");
+        rt.paste("sh");
+        rt.click("terminal-profile-save");
+        pump_until(rt, started, "terminal profile", |rt| {
+            ready(rt) && rt.state.host_config_str("/terminalProfiles/4/command") == Some("sh")
+        });
+
+        rt.click("settings-nav-tools");
+        pump_until(rt, started, "tool groups", ready);
+        assert_eq!(
+            rt.state.host_config_bool("/tools/groups/schedules"),
+            Some(true)
+        );
+        rt.click("settings-tools-schedules");
+        pump_until(rt, started, "updated tool groups", |rt| {
+            ready(rt) && rt.state.host_config_bool("/tools/groups/schedules") == Some(false)
+        });
+        assert_eq!(
+            rt.state.host_config_str("/agentProfiles/0/name"),
+            Some("Reviewer")
+        );
+        assert_eq!(
+            rt.state.host_config_str("/terminalProfiles/4/name"),
+            Some("Shell")
+        );
+    });
+}
+
+#[test]
+fn manager_devices_status_clients_and_unsupported_pairing() {
+    with_connected_hosts(|rt, _, _, _| {
+        let started = Instant::now();
+        rt.update(|s, _| {
+            s.onboarding = crate::state::Onboarding::Hidden;
+            crate::state::open_settings(s);
+            crate::state::select_settings_section(s, crate::state::SettingsSection::Devices);
+        });
+        pump_until(rt, started, "manager devices", |rt| {
+            let devices = &rt.state.remote_settings.devices;
+            assert_eq!(devices.status_error, None);
+            assert_eq!(devices.clients_error, None);
+            assert_eq!(devices.pairing_error, None);
+            devices.tailscale.is_some()
+                && devices.clients.iter().any(|client| client.is_current_session)
+                && devices.unsupported
+        });
+    });
+}
+
+#[test]
+fn manager_daemon_config_round_trip() {
+    with_connected_hosts(|rt, tokio, _, home| {
+        let started = Instant::now();
+        rt.update(|s, _| {
+            s.onboarding = crate::state::Onboarding::Hidden;
+            crate::state::open_settings(s);
+            crate::state::select_settings_section(s, crate::state::SettingsSection::Daemon);
+        });
+        pump_until(rt, started, "manager config", |rt| {
+            assert_eq!(rt.state.remote_settings.daemon_config_error, None);
+            rt.state.host_config_bool("/resumeOnStartup") == Some(false)
+                && !rt.state.remote_settings.busy
+        });
+        rt.update(|s, _| {
+            s.set_host_daemon_config(json!({"resumeOnStartup": true, "resumePrompt": "続けて"}));
+        });
+        assert!(rt.state.remote_settings.daemon_config_saving);
+        pump_until(rt, started, "manager config saved", |rt| {
+            assert_eq!(rt.state.remote_settings.daemon_config_error, None);
+            !rt.state.remote_settings.daemon_config_saving
+                && rt.state.host_config_bool("/resumeOnStartup") == Some(true)
+                && rt.state.host_config_str("/resumePrompt") == Some("続けて")
+        });
+        let ConnectionStatus::Connected { endpoint } = &rt.state.connection else {
+            panic!("manager disconnected");
+        };
+        let mut client = tokio.block_on(test_client(endpoint, home));
+        tokio.block_on(client.set_daemon_config(
+            serde_json::from_value(json!({"resumePrompt": "外部変更"})).unwrap(),
+        )).unwrap();
+        pump_until(rt, started, "manager config notification", |rt| {
+            rt.state.host_config_str("/resumePrompt") == Some("外部変更")
+        });
+    });
+}
+
+#[test]
+fn connected_hosts_routes_remote_settings_data() {
+    with_connected_hosts(|rt, tokio, remote, home| {
+        let endpoint = remote.local_addr().to_string();
+        let checkout = home.join("remote-checkout");
+        assert!(git_checkout(&checkout));
+        create_workspace(tokio, &endpoint, home, &checkout);
+        let id = rt.state.connected_hosts[0].server_id.0.clone().unwrap();
+        rt.update(|s, _| {
+            s.onboarding = crate::state::Onboarding::Hidden;
+            crate::state::open_settings(s);
+            s.select_settings_host(Some(id.clone()));
+            crate::state::select_settings_section(s, crate::state::SettingsSection::Projects);
+        });
+        pump_until(rt, Instant::now(), "remote settings snapshot", |rt| {
+            rt.state.remote_settings.data.projects.is_some()
+        });
+        let data = &rt.state.remote_settings.data;
+        let projects = data.projects.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(projects.len(), 1);
+        assert!(projects[0].root_path.ends_with("remote-checkout"));
+        assert_eq!(projects[0].workspace_count, Some(1));
+        assert_eq!(data.workspaces, Some(Ok(1)));
+        assert_eq!(data.agents, Some(Ok(0)));
+        assert!(data.plugins.as_ref().unwrap().as_ref().unwrap().is_empty());
+        data.usage.as_ref().unwrap().as_ref().unwrap();
+        assert!(rt.state.projects.is_empty());
+    });
+}
+
+#[test]
 fn connected_hosts_routes_provider_settings_and_plugin_toggle() {
     with_connected_hosts(|rt, tokio, remote, home| {
         let ConnectionStatus::Connected { endpoint } = &rt.state.connection else {
@@ -993,7 +1141,7 @@ fn connected_hosts_routes_provider_settings_and_plugin_toggle() {
         pump_until(rt, started, "routed plugin settings", |rt| {
             !rt.state.remote_settings.busy && rt.find("plugin-global-toggle").is_some()
         });
-        assert!(rt.find("settings-remote-unavailable").is_some());
+        assert!(rt.find("plugin-remote-note").is_some());
         assert!(rt.find("plugin-tabs").is_none());
         assert_eq!(rt.state.remote_settings.plugins_enabled, Some(false));
         rt.click("plugin-global-toggle");
@@ -1142,7 +1290,7 @@ fn connected_hosts_restarts_remote_worker() {
         let id = rt.state.connected_hosts[0].server_id.0.clone().unwrap();
         rt.update(|s, _| {
             s.select_settings_host(Some(id.clone()));
-            crate::state::request_daemon_restart(s);
+            crate::state::request_daemon_restart(s, false);
         });
         assert!(child.wait().unwrap().success());
         pump(rt, started);

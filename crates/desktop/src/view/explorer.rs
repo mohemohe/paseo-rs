@@ -1,4 +1,5 @@
 //! Workspace explorer and its native Files tab.
+use crate::i18n::{Lang, tr, trf};
 use super::{action_button, icon_button};
 use crate::explorer::Action;
 use crate::{
@@ -12,13 +13,14 @@ use rune::{Color, El, Key, ScrollSpec, col, el, icon, row, spacer, text};
 use rune_kit::{Dialog, Kit, MenuItem, TextInput, context_menu};
 
 pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
+    let lang = s.settings.lang();
     if let Some(pending) = &s.file_discard {
-        Dialog::new("tab-confirm", "未保存の変更")
+        Dialog::new("tab-confirm", tr(lang, "未保存の変更"))
             .open(true)
             .width(480.)
             .fit()
             .child(
-                text(format!("「{}」には未保存の変更があります。閉じると下書きが破棄されます。", pending.path))
+                text(trf(lang, "「{0}」には未保存の変更があります。閉じると下書きが破棄されます。", &[&pending.path]))
                     .wrap()
                     .w_full()
                     .color(t.foreground),
@@ -28,8 +30,8 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El 
                     .gap(8.)
                     .child(action_button(
                         "tab-cancel",
-                        "キャンセル",
-                        "キャンセル",
+                        tr(lang, "キャンセル"),
+                        tr(lang, "キャンセル"),
                         true,
                         t.surface3,
                         t.foreground,
@@ -37,8 +39,8 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El 
                     ))
                     .child(action_button(
                         "tab-archive",
-                        "保存せずに閉じる",
-                        "保存せずに閉じる",
+                        tr(lang, "保存せずに閉じる"),
+                        tr(lang, "保存せずに閉じる"),
                         true,
                         t.destructive,
                         Color::WHITE,
@@ -83,13 +85,13 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El 
         .scroll_x()
         .child(tab(
             "explorer-tab-files".into(),
-            "ファイル".into(),
+            tr(lang, "ファイル").into(),
             icon(&icons::FOLDER, 16.).color(t.foreground),
             ExplorerTab::Files,
         ))
         .child(tab(
             "explorer-tab-changes".into(),
-            "変更".into(),
+            tr(lang, "変更").into(),
             icon(&icons::GIT_BRANCH, 16.).color(t.foreground),
             ExplorerTab::Changes,
         ));
@@ -115,7 +117,7 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El 
                         icon_button(
                             "explorer-dismiss",
                             &icons::X,
-                            "閉じる",
+                            tr(lang, "閉じる"),
                             24.,
                             14.,
                             t.foreground,
@@ -130,16 +132,16 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El 
             && let Some(entry) = model.entry(path)
         {
             let title = if entry.kind == Kind::Directory {
-                "フォルダを削除しますか？"
+                tr(lang, "フォルダを削除しますか？")
             } else {
-                "ファイルを削除しますか？"
+                tr(lang, "ファイルを削除しますか？")
             };
             Dialog::new("explorer-delete", title)
                 .open(true)
                 .width(440.)
                 .fit()
                 .child(
-                    text(format!("「{}」は完全に削除されます。", entry.name))
+                    text(trf(lang, "「{0}」は完全に削除されます。", &[&entry.name]))
                         .wrap()
                         .w_full()
                         .color(t.foreground),
@@ -149,8 +151,8 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El 
                         .gap(8.)
                         .child(action_button(
                             "explorer-cancel",
-                            "キャンセル",
-                            "キャンセル",
+                            tr(lang, "キャンセル"),
+                            tr(lang, "キャンセル"),
                             true,
                             t.surface3,
                             t.foreground,
@@ -158,8 +160,8 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El 
                         ))
                         .child(action_button(
                             "explorer-confirm",
-                            "削除",
-                            "削除",
+                            tr(lang, "削除"),
+                            tr(lang, "削除"),
                             true,
                             t.destructive,
                             Color::WHITE,
@@ -177,10 +179,10 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El 
                 .h(36.)
                 .px(8.)
                 .center_y()
-                .child(text("未コミット").font(type_scale::base()).color(t.foreground_muted))
+                .child(text(tr(lang, "未コミット")).font(type_scale::base()).color(t.foreground_muted))
                 .child(spacer())
                 .child(
-                    icon_button("explorer-refresh", &icons::ROTATE_CW, "変更を更新", 28., 16., t.foreground_muted, t)
+                    icon_button("explorer-refresh", &icons::ROTATE_CW, tr(lang, "変更を更新"), 28., 16., t.foreground_muted, t)
                         .on_press(State::explorer_refresh),
                 ),
         ).child(changes(s, t));
@@ -217,7 +219,7 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El 
             icon_button(
                 format!("explorer-close-{key}"),
                 &icons::X,
-                "閉じる",
+                tr(lang, "閉じる"),
                 22.,
                 14.,
                 t.foreground_muted,
@@ -240,7 +242,7 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El 
                 .is_none_or(|id| s.plugin_agent_available(id))
         {
             if let Some(error) = &p.error {
-                body.push_child(text(error.clone()).color(t.status_danger).wrap());
+                body.push_child(text(crate::plugin_view::panel_error(lang, error)).color(t.status_danger).wrap());
             } else if let Some(tree) = &p.tree {
                 let root = agent_id.as_ref().map_or_else(
                     || "explorer-root".to_owned(),
@@ -254,7 +256,7 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El 
                 ));
             }
         } else {
-            body.push_child(text("Plugin unavailable").color(t.foreground_muted));
+            body.push_child(text(tr(lang, "プラグインを利用できません")).color(t.foreground_muted));
         }
     }
     row()
@@ -268,6 +270,7 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El 
 }
 
 fn changes(s: &State, t: &Theme) -> El {
+    let lang = s.settings.lang();
     let mut list = col()
         .key("explorer-changes")
         .grow(1.)
@@ -275,12 +278,12 @@ fn changes(s: &State, t: &Theme) -> El {
         .w_full()
         .scroll(ScrollSpec::default());
     let message = match s.explorer_model().and_then(|m| m.changes.as_ref()) {
-        None => "変更を読み込み中...",
+        None => tr(lang, "変更を読み込み中..."),
         Some(Err(message)) => message,
-        Some(Ok(files)) if files.is_empty() => "表示する変更はありません",
+        Some(Ok(files)) if files.is_empty() => tr(lang, "表示する変更はありません"),
         Some(Ok(files)) => {
             for file in files {
-                list.push_child(change_row(file, t));
+                list.push_child(change_row(lang, file, t));
             }
             return list;
         }
@@ -288,7 +291,7 @@ fn changes(s: &State, t: &Theme) -> El {
     list.child(text(message.to_owned()).px(8.).font(type_scale::base()).color(t.foreground_muted).wrap())
 }
 
-fn change_row(file: &paseo_protocol::checkout::ParsedDiffFile, t: &Theme) -> El {
+fn change_row(lang: Lang, file: &paseo_protocol::checkout::ParsedDiffFile, t: &Theme) -> El {
     let path = file.path.clone();
     let (folder, name) = path.rsplit_once('/').unwrap_or((ROOT, &path));
     let title = match &file.old_path {
@@ -296,11 +299,11 @@ fn change_row(file: &paseo_protocol::checkout::ParsedDiffFile, t: &Theme) -> El 
         None => name.to_owned(),
     };
     let (status, color) = if file.is_deleted {
-        ("削除", t.status_danger)
+        (tr(lang, "削除"), t.status_danger)
     } else if file.is_new {
-        ("新規", t.status_success)
+        (tr(lang, "新規"), t.status_success)
     } else {
-        ("変更", t.foreground_muted)
+        (tr(lang, "変更"), t.foreground_muted)
     };
     let item = row()
         .key(format!("explorer-change-{path}"))
@@ -327,10 +330,11 @@ fn change_row(file: &paseo_protocol::checkout::ParsedDiffFile, t: &Theme) -> El 
 }
 
 fn toolbar(s: &State, m: &Model, t: &Theme) -> El {
+    let lang = s.settings.lang();
     let label = match m.sort {
-        Sort::Name => "名前",
-        Sort::Modified => "更新日時",
-        Sort::Size => "サイズ",
+        Sort::Name => tr(lang, "名前"),
+        Sort::Modified => tr(lang, "更新日時"),
+        Sort::Size => tr(lang, "サイズ"),
     };
     let mut bar = row()
         .w_full()
@@ -363,22 +367,22 @@ fn toolbar(s: &State, m: &Model, t: &Theme) -> El {
     };
     if s.explorer_can_edit() {
         bar.push_child(
-            button("explorer-file", &icons::FILE_PLUS, "新規ファイル")
+            button("explorer-file", &icons::FILE_PLUS, tr(lang, "新規ファイル"))
                 .on_press(|s: &mut State| s.explorer_begin_create(ROOT, Kind::File)),
         );
         bar.push_child(
-            button("explorer-folder", &icons::FOLDER_PLUS, "新規フォルダ")
+            button("explorer-folder", &icons::FOLDER_PLUS, tr(lang, "新規フォルダ"))
                 .on_press(|s: &mut State| s.explorer_begin_create(ROOT, Kind::Directory)),
         );
     }
     let (eye, hint) = if m.show_hidden {
-        (&icons::EYE, "隠しファイルを非表示")
+        (&icons::EYE, tr(lang, "隠しファイルを非表示"))
     } else {
-        (&icons::EYE_OFF, "隠しファイルを表示")
+        (&icons::EYE_OFF, tr(lang, "隠しファイルを表示"))
     };
     bar.child(button("explorer-hidden", eye, hint).on_press(State::explorer_toggle_hidden))
         .child(
-            button("explorer-refresh", &icons::ROTATE_CW, "ファイルを更新")
+            button("explorer-refresh", &icons::ROTATE_CW, tr(lang, "ファイルを更新"))
                 .on_press(State::explorer_refresh),
         )
 }
@@ -419,6 +423,7 @@ fn search_field(m: &Model, t: &Theme, kit: &Kit) -> El {
 }
 
 fn tree(s: &State, m: &Model, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
+    let lang = s.settings.lang();
     let mut list = col()
         .key("explorer-tree")
         .w_full()
@@ -438,10 +443,10 @@ fn tree(s: &State, m: &Model, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
         );
     } else if rows.is_empty() {
         let message = match m.listings.get(ROOT) {
-            Some(Listing::Loaded(entries)) if entries.is_empty() => "ファイルなし",
-            Some(Listing::Loaded(_)) => "表示可能なファイルなし",
+            Some(Listing::Loaded(entries)) if entries.is_empty() => tr(lang, "ファイルなし"),
+            Some(Listing::Loaded(_)) => tr(lang, "表示可能なファイルなし"),
             Some(Listing::Failed(msg)) => msg,
-            _ => "ファイルを読み込み中...",
+            _ => tr(lang, "ファイルを読み込み中..."),
         };
         list.push_child(
             text(message.to_owned())
@@ -455,8 +460,8 @@ fn tree(s: &State, m: &Model, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
         if matches!(m.listings.get(ROOT), Some(Listing::Failed(_))) {
             list.push_child(action_button(
                 "explorer-retry",
-                "再試行",
-                "再試行",
+                tr(lang, "再試行"),
+                tr(lang, "再試行"),
                 true,
                 t.surface3,
                 t.foreground,
@@ -465,7 +470,7 @@ fn tree(s: &State, m: &Model, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
         }
     }
     for item in rows {
-        list.push_child(tree_row(item, m, t, kit));
+        list.push_child(tree_row(lang, item, m, t, kit));
     }
     if s.explorer_can_edit() {
         list.push_child(el().w_full().grow(1.).min_h(24.).on_secondary_press(
@@ -476,15 +481,15 @@ fn tree(s: &State, m: &Model, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
         .menu
         .as_ref()
         .filter(|(path, _)| path == ROOT || m.entry(path).is_some());
-    let mut menu = context_menu("explorer-menu", list, target.map(|v| v.1)).label("ファイル操作");
+    let mut menu = context_menu("explorer-menu", list, target.map(|v| v.1)).label(tr(lang, "ファイル操作"));
     if let Some((path, _)) = target {
         let kind = m.entry(path).map(|entry| &entry.kind);
         let directory = kind == Some(&Kind::Directory);
         let external = s.explorer_external_label(directory);
         for action in s.explorer_actions(kind, external.is_some()) {
             let (key, label, glyph) = match action {
-                Action::File => ("file", "新規ファイル", &icons::FILE_PLUS),
-                Action::Folder => ("folder", "新規フォルダ", &icons::FOLDER_PLUS),
+                Action::File => ("file", tr(lang, "新規ファイル"), &icons::FILE_PLUS),
+                Action::Folder => ("folder", tr(lang, "新規フォルダ"), &icons::FOLDER_PLUS),
                 Action::Open => ("open", "Open file", &icons::FILE_TEXT),
                 Action::DefaultApp => ("default-app", "Open in default app", &icons::EXTERNAL_LINK),
                 Action::External => (
@@ -494,11 +499,11 @@ fn tree(s: &State, m: &Model, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
                 ),
                 Action::Download => ("download", "Download", &icons::DOWNLOAD),
                 Action::AddToChat => ("add-to-chat", "Add to chat", &icons::MESSAGE_CIRCLE),
-                Action::Copy => ("copy", "パスをコピー", &icons::COPY),
-                Action::Relative => ("relative", "相対パスをコピー", &icons::COPY),
-                Action::Rename => ("rename", "名前を変更", &icons::PENCIL),
-                Action::Duplicate => ("duplicate", "複製", &icons::COPY),
-                Action::Delete => ("delete", "削除", &icons::TRASH_2),
+                Action::Copy => ("copy", tr(lang, "パスをコピー"), &icons::COPY),
+                Action::Relative => ("relative", tr(lang, "相対パスをコピー"), &icons::COPY),
+                Action::Rename => ("rename", tr(lang, "名前を変更"), &icons::PENCIL),
+                Action::Duplicate => ("duplicate", tr(lang, "複製"), &icons::COPY),
+                Action::Delete => ("delete", tr(lang, "削除"), &icons::TRASH_2),
             };
             let path = path.clone();
             let workspace = s.selected_workspace.clone();
@@ -534,7 +539,7 @@ fn tree(s: &State, m: &Model, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
         .build(kit, layer)
 }
 
-fn tree_row(item: Row, m: &Model, t: &Theme, kit: &Kit) -> El {
+fn tree_row(lang: Lang, item: Row, m: &Model, t: &Theme, kit: &Kit) -> El {
     if item.error {
         let path = item.path;
         return col()
@@ -549,8 +554,8 @@ fn tree_row(item: Row, m: &Model, t: &Theme, kit: &Kit) -> El {
             )
             .child(action_button(
                 format!("explorer-retry-{path}"),
-                "再試行",
-                "再試行",
+                tr(lang, "再試行"),
+                tr(lang, "再試行"),
                 true,
                 t.surface3,
                 t.foreground,
@@ -596,11 +601,11 @@ fn tree_row(item: Row, m: &Model, t: &Theme, kit: &Kit) -> El {
             TextInput::new(&m.input)
                 .plain()
                 .autofocus()
-                .label("名前")
+                .label(tr(lang, "名前"))
                 .placeholder(if dir {
-                    "フォルダ名"
+                    tr(lang, "フォルダ名")
                 } else {
-                    "ファイル名"
+                    tr(lang, "ファイル名")
                 })
                 .width(None)
                 .height(22.)

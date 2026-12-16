@@ -57,13 +57,36 @@ impl ClaudeCliLocator {
     }
 
     pub fn locate(&self) -> Result<PathBuf, ClaudeError> {
-        if let Some(configured) = &self.configured {
-            return resolve_configured(configured).ok_or_else(|| ClaudeError::ExecutableNotFound {
-                program: configured.display().to_string(),
-            });
-        }
-        resolve_from_path("claude").ok_or_else(|| ClaudeError::ExecutableNotFound {
-            program: "claude".to_string(),
+        self.locate_with_env(&BTreeMap::new())
+    }
+
+    pub fn locate_with_env(&self, env: &BTreeMap<String, String>) -> Result<PathBuf, ClaudeError> {
+        self.locate_with_overlay(env, crate::login_shell::overlay())
+    }
+
+    #[doc(hidden)]
+    pub fn locate_with_overlay(
+        &self,
+        env: &BTreeMap<String, String>,
+        overlay: Option<&std::collections::HashMap<String, String>>,
+    ) -> Result<PathBuf, ClaudeError> {
+        let program = self.configured.as_deref().unwrap_or(Path::new("claude"));
+        let found = if looks_like_path(program) {
+            executable_file(program).then(|| program.to_owned())
+        } else {
+            let paths = env
+                .get("PATH")
+                .or_else(|| overlay?.get("PATH"))
+                .map(std::ffi::OsString::from)
+                .or_else(|| std::env::var_os("PATH"));
+            paths.and_then(|paths| {
+                std::env::split_paths(&paths)
+                    .map(|dir| dir.join(program))
+                    .find(|path| executable_file(path))
+            })
+        };
+        found.ok_or_else(|| ClaudeError::ExecutableNotFound {
+            program: program.display().to_string(),
         })
     }
 
@@ -76,31 +99,13 @@ impl ClaudeCliLocator {
         args: &[String],
         env: &BTreeMap<String, String>,
     ) -> Result<ClaudeCliProbe, ClaudeError> {
-        let executable = self.locate()?;
+        let executable = self.locate_with_env(env)?;
         probe_with_launch(&executable, self.probe_timeout, args, env).await
     }
 }
 
-fn resolve_configured(path: &Path) -> Option<PathBuf> {
-    if looks_like_path(path) {
-        return executable_file(path).then(|| path.to_path_buf());
-    }
-    resolve_from_path(&path.to_string_lossy())
-}
-
 fn looks_like_path(path: &Path) -> bool {
     path.is_absolute() || path.components().count() > 1
-}
-
-fn resolve_from_path(program: &str) -> Option<PathBuf> {
-    let paths = std::env::var_os("PATH")?;
-    for directory in std::env::split_paths(&paths) {
-        let candidate = directory.join(program);
-        if executable_file(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
 }
 
 fn executable_file(path: &Path) -> bool {
@@ -164,6 +169,7 @@ async fn probe_with_launch(
     command
         .args(args)
         .arg("--version")
+        .envs(crate::login_shell::child_env())
         .envs(env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

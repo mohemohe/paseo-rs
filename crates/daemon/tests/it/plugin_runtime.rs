@@ -1,3 +1,4 @@
+use crate::workspace_rpc::Client;
 use crate::{plugin_activity, test_paths};
 use std::fs;
 use std::future::Future;
@@ -556,6 +557,146 @@ async fn rpc_preserves_missing_and_null_input_over_websocket() {
             other => panic!("expected plugin RPC response, received {other:?}"),
         }
     }
+    shutdown_cleanly(handle).await;
+}
+
+async fn notification_daemon(home: &TempDir, root: &TempDir) -> (DaemonHandle, ClientWebSocket) {
+    write_config(home, json!({"version": 1, "pluginsEnabled": true}));
+    let directory = root.path().join("local-example");
+    let path = copy_local_plugin(&directory);
+    fs::write(
+        directory.join("index.server.ts"),
+        r#"import { defineRpc } from "@getpaseo/plugin";
+        import { z } from "zod";
+        export default function contribute(server) {
+            const notify = defineRpc({name: "notify", input: z.unknown(), output: z.unknown()});
+            server.handle(notify, async input => {
+                if (!Array.isArray(input)) return server.notifications.send(input);
+                const results = [];
+                for (const item of input) results.push(await server.notifications.send(item));
+                return results;
+            });
+            return () => {};
+        }"#,
+    )
+    .unwrap();
+    let handle = crate::workspace_rpc::start(home.path()).await;
+    let mut admin = connect_client(&handle).await;
+    install_local_plugin(&mut admin, &path, "install-notify").await;
+    (handle, admin)
+}
+
+async fn notify(admin: &mut ClientWebSocket, input: Value) -> Value {
+    send_session_message(admin, invoke_request("send", "notify", input)).await;
+    match receive_session_message(admin).await {
+        SessionOutboundMessage::PluginRpcInvokeResponse { payload } => {
+            payload.output.as_value().unwrap().clone()
+        }
+        other => panic!("expected notification RPC response, received {other:?}"),
+    }
+}
+
+async fn subscribe_notifications(client: &mut Client, notifications: bool) -> Value {
+    let reply = client
+        .request(
+            json!({
+                "type":"session.events.set_subscription.request",
+                "events":["plugin.notification"], "notifications":notifications
+            }),
+            "session.events.set_subscription.response",
+        )
+        .await;
+    assert!(reply["subscriptionId"].is_string(), "{reply}");
+    reply["subscriptionId"].clone()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_notification_fans_out_only_to_authorized_subscriptions_with_one_winner() {
+    let home = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let (handle, mut admin) = notification_daemon(&home, &root).await;
+    let (mut client, info) =
+        Client::connect_with_options(&handle, Some(json!(["workspace.read"])), true).await;
+    client
+        .send_session(json!({
+            "type":"client_heartbeat", "deviceType":"web", "focusedAgentId":"focused",
+            "lastActivityAt":"2099-01-01T09:00:00.000+0900", "appVisible":true
+        }))
+        .await;
+    let muted = subscribe_notifications(&mut client, false).await;
+    let eligible = [
+        subscribe_notifications(&mut client, true).await,
+        subscribe_notifications(&mut client, true).await,
+    ];
+    let mut denied = Client::connect(&handle, Some(json!(["daemon.read"]))).await;
+    subscribe_notifications(&mut denied, true).await;
+    let (mut legacy, _) = Client::connect_with_options(&handle, None, false).await;
+
+    for (agent, expected_winners) in [("other", 1), ("focused", 0)] {
+        let input = json!({
+            "title":" Hello ", "body":" World ", "key":"private",
+            "open":{"type":"agent", "agentId":agent}, "data":{"count":1}
+        });
+        let result = notify(&mut admin, input).await;
+        let id = result["notificationId"].as_str().unwrap();
+        uuid::Uuid::parse_str(id).unwrap();
+        assert_eq!(result, json!({"status":"sent","notificationId":id}));
+        let mut seen = vec![];
+        let mut winners = 0;
+        for _ in 0..3 {
+            let event = client.event("plugin.notification").await;
+            let subscription = &event["subscriptionId"];
+            assert!(*subscription == muted || eligible.contains(subscription));
+            assert!(!seen.contains(subscription));
+            seen.push(subscription.clone());
+            let should_notify = event["shouldNotify"].as_bool().unwrap();
+            if should_notify {
+                assert!(eligible.contains(subscription));
+                winners += 1;
+            }
+            assert_eq!(
+                event,
+                json!({
+                    "subscriptionId":subscription, "serverId":info["serverId"],
+                    "pluginId":"local-example", "notificationId":id,
+                    "title":"Hello", "body":"World", "shouldNotify":should_notify,
+                    "open":{"type":"agent", "agentId":agent}, "data":{"count":1}
+                })
+            );
+        }
+        assert_eq!(winners, expected_winners);
+    }
+    // The send RPC awaits delivery. A pong drains any earlier, unwanted frames.
+    for observer in [&mut denied, &mut legacy] {
+        observer.request(json!({"type":"ping"}), "pong").await;
+        assert!(
+            observer
+                .events
+                .iter()
+                .all(|e| e["type"] != "plugin.notification")
+        );
+    }
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_notification_deduplicates_before_limiting_the_non_agent_burst() {
+    let home = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let (handle, mut admin) = notification_daemon(&home, &root).await;
+    let keyed = json!({"title":"Hello", "body":"World", "key":"same"});
+    let mut batch = vec![keyed.clone()];
+    batch.extend(vec![json!({"title":"Hello", "body":"World"}); 9]);
+    batch.push(keyed);
+    batch.push(
+        json!({"title":"Hello", "body":"World", "open":{"type":"workspace","workspaceId":"w"}}),
+    );
+    let results = notify(&mut admin, json!(batch)).await;
+    let results = results.as_array().unwrap();
+    assert_eq!(results.len(), 12);
+    assert!(results[..10].iter().all(|r| r["status"] == "sent"));
+    assert_eq!(results[10], json!({"status":"deduplicated"}));
+    assert_eq!(results[11], json!({"status":"rate_limited"}));
     shutdown_cleanly(handle).await;
 }
 

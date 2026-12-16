@@ -35,6 +35,35 @@ fn assert_outbound_roundtrip(name: &str) {
 }
 
 #[test]
+fn daemon_pairing_offer_roundtrips() {
+    let request = json!({"type":"session","message":{
+        "type":"daemon.get_pairing_offer.request","requestId":"r"
+    }});
+    let decoded = decode_ws_inbound(&request.to_string()).unwrap();
+    let WSInboundMessage::Session { message } = &decoded else {
+        panic!("expected session");
+    };
+    assert_eq!(request_id(message), Some("r"));
+    assert_eq!(serde_json::to_value(&decoded).unwrap(), request);
+
+    for qr in [None, Some(Value::Null), Some(json!("code"))] {
+        let mut frame = json!({"type":"session","message":{
+            "type":"daemon.get_pairing_offer.response","payload":{
+                "requestId":"r","url":"https://example.org","relayEnabled":true,"future":42
+            }
+        }});
+        if let Some(qr) = qr {
+            frame["message"]["payload"]["qr"] = qr;
+        }
+        let decoded = decode_ws_outbound(&frame.to_string()).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&encode_ws_outbound(&decoded).unwrap()).unwrap(),
+            frame
+        );
+    }
+}
+
+#[test]
 fn daemon_status_preserves_extra_listener_states_and_unknown_fields() {
     let frame = json!({"type":"session","message":{
         "type":"daemon.get_status.response","payload":{

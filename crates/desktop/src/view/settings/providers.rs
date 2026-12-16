@@ -8,6 +8,7 @@ pub(super) fn providers_page(
     kit: &rune_kit::Kit,
     layer: &mut Vec<El>,
 ) -> El {
+    let lang = state.settings.lang();
     if let Some(id) = &state.provider_settings.selected
         && let Some(Ok(entries)) = &state.host_providers
         && let Some(provider) = entries.iter().find(|entry| entry.id == *id)
@@ -17,7 +18,7 @@ pub(super) fn providers_page(
     let reload = row()
         .key("settings-providers-reload")
         .role("button")
-        .label("再読み込み")
+        .label(tr(lang, "再読み込み"))
         .focusable(true)
         .center_y()
         .gap(6.0)
@@ -28,13 +29,15 @@ pub(super) fn providers_page(
         .hover_fill(t.interaction_highlight)
         .child(icon(&icons::ROTATE_CW, metrics::ICON_MD).color(t.foreground_muted))
         .child(
-            text("再読み込み")
+            text(tr(lang, "再読み込み"))
                 .font(type_scale::base())
                 .color(t.foreground),
         )
         .on_press(request_host_providers);
     let content = match &state.host_providers {
-        None => value_text("settings-providers-loading", "読み込み中...", t).role("status"),
+        None => {
+            value_text("settings-providers-loading", tr(lang, "読み込み中..."), t).role("status")
+        }
         Some(Err(error)) => message_row(
             "settings-providers-error".into(),
             error.clone(),
@@ -43,7 +46,7 @@ pub(super) fn providers_page(
         ),
         Some(Ok(providers)) if providers.is_empty() => value_text(
             "settings-providers-empty",
-            "プロバイダーが見つかりません",
+            tr(lang, "プロバイダーが見つかりません"),
             t,
         ),
         Some(Ok(providers)) => card(
@@ -52,7 +55,7 @@ pub(super) fn providers_page(
                 .iter()
                 .map(|p| {
                     let id = p.id.clone();
-                    provider_row(p, t)
+                    provider_row(lang, p, t)
                         .focusable(true)
                         .hover_fill(t.interaction_highlight)
                         .on_press(move |s: &mut State| s.provider_settings.select(Some(id.clone())))
@@ -61,9 +64,9 @@ pub(super) fn providers_page(
             t,
         )
         .role("list")
-        .label("プロバイダー"),
+        .label(tr(lang, "プロバイダー")),
     };
-    page("settings-providers", "プロバイダー", None, t)
+    page("settings-providers", tr(lang, "プロバイダー"), None, t)
         .child(row().w_full().justify_end().mb(12.0).child(reload))
         .children(state.provider_settings.error.as_ref().map(|error| {
             message_row(
@@ -76,13 +79,21 @@ pub(super) fn providers_page(
         .child(content)
 }
 
-fn provider_row(provider: &HostProviderView, t: &Theme) -> El {
+fn provider_row(lang: Lang, provider: &HostProviderView, t: &Theme) -> El {
     let (status, ink, fill) = match provider.status.as_str() {
-        _ if provider.enabled == Some(false) => ("無効", t.foreground_muted, t.surface2),
-        "ready" => ("利用可能", t.status_success, t.status_success_tint),
-        "loading" => ("読み込み中", t.status_warning, t.status_warning_tint),
-        "error" => ("エラー", t.status_danger, t.status_danger_tint),
-        _ => ("利用不可", t.foreground_muted, t.surface2),
+        _ if provider.enabled == Some(false) => (tr(lang, "無効"), t.foreground_muted, t.surface2),
+        "ready" => (
+            tr(lang, "利用可能"),
+            t.status_success,
+            t.status_success_tint,
+        ),
+        "loading" => (
+            tr(lang, "読み込み中"),
+            t.status_warning,
+            t.status_warning_tint,
+        ),
+        "error" => (tr(lang, "エラー"), t.status_danger, t.status_danger_tint),
+        _ => (tr(lang, "利用不可"), t.foreground_muted, t.surface2),
     };
     let badge = text(status)
         .key(format!("settings-provider-status-{}", provider.id))
@@ -91,9 +102,17 @@ fn provider_row(provider: &HostProviderView, t: &Theme) -> El {
         .px(6.0)
         .radius(4.0)
         .fill(fill);
-    let mut details = format!("{} · {} 件のモデル", provider.id, provider.model_count);
+    let mut details = trf(
+        lang,
+        "{0} · {1} 件のモデル",
+        &[&provider.id, &provider.model_count.to_string()],
+    );
     if let Some(enabled) = provider.enabled {
-        details.push_str(if enabled { " · 有効" } else { " · 無効" });
+        details.push_str(if enabled {
+            tr(lang, " · 有効")
+        } else {
+            tr(lang, " · 無効")
+        });
     }
     if let Some(error) = &provider.error {
         details.push('\n');

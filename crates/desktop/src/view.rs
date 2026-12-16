@@ -118,7 +118,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                     col()
                         .w_full()
                         .h_full()
-                        .child(workspace::focus_bar(t))
+                        .child(workspace::focus_bar(t, state.settings.lang()))
                         .child(pane)
                 } else {
                     pane
@@ -141,7 +141,13 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         let compact = cx
             .layout_with("paseo-root", |rect| rect[2] < 600.0)
             .unwrap_or(false);
-        layer.push(composer::autocomplete(popup, width, compact, t));
+        layer.push(composer::autocomplete(
+            state.settings.lang(),
+            popup,
+            width,
+            compact,
+            t,
+        ));
     }
     command_center::command_center(state, t, &kit, &mut layer);
     crate::sidebar_archive::overlay(state, t, &kit, &mut layer);
@@ -149,11 +155,20 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     onboarding::overlay(state, t, &kit, &mut layer);
     crate::commit::overlay(state, t, &kit, &mut layer);
     if let Some(lightbox) = &state.compose.lightbox {
-        composer::lightbox(lightbox, cx.window_size(), t, &mut layer);
+        composer::lightbox(
+            state.settings.lang(),
+            lightbox,
+            cx.window_size(),
+            t,
+            &mut layer,
+        );
     }
     add_project::overlay(state, t, &kit, &mut layer);
     crate::import_session_view::overlay(state, t, &kit, &mut layer);
     diagnostics::overlay(state, t, &kit, &mut layer);
+    if let Some(toast) = &state.compose.provider_toast {
+        layer.push(provider_toast(&toast.notice, t));
+    }
     let root = col()
         .key("paseo-root")
         .on_layout_tx(|state: &mut State, [_, _, width, _], tx| {
@@ -193,6 +208,40 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         })
 }
 
+/// The archive undo card stays at the bottom, including when the sidebar is hidden.
+fn provider_toast(notice: &crate::composer::ProviderNotice, t: &Theme) -> El {
+    use crate::{icons, timeline::NoticeLevel};
+    let glyph = match notice.level {
+        NoticeLevel::Info => &icons::INFO,
+        NoticeLevel::Warning => &icons::TRIANGLE_ALERT,
+        NoticeLevel::Error => &icons::CIRCLE_X,
+    };
+    let (_, ink) = theme::notice_colors(t, notice.level);
+    col()
+        .pin(Some(12.0), Some(48.0), Some(12.0), None)
+        .items_center()
+        .child(
+            crate::sidebar_archive::toast_card(t)
+                .key("provider-toast")
+                .role("alert")
+                .label(notice.message.clone())
+                .max_w(480.0)
+                .px(14.0)
+                .py(10.0)
+                .gap(8.0)
+                .border(1.0, ink)
+                .child(icon(glyph, metrics::ICON_MD).color(ink))
+                .child(
+                    text(notice.message.clone())
+                        .font(type_scale::base())
+                        .color(t.foreground)
+                        .shrink()
+                        .min_w(0.0)
+                        .wrap(),
+                ),
+        )
+}
+
 /// What the window's own controls take of the titlebar band.
 #[derive(Clone, Copy)]
 pub(crate) struct Chrome {
@@ -223,6 +272,7 @@ fn plugin_screen(
     t: &Theme,
     chrome: Chrome,
 ) -> El {
+    let lang = state.settings.lang();
     let (title, body) = crate::plugin_view::screen_content(state, route, t);
     let sidebar_visible = state.sidebar_visible();
     let mut header = row()
@@ -258,13 +308,13 @@ fn plugin_screen(
         icon_button(
             "plugin-surface-close",
             &crate::icons::X,
-            "プラグインを閉じる",
+            crate::i18n::tr(lang, "プラグインを閉じる"),
             metrics::HEADER_BUTTON,
             18.0,
             t.foreground_muted,
             t,
         )
-        .help("閉じる")
+        .help(crate::i18n::tr(lang, "閉じる"))
         .on_press(State::close_plugin_screen),
     );
     col()

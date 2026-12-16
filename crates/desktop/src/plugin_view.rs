@@ -9,6 +9,7 @@ use paseo_plugin_ui::{HostComponentKind, NeutralNode, NeutralUiTree};
 use rune::{Align, Color, El, ScrollSpec, Tx, col, el, row, text};
 use serde_json::Value;
 
+use crate::i18n::{Lang, tr};
 use crate::state::{
     MOCK_COUNTER_PANEL_ID, MOCK_COUNTER_PLUGIN_ID, PluginRuntimeSnapshot, PluginScreenRoute,
     PluginWorkspacePanelSnapshot, State, dispatch_plugin_ui_event, increment_plugin_counter,
@@ -42,7 +43,7 @@ pub(crate) fn plugin_panel_tab(
     let content = if agent_id.is_some_and(|id| !state.plugin_agent_available(id)) {
         inline_messages(vec![loading_text(
             pane_key(pane, "live-plugin-panels-empty"),
-            "Plugin unavailable",
+            tr(state.settings.lang(), "プラグインを利用できません"),
             &palette,
         )])
     } else if !state.live_mode
@@ -64,6 +65,7 @@ pub(crate) fn plugin_panel_tab(
             .find(|plugin| plugin.plugin_id == plugin_id)
         {
             Some(plugin) => root.children(plugin_runtime_content(
+                state.settings.lang(),
                 plugin,
                 state.plugin_panel(plugin_id, panel_id, agent_id, "workspace"),
                 &palette,
@@ -111,7 +113,7 @@ pub(crate) fn screen_content(
         if screen.is_some() || plugin.error.is_some() {
             return (
                 screen.map_or_else(|| route.screen_id.clone(), |panel| panel.title.clone()),
-                plugin_runtime_content(plugin, screen, &palette, None),
+                plugin_runtime_content(state.settings.lang(), plugin, screen, &palette, None),
             );
         }
     }
@@ -119,7 +121,7 @@ pub(crate) fn screen_content(
         route.screen_id.clone(),
         vec![inline_messages(vec![loading_text(
             "plugin-screen-unavailable".into(),
-            "Plugin unavailable",
+            tr(state.settings.lang(), "プラグインを利用できません"),
             &palette,
         )])],
     )
@@ -238,6 +240,7 @@ fn mock_counter_panel(state: &State, palette: &PluginPalette) -> El {
 /// messages, then the tab's panel. The plugin's other contributions are listed in Settings →
 /// プラグイン.
 fn plugin_runtime_content(
+    lang: Lang,
     plugin: &PluginRuntimeSnapshot,
     panel: Option<&PluginWorkspacePanelSnapshot>,
     palette: &PluginPalette,
@@ -290,7 +293,7 @@ fn plugin_runtime_content(
                         "live-plugin-panel-error-{}-{}",
                         panel.plugin_id, panel.panel_id
                     ),
-                    error.clone(),
+                    panel_error(lang, error),
                     palette,
                 ));
             } else if panel.tree.is_none() {
@@ -300,7 +303,7 @@ fn plugin_runtime_content(
                         panel.plugin_id, panel.panel_id
                     ),
                     if panel.location == "screen" {
-                        "読み込み中..."
+                        tr(lang, "読み込み中...")
                     } else {
                         "パネルはワークスペースの入力を待っています"
                     },
@@ -1093,6 +1096,14 @@ pub(crate) fn contribution_lines(plugin: &PluginRuntimeSnapshot) -> Vec<String> 
         ));
     }
     lines
+}
+
+pub(crate) fn panel_error(lang: Lang, error: &str) -> String {
+    match error {
+        "Plugin unavailable" => tr(lang, "プラグインを利用できません"),
+        other => other,
+    }
+    .to_owned()
 }
 
 fn error_text(key: String, message: String, palette: &PluginPalette) -> El {

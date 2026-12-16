@@ -1,5 +1,6 @@
 //! Project header actions on the current host.
 use crate::bridge::{BridgeCommand, ProjectAction, ProjectHeaders, ProjectReply};
+use crate::i18n::{tr, trf};
 use crate::project_icons::{self, Icons, Picker, Response};
 use crate::sidebar_model::ProjectGroup;
 use crate::state::State;
@@ -78,6 +79,7 @@ pub(crate) fn button(
     kit: &Kit,
     layer: &mut Vec<El>,
 ) -> El {
+    let lang = s.settings.lang();
     let id = group.key.clone();
     let target = s
         .row_actions
@@ -87,7 +89,7 @@ pub(crate) fn button(
         .filter(|(key, _)| key == &id);
     let expanded = target.is_some();
     let trigger_id = id.clone();
-    let label = "プロジェクトアクション";
+    let label = tr(lang, "プロジェクトアクション");
     let trigger = el()
         .key(format!("project-{id}-menu-button"))
         .role("button")
@@ -124,7 +126,7 @@ pub(crate) fn button(
         if !group.root_path.trim().is_empty() {
             let project = id.clone();
             menu = menu.item(
-                MenuItem::new("新しいウィンドウで開く")
+                MenuItem::new(tr(lang, "新しいウィンドウで開く"))
                     .key(format!("project-menu-open-new-window-{id}"))
                     .icon(&icons::EXTERNAL_LINK)
                     .on_select(move |s: &mut State| {
@@ -136,7 +138,7 @@ pub(crate) fn button(
         if can_open(s.row_actions.local, &group.root_path) {
             let path = group.root_path.clone();
             menu = menu.item(
-                MenuItem::new("Open in file manager")
+                MenuItem::new(tr(lang, "Open in file manager"))
                     .key(format!("project-menu-open-folder-{id}"))
                     .icon(&icons::FOLDER_OPEN)
                     .on_select_tx(move |s: &mut State, tx| {
@@ -154,7 +156,7 @@ pub(crate) fn button(
             let key = id.clone();
             let name = group.name.clone();
             menu = menu.item(
-                MenuItem::new("Rename project…")
+                MenuItem::new(tr(lang, "Rename project…"))
                     .key(format!("project-menu-rename-{id}"))
                     .disabled(busy)
                     .on_select_tx(move |s: &mut State, tx| {
@@ -171,7 +173,7 @@ pub(crate) fn button(
                 {
                     let key = id.clone();
                     menu = menu.item(
-                        MenuItem::new("Change icon…")
+                        MenuItem::new(tr(lang, "Change icon…"))
                             .key(format!("project-menu-change-icon-{id}"))
                             .disabled(busy)
                             .on_select_tx(move |s: &mut State, tx| {
@@ -185,7 +187,7 @@ pub(crate) fn button(
                 if project.headers.revisions.get(&id).is_some_and(|v| v.1) {
                     let key = id.clone();
                     menu = menu.item(
-                        MenuItem::new("Reset icon")
+                        MenuItem::new(tr(lang, "Reset icon"))
                             .key(format!("project-menu-reset-icon-{id}"))
                             .disabled(busy)
                             .on_select_tx(move |s: &mut State, tx| {
@@ -207,7 +209,7 @@ pub(crate) fn button(
             && (s.projects.iter().any(|p| p.id == id)
                 || s.visible_workspaces().any(|w| w.project_id == id));
         menu = menu.item(
-            MenuItem::new("プロジェクトを削除")
+            MenuItem::new(tr(lang, "プロジェクトを削除"))
                 .key(format!("project-menu-remove-{id}"))
                 .danger(true)
                 .disabled(!enabled)
@@ -243,7 +245,7 @@ pub(crate) fn editor(s: &State, id: &str, kit: &Kit) -> Option<El> {
     (project.editing.as_deref() == Some(id)).then(|| {
         TextInput::new(&project.input)
             .plain()
-            .label("Rename project")
+            .label(tr(s.settings.lang(), "Rename project"))
             .width(None)
             .height(20.)
             .text_style(type_scale::base())
@@ -270,15 +272,22 @@ pub(crate) fn editor(s: &State, id: &str, kit: &Kit) -> Option<El> {
 }
 
 pub(crate) fn dialog(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
+    let lang = s.settings.lang();
     let Some((_, name)) = &s.row_actions.project.confirmation else {
         return;
     };
     let pending = s.row_actions.project.pending.is_some();
-    let title = "プロジェクトを削除しますか？";
-    let message = format!(
-        "\"{name}\"をサイドバーから削除しますか？\n\nディスク上のファイルは変更されません。"
+    let title = tr(lang, "プロジェクトを削除しますか？");
+    let message = trf(
+        lang,
+        "\"{0}\"をサイドバーから削除しますか？\n\nディスク上のファイルは変更されません。",
+        &[name],
     );
-    let label = if pending { "削除中..." } else { "削除" };
+    let label = if pending {
+        tr(lang, "削除中...")
+    } else {
+        tr(lang, "削除")
+    };
     Dialog::new("project-remove-dialog", title)
         .open(true)
         .width(460.0)
@@ -309,8 +318,8 @@ pub(crate) fn dialog(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
                 .gap(8.0)
                 .child(action_button(
                     "project-remove-cancel",
-                    "キャンセル",
-                    "キャンセル",
+                    tr(lang, "キャンセル"),
+                    tr(lang, "キャンセル"),
                     !pending,
                     t.surface3,
                     t.foreground,
@@ -373,11 +382,13 @@ fn confirm(s: &mut State, tx: &mut Tx) {
         tx.wake_after(WAIT);
     } else {
         cancel(s);
-        sidebar_archive::toast(s, OFFLINE);
+        let offline = tr(s.settings.lang(), OFFLINE);
+        sidebar_archive::toast(s, offline);
     }
 }
 
 pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
+    let lang = s.settings.lang();
     let project = &mut s.row_actions.project;
     let mut changed = false;
     if let Some(rx) = &project.support
@@ -398,7 +409,7 @@ pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
         match rx.try_recv() {
             Err(TryRecvError::Empty) => tx.wake_after(WAIT),
             result => {
-                match result.unwrap_or_else(|_| Err("File picker failed".into())) {
+                match result.unwrap_or_else(|_| Err(tr(lang, "File picker failed").into())) {
                     Ok(Some(source)) => {
                         project.saving = Some(project_icons::request(
                             s.bridge_commands.as_ref(),
@@ -418,7 +429,9 @@ pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
         match rx.try_recv() {
             Err(TryRecvError::Empty) => tx.wake_after(WAIT),
             result => {
-                failure = result.unwrap_or_else(|_| Err(OFFLINE.into())).err();
+                failure = result
+                    .unwrap_or_else(|_| Err(tr(lang, OFFLINE).into()))
+                    .err();
                 project.saving = None;
                 changed = true;
             }
@@ -430,7 +443,7 @@ pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
             result => {
                 project.pending = None;
                 project.confirmation = None;
-                if let Err(error) = result.unwrap_or_else(|_| Err(OFFLINE.into())) {
+                if let Err(error) = result.unwrap_or_else(|_| Err(tr(lang, OFFLINE).into())) {
                     sidebar_archive::toast(s, error);
                 }
                 changed = true;

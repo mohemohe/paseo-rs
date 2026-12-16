@@ -1,3 +1,4 @@
+use crate::i18n::{Lang, tr, trf};
 use crate::{
     bridge::SetupCommand,
     icons,
@@ -31,6 +32,12 @@ fn log(key: String, body: &str, t: &Theme) -> El {
 }
 
 pub(super) fn panel(state: &State, t: &Theme) -> El {
+    let lang = state.settings.lang();
+    // The shared entries for these labels describe actions or inline text.
+    let (completed, failed, running) = match lang {
+        Lang::Ja => ("完了", "失敗", "実行中"),
+        Lang::En => ("Completed", "Failed", "Running"),
+    };
     let id = &state.selected_workspace;
     let snapshot = state.setup.snapshots.get(id);
     let status = snapshot.map(|s| &s.status);
@@ -39,21 +46,22 @@ pub(super) fn panel(state: &State, t: &Theme) -> El {
         .and_then(|s| s.blocked_source.as_ref());
     let pending = state.setup.pending_runs.contains(id);
     let (label, ink) = match status {
-        Some(Status::Completed) => ("完了", t.status_success),
-        Some(Status::Failed) => ("失敗", t.status_danger),
-        Some(Status::Blocked) if blocked.is_some() => {
-            ("セットアップはブロックされました", t.status_warning)
-        }
-        Some(Status::Blocked) => ("ブロック中", t.status_warning),
-        Some(Status::Running) => ("実行中", t.accent),
-        None => ("待機中", t.foreground_muted),
+        Some(Status::Completed) => (completed, t.status_success),
+        Some(Status::Failed) => (failed, t.status_danger),
+        Some(Status::Blocked) if blocked.is_some() => (
+            tr(lang, "セットアップはブロックされました"),
+            t.status_warning,
+        ),
+        Some(Status::Blocked) => (tr(lang, "ブロック中"), t.status_warning),
+        Some(Status::Running) => (running, t.accent),
+        None => (tr(lang, "待機中"), t.foreground_muted),
     };
     let mut header = row()
         .w_full()
         .center_y()
         .gap(12.0)
         .child(
-            text("セットアップ")
+            text(tr(lang, "セットアップ"))
                 .font(type_scale::lg())
                 .color(t.foreground),
         )
@@ -61,11 +69,11 @@ pub(super) fn panel(state: &State, t: &Theme) -> El {
         .child(spacer());
     let run_button = || {
         let title = if pending {
-            "セットアップを開始中…"
+            tr(lang, "セットアップを開始中…")
         } else if snapshot.is_some() && blocked.is_none() {
-            "セットアップを再実行"
+            tr(lang, "セットアップを再実行")
         } else {
-            "セットアップを実行"
+            tr(lang, "セットアップを実行")
         };
         super::action_button(
             "setup-run",
@@ -98,8 +106,8 @@ pub(super) fn panel(state: &State, t: &Theme) -> El {
             .border(1.0, t.status_warning)
             .radius(8.0)
             .fill(t.surface2)
-            .child(text("セットアップは実行されませんでした").font(type_scale::base_medium()).color(t.status_warning).w_full().wrap())
-            .child(text(format!("このPRは別のリポジトリ {} からのものです。セットアップとスクリプトは未確認のコードを実行する可能性があります。", source.head_repository)).color(t.foreground).w_full().wrap());
+            .child(text(tr(lang, "セットアップは実行されませんでした")).font(type_scale::base_medium()).color(t.status_warning).w_full().wrap())
+            .child(text(trf(lang, "このPRは別のリポジトリ {0} からのものです。セットアップとスクリプトは未確認のコードを実行する可能性があります。", &[&source.head_repository])).color(t.foreground).w_full().wrap());
         if can_run {
             notice.push_child(run_button());
         }
@@ -107,7 +115,7 @@ pub(super) fn panel(state: &State, t: &Theme) -> El {
     }
     if let Some(error) = state.setup.run_errors.get(id) {
         panel.push_child(
-            text(error.clone())
+            text(tr(lang, error).to_owned())
                 .key("setup-run-error")
                 .color(t.destructive)
                 .w_full()
@@ -119,7 +127,8 @@ pub(super) fn panel(state: &State, t: &Theme) -> El {
         return panel;
     }
     let Some(snapshot) = snapshot else {
-        return panel.child(text("セットアップの記録はありません").color(t.foreground_muted));
+        return panel
+            .child(text(tr(lang, "セットアップの記録はありません")).color(t.foreground_muted));
     };
     let commands = &snapshot.detail.commands;
     let auto = commands
@@ -136,9 +145,9 @@ pub(super) fn panel(state: &State, t: &Theme) -> El {
             .copied()
             .unwrap_or(auto == Some(c.index));
         let (status, ink) = match c.status {
-            Command::Running => ("実行中", t.accent),
-            Command::Completed => ("完了", t.status_success),
-            Command::Failed => ("失敗", t.status_danger),
+            Command::Running => (running, t.accent),
+            Command::Completed => (completed, t.status_success),
+            Command::Failed => (failed, t.status_danger),
         };
         let mut line = row()
             .key(format!("setup-command-{}", c.index))
@@ -208,7 +217,9 @@ pub(super) fn panel(state: &State, t: &Theme) -> El {
         if !snapshot.detail.log.is_empty() {
             panel.push_child(log(format!("setup-log-{id}"), &snapshot.detail.log, t));
         } else if snapshot.status == Status::Completed {
-            panel.push_child(text("セットアップコマンドはありません").color(t.foreground_muted));
+            panel.push_child(
+                text(tr(lang, "セットアップコマンドはありません")).color(t.foreground_muted),
+            );
         }
     }
     if let Some(error) = snapshot.error.as_option() {

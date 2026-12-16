@@ -53,6 +53,10 @@ pub(crate) struct PluginHostState {
     pub registrations: BTreeMap<String, RegisteredRpc>,
     pub cleanup: Option<JsFunction>,
     pub cleanup_invoked: bool,
+    pub daemon_sink: Option<std::sync::Arc<crate::PluginHostEventSink>>,
+    pub daemon_pending: BTreeMap<u64, boa_engine::builtins::promise::ResolvingFunctions>,
+    pub startup_notifications: Vec<crate::PluginHostEvent>,
+    next_daemon_request: u64,
     pub lifecycle: std::sync::Arc<std::sync::Mutex<crate::LifecycleCapabilities>>,
     pub lifecycle_sink: Option<std::sync::Arc<crate::PluginHostEventSink>>,
     pub timeline_sink: Option<std::sync::Arc<crate::PluginHostEventSink>>,
@@ -67,6 +71,10 @@ impl PluginHostState {
             plugin_id,
             registrations: BTreeMap::new(),
             cleanup: None,
+            daemon_sink: None,
+            daemon_pending: BTreeMap::new(),
+            startup_notifications: Vec::new(),
+            next_daemon_request: 0,
             lifecycle: Default::default(),
             lifecycle_sink: None,
             timeline_sink: None,
@@ -716,7 +724,13 @@ pub(crate) fn create_server_context(context: &mut Context) -> JsObject {
             0,
         );
     }
-    let notifications = ObjectInitializer::new(server.context()).build();
+    let notifications = ObjectInitializer::new(server.context())
+        .function(
+            NativeFunction::from_copy_closure(notification_send),
+            js_string!("send"),
+            1,
+        )
+        .build();
     server.property(js_string!("notifications"), notifications, Attribute::all());
     server.build()
 }
@@ -777,6 +791,7 @@ fn timeline_append(
         let sink = state
             .timeline_sink
             .clone()
+            .or_else(|| state.daemon_sink.clone())
             .ok_or_else(|| type_error("No daemon connected"))?;
         state.next_append += 1;
         let request_id = state.next_append;
@@ -788,6 +803,54 @@ fn timeline_append(
         agent_id: agent_id.to_std_string_escaped(),
         item,
     });
+    Ok(promise.into())
+}
+
+fn notification_send(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let result =
+        crate::runtime::notification_input(args.first().cloned().unwrap_or_default(), context)
+            .and_then(|input| {
+                daemon_request(context, |request_id| {
+                    crate::PluginHostEvent::NotificationSend { request_id, input }
+                })
+            });
+    match result {
+        Err(error) if error.as_engine().is_none() => Ok(JsPromise::reject(error, context)?.into()),
+        other => other,
+    }
+}
+
+fn daemon_request(
+    context: &mut Context,
+    build: impl FnOnce(u64) -> crate::PluginHostEvent,
+) -> JsResult<JsValue> {
+    let state = HostStateHandle::get(context)?;
+    let (promise, resolvers) = JsPromise::new_pending(context);
+    let mut state = state.0.borrow_mut();
+    if state.cleanup_invoked {
+        return Err(JsNativeError::error()
+            .with_message("Plugin is stopping")
+            .into());
+    }
+    state.next_daemon_request += 1;
+    let request_id = state.next_daemon_request;
+    let event = build(request_id);
+    let sink = state.daemon_sink.clone();
+    if sink.is_none() && state.cleanup.is_some() {
+        return Err(type_error("No daemon connected"));
+    }
+    state.daemon_pending.insert(request_id, resolvers);
+    if let Some(sink) = sink {
+        drop(state);
+        sink(&event);
+    } else {
+        // Contributions may send before the owner has received Ready.
+        state.startup_notifications.push(event);
+    }
     Ok(promise.into())
 }
 

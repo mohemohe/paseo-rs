@@ -22,6 +22,7 @@ mod editors;
 mod explorer;
 mod file_links;
 mod find;
+pub mod i18n;
 pub mod icons;
 mod import_session;
 mod import_session_view;
@@ -129,13 +130,14 @@ pub fn app(spec: AppSpec<State>) -> App<State> {
     let app = App::new(spec)
         .titlebar(titlebar())
         .on_modifiers(|state, mods, tx| {
-            state.sidebar_numbers = mods.cmd && !mods.shift && !mods.alt;
+            state.sidebar_numbers = shortcuts::show_workspace_numbers(state, mods, tx);
             workspace_switcher::modifiers(state, mods, tx);
         })
         .on_focus(|state, focused, _| {
             if !focused {
                 state.switcher = None;
                 state.sidebar_numbers = false;
+                state.shortcut_capture = None;
             }
         });
     #[cfg(target_os = "macos")]
@@ -187,8 +189,7 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if shortcuts::on_key(state, event, tx) || sidebar_rows::on_key(state, event, tx) {
         return true;
     }
-    if event.is_command(shortcuts::COMPOSER)
-        && !event.mods.shift
+    if shortcuts::matches(shortcuts::COMPOSER, state, event, tx)
         && state.page == state::Page::Workspace
         && state.command_center.is_none()
         && state.selected_composer_key().is_some()
@@ -202,7 +203,7 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     {
         return true;
     }
-    if matches!(event.key, Key::Escape)
+    if shortcuts::matches(shortcuts::INTERRUPT, state, event, tx)
         && state.page == state::Page::Workspace
         && matches!(state.active_tab, state::ActiveTab::Agent)
         && (composer::can_withdraw(state)
@@ -213,22 +214,20 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         state::interrupt_selected_agent(state);
         return true;
     }
-    if event.is_command(shortcuts::NEW_WORKSPACE)
-        && !event.mods.shift
+    if shortcuts::matches(shortcuts::NEW_WORKSPACE, state, event, tx)
         && state.page != state::Page::Settings
         && state.command_center.is_none()
     {
         sidebar_actions::new_workspace(state);
         return true;
     }
-    if event.is_command(shortcuts::SIDEBAR)
-        && !event.mods.shift
+    if shortcuts::matches(shortcuts::SIDEBAR, state, event, tx)
         && state.page == state::Page::Workspace
     {
         state::toggle_sidebar(state);
         return true;
     }
-    if event.is_command(shortcuts::COMMAND_CENTER) && !event.mods.shift {
+    if shortcuts::matches(shortcuts::COMMAND_CENTER, state, event, tx) {
         sidebar_actions::toggle_command_center(state);
         return true;
     }
@@ -293,9 +292,77 @@ fn home_override_requires_a_path() {
     }
 }
 
+const ENV_DUMP_FLAG: &str = "--paseo-print-shell-env";
+
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
+fn should_probe_shell_env(skip: Option<&str>, imported: Option<&str>, args: &[String]) -> bool {
+    skip != Some("1")
+        && imported != Some("1")
+        && !args
+            .iter()
+            .any(|arg| arg == "--snap" || arg.starts_with("--snap="))
+}
+
+#[test]
+fn shell_env_probe_guards() {
+    assert!(should_probe_shell_env(None, None, &[]));
+    assert!(should_probe_shell_env(
+        Some("0"),
+        Some("0"),
+        &["--snapshot".into()]
+    ));
+    assert!(!should_probe_shell_env(Some("1"), None, &[]));
+    assert!(!should_probe_shell_env(None, Some("1"), &[]));
+    for flag in ["--snap", "--snap=out.png"] {
+        assert!(!should_probe_shell_env(None, None, &[flag.into()]));
+    }
+}
+
+#[cfg(all(not(test), any(target_os = "macos", target_os = "linux")))]
+fn load_shell_env(args: &[String]) {
+    if !should_probe_shell_env(
+        std::env::var("PASEO_SKIP_SHELL_ENV").ok().as_deref(),
+        std::env::var("PASEO_SHELL_ENV_IMPORTED").ok().as_deref(),
+        args,
+    ) {
+        return;
+    }
+    let result = std::thread::Builder::new()
+        .name("login-shell".into())
+        .spawn(|| {
+            let exe = std::env::current_exe()
+                .ok()?
+                .into_os_string()
+                .into_string()
+                .ok()?;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()?;
+            runtime
+                .block_on(paseo_daemon::DaemonIntegrations::load_shell_env(vec![
+                    exe,
+                    ENV_DUMP_FLAG.into(),
+                ]))
+                .ok()
+        })
+        .ok()
+        .and_then(|thread| thread.join().ok().flatten());
+    if result.is_none() {
+        eprintln!("paseo-desktop: warning: login shell failed, keeping inherited environment");
+    }
+}
+
 /// Starts the real Rune application. The bridge hooks are deliberately absent from
 /// [`spec`] so headless scenes and tests cannot start network or daemon work.
 pub fn start(args: impl IntoIterator<Item = String>) -> Result<(), String> {
+    let args: Vec<_> = args.into_iter().collect();
+    if let [flag, marker] = args.as_slice()
+        && flag == ENV_DUMP_FLAG
+    {
+        paseo_daemon::DaemonIntegrations::print_shell_env(marker);
+        return Ok(());
+    }
     let (home, rune_args) = home_override_from_args(args)?;
     HOME_OVERRIDE
         .set(home)
@@ -310,6 +377,8 @@ pub fn start(args: impl IntoIterator<Item = String>) -> Result<(), String> {
     let app = if headless {
         app(spec())
     } else {
+        #[cfg(all(not(test), any(target_os = "macos", target_os = "linux")))]
+        load_shell_env(&rune_args);
         // Dynamic Rune windows otherwise keep the event loop alive after the
         // primary (which owns any managed daemon) closes.
         live_app().on_close(|_, tx| tx.quit())

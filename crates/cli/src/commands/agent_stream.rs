@@ -1,4 +1,4 @@
-use super::{connect, days_from_civil, projected_page, resolve_agent};
+use super::{connect, projected_page, resolve_agent};
 use crate::{
     client::{ClientError, DEFAULT_REQUEST_TIMEOUT, DaemonClient, Liveness, new_request_id},
     commands::agent_support::format_activity,
@@ -6,6 +6,7 @@ use crate::{
     output::{CliError, OutputFormat, print_json},
 };
 use clap::{Arg, ArgAction, ArgMatches, Command};
+use paseo_core::since::parse_since as timestamp;
 use paseo_protocol::{
     AgentStreamEvent as Event, AgentTimelineCursor, AgentTimelineItem as Item,
     SessionOutboundMessage as Message,
@@ -58,110 +59,6 @@ pub(super) fn attach_command() -> Command {
     Command::new("attach")
         .about("Attach to a running agent's output stream")
         .arg(id_arg())
-}
-
-// Compare at Date.parse's millisecond resolution, including numeric UTC offsets.
-fn timestamp(raw: &str) -> Option<i64> {
-    let number = |s: &str| {
-        s.bytes()
-            .all(|b| b.is_ascii_digit())
-            .then(|| s.parse::<i64>().ok())
-            .flatten()
-    };
-    let time = |s: &str, allow_compact: bool| {
-        let minute_start = match s.len() {
-            4 if allow_compact => 2,
-            5 if s.get(2..3)? == ":" => 3,
-            _ => return None,
-        };
-        let h = number(s.get(..2)?)?;
-        let m = number(s.get(minute_start..)?)?;
-        (h < 24 && m < 60).then_some(h * 60 + m)
-    };
-    let mut parts = raw.splitn(2, ['T', 't']);
-    let date = parts.next()?;
-    let rest = parts.next();
-    if !matches!(date.len(), 4 | 7 | 10)
-        || (rest.is_some() && date.len() != 10)
-        || (date.len() >= 7 && date.get(4..5)? != "-")
-        || (date.len() == 10 && date.get(7..8)? != "-")
-    {
-        return None;
-    }
-    let year = number(date.get(..4)?)?;
-    let month = if date.len() >= 7 {
-        number(date.get(5..7)?)?
-    } else {
-        1
-    };
-    let day = if date.len() == 10 {
-        number(date.get(8..)?)?
-    } else {
-        1
-    };
-    let days = days_from_civil(year, month, day);
-    if !(1..=12).contains(&month)
-        || day == 0
-        || days >= days_from_civil(year + month / 12, month % 12 + 1, 1)
-    {
-        return None;
-    }
-    let Some(rest) = rest else {
-        return Some(days * 86_400_000);
-    };
-    let minutes = time(rest.get(..5)?, false)?;
-    let suffix = rest.get(5..)?;
-    let (seconds, mut zone) = if let Some(tail) = suffix.strip_prefix(':') {
-        (number(tail.get(..2)?)?, tail.get(2..)?)
-    } else {
-        if suffix.starts_with('.') {
-            return None;
-        }
-        (0, suffix)
-    };
-    if seconds >= 60 {
-        return None;
-    }
-    let mut ms = 0;
-    if let Some(frac) = zone.strip_prefix('.') {
-        let len = frac.bytes().take_while(u8::is_ascii_digit).count();
-        if len == 0 {
-            return None;
-        }
-        for (digit, weight) in frac.bytes().take(len).zip([100, 10, 1]) {
-            ms += i64::from(digit - b'0') * weight;
-        }
-        zone = &frac[len..];
-    }
-    let offset = match zone {
-        "" => {
-            let local = format!("{date}T{}:{seconds:02}", rest.get(..5)?);
-            return Some(local_seconds(&local)? * 1000 + ms);
-        }
-        "Z" | "z" => 0,
-        _ if zone.starts_with('+') => time(&zone[1..], true)?,
-        _ if zone.starts_with('-') => -time(&zone[1..], true)?,
-        _ => return None,
-    };
-    Some(((days * 1440 + minutes - offset) * 60 + seconds) * 1000 + ms)
-}
-
-// Only zone-less date-times need the host's time zone and historical DST rules.
-fn local_seconds(local: &str) -> Option<i64> {
-    let mut command = std::process::Command::new("/bin/date");
-    #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
-    command.args(["-j", "-f", "%Y-%m-%dT%H:%M:%S", local, "+%s"]);
-    #[cfg(not(any(target_vendor = "apple", target_os = "freebsd")))]
-    command.args(["-d", local, "+%s"]);
-    let output = command.output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    std::str::from_utf8(&output.stdout)
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
 }
 
 fn parse_tail(raw: &str) -> Result<usize, CliError> {

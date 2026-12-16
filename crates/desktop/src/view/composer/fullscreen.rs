@@ -12,11 +12,11 @@ static MINIMIZE: Icon = Icon {
     body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M4 14h6v6m0-6-7 7M20 10h-6V4m0 6 7-7"/>"#,
 };
 
-pub(super) fn toggle(t: &Theme, fullscreen: bool) -> El {
+pub(super) fn toggle(lang: Lang, t: &Theme, fullscreen: bool) -> El {
     let (key, label, glyph) = if fullscreen {
-        ("composer-collapse", "全画面表示を終了", &MINIMIZE)
+        ("composer-collapse", tr(lang, "全画面表示を終了"), &MINIMIZE)
     } else {
-        ("composer-expand", "全画面表示", &MAXIMIZE)
+        ("composer-expand", tr(lang, "全画面表示"), &MAXIMIZE)
     };
     let button = el()
         .key(key)
@@ -43,15 +43,16 @@ pub(super) fn toggle(t: &Theme, fullscreen: bool) -> El {
 
 // Keep the same keyed TextArea and its edit callbacks. Only the presentation changes.
 pub(super) fn editor(state: &State, t: &Theme, chrome: super::super::Chrome) -> El {
+    let lang = state.settings.lang();
     let mut panel = col()
         .key("composer-box")
         .role("form")
-        .label("全画面表示")
+        .label(tr(lang, "全画面表示"))
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(t.surface1)
         .padding(16.0)
         .gap(12.0)
-        .child(toggle(t, true))
+        .child(toggle(lang, t, true))
         .child(text_surface(state, t, false, chrome).h(0.0).grow(1.0));
     if let Some(notice) = composer::selected_notice(state) {
         panel.push_child(

@@ -36,6 +36,7 @@ use super::events::EventSources;
 use crate::router::{SessionContext, iso8601_utc_from_unix_ms};
 use paseo_protocol::{OtherStatusPayload, SessionEventSubscription};
 
+mod notifications;
 mod runtime_controller;
 mod subscriptions;
 mod supervisor;

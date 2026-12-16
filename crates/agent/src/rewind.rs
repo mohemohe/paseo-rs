@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::persisted_sessions::{records, synthetic, transcript};
-use crate::{ClaudeCommandSpec, claude_config_dir};
+use crate::ClaudeCommandSpec;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClaudeRewindCapabilities {
@@ -128,15 +128,7 @@ impl Fork {
         target: &str,
         files_only: bool,
     ) -> io::Result<(String, Option<Self>)> {
-        let root = if let Some(dir) = spec.env.get("CLAUDE_CONFIG_DIR") {
-            PathBuf::from(dir)
-        } else if std::env::var_os("CLAUDE_CONFIG_DIR").is_none()
-            && let Some(home) = spec.env.get("HOME")
-        {
-            PathBuf::from(home).join(".claude")
-        } else {
-            claude_config_dir()?
-        };
+        let root = crate::login_shell::claude_config_dir(&spec.env)?;
         let (file, dir) = transcript(&spec.cwd.join(root), session_id, Some(&spec.cwd))?
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "Claude transcript not found")

@@ -30,6 +30,8 @@ Every `paseo-rs` invocation creates a Tokio multi-thread runtime in its own proc
 
 ### Desktop
 
+`crates/desktop/src/i18n.rs` resolves the display language and looks up translations in a gettext-style table keyed by the Japanese source text. The source text doubles as the fallback.
+
 The Rune UI thread only renders and drains in-memory channels in its `poll` hook. Live work runs elsewhere:
 
 1. `paseo-desktop-bridge`: an OS thread that owns a two-worker Tokio runtime (workers named `paseo-desktop-bridge-tokio`). It resolves the endpoint, optionally starts an in-process daemon, and keeps the daemon connections: one for subscriptions and events, one for control requests (agent and timeline fetches, interrupts, permission answers, the provider catalogue, plugin catalog/RPC traffic), and composer connections for sends, uploads, sent-image downloads, agent creation and config changes (up to four requests at once, in order per agent, per draft, among uploads and separately among image downloads).
@@ -97,7 +99,7 @@ The daemon shares model discovery across concurrent catalogue requests and defau
 
 `services/agent/recent.rs` runs Claude discovery on the blocking pool. `paseo-agent` reads project JSONL files under `CLAUDE_CONFIG_DIR/projects` (by default `~/.claude/projects`). The daemon compares handles with stored agents and filters the results before returning the requested page.
 
-`services/agent/import.rs` resolves the target through `workspace/import_workspace.rs`, registers a stored agent or restores an archived one and rolls back workspace provisioning if registration fails. Import reads history without launching Claude. Loading a saved Claude session also checks for a missing root timeline before starting the session monitor. Explicit resume checks even when reusing a live session. `resume.rs` replays the transcript only if the scope is absent. The SQLite backend's `import_if_absent` checks again in the write transaction so concurrent writes win.
+`services/agent/import.rs` resolves the target through `workspace/import_workspace.rs`, registers a stored agent or restores an archived one and rolls back workspace provisioning if registration fails. Import reads history without launching Claude. Loading a saved Claude session also checks for a missing root timeline before starting the session monitor. Explicit resume checks even when reusing a live session. Import and resume rebuild linked Claude sidechains and workflow runs in memory even when the root timeline exists. Each replay skips child IDs already held or retired before that batch. Only a missing root timeline is imported into SQLite. The SQLite backend's `import_if_absent` checks again in the write transaction so concurrent writes win.
 
 ### Agent attention
 

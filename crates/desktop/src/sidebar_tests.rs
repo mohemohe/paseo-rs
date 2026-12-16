@@ -1917,8 +1917,11 @@ fn usage_popover_pin_snapshots_defaults_and_changes_display() {
     rt.click("usage-pin-claude:mock-weekly_model_fable");
     assert_eq!(rt.state.settings.usage.pins.as_ref().unwrap().len(), 3);
     rt.click("usage-remaining");
-    let sources =
-        crate::sidebar_model::pinned_usage(&rt.state.usage_reports, &rt.state.settings.usage);
+    let sources = crate::sidebar_model::pinned_usage(
+        &rt.state.usage_reports,
+        &rt.state.settings.usage,
+        crate::i18n::Lang::Ja,
+    );
     assert_eq!(sources[0].values[0].value_text, "69%");
 }
 
@@ -1957,8 +1960,11 @@ fn usage_pin_edit_preserves_hidden_report_defaults() {
     assert!(rt.find("usage-pin-codex:mock-weekly").is_none());
     rt.click("usage-pin-claude:mock-weekly");
     rt.state.settings.usage.card_visibility.remove("codex:mock");
-    let sources =
-        crate::sidebar_model::pinned_usage(&rt.state.usage_reports, &rt.state.settings.usage);
+    let sources = crate::sidebar_model::pinned_usage(
+        &rt.state.usage_reports,
+        &rt.state.settings.usage,
+        crate::i18n::Lang::Ja,
+    );
     assert_eq!(sources.len(), 2);
     assert_eq!(sources[1].values[0].key, "codex:mock/weekly");
 }
@@ -2830,4 +2836,179 @@ fn schedules_create_and_edit_fields() {
         "Review open pull requests"
     );
     assert!(rt.find("schedule-max").is_some());
+}
+
+fn archived_row(id: &str, day: u8) -> paseo_protocol::ArchivedWorkspacePayload {
+    paseo_protocol::ArchivedWorkspacePayload {
+        workspace_id: id.into(),
+        project_id: "project".into(),
+        project_name: "Project".into(),
+        name: format!("feature/{id}"),
+        branch: paseo_protocol::RequiredNullable(None),
+        archived_at: format!("2026-12-{day:02}T10:24:00Z"),
+        agents: vec![],
+    }
+}
+
+fn archive_server() -> crate::state::ServerInfoView {
+    crate::state::ServerInfoView {
+        server_id: "host".into(),
+        features: ["workspaceRecovery".into(), "workspaceArchiveList".into()].into(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn sidebar_archived_preview_is_independent_from_history_search() {
+    let (mut state, commands) = live_state();
+    crate::state::apply_server_info(&mut state, archive_server());
+    let next_list = || {
+        commands.try_iter().find_map(|command| match command {
+            BridgeCommand::ListArchivedWorkspaces { query, include_background, reply } => Some((query, include_background, reply)),
+            _ => None,
+        })
+    };
+    let (query, background, preview) = next_list().expect("missing preview");
+    assert_eq!(query, None);
+    assert_eq!(background, Some(false));
+    state.page = Page::History;
+    state.history_controls.query.text = "older".into();
+    sidebar_actions::request_archives(&mut state);
+    let (Some(query), None, history) = next_list().expect("missing history search") else {
+        panic!("missing history query");
+    };
+    assert_eq!(query, "older");
+    history.send(Ok(vec![archived_row("older", 1)]));
+    preview.send(Ok(vec![
+        archived_row("older", 1),
+        archived_row("b", 2),
+        archived_row("latest", 3),
+        archived_row("a", 2),
+    ]));
+    assert!(sidebar_actions::poll_history(
+        &mut state,
+        &mut rune::Tx::default()
+    ));
+    assert_eq!(
+        state.history_controls.recovery.rows,
+        [archived_row("older", 1)]
+    );
+    assert_eq!(
+        state.sidebar_archived,
+        [
+            archived_row("latest", 3),
+            archived_row("a", 2),
+            archived_row("b", 2)
+        ]
+    );
+    crate::state::apply_server_info(&mut state, archive_server());
+    assert!(matches!(next_list(), Some((None, Some(false), _))));
+}
+
+#[test]
+fn sidebar_archived_refreshes_on_background_changes() {
+    let (mut state, commands) = live_state();
+    state.server_info = Some(archive_server());
+    for show in [true, false] {
+        state.set_sidebar_background(show);
+        sidebar_actions::poll_history(&mut state, &mut rune::Tx::default());
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(BridgeCommand::ListArchivedWorkspaces {
+                query: None,
+                include_background: Some(value),
+                ..
+            }) if value == show
+        ));
+    }
+}
+
+#[test]
+fn sidebar_archived_restores_once_and_refreshes_after_each_change() {
+    let (mut state, commands) = live_state();
+    state.server_info = Some(archive_server());
+    state
+        .workspaces
+        .retain(|ws| ws.id == state.selected_workspace);
+    crate::sidebar_archive::handle(
+        &mut state,
+        crate::bridge::WorkspaceActionEvent::Archived {
+            workspace_id: "old".into(),
+            error: None,
+        },
+    );
+    let Ok(BridgeCommand::ListArchivedWorkspaces { query: None, reply, .. }) = commands.try_recv()
+    else {
+        panic!("missing refresh after archive");
+    };
+    reply.send(Ok(vec![archived_row("old", 1)]));
+    sidebar_actions::poll_history(&mut state, &mut rune::Tx::default());
+    let mut rt = runtime(state);
+    rt.click("sidebar-archived-old");
+    let Ok(BridgeCommand::RecoverWorkspace {
+        workspace_id,
+        reply,
+    }) = commands.try_recv()
+    else {
+        panic!("missing recovery");
+    };
+    assert_eq!(workspace_id, "old");
+    sidebar_actions::recover_workspace(&mut rt.state, "old");
+    assert!(commands.try_recv().is_err());
+    reply.send(Ok(()));
+    rt.update(|state, tx| {
+        assert!(sidebar_actions::poll_history(state, tx));
+    });
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(BridgeCommand::ListArchivedWorkspaces { query: None, .. })
+    ));
+    rt.frame(0.016);
+    assert!(rt.find("sidebar-archived-header").is_none());
+}
+
+#[test]
+fn sidebar_archived_visibility_language_and_navigation() {
+    let mut state = State::default();
+    state.workspaces.retain(|ws| ws.id == state.selected_workspace);
+    let mut rt = runtime(state);
+    assert!(rt.find("sidebar-archived-header").is_none());
+    assert!(rt.find("sidebar-show-all-archived").is_none());
+    let order = crate::shortcuts::sidebar_workspace_order(&rt.state);
+    rt.update(|state, _| {
+        state.server_info = Some(archive_server());
+        state.settings.set_language("en");
+        state.sidebar_archived = vec![
+            archived_row("new", 3),
+            archived_row("middle", 2),
+            archived_row("old", 1),
+        ];
+        state.history_controls.query.text = "previous search".into();
+    });
+    rt.frame(0.016);
+    assert_eq!(crate::shortcuts::sidebar_workspace_order(&rt.state), order);
+    let [new, middle, old] = ["new", "middle", "old"].map(|id| {
+        rt.presented(&format!("sidebar-archived-{id}")).unwrap().0[1]
+    });
+    assert!(new < middle && middle < old);
+    let tree = rt.accessibility_tree();
+    for (key, label) in [
+        ("sidebar-history", "History"),
+        ("sidebar-archived-header", "Recently archived"),
+        ("sidebar-show-all-archived", "Show all archived"),
+    ] {
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.author_id() == Some(key) && node.label() == Some(label)),
+            "{key}: {label}"
+        );
+    }
+    rt.click("sidebar-archived-header");
+    assert!(rt.find("sidebar-archived-old").is_none());
+    rt.click("sidebar-archived-header");
+    assert!(rt.find("sidebar-archived-old").is_some());
+    rt.click("sidebar-show-all-archived");
+    assert_eq!(rt.state.page, Page::History);
+    assert!(rt.state.history_controls.query.text.is_empty());
 }

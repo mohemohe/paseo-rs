@@ -18,6 +18,7 @@ use crate::composer::{
     self, AttachmentKind, ComposerAttachment, ConfigChange, ControlTarget, ControlsView, Density,
     UploadStatus,
 };
+use crate::i18n::{Lang, tr, trf};
 use crate::icons;
 use crate::state::{
     ShellMenu, State, interrupt_selected_agent, press_plugin_composer_pill, set_open_menu,
@@ -38,6 +39,7 @@ const FILE_TYPE_FALLBACK: &str = "ファイル";
 /// Upstream ja `composer.input.accessibilityLabel`.
 const INPUT_LABEL: &str = "エージェントにメッセージ...";
 /// Upstream ja `composer.input.focusHint` with the mac shortcut.
+#[cfg(test)]
 const FOCUS_HINT: &str = "⌘Lでフォーカス";
 /// Upstream `palette.red[600]`, the stop disc.
 const STOP_RED: &str = "#dc2626";
@@ -51,7 +53,7 @@ const DISC: f32 = 28.0;
 /// Upstream `POINTER_OVERHANG` (`composer/input/toolbar-rails.ts`).
 const TOOLBAR_OVERHANG: f32 = 6.0;
 
-/// The composer column: pills, a provider notice, and the box. `toolbar_width` is the toolbar's
+/// The composer column: pills, queue feedback, and the box. `toolbar_width` is the toolbar's
 /// width at the last layout, which picks how much of the toolbar shows.
 pub(crate) fn composer(state: &State, t: &Theme, chrome: super::Chrome, layer: &mut Vec<El>) -> El {
     let Some(key) = state.selected_composer_key() else {
@@ -122,7 +124,7 @@ pub(crate) fn composer(state: &State, t: &Theme, chrome: super::Chrome, layer: &
 
 /// Upstream AutocompletePopover. Keep the input focused while the list sits above
 /// the box, with the best match at the bottom, nearest the caret.
-pub(super) fn autocomplete(popup: &Popup, width: f32, compact: bool, t: &Theme) -> El {
+pub(super) fn autocomplete(lang: Lang, popup: &Popup, width: f32, compact: bool, t: &Theme) -> El {
     let panel = col()
         .key("composer-autocomplete")
         .anchored_fit("composer-box", rune::Side::Top, rune::Align::Start, 12.0)
@@ -136,10 +138,10 @@ pub(super) fn autocomplete(popup: &Popup, width: f32, compact: bool, t: &Theme) 
         .preserve_focus_on_press(true);
     if popup.loading || popup.rows.is_empty() {
         let message = match (popup.files, popup.loading) {
-            (true, true) => "ワークスペースを検索中...",
-            (true, false) => "ファイルまたはディレクトリが見つかりません",
-            (false, true) => "コマンドを読み込み中...",
-            (false, false) => "コマンドが見つかりません",
+            (true, true) => tr(lang, "ワークスペースを検索中..."),
+            (true, false) => tr(lang, "ファイルまたはディレクトリが見つかりません"),
+            (false, true) => tr(lang, "コマンドを読み込み中..."),
+            (false, false) => tr(lang, "コマンドが見つかりません"),
         };
         return panel.child(
             row()
@@ -162,7 +164,7 @@ pub(super) fn autocomplete(popup: &Popup, width: f32, compact: bool, t: &Theme) 
     }
 
     let rows = popup.rows.iter().enumerate().map(|(index, entry)| {
-        let item = autocomplete_row(entry, width, compact, t);
+        let item = autocomplete_row(lang, entry, width, compact, t);
         let item = if index == popup.selected {
             item.fill(t.surface2)
         } else {
@@ -176,9 +178,9 @@ pub(super) fn autocomplete(popup: &Popup, width: f32, compact: bool, t: &Theme) 
     panel
         .role("listbox")
         .label(if popup.files {
-            "ファイル"
+            tr(lang, "ファイル")
         } else {
-            "コマンド"
+            tr(lang, "コマンド")
         })
         .active_descendant(format!("composer-autocomplete-{}", popup.selected))
         .child(
@@ -198,7 +200,7 @@ static SQUARE_SLASH: Icon = Icon {
     body: r#"<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 15l6-6"/></g>"#,
 };
 
-fn autocomplete_row(entry: &Row, width: f32, compact: bool, t: &Theme) -> El {
+fn autocomplete_row(lang: Lang, entry: &Row, width: f32, compact: bool, t: &Theme) -> El {
     use paseo_protocol::{DirectorySuggestionKind, SlashCommandKind};
 
     // Drop provider decorations from the displayed text only.
@@ -280,7 +282,7 @@ fn autocomplete_row(entry: &Row, width: f32, compact: bool, t: &Theme) -> El {
     }
     if skill {
         item.push_child(
-            text("スキル")
+            text(tr(lang, "スキル"))
                 .font(type_scale::sm())
                 .color(t.foreground_muted)
                 .fill(t.surface3)
@@ -293,6 +295,7 @@ fn autocomplete_row(entry: &Row, width: f32, compact: bool, t: &Theme) -> El {
 
 /// Pills above the box (upstream `ComposerTrackBar`).
 fn pills_row(state: &State, t: &Theme, layer: &mut Vec<El>) -> Option<El> {
+    let lang = state.settings.lang();
     let workspace = state.selected_workspace()?;
     let mut pills = Vec::new();
     let agent_id = state.selected_agent().map(|agent| agent.id.as_str());
@@ -363,16 +366,16 @@ fn pills_row(state: &State, t: &Theme, layer: &mut Vec<El>) -> Option<El> {
             diff_pill
                 .role("button")
                 .hover_fill(t.surface2)
-                .label("Git 操作を開く")
-                .help("Git 操作を開く")
+                .label(tr(lang, "Git 操作を開く"))
+                .help(tr(lang, "Git 操作を開く"))
                 .focusable(true)
                 .on_press(|state: &mut State| set_open_menu(state, Some(ShellMenu::Git)))
         } else {
             let summary = format!("+{} -{}", diff.additions, diff.deletions);
             diff_pill
                 .role("status")
-                .label(format!("ベースブランチとの差分 {summary}"))
-                .help("ベースブランチとの差分")
+                .label(trf(lang, "ベースブランチとの差分 {0}", &[&summary]))
+                .help(tr(lang, "ベースブランチとの差分"))
         };
         pills.push(diff_pill);
     }
@@ -415,6 +418,7 @@ pub(super) fn pill(key: impl Into<String>, t: &Theme) -> El {
 /// the agent panel) go to its composer; while a drag is over it, upstream's
 /// `FileDropBackdrop` dims the pane and asks for the drop.
 pub(crate) fn file_drop_zone(pane: El, state: &State, t: &Theme) -> El {
+    let lang = state.settings.lang();
     let mut pane = pane
         .on_drop_files(|state: &mut State, paths: &[PathBuf], _tx: &mut Tx| {
             state.compose.drop_hover = false;
@@ -429,7 +433,7 @@ pub(crate) fn file_drop_zone(pane: El, state: &State, t: &Theme) -> El {
             col()
                 .key("file-drop-backdrop")
                 .role("status")
-                .label(DROP_FILES_HERE)
+                .label(tr(lang, DROP_FILES_HERE))
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .center()
                 .gap(8.0)
@@ -440,7 +444,7 @@ pub(crate) fn file_drop_zone(pane: El, state: &State, t: &Theme) -> El {
                 )
                 .child(icon(&icons::UPLOAD, 32.0).color(t.foreground))
                 .child(
-                    text(DROP_FILES_HERE)
+                    text(tr(lang, DROP_FILES_HERE))
                         .font(type_scale::base_medium())
                         .color(t.foreground),
                 ),
@@ -468,25 +472,26 @@ fn attachment_tray(
 }
 
 /// Upstream `getFileTypeLabel`: the upper-cased extension, or ja `message.attachments.file`.
-fn file_type_label(name: &str) -> String {
+fn file_type_label(lang: Lang, name: &str) -> String {
     name.rsplit_once('.')
         .map(|(_, extension)| extension.to_uppercase())
         .filter(|extension| !extension.is_empty())
-        .unwrap_or_else(|| FILE_TYPE_FALLBACK.to_owned())
+        .unwrap_or_else(|| tr(lang, FILE_TYPE_FALLBACK).to_owned())
 }
 
 /// Upstream `AttachmentPill`: a 48 pt thumbnail or a labelled file row, with a remove badge
 /// (none while `locked`: a draft creating its agent keeps the attachments it was sent with).
 fn attachment_pill(state: &State, attachment: &ComposerAttachment, locked: bool, t: &Theme) -> El {
+    let lang = state.settings.lang();
     let id = attachment.id;
     // Upstream ja `composer.attachments.removeImage` / `removeFile`.
     let remove_label = match attachment.kind {
         AttachmentKind::Restored { .. } if attachment.restored_image_path().is_some() => {
-            "画像添付ファイルを削除"
+            tr(lang, "画像添付ファイルを削除")
         }
-        AttachmentKind::Image(_) => "画像添付ファイルを削除",
+        AttachmentKind::Image(_) => tr(lang, "画像添付ファイルを削除"),
         AttachmentKind::File { .. } | AttachmentKind::Restored { .. } => {
-            "ファイル添付ファイルを削除"
+            tr(lang, "ファイル添付ファイルを削除")
         }
     };
     let body = match &attachment.kind {
@@ -494,10 +499,15 @@ fn attachment_pill(state: &State, attachment: &ComposerAttachment, locked: bool,
         AttachmentKind::Restored { .. } => sent_attachment(state, attachment, t),
         AttachmentKind::File { status, .. } => {
             let (subtitle, subtitle_color) = match status {
-                UploadStatus::Waiting => ("再接続を待っています…".to_owned(), t.foreground_muted),
-                UploadStatus::Uploading(_) => ("アップロード中…".to_owned(), t.foreground_muted),
+                UploadStatus::Waiting => (
+                    tr(lang, "再接続を待っています…").to_owned(),
+                    t.foreground_muted,
+                ),
+                UploadStatus::Uploading(_) => {
+                    (tr(lang, "アップロード中…").to_owned(), t.foreground_muted)
+                }
                 UploadStatus::Uploaded(_) => {
-                    (file_type_label(&attachment.name), t.foreground_muted)
+                    (file_type_label(lang, &attachment.name), t.foreground_muted)
                 }
                 UploadStatus::Failed(message) => (message.clone(), t.status_danger),
             };
@@ -534,7 +544,11 @@ fn attachment_pill(state: &State, attachment: &ComposerAttachment, locked: bool,
 
 /// Upstream `AttachmentThumbnail` in its `AttachmentFrame`: a 48 pt image, or the empty frame
 /// until its pixels arrive or decoding fails.
-pub(crate) fn image_thumbnail(thumbnail: Option<&composer::Thumbnail>, t: &Theme) -> El {
+pub(crate) fn image_thumbnail(
+    lang: Lang,
+    thumbnail: Option<&composer::Thumbnail>,
+    t: &Theme,
+) -> El {
     let frame = el()
         .size(composer::THUMBNAIL_POINTS, composer::THUMBNAIL_POINTS)
         .radius(6.0)
@@ -544,7 +558,7 @@ pub(crate) fn image_thumbnail(thumbnail: Option<&composer::Thumbnail>, t: &Theme
         Some(image) if image.failed() => frame.center().child(
             icon(&icons::IMAGE, metrics::ICON_MD)
                 .color(t.foreground_muted)
-                .label("画像を読み込めません"),
+                .label(tr(lang, "画像を読み込めません")),
         ),
         Some(image) => frame.pixels_fit(&image.pixels, SurfaceFit::Fill),
         None => frame,
@@ -552,6 +566,7 @@ pub(crate) fn image_thumbnail(thumbnail: Option<&composer::Thumbnail>, t: &Theme
 }
 
 pub(super) fn lightbox(
+    lang: Lang,
     source: &composer::Lightbox,
     (width, height): (f32, f32),
     t: &Theme,
@@ -569,7 +584,7 @@ pub(super) fn lightbox(
             }
             None => icon(&icons::IMAGE, 32.0)
                 .color(Color::WHITE)
-                .label("画像を読み込めません"),
+                .label(tr(lang, "画像を読み込めません")),
         },
         _ => icon(&icons::LOADER_CIRCLE, 32.0)
             .color(Color::WHITE)
@@ -583,7 +598,7 @@ pub(super) fn lightbox(
     let close = super::icon_button(
         "lightbox-close",
         &icons::X,
-        "画像を閉じる",
+        tr(lang, "画像を閉じる"),
         36.0,
         20.0,
         t.foreground,
@@ -595,7 +610,7 @@ pub(super) fn lightbox(
     .on_press(composer::close_lightbox);
     rune_kit::headless::Dialog::new("attachment-lightbox")
         .open(true)
-        .label("画像プレビュー")
+        .label(tr(lang, "画像プレビュー"))
         .scrim(el().fill(Color::BLACK).opacity(0.8))
         .content(
             col()
@@ -657,21 +672,22 @@ fn resource_label(
 
 /// The thumbnail or file label of an attachment shown read-only (in a sent message).
 pub(crate) fn sent_attachment(state: &State, attachment: &ComposerAttachment, t: &Theme) -> El {
+    let lang = state.settings.lang();
     use paseo_protocol::AgentAttachment;
     if let AttachmentKind::Restored { value, .. } = &attachment.kind {
         if let Some(path) = attachment.restored_image_path() {
             let path = path.to_owned();
-            return image_thumbnail(state.compose.message_thumbnails.get(&path), t)
+            return image_thumbnail(lang, state.compose.message_thumbnails.get(&path), t)
                 .key(format!("attachment-image-{}", attachment.id))
                 .role("button")
                 .focusable(true)
-                .label("画像を開く")
+                .label(tr(lang, "画像を開く"))
                 .on_press(move |state: &mut State| {
                     composer::open_message_image(state, path.clone())
                 });
         }
         let resource = match value.as_ref() {
-            AgentAttachment::ForgeIssue { .. } => Some((&icons::CIRCLE_DOT, "イシュー")),
+            AgentAttachment::ForgeIssue { .. } => Some((&icons::CIRCLE_DOT, tr(lang, "イシュー"))),
             AgentAttachment::ForgeChangeRequest { .. } => Some((&icons::GIT_PULL_REQUEST, "PR")),
             AgentAttachment::Text {
                 external_resource: Some(meta),
@@ -692,16 +708,16 @@ pub(crate) fn sent_attachment(state: &State, attachment: &ComposerAttachment, t:
     match &attachment.kind {
         AttachmentKind::Image(image) => {
             let source = image.source.clone();
-            image_thumbnail(state.compose.thumbnails.get(&attachment.id), t)
+            image_thumbnail(lang, state.compose.thumbnails.get(&attachment.id), t)
                 .key(format!("attachment-image-{}", attachment.id))
                 .role("button")
                 .focusable(true)
-                .label("画像を開く")
+                .label(tr(lang, "画像を開く"))
                 .on_press(move |state: &mut State| composer::open_image(state, &source))
         }
         AttachmentKind::File { .. } | AttachmentKind::Restored { .. } => file_label(
             &attachment.name,
-            file_type_label(&attachment.name),
+            file_type_label(lang, &attachment.name),
             t.foreground_muted,
             t,
         ),
@@ -712,12 +728,19 @@ pub(crate) fn sent_attachment(state: &State, attachment: &ComposerAttachment, t:
 /// whether the focus hint (`hint`: the composer is empty and unfocused) shows beside it: the
 /// desktop placeholder, else upstream's compact one, and without the hint should even that not
 /// fit beside it.
-pub(crate) fn placeholder(width: Option<f32>, hint: bool) -> (&'static str, bool) {
+#[cfg(test)]
+pub(crate) fn placeholder(lang: Lang, width: Option<f32>, hint: bool) -> (&'static str, bool) {
+    placeholder_with_hint(lang, width, hint, tr(lang, FOCUS_HINT))
+}
+
+fn placeholder_with_hint(lang: Lang, width: Option<f32>, hint: bool, focus_hint: &str) -> (&'static str, bool) {
+    let desktop = tr(lang, PLACEHOLDER);
+    let compact = tr(lang, PLACEHOLDER_COMPACT);
     let Some(width) = width else {
-        return (PLACEHOLDER, hint);
+        return (desktop, hint);
     };
     let hint_width = if hint {
-        rune::text::measure(FOCUS_HINT, &[], type_scale::sm(), None).0 + 8.0
+        rune::text::measure(focus_hint, &[], type_scale::sm(), None).0 + 8.0
     } else {
         0.0
     };
@@ -725,23 +748,28 @@ pub(crate) fn placeholder(width: Option<f32>, hint: bool) -> (&'static str, bool
     let fits = |text: &str, beside: f32| {
         rune::text::measure(text, &[], type_scale::content(), None).0 + beside + 4.0 <= width
     };
-    if fits(PLACEHOLDER, hint_width) {
-        (PLACEHOLDER, hint)
-    } else if fits(PLACEHOLDER_COMPACT, hint_width) {
-        (PLACEHOLDER_COMPACT, hint)
+    if fits(desktop, hint_width) {
+        (desktop, hint)
+    } else if fits(compact, hint_width) {
+        (compact, hint)
     } else {
-        (PLACEHOLDER_COMPACT, false)
+        (compact, false)
     }
 }
 
 fn text_surface(state: &State, t: &Theme, creating: bool, chrome: super::Chrome) -> El {
+    let lang = state.settings.lang();
     let width = chrome.composer_toolbar;
     let kit = theme::composer_kit(t.dark);
     // The toolbar hangs into the box's padding on both sides; the text does not.
     let width = width.map(|width| width - 2.0 * TOOLBAR_OVERHANG);
-    let (placeholder, hint) = placeholder(
+    let focus_hint = crate::shortcuts::binding(crate::shortcuts::COMPOSER).keys(&state.prefs)
+        .map(|keys| crate::i18n::trf(lang, "{0}でフォーカス", &[&keys])).unwrap_or_default();
+    let (placeholder, hint) = placeholder_with_hint(
+        lang,
         width,
-        !state.composer.focused && state.composer.text.is_empty(),
+        !focus_hint.is_empty() && !state.composer.focused && state.composer.text.is_empty(),
+        &focus_hint,
     );
     let (min_rows, max_rows) = chrome.editor_rows.map_or((1, 8), |rows| (rows, rows));
     let input = TextArea::new(&state.composer)
@@ -749,7 +777,7 @@ fn text_surface(state: &State, t: &Theme, creating: bool, chrome: super::Chrome)
         .auto_grow(min_rows, max_rows)
         .width(None)
         .placeholder(placeholder)
-        .label(INPUT_LABEL)
+        .label(tr(lang, INPUT_LABEL))
         // Upstream keeps the input editable while disconnected; only sending waits for the
         // daemon (`composer::can_send`).
         .read_only(creating)
@@ -788,11 +816,11 @@ fn text_surface(state: &State, t: &Theme, creating: bool, chrome: super::Chrome)
             chrome.composer_lines,
         )
     {
-        surface.push_child(fullscreen::toggle(t, false));
+        surface.push_child(fullscreen::toggle(lang, t, false));
     }
     if hint {
         surface.push_child(
-            text(FOCUS_HINT)
+            text(focus_hint)
                 .key("composer-focus-hint")
                 .font(type_scale::sm())
                 .color(t.foreground_muted)
@@ -819,7 +847,7 @@ fn composer_key_preview(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> boo
         composer::submit_modified(state, tx);
         return true;
     }
-    if matches!(event.key, Key::Escape) && (agent_running(state) || composer::can_withdraw(state)) {
+    if crate::shortcuts::matches(crate::shortcuts::INTERRUPT, state, event, tx) && (agent_running(state) || composer::can_withdraw(state)) {
         interrupt_selected_agent(state);
         return true;
     }
@@ -968,6 +996,7 @@ fn toolbar(
     kit: &Kit,
     layer: &mut Vec<El>,
 ) -> El {
+    let lang = state.settings.lang();
     let mut right = row().key("composer-actions").gap(4.0).center_y();
     // Reserve both icon buttons, both discs and the three gaps before showing the meter.
     const WITH_RING: f32 = 2.0 * metrics::TOOLBAR_BUTTON + 2.0 * DISC + 4.0 + 8.0 + 4.0;
@@ -978,7 +1007,7 @@ fn toolbar(
         })
         .and_then(|view| view.usage);
     if let Some(usage) = ring {
-        right.push_child(context_ring(usage, t));
+        right.push_child(context_ring(lang, usage, t));
     }
     right.push_child(primary_disc(state, t));
     let actions_width = DISC + if ring.is_some() { 4.0 + DISC } else { 0.0 };
@@ -1046,7 +1075,7 @@ fn toolbar(
                 }
             } else {
                 for toggle in &view.toggles {
-                    controls.push(toggle_button(toggle, t));
+                    controls.push(toggle_button(lang, toggle, t));
                 }
             }
         }
@@ -1136,13 +1165,14 @@ fn control_pill(
 }
 
 fn attach_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
+    let lang = state.settings.lang();
     use composer::search::{self, Source};
     let open = state.open_menu == Some(ShellMenu::ComposerAttach);
     let searching = state.open_menu == Some(ShellMenu::ComposerResources);
     let trigger = toolbar_icon(
         "composer-attach",
         &icons::PLUS,
-        "添付ファイルを追加",
+        tr(lang, "添付ファイルを追加"),
         t.foreground_muted,
         t,
     )
@@ -1152,19 +1182,19 @@ fn attach_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
         return picker::resources(state, resources, trigger, t, kit, layer);
     }
     let mut menu = Menu::new("composer-attach-menu")
-        .label("添付ファイルを追加")
+        .label(tr(lang, "添付ファイルを追加"))
         .trigger(trigger)
         .open(open)
         .placement(Placement::TopStart)
         .min_width(220.0)
         .item(
-            MenuItem::new("画像を追加")
+            MenuItem::new(tr(lang, "画像を追加"))
                 .key("composer-attach-image")
                 .lead(menu_glyph(&icons::IMAGE, t.foreground_muted))
                 .on_select(|state: &mut State| composer::open_file_picker(state, true)),
         )
         .item(
-            MenuItem::new("ファイルをアップロード")
+            MenuItem::new(tr(lang, "ファイルをアップロード"))
                 .key("composer-attach-file")
                 .lead(menu_glyph(&icons::PAPERCLIP, t.foreground_muted))
                 .on_select(|state: &mut State| composer::open_file_picker(state, false)),
@@ -1174,7 +1204,7 @@ fn attach_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
     {
         let cwd = cwd.to_owned();
         menu = menu.item(
-            MenuItem::new("イシューまたはPRを追加")
+            MenuItem::new(tr(lang, "イシューまたはPRを追加"))
                 .key("composer-attach-forge")
                 .lead(menu_glyph(&icons::CIRCLE_DOT, t.foreground_muted))
                 .on_select_tx(move |s: &mut State, tx| {
@@ -1187,7 +1217,7 @@ fn attach_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
         for source in &plugin.attachment_sources {
             let entry = Source::Plugin(plugin.plugin_id.clone(), Box::new(source.clone()));
             menu = menu.item(
-                MenuItem::new(format!("{}を添付", source.title))
+                MenuItem::new(trf(lang, "{0}を添付", &[&source.title]))
                     .key(format!(
                         "composer-attach-plugin-{}-{}",
                         plugin.plugin_id, source.id
@@ -1216,6 +1246,7 @@ fn model_menu(
     kit: &Kit,
     layer: &mut Vec<El>,
 ) -> El {
+    let lang = state.settings.lang();
     let open = state.open_menu == Some(ShellMenu::ComposerModel);
     let glyph = if view.model_loading {
         &icons::LOADER_CIRCLE
@@ -1223,9 +1254,9 @@ fn model_menu(
         super::workspace::provider_icon(&view.provider)
     };
     let help = if density.folded() {
-        "エージェント設定"
+        tr(lang, "エージェント設定")
     } else {
-        "モデルを変更"
+        tr(lang, "モデルを変更")
     };
     let trigger = control_pill(
         "composer-model",
@@ -1268,12 +1299,13 @@ fn thinking_menu(
     kit: &Kit,
     layer: &mut Vec<El>,
 ) -> El {
+    let lang = state.settings.lang();
     let open = state.open_menu == Some(ShellMenu::ComposerThinking);
     let trigger = control_pill(
         "composer-thinking",
         icon(&icons::BRAIN, metrics::ICON_MD).color(t.foreground_muted),
         view.thinking_label().unwrap_or_default(),
-        "思考モード",
+        tr(lang, "思考モード"),
         open,
         PillParts {
             label: density.thinking_label(),
@@ -1287,7 +1319,7 @@ fn thinking_menu(
     let trigger =
         trigger.on_press(|state: &mut State| toggle_menu(state, ShellMenu::ComposerThinking));
     let menu = Menu::new("composer-thinking-menu")
-        .label("思考モード")
+        .label(tr(lang, "思考モード"))
         .trigger(trigger)
         .open(open)
         .placement(Placement::TopStart)
@@ -1301,13 +1333,17 @@ fn thinking_rows(mut menu: Menu, view: &ControlsView, t: &Theme) -> Menu {
     for choice in &view.thinking {
         let id = choice.id.clone();
         menu = menu.item(
-            MenuItem::new(composer::thinking_label(&choice.id, &choice.label))
-                .key(format!("composer-thinking-{}", choice.id))
-                .lead(menu_glyph(&icons::BRAIN, t.foreground_muted))
-                .checked(view.thinking_id.as_deref() == Some(choice.id.as_str()))
-                .on_select(move |state: &mut State| {
-                    composer::apply_change(state, ConfigChange::Thinking(Some(id.clone())));
-                }),
+            MenuItem::new(composer::localized_thinking_label(
+                view.lang,
+                &choice.id,
+                &choice.label,
+            ))
+            .key(format!("composer-thinking-{}", choice.id))
+            .lead(menu_glyph(&icons::BRAIN, t.foreground_muted))
+            .checked(view.thinking_id.as_deref() == Some(choice.id.as_str()))
+            .on_select(move |state: &mut State| {
+                composer::apply_change(state, ConfigChange::Thinking(Some(id.clone())));
+            }),
         );
     }
     menu
@@ -1338,13 +1374,14 @@ fn mode_menu(
     kit: &Kit,
     layer: &mut Vec<El>,
 ) -> El {
+    let lang = state.settings.lang();
     let open = state.open_menu == Some(ShellMenu::ComposerMode);
     let current = view.mode_id.as_deref().unwrap_or_default();
     let trigger = control_pill(
         "composer-mode",
         icon(mode_icon(current), metrics::ICON_MD).color(t.foreground_muted),
         view.mode_label().unwrap_or_default(),
-        "権限モードを変更",
+        tr(lang, "権限モードを変更"),
         open,
         PillParts {
             label: density.mode_label(),
@@ -1375,12 +1412,13 @@ fn features_menu(
     kit: &Kit,
     layer: &mut Vec<El>,
 ) -> El {
+    let lang = state.settings.lang();
     let open = state.open_menu == Some(ShellMenu::ComposerFeatures);
     let any_on = view.toggles.iter().any(|toggle| toggle.value);
     let trigger = toolbar_icon(
         "composer-features",
         &icons::SETTINGS_2,
-        "エージェント機能を開く",
+        tr(lang, "エージェント機能を開く"),
         if any_on {
             t.foreground
         } else {
@@ -1391,18 +1429,18 @@ fn features_menu(
     .expanded(open)
     .on_press(|state: &mut State| toggle_menu(state, ShellMenu::ComposerFeatures));
     let menu = Menu::new("composer-features-menu")
-        .label("機能")
+        .label(tr(lang, "機能"))
         .trigger(trigger)
         .open(open)
         .placement(Placement::TopStart)
         .min_width(200.0);
-    feature_rows(menu, view, t)
+    feature_rows(lang, menu, view, t)
         .on_close(|state: &mut State| set_open_menu(state, None))
         .build(kit, layer)
 }
 
-fn feature_rows(mut menu: Menu, view: &ControlsView, t: &Theme) -> Menu {
-    menu = menu.group_label("機能");
+fn feature_rows(lang: Lang, mut menu: Menu, view: &ControlsView, t: &Theme) -> Menu {
+    menu = menu.group_label(tr(lang, "機能"));
     for toggle in &view.toggles {
         let key = toggle.key.clone();
         let glyph: &'static Icon = match toggle.key.as_str() {
@@ -1422,13 +1460,17 @@ fn feature_rows(mut menu: Menu, view: &ControlsView, t: &Theme) -> Menu {
 }
 
 /// An icon-only provider toggle: muted when off, its highlight colour when on.
-fn toggle_button(toggle: &composer::ToggleControl, t: &Theme) -> El {
+fn toggle_button(lang: Lang, toggle: &composer::ToggleControl, t: &Theme) -> El {
     let (glyph, on_color): (&'static Icon, Color) = match toggle.key.as_str() {
         "fast_mode" => (&icons::ZAP, palette(FAST_ON, t.accent)),
         "ultracode" => (&icons::WORKFLOW, palette(ULTRACODE_ON, t.accent)),
         _ => (&icons::SETTINGS_2, t.accent),
     };
-    let state_label = if toggle.value { "オン" } else { "オフ" };
+    let state_label = if toggle.value {
+        tr(lang, "オン")
+    } else {
+        tr(lang, "オフ")
+    };
     let label = toggle
         .tooltip
         .clone()
@@ -1451,7 +1493,7 @@ fn toggle_button(toggle: &composer::ToggleControl, t: &Theme) -> El {
 
 /// Upstream `ContextWindowMeter`: a 16 pt ring on a `surface3` track, muted below 70%, amber
 /// from 70%, destructive above 90%.
-fn context_ring(usage: composer::ContextUsage, t: &Theme) -> El {
+fn context_ring(lang: Lang, usage: composer::ContextUsage, t: &Theme) -> El {
     let fraction = usage.fraction();
     let progress = if fraction > 0.9 {
         t.destructive
@@ -1462,14 +1504,19 @@ fn context_ring(usage: composer::ContextUsage, t: &Theme) -> El {
     };
     let percent = (fraction * 100.0).round() as u32;
     // Upstream ja `contextWindow.title`, `used`, `tokens` and `sessionCost`.
-    let label = format!("コンテキストウィンドウ{percent}%使用");
-    let mut details = format!(
-        "コンテキストウィンドウ · {percent}%使用 · {} / {}トークン",
-        composer::format_tokens(usage.used_tokens),
-        composer::format_tokens(usage.max_tokens)
+    let percent = percent.to_string();
+    let label = trf(lang, "コンテキストウィンドウ{0}%使用", &[&percent]);
+    let mut details = trf(
+        lang,
+        "コンテキストウィンドウ · {0}%使用 · {1} / {2}トークン",
+        &[
+            &percent,
+            &composer::format_tokens(usage.used_tokens),
+            &composer::format_tokens(usage.max_tokens),
+        ],
     );
     if let Some(cost) = usage.cost_micros.and_then(format_session_cost) {
-        details.push_str(&format!(" · セッションコスト: {cost}"));
+        details.push_str(&trf(lang, " · セッションコスト: {0}", &[&cost]));
     }
     let ring = el()
         .size(16.0, 16.0)
@@ -1546,6 +1593,7 @@ fn arc_icon(fraction: f32) -> &'static Icon {
 /// Upstream `resolvePrimaryActionKind`: Send with content, Stop while the agent runs, else a
 /// disabled Send (no voice mode here).
 fn primary_disc(state: &State, t: &Theme) -> El {
+    let lang = state.settings.lang();
     let has_content = !state.composer.text.trim().is_empty()
         || state
             .selected_composer_key()
@@ -1557,7 +1605,7 @@ fn primary_disc(state: &State, t: &Theme) -> El {
         let enabled = state.is_connected() && !cancelling;
         let (label, glyph) = if cancelling {
             (
-                "エージェントをキャンセル中",
+                tr(lang, "エージェントをキャンセル中"),
                 icon(&icons::LOADER_CIRCLE, metrics::ICON_MD)
                     .key("interrupt-spinner")
                     .color(Color::WHITE)
@@ -1569,7 +1617,7 @@ fn primary_disc(state: &State, t: &Theme) -> El {
             )
         } else {
             (
-                "エージェントを停止",
+                tr(lang, "エージェントを停止"),
                 el().size(12.0, 12.0).radius(1.5).fill(Color::WHITE),
             )
         };
@@ -1577,7 +1625,7 @@ fn primary_disc(state: &State, t: &Theme) -> El {
             .key("interrupt")
             .role("button")
             .label(label)
-            .help("中断")
+            .help(tr(lang, "中断"))
             .help_keys(["Esc"])
             .help_above()
             .help_delay(0.0)
@@ -1592,9 +1640,9 @@ fn primary_disc(state: &State, t: &Theme) -> El {
     }
     let can_send = composer::can_send(state);
     let label = if running {
-        "送信して指示を追加"
+        tr(lang, "送信して指示を追加")
     } else {
-        "メッセージを送信"
+        tr(lang, "メッセージを送信")
     };
     let disc = el()
         .key("send")
@@ -1620,9 +1668,42 @@ fn primary_disc(state: &State, t: &Theme) -> El {
 mod tests {
     use rune::{Env, Runtime};
 
-    use super::{PLACEHOLDER, PLACEHOLDER_COMPACT, placeholder};
+    use super::{Lang, PLACEHOLDER, PLACEHOLDER_COMPACT, placeholder};
     use crate::state::State;
     use crate::theme::type_scale;
+
+    #[test]
+    fn english_composer_placeholders_and_buttons() {
+        assert_eq!(
+            placeholder(Lang::En, None, true),
+            (
+                "Message the agent, tag @files, or use /commands and /skills",
+                true
+            )
+        );
+        assert_eq!(
+            placeholder(Lang::En, Some(1.), true),
+            ("Message, @files, /commands", false)
+        );
+        let mut state = State::default();
+        state.settings.set_language("en");
+        let mut rt = Runtime::new(state, crate::view, (1280., 800.), Env::new(true, 1.));
+        rt.frame(0.);
+        rt.update(|state, _| crate::state::open_new_agent_tab(state));
+        rt.frame(1. / 60.);
+        let tree = rt.accessibility_tree();
+        for (key, expected) in [
+            ("composer-attach", "Add attachment"),
+            ("send", "Send message"),
+        ] {
+            assert!(
+                tree.nodes.iter().any(
+                    |(_, node)| node.author_id() == Some(key) && node.label() == Some(expected)
+                ),
+                "{key}"
+            );
+        }
+    }
 
     #[test]
     fn autocomplete_is_above_the_box_and_click_inserts_the_file() {
@@ -1699,7 +1780,7 @@ mod tests {
         };
         let text = rect("composer-text")[2];
         let input = rect("input")[2];
-        let shown = placeholder(Some(text), true);
+        let shown = placeholder(Lang::Ja, Some(text), true);
         assert_eq!(
             rt.find("composer-focus-hint").is_some(),
             shown.1,
@@ -1721,6 +1802,6 @@ mod tests {
         assert_eq!(shown_placeholder(1280.0).1, (PLACEHOLDER, true));
         assert_eq!(shown_placeholder(820.0).1, (PLACEHOLDER_COMPACT, true));
         assert_eq!(shown_placeholder(700.0).1, (PLACEHOLDER_COMPACT, false));
-        assert_eq!(placeholder(None, true), (PLACEHOLDER, true));
+        assert_eq!(placeholder(Lang::Ja, None, true), (PLACEHOLDER, true));
     }
 }

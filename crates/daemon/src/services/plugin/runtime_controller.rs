@@ -426,13 +426,53 @@ impl PluginRuntimeController {
             });
             return Ok(Worker::Process(process));
         }
-        tokio::task::spawn_blocking(move || {
+        let plugin_id = bundle.plugin_id.clone();
+        let runtime = tokio::task::spawn_blocking(move || {
             PluginRuntime::start_bundle_with_log_sink(bundle, sink, store)
-                .map(|runtime| Worker::Thread(Arc::new(runtime)))
-                .map_err(|error| error.to_string())
         })
         .await
         .map_err(|e| format!("plugin runtime start task failed: {e}"))?
+        .map_err(|error| error.to_string())?;
+        let runtime = Arc::new(runtime);
+        let worker = Arc::downgrade(&runtime);
+        let agent = self.agent.clone();
+        let handle = tokio::runtime::Handle::current();
+        let notifications = Mutex::new(super::notifications::Dispatcher::default());
+        runtime
+            .set_daemon_sink(Arc::new(move |event| {
+                let Some(worker) = worker.upgrade() else {
+                    return;
+                };
+                match event.clone() {
+                    PluginHostEvent::NotificationSend { request_id, input } => {
+                        let send = notifications
+                            .lock()
+                            .expect("notification dispatcher poisoned")
+                            .dispatch(agent.clone(), plugin_id.clone(), input);
+                        handle.spawn(async move {
+                            let _ = worker.notification_send_result(request_id, send.await);
+                        });
+                    }
+                    PluginHostEvent::TimelineAppend {
+                        request_id,
+                        agent_id,
+                        item,
+                    } => {
+                        let append = super::supervisor::append_timeline(
+                            agent.clone(),
+                            plugin_id.clone(),
+                            agent_id,
+                            item,
+                        );
+                        handle.spawn(async move {
+                            let _ = worker.timeline_append_result(request_id, append.await);
+                        });
+                    }
+                    _ => {}
+                }
+            }))
+            .map_err(|error| error.to_string())?;
+        Ok(Worker::Thread(runtime))
     }
 
     fn record_start_failure(&self, plugin_id: &str, error: String) -> String {

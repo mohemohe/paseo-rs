@@ -12,6 +12,7 @@ use paseo_protocol::{
 pub(super) async fn list(
     client: &mut DaemonClient,
     query: Option<String>,
+    include_background: Option<bool>,
 ) -> Result<Vec<ArchivedWorkspacePayload>, String> {
     let id = new_request_id();
     let message = workspace_archive_list_request(WorkspaceArchiveListRequestPayload {
@@ -19,7 +20,7 @@ pub(super) async fn list(
         limit: PageLimit::new(200)?,
         query,
         workspace_id: None,
-        include_background: None,
+        include_background,
     });
     match client.request(message, &id).await {
         Ok(SessionOutboundMessage::WorkspaceArchiveListResponse { payload }) => {

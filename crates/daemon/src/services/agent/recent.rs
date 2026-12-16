@@ -1,13 +1,13 @@
 //! Listing external Claude sessions (upstream agent/import-sessions.ts).
 use super::*;
 use crate::router::iso8601_utc_from_unix_ms;
-use crate::services::workspace::iso8601_to_unix_ms;
 use paseo_agent::{PersistedSession, list_persisted_sessions};
 use paseo_core::paths::{last_path_segment, normalize_path_for_identity};
+use paseo_core::since::parse_since;
 use paseo_protocol::{
     FetchRecentProviderSessionsRequestPayload as Request,
-    FetchRecentProviderSessionsResponsePayload as Response, IsoDateTimeString,
-    RecentProviderSessionDescriptor, RecentProviderSessionError,
+    FetchRecentProviderSessionsResponsePayload as Response, RecentProviderSessionDescriptor,
+    RecentProviderSessionError,
 };
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -63,20 +63,22 @@ impl AgentService {
     }
 
     async fn list_recent(&self, request: Request) -> Result<Response, (&'static str, String)> {
-        let options = request.options;
-        let since = options
-            .since
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(|s| {
-                parse_since(s).ok_or_else(|| {
+        let mut options = request.options;
+        let failed = |error| ("fetch_recent_provider_sessions_failed", error);
+        let since = match options.since.take().filter(|s| !s.is_empty()) {
+            None => None,
+            Some(value) => {
+                let parsed = tokio::task::spawn_blocking(move || parse_since(value.trim()))
+                    .await
+                    .map_err(|error| failed(error.to_string()))?;
+                Some(parsed.ok_or_else(|| {
                     (
                         "invalid_since",
                         "Invalid recent provider sessions since".to_owned(),
                     )
-                })
-            })
-            .transpose()?;
+                })?)
+            }
+        };
         let mut response = Response {
             request_id: request.request_id,
             entries: Vec::new(),
@@ -90,7 +92,6 @@ impl AgentService {
         {
             return Ok(response);
         }
-        let failed = |error| ("fetch_recent_provider_sessions_failed", error);
         let provider = claude_provider(&self.inner).await.map_err(failed)?;
         if provider.enabled == Some(false) {
             return Ok(response);
@@ -253,40 +254,4 @@ fn activity_ms(session: &PersistedSession) -> i64 {
         Ok(duration) => duration.as_millis() as i64,
         Err(error) => -(error.duration().as_millis() as i64),
     }
-}
-
-// Normalize ISO date-only and numeric-offset inputs to the daemon's UTC parser.
-fn parse_since(value: &str) -> Option<i64> {
-    let value = value.trim();
-    let (mut utc, mut offset) = (value.to_owned(), 0);
-    if value.len() == 10 {
-        utc.push_str("T00:00:00Z");
-    } else if let Some(index) = value.rfind(['+', '-']).filter(|index| *index >= 16) {
-        let zone = &value[index + 1..];
-        let (hour, minute) = zone.split_once(':').or_else(|| zone.split_at_checked(2))?;
-        if hour.len() != 2
-            || minute.len() != 2
-            || !hour
-                .bytes()
-                .chain(minute.bytes())
-                .all(|b| b.is_ascii_digit())
-        {
-            return None;
-        }
-        let (hour, minute) = (hour.parse::<i64>().ok()?, minute.parse::<i64>().ok()?);
-        if hour > 23 || minute > 59 {
-            return None;
-        }
-        offset = (hour * 60 + minute) * 60000;
-        if value.as_bytes()[index] == b'-' {
-            offset = -offset;
-        }
-        utc.truncate(index);
-        utc.push('Z');
-    }
-    IsoDateTimeString::new(&utc).ok()?;
-    if utc.len() == 17 {
-        utc.insert_str(16, ":00");
-    }
-    Some(iso8601_to_unix_ms(&utc)? - offset)
 }

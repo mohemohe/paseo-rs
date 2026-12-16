@@ -1,7 +1,8 @@
 use super::*;
 use crate::sidebar_actions::{DISCORD_URL, GITHUB_ISSUE_URL, open_help_link};
 
-pub(super) fn about_page(t: &Theme) -> El {
+pub(super) fn about_page(state: &State, t: &Theme) -> El {
+    let lang = state.settings.lang();
     let link = |key: &str, title: &str, url: &'static str| {
         row()
             .w_full()
@@ -19,12 +20,12 @@ pub(super) fn about_page(t: &Theme) -> El {
             )
             .on_press(move |state: &mut State| open_help_link(state, url))
     };
-    page("settings-about", "アプリ情報", None, t)
+    page("settings-about", tr(lang, "アプリ情報"), None, t)
         .child(
-            section("settings-about-section", "このデバイス", t).child(card(
+            section("settings-about-section", tr(lang, "このデバイス"), t).child(card(
                 "settings-about-card",
                 vec![setting_row(
-                    "アプリバージョン",
+                    tr(lang, "アプリバージョン"),
                     None,
                     Some(value_text(
                         "settings-app-version",
@@ -36,12 +37,14 @@ pub(super) fn about_page(t: &Theme) -> El {
                 t,
             )),
         )
-        .child(section("settings-community", "コミュニティ", t).child(card(
-            "settings-community-card",
-            vec![
-                link("settings-github", "GitHub", GITHUB_ISSUE_URL),
-                link("settings-discord", "Discord", DISCORD_URL),
-            ],
-            t,
-        )))
+        .child(
+            section("settings-community", tr(lang, "コミュニティ"), t).child(card(
+                "settings-community-card",
+                vec![
+                    link("settings-github", "GitHub", GITHUB_ISSUE_URL),
+                    link("settings-discord", "Discord", DISCORD_URL),
+                ],
+                t,
+            )),
+        )
 }

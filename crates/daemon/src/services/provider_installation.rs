@@ -381,14 +381,17 @@ impl ProviderInstallationService {
     async fn run_command(&self, agent: &AgentService, provider: &str) -> Result<(), String> {
         let (mut command, _) = agent.installation_launch().await?;
         let executable = ClaudeCliLocator::with_executable(&command.executable)
-            .locate()
+            .locate_with_env(&command.env)
             .map_err(|_| "Claude Code is not installed")?;
         command.args.push("update".into());
         let line = format!("{} {}", executable.display(), command.args.join(" "));
         self.report(provider, OutputType::Message, format!("Running {line}\n"))
             .await;
         let mut updater = tokio::process::Command::new(executable);
-        updater.args(command.args).envs(command.env);
+        updater
+            .args(command.args)
+            .envs(paseo_agent::login_shell::child_env())
+            .envs(command.env);
         super::process::strip_daemon_password(updater.as_std_mut());
         let mut child = updater
             .stdin(Stdio::null())
@@ -473,8 +476,13 @@ impl ProviderInstallationService {
             .chain(command.args.iter().cloned())
             .collect::<Vec<_>>()
             .join(" ");
-        let path = std::env::var("PATH").unwrap_or_default();
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+        // These probes describe the daemon PATH, independent of the configured wrapper.
+        let path = paseo_agent::login_shell::var("PATH")
+            .and_then(|v| v.into_string().ok())
+            .unwrap_or_default();
+        let shell = paseo_agent::login_shell::var("SHELL")
+            .and_then(|v| v.into_string().ok())
+            .unwrap_or_else(|| "/bin/sh".into());
         #[cfg(unix)]
         let lookup = {
             // Probe the known name even for overrides. Never interpolate the configured command.
@@ -494,7 +502,9 @@ impl ProviderInstallationService {
         #[cfg(not(unix))]
         let lookup = {
             let mut which = Command::new("/usr/bin/which");
-            which.args(["-a", "claude"]);
+            which
+                .envs(paseo_agent::login_shell::child_env())
+                .args(["-a", "claude"]);
             diagnostic_output(which).await
         };
         let mut report = format!(
@@ -506,13 +516,14 @@ impl ProviderInstallationService {
             }
         );
         let locator = ClaudeCliLocator::with_executable(&command.executable);
-        let Ok(executable) = locator.locate() else {
+        let Ok(executable) = locator.locate_with_env(&command.env) else {
             report.push_str("\n  Resolved path: not found\n  Version: unknown\n  Models: —\n  Status: Unavailable");
             return Ok(report);
         };
         let mut auth = Command::new(&executable);
         auth.args(&command.args)
             .args(["auth", "status"])
+            .envs(paseo_agent::login_shell::child_env())
             .envs(&command.env);
         let (probe, auth) = tokio::join!(
             locator.probe_version_with(&command.args, &command.env),
@@ -588,7 +599,7 @@ impl ProviderInstallationService {
             return entry.value.clone();
         }
         let locator = ClaudeCliLocator::with_executable(&command.executable);
-        let path = locator.locate().ok();
+        let path = locator.locate_with_env(&command.env).ok();
         let inspection = if path.is_some() {
             match locator
                 .probe_version_with(&command.args, &command.env)
@@ -648,13 +659,8 @@ impl ProviderInstallationService {
             return Ok(Some(entry.value.clone()));
         }
         let fetch = self.fetch.clone();
-        let dir = key
-            .0
-            .env
-            .get("CLAUDE_CONFIG_DIR")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from(expand_tilde("~/.claude")));
+        let dir = paseo_agent::login_shell::claude_config_dir(&key.0.env)
+            .unwrap_or_else(|_| PathBuf::from(expand_tilde("~/.claude")));
         let executable = path.unwrap_or_else(|| key.0.executable.clone());
         let release =
             tokio::task::spawn_blocking(move || latest_release(&executable, &dir, &*fetch))
@@ -741,6 +747,8 @@ async fn command_probe(program: &str, args: [&str; 2]) -> (String, String) {
     }
 
     let mut command = tokio::process::Command::new(program);
+    command.envs(paseo_agent::login_shell::child_env());
+    super::process::strip_daemon_password(command.as_std_mut());
     let mut child = match command
         .args(args)
         .stdin(Stdio::null())
@@ -821,6 +829,7 @@ async fn command_probe(program: &str, args: [&str; 2]) -> (String, String) {
 }
 
 async fn diagnostic_output(mut command: Command) -> String {
+    super::process::strip_daemon_password(&mut command);
     match tokio::task::spawn_blocking(move || {
         run_bounded_capturing_output(&mut command, None, Duration::from_secs(5))
     })

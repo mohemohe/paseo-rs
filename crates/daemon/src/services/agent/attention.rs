@@ -4,7 +4,8 @@ use crate::router::{WORKSPACE_READ_OR_HUB_EXECUTE, unix_time_ms};
 use crate::services::{push::PushService, workspace::iso8601_to_unix_ms};
 use paseo_protocol::{
     AgentAttentionRequiredPayload, AttentionNotification, AttentionNotificationData,
-    AttentionReason, ClientHeartbeatPayload,
+    AttentionReason, ClientHeartbeatPayload, PluginNotificationOpen, PluginNotificationPayload,
+    SessionEventSubscription,
 };
 
 pub(super) struct Delivery {
@@ -32,7 +33,7 @@ enum Plan {
 
 fn plan<'a>(
     now: i64,
-    agent: &str,
+    agent: Option<&str>,
     candidates: impl Iterator<Item = (u64, &'a ClientHeartbeatPayload)>,
 ) -> Plan {
     let mut best = None;
@@ -44,7 +45,10 @@ fn plan<'a>(
         if now.saturating_sub(last) > 180_000 {
             continue;
         }
-        if heartbeat.app_visible && heartbeat.focused_agent_id.0.as_deref() == Some(agent) {
+        if heartbeat.app_visible
+            && agent.is_some()
+            && heartbeat.focused_agent_id.0.as_deref() == agent
+        {
             return Plan::Suppressed;
         }
         if best.is_none_or(|(time, _)| last > time) {
@@ -77,6 +81,74 @@ struct Recipient {
     frames: Vec<(OutboundSender, Option<String>, bool)>,
 }
 
+fn subscribed(source: &SessionContext, event: SessionEventSubscription) -> Option<Recipient> {
+    let frames = source.attention_deliveries(event);
+    if frames.is_empty() {
+        return None;
+    }
+    let heartbeat = frames
+        .iter()
+        .any(|frame| frame.2)
+        .then(|| source.heartbeat())
+        .flatten();
+    Some(Recipient {
+        heartbeat,
+        stream: false,
+        frames,
+    })
+}
+
+impl AgentService {
+    pub(crate) async fn deliver_plugin_notification(
+        &self,
+        mut payload: PluginNotificationPayload,
+    ) -> Result<(), String> {
+        let delivery = self
+            .inner
+            .attention
+            .get()
+            .ok_or("Plugin has no daemon connection")?;
+        payload.server_id = Some(delivery.server_id.clone());
+        let event = SessionEventSubscription::PluginNotification;
+        let recipients: BTreeMap<_, _> = self
+            .inner
+            .state
+            .lock()
+            .await
+            .delivery_connections
+            .iter()
+            .filter(|(_, source)| crate::services::events::event_allowed(source, event))
+            .filter_map(|(&id, source)| Some((id, subscribed(source, event)?)))
+            .collect();
+        let target = match &payload.open {
+            Some(PluginNotificationOpen::Agent { agent_id }) => Some(agent_id.as_str()),
+            _ => None,
+        };
+        let plan = plan(
+            unix_time_ms(),
+            target,
+            recipients
+                .iter()
+                .filter_map(|(&id, r)| Some((id, r.heartbeat.as_ref()?))),
+        );
+        for (id, recipient) in recipients {
+            let mut selected = plan == Plan::Client(id);
+            for (sender, subscription_id, opted_in) in recipient.frames {
+                payload.subscription_id = subscription_id;
+                payload.should_notify = opted_in && std::mem::take(&mut selected);
+                sender
+                    .send_text(encode_session_message(
+                        SessionOutboundMessage::PluginNotification {
+                            payload: Box::new(payload.clone()),
+                        },
+                    ))
+                    .await;
+            }
+        }
+        Ok(())
+    }
+}
+
 async fn recipients(
     inner: &Arc<AgentServiceInner>,
     record: &StoredAgentRecord,
@@ -91,23 +163,11 @@ async fn recipients(
             {
                 continue;
             }
-            let frames = source.attention_deliveries();
-            if frames.is_empty() {
-                continue;
+            if let Some(recipient) =
+                subscribed(source, SessionEventSubscription::AgentAttentionRequired)
+            {
+                recipients.insert(id, recipient);
             }
-            let heartbeat = frames
-                .iter()
-                .any(|frame| frame.2)
-                .then(|| source.heartbeat())
-                .flatten();
-            recipients.insert(
-                id,
-                Recipient {
-                    heartbeat,
-                    stream: false,
-                    frames,
-                },
-            );
         }
         state
             .subscribers
@@ -172,7 +232,7 @@ pub(super) async fn broadcast(
     let notification = notification(inner, record, reason, event, &delivery.server_id).await;
     let mut plan = plan(
         unix_time_ms(),
-        &record.id,
+        Some(&record.id),
         recipients
             .iter()
             .filter_map(|(&id, r)| Some((id, r.heartbeat.as_ref()?))),
@@ -395,7 +455,7 @@ mod tests {
         let choose = |clients: &[ClientHeartbeatPayload]| {
             plan(
                 now,
-                "target",
+                Some("target"),
                 clients.iter().enumerate().map(|(i, h)| (i as u64, h)),
             )
         };
