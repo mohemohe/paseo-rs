@@ -3307,6 +3307,21 @@ fn the_diff_pill_opens_the_git_menu_and_a_plugin_pill_presses_its_handler() {
 }
 
 #[test]
+fn compact_model_label_requires_spare_width() {
+    let view = view_of(&State::default());
+    let combined = format!("{} {}", view.model_label, view.thinking_label().unwrap());
+    let measure = |s: &str| s.chars().count() as f32;
+    let full = measure(&combined);
+    assert_eq!(view.compact_model_label(full + 1., measure), combined);
+    for available in [full, full - 1., 1.] {
+        assert_eq!(
+            view.compact_model_label(available, measure),
+            view.model_label
+        );
+    }
+}
+
+#[test]
 fn a_narrow_toolbar_folds_its_controls_and_keeps_the_stop_disc() {
     let mut state = State::default();
     stream_selected(&mut state);
@@ -4429,6 +4444,10 @@ fn profile_picker_searches_names_and_stays_hidden_on_agents_and_forks() {
     apply_profile(&mut state, "fast");
     assert!(state.compose.drafts[&key].profile_system_prompt.is_none());
     open_new_agent_tab(&mut state);
+    for query in ["Plan", "edits OPUS"] {
+        let rows = crate::model_browser::profile_rows(&state, &view_of(&state), query);
+        assert!(rows.iter().any(|row| row.id == "fast"));
+    }
     let rows = crate::model_browser::profile_rows(&state, &view_of(&state), "FAST edits");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].name, "Fast edits");
@@ -4754,6 +4773,35 @@ fn provider_disable_clears_memory_and_disk_while_failure_preserves_both() {
     drain(&received);
     ensure_catalog(&mut state);
     assert!(drain(&received).is_empty());
+}
+
+#[test]
+fn model_picker_searches_descriptions_after_names() {
+    use crate::model_browser::{ModelRow, rows};
+    let mut state = State::default();
+    let entry = serde_json::from_value(serde_json::json!({
+        "provider":"claude", "status":"ready", "enabled":true,
+        "models":[
+            {"provider":"claude","id":"a","label":"Alpha","description":"Speed and precision"},
+            {"provider":"claude","id":"b","label":"High Speed"}
+        ]
+    }))
+    .unwrap();
+    state.compose.catalogs = vec![crate::bridge_composer::provider_catalog(entry, None)];
+    let view = view_of(&state);
+    let ids = |query| {
+        rows(&state, &view, query, &Default::default())
+            .into_iter()
+            .filter_map(|row| match row {
+                ModelRow::Model { id, .. } => Some(id),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids("PRECISION"), ["a"]);
+    assert_eq!(ids("alpha precision"), ["a"]);
+    assert_eq!(ids("speed"), ["b", "a"]);
+    assert!(ids("high precision").is_empty());
 }
 
 #[test]

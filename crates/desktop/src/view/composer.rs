@@ -492,9 +492,7 @@ fn attachment_pill(state: &State, attachment: &ComposerAttachment, locked: bool,
         AttachmentKind::Image(_) => tr(lang, "画像添付ファイルを削除"),
         AttachmentKind::WorkspaceFile { .. }
         | AttachmentKind::File { .. }
-        | AttachmentKind::Restored { .. } => {
-            tr(lang, "ファイル添付ファイルを削除")
-        }
+        | AttachmentKind::Restored { .. } => tr(lang, "ファイル添付ファイルを削除"),
     };
     let body = match &attachment.kind {
         AttachmentKind::Image(_) | AttachmentKind::WorkspaceFile { .. } => {
@@ -739,7 +737,12 @@ pub(crate) fn placeholder(lang: Lang, width: Option<f32>, hint: bool) -> (&'stat
     placeholder_with_hint(lang, width, hint, tr(lang, FOCUS_HINT))
 }
 
-fn placeholder_with_hint(lang: Lang, width: Option<f32>, hint: bool, focus_hint: &str) -> (&'static str, bool) {
+fn placeholder_with_hint(
+    lang: Lang,
+    width: Option<f32>,
+    hint: bool,
+    focus_hint: &str,
+) -> (&'static str, bool) {
     let desktop = tr(lang, PLACEHOLDER);
     let compact = tr(lang, PLACEHOLDER_COMPACT);
     let Some(width) = width else {
@@ -769,8 +772,10 @@ fn text_surface(state: &State, t: &Theme, creating: bool, chrome: super::Chrome)
     let kit = theme::composer_kit(t.dark);
     // The toolbar hangs into the box's padding on both sides; the text does not.
     let width = width.map(|width| width - 2.0 * TOOLBAR_OVERHANG);
-    let focus_hint = crate::shortcuts::binding(crate::shortcuts::COMPOSER).keys(&state.prefs)
-        .map(|keys| crate::i18n::trf(lang, "{0}でフォーカス", &[&keys])).unwrap_or_default();
+    let focus_hint = crate::shortcuts::binding(crate::shortcuts::COMPOSER)
+        .keys(&state.prefs)
+        .map(|keys| crate::i18n::trf(lang, "{0}でフォーカス", &[&keys]))
+        .unwrap_or_default();
     let (placeholder, hint) = placeholder_with_hint(
         lang,
         width,
@@ -853,7 +858,9 @@ fn composer_key_preview(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> boo
         composer::submit_modified(state, tx);
         return true;
     }
-    if crate::shortcuts::matches(crate::shortcuts::INTERRUPT, state, event, tx) && (agent_running(state) || composer::can_withdraw(state)) {
+    if crate::shortcuts::matches(crate::shortcuts::INTERRUPT, state, event, tx)
+        && (agent_running(state) || composer::can_withdraw(state))
+    {
         interrupt_selected_agent(state);
         return true;
     }
@@ -1061,7 +1068,7 @@ fn toolbar(
                     }),
             );
         }
-        let mut model = model_menu(state, view, density, t, kit, layer);
+        let mut model = model_menu(state, view, density, model_width, t, kit, layer);
         // In the 12 pt tolerance band let the model label truncate before clipping
         // the trailing controls.
         if measured.is_some() && density.model_label() {
@@ -1288,6 +1295,7 @@ fn model_menu(
     state: &State,
     view: &ControlsView,
     density: Density,
+    model_width: f32,
     t: &Theme,
     kit: &Kit,
     layer: &mut Vec<El>,
@@ -1309,7 +1317,11 @@ fn model_menu(
         icon(glyph, metrics::ICON_MD)
             .key(format!("composer-model-{}", glyph.name))
             .color(t.foreground_muted),
-        view.model_label.clone(),
+        if density == Density::Compact {
+            view.compact_model_label(model_width, |label| labelled_width(label, false))
+        } else {
+            view.model_label.clone()
+        },
         help,
         open,
         PillParts {

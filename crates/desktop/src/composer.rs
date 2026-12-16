@@ -306,6 +306,8 @@ pub struct ThinkingChoice {
 pub struct ModelChoice {
     pub id: String,
     pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     pub aliases: Vec<String>,
     pub is_default: bool,
     pub legacy: bool,
@@ -1562,6 +1564,7 @@ impl ProviderCatalog {
             |id: &str, label: &str, is_default: bool, legacy: bool, off: bool| ModelChoice {
                 id: id.to_owned(),
                 label: label.to_owned(),
+                description: None,
                 aliases: Vec::new(),
                 is_default,
                 legacy,
@@ -1765,6 +1768,22 @@ pub(crate) struct ControlsView {
 }
 
 impl ControlsView {
+    pub(crate) fn compact_model_label(
+        &self,
+        available: f32,
+        measure: impl Fn(&str) -> f32,
+    ) -> String {
+        if !self.model_loading
+            && let Some(effort) = self.thinking_label()
+        {
+            let combined = format!("{} {effort}", self.model_label);
+            if measure(&combined) < available {
+                return combined;
+            }
+        }
+        self.model_label.clone()
+    }
+
     pub(crate) fn thinking_label(&self) -> Option<String> {
         if self.model_loading {
             return Some(tr(self.lang, "読み込み中").to_owned());

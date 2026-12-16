@@ -1009,6 +1009,7 @@ pub(crate) fn provider_catalog(
         .map(|model| ModelChoice {
             id: model.id,
             label: model.label,
+            description: model.description,
             aliases: model.aliases.unwrap_or_default(),
             is_default: model.is_default.unwrap_or(false),
             legacy: model.legacy.unwrap_or(false),
