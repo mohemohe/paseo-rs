@@ -1553,12 +1553,22 @@ fn installation_result<T>(
     }
 }
 
+// Construct the future in a separate frame so the debug build's match
+// doesn't reserve a stack temporary for every handler before boxing it.
+#[inline(never)]
+fn box_handler<F>(make: impl FnOnce() -> F) -> futures_util::future::BoxFuture<'static, ()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    Box::pin(make())
+}
+
 // Keep the largest handler's future out of every connection's read loop.
 // Each arm has its own poll function, and only the selected arm is boxed.
 macro_rules! boxed_handlers {
     ($message:expr, $($pattern:pat => $body:block)*) => {
         match $message {
-            $($pattern => Box::pin(async move $body),)*
+            $($pattern => box_handler(move || async move $body),)*
         }
     };
 }
