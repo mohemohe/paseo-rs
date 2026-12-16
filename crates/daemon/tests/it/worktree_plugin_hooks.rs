@@ -37,6 +37,7 @@ export default function contribute(server) {
     });
     server.addHook("worktree.create.after", event => {
         events.after = event;
+        if (event.worktree.branch === "pause-after") return pause("after");
         if (event.worktree.branch.endsWith("abort")) throw new Error("blocked after");
     });
     server.registerWorktreeManager({
@@ -56,6 +57,7 @@ export default function contribute(server) {
         restore(request) {
             events.restore = request;
             switch (request.target.branch) {
+                case "deleted":
                 case "decline": return null;
                 case "throw": throw new Error("restore failed");
                 case "invalid": return {type:"created", path:request.path};
@@ -283,6 +285,40 @@ async fn hook_errors_reject_or_roll_back_the_checkout() {
             original
         );
     }
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_hook_directory_adoption_preserves_checkout() {
+    let (_home, repo, daemon, mut control) = setup().await;
+    let mut client = Client::connect(&daemon, None).await;
+    let source = repo.path().to_owned();
+    let creating = tokio::spawn(async move { create(&mut client, &source, "pause-after").await });
+    let events = wait_for_plugin(&mut control, "paused", "after").await;
+    let path = &events["after"]["worktree"]["path"];
+    let opened = control
+        .request(
+            json!({"type":"workspace.create.request","source":{"kind":"directory","path":path}}),
+            "workspace.create.response",
+        )
+        .await;
+    inspect(&mut control, "resume").await;
+    assert!(opened["error"].is_null(), "{opened}");
+    let reply = creating.await.unwrap();
+    assert!(
+        reply["error"]
+            .as_str()
+            .unwrap()
+            .contains("already registered"),
+        "{reply}"
+    );
+    assert_eq!(
+        git(
+            Path::new(path.as_str().unwrap()),
+            &["branch", "--show-current"]
+        ),
+        "pause-after"
+    );
     daemon.shutdown().await.unwrap();
 }
 
@@ -529,6 +565,10 @@ async fn check_restore(branch: &str, undo: bool) {
         )
         .await;
     assert_eq!(archive["removedDirectory"], true, "{archive}");
+    if branch == "deleted" {
+        git(repo.path(), &["branch", "-D", branch]);
+    }
+    fs::write(repo.path().join("paseo.json"), "{}").unwrap();
     let mut helper = Client::connect(&daemon, None).await;
     let git_helper = async {
         if !matches!(branch, "actual" | "wrong" | "detached") {
@@ -542,6 +582,9 @@ async fn check_restore(branch: &str, undo: bool) {
                     git(repo.path(), &["worktree", "add", "--detach", path, "main"]);
                 } else {
                     git(repo.path(), &["worktree", "add", path, branch]);
+                }
+                if branch == "detached" {
+                    fs::write(target.join("paseo.json"), "{ }").unwrap();
                 }
                 inspect(&mut helper, path).await;
                 return;
@@ -581,6 +624,12 @@ async fn check_restore(branch: &str, undo: bool) {
         (branch != "decline").then_some("worktree-test")
     );
     assert_eq!(target.exists(), success);
+    if matches!(branch, "actual" | "detached") {
+        assert_eq!(
+            fs::read_to_string(target.join("paseo.json")).unwrap(),
+            if branch == "actual" { "{}" } else { "{ }" }
+        );
+    }
     if success {
         assert_eq!(
             git(&target, &["branch", "--show-current"]),
@@ -625,6 +674,11 @@ async fn recovery_adopts_detached_commit() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_falls_back_on_decline_and_clears_manager() {
     check_restore("decline", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_keeps_archive_when_manager_declines_deleted_branch() {
+    check_restore("deleted", true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

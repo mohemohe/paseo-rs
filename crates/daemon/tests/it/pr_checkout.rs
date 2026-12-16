@@ -667,7 +667,7 @@ async fn approval_shares_one_run_with_active_blocked_siblings() {
     let path = Path::new(reply["workspace"]["workspaceDirectory"].as_str().unwrap());
     fs::write(
         path.join("paseo.json"),
-        r#"{"worktree":{"setup":"echo ran >> setup-marker; echo output"}}"#,
+        r#"{"worktree":{"setup":"echo ran >> setup-marker; until test -f release-setup; do sleep 0.05; done; echo output"}}"#,
     )
     .unwrap();
     drop(f.client);
@@ -709,6 +709,16 @@ async fn approval_shares_one_run_with_active_blocked_siblings() {
         )
         .await;
     assert_eq!(run["started"], true, "{run}");
+    let mut other = setup_client(&daemon, true, true).await;
+    let duplicate = other
+        .request(
+            json!({"type":"workspace.setup.run.request","workspaceId":"sibling"}),
+            "workspace.setup.run.response",
+        )
+        .await;
+    fs::write(path.join("release-setup"), "").unwrap();
+    assert_eq!(duplicate["started"], false, "{duplicate}");
+    assert_eq!(duplicate["error"], "Workspace setup already running");
     let mut streams = [vec![], vec![]];
     let mut done = [false; 2];
     while !done.iter().all(|v| *v) {

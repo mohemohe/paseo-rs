@@ -252,21 +252,8 @@ fn rollback_created(
 }
 
 impl PreparedWorktree<'_> {
-    fn register(
-        &self,
-        home: &Path,
-        projects: &ProjectRegistry,
-        workspaces: &WorkspaceRegistry,
-        request: &WorktreeRequest,
-    ) -> Result<ProvisionedWorktree, WorktreeError> {
+    fn ensure_unclaimed(&self, workspaces: &WorkspaceRegistry) -> Result<(), WorktreeError> {
         let root = self.created.worktree_root.to_string_lossy();
-        if workspaces
-            .get(&request.workspace_id)
-            .map_err(map_create_error)?
-            .is_some()
-        {
-            return Err(WorktreeError::unknown("workspace_id_conflict"));
-        }
         if workspaces
             .list_active()
             .map_err(map_create_error)?
@@ -276,6 +263,23 @@ impl PreparedWorktree<'_> {
             return Err(WorktreeError::unknown(format!(
                 "Worktree already registered: {root}"
             )));
+        }
+        Ok(())
+    }
+
+    fn register(
+        &self,
+        home: &Path,
+        projects: &ProjectRegistry,
+        workspaces: &WorkspaceRegistry,
+        request: &WorktreeRequest,
+    ) -> Result<ProvisionedWorktree, WorktreeError> {
+        if workspaces
+            .get(&request.workspace_id)
+            .map_err(map_create_error)?
+            .is_some()
+        {
+            return Err(WorktreeError::unknown("workspace_id_conflict"));
         }
         let project = self.project.register(projects)?;
         let workspace = register_worktree_workspace(
@@ -314,6 +318,9 @@ pub(super) fn provision_worktree_workspace(
         super::runtime::GIT_WARM_BUDGET,
     ));
     let publication = inner.operation_lock.clone().blocking_lock_owned();
+    // A directory workspace may have adopted the checkout during the after hook.
+    // Check under the publication gate, outside the rollback path.
+    staged.ensure_unclaimed(&inner.workspaces)?;
     let registered = (|| {
         if let Some((identity, expected)) = receipt {
             if inner
@@ -1510,6 +1517,7 @@ mod tests {
             &locks,
             request,
         )?;
+        staged.ensure_unclaimed(&registries.workspaces)?;
         staged
             .register(home, &registries.projects, &registries.workspaces, request)
             .map_err(|error| rollback_created(home, &staged.repo_root, &staged.created, error))

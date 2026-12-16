@@ -831,6 +831,7 @@ impl WorkspaceService {
                             &inner.workspaces,
                             &workspace,
                             &project.root_path,
+                            action == ArchiveAction::Recover,
                         )
                     } else {
                         backing::restore(&inner.paseo_home, &workspace, &project.root_path)

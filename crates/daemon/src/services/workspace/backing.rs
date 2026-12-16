@@ -220,7 +220,8 @@ fn manager_restore(
             None,
             Some(id),
             workspace.untrusted_source.as_ref(),
-        )
+        )?;
+        provisioning::seed_paseo_config_file(repo, &root)
     };
     if let Err(error) = validate() {
         let actual = git(&root, &["branch", "--show-current"]).ok();
@@ -246,6 +247,7 @@ pub(super) fn recover(
     registry: &WorkspaceRegistry,
     workspace: &WorkspaceRecord,
     project_root: &str,
+    allow_missing_branch_fallback: bool,
 ) -> io::Result<Option<WorkspaceRecord>> {
     if Path::new(&workspace.cwd).is_dir() {
         return Ok(None);
@@ -269,6 +271,7 @@ pub(super) fn recover(
     if let Some(branch) = super::recovery::branch(&target)
         && !refs.refs.contains(&format!("refs/heads/{branch}"))
         && !recover_remote_branch(repo, &refs, branch)?
+        && allow_missing_branch_fallback
     {
         // A symbolic HEAD does not also store a commit.
         target.head = None;

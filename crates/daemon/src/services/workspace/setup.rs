@@ -36,11 +36,16 @@ struct SetupCapabilities {
     blocked: bool,
 }
 
+struct RunningSetup {
+    checkout: String,
+    cancel: watch::Sender<bool>,
+}
+
 #[derive(Default)]
 struct State {
     snapshots: HashMap<String, Update>,
     sources: HashMap<u64, SetupCapabilities>,
-    runs: HashMap<String, watch::Sender<bool>>,
+    runs: HashMap<String, RunningSetup>,
     shutdown: bool,
 }
 
@@ -105,7 +110,7 @@ impl Setups {
         }
     }
     pub(super) async fn stop(&self, id: &str) {
-        let run = self.state().runs.get(id).cloned();
+        let run = self.state().runs.get(id).map(|run| run.cancel.clone());
         if let Some(run) = run {
             run.send_replace(true);
             run.closed().await;
@@ -270,7 +275,11 @@ impl WorkspaceService {
         let runs = {
             let mut state = self.inner.setups.state();
             state.shutdown = true;
-            state.runs.values().cloned().collect::<Vec<_>>()
+            state
+                .runs
+                .values()
+                .map(|run| run.cancel.clone())
+                .collect::<Vec<_>>()
         };
         for run in &runs {
             run.send_replace(true);
@@ -428,26 +437,33 @@ impl WorkspaceService {
         if workspace.kind != WorkspaceKind::Worktree || !workspace.is_paseo_owned_worktree {
             return Err(format!("Active Paseo worktree not found: {id}"));
         }
-        let mut siblings = Vec::new();
-        if workspace.untrusted_source.is_some() {
-            if !explicit {
-                self.inner
-                    .setups
-                    .publish(&self.update_publisher(), id, &initial_snapshot(&workspace))
-                    .await;
-                return Ok(());
-            }
-            if self.inner.archives.archiving_at(id).is_some() || self.inner.setups.state().shutdown
-            {
+        if workspace.untrusted_source.is_some() && !explicit {
+            self.inner
+                .setups
+                .publish(&self.update_publisher(), id, &initial_snapshot(&workspace))
+                .await;
+            return Ok(());
+        }
+        // Trusted retries must also wait until approval has reserved the checkout.
+        let root = super::backing::checkout_identity(&workspace);
+        let _guard = self.inner.base_branch_locks.lock(root.clone()).await;
+        {
+            let state = self.inner.setups.state();
+            if state.shutdown || self.inner.archives.archiving_at(id).is_some() {
                 return Err("Workspace is closing".into());
             }
-            let root = checkout(&workspace).to_owned();
-            let guard = self.inner.base_branch_locks.lock(root.clone()).await;
+            if state.runs.contains_key(id) || state.runs.values().any(|run| run.checkout == root) {
+                return Err("Workspace setup already running".into());
+            }
+        }
+        let mut siblings = Vec::new();
+        let mut cleared = Vec::new();
+        if workspace.untrusted_source.is_some() {
+            let path = checkout(&workspace).to_owned();
             let registry = self.inner.workspaces.clone();
             let key = id.to_owned();
             let approval = tokio::task::spawn_blocking(move || {
-                let _guard = guard;
-                approve_checkout(&registry, &key, Path::new(&root))
+                approve_checkout(&registry, &key, Path::new(&path))
             })
             .await
             .map_err(|e| e.to_string())?
@@ -460,23 +476,26 @@ impl WorkspaceService {
             }
             siblings = approval.active_siblings;
             workspace.untrusted_source = None;
-            // Empty setup runs have no status transition to publish.
-            let publisher = self.update_publisher();
-            for key in approval.cleared {
-                publisher.publish_agent_status(&key).await;
-            }
+            cleared = approval.cleared;
         }
         let (cancel, mut stop) = watch::channel(false);
         let mut state = self.inner.setups.state();
         if state.shutdown || self.inner.archives.archiving_at(id).is_some() {
             return Err("Workspace is closing".into());
         }
-        if state.runs.contains_key(id) {
-            return Err("Workspace setup already running".into());
-        }
-        state.runs.insert(id.to_owned(), cancel);
+        state.runs.insert(
+            id.to_owned(),
+            RunningSetup {
+                checkout: root,
+                cancel,
+            },
+        );
         let publisher = self.update_publisher();
         tokio::spawn(async move {
+            // Empty setup runs have no status transition to publish.
+            for key in cleared {
+                publisher.publish_agent_status(&key).await;
+            }
             let id = &workspace.workspace_id;
             let run = SetupRun {
                 publisher: &publisher,
