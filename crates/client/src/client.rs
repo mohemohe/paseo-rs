@@ -384,6 +384,38 @@ impl DaemonClient {
         Ok(*payload)
     }
 
+    /// Pass `None` for a host-assigned ID. Subsequent full snapshots arrive as
+    /// [`SessionOutboundMessage::CheckoutDiffUpdate`] via [`Self::next_session_message`].
+    pub async fn subscribe_checkout_diff(
+        &mut self,
+        cwd: &str,
+        compare: paseo_protocol::CheckoutDiffCompare,
+        subscription_id: Option<String>,
+    ) -> Result<paseo_protocol::SubscribeCheckoutDiffResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message =
+            crate::subscribe_checkout_diff_request(&request_id, cwd, compare, subscription_id);
+        let SessionOutboundMessage::SubscribeCheckoutDiffResponse { payload } =
+            self.request(message, &request_id).await?
+        else {
+            return Err(ClientError::protocol(
+                "expected subscribe_checkout_diff_response from daemon",
+            ));
+        };
+        Ok(*payload)
+    }
+
+    pub async fn unsubscribe_checkout_diff(
+        &mut self,
+        subscription_id: &str,
+    ) -> Result<(), ClientError> {
+        if self.owned_subscriptions() {
+            return self.release_subscription(subscription_id).await;
+        }
+        self.send(crate::unsubscribe_checkout_diff_request(subscription_id))
+            .await
+    }
+
     pub async fn fs_file_subscribe(
         &mut self,
         cwd: &str,

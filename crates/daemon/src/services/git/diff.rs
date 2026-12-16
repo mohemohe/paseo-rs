@@ -4,8 +4,8 @@ use std::fs;
 use std::path::Path;
 
 use paseo_protocol::{
-    CheckoutDiffCompare, CheckoutDiffGetRequestPayload, CheckoutDiffMode, DiffFileStatus, DiffHunk,
-    DiffLine, DiffLineType, ParsedDiffFile,
+    CheckoutDiffCompare, CheckoutDiffMode, DiffFileStatus, DiffHunk, DiffLine, DiffLineType,
+    ParsedDiffFile,
 };
 
 use super::snapshot::{GitCli, resolve_best_comparison_base_ref};
@@ -25,7 +25,7 @@ fn read(git: &GitCli, args: &[&str]) -> Result<String, String> {
 
 pub(super) fn get(
     cwd: &str,
-    payload: &CheckoutDiffGetRequestPayload,
+    compare: &CheckoutDiffCompare,
     snapshot_base: Option<&str>,
 ) -> Result<(Vec<ParsedDiffFile>, Option<bool>), String> {
     let root = read(
@@ -33,7 +33,7 @@ pub(super) fn get(
         &["rev-parse", "--show-toplevel"],
     )?;
     let git = GitCli::new(Path::new(root.trim_end_matches('\n')));
-    let mut files = get_at_root(&git, &payload.compare, snapshot_base)?;
+    let mut files = get_at_root(&git, compare, snapshot_base)?;
     if fits_response(&files)? {
         return Ok((files, None));
     }

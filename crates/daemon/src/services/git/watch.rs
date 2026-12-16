@@ -100,6 +100,20 @@ impl CheckoutWatch {
         })
     }
 
+    pub(super) async fn wait_for_change(&self, wake: &Notify) {
+        loop {
+            match self.deadline() {
+                Some(deadline) => {
+                    tokio::time::sleep_until(deadline).await;
+                    if self.take_due(Instant::now()) {
+                        return;
+                    }
+                }
+                None => wake.notified().await,
+            }
+        }
+    }
+
     pub(crate) fn deadline(&self) -> Option<Instant> {
         *self.deadline.lock().expect("watch deadline poisoned")
     }

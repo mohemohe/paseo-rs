@@ -935,6 +935,30 @@ pub fn checkout_diff_get_request(
     }))
 }
 
+pub fn subscribe_checkout_diff_request(
+    request_id: &str,
+    cwd: &str,
+    compare: CheckoutDiffCompare,
+    subscription_id: Option<String>,
+) -> SessionInboundMessage {
+    SessionInboundMessage::SubscribeCheckoutDiffRequest(Box::new(
+        paseo_protocol::SubscribeCheckoutDiffRequestPayload {
+            subscription_id,
+            cwd: cwd.to_owned(),
+            compare,
+            request_id: request_id.to_owned(),
+        },
+    ))
+}
+
+pub fn unsubscribe_checkout_diff_request(subscription_id: &str) -> SessionInboundMessage {
+    SessionInboundMessage::UnsubscribeCheckoutDiffRequest(Box::new(
+        paseo_protocol::UnsubscribeCheckoutDiffRequestPayload {
+            subscription_id: subscription_id.to_owned(),
+        },
+    ))
+}
+
 /// `set_agent_mode_request` (upstream `setAgentMode`).
 pub fn set_agent_mode_request(
     request_id: &str,
@@ -1966,6 +1990,23 @@ mod tests {
             json!({"type":"checkout.diff.get.request","cwd":"/repo","compare":{"mode":"base","baseRef":"main","ignoreWhitespace":false},"requestId":"r"})
         );
 
+        assert_eq!(
+            wire(subscribe_checkout_diff_request(
+                "r",
+                "/repo",
+                CheckoutDiffCompare {
+                    mode: paseo_protocol::CheckoutDiffMode::Uncommitted,
+                    base_ref: None,
+                    ignore_whitespace: None,
+                },
+                Some("diff".into())
+            )),
+            json!({"type":"subscribe_checkout_diff_request","subscriptionId":"diff","cwd":"/repo","compare":{"mode":"uncommitted"},"requestId":"r"})
+        );
+        assert_eq!(
+            wire(unsubscribe_checkout_diff_request("diff")),
+            json!({"type":"unsubscribe_checkout_diff_request","subscriptionId":"diff"})
+        );
         assert_eq!(
             wire(checkout_commit_request_with_paths(
                 "r",
