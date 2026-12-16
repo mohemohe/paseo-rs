@@ -126,7 +126,7 @@ fn changes_refresh_on_selection_button_and_workspace_update_is_independent_of_tr
     s.explorer_refresh();
     let second = next_changes().unwrap();
     s.apply_explorer(&id, ROOT, tree_request, Ok(ExplorerReply::Listed(vec![])));
-    s.apply_explorer(&id, ROOT, second, Ok(ExplorerReply::Changes(vec![])));
+    s.apply_explorer(&id, ROOT, second, Ok(ExplorerReply::Changes { files: vec![], diff_too_large: false, subscribed: false }));
     s.apply_explorer(&id, ROOT, first, Err("stale".into()));
     let model = s.explorer_model().unwrap();
     assert_eq!(model.changes, Some(Ok(vec![])));
@@ -140,6 +140,145 @@ fn changes_refresh_on_selection_button_and_workspace_update_is_independent_of_tr
     s.select_explorer_tab(ExplorerTab::Files);
     s.apply_explorer(&id, ROOT, 0, Ok(ExplorerReply::CheckoutUpdated));
     assert!(next_changes().is_none());
+}
+
+#[test]
+fn explorer_f12_page_visibility_releases_and_restores_changes() {
+    for diff_only in [false, true] {
+        let (mut s, rx) = fixture();
+        if diff_only {
+            s.open_working_diff("example");
+        } else {
+            s.select_explorer_tab(ExplorerTab::Changes);
+            s.toggle_explorer();
+        }
+        let subscribe = || rx.try_iter().find_map(|cmd| match cmd {
+            BridgeCommand::ExplorerChanges { generation, .. } => Some(generation),
+            _ => None,
+        });
+        let mut generation = subscribe().unwrap();
+        for page in [Page::History, Page::Schedules, Page::Settings] {
+            s.page = page;
+            s.sync_explorer_page();
+            assert!(rx.try_iter().any(|cmd| matches!(cmd,
+                BridgeCommand::ExplorerChangesUnsubscribe { workspace } if workspace == s.selected_workspace
+            )));
+            s.page = Page::Workspace;
+            s.sync_explorer_page();
+            let next = subscribe().unwrap();
+            assert_ne!(next, generation);
+            generation = next;
+        }
+    }
+}
+
+#[test]
+fn changes_subscription_replaces_snapshots_and_releases_the_last_surface() {
+    use crate::state::{WorkspaceTab, close_workspace_tab, open_setup_tab};
+    let (mut s, rx) = fixture();
+    let id = s.selected_workspace.clone();
+    s.select_explorer_tab(ExplorerTab::Changes);
+    let subscribe = || rx.try_iter().find_map(|command| match command {
+        BridgeCommand::ExplorerChanges { generation, .. } => Some(generation),
+        _ => None,
+    });
+    assert_eq!(subscribe(), None);
+    s.toggle_explorer();
+    let first = subscribe().unwrap();
+    let snapshot = |diff_too_large| Ok(ExplorerReply::Changes {
+        files: vec![],
+        diff_too_large,
+        subscribed: true,
+    });
+    s.apply_explorer(&id, ROOT, first, snapshot(false));
+    s.apply_explorer(&id, ROOT, first, snapshot(true));
+    assert!(s.explorer_model().unwrap().diff_too_large);
+    s.apply_explorer(&id, ROOT, 0, Ok(ExplorerReply::CheckoutUpdated));
+    s.open_working_diff("removed");
+    s.toggle_explorer();
+    assert!(!rx.try_iter().any(|cmd| matches!(cmd,
+        BridgeCommand::ExplorerChangesUnsubscribe { .. } | BridgeCommand::ExplorerChanges { .. }
+    )));
+    s.fail_explorer("offline");
+    s.reconnect_explorer();
+    let second = subscribe().unwrap();
+    assert_ne!(first, second);
+    s.apply_explorer(&id, ROOT, second, snapshot(false));
+    s.apply_explorer(&id, ROOT, first, snapshot(true));
+    assert!(!s.explorer_model().unwrap().diff_too_large);
+    open_setup_tab(&mut s);
+    assert!(rx.try_iter().any(|cmd| matches!(cmd,
+        BridgeCommand::ExplorerChangesUnsubscribe { workspace } if workspace == id
+    )));
+    s.apply_explorer(&id, ROOT, second, snapshot(true));
+    assert!(!s.explorer_model().unwrap().diff_too_large);
+    close_workspace_tab(&mut s, &WorkspaceTab::Setup);
+    assert!(subscribe().is_some());
+    close_workspace_tab(&mut s, &WorkspaceTab::WorkingDiff);
+    assert!(rx.try_iter().any(|cmd| matches!(cmd,
+        BridgeCommand::ExplorerChangesUnsubscribe { workspace } if workspace == id
+    )));
+}
+
+#[test]
+fn changes_click_opens_one_diff_and_reveals_deleted_files() {
+    use crate::state::{ActiveTab, WorkspaceTab, WorkspaceTabSlot, close_workspace_tab};
+    let mut s = State::default();
+    crate::scenes::working_diff_scene(&mut s);
+    close_workspace_tab(&mut s, &WorkspaceTab::WorkingDiff);
+    let mut rt = rune::Runtime::new(s, crate::view, (1280., 800.), rune::Env::new(true, 1.));
+    rt.frame(0.);
+    rt.click("explorer-change-src/lib.rs");
+    rt.frame(0.);
+    assert_eq!(rt.state.active_tab, ActiveTab::Other(WorkspaceTab::WorkingDiff));
+    rt.click("working-diff-header-config/dev.env");
+    rt.frame(0.);
+    assert!(rt.state.explorer_model().unwrap().collapsed_diffs.contains("config/dev.env"));
+    rt.click("explorer-change-config/dev.env");
+    rt.frame(0.);
+    assert!(!rt.state.explorer_model().unwrap().collapsed_diffs.contains("config/dev.env"));
+    assert_eq!(rt.state.active_tab, ActiveTab::Other(WorkspaceTab::WorkingDiff));
+    assert_eq!(rt.state.selected_workspace_tabs().iter().filter(|slot| matches!(
+        slot, WorkspaceTabSlot::Other(WorkspaceTab::WorkingDiff)
+    )).count(), 1);
+}
+
+#[test]
+fn changes_row_menu_opens_the_regular_file() {
+    use crate::state::{ActiveTab, WorkspaceTab};
+    let mut s = State::default();
+    crate::scenes::working_diff_scene(&mut s);
+    let mut rt = rune::Runtime::new(s, crate::view, (1280., 800.), rune::Env::new(true, 1.));
+    rt.frame(0.);
+    let ([x, y, w, h], _) = rt.presented("explorer-change-src/lib.rs").unwrap();
+    rt.secondary_down(x + w / 2., y + h / 2.);
+    rt.secondary_up(x + w / 2., y + h / 2.);
+    rt.frame(0.2);
+    rt.click("changes-open-file");
+    assert_eq!(rt.state.active_tab, ActiveTab::Other(WorkspaceTab::File {
+        path: "src/lib.rs".into(),
+    }));
+}
+
+#[test]
+fn changes_subscription_follows_workspace_selection_and_removal() {
+    let (mut s, rx) = fixture();
+    let id = s.selected_workspace.clone();
+    let other = s.workspaces.iter().find(|w| w.id != id).unwrap().clone();
+    s.open_working_diff("example");
+    let subscribed = || rx.try_iter().any(|cmd| matches!(cmd,
+        BridgeCommand::ExplorerChanges { workspace, .. } if workspace == id
+    ));
+    let released = || rx.try_iter().any(|cmd| matches!(cmd,
+        BridgeCommand::ExplorerChangesUnsubscribe { workspace } if workspace == id
+    ));
+    assert!(subscribed());
+    crate::state::select_workspace(&mut s, &other.id);
+    assert!(released());
+    crate::state::select_workspace(&mut s, &id);
+    assert!(subscribed());
+    s.replace_live_workspaces(vec![other]);
+    assert!(released());
 }
 
 #[test]
@@ -329,19 +468,23 @@ fn explorer_menu_capabilities() {
 }
 
 #[test]
-fn explorer_chat_preserves_selection_text_and_skips_non_chat_tabs() {
+fn explorer_d1_chat_preserves_selection_text_and_skips_non_chat_tabs() {
     use crate::state::{ActiveTab, WorkspaceTab};
     let mut s = State::default();
     let edit = s.selected_composer_mut();
     edit.replace_text("See this now".to_owned());
     edit.set_selection(3, 8);
-    let mut tx = rune::Tx::default();
-    s.explorer_add_to_chat("src/lib.rs", &mut tx);
-    assert_eq!(s.composer.text, "See this @src/lib.rs  now");
-    assert_eq!(s.composer.focus, "See this @src/lib.rs ".len());
+    let focused = edit.focused;
+    let key = s.selected_composer_key().unwrap();
+    s.explorer_add_to_chat("src/lib.rs");
+    assert_eq!(s.composer.text, "See this now");
+    assert_eq!((s.composer.anchor, s.composer.focus), (3, 8));
+    assert_eq!(s.composer.focused, focused);
+    assert_eq!(s.compose.attachments[&key][0].name, "lib.rs");
     s.active_tab = ActiveTab::Other(WorkspaceTab::Setup);
-    s.explorer_add_to_chat("other", &mut tx);
-    assert_eq!(s.composer.text, "See this @src/lib.rs  now");
+    s.explorer_add_to_chat("other");
+    assert_eq!(s.compose.attachments[&key].len(), 1);
+    assert_eq!(s.composer.text, "See this now");
 }
 
 #[test]

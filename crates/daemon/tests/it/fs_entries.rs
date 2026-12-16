@@ -363,3 +363,53 @@ async fn workspace_read_denies_mutations() {
     drop(reader);
     daemon.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn list_during_large_duplicate_on_one_socket() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path();
+    fs::create_dir(cwd.join("tree")).unwrap();
+    fs::create_dir(cwd.join("other")).unwrap();
+    fs::write(cwd.join("other/marker"), "ok").unwrap();
+    for i in 0..2048 {
+        fs::write(cwd.join(format!("tree/{i}")), "data").unwrap();
+    }
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    let started = std::time::Instant::now();
+    client
+        .send_session(
+            json!({"type":"fs.entry.duplicate.request","requestId":"copy","cwd":cwd,"path":"tree"}),
+        )
+        .await;
+    client.send_session(json!({"type":"file_explorer_request","requestId":"list","cwd":cwd,"path":"other","mode":"list"})).await;
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        let (mut copied, mut listed) = (false, false);
+        while !copied || !listed {
+            let reply = client.next().await;
+            let payload = &reply["payload"];
+            match payload["requestId"].as_str() {
+                Some("copy") => {
+                    assert_eq!(reply["type"], "fs.entry.duplicate.response");
+                    assert_eq!(payload["success"], true);
+                    assert_eq!(payload["duplicatedPath"], "tree copy");
+                    copied = true;
+                }
+                Some("list") => {
+                    assert_eq!(reply["type"], "file_explorer_response");
+                    assert_eq!(payload["directory"]["entries"][0]["path"], "other/marker");
+                    listed = true;
+                }
+                _ => continue,
+            }
+            assert!(payload["error"].is_null(), "{reply}");
+            eprintln!("{} after {:?}", payload["requestId"], started.elapsed());
+        }
+    })
+    .await
+    .expect("both requests should complete");
+    assert_eq!(fs::read_dir(cwd.join("tree copy")).unwrap().count(), 2048);
+    drop(client);
+    daemon.shutdown().await.unwrap();
+}

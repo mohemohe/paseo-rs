@@ -1677,6 +1677,10 @@ pub enum SessionInboundMessage {
     WorkspaceBaseBranchSet(Box<WorkspaceBaseBranchSetRequestPayload>),
     #[serde(rename = "checkout.diff.get.request")]
     CheckoutDiffGet(Box<CheckoutDiffGetRequestPayload>),
+    #[serde(rename = "subscribe_checkout_diff_request")]
+    SubscribeCheckoutDiffRequest(Box<SubscribeCheckoutDiffRequestPayload>),
+    #[serde(rename = "unsubscribe_checkout_diff_request")]
+    UnsubscribeCheckoutDiffRequest(Box<UnsubscribeCheckoutDiffRequestPayload>),
     #[serde(rename = "checkout_pull_request")]
     CheckoutPull { cwd: String, request_id: String },
     #[serde(rename = "checkout_push_request")]
@@ -2412,6 +2416,14 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "checkout.diff.get.response")]
     CheckoutDiffGetResponse {
         payload: Box<CheckoutDiffGetResponsePayload>,
+    },
+    #[serde(rename = "subscribe_checkout_diff_response")]
+    SubscribeCheckoutDiffResponse {
+        payload: Box<SubscribeCheckoutDiffResponsePayload>,
+    },
+    #[serde(rename = "checkout_diff_update")]
+    CheckoutDiffUpdate {
+        payload: Box<CheckoutDiffSubscriptionPayload>,
     },
     #[serde(rename = "checkout_pull_response")]
     CheckoutPullResponse {
@@ -5117,6 +5129,8 @@ pub fn read_ws_inbound(text: &str) -> WireDecodeResult<WireRead<WSInboundMessage
                         | "checkout_merge_from_base_request"
                         | "workspace.base_branch.set.request"
                         | "checkout.diff.get.request"
+                        | "subscribe_checkout_diff_request"
+                        | "unsubscribe_checkout_diff_request"
                         | "checkout_pull_request"
                         | "checkout_push_request"
                         | "set_agent_mode_request"
@@ -5376,6 +5390,8 @@ pub fn read_ws_outbound(text: &str) -> WireDecodeResult<WireRead<WSOutboundMessa
                     | "checkout_merge_from_base_response"
                     | "workspace.base_branch.set.response"
                     | "checkout.diff.get.response"
+                    | "subscribe_checkout_diff_response"
+                    | "checkout_diff_update"
                     | "checkout_pull_response"
                     | "checkout_push_response"
                     | "agent.skills.get_status.response"
@@ -5699,6 +5715,8 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::CheckoutMergeFromBase(payload) => Some(&payload.request_id),
         SessionInboundMessage::WorkspaceBaseBranchSet(payload) => Some(&payload.request_id),
         SessionInboundMessage::CheckoutDiffGet(payload) => Some(&payload.request_id),
+        SessionInboundMessage::SubscribeCheckoutDiffRequest(payload) => Some(&payload.request_id),
+        SessionInboundMessage::UnsubscribeCheckoutDiffRequest(_) => None,
         SessionInboundMessage::CheckoutCommit(payload) => Some(&payload.request_id),
         SessionInboundMessage::ResumeAgent(payload) => Some(&payload.request_id),
         SessionInboundMessage::RefreshAgent(payload) => Some(&payload.request_id),

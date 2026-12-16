@@ -35,6 +35,61 @@ fn assert_outbound_roundtrip(name: &str) {
 }
 
 #[test]
+fn legacy_checkout_diff_subscription_requests_roundtrip() {
+    for (message, id) in [
+        (
+            json!({"type":"subscribe_checkout_diff_request","cwd":"/repo",
+                "compare":{"mode":"uncommitted"},"requestId":"r1"}),
+            Some("r1"),
+        ),
+        (
+            json!({"type":"subscribe_checkout_diff_request","subscriptionId":"diff",
+                "cwd":"/repo","compare":{"mode":"base","baseRef":"main","ignoreWhitespace":true},
+                "requestId":"r2"}),
+            Some("r2"),
+        ),
+        (
+            json!({"type":"unsubscribe_checkout_diff_request","subscriptionId":"diff"}),
+            None,
+        ),
+    ] {
+        let frame = json!({"type":"session","message":message});
+        let decoded = decode_ws_inbound(&frame.to_string()).unwrap();
+        let WSInboundMessage::Session { message } = &decoded else {
+            panic!("expected session");
+        };
+        assert_eq!(request_id(message), id);
+        assert_eq!(
+            serde_json::from_str::<Value>(&encode_ws_inbound(&decoded).unwrap()).unwrap(),
+            frame
+        );
+    }
+}
+
+#[test]
+fn legacy_checkout_diff_subscription_snapshots_roundtrip() {
+    for message in [
+        json!({"type":"subscribe_checkout_diff_response","payload":{
+            "subscriptionId":"diff","cwd":"/repo","files":[],"error":null,"requestId":"r1"
+        }}),
+        json!({"type":"checkout_diff_update","payload":{
+            "subscriptionId":"diff","cwd":"/repo","files":[{
+                "path":"a","isNew":true,"isDeleted":false,"additions":1.0,"deletions":0.0,
+                "hunks":[{"oldStart":0.0,"oldCount":0.0,"newStart":1.0,"newCount":1.0,
+                    "lines":[{"type":"add","content":"x"}]}],"status":"ok"
+            }],"error":null,"diffTooLarge":false
+        }}),
+    ] {
+        let frame = json!({"type":"session","message":message});
+        let decoded = decode_ws_outbound(&frame.to_string()).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&encode_ws_outbound(&decoded).unwrap()).unwrap(),
+            frame
+        );
+    }
+}
+
+#[test]
 fn daemon_pairing_offer_roundtrips() {
     let request = json!({"type":"session","message":{
         "type":"daemon.get_pairing_offer.request","requestId":"r"

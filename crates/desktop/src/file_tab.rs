@@ -437,6 +437,7 @@ impl State {
                 file.read(self.bridge_commands.as_ref(), false);
             }
         }
+        self.quit_guard.publish(&self.files);
     }
 
     pub(crate) fn file_update(&mut self, update: FsFileUpdatePayload) {
@@ -495,7 +496,6 @@ impl State {
     }
 }
 
-#[cfg(test)]
 pub(crate) fn open_dirty_file(s: &mut State, path: &str) {
     s.open_file_tab(path);
     let file = s
@@ -510,6 +510,7 @@ pub(crate) fn open_dirty_file(s: &mut State, path: &str) {
         String::new(),
     ));
     file.edit = TextEdit::new("edited");
+    s.quit_guard.publish(&s.files);
 }
 
 #[cfg(test)]

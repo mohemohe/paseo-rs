@@ -121,6 +121,16 @@ fn poll_ui(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     workspace_switcher::poll(state, seconds, tx) || expired || math_changed
 }
 
+fn focus_on_defer(response: rune::QuitResponse, tx: &mut rune::Tx) -> rune::QuitResponse {
+    // Rune may ask a minimized primary window first, even for a project window's edits.
+    if response == rune::QuitResponse::Defer
+        && let Some(key) = tx.window_key()
+    {
+        tx.focus_window(key.to_owned());
+    }
+    response
+}
+
 /// The Rune app for `spec` with the window options the real app and headless snapshots share:
 /// the app's own titlebar and upstream's text rendering. Upstream's Electron shell sets
 /// `-webkit-font-smoothing: antialiased` (and its GPUI shell turns glyph dilation off to match),
@@ -129,6 +139,13 @@ fn poll_ui(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
 pub fn app(spec: AppSpec<State>) -> App<State> {
     let app = App::new(spec)
         .titlebar(titlebar())
+        .on_close_request(|state, tx| {
+            match focus_on_defer(tab_menu::request_window_close(state), tx) {
+                rune::QuitResponse::Quit => rune::CloseResponse::Close,
+                rune::QuitResponse::Defer => rune::CloseResponse::Defer,
+            }
+        })
+        .on_quit_request(|state, tx| focus_on_defer(tab_menu::request_quit(state), tx))
         .on_modifiers(|state, mods, tx| {
             state.sidebar_numbers = shortcuts::show_workspace_numbers(state, mods, tx);
             workspace_switcher::modifiers(state, mods, tx);
@@ -414,13 +431,18 @@ fn live_app() -> App<State> {
 
 fn project_window(
     app: App<State>,
+    guard: tab_menu::QuitGuard,
     project: String,
     workspace_id: Option<String>,
 ) -> rune::WindowSpec<State> {
     static NEXT_WINDOW: AtomicUsize = AtomicUsize::new(1);
     let key = format!("project-{}", NEXT_WINDOW.fetch_add(1, Ordering::Relaxed));
     let app = app
-        .init(move || State::for_project_window(project, workspace_id))
+        .init(move || {
+            let mut state = State::for_project_window(project, workspace_id);
+            state.quit_guard = guard;
+            state
+        })
         .on_close(live::disconnect_bridge);
     rune::WindowSpec::from_app(key, app)
 }

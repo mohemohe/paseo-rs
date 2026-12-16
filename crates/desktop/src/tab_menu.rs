@@ -7,6 +7,10 @@ use crate::state::{
 };
 use crate::view::pane_key;
 use crate::{bridge::BridgeCommand, sidebar_archive::toast, theme::Theme, view::action_button};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use rune::{Color, El, Key, PointerPress, TextEdit, Tx, row, text};
 use rune_kit::{Dialog, Kit, MenuItem, TextInput, context_menu};
 
@@ -310,51 +314,167 @@ fn save(s: &mut State, tx: &mut Tx) {
     }
 }
 
+// Each Rune window owns its buffers. Share only the dirty count
+// with project windows, including those opened from another project window.
+#[derive(Default)]
+pub(crate) struct QuitGuard {
+    total: Arc<AtomicUsize>,
+    local: usize,
+    role: crate::live::WindowRole,
+}
+
+impl QuitGuard {
+    pub(crate) fn project(&self) -> Self {
+        Self {
+            total: self.total.clone(),
+            local: 0,
+            role: crate::live::WindowRole::Project,
+        }
+    }
+
+    pub(crate) fn publish(&mut self, files: &crate::state::file_tab::Files) -> usize {
+        let count = files.values().filter(|file| file.dirty()).count();
+        if count > self.local {
+            self.total.fetch_add(count - self.local, Ordering::Relaxed);
+        } else if count < self.local {
+            self.total.fetch_sub(self.local - count, Ordering::Relaxed);
+        }
+        self.local = count;
+        count
+    }
+}
+
+impl Drop for QuitGuard {
+    fn drop(&mut self) {
+        self.total.fetch_sub(self.local, Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum QuitConfirmation {
+    App(usize),
+    Window(usize),
+}
+
+pub(crate) fn request_window_close(s: &mut State) -> rune::QuitResponse {
+    if s.quit_guard.role == crate::live::WindowRole::Primary {
+        return request_quit(s);
+    }
+    let count = s.quit_guard.publish(&s.files);
+    request_discard(s, QuitConfirmation::Window(count))
+}
+
+pub(crate) fn request_quit(s: &mut State) -> rune::QuitResponse {
+    s.quit_guard.publish(&s.files);
+    let count = s.quit_guard.total.load(Ordering::Relaxed);
+    request_discard(s, QuitConfirmation::App(count))
+}
+
+fn request_discard(s: &mut State, request: QuitConfirmation) -> rune::QuitResponse {
+    let (QuitConfirmation::App(count) | QuitConfirmation::Window(count)) = request;
+    if count == 0 {
+        s.quit_confirmation = None;
+        return rune::QuitResponse::Quit;
+    }
+    s.tab_actions.confirm = None;
+    s.quit_confirmation = Some(request);
+    rune::QuitResponse::Defer
+}
+
+fn cancel_confirmation(s: &mut State, quit: bool) {
+    if quit {
+        s.quit_confirmation = None;
+    } else {
+        s.tab_actions.confirm = None;
+    }
+}
+
+fn confirm_quit(s: &mut State, tx: &mut Tx) {
+    match s.quit_confirmation.take() {
+        Some(QuitConfirmation::App(_)) => tx.quit(),
+        Some(QuitConfirmation::Window(_)) => tx.close_window(),
+        None => {}
+    }
+}
+
+pub(crate) fn quit_dialog(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
+    if let Some(QuitConfirmation::App(count) | QuitConfirmation::Window(count)) = s.quit_confirmation
+    {
+        let lang = s.settings.lang();
+        let warning = CloseWarning {
+            title: tr(lang, "未保存の変更"),
+            message: trf(
+                lang,
+                "{0} 個のタブに未保存の変更があります。閉じると下書きが破棄されます。",
+                &[&count.to_string()],
+            ),
+            action: tr(lang, "保存せずに閉じる"),
+        };
+        confirmation_dialog(&warning, true, lang, t, kit, layer);
+    }
+}
+
+fn confirmation_dialog(
+    warning: &CloseWarning,
+    quit: bool,
+    lang: Lang,
+    t: &Theme,
+    kit: &Kit,
+    layer: &mut Vec<El>,
+) {
+    Dialog::new(
+        if quit { "quit-confirm" } else { "tab-confirm" },
+        warning.title,
+    )
+    .open(true)
+    .width(480.)
+    .fit()
+    .child(
+        text(warning.message.clone())
+            .w_full()
+            .wrap()
+            .color(t.foreground),
+    )
+    .footer(
+        row()
+            .gap(8.)
+            .child(action_button(
+                "tab-cancel",
+                tr(lang, "キャンセル"),
+                tr(lang, "キャンセル"),
+                true,
+                t.surface3,
+                t.foreground,
+                move |s, _| cancel_confirmation(s, quit),
+            ))
+            .child(action_button(
+                "tab-archive",
+                warning.action,
+                warning.action,
+                true,
+                t.destructive,
+                Color::WHITE,
+                move |s, tx| {
+                    if quit {
+                        confirm_quit(s, tx);
+                    } else if let Some((ws, tabs, _)) = s.tab_actions.confirm.take()
+                        && ws == s.selected_workspace
+                    {
+                        commit_close(s, tabs);
+                    }
+                },
+            )),
+    )
+    .on_close(move |s: &mut State| cancel_confirmation(s, quit))
+    .build(kit, layer);
+}
+
 pub(crate) fn dialogs(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
     let lang = s.settings.lang();
     if let Some((ws, _, warning)) = &s.tab_actions.confirm
         && ws == &s.selected_workspace
     {
-        Dialog::new("tab-confirm", warning.title)
-            .open(true)
-            .width(480.)
-            .fit()
-            .child(
-                text(warning.message.clone())
-                    .w_full()
-                    .wrap()
-                    .color(t.foreground),
-            )
-            .footer(
-                row()
-                    .gap(8.)
-                    .child(action_button(
-                        "tab-cancel",
-                        tr(lang, "キャンセル"),
-                        tr(lang, "キャンセル"),
-                        true,
-                        t.surface3,
-                        t.foreground,
-                        |s, _| s.tab_actions.confirm = None,
-                    ))
-                    .child(action_button(
-                        "tab-archive",
-                        warning.action,
-                        warning.action,
-                        true,
-                        t.destructive,
-                        Color::WHITE,
-                        |s, _| {
-                            if let Some((ws, tabs, _)) = s.tab_actions.confirm.take()
-                                && ws == s.selected_workspace
-                            {
-                                commit_close(s, tabs);
-                            }
-                        },
-                    )),
-            )
-            .on_close(|s: &mut State| s.tab_actions.confirm = None)
-            .build(kit, layer);
+        confirmation_dialog(warning, false, lang, t, kit, layer);
     }
     if let Some((ws, _)) = &s.tab_actions.rename
         && ws == &s.selected_workspace
@@ -506,6 +626,105 @@ pub(crate) fn wrap(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explorer_f12_quit_counts_all_windows_but_project_close_is_local() {
+        use crate::state::file_tab::open_dirty_file;
+        use rune::QuitResponse::Defer;
+
+        let mut primary = State::default();
+        let window = crate::project_window(
+            crate::app(crate::spec()),
+            primary.quit_guard.project(),
+            "proj-awayuki".into(),
+            None,
+        );
+        let mut rt = window.app.headless_runtime((1280., 800.), rune::Env::default());
+        let project = &mut rt.state;
+        open_dirty_file(project, "project.txt");
+        assert_eq!(request_window_close(&mut primary), Defer);
+        assert_eq!(primary.quit_confirmation, Some(QuitConfirmation::App(1)));
+        assert!(project.quit_confirmation.is_none());
+        cancel_confirmation(&mut primary, true);
+        assert!(project.file_tab("project.txt").unwrap().dirty());
+
+        open_dirty_file(&mut primary, "main.txt");
+        assert_eq!(request_quit(&mut primary), Defer);
+        assert_eq!(primary.quit_confirmation, Some(QuitConfirmation::App(2)));
+        cancel_confirmation(&mut primary, true);
+        assert_eq!(request_quit(project), Defer);
+        assert_eq!(project.quit_confirmation, Some(QuitConfirmation::App(2)));
+        cancel_confirmation(project, true);
+        assert_eq!(rt.request_close(), rune::CloseResponse::Defer);
+        assert_eq!(rt.state.quit_confirmation, Some(QuitConfirmation::Window(1)));
+        rt.click("tab-archive");
+        assert!(!rt.quitted());
+        assert!(rt.state.quit_confirmation.is_none());
+        drop(rt);
+        assert_eq!(request_quit(&mut primary), Defer);
+        assert_eq!(primary.quit_confirmation, Some(QuitConfirmation::App(1)));
+    }
+
+    #[test]
+    fn explorer_d1_close_and_quit_hooks_share_the_discard_dialog() {
+        let mut rt =
+            crate::app(crate::spec()).headless_runtime((1280., 800.), rune::Env::default());
+        crate::state::file_tab::open_dirty_file(&mut rt.state, "notes.txt");
+        assert_eq!(rt.request_close(), rune::CloseResponse::Defer);
+        assert_eq!(
+            rt.request_quit(rune::QuitReason::User),
+            rune::QuitResponse::Defer
+        );
+        rt.click("tab-cancel");
+        assert!(!rt.quitted());
+        assert!(rt.state.quit_confirmation.is_none());
+        assert!(rt.state.file_tab("notes.txt").unwrap().dirty());
+        assert_eq!(
+            rt.request_quit(rune::QuitReason::User),
+            rune::QuitResponse::Defer
+        );
+        rt.click("tab-archive");
+        assert!(rt.state.quit_confirmation.is_none());
+    }
+
+    #[test]
+    fn explorer_d1_confirm_sends_programmatic_quit() {
+        // Rune records quitted() only for request_quit. A Tx::quit inside
+        // that hook overrides Defer, making the shell request observable.
+        let mut rt = crate::app(crate::spec())
+            .on_quit_request(|s, tx| {
+                confirm_quit(s, tx);
+                rune::QuitResponse::Defer
+            })
+            .headless_runtime((1280., 800.), rune::Env::default());
+        rt.state.quit_confirmation = Some(QuitConfirmation::App(1));
+        assert_eq!(
+            rt.request_quit(rune::QuitReason::User),
+            rune::QuitResponse::Quit
+        );
+        assert!(rt.quitted());
+    }
+
+    #[test]
+    fn explorer_d1_quit_checks_inactive_workspaces_and_keeps_edits_on_cancel() {
+        let mut s = State::default();
+        assert!(matches!(request_quit(&mut s), rune::QuitResponse::Quit));
+        crate::state::file_tab::open_dirty_file(&mut s, "notes.txt");
+        let workspace = std::mem::replace(&mut s.selected_workspace, "other".into());
+        for _ in 0..2 {
+            assert!(matches!(request_quit(&mut s), rune::QuitResponse::Defer));
+            assert_eq!(s.quit_confirmation, Some(QuitConfirmation::App(1)));
+        }
+        cancel_confirmation(&mut s, true);
+        assert!(s.quit_confirmation.is_none());
+        assert_eq!(
+            s.files[&(workspace, "notes.txt".into())].edit.text,
+            "edited"
+        );
+        assert!(matches!(request_quit(&mut s), rune::QuitResponse::Defer));
+        confirm_quit(&mut s, &mut Tx::default());
+        assert!(s.quit_confirmation.is_none());
+    }
 
     #[test]
     fn bulk_close_confirms_all_dirty_files_before_closing_clean_tabs_or_agents() {

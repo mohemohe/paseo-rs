@@ -209,6 +209,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::ServerInfo(info) => {
                 state.support.connected(&info);
                 crate::state::apply_server_info(state, info);
+                state.reconcile_schedules(false);
                 if state.page == crate::state::Page::Settings
                     && state.settings_section == crate::state::SettingsSection::Daemon
                     && state.managed_host.is_none()
@@ -500,7 +501,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::WorkspaceCreateFailed { message } => {
                 sidebar_actions::workspace_create_failed(state, message);
             }
-            BridgeEvent::Schedule(request, result) => state.schedules_received(request, result),
+            BridgeEvent::Schedule(id, request, result) => state.schedules_received(&id, request, result),
             BridgeEvent::History {
                 request_id,
                 entries,
@@ -1110,8 +1111,15 @@ mod host_tests {
 
     #[test]
     fn sidebar_closing_project_window_disconnects_only_its_bridge() {
-        let window =
-            || crate::project_window(crate::app(crate::spec()), "proj-awayuki".into(), None);
+        let primary = State::default();
+        let window = || {
+            crate::project_window(
+                crate::app(crate::spec()),
+                primary.quit_guard.project(),
+                "proj-awayuki".into(),
+                None,
+            )
+        };
         let first = window();
         assert_ne!(first.key, window().key);
         let mut rt = first.app.headless_runtime((1280., 800.), Env::default());

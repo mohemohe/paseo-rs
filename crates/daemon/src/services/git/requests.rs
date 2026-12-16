@@ -1,17 +1,22 @@
 //! `checkout_*` request handlers (upstream v0.20.3
 //! `session/checkout/checkout-session.ts`).
 
+use std::sync::Arc;
+
 use paseo_core::registry::{RegistryPaths, WorkspaceKind, WorkspaceRegistry};
 use paseo_core::workspace_provisioning::expand_tilde;
 use paseo_protocol::{
-    CheckoutCommitRequestPayload, CheckoutDiffGetRequestPayload, CheckoutDiffGetResponsePayload,
-    CheckoutError, CheckoutMergeFromBaseRequestPayload, CheckoutMergeRequestPayload,
+    CheckoutCommitRequestPayload, CheckoutDiffCompare, CheckoutDiffGetRequestPayload,
+    CheckoutDiffGetResponsePayload, CheckoutDiffSubscriptionPayload, CheckoutError,
+    CheckoutMergeFromBaseRequestPayload, CheckoutMergeRequestPayload,
     CheckoutMutationResponsePayload, CheckoutSwitchBranchRequestPayload,
-    CheckoutSwitchBranchResponsePayload, RequiredNullable, SessionOutboundMessage,
+    CheckoutSwitchBranchResponsePayload, ParsedDiffFile, RequiredNullable, SessionOutboundMessage,
     StashListRequestPayload, StashListResponsePayload, StashPopRequestPayload,
-    StashSaveRequestPayload,
+    StashSaveRequestPayload, SubscribeCheckoutDiffRequestPayload,
+    SubscribeCheckoutDiffResponsePayload,
 };
 
+use super::watch::CheckoutWatch;
 use super::{ForgePollClaim, GIT_SNAPSHOT_TTL, GitRuntimeService, branch, diff, mutation};
 use crate::router::SessionContext;
 use crate::services::workspace::WorkspaceUpdatePublisher;
@@ -25,6 +30,13 @@ pub(crate) enum CheckoutMutation {
     MergeFromBase(Box<CheckoutMergeFromBaseRequestPayload>),
     Pull { cwd: String, request_id: String },
     Push { cwd: String, request_id: String },
+}
+
+#[derive(PartialEq)]
+struct DiffSnapshot {
+    files: Vec<ParsedDiffFile>,
+    error: RequiredNullable<CheckoutError>,
+    diff_too_large: Option<bool>,
 }
 
 impl GitRuntimeService {
@@ -199,23 +211,16 @@ impl GitRuntimeService {
         ctx: &SessionContext,
         payload: CheckoutDiffGetRequestPayload,
     ) {
-        let cwd = payload.cwd.clone();
-        let request_id = payload.request_id.clone();
-        let resolved = expand_tilde(&cwd);
-        let snapshot = self.refresh_git(&resolved, None).await;
-        let outcome = blocking(move || {
-            let facts = snapshot
-                .git
-                .as_ref()
-                .ok_or_else(|| mutation::not_git_repo(&resolved))?;
-            diff::get(&resolved, &payload, facts.base_ref_exact.as_deref())
-                .map_err(mutation::unknown)
-        })
-        .await;
-        let (files, diff_too_large, error) = match outcome {
-            Ok((files, flag)) => (files, flag, RequiredNullable::null()),
-            Err(error) => (Vec::new(), None, RequiredNullable::from(Some(error))),
-        };
+        let CheckoutDiffGetRequestPayload {
+            cwd,
+            compare,
+            request_id,
+        } = payload;
+        let DiffSnapshot {
+            files,
+            error,
+            diff_too_large,
+        } = self.diff_snapshot(expand_tilde(&cwd), compare).await;
         ctx.send_session(SessionOutboundMessage::CheckoutDiffGetResponse {
             payload: Box::new(CheckoutDiffGetResponsePayload {
                 cwd,
@@ -226,6 +231,130 @@ impl GitRuntimeService {
             }),
         })
         .await;
+    }
+
+    async fn diff_snapshot(&self, resolved: String, compare: CheckoutDiffCompare) -> DiffSnapshot {
+        let snapshot = self.refresh_git(&resolved, None).await;
+        let outcome = blocking(move || {
+            let facts = snapshot
+                .git
+                .as_ref()
+                .ok_or_else(|| mutation::not_git_repo(&resolved))?;
+            diff::get(&resolved, &compare, facts.base_ref_exact.as_deref())
+                .map_err(mutation::unknown)
+        })
+        .await;
+        let (files, diff_too_large, error) = match outcome {
+            Ok((files, flag)) => (files, flag, RequiredNullable::null()),
+            Err(error) => (Vec::new(), None, RequiredNullable::from(Some(error))),
+        };
+        DiffSnapshot {
+            files,
+            error,
+            diff_too_large,
+        }
+    }
+
+    pub(crate) async fn subscribe_diff(
+        &self,
+        ctx: &SessionContext,
+        request: SubscribeCheckoutDiffRequestPayload,
+    ) {
+        let ids =
+            match ctx.begin_subscription(&request.request_id, request.subscription_id.as_deref()) {
+                Ok(ids) => ids,
+                Err(message) => {
+                    ctx.send_handler_error(
+                        request.request_id,
+                        "subscribe_checkout_diff_request",
+                        message,
+                    )
+                    .await;
+                    return;
+                }
+            };
+        let subscription_id = ids.response_id.clone();
+        let cwd = expand_tilde(&request.cwd);
+        let compare = request.compare;
+        // Observe before reading so changes during bootstrap remain pending.
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let watch = CheckoutWatch::start(self, &cwd, wake.clone()).await;
+        let mut previous = self.diff_snapshot(cwd.clone(), compare.clone()).await;
+        let response = SubscribeCheckoutDiffResponsePayload {
+            subscription_id: subscription_id.clone(),
+            cwd: cwd.clone(),
+            request_id: request.request_id,
+            files: previous.files.clone(),
+            error: previous.error.clone(),
+            diff_too_large: previous.diff_too_large,
+        };
+        let outbound = ctx.subscription_outbound(&ids.id);
+        let mut disconnect = ctx.disconnect_watch();
+        let git = self.clone();
+        let family = format!("diff:{subscription_id}");
+        let (start, ready) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            if ready.await.is_err() {
+                return;
+            }
+            loop {
+                tokio::select! {
+                    _ = disconnect.wait_for(|closed| *closed) => return,
+                    _ = async {
+                        match &watch {
+                            Some(watch) => watch.wait_for_change(&wake).await,
+                            None => tokio::time::sleep(git.poll_interval()).await,
+                        }
+                    } => {}
+                }
+                let next = git.diff_snapshot(cwd.clone(), compare.clone()).await;
+                if next == previous {
+                    continue;
+                }
+                previous = next;
+                let payload = CheckoutDiffSubscriptionPayload {
+                    subscription_id: subscription_id.clone(),
+                    cwd: cwd.clone(),
+                    files: previous.files.clone(),
+                    error: previous.error.clone(),
+                    diff_too_large: previous.diff_too_large,
+                };
+                if !outbound
+                    .send_session(SessionOutboundMessage::CheckoutDiffUpdate {
+                        payload: Box::new(payload),
+                    })
+                    .await
+                {
+                    return;
+                }
+            }
+        });
+        for release in ctx.register_subscription(
+            &family,
+            ids,
+            Box::new(move || {
+                Box::pin(async move {
+                    task.abort();
+                    let _ = task.await;
+                })
+            }),
+        ) {
+            release().await;
+        }
+        if ctx
+            .send_session(SessionOutboundMessage::SubscribeCheckoutDiffResponse {
+                payload: Box::new(response),
+            })
+            .await
+        {
+            let _ = start.send(());
+        }
+    }
+
+    pub(crate) async fn unsubscribe_diff(&self, ctx: &SessionContext, subscription_id: &str) {
+        if let Some(release) = ctx.take_subscription_release(subscription_id) {
+            release().await;
+        }
     }
 
     pub(crate) async fn handle_mutation(&self, ctx: &SessionContext, mutation: CheckoutMutation) {

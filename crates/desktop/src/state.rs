@@ -357,6 +357,7 @@ impl ThemePreference {
 /// A tab of the selected workspace other than one of its agents.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkspaceTab {
+    WorkingDiff,
     File { path: String },
     /// The workspace's setup commands and their live output.
     Setup,
@@ -385,6 +386,7 @@ impl WorkspaceTab {
     pub fn key(&self) -> String {
         match self {
             Self::Browser { browser_id } => format!("tab-browser-{browser_id}"),
+            Self::WorkingDiff => "tab-working-diff".into(),
             Self::Setup => "tab-setup".into(),
             Self::File { path } => format!("tab-file-{path}"),
             Self::NewAgent { id } => format!("tab-new-agent-{id}"),
@@ -1420,6 +1422,8 @@ pub struct State {
     explorer_on_workspace_page: bool,
     pub(crate) explorers: BTreeMap<String, crate::explorer::Model>,
     pub(crate) explorer_generation: u64,
+    pub(crate) quit_guard: crate::tab_menu::QuitGuard,
+    pub(crate) quit_confirmation: Option<crate::tab_menu::QuitConfirmation>,
     pub(crate) files: file_tab::Files,
     pub(crate) file_discard: Option<file_tab::Discard>,
     file_events: Option<Receiver<crate::bridge::FileBridgeEvent>>,
@@ -1815,6 +1819,8 @@ impl Default for State {
             explorer_on_workspace_page: true,
             explorers: Default::default(),
             explorer_generation: 0,
+            quit_guard: Default::default(),
+            quit_confirmation: None,
             files: Default::default(),
             file_discard: None,
             file_events: None,
@@ -1983,6 +1989,7 @@ impl State {
         self.explorer_open = false;
         self.explorers.clear();
         self.files.clear();
+        self.quit_guard.publish(&self.files);
         self.explorer_agent_tabs.clear();
         self.explorer_panels.clear();
         self.connection = ConnectionStatus::Connecting {
@@ -2171,6 +2178,7 @@ impl State {
     }
 
     pub(crate) fn sync_settings_screen(&mut self) {
+        self.sync_changes();
         let visible = self.page == Page::Settings
             && self.settings_section == SettingsSection::Plugins
             && self.managed_host.is_none()
@@ -2364,6 +2372,7 @@ impl State {
         let workspace = self.page == Page::Workspace;
         if self.explorer_on_workspace_page != workspace {
             self.explorer_on_workspace_page = workspace;
+            self.sync_changes();
             if self.explorer_open {
                 self.notify_plugin_workspace();
             }
@@ -2835,7 +2844,13 @@ impl State {
                         .any(|old| old.id == w.id && old.path == w.path)
             })
         };
-        self.explorers.retain(|id, _| retained(id));
+        self.explorers.retain(|id, model| {
+            if retained(id) {
+                return true;
+            }
+            model.stop_changes(id, self.bridge_commands.as_ref());
+            false
+        });
         self.files.retain(|(id, _), file| {
             if retained(id) {
                 return true;
@@ -2843,6 +2858,7 @@ impl State {
             file.close(self.bridge_commands.as_ref());
             false
         });
+        self.quit_guard.publish(&self.files);
         self.explorer_agent_tabs.retain(|id, _| retained(id));
         self.explorer_panels.retain(|id, _| retained(id));
         self.compose.cancelling.retain(|id| {
@@ -3726,6 +3742,7 @@ impl State {
     pub(crate) fn sync_composer_owner(&mut self) {
         self.remember_workspace_tab();
         if self.live_mode {
+            self.sync_changes();
             self.sync_timeline_selection(false);
         }
         let selected = self.selected_composer_key();
@@ -5078,7 +5095,7 @@ pub(crate) fn close_settings(state: &mut State) {
     state.sync_settings_screen();
 }
 
-fn open_workspace_tab(state: &mut State, tab: WorkspaceTab) {
+pub(crate) fn open_workspace_tab(state: &mut State, tab: WorkspaceTab) {
     state.history_controls.reopening = None;
     state.open_menu = None;
     if state.selected_workspace().is_none() {
@@ -5269,6 +5286,7 @@ pub(crate) fn finish_workspace_tab_close(state: &mut State, tab: &WorkspaceTab) 
         && let Some(file) = state.files.remove(&(state.selected_workspace.clone(), path.clone()))
     {
         file.close(state.bridge_commands.as_ref());
+        state.quit_guard.publish(&state.files);
     }
     if state.active_tab == ActiveTab::Other(tab.clone()) {
         state.active_tab = match tabs[..index].last() {

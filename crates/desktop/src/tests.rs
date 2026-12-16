@@ -1039,6 +1039,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "split-panes",
             "explorer-files",
             "explorer-changes",
+            "working-diff",
             "explorer-search",
             "file-tab",
             "explorer-rename",
@@ -1077,6 +1078,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "history",
             "schedules-empty",
             "schedules-list",
+            "schedules-mixed",
             "schedules-form",
             "schedules-ended",
             "schedules-details",
@@ -1085,6 +1087,8 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "command-center-plugins",
             "import-session",
             "composer-attachments",
+            "composer-workspace-file",
+            "quit-unsaved",
             "composer-forge-picker",
             "composer-autocomplete",
             "composer-tracks",
@@ -1218,15 +1222,20 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
         );
         let setup_tab = matches!(name, "setup-completed" | "setup-failed");
         assert_eq!(rt.find("workspace-setup-panel").is_some(), setup_tab);
+        let file_tab = matches!(name, "file-tab" | "quit-unsaved");
         assert_eq!(
             rt.find("timeline-scroll").is_some(),
-            !plugin_tab && !setup_tab && !matches!(name, "file-tab" | "browser"),
+            !plugin_tab && !setup_tab && !file_tab && !matches!(name, "working-diff" | "browser"),
             "{name} renders the timeline only on agent tabs"
         );
-        assert_eq!(rt.find("file-panel").is_some(), name == "file-tab");
+        assert_eq!(rt.find("file-panel").is_some(), file_tab);
+        assert_eq!(
+            rt.find("working-diff-header-src/lib.rs").is_some(),
+            name == "working-diff"
+        );
         assert_eq!(
             rt.find("explorer").is_some(),
-            name.starts_with("explorer-") || name == "file-tab"
+            name.starts_with("explorer-") || matches!(name, "file-tab" | "working-diff")
         );
         assert_eq!(rt.find("explorer-draft").is_some(), name == "explorer-rename");
         match name {

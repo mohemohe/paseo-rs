@@ -342,8 +342,18 @@ pub enum UploadStatus {
     Failed(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceFileSelection {
+    WholeFile,
+    LineRange { start: u64, end: u64 },
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum AttachmentKind {
+    WorkspaceFile {
+        path: String,
+        selection: WorkspaceFileSelection,
+    },
     /// Already in wire form, from a picker or a restored queue item.
     Restored {
         value: Box<AgentAttachment>,
@@ -369,6 +379,21 @@ pub struct ComposerAttachment {
 }
 
 impl ComposerAttachment {
+    fn workspace_file(id: u64, path: &str, selection: WorkspaceFileSelection) -> Self {
+        let path = path.trim();
+        let path = path.strip_prefix("./").unwrap_or(path);
+        Self {
+            id,
+            name: path.rsplit('/').next().unwrap_or(path).into(),
+            size: 0,
+            mime_type: "text/plain".into(),
+            kind: AttachmentKind::WorkspaceFile {
+                path: path.into(),
+                selection,
+            },
+        }
+    }
+
     pub(crate) fn restored_image_path(&self) -> Option<&str> {
         let AttachmentKind::Restored { value, .. } = &self.kind else {
             return None;
@@ -1009,7 +1034,7 @@ pub(crate) fn prompt_display<'a>(
                     AgentAttachment::UploadedFile { role: None, .. }
                 )
             }
-            AttachmentKind::Image(_) => false,
+            AttachmentKind::Image(_) | AttachmentKind::WorkspaceFile { .. } => false,
         })
     {
         let names = attachments
@@ -2959,6 +2984,24 @@ fn add_paths_to(state: &mut State, key: ComposerDraftKey, paths: &[PathBuf], ima
     }
 }
 
+pub(crate) fn attach_workspace_file(
+    state: &mut State,
+    key: &ComposerDraftKey,
+    path: &str,
+    selection: WorkspaceFileSelection,
+) {
+    let attachment =
+        ComposerAttachment::workspace_file(state.compose.next_attachment_id(), path, selection);
+    if !state
+        .compose
+        .attachments
+        .get(key)
+        .is_some_and(|items| items.iter().any(|item| item.kind == attachment.kind))
+    {
+        push_attachment(state, key, attachment);
+    }
+}
+
 fn push_attachment(state: &mut State, key: &ComposerDraftKey, attachment: ComposerAttachment) {
     state
         .compose
@@ -3383,6 +3426,13 @@ fn outgoing_attachments(
     let mut ready = Vec::new();
     for attachment in attachments {
         match &attachment.kind {
+            AttachmentKind::WorkspaceFile { path, selection } => {
+                ready.push(resources::workspace_file_wire(
+                    &attachment.name,
+                    path,
+                    *selection,
+                ));
+            }
             AttachmentKind::Image(image) => images.push(image.clone()),
             AttachmentKind::File {
                 status: UploadStatus::Uploaded(file),

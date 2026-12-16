@@ -10,6 +10,7 @@ use paseo_protocol::{AgentMetric, AgentMetricTone};
 use serde_json::{Value, json};
 
 use crate::composer::{self, AttachmentKind, ComposerAttachment, UploadStatus, UploadedFile};
+use crate::schedules::{ScheduleKey, ScheduleList};
 use crate::state::{
     AgentStatus, ComposerDraftKey, ConnectionStatus, MOCK_COUNTER_PANEL_ID, MOCK_COUNTER_PLUGIN_ID,
     MockOutgoingAction, PluginCounterState, PluginEvent, PluginInstallation, PluginLogEntry,
@@ -717,7 +718,9 @@ fn schedules_empty(state: &mut State) {
     default_scene(state);
     state.page = crate::state::Page::Schedules;
     state.schedules.scene_now_ms = crate::sidebar_model::iso_millis("2026-12-15T12:00:00Z");
-    state.schedules.list = crate::schedules::ScheduleList::Loaded(vec![]);
+    let host = state.schedules.hosts.entry(String::new()).or_default();
+    host.name = "MacBook Pro".into();
+    host.list = ScheduleList::Loaded(vec![]);
 }
 
 pub(crate) fn schedules_list(state: &mut State) {
@@ -740,14 +743,45 @@ pub(crate) fn schedules_list(state: &mut State) {
             "expiresAt":(id=="pulse").then_some("2026-12-15T11:59:00Z"),"maxRuns":null
         })).expect("schedule scene")
     }).collect();
-    state.schedules.list = crate::schedules::ScheduleList::Loaded(rows);
+    let host = state.schedules.hosts.get_mut("").unwrap();
+    host.list = ScheduleList::Loaded(rows);
+    host.agents = Some(BTreeMap::from([(
+        "agent-claude".into(),
+        ("Bookmarks author.acct filter".into(), "claude".into()),
+    )]));
+}
+
+fn schedules_mixed(state: &mut State) {
+    schedules_list(state);
+    // Both ids also exist on the primary host, with different targets and providers.
+    let mut heartbeat = state
+        .schedules
+        .get(&ScheduleKey {
+            server_id: String::new(),
+            id: "review".into(),
+        })
+        .unwrap()
+        .clone();
+    heartbeat.name.0 = Some("Monitor release builds".into());
+    heartbeat.prompt = "Check the latest release build and report failures.".into();
+    heartbeat.created_at = "2026-12-12T12:00:00Z".into();
+    heartbeat.target = paseo_protocol::ScheduleTarget::Agent {
+        agent_id: "agent-claude".into(),
+    };
+    let host = state.schedules.hosts.entry("build".into()).or_default();
+    host.name = "Build server".into();
+    host.list = ScheduleList::Loaded(vec![heartbeat]);
+    host.agents = Some(BTreeMap::from([(
+        "agent-claude".into(),
+        ("Release pipeline".into(), "codex".into()),
+    )]));
 }
 
 fn schedules_ended(state: &mut State) {
     schedules_list(state);
     state.schedules.segment = crate::schedules::Segment::Ended;
-    state.schedules.agents = Some(Default::default());
-    if let crate::schedules::ScheduleList::Loaded(rows) = &mut state.schedules.list {
+    let host = state.schedules.hosts.get_mut("").unwrap();
+    if let ScheduleList::Loaded(rows) = &mut host.list {
         let mut missing = rows.iter().find(|row| row.id == "pulse").unwrap().clone();
         missing.id = "missing".into();
         missing.name.0 = Some("Deployment heartbeat".into());
@@ -761,7 +795,11 @@ fn schedules_ended(state: &mut State) {
 
 fn schedules_details(state: &mut State) {
     schedules_list(state);
-    let mut record = json!(state.schedules.get("review").unwrap());
+    let key = ScheduleKey {
+        server_id: String::new(),
+        id: "review".into(),
+    };
+    let mut record = json!(state.schedules.get(&key).unwrap());
     record["runs"] = json!([{
         "id": "review-1", "status": "succeeded", "agentId": "a3f79cd123",
         "scheduledFor": "2026-12-15T11:00:00Z", "startedAt": "2026-12-15T11:00:00Z",
@@ -769,6 +807,7 @@ fn schedules_details(state: &mut State) {
         "error": null
     }]);
     state.schedules.details = Some(crate::schedules::Details {
+        key,
         tab: crate::schedules::DetailsTab::Inspect,
         expanded_run: None,
         record: Some(Ok(serde_json::from_value(record).unwrap())),
@@ -1422,6 +1461,92 @@ pub(crate) fn explorer_files(s: &mut State) {
     m.selected = Some("src/main.rs".into());
 }
 
+pub(crate) fn working_diff_scene(s: &mut State) {
+    use paseo_protocol::checkout::{
+        DiffFileStatus, DiffHunk, DiffLine,
+        DiffLineType::{self, Add, Context, Header, Remove},
+        ParsedDiffFile,
+    };
+
+    let hunk = |old_start, new_start, body: &[(DiffLineType, &str)]| {
+        let old_count = body.iter().filter(|(kind, _)| *kind != Add).count() as f64;
+        let new_count = body.iter().filter(|(kind, _)| *kind != Remove).count() as f64;
+        let mut lines = vec![DiffLine {
+            r#type: Header,
+            content: format!("@@ -{old_start},{old_count} +{new_start},{new_count} @@"),
+            tokens: None,
+        }];
+        lines.extend(body.iter().map(|&(kind, content)| DiffLine {
+            r#type: kind,
+            content: content.into(),
+            tokens: None,
+        }));
+        DiffHunk {
+            old_start,
+            old_count,
+            new_start,
+            new_count,
+            lines,
+        }
+    };
+    let binary = ParsedDiffFile {
+        path: "assets/icon.png".into(),
+        old_path: None,
+        is_new: false,
+        is_deleted: false,
+        additions: 0.,
+        deletions: 0.,
+        hunks: vec![],
+        status: Some(DiffFileStatus::Binary),
+    };
+    explorer_files(s);
+    s.select_explorer_tab(crate::explorer::ExplorerTab::Changes);
+    s.explorer_model_mut().changes = Some(Ok(vec![
+        ParsedDiffFile {
+            path: "src/lib.rs".into(),
+            is_new: true,
+            additions: 1.,
+            hunks: vec![hunk(0., 1., &[(Add, "pub const PORT: u16 = 8080;")])],
+            status: None,
+            ..binary.clone()
+        },
+        ParsedDiffFile {
+            path: "src/main.rs".into(),
+            additions: 2.,
+            deletions: 2.,
+            hunks: vec![
+                hunk(
+                    1.,
+                    1.,
+                    &[(Remove, "const PORT: u16 = 3000;"), (Add, "use paseo::PORT;")],
+                ),
+                hunk(
+                    24.,
+                    24.,
+                    &[
+                        (Context, "fn main() {"),
+                        (Remove, "    serve(3000);"),
+                        (Add, "    serve(PORT);"),
+                        (Context, "}"),
+                    ],
+                ),
+            ],
+            status: None,
+            ..binary.clone()
+        },
+        ParsedDiffFile {
+            path: "config/dev.env".into(),
+            is_deleted: true,
+            deletions: 1.,
+            hunks: vec![hunk(1., 0., &[(Remove, "PORT=3000")])],
+            status: None,
+            ..binary.clone()
+        },
+        binary,
+    ]));
+    s.open_working_diff("src/lib.rs");
+}
+
 pub(crate) static SCENES: SceneTable = &[
     ("default", default_scene),
     ("split-panes", split_panes_scene),
@@ -1464,6 +1589,7 @@ pub(crate) static SCENES: SceneTable = &[
             },
         ]));
     }),
+    ("working-diff", working_diff_scene),
     ("explorer-search", |s| {
         explorer_files(s);
         let m = s.explorer_model_mut();
@@ -1542,6 +1668,7 @@ pub(crate) static SCENES: SceneTable = &[
     ("history", history_scene),
     ("schedules-empty", schedules_empty),
     ("schedules-list", schedules_list),
+    ("schedules-mixed", schedules_mixed),
     ("schedules-form", schedules_form),
     ("schedules-ended", schedules_ended),
     ("schedules-details", schedules_details),
@@ -1550,6 +1677,15 @@ pub(crate) static SCENES: SceneTable = &[
     ("command-center-plugins", command_center_plugins),
     ("import-session", crate::import_session_view::scene),
     ("composer-attachments", composer_attachments_scene),
+    ("composer-workspace-file", |state| {
+        default_scene(state);
+        state.explorer_add_to_chat("src/main.rs");
+    }),
+    ("quit-unsaved", |state| {
+        default_scene(state);
+        crate::state::file_tab::open_dirty_file(state, "src/main.rs");
+        crate::tab_menu::request_quit(state);
+    }),
     ("composer-forge-picker", composer_forge_picker_scene),
     ("composer-autocomplete", composer_autocomplete_scene),
     ("composer-tracks", composer_tracks_scene),
