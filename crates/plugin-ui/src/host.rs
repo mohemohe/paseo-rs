@@ -203,6 +203,7 @@ pub(crate) struct PluginClientHostState {
     pub runtime_generation: u64,
     pub cleanup: Option<JsFunction>,
     pub cleanup_invoked: bool,
+    pub warned_invalid_provider_icon: bool,
     pub registrations: BTreeMap<u64, Registration>,
     pub timeline_renderers: BTreeMap<String, TimelineRenderer>,
     pub workspace_panels: BTreeMap<String, ComponentRegistration<WorkspacePanelContribution>>,
@@ -236,6 +237,7 @@ impl PluginClientHostState {
             runtime_generation: NEXT_RUNTIME_GENERATION.fetch_add(1, Ordering::Relaxed),
             cleanup: None,
             cleanup_invoked: false,
+            warned_invalid_provider_icon: false,
             registrations: BTreeMap::new(),
             timeline_renderers: BTreeMap::new(),
             workspace_panels: BTreeMap::new(),
@@ -1582,6 +1584,7 @@ const CLIENT_UI_COMPONENTS: &[&str] = &[
     "SettingsSection",
     "SettingsAction",
     "SettingsSwitch",
+    "ProviderIcon",
 ];
 
 fn init_client_ui_module(module: &SyntheticModule, _context: &mut Context) -> JsResult<()> {

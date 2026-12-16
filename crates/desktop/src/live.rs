@@ -706,17 +706,32 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.visible_error = Some(VisibleError { title, message });
             }
             BridgeEvent::ProvidersUpdated { server_id, payload } => {
+                // A hash-only notification leaves the previous snapshot in place.
+                if let Some(compact) = &payload.compact_snapshot {
+                    state.plugin_icons.replace_snapshot(
+                        &server_id,
+                        crate::plugin_icons::snapshot_icons(&compact.entries),
+                    );
+                } else if !payload.entries.is_empty() {
+                    state.plugin_icons.replace_snapshot(
+                        &server_id,
+                        crate::plugin_icons::snapshot_icons(&payload.entries),
+                    );
+                }
                 composer::catalog_update(state, &server_id, *payload)
             }
             BridgeEvent::ProvidersNotModified { generation, hash } => {
                 composer::catalog_not_modified(state, generation, hash)
             }
             BridgeEvent::ProvidersLoaded {
+                server_id,
+                icons,
                 generation,
                 hash,
                 catalogs,
                 claude_disabled,
             } => {
+                state.plugin_icons.replace_snapshot(&server_id, icons);
                 composer::catalog_loaded(state, generation, hash, catalogs, claude_disabled);
             }
             BridgeEvent::ProvidersFailed {

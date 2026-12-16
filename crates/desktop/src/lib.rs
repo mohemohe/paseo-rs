@@ -71,7 +71,7 @@ pub use state::State;
 /// sidebar first refusal before the focused composer can interrupt a running agent.
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     state.plugin_icons.begin_frame(cx.env().scale);
-    view::view(state, cx).on_key_preview(|state: &mut State, event, tx| {
+    plugin_icons::with_frame(state, || view::view(state, cx)).on_key_preview(|state: &mut State, event, tx| {
         state.attention.activity();
         if state.support.dialog.is_some() {
             return support_key(state, event, tx);

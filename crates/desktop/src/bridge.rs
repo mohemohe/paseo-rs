@@ -2046,6 +2046,8 @@ pub enum BridgeEvent {
     },
     /// Enabled providers in snapshot order, plus any explicit Claude disable.
     ProvidersLoaded {
+        server_id: String,
+        icons: std::collections::HashMap<String, String>,
         generation: u64,
         hash: Option<String>,
         catalogs: Vec<ProviderCatalog>,
@@ -7191,6 +7193,9 @@ async fn control_loop(
     // Local ids exist before the subscribe round trip so a tab can close while
     // opening. Only the ids returned by this socket's daemon go on the wire.
     let mut file_subscriptions = HashMap::<String, String>::new();
+    // The persisted composer catalogue omits SVGs. Hydrate the in-memory
+    // provider icons once per connection before accepting hash-only replies.
+    let mut have_provider_icons = false;
     loop {
         let command = tokio::select! {
             command = commands.recv() => {
@@ -7392,9 +7397,13 @@ async fn control_loop(
                 cwd,
                 generation,
                 if_none_match,
-            } => vec![ControlEvent::Emit(Box::new(
-                bridge_composer::fetch_providers(&mut client, cwd, generation, if_none_match).await,
-            ))],
+            } => {
+                let condition = if have_provider_icons { if_none_match } else { None };
+                let reply =
+                    bridge_composer::fetch_providers(&mut client, cwd, generation, condition).await;
+                have_provider_icons |= matches!(reply, BridgeEvent::ProvidersLoaded { .. });
+                vec![ControlEvent::Emit(Box::new(reply))]
+            }
             ControlCommand::FetchDraftControls(query) => vec![ControlEvent::Emit(Box::new(
                 bridge_composer::fetch_draft_controls(&mut client, query).await,
             ))],

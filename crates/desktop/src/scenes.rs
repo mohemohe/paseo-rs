@@ -507,6 +507,57 @@ pub(crate) fn live_plugin_panel_scene(state: &mut State) {
     open_plugin_panel_tab(state, "local-example", "counter");
 }
 
+fn plugin_provider_icons_scene(state: &mut State) {
+    live_plugin_panel_scene(state);
+    let panel = &mut state.plugin_runtime_snapshots[0].panels[0];
+    panel.title = "Provider icons".into();
+    let tree = panel.tree.as_mut().unwrap();
+    let NeutralNode::Element {
+        style, children, ..
+    } = &mut tree.root
+    else {
+        unreachable!()
+    };
+    style.insert("flexDirection".into(), json!("row"));
+    style.insert("gap".into(), json!(14));
+    let providers = [
+        "antigravity",
+        "claude",
+        "codex",
+        "kiro",
+        "minimax",
+        "copilot",
+        "omp",
+        "opencode",
+        "pi",
+        "cursor",
+        "gemini",
+        "goose",
+        "unknown",
+    ];
+    crate::plugin_icons::prepare_scene_icons(
+        &state.plugin_icons,
+        &state.compose.image_cache,
+        &providers,
+    );
+    *children = providers
+        .into_iter()
+        .map(|provider| NeutralNode::Element {
+            component: HostComponentKind::ProviderIcon,
+            key: Some(provider.into()),
+            props: BTreeMap::from([
+                ("provider".into(), json!(provider)),
+                ("size".into(), json!(32)),
+            ]),
+            style: BTreeMap::new(),
+            accessibility_role: None,
+            accessibility_label: Some(provider.into()),
+            events: BTreeMap::new(),
+            children: Vec::new(),
+        })
+        .collect();
+}
+
 fn schedules_empty(state: &mut State) {
     default_scene(state);
     state.page = crate::state::Page::Schedules;
@@ -1278,6 +1329,7 @@ pub(crate) static SCENES: SceneTable = &[
     ("pending-permission", pending_permission_scene),
     ("plugin-counter", plugin_counter_scene),
     ("live-plugin-panel", live_plugin_panel_scene),
+    ("plugin-provider-icons", plugin_provider_icons_scene),
     ("browser", |state| {
         default_scene(state);
         state.open_browser_tab(Some("https://example.org/docs".to_owned()));

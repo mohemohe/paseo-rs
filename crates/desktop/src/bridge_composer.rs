@@ -810,7 +810,12 @@ pub(crate) async fn fetch_providers(
             _ => failed("provider snapshot hash mismatch".into()),
         };
     }
-    let (claude_disabled, entries) = match snapshot.resolved_entries().and_then(enabled_entries) {
+    let entries = match snapshot.resolved_entries() {
+        Ok(entries) => entries,
+        Err(error) => return failed(error),
+    };
+    let icons = crate::plugin_icons::snapshot_icons(&entries);
+    let (claude_disabled, entries) = match enabled_entries(entries) {
         Ok(result) => result,
         Err(error) => return failed(error),
     };
@@ -831,6 +836,8 @@ pub(crate) async fn fetch_providers(
         catalogs.push(provider_catalog(entry, mode_error));
     }
     BridgeEvent::ProvidersLoaded {
+        server_id: client.server_info().server_id.as_str().to_owned(),
+        icons,
         generation,
         hash: snapshot.snapshot_hash,
         catalogs,

@@ -1350,7 +1350,7 @@ pub struct State {
     pub(crate) forge_search: bool,
     pub(crate) queue_supported: bool,
     pub(crate) queues: BTreeMap<String, composer::queue::Queue>,
-    pub(crate) plugin_icons: crate::plugin_icons::GlyphCache,
+    pub(crate) plugin_icons: Rc<crate::plugin_icons::GlyphCache>,
     pub(crate) tracks: crate::tracks::Tracks,
     /// Agent ID to workspace, pane and pre-close tab index, independent of menu lifetime.
     pub(crate) pending_archives: BTreeMap<String, (String, u64, usize)>,

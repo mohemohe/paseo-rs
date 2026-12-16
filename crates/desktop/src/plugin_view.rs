@@ -308,6 +308,7 @@ pub(crate) fn render_panel_tree(
             plugin_id,
             palette,
             path: path.to_owned(),
+            ink: palette.theme.foreground,
             parent_size: [None; 2],
         },
         0,
@@ -319,6 +320,7 @@ struct NeutralContext<'a> {
     plugin_id: &'a str,
     palette: &'a PluginPalette,
     path: String,
+    ink: Color,
     parent_size: [Option<f32>; 2],
 }
 
@@ -412,10 +414,23 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
         plugin_id,
         palette,
         path: format!("{path}-{index}"),
+        ink: style_color(style, "color").unwrap_or(context.ink),
         parent_size: dimensions.map(|d| d.points),
     };
 
     let mut element = match component {
+        HostComponentKind::ProviderIcon => {
+            let Some(provider) = style_string(props, "provider") else {
+                return el().size(0., 0.);
+            };
+            crate::plugin_icons::provider_glyph(
+                provider,
+                style_string(props, "hostId"),
+                style_number(props, "size").unwrap_or(24.),
+                style_color(props, "color").unwrap_or(context.ink),
+            )
+            .key(path.clone())
+        }
         HostComponentKind::Text => {
             let mut content = String::new();
             let mut spans = Vec::new();
@@ -614,6 +629,7 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
         element = element.role(role);
     } else {
         element = match component {
+            HostComponentKind::ProviderIcon => element.role("img"),
             HostComponentKind::Pressable => element.role("button"),
             HostComponentKind::ExternalLink => element.role("link"),
             HostComponentKind::View

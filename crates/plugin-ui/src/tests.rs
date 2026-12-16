@@ -4000,3 +4000,59 @@ fn timeline_renderer_registration_errors() {
     )
     .unwrap();
 }
+
+#[test]
+fn provider_icon_exports_defaults_and_explicit_props_and_warns_once() {
+    let runtime = start_synthetic(
+        r##"import { createElement as h } from "react";
+        import { ProviderIcon } from "@getpaseo/plugin/client/ui";
+        export default function contribute(client) {
+            client.addWorkspacePanel({
+                id: "icons", title: "Icons", locations: ["workspace"],
+                Component() {
+                    return h("View", null,
+                        h(ProviderIcon, {provider: "codex"}),
+                        h(ProviderIcon, {provider: "MixedCase", hostId: "other", size: 18, color: "#123456"}),
+                        h(ProviderIcon), h(ProviderIcon, {provider: 3}));
+                },
+            });
+            return function cleanup() {};
+        }"##,
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let mut panel = input();
+        panel.host_id = "installation".into();
+        let tree = runtime.render_workspace_panel("icons", panel).unwrap();
+        let icons: Vec<_> = nodes(&tree)
+            .into_iter()
+            .filter_map(|node| match node {
+                NeutralNode::Element {
+                    component: HostComponentKind::ProviderIcon,
+                    props,
+                    ..
+                } => Some(json!(props)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            icons,
+            [
+                json!({"provider": "codex", "hostId": "installation", "size": 24}),
+                json!({"provider": "MixedCase", "hostId": "other", "size": 18, "color": "#123456"}),
+            ]
+        );
+    }
+    assert_eq!(
+        runtime
+            .drain_events()
+            .iter()
+            .filter(|event| matches!(
+                event, PluginUiEvent::Console { stream: crate::ConsoleStream::Stderr, message }
+                if message.contains("ProviderIcon")
+            ))
+            .count(),
+        1
+    );
+    runtime.shutdown().unwrap();
+}

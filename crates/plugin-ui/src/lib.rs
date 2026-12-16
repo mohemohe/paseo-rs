@@ -32,6 +32,11 @@ pub use types::{
     TimelineRendererRegistration, WorkspacePanelContribution,
 };
 
+/// Apply the same SVG checks used for plugin contributions to a provider snapshot.
+pub fn validate_icon_svg(svg: &str) -> bool {
+    host::validate_inline_svg(svg).is_ok()
+}
+
 #[cfg(test)]
 #[path = "../../../tests/support/paths.rs"]
 mod test_paths;

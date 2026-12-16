@@ -165,6 +165,7 @@ pub enum HostComponentKind {
     SettingsSection,
     SettingsAction,
     SettingsSwitch,
+    ProviderIcon,
 }
 
 /// One owned UI tree node. Event callbacks are represented only by opaque IDs;
