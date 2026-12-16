@@ -103,7 +103,7 @@ esac
         let daemon = start_daemon_with_integrations(config, integrations)
             .await
             .unwrap();
-        let client = setup_client(&daemon, false).await;
+        let client = setup_client(&daemon, false, true).await;
         Self {
             root,
             repo,
@@ -178,13 +178,13 @@ esac
     }
 }
 
-async fn setup_client(daemon: &DaemonHandle, observe: bool) -> Client {
+async fn setup_client(daemon: &DaemonHandle, observe: bool, blocked: bool) -> Client {
     Client::connect_with_capabilities(
         daemon,
         None,
         Some(json!({
             "owned_subscriptions": true,
-            "workspace_setup_blocked": true,
+            "workspace_setup_blocked": blocked,
             "workspace_setup_observation": observe,
         })),
     )
@@ -291,7 +291,7 @@ async fn approval_without_setup_commands_clears_the_subscribed_descriptor() {
     fs::write(root.join("paseo.json"), "{}").unwrap();
 
     // Connect after creation so only updates from approval can satisfy the assertion.
-    let mut observer = setup_client(&f.daemon, false).await;
+    let mut observer = setup_client(&f.daemon, false, true).await;
     let list = observer
         .request(
             json!({"type":"fetch_workspaces_request","subscribe":{}}),
@@ -347,7 +347,7 @@ async fn fork_checkout_blocks_automation_until_approved_after_restart() {
 
     let home = f.root.path().join("home");
     let daemon = crate::workspace_rpc::start(&home).await;
-    let mut client = setup_client(&daemon, true).await;
+    let mut client = setup_client(&daemon, true, true).await;
     let blocked = setup_status(&mut client, id).await;
     assert_eq!(blocked["status"], "blocked", "{blocked}");
     assert_eq!(blocked["blockedSource"], metadata(path)["untrustedSource"]);
@@ -619,4 +619,130 @@ async fn suffixed_checkout_tracks_and_pushes_to_serving_remote() {
         git(&path, &["remote", "get-url", "--push", "upstream"])
     );
     f.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn blocked_projection_is_per_connection_and_excludes_subscribe() {
+    let mut f = Fixture::new(true).await;
+    let mut legacy = setup_client(&f.daemon, false, false).await;
+    for client in [&mut legacy, &mut f.client] {
+        client.request(json!({"type":"session.events.set_subscription.request","events":["workspace_setup_progress"]}), "session.events.set_subscription.response").await;
+    }
+    let reply = f.create(json!({"checkoutSource":source()})).await;
+    let id = &reply["workspace"]["id"];
+    let mut expected = f.client.event("workspace_setup_progress").await;
+    assert_eq!(expected["workspaceId"], *id);
+    assert_eq!(expected["status"], "blocked");
+    expected["status"] = json!("failed");
+    expected["error"] = json!(
+        "Workspace setup is blocked pending approval of code from a fork pull request. Update Paseo to review and run setup."
+    );
+    let event = legacy.event("workspace_setup_progress").await;
+    expected["subscriptionId"] = event["subscriptionId"].clone();
+    assert_eq!(event, expected);
+    let blocked = setup_status(&mut f.client, id).await;
+    assert_eq!(blocked["status"], "blocked");
+    let mut failed = blocked.clone();
+    failed["status"] = json!("failed");
+    failed["error"] = event["error"].clone();
+    assert_eq!(setup_status(&mut legacy, id).await, failed);
+    let mut observer = setup_client(&f.daemon, true, false).await;
+    let sub = observer
+        .request(
+            json!({"type":"workspace.setup.subscribe.request","workspaceId":id}),
+            "workspace.setup.subscribe.response",
+        )
+        .await;
+    assert_eq!(sub["snapshot"], blocked);
+    assert_eq!(setup_status(&mut observer, id).await, failed);
+    f.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn approval_shares_one_run_with_active_blocked_siblings() {
+    let mut f = Fixture::new(true).await;
+    let reply = f.create(json!({"checkoutSource":source()})).await;
+    f.check_fork(&reply, "dev/feature").await;
+    let id = &reply["workspace"]["id"];
+    let path = Path::new(reply["workspace"]["workspaceDirectory"].as_str().unwrap());
+    fs::write(
+        path.join("paseo.json"),
+        r#"{"worktree":{"setup":"echo ran >> setup-marker; echo output"}}"#,
+    )
+    .unwrap();
+    drop(f.client);
+    f.daemon.shutdown().await.unwrap();
+
+    // Seed multiple registry records pointing at the same durable fork checkout.
+    let home = f.root.path().join("home");
+    let file = home.join("projects/workspaces.json");
+    let mut records: Vec<Value> = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let mut sibling = records
+        .iter()
+        .find(|r| r["workspaceId"] == *id)
+        .unwrap()
+        .clone();
+    sibling["workspaceId"] = json!("sibling");
+    records.push(sibling.clone());
+    sibling["workspaceId"] = json!("archived");
+    sibling["archivedAt"] = sibling["updatedAt"].clone();
+    records.push(sibling);
+    fs::write(file, serde_json::to_vec(&records).unwrap()).unwrap();
+    let daemon = crate::workspace_rpc::start(&home).await;
+    let mut client = setup_client(&daemon, true, true).await;
+    let ids = [id.clone(), json!("sibling")];
+    let mut tags = vec![];
+    for key in &ids {
+        let sub = client
+            .request(
+                json!({"type":"workspace.setup.subscribe.request","workspaceId":key}),
+                "workspace.setup.subscribe.response",
+            )
+            .await;
+        assert_eq!(sub["snapshot"]["status"], "blocked");
+        tags.push(sub["subscriptionId"].clone());
+    }
+    let run = client
+        .request(
+            json!({"type":"workspace.setup.run.request","workspaceId":id}),
+            "workspace.setup.run.response",
+        )
+        .await;
+    assert_eq!(run["started"], true, "{run}");
+    let mut streams = [vec![], vec![]];
+    let mut done = [false; 2];
+    while !done.iter().all(|v| *v) {
+        let mut event = client.event("workspace_setup_progress").await;
+        let i = ids
+            .iter()
+            .position(|key| *key == event["workspaceId"])
+            .unwrap();
+        assert_eq!(event["subscriptionId"], tags[i]);
+        assert!(!done[i]);
+        done[i] = event["status"] != "running";
+        event.as_object_mut().unwrap().remove("subscriptionId");
+        event.as_object_mut().unwrap().remove("workspaceId");
+        streams[i].push(event);
+    }
+    assert_eq!(streams[0], streams[1]);
+    assert!(
+        streams[0]
+            .iter()
+            .any(|e| e["detail"]["commands"][0]["status"] == "running"
+                && e["detail"]["commands"][0]["log"] == "output\n")
+    );
+    let last = streams[0].last().unwrap();
+    assert_eq!(last["status"], "completed");
+    for key in &ids {
+        assert_eq!(setup_status(&mut client, key).await, *last);
+    }
+    assert_eq!(
+        setup_status(&mut client, &json!("archived")).await,
+        Value::Null
+    );
+    assert_eq!(
+        fs::read_to_string(path.join("setup-marker")).unwrap(),
+        "ran\n"
+    );
+    daemon.shutdown().await.unwrap();
 }
