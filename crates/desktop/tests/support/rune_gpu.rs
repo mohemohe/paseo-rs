@@ -1,5 +1,5 @@
 //! GPU-adapter skip shared by the Rune headless tests: the scripted-input replays in
-//! `src/tests.rs` and the PNG snapshots in `tests/headless_snapshots.rs`.
+//! `src/tests.rs` and the PNG snapshots in `tests/it/headless_snapshots.rs`.
 //!
 //! Rune's offscreen renderer needs a wgpu adapter. A host with none (for example a sandbox or CI
 //! container without a GPU) makes `App::try_run` fail, and the tests skip with one clear line, the

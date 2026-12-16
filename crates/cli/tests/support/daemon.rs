@@ -1,11 +1,9 @@
+use crate::offline_daemon;
 use paseo_daemon::{DaemonConfig, DaemonHandle, start_daemon_with_integrations};
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::time::timeout;
 const DAEMON_TIMEOUT: Duration = Duration::from_secs(8);
-
-#[path = "../../../desktop/tests/support/offline_daemon.rs"]
-mod offline_daemon;
 
 pub async fn start_test_daemon(home: &TempDir) -> DaemonHandle {
     timeout(

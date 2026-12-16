@@ -1,16 +1,11 @@
-use super::{ClientWebSocket, send_session_message};
-use serde_json::json;
+use serde_json::{Value, json};
 
 // Owned sessions only receive the activity log accompanying an RPC error
 // when they explicitly select it.
-pub async fn subscribe(client: &mut ClientWebSocket) {
-    send_session_message(
-        client,
-        json!({
-            "type": "session.events.set_subscription.request",
-            "requestId": "activity",
-            "events": ["activity_log"],
-        }),
-    )
-    .await;
+pub fn subscription() -> Value {
+    json!({
+        "type": "session.events.set_subscription.request",
+        "requestId": "activity",
+        "events": ["activity_log"],
+    })
 }

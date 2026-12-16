@@ -1,0 +1,443 @@
+//! Import and resume external Claude sessions through the daemon WebSocket.
+
+use crate::fake_claude;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime},
+};
+
+use crate::workspace_rpc::{Client, start};
+use paseo_agent::claude_project_dir;
+use paseo_core::{
+    database::open_paseo_database,
+    timeline::{TIMELINE_SCHEMA, TimelineScope, create_sqlite_timeline_backend},
+};
+use paseo_daemon::DaemonHandle;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+const SESSION: &str = "bb7fe0ac-e4f1-4134-b346-a55767090012";
+const FIRST: &str = "2024-12-31T23:59:00.000Z";
+const LIST: &str = "fetch_recent_provider_sessions_request";
+
+fn recorded_argv(record_dir: &Path) -> Vec<String> {
+    let text = std::fs::read_to_string(record_dir.join("argv.json")).expect("fake recorded argv");
+    serde_json::from_str(&text).expect("recorded argv is a JSON string array")
+}
+
+fn recorded_user_prompts(record_dir: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(record_dir.join("stdin.jsonl")) else {
+        return Vec::new();
+    };
+    user_prompts_from_stdin(&text)
+}
+
+fn user_prompts_from_stdin(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|frame| frame.get("type").and_then(Value::as_str) == Some("user"))
+        .filter_map(|frame| {
+            frame
+                .pointer("/message/content/0/text")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+/// A flag's value in the SDK's joined `--flag=value` form (or the
+/// two-argument form).
+fn flag_value<'a>(argv: &'a [String], flag: &str) -> Option<&'a str> {
+    let joined = format!("{flag}=");
+    argv.iter().enumerate().find_map(|(index, arg)| {
+        if let Some(value) = arg.strip_prefix(&joined) {
+            Some(value)
+        } else if arg == flag {
+            argv.get(index + 1).map(String::as_str)
+        } else {
+            None
+        }
+    })
+}
+
+struct Fixture {
+    home: TempDir,
+    cwd: PathBuf,
+    record: PathBuf,
+    daemon: DaemonHandle,
+    client: Client,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        Self::with_command(fake_claude::find().expect("fake Claude")).await
+    }
+
+    async fn with_command(command: PathBuf) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("claude");
+        let record = home.path().join("record");
+        let cwd = home.path().canonicalize().unwrap().join("example-project");
+        fs::create_dir(&cwd).unwrap();
+        fs::write(
+            home.path().join("config.json"),
+            json!({"agents":{"providers":{"claude":{
+                "command":[command], "label":"Offline Claude", "env":{"CLAUDE_CONFIG_DIR":root,
+                 "PASEO_FAKE_CLAUDE_SCRIPT":"rewind","PASEO_FAKE_CLAUDE_RECORD_DIR":record}
+            }}}})
+            .to_string(),
+        )
+        .unwrap();
+
+        let dir = claude_project_dir(&root, &cwd);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{SESSION}.jsonl"));
+        let rows = [
+            json!({"type":"user","cwd":cwd,"sessionId":SESSION,"timestamp":FIRST,"uuid":"original",
+                  "message":{"role":"user","content":"Fix the parser"}}),
+            json!({"type":"assistant","timestamp":"2024-12-31T23:59:10.000Z","uuid":"answer",
+                  "message":{"id":"msg-1","role":"assistant","content":[{"type":"text","text":"Done"}]}}),
+            json!({"type":"user","timestamp":"2024-12-31T23:59:20.000Z","uuid":"follow-up",
+                  "message":{"role":"user","content":"Add tests"}}),
+            json!({"type":"custom-title","customTitle":"Maintenance"}),
+        ];
+        fs::write(
+            &path,
+            rows.iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        // Discovery uses the file's mtime, independently of individual message times.
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_735_689_600))
+            .unwrap();
+        let daemon = start(home.path()).await;
+        let (client, info) = Client::connect_with_options(&daemon, None, true).await;
+        for feature in ["importSessionWorkspaceTarget", "importSessionSearch"] {
+            assert_eq!(info["features"][feature], true, "{info}");
+        }
+        Self {
+            home,
+            cwd,
+            record,
+            daemon,
+            client,
+        }
+    }
+
+    async fn list(&mut self, mut options: Value) -> Value {
+        options["type"] = json!(LIST);
+        self.client
+            .request(options, "fetch_recent_provider_sessions_response")
+            .await
+    }
+
+    async fn import(&mut self) -> Value {
+        self.client
+            .request(
+                json!({"type":"import_agent_request","providerId":"claude",
+             "providerHandleId":SESSION,"cwd":self.cwd}),
+                "status",
+            )
+            .await
+    }
+
+    async fn check_history(&mut self, reply: &Value) {
+        assert_eq!(reply["status"], "agent_resumed", "{reply}");
+        assert_eq!(reply["agent"]["id"], reply["agentId"]);
+        assert_eq!(reply["agent"]["persistence"]["sessionId"], SESSION);
+        assert_eq!(reply["timelineSize"], 3);
+        let page = self
+            .client
+            .request(
+                json!({"type":"fetch_agent_timeline_request",
+            "agentId":reply["agentId"],"limit":0}),
+                "fetch_agent_timeline_response",
+            )
+            .await;
+        let rows = page["entries"].as_array().unwrap();
+        assert_eq!(rows.len(), 3, "{page}");
+        assert_eq!(rows[0]["timestamp"], FIRST);
+        assert_eq!(rows[0]["item"]["messageId"], "original");
+        assert_eq!(rows[0]["item"]["text"], "Fix the parser");
+        assert_eq!(rows[1]["item"]["type"], "assistant_message");
+        assert_eq!(rows[1]["item"]["text"], "Done");
+        assert_eq!(rows[2]["item"]["messageId"], "follow-up");
+    }
+}
+
+#[tokio::test]
+async fn discovery_filters_by_directory_query_and_inclusive_activity_time() {
+    let mut f = Fixture::new().await;
+    let other = f.home.path().join("other");
+    fs::create_dir(&other).unwrap();
+    let dir = claude_project_dir(&f.home.path().join("claude"), &other);
+    fs::create_dir_all(&dir).unwrap();
+    for (id, text) in [
+        ("other", "Unrelated"),
+        (
+            "hidden",
+            "Generate metadata for a coding agent based on the user prompt. Ignore",
+        ),
+    ] {
+        fs::write(
+            dir.join(format!("{id}.jsonl")),
+            json!({"type":"user","sessionId":id,"cwd":other,"message":{"content":text}})
+                .to_string(),
+        )
+        .unwrap();
+    }
+    let all = f.list(json!({})).await;
+    assert_eq!(all["entries"].as_array().unwrap().len(), 2, "{all}");
+    assert_eq!(all["entries"][0]["providerHandleId"], "other");
+    assert!(all.get("filteredAlreadyImportedCount").is_none());
+    assert!(all.get("providerErrors").is_none());
+    let entry = &all["entries"][1];
+    assert_eq!(entry["providerId"], "claude");
+    assert_eq!(entry["providerLabel"], "Offline Claude");
+    assert_eq!(entry["providerHandleId"], SESSION);
+    assert_eq!(entry["cwd"], json!(f.cwd));
+    assert_eq!(entry["title"], "Maintenance");
+    assert_eq!(entry["firstPromptPreview"], "Fix the parser");
+    assert_eq!(entry["lastPromptPreview"], "Add tests");
+    for query in ["MAINtenance", "parser", "TESTS", "example-proj"] {
+        let page = f.list(json!({"query":query,"limit":1})).await;
+        assert_eq!(page["entries"], json!([entry]));
+    }
+    let page = f
+        .list(json!({"cwd":f.cwd,"since":"2025-01-01T00:00:00Z"}))
+        .await;
+    assert_eq!(page["entries"], json!([entry]));
+    for filters in [
+        json!({"query":"unmatched"}),
+        json!({"providers":["unknown"]}),
+        json!({"cwd":f.cwd,"since":"2025-01-01T00:00:01Z"}),
+    ] {
+        assert_eq!(f.list(filters).await["entries"], json!([]));
+    }
+    let error = f
+        .client
+        .request(json!({"type":LIST,"since":"not-a-date"}), "rpc_error")
+        .await;
+    assert_eq!(error["code"], "invalid_since");
+    f.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn missing_claude_executable_rejects_fresh_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut f = Fixture::with_command(dir.path().join("missing-claude")).await;
+    let created = f
+        .client
+        .request(
+            json!({"type":"workspace.create.request","source":{"kind":"directory","path":f.cwd}}),
+            "workspace.create.response",
+        )
+        .await;
+    let archived = f
+        .client
+        .request(
+            json!({"type":"archive_workspace_request","workspaceId":created["workspace"]["id"]}),
+            "archive_workspace_response",
+        )
+        .await;
+    assert!(archived["archivedAt"].is_string(), "{archived}");
+    let reply = f.import().await;
+    let page = f
+        .client
+        .request(
+            json!({"type":"fetch_workspaces_request"}),
+            "fetch_workspaces_response",
+        )
+        .await;
+    assert_eq!(page["pageInfo"]["totalCount"], 0, "{page}");
+    assert_eq!(reply["status"], "agent_create_failed", "{reply}");
+    assert!(
+        reply["error"].as_str().unwrap().contains("missing-claude"),
+        "{reply}"
+    );
+    assert_eq!(
+        f.list(json!({})).await["entries"][0]["providerHandleId"],
+        SESSION
+    );
+    f.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn import_seeds_history_hides_active_handle_and_continues_on_next_prompt() {
+    let mut f = Fixture::new().await;
+    let reply = f.import().await;
+    f.check_history(&reply).await;
+    assert_eq!(reply["agent"]["title"], "Maintenance");
+    assert!(recorded_user_prompts(&f.record).is_empty());
+    let list = f.list(json!({})).await;
+    assert_eq!(list["entries"], json!([]));
+    assert_eq!(list["filteredAlreadyImportedCount"], 1);
+    assert_eq!(f.import().await["status"], "agent_create_failed");
+
+    let id = &reply["agentId"];
+    f.client
+        .request(
+            json!({"type":"agent.timeline.set_subscription.request","agentIds":[id]}),
+            "agent.timeline.set_subscription.response",
+        )
+        .await;
+    let ack = f
+        .client
+        .request(
+            json!({"type":"send_agent_message_request","agentId":id,"text":"Continue"}),
+            "send_agent_message_response",
+        )
+        .await;
+    assert_eq!(ack["accepted"], true, "{ack}");
+    loop {
+        let event = f.client.event("agent_stream").await;
+        match event["event"]["type"].as_str() {
+            Some("turn_completed") => break,
+            Some("turn_failed" | "turn_canceled") => panic!("{event}"),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        flag_value(&recorded_argv(&f.record), "--resume"),
+        Some(SESSION)
+    );
+    assert_eq!(recorded_user_prompts(&f.record), ["Continue"]);
+    f.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn archived_session_reimports_into_sibling_without_duplicating_history() {
+    let mut f = Fixture::new().await;
+    let first = f.import().await;
+    let id = &first["agentId"];
+    let archived = f
+        .client
+        .request(
+            json!({"type":"archive_agent_request","agentId":id}),
+            "agent_archived",
+        )
+        .await;
+    assert!(archived["archivedAt"].is_string());
+    assert_eq!(
+        f.list(json!({})).await["entries"][0]["providerHandleId"],
+        SESSION
+    );
+    // The provider history may have moved on. A stored scope remains authoritative.
+    let transcript =
+        claude_project_dir(&f.home.path().join("claude"), &f.cwd).join(format!("{SESSION}.jsonl"));
+    let extra = json!({"type":"user","sessionId":SESSION,"cwd":f.cwd,"uuid":"later",
+        "message":{"role":"user","content":"External turn"}});
+    let contents = fs::read_to_string(&transcript).unwrap();
+    fs::write(transcript, format!("{contents}{extra}\n")).unwrap();
+    let restored = f
+        .client
+        .request(
+            json!({"type":"import_agent_request","provider":"claude",
+            "sessionId":SESSION,"cwd":f.cwd,"labels":{"source":"restored"},"newWorkspace":true}),
+            "status",
+        )
+        .await;
+    f.check_history(&restored).await;
+    assert_eq!(restored["agentId"], *id);
+    assert!(restored["agent"]["archivedAt"].is_null());
+    assert_eq!(restored["agent"]["labels"]["source"], "restored");
+    assert_ne!(
+        restored["agent"]["workspaceId"],
+        first["agent"]["workspaceId"]
+    );
+    f.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn resume_restores_missing_timeline_scope_after_restart() {
+    let mut f = Fixture::new().await;
+    let first = f.import().await;
+    let id = first["agentId"].as_str().unwrap();
+    drop(f.client);
+    f.daemon.shutdown().await.unwrap();
+    {
+        let db = open_paseo_database(f.home.path(), &[TIMELINE_SCHEMA]).unwrap();
+        let store = create_sqlite_timeline_backend(&db);
+        let scope = TimelineScope::root(id.to_owned());
+        store.delete(&scope).unwrap();
+        assert!(store.head(&scope).unwrap().is_none());
+    }
+    f.daemon = start(f.home.path()).await;
+    f.client = Client::connect(&f.daemon, None).await;
+    let resumed = f
+        .client
+        .request(
+            json!({"type":"resume_agent_request",
+         "handle":{"provider":"claude","sessionId":SESSION}}),
+            "status",
+        )
+        .await;
+    assert_eq!(resumed["agentId"], id, "{resumed}");
+    f.check_history(&resumed).await;
+    f.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn invalid_targets_and_duplicate_imports_leave_no_extra_workspaces() {
+    let mut f = Fixture::new().await;
+    let reply = f.import().await;
+    let workspace = &reply["agent"]["workspaceId"];
+    assert!(workspace.is_string(), "{reply}");
+    for options in [
+        json!({"provider":"claude","cwd":f.cwd}),
+        json!({"provider":"claude","sessionId":"another"}),
+        json!({"provider":"claude","sessionId":"another","cwd":f.cwd,"workspaceId":workspace,"newWorkspace":true}),
+        json!({"provider":"claude","sessionId":"another","cwd":f.home.path(),"workspaceId":workspace}),
+        json!({"provider":"claude","sessionId":SESSION,"cwd":f.cwd,"newWorkspace":true}),
+    ] {
+        let mut request = options;
+        request["type"] = json!("import_agent_request");
+        let error = f.client.request(request, "status").await;
+        assert_eq!(error["status"], "agent_create_failed", "{error}");
+    }
+    let page = f
+        .client
+        .request(
+            json!({"type":"fetch_workspaces_request"}),
+            "fetch_workspaces_response",
+        )
+        .await;
+    assert_eq!(page["pageInfo"]["totalCount"], 1, "{page}");
+    f.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_imports_into_existing_workspace_claim_the_session_once() {
+    let mut f = Fixture::new().await;
+    let workspace = f.import().await["agent"]["workspaceId"].clone();
+    let dir = claude_project_dir(&f.home.path().join("claude"), &f.cwd);
+    let user = json!({"type":"user","sessionId":"another","cwd":f.cwd,"uuid":"first",
+        "message":{"role":"user","content":"Inspect the logs\nThen report findings"}});
+    let title = json!({"type":"ai-title","aiTitle":"Generated summary"});
+    fs::write(dir.join("another.jsonl"), format!("{user}\n{title}\n")).unwrap();
+    let mut other = Client::connect(&f.daemon, None).await;
+    let request = json!({"type":"import_agent_request","providerId":"claude",
+        "providerHandleId":"another","cwd":f.cwd,"workspaceId":workspace});
+    let (a, b) = tokio::join!(
+        f.client.request(request.clone(), "status"),
+        other.request(request, "status"),
+    );
+    let (success, failure) = if a["status"] == "agent_resumed" {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    assert_eq!(success["status"], "agent_resumed", "{success}");
+    assert_eq!(success["agent"]["workspaceId"], workspace);
+    assert_eq!(success["agent"]["title"], "Inspect the logs");
+    assert_eq!(failure["status"], "agent_create_failed", "{failure}");
+    f.daemon.shutdown().await.unwrap();
+}

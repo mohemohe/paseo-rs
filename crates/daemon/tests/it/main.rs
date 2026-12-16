@@ -1,0 +1,73 @@
+#[path = "../../src/services/upload/base64.rs"]
+mod base64;
+#[path = "../../../desktop/tests/support/fake_claude.rs"]
+mod fake_claude;
+#[cfg(unix)]
+#[path = "../../../../tests/support/isolated.rs"]
+mod isolated;
+#[path = "../../../desktop/tests/support/offline_daemon.rs"]
+mod offline_daemon;
+#[path = "../support/plugin_activity.rs"]
+mod plugin_activity;
+#[path = "../../../../tests/support/paths.rs"]
+mod test_paths;
+#[path = "../support/workspace_rpc.rs"]
+mod workspace_rpc;
+
+mod agent_attention;
+mod agent_config;
+mod agent_creation_lifecycle;
+mod agent_directory_sync;
+mod agent_fork_metrics;
+mod agent_import;
+mod agent_lifecycle;
+mod agent_ops;
+mod agent_reload;
+mod agent_resume;
+mod agent_rewind;
+mod agent_skills;
+mod agent_turns;
+mod branch_queries;
+mod checkout_actions;
+mod checkout_watch;
+mod commit_message;
+mod daemon_config_rpc;
+mod daemon_ops;
+mod directory_sync;
+mod file_download;
+mod file_explorer;
+mod forge_resolution;
+mod fs_entries;
+mod fs_watch;
+mod github_batch;
+mod gitlab_status;
+mod owned_delivery;
+mod palette;
+mod paseo_worktree;
+mod plugin_catalog;
+mod plugin_management;
+mod plugin_rpc_timeout;
+mod plugin_runtime;
+mod project_add;
+mod project_config;
+mod project_manage;
+mod provider_installation;
+mod provider_snapshot;
+mod provider_work;
+mod restart;
+mod schedule_runs;
+mod schedules;
+mod shared_registries;
+mod sidebar_git;
+mod transport;
+mod usage_observations;
+mod workspace;
+mod workspace_actions;
+mod workspace_base_branch;
+mod workspace_creation_progress;
+mod workspace_labels_manage;
+mod workspace_manage;
+mod workspace_recovery;
+mod workspace_scripts;
+mod workspace_setup;
+mod worktree_sessions;

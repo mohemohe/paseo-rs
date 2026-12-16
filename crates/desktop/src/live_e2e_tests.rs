@@ -4,7 +4,7 @@
 //!
 //! The first test starts our daemon in a temporary `PASEO_HOME` on a free port. The second runs
 //! the same scenario against a disposable upstream daemon, opt-in through
-//! `PASEO_RS_UPSTREAM_PASEO_HOME` as `tests/upstream_interop.rs` is (see `docs/development.md`).
+//! `PASEO_RS_UPSTREAM_PASEO_HOME` as `tests/it/upstream_interop.rs` is (see `docs/development.md`).
 //! Nothing touches `~/.paseo`, and every wait is bounded.
 
 use std::path::{Path, PathBuf};

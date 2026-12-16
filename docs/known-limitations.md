@@ -167,7 +167,7 @@ This page lists the accepted deviations from upstream Paseo and the user-facing 
 - PNG decoding uses `rune::image::png_rgba_bytes`, which is public but `#[doc(hidden)]` in the pinned Rune and may move in a Rune update.
 - The scripted live-plugin counter and plugin-settings reload tests replace the daemon bridge with in-memory channels: they check the UI-to-bridge command (`DispatchPluginUiEvent`, `ReloadPlugin`) and the tree after feeding the bridge's results. No single automated test drives a Rune press through a real daemon RPC and reload end to end; the bridge-to-daemon part is covered by the `vertical_slice` integration tests.
 - Settings → プラグイン does not show whether the previous client runtime's cleanup ran, so the reload script cannot check cleanup in the element tree.
-- In the `vertical_slice` test, the prompt after an interrupt continues on the same live Claude process. Relaunching with `--resume <saved session id>` is covered separately by `crates/daemon/tests/agent_resume.rs`.
+- In the `vertical_slice` test, the prompt after an interrupt continues on the same live Claude process. Relaunching with `--resume <saved session id>` is covered separately by `crates/daemon/tests/it/agent_resume.rs`.
 - The resume-failure test for a Claude CLI that exits during startup edits the stored agent record's `launchEnv` while the daemon is stopped, because the fake Claude CLI has no resume-specific failure mode.
 
 ## Out of scope for the first MVP

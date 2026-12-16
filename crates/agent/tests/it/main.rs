@@ -1,0 +1,6 @@
+#[path = "../../../desktop/tests/support/fake_claude.rs"]
+mod fake_claude;
+
+mod claude_provider;
+mod claude_session_config;
+mod discovery;

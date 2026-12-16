@@ -1,0 +1,34 @@
+#[path = "../support/fake_claude.rs"]
+mod fake_claude;
+#[path = "../support/upstream.rs"]
+mod interop;
+#[path = "../../../../tests/support/isolated.rs"]
+mod isolated;
+#[path = "../support/offline_daemon.rs"]
+mod offline_daemon;
+#[path = "../support/rune_gpu.rs"]
+mod rune_gpu;
+#[path = "../../../../tests/support/paths.rs"]
+mod test_paths;
+
+mod bridge;
+mod composer_bridge;
+mod desktop_import_session;
+mod desktop_setup;
+mod directory_bootstrap_retry;
+mod explorer_bridge;
+mod headless_snapshots;
+mod owned_subscriptions;
+mod permission_detail;
+mod plugin_panel;
+mod plugin_panel_workspace;
+mod plugin_settings;
+mod project_actions;
+mod schedules_bridge;
+mod timeline_epochs;
+mod timeline_find;
+mod timeline_turn;
+mod unknown_frames;
+mod upstream_interop;
+mod vertical_slice;
+mod workspace_actions;

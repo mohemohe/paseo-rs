@@ -146,7 +146,7 @@ the Rust reader keeps them. Unlike upstream's zod schema, the Rust reader also
 keeps unknown spellings of open value enums (`state`, check `status`,
 `checksStatus`, `reviewDecision`) instead of failing the descriptor; `mergeable`
 follows upstream's `.catch("UNKNOWN")`. `f64` fields re-serialize integral
-values as floats, so `crates/protocol/tests/sidebar_git.rs` compares numbers by
+values as floats, so `crates/protocol/tests/it/sidebar_git.rs` compares numbers by
 value.
 
 The workspace title, attention, unread, label, archive, archive undo and fork
