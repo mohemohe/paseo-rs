@@ -65,16 +65,21 @@ impl SharedRegistries {
     }
 }
 
+pub(crate) mod password;
+
 pub(crate) struct LaunchState {
+    pub(crate) password: Arc<password::PasswordStore>,
+    pub(crate) local_credential: String,
     pub(crate) options: crate::DaemonLaunchOptions,
     pub(crate) started_at: String,
     pub(crate) server_info: Arc<paseo_protocol::ServerInfoStatusPayload>,
 }
 
 pub(crate) struct DaemonServices {
+    pub(crate) password: Arc<password::PasswordStore>,
     launch: LaunchState,
     started: std::time::Instant,
-    listen: std::net::SocketAddr,
+    listen: String,
     /// One strong reference per completed hello, plus the service's own.
     pub(crate) clients: Arc<()>,
     pub(crate) download_tokens: file_download::TokenStore,
@@ -99,11 +104,15 @@ pub(crate) struct DaemonServices {
 }
 
 impl DaemonServices {
+    pub(crate) fn matches_local_credential(&self, token: &str) -> bool {
+        paseo_core::auth::tokens_equal(&self.launch.local_credential, token)
+    }
+
     pub(crate) fn launch_options(&self) -> &crate::DaemonLaunchOptions {
         &self.launch.options
     }
-    pub(crate) fn bound_listen(&self) -> std::net::SocketAddr {
-        self.listen
+    pub(crate) fn bound_listen(&self) -> &str {
+        &self.listen
     }
     pub(crate) fn started_at(&self) -> &str {
         &self.launch.started_at
@@ -114,7 +123,7 @@ impl DaemonServices {
 
     pub(crate) fn new(
         launch: LaunchState,
-        listen: std::net::SocketAddr,
+        listen: String,
         paseo_home: PathBuf,
         integrations: DaemonIntegrations,
         sender: Arc<dyn crate::integrations::PushSender>,
@@ -160,6 +169,7 @@ impl DaemonServices {
             events.clone(),
         );
         Self {
+            password: Arc::clone(&launch.password),
             launch,
             started: std::time::Instant::now(),
             listen,

@@ -31,6 +31,7 @@ async fn check_daemon_ops(desktop_managed: bool) {
         DaemonLaunchOptions {
             desktop_managed,
             listen_override: false,
+            password_env: None,
         },
         offline_daemon::integrations(),
     )

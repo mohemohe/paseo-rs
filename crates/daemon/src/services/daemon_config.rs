@@ -68,6 +68,18 @@ impl Document {
             persisted: defaults,
         }
     }
+
+    fn validated_data(&self) -> Result<(String, PersistedConfig), String> {
+        let data = serde_json::to_string_pretty(&self.raw).map_err(|e| e.to_string())? + "\n";
+        let parsed = parse_persisted_config_str(&data).map_err(|e| e.to_string())?;
+        Ok((data, parsed))
+    }
+
+    fn save(home: &Path, data: String) -> Result<(), String> {
+        let file = home.join("config.json");
+        write_private_file_atomic(&file, data)
+            .map_err(|e| format!("[Config] Failed to write {}: {e}", file.display()))
+    }
 }
 
 enum Operation {
@@ -77,6 +89,32 @@ enum Operation {
 }
 
 impl DaemonConfigStore {
+    /// The caller holds the exclusive config gate on a blocking worker.
+    pub(super) fn persist_password(&self, hash: Option<&str>) -> Result<(), String> {
+        let mut state = self.state.blocking_lock();
+        let mut doc = Document::read(&self.home)?;
+        if let Some(hash) = hash {
+            doc.raw["daemon"]["auth"]["password"] = json!(hash);
+        } else if let Some(daemon) = doc.raw["daemon"].as_object_mut() {
+            // The validated daemon.auth schema has only the password field.
+            daemon.remove("auth");
+            if daemon.is_empty() {
+                doc.raw.as_object_mut().unwrap().remove("daemon");
+            }
+        }
+        let (data, parsed) = doc.validated_data()?;
+        Document::save(&self.home, data)?;
+        // Acknowledge just this live mutation for subsequent reloads.
+        let auth = parsed.daemon.and_then(|daemon| daemon.auth);
+        state.startup.daemon.get_or_insert_default().auth = auth.clone();
+        if let Some(auth) = auth {
+            state.last["daemon"]["auth"] = json!(auth);
+        } else if let Some(daemon) = state.last["daemon"].as_object_mut() {
+            daemon.remove("auth");
+        }
+        Ok(())
+    }
+
     pub(super) fn new(
         home: PathBuf,
         config_gate: Arc<RwLock<()>>,
@@ -282,8 +320,7 @@ impl Snapshots {
         patch: Value,
     ) -> Result<(Value, bool), String> {
         patch::apply(&mut doc.raw, &patch, &doc.view)?;
-        let data = serde_json::to_string_pretty(&doc.raw).map_err(|e| e.to_string())? + "\n";
-        let parsed = parse_persisted_config_str(&data).map_err(|e| e.to_string())?;
+        let (data, parsed) = doc.validated_data()?;
         let next = wire_config(&parsed);
         let before = json!(doc.persisted);
         let persisted = json!(parsed);
@@ -295,9 +332,7 @@ impl Snapshots {
                 || (patch.get("agentProfiles").is_some()
                     && persisted["daemon"]["agentProfiles"] != before["daemon"]["agentProfiles"]);
         if changed || hidden_change {
-            let file = home.join("config.json");
-            write_private_file_atomic(&file, data)
-                .map_err(|e| format!("[Config] Failed to write {}: {e}", file.display()))?;
+            Document::save(home, data)?;
             // Only acknowledge this patch. Concurrent edits already on disk
             // still belong in the next reload's path report.
             record_changes(&mut self.last, &before, &persisted);

@@ -3124,7 +3124,7 @@ impl DaemonLifecycle {
 
     async fn prepare_restart(&mut self) {
         if let Some(handle) = self.owned.take() {
-            self.restart_listen = Some(handle.local_addr().to_string());
+            self.restart_listen = Some(handle.restart_listen());
             let _ = handle.shutdown().await;
         }
     }
@@ -3702,7 +3702,7 @@ async fn resolve_endpoint(
     daemon: &mut DaemonLifecycle,
 ) -> Result<String, ConnectFailure> {
     if let Some(handle) = daemon.owned.as_ref() {
-        return Ok(handle.local_addr().to_string());
+        return Ok(handle.listen_address());
     }
 
     let home = options.home.clone();
@@ -3734,13 +3734,14 @@ async fn resolve_endpoint(
         DaemonLaunchOptions {
             desktop_managed: true,
             listen_override: false,
+            password_env: None,
         },
         options.daemon_integrations.clone(),
     )
     .await
     {
         Ok(handle) => {
-            let endpoint = handle.local_addr().to_string();
+            let endpoint = handle.listen_address();
             daemon.owned = Some(handle);
             daemon.restart_listen = None;
             Ok(endpoint)

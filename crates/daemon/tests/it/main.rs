@@ -60,6 +60,7 @@ mod schedules;
 mod shared_registries;
 mod sidebar_git;
 mod transport;
+mod transport_auth;
 mod usage_observations;
 mod workspace;
 mod workspace_actions;

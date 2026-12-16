@@ -49,7 +49,7 @@ pub fn command() -> Command {
                         .long("listen")
                         .value_name("listen")
                         .help(
-                            "Loopback TCP listen target; overrides PASEO_LISTEN, \
+                            "TCP listener list or Unix socket path; overrides PASEO_LISTEN, \
                              config.json daemon.listen, and 127.0.0.1:${PORT:-6767}",
                         )
                         .num_args(1)
@@ -97,6 +97,11 @@ async fn run_foreground(
         listen_override: !managed
             && (cli_listen.is_some() || env_var_raw("PASEO_LISTEN").is_some()),
         desktop_managed: false,
+        password_env: if managed {
+            None
+        } else {
+            env_var_raw("PASEO_PASSWORD")
+        },
     };
     let shutdown = wait_for_shutdown_signal();
     tokio::pin!(shutdown);
@@ -111,8 +116,8 @@ async fn run_foreground(
         .await
         .map_err(map_daemon_start_error)?;
         // Keep the bound port even if the initial listen target requested port zero.
-        listen = handle.local_addr().to_string();
-        println!("listening on {listen}");
+        listen = handle.restart_listen();
+        println!("listening on {}", handle.listen_address());
         let restart = tokio::select! {
             biased;
             result = &mut shutdown => {

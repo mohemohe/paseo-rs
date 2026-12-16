@@ -298,6 +298,7 @@ pub(crate) struct SessionContext {
     subscriptions: Arc<SubscriptionRegistry>,
     disconnect: watch::Receiver<bool>,
     client_id: Arc<OnceLock<String>>,
+    auth_method: Arc<OnceLock<crate::services::password::AuthMethod>>,
     effective_permissions: Arc<OnceLock<Vec<DaemonPermission>>>,
     /// Set from the hello `owned_subscriptions` capability (upstream
     /// `SessionDelivery.attach(source, modern)`).
@@ -319,11 +320,20 @@ impl SessionContext {
             subscriptions: Arc::new(SubscriptionRegistry::default()),
             disconnect,
             client_id: Arc::new(OnceLock::new()),
+            auth_method: Arc::new(OnceLock::new()),
             effective_permissions: Arc::new(OnceLock::new()),
             owned_subscriptions: Arc::new(OnceLock::new()),
             delivery_capabilities: Arc::new(OnceLock::new()),
             owned_streams: Arc::new(Mutex::new(OwnedStreams::default())),
         }
+    }
+
+    pub(crate) fn set_auth_method(&self, method: crate::services::password::AuthMethod) {
+        let _ = self.auth_method.set(method);
+    }
+
+    pub(crate) fn auth_method(&self) -> crate::services::password::AuthMethod {
+        *self.auth_method.get().expect("admission precedes dispatch")
     }
 
     pub(crate) fn set_client_id(&self, client_id: String) {
@@ -2382,8 +2392,8 @@ fn request_handler(
                     extra_listeners: None,
                     terminal_cleanup_unconfirmed: None,
                     terminals_unavailable: None,
-                    password_configured: None,
-                    password_managed_by_env: None,
+                    password_configured: Some(services.password.configured().into()),
+                    password_managed_by_env: Some(services.password.managed_by_env().into()),
                     relay: None,
                 }),
             })
@@ -2601,12 +2611,7 @@ fn request_handler(
             ).await;
         }
         SessionInboundMessage::DaemonAuthPasswordSetRequest(request) => {
-            ctx.send_rpc_error(
-                request.request_id,
-                Some("daemon.auth.password.set.request".to_owned()),
-                "Daemon password management is not implemented",
-                Some("unknown_schema".to_owned()),
-            ).await;
+            crate::services::password::set(&ctx, &services, *request).await;
         }
         // v0.20.3 still authorizes these removed RPCs, then returns without replying.
         SessionInboundMessage::ChatCreate(_)
