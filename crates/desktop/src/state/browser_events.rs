@@ -83,7 +83,7 @@ impl State {
         };
         match event {
             WebviewEvent::PageLoadStarted(_) => {
-                browser.load_started();
+                browser.load_started(super::browser_host::now_ms());
                 self.browser_load_started(id);
             }
             WebviewEvent::PageLoadFinished(url) => {

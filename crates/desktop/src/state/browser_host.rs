@@ -6,7 +6,7 @@ use paseo_protocol::browser::{
 };
 use std::time::{Duration, Instant};
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
     START.elapsed().as_millis() as u64
 }
@@ -73,6 +73,25 @@ impl State {
         self.browser_tab_closed(id);
     }
 
+    pub(crate) fn poll_browser_loads(&mut self) -> (bool, Option<Duration>) {
+        self.poll_browser_loads_at(now_ms())
+    }
+
+    fn poll_browser_loads_at(&mut self, now: u64) -> (bool, Option<Duration>) {
+        let mut changed = false;
+        let next = self
+            .browsers
+            .values_mut()
+            .filter_map(|browser| {
+                let loading = browser.loading;
+                let remaining = browser.poll_loading(now);
+                changed |= loading != browser.loading;
+                remaining
+            })
+            .min();
+        (changed, next.map(Duration::from_millis))
+    }
+
     pub(crate) fn poll_browser_automation(&mut self) -> Option<Duration> {
         if self.browser_automation.is_idle() {
             return None;
@@ -132,6 +151,16 @@ impl AutomationHost for State {
         self.browser_tabs.borrow().evaluate(id, script)
     }
 
+    fn history_available(&mut self, id: &str, forward: bool) -> Option<bool> {
+        self.ensure_browser_view(id, true).ok()?;
+        let tabs = self.browser_tabs.borrow();
+        if forward {
+            tabs.can_go_forward(id)
+        } else {
+            tabs.can_go_back(id)
+        }
+    }
+
     fn reload(&mut self, id: &str) -> Result<(), String> {
         self.ensure_browser_view(id, true)?;
         self.browser_tabs.borrow().reload(id)
@@ -166,7 +195,7 @@ impl AutomationHost for State {
             return Err(error);
         }
         if let Some(browser) = self.browsers.get_mut(&id) {
-            browser.load_started();
+            browser.load_started(now_ms());
         }
         Ok((id, Some(workspace)))
     }
@@ -225,6 +254,25 @@ mod tests {
             .borrow_mut()
             .set_factory(Some(fake.factory()));
         (state, fake)
+    }
+
+    #[test]
+    fn browser_load_timeout_restarts_and_history_is_directional() -> Result<(), String> {
+        let (mut state, fake) = with_views();
+        let (id, _) = state.new_tab(None, None)?;
+        fake.set_history(&id, true, false);
+        assert_eq!(state.history_available(&id, false), Some(true));
+        assert_eq!(state.history_available(&id, true), Some(false));
+        let browser = state.browsers.get_mut(&id).unwrap();
+        browser.load_started(0);
+        browser.load_started(20);
+        assert_eq!(
+            state.poll_browser_loads_at(30_020),
+            (false, Some(Duration::from_millis(1)))
+        );
+        assert_eq!(state.poll_browser_loads_at(30_021), (true, None));
+        assert!(!state.browsers[&id].loading);
+        Ok(())
     }
 
     #[test]

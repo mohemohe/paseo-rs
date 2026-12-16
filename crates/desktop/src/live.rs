@@ -153,6 +153,11 @@ fn browser_host_claim_is_exclusive_until_release() {
 pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     state.prune_workspace_browsers(true);
     let mut changed = composer::poll_lightbox(&mut state.compose);
+    let (expired, next_load) = state.poll_browser_loads();
+    changed |= expired;
+    if let Some(remaining) = next_load {
+        tx.wake_after(remaining);
+    }
     if !state.live_mode {
         return changed | sidebar_actions::poll_history(state, tx);
     }

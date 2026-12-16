@@ -217,6 +217,12 @@ impl BrowserTabs {
             .ok_or_else(|| "Browser view unavailable".into())
     }
 
+    pub fn can_go_back(&self, id: &str) -> Option<bool> {
+        self.view(id).ok()?.can_go_back().ok()
+    }
+    pub fn can_go_forward(&self, id: &str) -> Option<bool> {
+        self.view(id).ok()?.can_go_forward().ok()
+    }
     pub fn reload(&self, id: &str) -> Result<(), String> {
         self.view(id)?.reload()
     }

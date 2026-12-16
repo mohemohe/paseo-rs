@@ -42,12 +42,9 @@ const EVALUATE: &str = r#"(async () => {
 
 const HISTORY: &str = r#"new Promise((done, reject) => {
   const events = ["popstate", "hashchange", "pagehide"];
-  const available = command === "back" ? window.navigation?.canGoBack : window.navigation?.canGoForward;
-  let timer;
-  // Navigation API availability only covers same-origin entries.
-  if (available !== true) timer = setTimeout(() => finish(), 3000);
+  /* history timeout */
   function finish(event) {
-    clearTimeout(timer);
+    /* cancel timeout */
     for (const type of events) window.removeEventListener(type, finish);
     if (!event) {
       reject(Object.assign(new Error("There is nothing to go " + command + " to."),
@@ -84,11 +81,36 @@ pub(super) fn watchdog(id: &str, deadline: u128) -> String {
 }
 
 pub(super) fn build(id: &str, command: Command, args: &Value, deadline: u128) -> String {
+    build_with_history(id, command, args, deadline, true)
+}
+
+pub(super) fn build_with_history(
+    id: &str,
+    command: Command,
+    args: &Value,
+    deadline: u128,
+    fallback: bool,
+) -> String {
     use Command::*;
     let body = match command {
-        Back | Forward => format!(
-            "const result = await {HISTORY}; if (result) runtime.reply(callId, {{ok:true, result}});"
-        ),
+        Back | Forward => {
+            let history = HISTORY
+                .replace(
+                    "/* history timeout */",
+                    if fallback {
+                        "const timer = setTimeout(() => finish(), 3000);"
+                    } else {
+                        ""
+                    },
+                )
+                .replace(
+                    "/* cancel timeout */",
+                    if fallback { "clearTimeout(timer);" } else { "" },
+                );
+            format!(
+                "const result = await {history}; if (result) runtime.reply(callId, {{ok:true, result}});"
+            )
+        }
         _ => {
             let expression = match command {
                 Wait => WAIT,

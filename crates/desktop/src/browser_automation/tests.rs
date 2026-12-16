@@ -5,6 +5,7 @@ use std::process::{Command as Process, Stdio};
 
 #[derive(Default)]
 struct Host {
+    history: Option<bool>,
     script: String,
     scripts: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
     navigation: String,
@@ -45,6 +46,9 @@ impl AutomationHost for Host {
         assert_eq!(id, "1");
         self.navigation = url.into();
         Ok(())
+    }
+    fn history_available(&mut self, _: &str, _: bool) -> Option<bool> {
+        self.history
     }
     fn reload(&mut self, id: &str) -> Result<(), String> {
         self.load_url(id, "reload")
@@ -328,6 +332,8 @@ fn test_deadline() -> u128 {
 
 #[test]
 fn history_page_events() {
+    let native =
+        scripts::build_with_history("history", Forward, &json!({}), test_deadline(), false);
     let script = scripts::build("history", Forward, &json!({}), test_deadline());
     node(&format!(
         r#"
@@ -344,20 +350,20 @@ const window = {{
 let event;
 const history = {{forward() {{ handlers.get(event)({{type:event}}); }} }};
 (async () => {{
-  window.navigation = {{canGoForward:false}};
+
   event = "pagehide";
   await {script};
   assert.equal(replies.length,0);
   assert.ok(timers.splice(0).includes(3000));
-  window.navigation.canGoForward = true;
+
   for(event of ["popstate","hashchange","pagehide"]) {{
-    await {script};
+    await {native};
     assert.equal(handlers.size,1); // Only the runtime error listener remains.
     if(event !== "pagehide") assert.deepEqual(replies.pop().result,{{}});
     assert.equal(replies.length,0);
   }}
   assert.ok(!timers.includes(3000));
-  delete window.navigation;
+
   await {script};
   assert.ok(timers.includes(3000));
 }})();
@@ -455,6 +461,33 @@ fn actions_in_simulated_dom() {
         ";\n",
         include_str!("actions.test.js")
     ));
+}
+
+#[test]
+fn native_history_controls_traversal() {
+    let mut runner = AutomationRunner::default();
+    let mut host = Host {
+        history: Some(false),
+        ..Default::default()
+    };
+    let denial = runner
+        .start(request(Back, json!({})), 0, &mut host)
+        .unwrap()
+        .outcome
+        .unwrap_err();
+    assert_eq!(denial.code, Code::BrowserDenied);
+    assert_eq!(denial.message, "There is nothing to go back to.");
+    assert!(host.script.is_empty() && runner.is_idle());
+    host.history = Some(true);
+    assert!(
+        runner
+            .start(request(Forward, json!({})), 0, &mut host)
+            .is_none()
+    );
+    assert!(host.script.contains("history[command]()"));
+    assert!(!host.script.contains("finish(), 3000"));
+    assert!(!host.script.contains("window.navigation"));
+    assert_eq!(runner.on_page_load_finished("1", "", 4000).len(), 1);
 }
 
 #[test]

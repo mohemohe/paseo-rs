@@ -34,6 +34,8 @@ pub type WebviewEventSink = std::sync::Arc<dyn Fn(WebviewEvent) + Send + Sync>;
 /// One native webview. UI-thread only (not Send).
 pub trait BrowserWebview {
     fn load_url(&self, url: &str) -> Result<(), String>;
+    fn can_go_back(&self) -> Result<bool, String>;
+    fn can_go_forward(&self) -> Result<bool, String>;
     fn reload(&self) -> Result<(), String>;
     /// Fire-and-forget JavaScript evaluation. Results come back as `WebviewEvent::Ipc`.
     fn evaluate(&self, script: &str) -> Result<(), String>;
@@ -74,6 +76,7 @@ pub mod fake {
     struct State {
         calls: Vec<(String, FakeCall)>,
         live: BTreeMap<String, WebviewEventSink>,
+        history: BTreeMap<String, (bool, bool)>,
         failure: Option<String>,
     }
 
@@ -83,6 +86,12 @@ pub mod fake {
     impl FakeWebviews {
         pub fn new() -> Self {
             Self::default()
+        }
+        pub fn set_history(&self, browser_id: &str, can_back: bool, can_forward: bool) {
+            self.0
+                .borrow_mut()
+                .history
+                .insert(browser_id.into(), (can_back, can_forward));
         }
         pub fn factory(&self) -> Box<dyn BrowserWebviewFactory> {
             Box::new(self.clone())
@@ -154,6 +163,24 @@ pub mod fake {
         fn load_url(&self, url: &str) -> Result<(), String> {
             self.record(FakeCall::LoadUrl(url.into()));
             Ok(())
+        }
+        fn can_go_back(&self) -> Result<bool, String> {
+            Ok(self
+                .shared
+                .0
+                .borrow()
+                .history
+                .get(&self.id)
+                .is_some_and(|h| h.0))
+        }
+        fn can_go_forward(&self) -> Result<bool, String> {
+            Ok(self
+                .shared
+                .0
+                .borrow()
+                .history
+                .get(&self.id)
+                .is_some_and(|h| h.1))
         }
         fn reload(&self) -> Result<(), String> {
             self.record(FakeCall::Reload);

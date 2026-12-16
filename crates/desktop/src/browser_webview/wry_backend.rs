@@ -71,6 +71,12 @@ impl BrowserWebview for WebView {
     fn load_url(&self, url: &str) -> Result<(), String> {
         WebView::load_url(self, url).map_err(|e| e.to_string())
     }
+    fn can_go_back(&self) -> Result<bool, String> {
+        WebView::can_go_back(self).map_err(|e| e.to_string())
+    }
+    fn can_go_forward(&self) -> Result<bool, String> {
+        WebView::can_go_forward(self).map_err(|e| e.to_string())
+    }
     fn reload(&self) -> Result<(), String> {
         WebView::reload(self).map_err(|e| e.to_string())
     }

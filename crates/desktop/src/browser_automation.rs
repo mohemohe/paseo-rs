@@ -58,6 +58,7 @@ pub(crate) trait AutomationHost: WaitEvaluator {
     fn tabs(&self) -> Vec<TabInfo>;
     fn evaluate(&mut self, browser_id: &str, script: &str) -> Result<(), String>;
     fn load_url(&mut self, browser_id: &str, url: &str) -> Result<(), String>;
+    fn history_available(&mut self, browser_id: &str, forward: bool) -> Option<bool>;
     fn reload(&mut self, browser_id: &str) -> Result<(), String>;
     fn new_tab(
         &mut self,
@@ -198,6 +199,27 @@ impl AutomationRunner {
             }
             Navigate => host.load_url(id, args["url"].as_str().unwrap_or_default()),
             Reload => host.reload(id),
+            Back | Forward => {
+                let forward = command == Forward;
+                let available = host.history_available(id, forward);
+                if available == Some(false) {
+                    let direction = if forward { "forward" } else { "back" };
+                    return Err(error(
+                        Code::BrowserDenied,
+                        format!("There is nothing to go {direction} to."),
+                    ));
+                }
+                host.evaluate(
+                    id,
+                    &scripts::build_with_history(
+                        call_id,
+                        command,
+                        args,
+                        epoch_deadline,
+                        available.is_none(),
+                    ),
+                )
+            }
             _ => host.evaluate(id, &scripts::build(call_id, command, args, epoch_deadline)),
         }
         .map_err(unknown)?;

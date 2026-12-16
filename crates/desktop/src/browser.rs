@@ -10,6 +10,7 @@ pub(crate) struct BrowserState {
     pub error: Option<String>,
     pub page_title: Option<String>,
     pub loading: bool,
+    loading_since_ms: u64,
     pub webview_error: Option<String>,
 }
 
@@ -29,6 +30,7 @@ impl BrowserState {
             error: None,
             page_title: None,
             loading: false,
+            loading_since_ms: 0,
             webview_error: None,
         }
     }
@@ -47,9 +49,22 @@ impl BrowserState {
         self.page_title = (!title.trim().is_empty()).then_some(title);
     }
 
-    pub(crate) fn load_started(&mut self) {
+    pub(crate) fn load_started(&mut self, now_ms: u64) {
+        self.loading_since_ms = now_ms;
         self.loading = true;
         self.webview_error = None;
+    }
+
+    pub(crate) fn poll_loading(&mut self, now_ms: u64) -> Option<u64> {
+        if !self.loading {
+            return None;
+        }
+        let elapsed = now_ms.saturating_sub(self.loading_since_ms);
+        if elapsed > 30_000 {
+            self.loading = false;
+            return None;
+        }
+        Some(30_001 - elapsed)
     }
 
     pub(crate) fn load_finished(&mut self, url: &str) -> bool {
