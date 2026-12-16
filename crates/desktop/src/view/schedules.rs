@@ -439,6 +439,7 @@ fn details_dialog(details: &Details, now: i64, t: &Theme, layer: &mut Vec<El>) {
                         .key(format!("schedule-run-{id}"))
                         .role("button")
                         .label(format!("Toggle run {id}"))
+                        .focusable(true)
                         .hover_fill(t.surface_hover)
                         .on_press(move |s: &mut State| {
                             if let Some(details) = &mut s.schedules.details {

@@ -155,6 +155,26 @@ async fn explorer_round_trip() {
             ExplorerReply::Downloaded
         );
         let mut saved = std::fs::File::open(&destination).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = saved.metadata().unwrap().permissions().mode() & 0o777;
+            if generation == 50 {
+                let default = std::fs::File::create(downloads.path().join("default"))
+                    .unwrap()
+                    .metadata()
+                    .unwrap()
+                    .permissions()
+                    .mode();
+                std::fs::remove_file(downloads.path().join("default")).unwrap();
+                assert_eq!(mode, default & 0o644);
+                saved
+                    .set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .unwrap();
+            } else {
+                assert_eq!(mode, 0o600);
+            }
+        }
         let mut bytes = vec![0; contents.len()];
         for _ in 0..repeats {
             saved.read_exact(&mut bytes).unwrap();
