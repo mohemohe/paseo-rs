@@ -328,10 +328,51 @@ fn navigation_open_browser_is_neutral_event_without_external_side_effect() {
         .expect("browser handler dispatches");
     assert!(runtime.drain_events().iter().any(|event| matches!(
         event,
-        PluginUiEvent::OpenBrowserRequested { url, workspace_id }
-            if url == "https://paseo.sh/docs/plugins" && workspace_id.as_deref() == Some("workspace-1")
+        PluginUiEvent::OpenBrowserRequested { url, workspace_id, server_id: None }
+            if url == "https://paseo.sh/docs/plugins" && workspace_id == "workspace-1"
     )));
     runtime.shutdown().expect("shutdown");
+}
+
+#[test]
+fn navigation_open_browser_validates_options_and_preserves_server() {
+    let runtime = start_synthetic(r#"export default function contribute(client) {
+        client.addWorkspacePanel({id:"test", title:"Test", Component({ navigation }) {
+            if (!navigation?.openBrowser) return null;
+            const url = "http://localhost:3000/";
+            for (const options of [{url}, {url, workspaceId:"  "}, {url:"file:///tmp", workspaceId:"w"}]) {
+                try { navigation.openBrowser(options); }
+                catch (_) { continue; }
+                throw new Error("invalid request succeeded");
+            }
+            navigation.openBrowser({url, workspaceId:"w", serverId:"host"});
+            return null;
+        }});
+        return () => {};
+    }"#).unwrap();
+    let mut unavailable = input();
+    unavailable.browser_available = false;
+    runtime.render_workspace_panel("test", unavailable).unwrap();
+    assert!(
+        !runtime
+            .drain_events()
+            .iter()
+            .any(|event| matches!(event, PluginUiEvent::OpenBrowserRequested { .. }))
+    );
+    runtime.render_workspace_panel("test", input()).unwrap();
+    let requests = runtime
+        .drain_events()
+        .into_iter()
+        .filter(|event| matches!(event, PluginUiEvent::OpenBrowserRequested { .. }))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        requests,
+        vec![PluginUiEvent::OpenBrowserRequested {
+            url: "http://localhost:3000/".into(),
+            workspace_id: "w".into(),
+            server_id: Some("host".into()),
+        }]
+    );
 }
 
 #[test]
@@ -3670,4 +3711,163 @@ fn zod_defaults_run_only_for_undefined_values() {
     let tree = runtime.render_workspace_panel("defaults", input()).unwrap();
     assert_eq!(texts(&tree), ["[1,null,0,2,2]"]);
     runtime.shutdown().unwrap();
+}
+
+fn timeline_input(id: &str) -> crate::TimelineRenderInput {
+    crate::TimelineRenderInput {
+        agent_id: "agent".into(),
+        item_id: id.into(),
+        kind: "build".into(),
+        version: 2,
+        data: json!("ok"),
+        timestamp_ms: 1700000000123,
+        theme: crate::PanelTheme::default(),
+        host_id: "server".into(),
+        host_label: "Local".into(),
+        layout: crate::PanelLayout { compact: true },
+        platform: "web".into(),
+    }
+}
+
+fn timeline_renderer_runtime() -> PluginUiRuntime {
+    start_synthetic(
+        r#"import { createElement } from "react";
+        import { useMutation } from "@tanstack/react-query";
+        export default function contribute(client) {
+            const register = () => client.addTimelineRenderer({
+                kind: " build ", version: 2,
+                schema: {
+                    safeParse(value) {
+                        if (value === "throw") throw new Error("schema");
+                        return {success: value !== "reject", data: value.toUpperCase()};
+                    }
+                },
+                Component({agentId, host, theme, layout, timestamp, item}) {
+                    if (item.data === "FAIL") throw new Error("component");
+                    const mutation = useMutation({
+                        mutationFn() { return client.paseo.agents.list({}); }
+                    });
+                    return createElement("Pressable", {
+                        accessibilityLabel: "Load",
+                        onPress() { mutation.mutate(); }
+                    }, [agentId, host.id, host.label, !!theme.colors.accent, theme.colors.surface1, theme.fontSize.base, layout.compact,
+                        layout.platform, timestamp.getTime(), item.type, item.kind, item.version,
+                        item.data, mutation.isPending].join("|"));
+                }
+            });
+            const remove = register();
+            remove();
+            return register();
+        }"#,
+    )
+    .unwrap()
+}
+
+#[test]
+fn timeline_renderer_metadata_and_parsed_props() {
+    let runtime = timeline_renderer_runtime();
+    assert_eq!(
+        runtime.contributions().timeline_renderers,
+        vec![crate::TimelineRendererRegistration {
+            kind: "build".into(),
+            version: 2,
+        }]
+    );
+    let tree = runtime
+        .render_timeline_item(timeline_input("a"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(tree.panel_id, "timeline:build/2:a");
+    assert_eq!(
+        texts(&tree),
+        ["agent|server|Local|true|#192028|14|true|web|1700000000123|plugin|build|2|OK|false"]
+    );
+}
+
+#[test]
+fn timeline_renderer_unavailable() {
+    let runtime = timeline_renderer_runtime();
+    let mut input = timeline_input("a");
+    input.kind = "missing".into();
+    assert_eq!(runtime.render_timeline_item(input.clone()).unwrap(), None);
+    input.kind = "build".into();
+    input.version = 1;
+    assert_eq!(runtime.render_timeline_item(input.clone()).unwrap(), None);
+    input.version = 2;
+    for value in ["reject", "throw", "fail"] {
+        input.data = json!(value);
+        assert_eq!(runtime.render_timeline_item(input.clone()).unwrap(), None);
+    }
+}
+
+#[test]
+fn timeline_renderer_fallback_retires_previous_instance() {
+    let runtime = timeline_renderer_runtime();
+    for value in ["reject", "throw", "fail"] {
+        let mut input = timeline_input("a");
+        let tree = runtime
+            .render_timeline_item(input.clone())
+            .unwrap()
+            .unwrap();
+        let handler = labeled_press_handler(&tree, "Load");
+        input.data = json!(value);
+        assert_eq!(runtime.render_timeline_item(input).unwrap(), None);
+        let error = runtime
+            .dispatch_ui_event(tree.revision, handler)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("stale or unknown UI event handler")
+        );
+    }
+}
+
+#[test]
+fn timeline_renderer_isolates_hook_state_and_handlers() {
+    let runtime = timeline_renderer_runtime();
+    let render = |id| {
+        runtime
+            .render_timeline_item(timeline_input(id))
+            .unwrap()
+            .unwrap()
+    };
+    let first = render("a");
+    let second = render("b");
+    assert_ne!(first.instance_id, second.instance_id);
+    let pending = runtime
+        .dispatch_ui_event(first.revision, labeled_press_handler(&first, "Load"))
+        .unwrap();
+    assert!(texts(&pending)[0].ends_with("|true"));
+    assert_eq!(texts(&render("b")), texts(&second));
+    assert_eq!(texts(&render("a")), texts(&pending));
+    runtime.unmount_workspace_panel(first.instance_id).unwrap();
+    assert_eq!(texts(&render("a")), texts(&first));
+}
+
+#[test]
+fn timeline_renderer_registration_errors() {
+    start_synthetic(
+        r#"export default function contribute(client) {
+            const base = {kind:"test", version:1, schema:{safeParse(){}}, Component(){}};
+            function check(patch, expected) {
+                try { client.addTimelineRenderer({...base, ...patch}); }
+                catch (error) {
+                    if (error.message === expected) return;
+                    throw error;
+                }
+                throw new Error("expected " + expected);
+            }
+            check({kind:"Bad!"}, "Invalid timeline renderer kind: Bad!");
+            for (const version of [0, -1, 1.5, "1", NaN, Infinity])
+                check({version}, "Timeline renderer test has invalid version");
+            check({schema:null}, "Timeline renderer test/1 has no schema");
+            check({schema:{safeParse:1}}, "Timeline renderer test/1 has no schema");
+            check({Component:{}}, "Timeline renderer test/1 is not a component");
+            const remove = client.addTimelineRenderer(base);
+            check({kind:" test ", schema:null}, "Duplicate timeline renderer: test/1");
+            return remove;
+        }"#,
+    )
+    .unwrap();
 }

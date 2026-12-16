@@ -20,6 +20,7 @@ pub use integrations::{
     ClaudeCredentials, ClaudeHttpResponse, ClaudeUsageBackend, DaemonIntegrations, PushSender,
     SystemClaudeUsageBackend,
 };
+pub use services::browser::{BrowserExecutionContext, BrowserToolsBroker};
 pub use transport::{
     DaemonConfig, DaemonError, DaemonHandle, DaemonLaunchOptions, start_daemon,
     start_daemon_with_hello_timeout, start_daemon_with_integrations,

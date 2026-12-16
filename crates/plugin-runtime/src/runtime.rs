@@ -92,6 +92,11 @@ struct PendingRpc {
 }
 
 enum ControlMessage {
+    TimelineSink(Arc<PluginHostEventSink>),
+    TimelineAppendResult {
+        request_id: u64,
+        result: Result<paseo_protocol::AgentTimelineCursor, String>,
+    },
     Invoke {
         method: String,
         input: Option<Value>,
@@ -268,6 +273,19 @@ impl PluginRuntime {
                 let _ = respond.send(result);
             }),
         })
+    }
+
+    /// A process host relays append requests to its supervising daemon.
+    pub fn set_timeline_sink(&self, sink: Arc<PluginHostEventSink>) -> Result<(), PluginError> {
+        self.enqueue(ControlMessage::TimelineSink(sink))
+    }
+
+    pub fn timeline_append_result(
+        &self,
+        request_id: u64,
+        result: Result<paseo_protocol::AgentTimelineCursor, String>,
+    ) -> Result<(), PluginError> {
+        self.enqueue(ControlMessage::TimelineAppendResult { request_id, result })
     }
 
     /// Queue in wire order. The reply runs on the worker and must not wait on it.
@@ -481,6 +499,44 @@ fn worker_main(
             },
         };
         match command {
+            ControlMessage::TimelineSink(sink) => {
+                worker.state.0.borrow_mut().timeline_sink = Some(sink);
+            }
+            ControlMessage::TimelineAppendResult { request_id, result } => {
+                let pending = worker
+                    .state
+                    .0
+                    .borrow_mut()
+                    .timeline_pending
+                    .remove(&request_id);
+                if let Some(resolvers) = pending {
+                    let (callback, value) = match result {
+                        Ok(cursor) => {
+                            let value =
+                                boa_engine::object::ObjectInitializer::new(&mut worker.context)
+                                    .property(
+                                        js_string!("seq"),
+                                        cursor.seq as f64,
+                                        boa_engine::property::Attribute::all(),
+                                    )
+                                    .property(
+                                        js_string!("epoch"),
+                                        JsString::from(cursor.epoch),
+                                        boa_engine::property::Attribute::all(),
+                                    )
+                                    .build();
+                            (resolvers.resolve, JsValue::from(value))
+                        }
+                        Err(message) => {
+                            let error = JsNativeError::error().with_message(message);
+                            let value = error.into_opaque(&mut worker.context);
+                            (resolvers.reject, JsValue::from(value))
+                        }
+                    };
+                    let _ = callback.call(&JsValue::undefined(), &[value], &mut worker.context);
+                    let _ = pump_jobs(&mut worker.context, &worker.executor, "timeline append");
+                }
+            }
             ControlMessage::Invoke {
                 method,
                 input,
@@ -1519,6 +1575,23 @@ fn add_json_size(used: &mut usize, bytes: usize) -> Result<(), JsonSerialization
     }
     *used = next;
     Ok(())
+}
+
+pub(crate) fn timeline_item(
+    value: JsValue,
+    context: &mut Context,
+) -> Result<paseo_protocol::AgentTimelineAppendItem, JsError> {
+    let output = serialize_transport(value, "timeline item", context).map_err(|error| {
+        JsNativeError::typ()
+            .with_message(serialization_error_as_plugin("timeline.append", error).to_string())
+    })?;
+    let PluginOutput::Json(Some(item)) = output else {
+        return Err(JsNativeError::typ()
+            .with_message("Expected a plugin timeline item")
+            .into());
+    };
+    serde_json::from_value(item)
+        .map_err(|error| JsNativeError::typ().with_message(error.to_string()).into())
 }
 
 fn serialize_transport(

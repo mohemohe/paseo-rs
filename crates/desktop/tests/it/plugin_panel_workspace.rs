@@ -332,7 +332,7 @@ fn counter_tree(plugin: &PluginRuntimeSnapshot) -> &NeutralUiTree {
         .expect("counter panel tree")
 }
 
-fn find_counter_press(node: &NeutralNode) -> Option<u64> {
+fn find_press(node: &NeutralNode, label_prefix: &str) -> Option<u64> {
     match node {
         NeutralNode::Empty | NeutralNode::Text { .. } => None,
         NeutralNode::Element {
@@ -343,12 +343,21 @@ fn find_counter_press(node: &NeutralNode) -> Option<u64> {
         } => {
             if accessibility_label
                 .as_deref()
-                .is_some_and(|label| label.starts_with("Increment plugin counter, currently"))
+                .is_some_and(|label| label.starts_with(label_prefix))
                 && let Some(handler_id) = events.get("onPress")
             {
                 return Some(*handler_id);
             }
-            children.iter().find_map(find_counter_press)
+            if let Some(handler_id) = events.get("onPress") {
+                let mut text = String::new();
+                collect_text(node, &mut text);
+                if text.trim() == label_prefix {
+                    return Some(*handler_id);
+                }
+            }
+            children
+                .iter()
+                .find_map(|child| find_press(child, label_prefix))
         }
     }
 }
@@ -391,7 +400,7 @@ async fn panel_updates_follow_the_active_workspace_instance() {
     bridge
         .commands
         .send(BridgeCommand::SetPluginApprovals {
-            server_id,
+            server_id: server_id.clone(),
             allowed: ["local-example".to_owned()].into(),
         })
         .expect("approve the counter on this server");
@@ -403,6 +412,7 @@ async fn panel_updates_follow_the_active_workspace_instance() {
         bridge
             .commands
             .send(BridgeCommand::PluginWorkspaceInput {
+                theme: Default::default(),
                 host_label: "Fixture host".into(),
                 workspace_id: id.to_owned(),
                 workspace_name: name.to_owned(),
@@ -442,7 +452,7 @@ async fn panel_updates_follow_the_active_workspace_instance() {
     let initial_text = tree_text(initial_tree);
     assert!(initial_text.contains(&workspace_a_name));
     assert!(!initial_text.contains(&workspace_b_name));
-    let handler_id = find_counter_press(&initial_tree.root)
+    let handler_id = find_press(&initial_tree.root, "Increment plugin counter, currently")
         .expect("rendered counter pressable should carry an onPress handler id");
 
     bridge
@@ -479,6 +489,23 @@ async fn panel_updates_follow_the_active_workspace_instance() {
         !visible_b_text.contains("RPC counter: 1"),
         "workspace A's completed RPC must not overwrite workspace B: {visible_b_text}"
     );
+
+    bridge
+        .commands
+        .send(BridgeCommand::DispatchPluginUiEvent {
+            plugin_id: "local-example".to_owned(),
+            panel_id: "counter".to_owned(),
+            revision: visible_b_tree.revision,
+            handler_id: find_press(&visible_b_tree.root, "Read in workspace browser")
+                .expect("browser button"),
+        })
+        .expect("request workspace browser");
+    wait_for_event(&bridge.events, |event| {
+        matches!(event,
+            BridgeEvent::OpenPluginBrowser {plugin_id, url, workspace_id, server_id: host}
+            if plugin_id == "local-example" && url == "https://paseo.sh/docs/plugins" && workspace_id == &workspace_b_id && host == &server_id
+        )
+    });
 
     show_workspace(&workspace_a_id, &workspace_a_name, true);
     let restored_a_plugin = wait_for_counter_plugin(&bridge.events, "RPC counter: 0", false);

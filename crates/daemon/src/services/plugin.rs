@@ -115,13 +115,14 @@ impl PluginService {
         paseo_home: PathBuf,
         events: Arc<EventSources>,
         daemon_config: super::daemon_config::DaemonConfigStore,
+        agent: super::agent::AgentService,
     ) -> Self {
         Self {
             daemon_config,
             paseo_home,
             config_lifecycle: AsyncMutex::new(()),
             plugin_lifecycles: StdMutex::new(HashMap::new()),
-            runtime: PluginRuntimeController::new(events),
+            runtime: PluginRuntimeController::new(events, Some(agent)),
             shutting_down: AtomicBool::new(false),
         }
     }

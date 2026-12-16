@@ -39,6 +39,15 @@ impl PreferenceStore {
     pub fn in_memory() -> Self {
         Self::default()
     }
+    // Each window loads a snapshot. A second whole-file writer could roll back
+    // unrelated edits, including drafts, made in the primary since startup.
+    pub(crate) fn load_for_window(path: PathBuf, role: crate::live::WindowRole) -> Self {
+        let mut store = Self::load(path);
+        if role == crate::live::WindowRole::Project {
+            store.path = None;
+        }
+        store
+    }
     pub fn load(path: PathBuf) -> Self {
         let result = fs::read(&path).and_then(|bytes| {
             serde_json::from_slice::<Map<String, Value>>(&bytes).map_err(io::Error::from)

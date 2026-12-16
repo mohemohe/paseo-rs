@@ -97,9 +97,11 @@ fn interrupt_answers_nonpersistent_naming_request() {
         assistant["message"]["content"][0]["text"],
         r#"{"title":"Test workspace","branch":"test-workspace"}"#
     );
-    assert!(replies
-        .iter()
-        .any(|f| f["type"] == "result" && f["is_error"] == false));
+    assert!(
+        replies
+            .iter()
+            .any(|f| f["type"] == "result" && f["is_error"] == false)
+    );
 }
 
 #[test]
@@ -132,9 +134,11 @@ fn discovery_preserves_interactive_recordings() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
     let normal = frames(run(dir, STDIO, &[INIT, USER]));
-    assert!(normal[0]["response"]["response"]
-        .get("mcp_servers_applied")
-        .is_none());
+    assert!(
+        normal[0]["response"]["response"]
+            .get("mcp_servers_applied")
+            .is_none()
+    );
     let recordings =
         || ["argv.json", "stdin.jsonl"].map(|name| std::fs::read(dir.join(name)).unwrap());
     let before = recordings();
@@ -155,7 +159,9 @@ fn discovery_preserves_interactive_recordings() {
     for flags in [&[][..], &DISCOVERY[1..]] {
         let rejected = run(dir, flags, &[]);
         assert!(!rejected.status.success());
-        assert!(String::from_utf8_lossy(&rejected.stderr)
-            .contains("missing --permission-prompt-tool=stdio"));
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr)
+                .contains("missing --permission-prompt-tool=stdio")
+        );
     }
 }

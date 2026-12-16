@@ -48,6 +48,10 @@ pub enum PluginHostCommand {
         )]
         input: Option<Value>,
     },
+    TimelineAppendResult {
+        request_id: u64,
+        result: Result<paseo_protocol::AgentTimelineCursor, String>,
+    },
     Release {
         subscription_id: u64,
     },
@@ -149,6 +153,12 @@ pub enum PluginHostEvent {
         request_id: u64,
         #[serde(serialize_with = "encode_bytes", deserialize_with = "decode_bytes")]
         output: Vec<u8>,
+    },
+    /// Worker-originated request. Only the supervisor knows the plugin identity.
+    TimelineAppend {
+        request_id: u64,
+        agent_id: String,
+        item: paseo_protocol::AgentTimelineAppendItem,
     },
     SubscriptionEvent {
         subscription_id: u64,

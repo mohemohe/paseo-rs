@@ -1,5 +1,6 @@
 use super::*;
 use crate::preferences::SendShortcut;
+use crate::shortcuts::PANE_BINDINGS;
 
 pub(crate) struct ShortcutGroup {
     pub(crate) slug: &'static str,
@@ -41,8 +42,8 @@ pub(crate) const DESKTOP_SHORTCUTS: &[ShortcutGroup] = &[
     },
 ];
 pub(super) fn shortcuts_page(state: &State, t: &Theme) -> El {
-    page("settings-shortcuts", "ショートカット", None, t).children(DESKTOP_SHORTCUTS.iter().map(
-        |group| {
+    let mut content = page("settings-shortcuts", "ショートカット", None, t).children(
+        DESKTOP_SHORTCUTS.iter().map(|group| {
             let key = format!("settings-shortcuts-{}", group.slug);
             let rows = group
                 .actions
@@ -55,21 +56,41 @@ pub(super) fn shortcuts_page(state: &State, t: &Theme) -> El {
                             SendShortcut::ModEnter => &["⌘", "↵"],
                         },
                     };
-                    let caps = row().gap(3.).children(keys.iter().map(|&key| {
-                        el().px(4.)
-                            .py(2.)
-                            .radius(6.)
-                            .fill(t.surface3.alpha(0.5))
-                            .child(
-                                text(key.to_owned())
-                                    .font(type_scale::sm())
-                                    .color(t.foreground_muted),
-                            )
-                    }));
-                    setting_row(label, None, Some(caps), t)
+                    shortcut_row(label, keys.iter().copied().map(String::from), t)
                 })
                 .collect();
             section(key.clone(), group.title, t).child(card(format!("{key}-card"), rows, t))
-        },
-    ))
+        }),
+    );
+    if cfg!(target_os = "macos") {
+        let rows = PANE_BINDINGS
+            .iter()
+            .map(|binding| {
+                shortcut_row(
+                    binding.label,
+                    binding.chord.keycaps_on(rune::KeyPlatform::Mac),
+                    t,
+                )
+            })
+            .collect();
+        content = content.child(
+            section("settings-shortcuts-panes", "タブ＆ペイン", t).child(card(
+                "settings-shortcuts-panes-card",
+                rows,
+                t,
+            )),
+        );
+    }
+    content
+}
+
+fn shortcut_row(label: &str, keys: impl IntoIterator<Item = String>, t: &Theme) -> El {
+    let caps = row().gap(3.).children(keys.into_iter().map(|key| {
+        el().px(4.)
+            .py(2.)
+            .radius(6.)
+            .fill(t.surface3.alpha(0.5))
+            .child(text(key).font(type_scale::sm()).color(t.foreground_muted))
+    }));
+    setting_row(label, None, Some(caps), t)
 }

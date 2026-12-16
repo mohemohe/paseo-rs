@@ -123,7 +123,11 @@ Peer messages arrive as tool calls with `agentMessage.event` set to `message`. T
 
 A projected row keeps its first sequence for display identity and its last sequence for an inclusive fork cursor. The daemon curates the projected history through that boundary, leaving out reasoning. An in-flight fork has no boundary. The desktop captures the source settings and attaches the returned `chat_history` to a draft. Submission uses `agent.create.request` in the current workspace or `workspace.create.request` with an initial agent in the source checkout. The latter resolves attachments before provisioning and tracks both resources in the workspace creation receipt.
 
-Each workspace has one ordered list of `WorkspaceTabSlot` values. Initial agent order follows creation time and then ID. Directory updates append new agents and reconcile pending creations by ID so a draft keeps its slot among agent and plugin tabs regardless of response order.
+Each workspace owns a `WorkspaceLayout` with a split tree and a focused pane ID. Horizontal and vertical groups size their children by fraction. Each leaf owns its ordered `WorkspaceTabSlot` values and selection. Focus projects one leaf onto the desktop's active tab and single composer. The bridge subscribes to the visible agents together, with a separate history cursor and epoch for each agent. Only the focused agent drives attention clearing and history paging.
+
+The desktop writes `desktop-layout.json` version 2 in its home directory. Per server and workspace it saves the tree, sizes, focus and durable tabs (agents, plugin panels, setup and browser tabs with committed URLs). Version 1 loads as a single leaf. Restore drops transient drafts, pending creations and empty leaves. The file also records the last workspace and focus mode.
+
+Initial agent order follows creation time and then ID. Directory updates append new agents and reconcile pending creations by ID so a draft keeps its slot among agent and plugin tabs regardless of response order.
 
 ### Workspace directory and actions
 

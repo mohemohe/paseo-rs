@@ -27,6 +27,14 @@ pub(crate) fn default_scene(state: &mut State) {
     *state = State::default();
 }
 
+pub(crate) fn split_panes_scene(state: &mut State) {
+    use crate::state::PaneDirection;
+    default_scene(state);
+    state.split_pane(PaneDirection::Right);
+    open_plugin_panel_tab(state, MOCK_COUNTER_PLUGIN_ID, MOCK_COUNTER_PANEL_ID);
+    state.focus_adjacent_pane(PaneDirection::Left);
+}
+
 pub(crate) fn session_streaming_scene(state: &mut State) {
     default_scene(state);
     let workspace_id = state.selected_workspace.clone();
@@ -178,6 +186,7 @@ fn composer_tracks_scene(state: &mut State) {
         diagnostics: Vec::new(),
         command_center_items: Vec::new(),
         attachment_sources: Vec::new(),
+        timeline: Default::default(),
         composer_pills: checks
             .into_iter()
             .enumerate()
@@ -491,6 +500,7 @@ pub(crate) fn live_plugin_panel_scene(state: &mut State) {
         diagnostics: Vec::new(),
         command_center_items: Vec::new(),
         attachment_sources: Vec::new(),
+        timeline: Default::default(),
         composer_pills: Vec::new(),
     }];
     open_plugin_panel_tab(state, "local-example", "counter");
@@ -590,6 +600,37 @@ pub(crate) fn timeline_tools_scene(state: &mut State) {
     }
     crate::state::toggle_timeline_row(state, "work-entry-1-edit-a");
     crate::state::toggle_timeline_row(state, "entry-1-edit-a");
+}
+
+fn timeline_cards_scene(state: &mut State) {
+    default_scene(state);
+    let workspace = state.selected_workspace.clone();
+    let agent_id = state.selected_agent.clone();
+    if let Some(agent) = state.agent_mut(&workspace, &agent_id) {
+        agent.timeline.retain(|entry| entry.id == "entry-1");
+        agent.timeline.push(TimelineEntry{
+            id:"tasks".into(),kind:TimelineKind::Todo,title:"3件のタスクを作成".into(),
+            todos:serde_json::from_value(json!([
+                {"text":"検索条件を確認する","completed":true},
+                {"text":"フィルターを修正する","completed":false,"status":"in_progress","activeForm":"フィルターを修正中"},
+                {"text":"テストを実行する","completed":false}
+            ])).expect("scene tasks"),..Default::default()
+        });
+        agent.timeline.push(
+            TimelineEntry {
+                id: "plugin".into(),
+                ..Default::default()
+            }
+            .with_plugin(crate::timeline::PluginItem {
+                id: "item".into(),
+                plugin_id: "review".into(),
+                kind: "report".into(),
+                version: 1.into(),
+                data: json!({}),
+            }),
+        );
+    }
+    crate::state::toggle_timeline_row(state, "tasks");
 }
 
 /// A collapsed thought inside the open read group and a standalone thought
@@ -1078,6 +1119,7 @@ pub(crate) fn explorer_files(s: &mut State) {
 
 pub(crate) static SCENES: SceneTable = &[
     ("default", default_scene),
+    ("split-panes", split_panes_scene),
     ("explorer-files", explorer_files),
     ("explorer-rename", |s| {
         explorer_files(s);
@@ -1091,6 +1133,7 @@ pub(crate) static SCENES: SceneTable = &[
     ("timeline-find", timeline_find_scene),
     ("timeline-outline", timeline_outline_scene),
     ("timeline-tools", timeline_tools_scene),
+    ("timeline-cards", timeline_cards_scene),
     ("timeline-thinking", timeline_thinking_scene),
     ("timeline-collapsed-turn", timeline_collapsed_turn_scene),
     ("timeline-long-prompt", timeline_long_prompt_scene),
@@ -1099,6 +1142,10 @@ pub(crate) static SCENES: SceneTable = &[
     ("pending-permission", pending_permission_scene),
     ("plugin-counter", plugin_counter_scene),
     ("live-plugin-panel", live_plugin_panel_scene),
+    ("browser", |state| {
+        default_scene(state);
+        state.open_browser_tab(Some("https://example.org/docs".to_owned()));
+    }),
     ("disconnected", disconnected_scene),
     ("visible-error", visible_error_scene),
     ("onboarding", |state| {

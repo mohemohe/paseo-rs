@@ -121,6 +121,18 @@ pub(crate) fn button(
             .padding(4.0)
             .surface_fill(t.surface1)
             .inner_border(1.0);
+        if !group.root_path.trim().is_empty() {
+            let project = id.clone();
+            menu = menu.item(
+                MenuItem::new("新しいウィンドウで開く")
+                    .key(format!("project-menu-open-new-window-{id}"))
+                    .icon(&icons::EXTERNAL_LINK)
+                    .on_select(move |s: &mut State| {
+                        close(s);
+                        sidebar_actions::open_project_window(s, project.clone());
+                    }),
+            );
+        }
         if can_open(s.row_actions.local, &group.root_path) {
             let path = group.root_path.clone();
             menu = menu.item(
@@ -454,6 +466,99 @@ mod tests {
         let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
         rt.frame(0.0);
         (rt, rx)
+    }
+
+    #[test]
+    fn new_window_precedes_folder_and_dispatches_without_switching() {
+        let (mut rt, rx) = runtime();
+        rt.state.live_mode = false;
+        let original = rt.state.selected_workspace.clone();
+        rt.click("project-proj-awayuki-menu-button");
+        let key = "project-menu-open-new-window-proj-awayuki";
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("新しいウィンドウで開く"))
+        );
+        assert!(
+            rt.find(key).unwrap().1 < rt.find("project-menu-open-folder-proj-awayuki").unwrap().1
+        );
+        rt.click(key);
+        assert!(rt.state.row_actions.project.menu.is_none());
+        assert_eq!(rt.state.selected_workspace, original);
+        assert_eq!(
+            rt.state.outgoing_actions,
+            [crate::state::MockOutgoingAction::OpenProjectWindow {
+                project_id: "proj-awayuki".into(),
+                workspace_id: Some("ws-plugins".into()),
+            }]
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn project_window_respects_source_background_visibility() {
+        let mut source = State::default();
+        source.sidebar_layout.show_background = true;
+        for workspace in &mut source.workspaces {
+            workspace.background = true;
+        }
+        sidebar_actions::open_project_window(&mut source, "proj-awayuki".into());
+        let Some(crate::state::MockOutgoingAction::OpenProjectWindow {
+            project_id,
+            workspace_id,
+        }) = source.outgoing_actions.pop()
+        else {
+            panic!("expected project window");
+        };
+        let mut window = State::for_project_window(project_id, workspace_id);
+        window.enter_live_mode();
+        assert!(!window.sidebar_layout.show_background);
+        window.replace_live_workspaces(source.workspaces);
+        assert_eq!(window.selected_workspace, "ws-plugins");
+    }
+
+    #[test]
+    fn project_window_waits_for_its_first_row_and_selects_only_once() {
+        let mut state = State::for_project_window("proj-awayuki".into(), Some("gone".into()));
+        let rows = state.workspaces.clone();
+        state.enter_live_mode();
+        state.replace_live_workspaces(vec![]);
+        assert!(state.replace_live_workspaces(rows.clone()));
+        assert_eq!(state.selected_workspace, "ws-plugins");
+        assert_eq!(state.selected_agent, "agent-counter");
+        assert_eq!(state.workspaces.len(), rows.len());
+        sidebar_actions::open_workspace(&mut state, "ws-archlinux");
+        state.replace_live_workspaces(rows);
+        assert_eq!(state.selected_workspace, "ws-archlinux");
+    }
+
+    #[test]
+    fn project_window_pinned_only_and_empty_projects() {
+        let mut state = State::for_project_window("proj-tsukumo".into(), None);
+        let rows = state.workspaces.clone();
+        state.enter_live_mode();
+        state.replace_live_workspaces(rows.clone());
+        assert_eq!(state.selected_workspace, "ws-archlinux");
+
+        let mut empty = State::for_project_window("empty".into(), None);
+        empty.enter_live_mode();
+        empty.replace_live_workspaces(rows.clone());
+        assert!(empty.selected_workspace().is_none());
+        assert!(sidebar_actions::current_project(&empty).is_none());
+        empty.projects.push(crate::sidebar_model::ProjectInfo {
+            id: "empty".into(),
+            root_path: "/empty".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            sidebar_actions::current_project(&empty).unwrap().id,
+            "empty"
+        );
+        sidebar_actions::open_workspace(&mut empty, "ws-paseo");
+        empty.replace_live_workspaces(rows);
+        assert!(empty.initial_project.is_none());
+        assert_eq!(empty.selected_workspace, "ws-paseo");
     }
 
     #[test]

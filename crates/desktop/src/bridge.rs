@@ -88,6 +88,7 @@ pub(crate) fn queue_reply_for_test(
 mod add_project;
 pub use add_project::{AddProjectAction, AddProjectResult, supports_project_add};
 mod navigation;
+mod project_sync;
 mod setup;
 pub use setup::{SetupCommand, SetupUpdate};
 mod tracks;
@@ -412,6 +413,27 @@ impl DiagnosticsProbe {
     }
 }
 
+/// One timeline owner for the visible set. Only the focused agent owns a message queue.
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub struct ViewedAgents {
+    pub focused: Option<String>,
+    pub visible: BTreeSet<String>,
+}
+
+impl ViewedAgents {
+    fn from_command(command: BridgeCommand) -> Self {
+        match command {
+            BridgeCommand::ViewAgents(agents) => agents,
+            BridgeCommand::SelectAgent { agent_id } => Self {
+                focused: Some(agent_id.clone()),
+                visible: BTreeSet::from([agent_id]),
+            },
+            BridgeCommand::DeselectAgent => Self::default(),
+            _ => unreachable!("expected a timeline selection"),
+        }
+    }
+}
+
 /// Commands sent by the UI thread to the daemon bridge.
 #[derive(Clone, PartialEq)]
 pub enum BridgeCommand {
@@ -520,6 +542,7 @@ pub enum BridgeCommand {
     SelectAgent {
         agent_id: String,
     },
+    ViewAgents(ViewedAgents),
     FetchOlderTimeline {
         agent_id: String,
         cursor: AgentTimelineCursor,
@@ -593,8 +616,10 @@ pub enum BridgeCommand {
     FetchPluginLogs {
         plugin_id: String,
     },
+    PluginTimelineRows(crate::state::PluginRows),
     /// Update the workspace identity supplied to plugin workspace-panel rendering.
     PluginWorkspaceInput {
+        theme: crate::theme::PluginTheme,
         host_label: String,
         workspace_id: String,
         workspace_name: String,
@@ -733,6 +758,7 @@ impl std::fmt::Debug for BridgeCommand {
                 .debug_struct("SelectAgent")
                 .field("agent_id", agent_id)
                 .finish(),
+            Self::ViewAgents(agents) => formatter.debug_tuple("ViewAgents").field(agents).finish(),
             Self::FetchOlderTimeline {
                 agent_id,
                 cursor,
@@ -798,6 +824,10 @@ impl std::fmt::Debug for BridgeCommand {
             Self::FetchPluginLogs { plugin_id } => formatter
                 .debug_struct("FetchPluginLogs")
                 .field("plugin_id", plugin_id)
+                .finish(),
+            Self::PluginTimelineRows(rows) => formatter
+                .debug_tuple("PluginTimelineRows")
+                .field(&rows.len())
                 .finish(),
             Self::PluginWorkspaceInput { workspace_id, .. } => formatter
                 .debug_struct("PluginWorkspaceInput")
@@ -1389,6 +1419,12 @@ pub enum BridgeEvent {
         agent_id: Option<String>,
         location: String,
     },
+    OpenPluginBrowser {
+        plugin_id: String,
+        url: String,
+        workspace_id: String,
+        server_id: String,
+    },
     PluginPanelsUpdated {
         plugins: Vec<PluginRuntimeSnapshot>,
     },
@@ -1611,6 +1647,19 @@ pub fn composer_test_channels(
 /// Start the dedicated bridge thread. The returned command sender is stored in desktop `State`;
 /// `events` is drained by `AppSpec::poll` on the UI thread.
 pub fn spawn(options: BridgeOptions, waker: BridgeWaker) -> io::Result<BridgeHandle> {
+    spawn_for_window(options, waker, crate::live::WindowRole::Primary)
+}
+
+pub(crate) fn spawn_for_window(
+    mut options: BridgeOptions,
+    waker: BridgeWaker,
+    role: crate::live::WindowRole,
+) -> io::Result<BridgeHandle> {
+    if role == crate::live::WindowRole::Project {
+        // Follow this home's published PID lock, including across restarts.
+        // A project window must never own (and thus shut down) the daemon.
+        options.auto_start_daemon = false;
+    }
     let (commands, command_receiver) = std::sync::mpsc::channel();
     let (events, event_receiver) = std::sync::mpsc::channel();
     let (done, done_receiver) = std::sync::mpsc::channel();
@@ -1626,7 +1675,7 @@ pub fn spawn(options: BridgeOptions, waker: BridgeWaker) -> io::Result<BridgeHan
             match runtime {
                 Ok(runtime) => {
                     let runtime_shutdown_timeout = options.daemon_shutdown_timeout;
-                    runtime.block_on(run_bridge(options, waker, command_receiver, events));
+                    runtime.block_on(run_bridge(options, waker, command_receiver, events, role));
                     runtime.shutdown_timeout(runtime_shutdown_timeout);
                 }
                 Err(error) => {
@@ -1805,18 +1854,20 @@ struct DirectoryState {
     setup_reply: Option<ProjectReply<SetupUpdate>>,
     headers: Option<(ProjectReply<ProjectHeaders>, ProjectHeaders)>,
     /// Projects the host listed (`project.list`, `emptyProjects`, a removal's `emptyProject`).
-    projects: BTreeMap<String, WorkspaceProjectDescriptor>,
+    projects: project_sync::Replica,
     /// The host's `serverId`, which seeds upstream's project view keys.
     server_id: String,
     /// The `project.list.request` sent on this connection, when the host serves it.
     project_list_request: Option<String>,
+    pending_projects: Vec<ProjectUpdatePayload>,
+    project_baseline_needed: bool,
     /// The project list last handed to the UI.
     shown_projects: Option<Vec<ProjectInfo>>,
 }
 
 impl DirectoryState {
     fn remove_project(&mut self, id: &str) -> bool {
-        self.projects.remove(id);
+        self.projects.rows.remove(id);
         let before = self.workspaces.len();
         self.workspaces
             .retain(|_, workspace| workspace.project_id != id);
@@ -1843,11 +1894,13 @@ impl DirectoryState {
             next_local_timeline_seq: 1,
             reads_in_flight: HashMap::new(),
             shown: ShownTimelines::default(),
-            projects: BTreeMap::new(),
+            projects: Default::default(),
             setup_reply: None,
             headers: None,
             server_id: String::new(),
             project_list_request: None,
+            pending_projects: Vec::new(),
+            project_baseline_needed: false,
             shown_projects: None,
         }
     }
@@ -2059,7 +2112,7 @@ struct LiveActions {
 
 /// The owned timeline and session-event subscriptions of the events connection, held the way
 /// upstream's app holds them: one events subscription per connection, and one timeline
-/// subscription for the agent whose timeline is shown, replaced make-before-break (the new
+/// subscription for all visible agents, replaced make-before-break (the new
 /// subscription is requested first; the previous one is released after the host accepted it).
 ///
 /// A legacy host without `selectiveAgentTimeline` / `explicitEventSubscriptions` gets no such
@@ -2074,8 +2127,10 @@ struct LiveSubscriptions {
     timeline_current: Option<LiveSubscription>,
     timeline_pending: Option<PendingSubscription>,
     /// Bound to the pending subscription, never shared with a superseding request.
-    checking: Option<(u64, AgentTimelineCursor)>,
-    confirmed: Option<ConfirmedTimeline>,
+    checking: BTreeMap<String, (u64, AgentTimelineCursor)>,
+    confirmed: HashMap<String, ConfirmedTimeline>,
+    /// Generations already requested during each agent's continuous visibility.
+    requested: HashMap<String, u64>,
     events_pending: Option<PendingSubscription>,
     events_current: Option<LiveSubscription>,
     /// Request ids of `subscription.release.request`s awaiting their echo.
@@ -2084,7 +2139,6 @@ struct LiveSubscriptions {
 
 #[derive(Debug)]
 struct ConfirmedTimeline {
-    agent_id: String,
     generation: u64,
     cursor: AgentTimelineCursor,
     snapshot: Option<AgentSnapshot>,
@@ -2111,11 +2165,14 @@ impl LiveSubscriptions {
     /// current (or already requested) subscription covers it. Nothing is sent while no
     /// subscription exists and no agent is shown; deselecting shrinks it to `[]`, as upstream's
     /// viewed-timeline owner does.
-    fn begin_timeline_request(&mut self, desired: Option<&str>) -> Option<(String, Vec<String>)> {
+    fn begin_timeline_request<'a>(
+        &mut self,
+        desired: impl IntoIterator<Item = &'a str>,
+    ) -> Option<(String, Vec<String>)> {
         if !self.timeline_enabled {
             return None;
         }
-        let agent_ids: Vec<String> = desired.map(str::to_owned).into_iter().collect();
+        let agent_ids: Vec<String> = desired.into_iter().map(str::to_owned).collect();
         let target = self
             .timeline_pending
             .as_ref()
@@ -2131,8 +2188,8 @@ impl LiveSubscriptions {
             _ => {}
         }
         let request_id = new_request_id();
-        self.checking = None;
-        self.confirmed = None;
+        self.checking.clear();
+        self.confirmed.clear();
         self.timeline_pending = Some(PendingSubscription::new(
             request_id.clone(),
             agent_ids.clone(),
@@ -2144,16 +2201,21 @@ impl LiveSubscriptions {
         &mut self,
         client: &DaemonClient,
         shown: &ShownTimelines,
-        desired: Option<&str>,
+        desired: &ViewedAgents,
     ) -> Option<SessionInboundMessage> {
-        let (request, agents) = self.begin_timeline_request(desired)?;
-        let cursors = desired
-            .filter(|_| client.supports_timeline_freshness_check())
-            .and_then(|id| {
-                let cursor = shown.resume_cursor(id)?;
-                self.checking = Some((shown.generation(id), cursor.clone()));
-                Some(BTreeMap::from([(id.to_owned(), cursor)]))
-            });
+        let (request, agents) =
+            self.begin_timeline_request(desired.visible.iter().map(String::as_str))?;
+        let mut cursors = BTreeMap::new();
+        if client.supports_timeline_freshness_check() {
+            for id in &agents {
+                if let Some(cursor) = shown.resume_cursor(id) {
+                    self.checking
+                        .insert(id.clone(), (shown.generation(id), cursor.clone()));
+                    cursors.insert(id.clone(), cursor);
+                }
+            }
+        }
+        let cursors = (!cursors.is_empty()).then_some(cursors);
         Some(client.timeline_subscription_request(&request, agents, cursors))
     }
 
@@ -2223,7 +2285,8 @@ impl LiveSubscriptions {
                 .as_ref()
                 .is_some_and(|pending| pending.agent_ids.iter().any(|id| id == agent_id))
         {
-            self.checking = None;
+            self.checking.remove(agent_id);
+            self.requested.remove(agent_id);
         }
         routed
     }
@@ -2262,21 +2325,29 @@ impl LiveSubscriptions {
                 if matches_pending {
                     let subscription_id = self.accepted_id(payload.subscription_id.as_ref())?;
                     if let Some(pending) = self.timeline_pending.take() {
-                        if let Some((generation, cursor)) = self.checking.take()
-                            && let Some(id) = pending.agent_ids.first()
-                            && payload.timelines.as_ref().and_then(|map| map.get(id))
-                                == Some(&TimelineFreshness::Current)
-                        {
-                            self.confirmed = Some(ConfirmedTimeline {
-                                agent_id: id.clone(),
-                                generation,
-                                cursor,
-                                snapshot: payload
-                                    .agents
-                                    .as_ref()
-                                    .and_then(|agents| agents.get(id))
-                                    .cloned(),
-                            });
+                        for (id, (generation, cursor)) in std::mem::take(&mut self.checking) {
+                            match payload.timelines.as_ref().and_then(|map| map.get(&id)) {
+                                Some(TimelineFreshness::Behind) => {
+                                    // Even a continuously visible pane can need a catch-up.
+                                    self.requested.remove(&id);
+                                    continue;
+                                }
+                                Some(TimelineFreshness::Current)
+                                    if !self.requested.contains_key(&id) => {}
+                                _ => continue,
+                            }
+                            self.confirmed.insert(
+                                id.clone(),
+                                ConfirmedTimeline {
+                                    generation,
+                                    cursor,
+                                    snapshot: payload
+                                        .agents
+                                        .as_ref()
+                                        .and_then(|agents| agents.get(&id))
+                                        .cloned(),
+                                },
+                            );
                         }
                         let previous = self.timeline_current.replace(LiveSubscription {
                             request_id: pending.request_id,
@@ -3155,11 +3226,13 @@ fn event_stream_error(
 
 #[derive(Default)]
 struct ReconnectState {
+    role: crate::live::WindowRole,
     daemon: DaemonLifecycle,
     host_id: String,
     host_tasks: JoinSet<()>,
     shown_timelines: ShownTimelines,
     labels: BTreeMap<String, LabelReplica>,
+    projects: BTreeMap<String, project_sync::Replica>,
 }
 
 #[derive(Default)]
@@ -3192,15 +3265,19 @@ async fn run_bridge(
     waker: BridgeWaker,
     commands: Receiver<BridgeCommand>,
     events: Sender<BridgeEvent>,
+    role: crate::live::WindowRole,
 ) {
     let mut backoff = options.reconnect_initial;
 
-    let mut desired_agent: Option<String> = None;
-    let mut cache = ReconnectState::default();
+    let mut viewed = ViewedAgents::default();
+    let mut cache = ReconnectState {
+        role,
+        ..Default::default()
+    };
     let prepared_sends = SharedPreparedSends::default();
 
     loop {
-        if drain_disconnected_commands(&commands, &mut desired_agent, &events, &waker) {
+        if drain_disconnected_commands(&commands, &mut viewed, &events, &waker) {
             break;
         }
 
@@ -3222,7 +3299,7 @@ async fn run_bridge(
                     &mut cache.daemon,
                     backoff,
                     &commands,
-                    &mut desired_agent,
+                    &mut viewed,
                     &events,
                     &waker,
                 )
@@ -3271,7 +3348,7 @@ async fn run_bridge(
             &commands,
             &events,
             &waker,
-            &mut desired_agent,
+            &mut viewed,
             &mut cache,
             &prepared_sends,
         )
@@ -3306,7 +3383,7 @@ async fn run_bridge(
             &mut cache.daemon,
             backoff,
             &commands,
-            &mut desired_agent,
+            &mut viewed,
             &events,
             &waker,
         )
@@ -3413,7 +3490,7 @@ fn dropped_composer_command_events(command: BridgeCommand) -> Vec<BridgeEvent> {
 
 fn drain_disconnected_commands(
     commands: &Receiver<BridgeCommand>,
-    desired_agent: &mut Option<String>,
+    viewed: &mut ViewedAgents,
     events: &Sender<BridgeEvent>,
     waker: &BridgeWaker,
 ) -> bool {
@@ -3439,8 +3516,12 @@ fn drain_disconnected_commands(
                     explorer_event(command, Err("Daemon disconnected".into())),
                 );
             }
-            Ok(BridgeCommand::SelectAgent { agent_id }) => {
-                *desired_agent = Some(agent_id);
+            Ok(
+                command @ (BridgeCommand::SelectAgent { .. }
+                | BridgeCommand::DeselectAgent
+                | BridgeCommand::ViewAgents(_)),
+            ) => {
+                *viewed = ViewedAgents::from_command(command);
             }
             Ok(BridgeCommand::RetryTimeline { agent_id }) => {
                 emit(
@@ -3509,9 +3590,6 @@ fn drain_disconnected_commands(
                         result: Err("Host disconnected".into()),
                     },
                 );
-            }
-            Ok(BridgeCommand::DeselectAgent) => {
-                *desired_agent = None;
             }
             Ok(
                 command @ (BridgeCommand::SendMessage(_)
@@ -3678,6 +3756,7 @@ fn drain_disconnected_commands(
             | Ok(BridgeCommand::DisablePlugin { .. })
             | Ok(BridgeCommand::ReloadPlugin { .. })
             | Ok(BridgeCommand::FetchPluginLogs { .. })
+            | Ok(BridgeCommand::PluginTimelineRows(_))
             | Ok(BridgeCommand::PluginWorkspaceInput { .. })
             | Ok(BridgeCommand::DispatchPluginUiEvent { .. })
             | Ok(BridgeCommand::PressPluginComposerPill { .. })
@@ -3701,7 +3780,7 @@ async fn wait_backoff(
     daemon: &mut DaemonLifecycle,
     duration: Duration,
     commands: &Receiver<BridgeCommand>,
-    desired_agent: &mut Option<String>,
+    viewed: &mut ViewedAgents,
     events: &Sender<BridgeEvent>,
     waker: &BridgeWaker,
 ) -> bool {
@@ -3716,7 +3795,7 @@ async fn wait_backoff(
             }
             _ = &mut deadline => return false,
             _ = command_tick.tick() => {
-                if drain_disconnected_commands(commands, desired_agent, events, waker) {
+                if drain_disconnected_commands(commands, viewed, events, waker) {
                     return true;
                 }
             }
@@ -4055,7 +4134,7 @@ async fn run_connected(
     commands: &Receiver<BridgeCommand>,
     events: &Sender<BridgeEvent>,
     waker: &BridgeWaker,
-    desired_agent: &mut Option<String>,
+    viewed: &mut ViewedAgents,
     cache: &mut ReconnectState,
     prepared_sends: &SharedPreparedSends,
 ) -> LoopExit {
@@ -4115,6 +4194,7 @@ async fn run_connected(
         waker.clone(),
         &home,
         events_client.server_info().server_id.as_str(),
+        cache.role,
     ) {
         Ok(supervisor) => Some(supervisor),
         Err(error) => {
@@ -4130,8 +4210,6 @@ async fn run_connected(
         }
     };
 
-    // The agent whose history was requested for the selection, with the generation of that read.
-    let mut requested_agent: Option<(String, u64)> = None;
     let mut older_reads = HashMap::<String, OlderRequest>::new();
     let mut live = LiveSubscriptions::for_client(&events_client);
     let mut sidebar = SidebarRequests::default();
@@ -4206,10 +4284,13 @@ async fn run_connected(
             replica,
         ));
     }
+    let cached = cache.projects.remove(&directory.server_id);
     let project_list = events_client.supports_project_list().then(|| {
-        let request_id = new_request_id();
-        directory.project_list_request = Some(request_id.clone());
-        paseo_client::project_list_request(&request_id, None)
+        let sync = events_client.supports_directory_sync();
+        if sync {
+            directory.projects = cached.unwrap_or_default();
+        }
+        directory.request_projects(sync)
     });
     // The footer's usage is read on connect and every five minutes (upstream `useUsageHostReports`).
     let mut usage_due = usage_supported.then(|| time::Instant::now() + USAGE_POLL_INTERVAL);
@@ -4218,11 +4299,12 @@ async fn run_connected(
     let initial_requests = [
         hosts_request.as_deref().map(|id| paseo_client::hosts_list_request(id, true)),
         live.events_request(&events_client),
-        desired_agent
+        viewed
+            .focused
             .as_deref()
             .filter(|_| queue_supported)
             .map(|id| queue.subscribe(id)),
-        live.subscribe_timeline(&events_client, &directory.shown, desired_agent.as_deref()),
+        live.subscribe_timeline(&events_client, &directory.shown, viewed),
         usage_supported.then(|| sidebar.usage_request(false)),
         project_list,
         sidebar.labels.as_mut().map(LabelSubscription::request),
@@ -4234,6 +4316,7 @@ async fn run_connected(
             }
             control_task.abort();
             composer_task.abort();
+            directory.save_projects(&mut cache.projects);
             if let Some(labels) = sidebar.labels {
                 cache.labels.insert(directory.server_id, labels.replica);
             }
@@ -4366,7 +4449,7 @@ async fn run_connected(
                             && !refetch_replaced_timeline(
                                 &mut directory,
                                 &control_commands,
-                                &mut requested_agent,
+                                &mut live.requested,
                                 agent_id,
                                 events,
                                 waker,
@@ -4425,7 +4508,7 @@ async fn run_connected(
                         }
                         if sidebar.finish_add_project(&message, |project| {
                             // Apply the response even if the project.update push has not arrived yet.
-                            directory.projects.insert(project.project_id.clone(), project.clone());
+                            directory.projects.rows.insert(project.project_id.clone(), project.clone());
                             emit_projects(&mut directory, events, waker);
                         }) {
                             waker();
@@ -4475,23 +4558,20 @@ async fn run_connected(
                         if !process_session_message(&mut directory, &live, message, events, waker) {
                             break 'connected LoopExit::Shutdown;
                         }
-                        if directory.ready()
-                            && let Some(agent_id) = desired_agent.clone()
-                            && live.timeline_ready_for(&agent_id)
-                        {
-                            request_agent_fetch(
-                                &control_commands,
-                                &mut requested_agent,
-                                &mut directory,
-                                agent_id, &mut live, events, waker,
-                            );
+                        if directory.project_baseline_needed {
+                            let request = directory.request_projects(true);
+                            if let Err(error) = events_client.send(request).await {
+                                break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                            }
                         }
+                        live.request_visible_history(viewed, &control_commands, &mut directory, events, waker);
                         if directory.ready()
                             && let Some(supervisor) = &plugin_panels
                         {
-                            supervisor.send(PluginPanelCommand::AgentsChanged(plugin_agents(
-                                &directory,
-                            )));
+                            supervisor.send(PluginPanelCommand::DirectoryChanged {
+                                agents: plugin_agents(&directory),
+                                workspace_ids: directory.workspaces.keys().cloned().collect(),
+                            });
                         }
                     }
                     // A retry or timeout may have retired the request. A late
@@ -4505,6 +4585,17 @@ async fn run_connected(
                         if let paseo_client::ClientError::Rpc { request_id, .. }
                             | paseo_client::ClientError::InvalidResponse { request_id, .. } = &error
                         {
+                            if directory.project_list_request.as_ref() == Some(request_id) {
+                                directory.project_list_request = None;
+                                directory.projects.cursor = None;
+                                for update in std::mem::take(&mut directory.pending_projects) {
+                                    directory.apply_project_update(update);
+                                }
+                                emit_projects(&mut directory, events, waker);
+                                if directory.ready() {
+                                    emit_directory(&mut directory, events, waker);
+                                }
+                            }
                             queue.reject(request_id);
                         }
                         sidebar_rejection(&mut sidebar, error)
@@ -4520,17 +4611,7 @@ async fn run_connected(
                         Err(error) => match event_stream_error(&directory, &mut live, error) {
                             EventStreamError::Ignored => {}
                             EventStreamError::SubscriptionFallback => {
-                                if directory.ready()
-                                    && let Some(agent_id) = desired_agent.clone()
-                                    && live.timeline_ready_for(&agent_id)
-                                {
-                                    request_agent_fetch(
-                                        &control_commands,
-                                        &mut requested_agent,
-                                        &mut directory,
-                                        agent_id, &mut live, events, waker,
-                                    );
-                                }
+                                live.request_visible_history(viewed, &control_commands, &mut directory, events, waker);
                             }
                             EventStreamError::Rejected {
                                 event,
@@ -4621,7 +4702,7 @@ async fn run_connected(
                         let older_request = Some(request.request_id);
                         let event = match result {
                             Ok(history) if history.reset || history.epoch.as_ref() != Some(&request.cursor.epoch) => {
-                                if !refetch_replaced_timeline(&mut directory, &control_commands, &mut requested_agent, agent_id, events, waker) {
+                                if !refetch_replaced_timeline(&mut directory, &control_commands, &mut live.requested, agent_id, events, waker) {
                                     break 'connected LoopExit::Shutdown;
                                 }
                                 continue 'connected;
@@ -4662,12 +4743,7 @@ async fn run_connected(
                             // their snapshot must not list the agent again. The directory
                             // subscription alone decides membership; a later listing reads the
                             // history again.
-                            if requested_agent
-                                .as_ref()
-                                .is_some_and(|(requested, _)| *requested == agent_id)
-                            {
-                                requested_agent = None;
-                            }
+                            live.requested.remove(&agent_id);
                             continue 'connected;
                         }
                         let new_epoch = history.epoch.clone().filter(|epoch| {
@@ -4783,12 +4859,7 @@ async fn run_connected(
                         }
                     }
                     Some(ControlEvent::Failed { agent_id, kind, message }) => {
-                        if requested_agent
-                            .as_ref()
-                            .is_some_and(|(requested, _)| *requested == agent_id)
-                        {
-                            requested_agent = None;
-                        }
+                        live.requested.remove(&agent_id);
                         let _ = emit(
                             events,
                             waker,
@@ -4905,7 +4976,7 @@ async fn run_connected(
                         }
                     }
                     Some(ControlEvent::RefetchTimeline(agent_id)) => {
-                        if !refetch_replaced_timeline(&mut directory, &control_commands, &mut requested_agent, agent_id, events, waker) {
+                        if !refetch_replaced_timeline(&mut directory, &control_commands, &mut live.requested, agent_id, events, waker) {
                             break 'connected LoopExit::Shutdown;
                         }
                     }
@@ -5055,7 +5126,7 @@ async fn run_connected(
                             }
                         }
                         Ok(BridgeCommand::SyncQueue { agent_id }) => {
-                            if queue_supported && desired_agent.as_ref() == Some(&agent_id)
+                            if queue_supported && viewed.focused.as_ref() == Some(&agent_id)
                                 && let Err(error) = queue.select(&mut events_client, &mut live, Some(&agent_id)).await
                             {
                                 break 'connected LoopExit::Disconnected(connection_lost_reason(error));
@@ -5106,55 +5177,31 @@ async fn run_connected(
                             }
                         }
                         Ok(BridgeCommand::RetryTimeline { agent_id }) => {
-                            if desired_agent.as_ref() == Some(&agent_id) && directory.ready() && live.timeline_ready_for(&agent_id) {
-                                requested_agent = None;
-                                live.confirmed = None;
-                                request_agent_fetch(&control_commands, &mut requested_agent, &mut directory, agent_id, &mut live, events, waker);
+                            if viewed.focused.as_ref() == Some(&agent_id) && directory.ready() && live.timeline_ready_for(&agent_id) {
+                                live.requested.remove(&agent_id);
+                                live.confirmed.remove(&agent_id);
+                                request_agent_fetch(&control_commands, &mut directory, &agent_id, &mut live, events, waker);
                             } else {
                                 emit(events, waker, BridgeEvent::AgentTimelineFailed { agent_id, older_request: None });
                             }
                         }
-                        Ok(BridgeCommand::SelectAgent { agent_id }) => {
-                            // A -> B -> A may supersede B before its subscription is accepted.
-                            // The previous A read cannot answer this new subscription.
-                            if desired_agent.as_ref() != Some(&agent_id) {
-                                requested_agent = None;
-                            }
-                            *desired_agent = Some(agent_id.clone());
-                            if queue_supported && queue.selected() != Some(agent_id.as_str())
-                                && let Err(error) = queue.select(&mut events_client, &mut live, Some(&agent_id)).await
+                        Ok(command @ (BridgeCommand::SelectAgent { .. } | BridgeCommand::DeselectAgent | BridgeCommand::ViewAgents(_))) => {
+                            *viewed = ViewedAgents::from_command(command);
+                            // A -> B -> A may supersede B before the host accepted it.
+                            // Keep reads only for continuously visible agents.
+                            live.requested.retain(|id, _| viewed.visible.contains(id));
+                            let focused = viewed.focused.as_deref();
+                            if queue_supported && queue.selected() != focused
+                                && let Err(error) = queue.select(&mut events_client, &mut live, focused).await
                             {
                                 break 'connected LoopExit::Disconnected(connection_lost_reason(error));
                             }
-                            if let Some(message) = live.subscribe_timeline(&events_client, &directory.shown, Some(&agent_id))
+                            if let Some(message) = live.subscribe_timeline(&events_client, &directory.shown, viewed)
                                 && let Err(error) = events_client.send(message).await
                             {
-                                break 'connected LoopExit::Disconnected(connection_lost_reason(
-                                    error,
-                                ));
-                            }
-                            if directory.ready() && live.timeline_ready_for(&agent_id) {
-                                request_agent_fetch(
-                                    &control_commands,
-                                    &mut requested_agent,
-                                    &mut directory,
-                                    agent_id, &mut live, events, waker,
-                                );
-                            }
-                        }
-                        Ok(BridgeCommand::DeselectAgent) => {
-                            *desired_agent = None;
-                            requested_agent = None;
-                            if let Err(error) = queue.select(&mut events_client, &mut live, None).await {
                                 break 'connected LoopExit::Disconnected(connection_lost_reason(error));
                             }
-                            if let Some(message) = live.subscribe_timeline(&events_client, &directory.shown, None)
-                                && let Err(error) = events_client.send(message).await
-                            {
-                                break 'connected LoopExit::Disconnected(connection_lost_reason(
-                                    error,
-                                ));
-                            }
+                            live.request_visible_history(viewed, &control_commands, &mut directory, events, waker);
                         }
                         Ok(BridgeCommand::SendPrompt { agent_id, text }) => {
                             queue_composer_command(
@@ -5397,7 +5444,13 @@ async fn run_connected(
                                 waker,
                             );
                         }
+                        Ok(BridgeCommand::PluginTimelineRows(rows)) => {
+                            if let Some(supervisor) = &plugin_panels {
+                                supervisor.send(PluginPanelCommand::TimelineRows(rows));
+                            }
+                        }
                         Ok(BridgeCommand::PluginWorkspaceInput {
+                            theme,
                             host_label,
                             workspace_id,
                             workspace_name,
@@ -5408,6 +5461,7 @@ async fn run_connected(
                             sidebar.select_checkout(directory.workspaces.get(&workspace_id));
                             if let Some(supervisor) = &plugin_panels {
                                 supervisor.send(PluginPanelCommand::WorkspaceChanged {
+                                    theme,
                                     host_label,
                                     workspace_id,
                                     workspace_name,
@@ -5690,6 +5744,7 @@ async fn run_connected(
         search.reply.send(Err("ホストとの接続が切れました".into()));
         waker();
     }
+    directory.save_projects(&mut cache.projects);
     if let Some(labels) = sidebar.labels {
         if let Some(release) = labels.release() {
             // Lost transports implicitly release. On a clean exit explicitly relinquish
@@ -5903,7 +5958,7 @@ fn schedule_initial_plugin_list_retry(
 fn refetch_replaced_timeline(
     directory: &mut DirectoryState,
     control_commands: &tokio_mpsc::Sender<ControlCommand>,
-    requested_agent: &mut Option<(String, u64)>,
+    requested: &mut HashMap<String, u64>,
     agent_id: String,
     events: &Sender<BridgeEvent>,
     waker: &BridgeWaker,
@@ -5937,11 +5992,8 @@ fn refetch_replaced_timeline(
     {
         directory.note_read_sent(&agent_id, None);
         // This read answers the selection's request too; no second read of the generation.
-        if requested_agent
-            .as_ref()
-            .is_some_and(|(requested, _)| *requested == agent_id)
-        {
-            *requested_agent = Some((agent_id, generation));
+        if let Some(at) = requested.get_mut(&agent_id) {
+            *at = generation;
         }
     } else {
         let _ = emit(
@@ -5956,53 +6008,76 @@ fn refetch_replaced_timeline(
     true
 }
 
+impl LiveSubscriptions {
+    fn request_visible_history(
+        &mut self,
+        viewed: &ViewedAgents,
+        control_commands: &tokio_mpsc::Sender<ControlCommand>,
+        directory: &mut DirectoryState,
+        events: &Sender<BridgeEvent>,
+        waker: &BridgeWaker,
+    ) {
+        if !directory.ready() {
+            return;
+        }
+        // Give the focused pane the first slot on the control connection.
+        for id in viewed.focused.iter().chain(
+            viewed
+                .visible
+                .iter()
+                .filter(|id| Some(*id) != viewed.focused.as_ref()),
+        ) {
+            if self.timeline_ready_for(id) {
+                request_agent_fetch(control_commands, directory, id, self, events, waker);
+            }
+        }
+    }
+}
+
 fn request_agent_fetch(
     control_commands: &tokio_mpsc::Sender<ControlCommand>,
-    requested_agent: &mut Option<(String, u64)>,
     directory: &mut DirectoryState,
-    agent_id: String,
+    agent_id: &str,
     live: &mut LiveSubscriptions,
     events: &Sender<BridgeEvent>,
     waker: &BridgeWaker,
 ) {
     // Only an agent the directory lists is read: upstream answers exact-id reads of archived
     // agents too, and their snapshot would list the agent again.
-    if !directory.agents.contains_key(&agent_id) {
+    if !directory.agents.contains_key(agent_id) {
         return;
     }
-    let generation = directory.shown.generation(&agent_id);
+    let generation = directory.shown.generation(agent_id);
     // A read of an older generation was taken before the agent's shown rows were dropped; its
     // reply is discarded, so the history is requested again.
-    if requested_agent
-        .as_ref()
-        .is_some_and(|(requested, at)| *requested == agent_id && *at == generation)
-    {
+    if live.requested.get(agent_id) == Some(&generation) {
         return;
     }
-    let resume = directory.shown.resume_cursor(&agent_id);
-    if let Some(confirmed) = live.confirmed.take()
-        && confirmed.agent_id == agent_id
+    let resume = directory.shown.resume_cursor(agent_id);
+    if let Some(confirmed) = live.confirmed.remove(agent_id)
         && confirmed.generation == generation
         && resume.as_ref() == Some(&confirmed.cursor)
     {
         // A subscription can be acknowledged before bootstrap completes. Only update
         // a still-listed agent, and don't overwrite a subsequent directory update.
         if let Some(snapshot) = confirmed.snapshot
-            && let Some(record) = directory.agents.get_mut(&agent_id)
+            && let Some(record) = directory.agents.get_mut(agent_id)
             && snapshot.id == agent_id
             && snapshot.updated_at >= record.snapshot.updated_at
         {
             record.snapshot = snapshot;
             emit_directory(directory, events, waker);
         }
-        if !directory.reads_in_flight.contains_key(&agent_id) {
-            directory.shown.finish_catch_up(&agent_id);
+        if !directory.reads_in_flight.contains_key(agent_id) {
+            directory.shown.finish_catch_up(agent_id);
         }
-        *requested_agent = Some((agent_id.clone(), generation));
+        live.requested.insert(agent_id.to_owned(), generation);
         emit(
             events,
             waker,
-            BridgeEvent::AgentTimelineCurrent { agent_id },
+            BridgeEvent::AgentTimelineCurrent {
+                agent_id: agent_id.to_owned(),
+            },
         );
         return;
     }
@@ -6010,16 +6085,16 @@ fn request_agent_fetch(
         .try_send(ControlCommand::FetchAgent {
             generation,
             resume: resume.clone(),
-            agent_id: agent_id.clone(),
+            agent_id: agent_id.to_owned(),
         })
         .is_ok()
     {
-        directory.note_read_sent(&agent_id, resume);
+        directory.note_read_sent(agent_id, resume);
         emit(
             events,
             waker,
             BridgeEvent::AgentTimelineLoading {
-                agent_id: agent_id.clone(),
+                agent_id: agent_id.to_owned(),
             },
         );
     } else {
@@ -6027,12 +6102,12 @@ fn request_agent_fetch(
             events,
             waker,
             BridgeEvent::AgentTimelineFailed {
-                agent_id: agent_id.clone(),
+                agent_id: agent_id.to_owned(),
                 older_request: None,
             },
         );
     }
-    *requested_agent = Some((agent_id, generation));
+    live.requested.insert(agent_id.to_owned(), generation);
 }
 
 // Activity errors are delivered to the originating session. Each command socket
@@ -8263,6 +8338,7 @@ fn process_session_message(
             for project in payload.empty_projects {
                 directory
                     .projects
+                    .rows
                     .insert(project.project_id.clone(), project);
             }
             if !emit_projects(directory, events, waker) {
@@ -8276,12 +8352,9 @@ fn process_session_message(
                 return true;
             }
             directory.project_list_request = None;
-            for project in payload.projects {
-                directory
-                    .projects
-                    .insert(project.project_id.clone(), project);
-            }
+            let changed = directory.merge_projects(payload);
             emit_projects(directory, events, waker)
+                && (!changed || !directory.ready() || emit_directory(directory, events, waker))
         }
         SessionOutboundMessage::WorkspaceUpdate { payload } => {
             match *payload {
@@ -8320,10 +8393,11 @@ fn process_session_message(
                     if let Some(project) = empty_project {
                         directory
                             .projects
+                            .rows
                             .insert(project.project_id.clone(), *project);
                     }
                     if let Some(project_id) = removed_project_id {
-                        directory.projects.remove(&project_id);
+                        directory.projects.rows.remove(&project_id);
                     }
                 }
             }
@@ -8370,52 +8444,23 @@ fn process_session_message(
                 )
         }
         SessionOutboundMessage::ProjectUpdate { payload } => {
-            // Upstream `applyProjectDeltaToBatch`: an upsert renames the project and its
-            // workspaces' project fields; a removal drops the project and its workspaces.
-            let workspaces_changed = match *payload {
+            let subscription = match &*payload {
                 ProjectUpdatePayload::Upsert {
-                    subscription_id,
-                    project,
-                    ..
-                } => {
-                    if !live.routes_event(subscription_id.as_ref()) {
-                        return true;
-                    }
-                    let mut changed = false;
-                    for workspace in directory.workspaces.values_mut() {
-                        if workspace.project_id != project.project_id {
-                            continue;
-                        }
-                        workspace
-                            .project_display_name
-                            .clone_from(&project.project_display_name);
-                        workspace
-                            .project_custom_name
-                            .clone_from(&project.project_custom_name);
-                        workspace
-                            .project_custom_icon_revision
-                            .clone_from(&project.project_custom_icon_revision);
-                        workspace
-                            .project_root_path
-                            .clone_from(&project.project_root_path);
-                        workspace.project_kind = project.project_kind;
-                        changed = true;
-                    }
-                    directory
-                        .projects
-                        .insert(project.project_id.clone(), *project);
-                    changed
+                    subscription_id, ..
                 }
-                ProjectUpdatePayload::Remove {
-                    subscription_id,
-                    project_id,
-                    ..
-                } => {
-                    if !live.routes_event(subscription_id.as_ref()) {
-                        return true;
-                    }
-                    directory.remove_project(&project_id)
-                }
+                | ProjectUpdatePayload::Remove {
+                    subscription_id, ..
+                } => subscription_id,
+            };
+            if !live.routes_event(subscription.as_ref()) {
+                return true;
+            }
+            if directory.project_list_request.is_some() {
+                directory.pending_projects.push(*payload);
+                return true;
+            }
+            let Some(workspaces_changed) = directory.apply_project_update(*payload) else {
+                return true;
             };
             if !emit_projects(directory, events, waker) {
                 return false;
@@ -8801,6 +8846,7 @@ fn publish_headers(directory: &mut DirectoryState, waker: &BridgeWaker) {
     if let Some((reply, headers)) = &mut directory.headers {
         headers.revisions = directory
             .projects
+            .rows
             .values()
             .map(|p| {
                 (
@@ -8836,7 +8882,7 @@ fn emit_projects(
     publish_headers(directory, waker);
     let projects = project_infos(
         &directory.server_id,
-        directory.projects.values(),
+        directory.projects.rows.values(),
         // Background-only projects are derived locally when their rows are shown.
         directory
             .workspaces
@@ -9533,12 +9579,12 @@ fn timeline_entry(
             (TimelineKind::Tool, name.clone(), body)
         }
         AgentTimelineItem::Todo { items } => {
-            let done = items.iter().filter(|item| item.completed).count();
-            entry.notice = Some(NoticeLevel::Info);
+            entry.todo_provider = Some(provider);
+            entry.todos.clone_from(items);
             (
-                TimelineKind::System,
-                "Todo".to_owned(),
-                format!("{done}/{}タスク", items.len()),
+                TimelineKind::Todo,
+                format!("{}件のタスクを作成", items.len()),
+                String::new(),
             )
         }
         AgentTimelineItem::Error { message } => {
@@ -9588,28 +9634,16 @@ fn timeline_entry(
             id,
             plugin_id,
             kind,
-            ..
+            version,
+            data,
         } => {
-            entry.tool = Some(Box::new(ToolCallView {
-                // Upstream `timelineItemIdentity`: `${pluginId}/${pluginItemId}`, apart from
-                // tool call ids.
-                call_id: timeline::plugin_call_id(plugin_id.as_str(), id),
-                name: format!("Plugin {kind}"),
-                kind: ToolKind::Unknown,
-                status: ToolStatus::Completed,
-                display_name: format!("Plugin {kind}"),
-                summary: None,
-                detail: None,
-                error: None,
-                file_path: None,
-                unknown: None,
-                icon: None,
-            }));
-            (
-                TimelineKind::Tool,
-                format!("Plugin {kind}"),
-                format!("Plugin timeline item {id}"),
-            )
+            return entry.with_plugin(timeline::PluginItem {
+                id: id.clone(),
+                plugin_id: plugin_id.as_str().to_owned(),
+                kind: kind.clone(),
+                version: serde_json::Number::from_f64(*version).expect("finite JSON version"),
+                data: data.clone(),
+            });
         }
         AgentTimelineItem::ProviderSwitch {
             from_provider,
@@ -10297,6 +10331,41 @@ mod directory_subscription_tests {
     }
 
     #[test]
+    fn timeline_cards_convert_wire_fields() {
+        let mut directory = modern_directory();
+        let mut convert = |item: Value| {
+            timeline_entry(
+                &mut directory,
+                "agent",
+                "claude",
+                &serde_json::from_value(item).unwrap(),
+                RowPlace {
+                    timestamp: "",
+                    epoch: Some("e"),
+                    seq: Some(1),
+                    turn_id: None,
+                },
+            )
+        };
+        let todo = convert(
+            serde_json::json!({"type":"todo","items":[{"id":"x","text":"test","completed":false,"status":"in_progress","activeForm":"testing"}]}),
+        );
+        assert_eq!(todo.kind, TimelineKind::Todo);
+        assert_eq!(todo.todos[0].id.as_deref(), Some("x"));
+        assert_eq!(timeline::task_display(&todo.todos[0]).1, "testing");
+        let row = convert(
+            serde_json::json!({"type":"plugin","id":"x","pluginId":"review","kind":"note","version":2,"data":{"a":[1]}}),
+        );
+        assert_eq!(row.kind, TimelineKind::Plugin);
+        assert!(row.tool.is_none());
+        assert_eq!(row.title, "review · note/2");
+        assert_eq!(row.body, "Plugin timeline item unavailable.");
+        let plugin = row.plugin.unwrap();
+        assert_eq!(plugin.version.as_f64(), Some(2.0));
+        assert_eq!(plugin.data, serde_json::json!({"a":[1]}));
+    }
+
+    #[test]
     fn peer_messages_project_as_prompts_in_live_and_historical_rows() {
         let mut directory = modern_directory();
         let item = |event| AgentTimelineItem::ToolCall {
@@ -10935,16 +11004,22 @@ mod live_subscription_tests {
 
     #[test]
     fn early_owned_row_prevents_current_from_skipping_catch_up() {
-        for agent in ["agent-a", "unrelated"] {
+        for agent in ["agent-a", "agent-b", "unrelated"] {
             let mut live = owned();
-            let (request, _) = timeline_request(&mut live, Some("agent-a"));
-            live.checking = Some((
-                0,
-                AgentTimelineCursor {
-                    epoch: id("e"),
-                    seq: 1,
-                },
-            ));
+            let agents = ["agent-a", "agent-b"];
+            let (request, _) = live.begin_timeline_request(agents).unwrap();
+            for checked in agents {
+                live.checking.insert(
+                    id(checked),
+                    (
+                        0,
+                        AgentTimelineCursor {
+                            epoch: id("e"),
+                            seq: 1,
+                        },
+                    ),
+                );
+            }
             let row = decode(serde_json::json!({
                 "type": "agent_stream",
                 "payload": {
@@ -10959,12 +11034,14 @@ mod live_subscription_tests {
             live.observe(&decode(serde_json::json!({
                 "type": "agent.timeline.set_subscription.response",
                 "payload": { "requestId": request, "subscriptionId": "sub-a",
-                    "agentIds": ["agent-a"], "timelines": { "agent-a": "current" } }
+                    "agentIds": agents, "timelines": { "agent-a": "current", "agent-b": "current" } }
             })))
             .unwrap();
             assert!(live.routes_timeline(Some(&id("sub-a"))));
-            assert!(live.timeline_ready_for("agent-a"));
-            assert_eq!(live.confirmed.is_none(), agent == "agent-a");
+            for checked in agents {
+                assert!(live.timeline_ready_for(checked));
+                assert_eq!(live.confirmed.contains_key(checked), agent != checked);
+            }
         }
     }
 
@@ -11565,7 +11642,7 @@ mod sidebar_projection_tests {
             &events,
             &waker
         ));
-        assert!(directory.projects.contains_key("proj_old"));
+        assert!(directory.projects.rows.contains_key("proj_old"));
 
         let removal = protocol_fixture("project_update_remove.json");
         assert!(process_session_message(
@@ -12118,7 +12195,10 @@ mod disconnected_command_tests {
             })
             .unwrap();
         assert!(!drain_disconnected_commands(
-            &receiver, &mut None, &events, &waker
+            &receiver,
+            &mut ViewedAgents::default(),
+            &events,
+            &waker
         ));
         assert!(matches!(
             received.try_recv(),
@@ -12184,10 +12264,10 @@ mod disconnected_command_tests {
         for command in sends {
             commands.send(command).expect("queue command");
         }
-        let mut desired_agent = None;
+        let mut viewed = ViewedAgents::default();
         assert!(!drain_disconnected_commands(
             &receiver,
-            &mut desired_agent,
+            &mut viewed,
             &events,
             &waker
         ));
@@ -12232,6 +12312,51 @@ mod turn_tests;
 
 #[cfg(test)]
 use crate::offline_daemon;
+
+#[cfg(test)]
+#[test]
+fn sidebar_project_bridge_shares_the_managed_daemon_without_owning_it() {
+    use crate::live::WindowRole;
+
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("config.json"),
+        r#"{"daemon":{"listen":"0"}}"#,
+    )
+    .unwrap();
+    let connect = |role| {
+        let bridge = spawn_for_window(
+            BridgeOptions {
+                daemon_integrations: offline_daemon::integrations(),
+                usage_reports: false,
+                ..BridgeOptions::for_home(home.path(), true)
+            },
+            Arc::new(|| {}),
+            role,
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let event = bridge
+                .events
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                .unwrap();
+            if let BridgeEvent::ConnectionChanged(ConnectionStatus::Connected { endpoint }) = event
+            {
+                return (bridge, endpoint);
+            }
+        }
+    };
+    let (primary, endpoint) = connect(WindowRole::Primary);
+    let (project, other) = connect(WindowRole::Project);
+    assert_eq!(other, endpoint);
+    assert!(project.shutdown(Duration::from_secs(4)));
+    assert_eq!(
+        read_running_lock(home.path()).unwrap().listen.as_deref(),
+        Some(endpoint.as_str())
+    );
+    assert!(primary.shutdown(Duration::from_secs(4)));
+}
 
 #[cfg(test)]
 #[test]

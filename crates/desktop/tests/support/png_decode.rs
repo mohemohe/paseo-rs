@@ -276,7 +276,7 @@ pub fn decode(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
                 return Err(format!(
                     "unsupported or misplaced PNG chunk {}",
                     String::from_utf8_lossy(kind)
-                ))
+                ));
             }
         }
     }

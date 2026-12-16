@@ -68,7 +68,7 @@ pub enum TrackEvent {
         child: String,
         epoch: String,
         seq: u64,
-        entry: TimelineEntry,
+        entry: Box<TimelineEntry>,
     },
 }
 
@@ -400,7 +400,7 @@ pub(super) fn provider_update(
                 child: subagent_id,
                 epoch,
                 seq,
-                entry,
+                entry: Box::new(entry),
             }
         }
     })

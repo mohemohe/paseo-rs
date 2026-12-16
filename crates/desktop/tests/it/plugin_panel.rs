@@ -212,6 +212,7 @@ async fn start_counter_bridge(
     bridge
         .commands
         .send(BridgeCommand::PluginWorkspaceInput {
+            theme: Default::default(),
             host_label: "Fixture host".into(),
             open_panels: [("local-example".into(), "counter".into(), "workspace".into())].into(),
             workspace_id,

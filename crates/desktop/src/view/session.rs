@@ -56,14 +56,40 @@ impl TimelineLayout {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SessionPane<'a> {
+    id: Option<u64>,
+    focused: bool,
+    agent_id: &'a str,
+    viewport: &'a rune::Live<[f32; 4]>,
+    child: Option<&'a ChildTimeline>,
+}
+
+impl SessionPane<'_> {
+    fn key(self, key: &str) -> String {
+        super::pane_key(self.id, key)
+    }
+}
+
 pub(super) fn session_content(
     state: &State,
     agent: &AgentSession,
     t: &Theme,
     chrome: super::Chrome,
     layer: &mut Vec<El>,
+    focused: bool,
+    pane_id: Option<u64>,
 ) -> El {
-    let child = state.child_timeline();
+    let child = state.child_timeline().filter(|_| focused);
+    let viewport_rect = rune::Live::new([0.0; 4]);
+    let before = state.plugin_rows.borrow().len();
+    let session = SessionPane {
+        agent_id: child.map_or(&agent.id, |child| &child.id),
+        viewport: &viewport_rect,
+        id: pane_id,
+        focused,
+        child,
+    };
     let (pane_key, pane_label, scroll_key, scroll_label) = match child {
         Some(child) => (
             "subagent-pane",
@@ -84,12 +110,13 @@ pub(super) fn session_content(
         .filter(|_| child.is_none());
     let status = page.map(|page| page.status()).unwrap_or_default();
     let mut layout = page.map(|_| TimelineLayout {
-        viewport: rune::Live::new([0.0; 4]),
+        viewport: viewport_rect.clone(),
         rows: Vec::new(),
     });
-    let (entries, prompts) = timeline_entries(state, agent, child, t, layer, layout.as_mut());
+    let (entries, prompts) = timeline_entries(state, agent, session, t, layer, layout.as_mut());
+    let scroll_key = session.key(&scroll_key);
     let mut scroll = col()
-        .key(scroll_key)
+        .key(scroll_key.clone())
         .role("log")
         .label(scroll_label)
         .w_full()
@@ -111,22 +138,32 @@ pub(super) fn session_content(
             }
         });
     }
+    let has_plugins = state.plugin_rows.borrow().len() > before;
+    if has_plugins || layout.is_some() {
+        scroll = scroll.drawn_rect_into(&viewport_rect);
+    }
     if let (Some(page), Some(layout)) = (page, layout) {
-        scroll = scroll.drawn_rect_into(&layout.viewport);
         page.layout.replace(Some(layout));
         let viewport = page.viewport.clone();
         let wake = state.compose.waker.clone();
         scroll = scroll.scroll_anchor().on_scroll_offset(move |pos| {
             let next = TimelineViewport::measured(pos);
-            if viewport.replace(next) != next
+            if (viewport.replace(next) != next || has_plugins)
                 && let Some(wake) = &wake
             {
                 wake();
             }
         });
+    } else if has_plugins {
+        let wake = state.compose.waker.clone();
+        scroll = scroll.on_scroll_offset(move |_| {
+            if let Some(wake) = &wake {
+                wake();
+            }
+        });
     }
     let mut pane = col()
-        .key(pane_key)
+        .key(session.key(pane_key))
         .role("region")
         .label(pane_label)
         .w_full()
@@ -143,7 +180,7 @@ pub(super) fn session_content(
             .child(scroll)
             .on_escape(|state: &mut State, _| state.close_child());
     }
-    if matches!(status, TimelineLoad::Failed | TimelineLoad::Retrying) {
+    if focused && matches!(status, TimelineLoad::Failed | TimelineLoad::Retrying) {
         pane.push_child(history_error(status == TimelineLoad::Retrying, t));
     }
     let mut viewport = col()
@@ -162,7 +199,7 @@ pub(super) fn session_content(
             el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .center()
                 .child(history_spinner(
-                    "agent-initial-fill",
+                    session.key("agent-initial-fill"),
                     "エージェントの履歴を読み込み中",
                     t,
                 )),
@@ -170,7 +207,7 @@ pub(super) fn session_content(
     }
     if page.is_some_and(|page| page.away) {
         viewport.push_child(
-            el().key("scroll-to-bottom-button")
+            el().key(session.key("scroll-to-bottom-button"))
                 .pin(None, None, None, Some(16.0))
                 .role("button")
                 .label("下にスクロール")
@@ -180,9 +217,12 @@ pub(super) fn session_content(
                 .radius(24.0)
                 .fill(t.surface2)
                 .shadow(2.0, 5.0, Color::BLACK.alpha(0.22))
-                .on_press_tx(|_: &mut State, tx| tx.scroll_to_bottom("timeline-scroll"))
+                .on_press_tx(move |_: &mut State, tx| tx.scroll_to_bottom(&scroll_key))
                 .child(icon(&icons::CHEVRON_DOWN, 24.0).color(t.foreground)),
         );
+    }
+    if !focused {
+        return pane.child(viewport);
     }
     let mut viewport = outline::attach(viewport, state, agent, t);
     if state.find.open_for(&agent.id) {
@@ -196,7 +236,7 @@ pub(super) fn session_content(
     super::composer::file_drop_zone(pane, state, t)
 }
 
-fn history_spinner(key: &'static str, label: &'static str, t: &Theme) -> El {
+fn history_spinner(key: String, label: &'static str, t: &Theme) -> El {
     el().key(key)
         .role("progressbar")
         .label(label)
@@ -258,11 +298,12 @@ fn history_error(retrying: bool, t: &Theme) -> El {
 fn timeline_entries(
     state: &State,
     agent: &AgentSession,
-    child: Option<&ChildTimeline>,
+    session: SessionPane<'_>,
     t: &Theme,
     layer: &mut Vec<El>,
     mut layout: Option<&mut TimelineLayout>,
 ) -> (El, Vec<(String, String)>) {
+    let child = session.child;
     let (items, pending) = match child {
         Some(child) => (
             timeline::present_with_reasoning(
@@ -285,7 +326,7 @@ fn timeline_entries(
             composer::pending_rows(state, &agent.id),
         ),
     };
-    let mut entries = super::content_width(col().key("timeline-entries"))
+    let mut entries = super::content_width(col().key(session.key("timeline-entries")))
         .px(8.0)
         .py(16.0);
     if let Some(child) = child {
@@ -328,7 +369,7 @@ fn timeline_entries(
                 .no_scroll_anchor()
                 .center()
                 .child(history_spinner(
-                    "timeline-loading-older",
+                    session.key("timeline-loading-older"),
                     "過去の履歴を読み込み中",
                     t,
                 )),
@@ -360,10 +401,14 @@ fn timeline_entries(
             Some(above) => timeline::gap_between(above, item),
             None => 0.0,
         };
-        if let Some(&cursor) = gaps.peek() {
+        if session.focused
+            && let Some(&cursor) = gaps.peek()
+        {
             let first = match item {
                 StreamItem::User(row)
                 | StreamItem::Assistant { entry: row, .. }
+                | StreamItem::Todo(row)
+                | StreamItem::Plugin(row)
                 | StreamItem::Notice(row)
                 | StreamItem::Marker(row) => Some(*row),
                 StreamItem::Work { run, .. } => run.first().copied(),
@@ -393,13 +438,13 @@ fn timeline_entries(
                 )));
             }
         }
-        let mut content = stream_item(state, item, t, layer, &mut prompts);
-        if child.is_none() {
+        let mut content = stream_item(state, item, t, layer, &mut prompts, session);
+        if session.focused && child.is_none() {
             content = outline::track(content, state, agent, item);
         }
         // Keep per-frame geometry handlers off the Markdown memo root so Rune
         // can reuse its flattened subtree when another reply streams.
-        let key = format!("stream-{}", item_key(item));
+        let key = session.key(&format!("stream-{}", item_key(item)));
         // Prepending can change the first row's gap. Keep it outside the anchor
         // so the wrapper and its message always share the same top edge.
         let mut wrapper = col().key(key.clone()).w_full().mt(gap).child(content);
@@ -578,6 +623,8 @@ fn item_key(item: &StreamItem<'_>) -> String {
     match item {
         StreamItem::User(entry)
         | StreamItem::Assistant { entry, .. }
+        | StreamItem::Todo(entry)
+        | StreamItem::Plugin(entry)
         | StreamItem::Notice(entry)
         | StreamItem::Marker(entry) => entry.id.clone(),
         StreamItem::Work { run, .. } => {
@@ -595,12 +642,13 @@ fn stream_item(
     t: &Theme,
     layer: &mut Vec<El>,
     prompts: &mut Vec<(String, String)>,
+    session: SessionPane<'_>,
 ) -> El {
     match item {
         StreamItem::User(entry) => {
-            let key = prompt_preview::content_key(entry);
+            let key = session.key(&prompt_preview::content_key(entry));
             prompts.push((entry.id.clone(), key.clone()));
-            user_message(state, entry, key, t, layer)
+            user_message(state, entry, key, t, layer, session.focused)
         }
         StreamItem::Assistant {
             entry,
@@ -630,12 +678,16 @@ fn stream_item(
                 },
                 t,
             )),
-        StreamItem::Work { run, thinking } => work_run(state, run, *thinking, t),
+        StreamItem::Work { run, thinking } => {
+            work_run(state, run, *thinking, t, session.child.map(|c| c.status))
+        }
+        StreamItem::Todo(entry) => todo_row(state, entry, t),
+        StreamItem::Plugin(entry) => plugin_row(state, session, entry, t),
         StreamItem::Notice(entry) => notice_row(entry, t),
         StreamItem::Marker(entry) => marker_row(entry, t),
-        StreamItem::Footer(footer) => turn_footer(state, footer, t, layer),
+        StreamItem::Footer(footer) => turn_footer(state, footer, t, layer, session),
         StreamItem::Running { key, started_ms } => {
-            running_indicator(state, key, *started_ms, t, layer)
+            running_indicator(state, key, *started_ms, t, layer, session)
         }
     }
 }
@@ -709,6 +761,7 @@ fn user_message(
     body_key: String,
     t: &Theme,
     layer: &mut Vec<El>,
+    focused: bool,
 ) -> El {
     let live_mode = state.live_mode;
     let mut trailing = row()
@@ -750,7 +803,7 @@ fn user_message(
         &entry.body,
         t,
     ));
-    if let Some(button) = turn_actions::rewind_menu(state, entry, t, layer) {
+    if focused && let Some(button) = turn_actions::rewind_menu(state, entry, t, layer) {
         trailing.push_child(button);
     }
     let sender = peer_sender(state, entry);
@@ -1037,14 +1090,19 @@ fn displayed_tool_status(child_status: Option<&str>, status: ToolStatus) -> Tool
 /// A run of tool calls and thoughts: one collapsed row, or a summary row over several that
 /// expands into them (upstream tool-call grouping, `OverviewToolCallGroupView`). `thinking`: the
 /// run ends in the thought the running turn is still writing.
-fn work_run(state: &State, run: &[&TimelineEntry], thinking: bool, t: &Theme) -> El {
+fn work_run(
+    state: &State,
+    run: &[&TimelineEntry],
+    thinking: bool,
+    t: &Theme,
+    child_status: Option<&str>,
+) -> El {
     let [entry] = run else {
         let key = format!("work-{}", run.first().map_or("", |entry| &entry.id));
         let expanded = state.timeline_expanded.contains(&key);
         let summary = timeline::work_summary(run);
         // Upstream `buildOverviewGroup`'s `isLoading`: a call still runs, or a thought is
         // still being written.
-        let child_status = state.child_timeline().map(|child| child.status);
         let running = thinking
             || run.iter().any(|entry| {
                 entry.tool.as_ref().is_some_and(|tool| {
@@ -1090,6 +1148,7 @@ fn work_run(state: &State, run: &[&TimelineEntry], thinking: bool, t: &Theme) ->
                         standalone: false,
                     },
                     t,
+                    child_status,
                 ));
             }
             group.push_child(
@@ -1113,6 +1172,7 @@ fn work_run(state: &State, run: &[&TimelineEntry], thinking: bool, t: &Theme) ->
             standalone: true,
         },
         t,
+        child_status,
     )
 }
 
@@ -1310,7 +1370,13 @@ fn detail_max_height(standalone: bool) -> f32 {
 
 /// One tool call or thought: its header, and while expanded the card under it with what the
 /// call did (its command and output, its diff or content, its error).
-fn tool_row(state: &State, entry: &TimelineEntry, place: WorkRow, t: &Theme) -> El {
+fn tool_row(
+    state: &State,
+    entry: &TimelineEntry,
+    place: WorkRow,
+    t: &Theme,
+    child_status: Option<&str>,
+) -> El {
     let WorkRow {
         thinking,
         standalone,
@@ -1324,7 +1390,6 @@ fn tool_row(state: &State, entry: &TimelineEntry, place: WorkRow, t: &Theme) -> 
                 .timeline_expanded
                 .contains(&format!("collapsed-thought-{key}")));
     let (label, secondary) = work_labels(entry);
-    let child_status = state.child_timeline().map(|child| child.status);
     let original = entry.tool.as_ref().map(|tool| tool.status);
     let status = original.map(|status| displayed_tool_status(child_status, status));
     let canceled;
@@ -1486,6 +1551,199 @@ fn work_detail(entry: &TimelineEntry, display_body: &str, max_height: f32, t: &T
     card
 }
 
+fn todo_row(state: &State, entry: &TimelineEntry, t: &Theme) -> El {
+    use paseo_protocol::TodoStatus;
+    let expanded = state.timeline_expanded.contains(&entry.id);
+    let glyph = match entry.title.as_str() {
+        "開始" => &icons::CIRCLE_DOT,
+        "完了" => &icons::CHECK,
+        "追加" => &icons::PLUS,
+        _ => &icons::SQUARE_CHECK_BIG,
+    };
+    let header = work_header(
+        &entry.id,
+        None,
+        glyph,
+        entry.title.clone(),
+        (!entry.body.is_empty()).then(|| entry.body.clone()),
+        WorkState {
+            expanded,
+            reasoning: false,
+            failed: false,
+            running: false,
+            borderless: true,
+        },
+        t,
+    );
+    let mut card = col()
+        .key(format!("timeline-entry-{}", entry.id))
+        .self_stretch()
+        .child(header);
+    if expanded {
+        let mut details = col().w_full().padding(8.0).gap(4.0);
+        if entry.todos.is_empty() {
+            details.push_child(
+                text("タスクがまだありません。")
+                    .font(type_scale::base())
+                    .color(t.foreground_muted),
+            );
+        }
+        for task in &entry.todos {
+            let (status, label) = timeline::task_display(task);
+            let (glyph, ink, color) = match status {
+                TodoStatus::Completed => (
+                    &icons::CIRCLE_CHECK,
+                    t.foreground_extra_muted,
+                    t.foreground_extra_muted,
+                ),
+                TodoStatus::InProgress => (&icons::CIRCLE_DOT, t.status_dot_running, t.foreground),
+                TodoStatus::Pending => {
+                    (&icons::CIRCLE, t.foreground_extra_muted, t.foreground_muted)
+                }
+            };
+            let line = label.replace(['\n', '\r'], " ");
+            let mut caption = text(line.clone())
+                .font(type_scale::base())
+                .color(color)
+                .shrink()
+                .min_w(0.0)
+                .truncate();
+            if status == TodoStatus::Completed {
+                caption = caption.strike(0, line.len(), None);
+            }
+            details.push_child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.0)
+                    .label(label.to_owned())
+                    .child(icon(glyph, 16.0).color(ink))
+                    .child(caption),
+            );
+        }
+        card.push_child(details);
+    }
+    card
+}
+
+pub(crate) struct PluginRow {
+    key: crate::state::PluginRowKey,
+    input: crate::state::PluginRowInput,
+    viewport: rune::Live<[f32; 4]>,
+    rect: rune::Live<[f32; 4]>,
+}
+
+// Drawn coordinates change even when Rune scrolls without rebuilding the view.
+// Keep visited rows mounted until they leave the stream so their height stays stable.
+pub(crate) fn sync_plugin_rows(state: &mut State) {
+    let Some(commands) = &state.bridge_commands else {
+        return;
+    };
+    let mut rows = crate::state::PluginRows::new();
+    for row in state.plugin_rows.borrow().iter() {
+        let [_, top, _, height] = row.viewport.get();
+        let [_, y, _, h] = row.rect.get();
+        if state.requested_rows.contains_key(&row.key)
+            || (height > 0.0 && h > 0.0 && y + h > top && y < top + height)
+        {
+            rows.insert(row.key.clone(), row.input.clone());
+        }
+    }
+    if rows != state.requested_rows
+        && commands
+            .send(crate::bridge::BridgeCommand::PluginTimelineRows(
+                rows.clone(),
+            ))
+            .is_ok()
+    {
+        state.requested_rows = rows;
+    }
+}
+
+fn plugin_row(state: &State, session: SessionPane<'_>, entry: &TimelineEntry, t: &Theme) -> El {
+    let Some((item, server)) = entry.plugin.as_ref().zip(crate::state::host_id(state)) else {
+        return unavailable_plugin_row(entry, t);
+    };
+    let Some(plugin) = state
+        .plugin_runtime_snapshots
+        .iter()
+        .find(|p| p.plugin_id == item.plugin_id)
+    else {
+        return unavailable_plugin_row(entry, t);
+    };
+    let key = crate::state::PluginRowKey {
+        server: server.into(),
+        agent: session.agent_id.into(),
+        plugin: item.plugin_id.clone(),
+        item: item.id.clone(),
+    };
+    let input = crate::state::PluginRowInput {
+        item: item.clone(),
+        timestamp_ms: entry
+            .timestamp
+            .as_deref()
+            .and_then(crate::sidebar_model::iso_millis)
+            .unwrap_or_default(),
+        theme: state.plugin_theme.get(),
+        host_label: crate::state::host_display_label(state),
+    };
+    if input.version().is_none() {
+        return unavailable_plugin_row(entry, t);
+    }
+    let content = match plugin
+        .timeline
+        .get(&key)
+        .filter(|row| row.input == input)
+        .and_then(|row| row.tree.as_ref())
+    {
+        Some(tree) => {
+            let path = session.key(&format!("timeline-entry-{}", entry.id));
+            col()
+                .key(path.clone())
+                .w_full()
+                .child(crate::plugin_view::render_panel_tree(
+                    tree,
+                    &item.plugin_id,
+                    &crate::plugin_view::PluginPalette::new(t),
+                    &format!("{path}-plugin"),
+                ))
+        }
+        None => unavailable_plugin_row(entry, t),
+    };
+    let rect = rune::Live::new([0.0; 4]);
+    state.plugin_rows.borrow_mut().push(PluginRow {
+        key,
+        input,
+        viewport: session.viewport.clone(),
+        rect: rect.clone(),
+    });
+    content.drawn_rect_into(&rect)
+}
+
+fn unavailable_plugin_row(entry: &TimelineEntry, t: &Theme) -> El {
+    col()
+        .key(format!("timeline-entry-{}", entry.id))
+        .role("note")
+        .label(format!("{} {}", entry.body, entry.title))
+        .w_full()
+        .radius(8.0)
+        .border(1.0, t.border)
+        .padding(10.0)
+        .gap(4.0)
+        .child(
+            text(entry.body.clone())
+                .font(type_scale::base())
+                .color(t.foreground)
+                .wrap(),
+        )
+        .child(
+            text(entry.title.clone())
+                .font(type_scale::base())
+                .color(t.foreground_muted)
+                .truncate(),
+        )
+}
+
 /// Upstream notification and error rows: a tinted, rounded row with the level's icon.
 fn notice_row(entry: &TimelineEntry, t: &Theme) -> El {
     let level = entry.notice.unwrap_or(timeline::NoticeLevel::Info);
@@ -1610,7 +1868,13 @@ fn message_copy_button(
 }
 
 /// Upstream `AssistantTurnFooter`: each action is independently optional.
-fn turn_footer(state: &State, footer: &TurnFooter, t: &Theme, layer: &mut Vec<El>) -> El {
+fn turn_footer(
+    state: &State,
+    footer: &TurnFooter,
+    t: &Theme,
+    layer: &mut Vec<El>,
+    session: SessionPane<'_>,
+) -> El {
     let mut content = row()
         .key(footer.key.clone())
         .role("group")
@@ -1632,12 +1896,13 @@ fn turn_footer(state: &State, footer: &TurnFooter, t: &Theme, layer: &mut Vec<El
         );
     }
     // Fork targets the selected Paseo agent, never its read-only provider timeline.
-    if state.child_timeline().is_none()
+    if session.focused
+        && session.child.is_none()
         && (footer.boundary_cursor.is_some() || footer.boundary_message_id.is_some())
     {
         content.push_child(turn_actions::fork_menu(state, &footer.key, t, layer));
     }
-    if !footer.metrics.is_empty() {
+    if session.focused && !footer.metrics.is_empty() {
         content.push_child(turn_actions::stats_button(state, footer, t, layer));
     }
     if let Some(completed) = footer.completed_ms {
@@ -1744,6 +2009,7 @@ fn running_indicator(
     started_ms: Option<i64>,
     t: &Theme,
     layer: &mut Vec<El>,
+    session: SessionPane<'_>,
 ) -> El {
     let label = if state.live_mode {
         "Streaming live agent output"
@@ -1751,14 +2017,14 @@ fn running_indicator(
         "Streaming deterministic mock response"
     };
     let mut content = row()
-        .key(key.to_owned())
+        .key(session.key(key))
         .role("status")
         .label(label)
         .h(24.0_f32.max(type_scale::meta().line_height))
         .gap(12.0)
         .center_y()
         .child(synced_loader(metrics::ICON_SM, t.foreground).ml(-2.0));
-    if state.child_timeline().is_none() {
+    if session.focused && session.child.is_none() {
         content.push_child(turn_actions::fork_menu(state, key, t, layer));
     }
     // Mock mode draws no elapsed time: its scenes must not depend on the wall clock.
@@ -1766,7 +2032,7 @@ fn running_indicator(
         let now = now_millis();
         content.push_child(
             text(timeline::format_duration(now - started))
-                .key(format!("{key}-elapsed"))
+                .key(session.key(&format!("{key}-elapsed")))
                 .font(type_scale::meta().features("'tnum' 1"))
                 .color(t.foreground_muted),
         );
@@ -1778,6 +2044,59 @@ fn running_indicator(
 mod tests {
     use super::*;
     use rune::{Env, Runtime};
+
+    #[test]
+    fn split_agent_scroll_and_controls_follow_their_pane() {
+        use crate::state::PaneDirection::{Left, Right};
+
+        let mut state = State::default();
+        assert!(state.split_pane(Right));
+        assert!(state.focus_adjacent_pane(Left));
+        assert!(state.move_active_tab_to_adjacent_pane(Right));
+        state.live_mode = true;
+        for id in ["agent-claude", "agent-review"] {
+            let agent = state.agent_by_id_mut(id).unwrap();
+            agent.timeline = vec![TimelineEntry {
+                id: format!("{id}-prompt"),
+                kind: TimelineKind::Assistant,
+                body: "Line\n".repeat(120),
+                ..Default::default()
+            }];
+            state.timeline_pages.entry(id.to_owned()).or_default();
+        }
+        state.timeline_pages.get_mut("agent-review").unwrap().load = TimelineLoad::Failed;
+        let mut rt = Runtime::new(state, crate::view, (1440.0, 800.0), Env::new(true, 1.0));
+        let left = "pane-0-timeline-scroll";
+        let right = "pane-1-timeline-scroll";
+        rt.frame(0.0);
+        rt.settle_all();
+        assert_eq!(rt.state.timeline_scroll_key(), right);
+        assert!(rt.find("agent-timeline-sync-retry").is_none());
+        assert_eq!(
+            rt.elements()
+                .iter()
+                .filter(|el| el.key.as_deref() == Some(crate::view::COMPOSER_INPUT_KEY))
+                .count(),
+            1
+        );
+
+        rt.update(|_, tx| tx.scroll_to_instant(left, 0.0, 0.0));
+        rt.frame(0.0);
+        rt.update(|state, _| {
+            assert!(state.poll_timeline_viewport());
+            assert!(state.timeline_pages["agent-review"].away);
+            assert!(!state.timeline_pages["agent-claude"].away);
+        });
+        rt.frame(0.0);
+        assert!(rt.find("pane-0-scroll-to-bottom-button").is_some());
+        assert!(rt.find("pane-1-scroll-to-bottom-button").is_none());
+        rt.update(|state, _| assert!(state.focus_adjacent_pane(Left)));
+        rt.frame(0.0);
+        assert_eq!(rt.state.timeline_scroll_key(), left);
+        assert!(rt.find("agent-timeline-sync-retry").is_some());
+        assert_eq!(rt.scroll_at_bottom(left), Some(false));
+        assert_eq!(rt.scroll_at_bottom(right), Some(true));
+    }
 
     #[test]
     fn peer_sender_prefers_same_host_live_title_then_supplied_title_then_id() {

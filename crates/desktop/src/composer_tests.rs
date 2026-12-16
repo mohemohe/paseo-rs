@@ -228,7 +228,7 @@ fn fork_workspace_submits_source_checkout_and_selects_destination_in_either_orde
         if !listed_first {
             rt.update(list);
         }
-        assert_eq!(rt.state.workspace_tabs[&source], before);
+        assert_eq!(rt.state.workspace_tabs[&source].focused().slots, before);
         assert_eq!(rt.state.selected_workspace, "new-workspace");
         assert_eq!(rt.state.selected_agent, "new-agent");
         assert!(!rt.state.compose.drafts.contains_key(&key));
@@ -3059,11 +3059,13 @@ fn live_picker_routes_pending_images_to_the_originating_draft_and_accepts_cancel
     open_file_picker(&mut state, false);
     cancelled.recv_timeout(timeout).expect("cancel picker");
     drain_picked_files(&mut state);
-    assert!(state
-        .compose
-        .attachments
-        .get(&current)
-        .is_none_or(Vec::is_empty));
+    assert!(
+        state
+            .compose
+            .attachments
+            .get(&current)
+            .is_none_or(Vec::is_empty)
+    );
     assert_eq!(state.compose.attachments[&origin].len(), 1);
 }
 
@@ -3115,6 +3117,7 @@ fn the_diff_pill_opens_the_git_menu_and_a_plugin_pill_presses_its_handler() {
         diagnostics: Vec::new(),
         command_center_items: Vec::new(),
         attachment_sources: Vec::new(),
+        timeline: Default::default(),
         composer_pills: vec![ComposerPillContribution {
             key: "pill-1".to_owned(),
             id: "counter-pill".to_owned(),

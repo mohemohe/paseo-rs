@@ -90,7 +90,14 @@ impl State {
             changed = true;
         }
         // Restored tabs and reconnects also need a subscription on the new socket.
-        if matches!(self.active_tab, ActiveTab::Other(WorkspaceTab::Setup)) {
+        if self.selected_workspace_layout().is_some_and(|layout| {
+            layout.panes().any(|(pane, _)| {
+                matches!(
+                    pane.selected,
+                    Some(WorkspaceTabSlot::Other(WorkspaceTab::Setup))
+                )
+            })
+        }) {
             self.observe_setup();
         }
         changed

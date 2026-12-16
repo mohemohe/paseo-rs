@@ -6,22 +6,23 @@ use paseo_protocol::{
     AgentPersistenceHandle, AgentQueuePromoteRequestPayload, AgentQueueSyncArgs,
     AgentQueueSyncRequestPayload, AgentQueueWithdrawRequestPayload, AgentRewindMode,
     AgentTimelineCursor, AgentTimelineDirection, CheckoutCommitRequestPayload, CheckoutDiffCompare,
-    CheckoutDiffGetRequestPayload, CheckoutMergeFromBaseRequestPayload, CheckoutMergeRequestPayload,
-    CheckoutMergeStrategy, CheckoutSwitchBranchRequestPayload, ClientHeartbeatPayload, CreationKind,
-    CreationSubscribeRequest, DaemonConfigReloadRequestPayload, DaemonGetStatusRequestPayload,
-    DirectorySyncRequest, EntityMetadata, FetchRecentProviderSessionsOptions,
-    FetchRecentProviderSessionsRequestPayload, FetchWorkspaceRequest, FetchWorkspacesRequestPayload,
-    GetDaemonConfigRequestPayload, GetProvidersSnapshotRequestPayload, ImportAgentOptions,
-    ImportAgentRequestPayload, ListProviderCatalogRequestPayload, NotificationPreferences,
-    ProjectIconGetRequest, ProjectIconRequest, ProjectIconSetRequest, ProjectIconSource,
-    ProjectRemoveRequest, ProjectRenameRequest,
-    ProviderControlsListRequestPayload, ProviderDiagnosticRequestPayload, ProviderDraftConfig,
-    ProviderInstallationCheckUpdatesRequestPayload, ProviderInstallationInspectRequestPayload,
-    ProviderInstallationUpdateRequestPayload, ProviderInstallationUpdateSubscribeRequestPayload,
-    RefreshAgentRequestPayload, RequiredNullable, ResumeAgentRequestPayload, SessionInboundMessage,
-    SetAgentModeRequestPayload, SetAgentModelRequestPayload, SetAgentThinkingRequestPayload,
-    SetDaemonConfigRequestPayload, ShutdownServerRequestPayload, StashListRequestPayload,
-    StashPopRequestPayload, StashSaveRequestPayload, SubscribeRequest, SyncCursor, SyncSubscribe,
+    CheckoutDiffGetRequestPayload, CheckoutMergeFromBaseRequestPayload,
+    CheckoutMergeRequestPayload, CheckoutMergeStrategy, CheckoutSwitchBranchRequestPayload,
+    ClientHeartbeatPayload, CreationKind, CreationSubscribeRequest,
+    DaemonConfigReloadRequestPayload, DaemonGetStatusRequestPayload, DirectorySyncRequest,
+    EntityMetadata, FetchRecentProviderSessionsOptions, FetchRecentProviderSessionsRequestPayload,
+    FetchWorkspaceRequest, FetchWorkspacesRequestPayload, GetDaemonConfigRequestPayload,
+    GetProvidersSnapshotRequestPayload, ImportAgentOptions, ImportAgentRequestPayload,
+    ListProviderCatalogRequestPayload, NotificationPreferences, ProjectIconGetRequest,
+    ProjectIconRequest, ProjectIconSetRequest, ProjectIconSource, ProjectRemoveRequest,
+    ProjectRenameRequest, ProviderControlsListRequestPayload, ProviderDiagnosticRequestPayload,
+    ProviderDraftConfig, ProviderInstallationCheckUpdatesRequestPayload,
+    ProviderInstallationInspectRequestPayload, ProviderInstallationUpdateRequestPayload,
+    ProviderInstallationUpdateSubscribeRequestPayload, RefreshAgentRequestPayload,
+    RequiredNullable, ResumeAgentRequestPayload, SessionInboundMessage, SetAgentModeRequestPayload,
+    SetAgentModelRequestPayload, SetAgentThinkingRequestPayload, SetDaemonConfigRequestPayload,
+    ShutdownServerRequestPayload, StashListRequestPayload, StashPopRequestPayload,
+    StashSaveRequestPayload, SubscribeRequest, SyncCursor, SyncSubscribe,
     UsageListReportsRequestPayload, WorkspaceBaseBranchSetRequestPayload, WorkspaceIds,
     WorkspaceLabelColor, WorkspaceLabelDefinition, WorkspaceLabelDeleteInspectRequest,
     WorkspaceLabelDeleteRequest, WorkspaceLabelSyncCursor, WorkspaceLabelUpdateRequest,
@@ -542,6 +543,20 @@ pub fn list_provider_subagents_request(
         request_id: request_id.to_owned(),
         parent_agent_id: parent_agent_id.to_owned(),
     }
+}
+
+pub fn agent_timeline_append_request(
+    request_id: &str,
+    agent_id: &str,
+    item: paseo_protocol::AgentTimelineAppendItem,
+) -> SessionInboundMessage {
+    SessionInboundMessage::AgentTimelineAppend(Box::new(
+        paseo_protocol::AgentTimelineAppendRequestPayload {
+            request_id: request_id.to_owned(),
+            agent_id: agent_id.to_owned(),
+            item,
+        },
+    ))
 }
 
 pub fn fetch_provider_subagent_timeline_request(
@@ -1288,7 +1303,6 @@ impl crate::DaemonClient {
             },
         ))
     }
-
 
     /// `provider_diagnostic_request` (upstream `getProviderDiagnostic`).
     pub fn provider_diagnostic_request(request_id: &str, provider: &str) -> SessionInboundMessage {

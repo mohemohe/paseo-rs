@@ -20,15 +20,18 @@ use paseo_protocol::frame_transport::{
     WireFrame, select_frame_codec, supported_frame_codecs,
 };
 use paseo_protocol::{
-    DaemonPermission, NonEmptyString, OptionalNullable, RpcErrorPayload, ServerInfoStatusLiteral,
-    ServerInfoStatusPayload, SessionInboundMessage, SessionOutboundMessage, TrimmedNonEmptyString,
-    WS_PROTOCOL_VERSION, WSInboundMessage, WSOutboundMessage, WirePathSegment,
-    decode_file_transfer_frame, encode_ws_outbound, read_ws_inbound,
+    DaemonPermission, NonEmptyString, OptionalNullable, PluginId, RpcErrorPayload,
+    ServerInfoStatusLiteral, ServerInfoStatusPayload, SessionInboundMessage,
+    SessionOutboundMessage, TrimmedNonEmptyString, WS_PROTOCOL_VERSION, WSInboundMessage,
+    WSOutboundMessage, WirePathSegment, decode_file_transfer_frame, encode_ws_outbound,
+    read_ws_inbound,
 };
 use serde_json::Value;
 pub(crate) mod listener;
 use listener::Listener;
+use tokio::io::DuplexStream;
 use tokio::sync::{Mutex as AsyncMutex, OnceCell, mpsc, watch};
+use tokio_tungstenite::WebSocketStream;
 
 use crate::integrations::{DaemonIntegrations, PushSender};
 use crate::router::{
@@ -51,7 +54,7 @@ use tokio_tungstenite::tungstenite::handshake::server::{
 use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode};
 use tokio_tungstenite::tungstenite::protocol::frame::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
-use tokio_tungstenite::tungstenite::protocol::{Message, WebSocketConfig};
+use tokio_tungstenite::tungstenite::protocol::{Message, Role, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{self, Error as WsError};
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
@@ -222,8 +225,8 @@ pub(crate) struct DaemonSignals {
 }
 
 pub struct DaemonHandle {
-    restart: watch::Sender<Option<RestartRequest>>,
-    shutdown_request: watch::Sender<bool>,
+    signals: DaemonSignals,
+    server_info: Arc<ServerInfoStatusPayload>,
     local_addr: Option<SocketAddr>,
     restart_listen: String,
     runtime: Arc<DaemonRuntime>,
@@ -240,6 +243,10 @@ impl fmt::Debug for DaemonHandle {
 }
 
 impl DaemonHandle {
+    pub fn browser_tools(&self) -> &crate::BrowserToolsBroker {
+        &self.runtime.services.browser
+    }
+
     #[doc(hidden)]
     pub fn set_client_session_retention_for_tests(&self, retention: Duration) {
         self.runtime.services.clients.set_retention(retention);
@@ -280,9 +287,42 @@ impl DaemonHandle {
         self.runtime.services.network.extra_local_addrs()
     }
 
+    /// Attach a private plugin socket, as upstream attachPluginSocket does. Only
+    /// the daemon owner can bind an identity. The peer still has to send hello.
+    pub async fn attach_plugin_socket(
+        &self,
+        plugin_id: PluginId,
+    ) -> Result<WebSocketStream<DuplexStream>, DaemonError> {
+        let (server, client) = tokio::io::duplex(64 * 1024);
+        let server =
+            WebSocketStream::from_raw_socket(server, Role::Server, Some(websocket_config())).await;
+        let mut connections = self.runtime.connections.lock().await;
+        if *self.signals.shutdown.borrow() {
+            return Err(DaemonError::Internal {
+                message: format!("Cannot attach plugin session while shutting down: {plugin_id}"),
+            });
+        }
+        while connections.try_join_next().is_some() {}
+        let (writer, reader) = server.split();
+        connections.spawn(run_session(
+            reader,
+            writer,
+            self.server_info.clone(),
+            self.runtime.services.clone(),
+            self.signals.clone(),
+            HELLO_TIMEOUT,
+            SessionAdmission {
+                plugin_id: Some(plugin_id),
+                ..Default::default()
+            },
+        ));
+        drop(connections);
+        Ok(WebSocketStream::from_raw_socket(client, Role::Client, Some(websocket_config())).await)
+    }
+
     /// Wait until a shutdown acknowledgement has been flushed to a client.
     pub async fn wait_shutdown_request(&self) {
-        let mut requests = self.shutdown_request.subscribe();
+        let mut requests = self.signals.shutdown_request.subscribe();
         requests
             .wait_for(|requested| *requested)
             .await
@@ -293,7 +333,7 @@ impl DaemonHandle {
     /// request remains available until shutdown. Only the owner decides whether
     /// to shut down this daemon and start a replacement.
     pub async fn wait_restart_request(&self) -> RestartRequest {
-        let mut requests = self.restart.subscribe();
+        let mut requests = self.signals.restart.subscribe();
         requests
             .wait_for(Option::is_some)
             .await
@@ -733,15 +773,15 @@ async fn start_daemon_internal(
         endpoint: None,
         gh_program,
         shutdown: shutdown_rx,
-        restart: restart.clone(),
-        shutdown_request: shutdown_request.clone(),
+        restart,
+        shutdown_request,
     };
     tasks.accept_tasks.spawn(accept_loop(
         listener,
         incoming,
         services.clone(),
         hello_timeout,
-        signals,
+        signals.clone(),
         connections,
         websocket_config,
     ));
@@ -760,8 +800,8 @@ async fn start_daemon_internal(
     drop(tasks);
 
     Ok(DaemonHandle {
-        restart,
-        shutdown_request,
+        signals,
+        server_info,
         local_addr,
         restart_listen,
         runtime,
@@ -1438,6 +1478,7 @@ async fn run_connection(
 
 #[derive(Default)]
 pub(crate) struct SessionAdmission {
+    plugin_id: Option<PluginId>,
     pre_admitted: Option<String>,
     peer_ip: Option<std::net::IpAddr>,
     user_agent: Option<String>,
@@ -1462,7 +1503,7 @@ pub(crate) async fn run_session(
     services: Arc<DaemonServices>,
     signals: DaemonSignals,
     hello_timeout: Duration,
-    admission: SessionAdmission,
+    mut admission: SessionAdmission,
 ) {
     let (evict, mut eviction) = tokio::sync::oneshot::channel();
     let mut eviction_open = true;
@@ -1480,6 +1521,7 @@ pub(crate) async fn run_session(
     ));
     let connection_id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
     let mut ctx = SessionContext::new(connection_id, outbound.clone(), disconnect_rx.clone());
+    ctx.plugin_id = admission.plugin_id.take();
     ctx.local_endpoint = signals.endpoint;
     ctx.hosts.attach(host_signals);
     let mut disconnect_watch = disconnect_rx;
@@ -1758,6 +1800,7 @@ async fn finish_connection(
     })
     .await;
 
+    ctx.release_browser_hosts().await;
     drop(ctx);
     drop(outbound);
 
@@ -1882,8 +1925,15 @@ async fn handle_text_message(
                 .await;
                 return false;
             }
-            if client_id.as_str().trim().is_empty() {
+            let client_id = client_id.as_str().trim();
+            if client_id.is_empty() {
                 send_close(outbound, WS_CLOSE_INVALID_HELLO, "Invalid hello").await;
+                return false;
+            }
+            // The reserved namespace is available only on the corresponding
+            // daemon-bound socket. A hello alone never grants plugin identity.
+            if client_id.strip_prefix("plugin:") != ctx.plugin_id.as_ref().map(PluginId::as_str) {
+                send_close(outbound, WS_CLOSE_INVALID_HELLO, "Invalid plugin clientId").await;
                 return false;
             }
             let supplied = auth.is_some() || connection.admission.pre_admitted.is_some();
@@ -1892,21 +1942,25 @@ async fn handle_text_message(
                 .take()
                 .expect("only the first hello registers");
             let id = ctx.connection_id();
-            let key = |method| crate::services::clients::Key::new(method, client_id.as_str());
+            let key = |method| crate::services::clients::Key::new(method, client_id);
             let admitted = if let Some((parent, method)) = connection.admission.parent {
                 services
                     .password
                     .register_child(parent, id, key(method), evict)
                     .then_some(method)
             } else {
-                admission::resolve(services, connection.admission.pre_admitted.take(), auth)
-                    .await
-                    .and_then(|(method, hash)| {
-                        services
-                            .password
-                            .register(id, key(method), hash.as_deref(), evict)
-                            .then_some(method)
-                    })
+                let resolved = if ctx.plugin_id.is_some() {
+                    Some((AuthMethod::Plugin, None))
+                } else {
+                    admission::resolve(services, connection.admission.pre_admitted.take(), auth)
+                        .await
+                };
+                resolved.and_then(|(method, hash)| {
+                    services
+                        .password
+                        .register(id, key(method), hash.as_deref(), evict)
+                        .then_some(method)
+                })
             };
             let Some(method) = admitted else {
                 let (reason, close) = if supplied {
@@ -1928,7 +1982,7 @@ async fn handle_text_message(
                 return false;
             };
             ctx.set_auth_method(method);
-            ctx.set_client_id(client_id.as_str().to_owned());
+            ctx.set_client_id(client_id.to_owned());
             ctx.set_owned_subscriptions(
                 capabilities
                     .as_ref()
@@ -1966,7 +2020,7 @@ async fn handle_text_message(
             let Some(attachment) = services.password.attach(
                 ctx,
                 crate::services::clients::Identity {
-                    client_id: client_id.as_str().to_owned(),
+                    client_id: client_id.to_owned(),
                     via_session_id: connection.admission.via_session_id.take(),
                     host_link: connection.admission.parent.is_none() && host_link == Some(true),
                     client_type,
@@ -1987,6 +2041,23 @@ async fn handle_text_message(
                 return false;
             }
             connection.decoder = FrameDecoder::new(config);
+            if !ctx.owned_subscriptions()
+                && ctx.has_any_permission(&[DaemonPermission::WorkspaceWrite])
+                && let Some(value) = capabilities
+                    .as_ref()
+                    .and_then(|caps| caps.browser_host.as_ref())
+                && let Ok(host) =
+                    serde_json::from_value::<paseo_protocol::BrowserHostCapability>(value.clone())
+            {
+                services
+                    .browser
+                    .register(
+                        ctx,
+                        host.into_request(uuid::Uuid::new_v4().to_string()),
+                        false,
+                    )
+                    .await;
+            }
             services.workspace.register_script_source(ctx);
             services.workspace.register_setup_source(
                 ctx,
@@ -2085,18 +2156,24 @@ async fn handle_text_message(
                 send_close(outbound, WS_CLOSE_INVALID_HELLO, "Invalid hello").await;
                 false
             } else {
-                send_invalid_message_error(outbound, text, &error.message).await
+                send_invalid_message_error(ctx, text, &error.message).await
             }
         }
     }
 }
 
-async fn send_invalid_message_error(
-    outbound: &OutboundSender,
-    text: &str,
-    decode_error: &str,
-) -> bool {
+async fn send_invalid_message_error(ctx: &SessionContext, text: &str, decode_error: &str) -> bool {
     let (request_id, request_type, session_wrapped) = extract_session_request_info(text);
+    // The typed append codec rejects an invalid item tag or version before dispatch.
+    if session_wrapped
+        && let (Some(id), Some("agent.timeline.append.request")) =
+            (request_id.as_deref(), request_type.as_deref())
+    {
+        ctx.send_handler_error(id, "agent.timeline.append.request", decode_error)
+            .await;
+        return true;
+    }
+    let outbound = &ctx.outbound();
     let unknown_schema = session_wrapped && request_id.is_some();
     let error = if unknown_schema {
         format!(
@@ -2145,10 +2222,17 @@ fn extract_session_request_info(text: &str) -> (Option<String>, Option<String>, 
     if root.get("type").and_then(|value| value.as_str()) == Some("session")
         && let Some(message) = root.get("message").and_then(|value| value.as_object())
     {
-        let request_id = message
-            .get("requestId")
-            .and_then(|value| value.as_str())
-            .map(|value| value.to_owned());
+        let request_id = if message.get("type").and_then(Value::as_str)
+            == Some("browser.automation.execute.response")
+        {
+            message
+                .get("payload")
+                .and_then(|payload| payload.get("requestId"))
+        } else {
+            message.get("requestId")
+        }
+        .and_then(|value| value.as_str())
+        .map(|value| value.to_owned());
         let request_type = message
             .get("type")
             .and_then(|value| value.as_str())

@@ -33,6 +33,15 @@ pub(crate) use composer::COMPOSER_INPUT_KEY;
 use crate::state::{Page, State, VisibleError, dismiss_error};
 use crate::theme::{self, Theme, metrics, type_scale};
 
+/// Keep the original keys in an unsplit workspace. Rune resolves layout reads and
+/// popup anchors by key across the window, including elements outside the pane.
+pub(crate) fn pane_key(id: Option<u64>, key: &str) -> String {
+    match id {
+        Some(id) => format!("pane-{id}-{key}"),
+        None => key.to_owned(),
+    }
+}
+
 fn content_width(element: El) -> El {
     let element = element.w_full();
     match metrics::content_max_width() {
@@ -57,9 +66,14 @@ fn apply_mono_font(state: &mut State, tx: &mut Tx) {
 
 /// Renders the complete desktop shell.
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
+    state.plugin_rows.borrow_mut().clear();
     theme::install_appearance(theme::Appearance::from_settings(&state.settings));
     let system_dark = cx.system_dark();
     let t = theme::theme(state.theme_preference.is_dark(system_dark));
+    let plugin_theme = theme::PluginTheme::new(t.dark, theme::appearance());
+    if state.plugin_theme.replace(plugin_theme) != plugin_theme {
+        state.notify_plugin_workspace();
+    }
     let kit = theme::kit(t.dark);
     let insets = cx.chrome_insets();
     let line = theme::type_scale::content().line_height;
@@ -155,6 +169,12 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .h_full()
         .fill(t.surface0)
         .child(body);
+    if state.plugin_rows.borrow().is_empty()
+        && !state.requested_rows.is_empty()
+        && let Some(wake) = &state.compose.waker
+    {
+        wake();
+    }
     rune_kit::root(root, layer)
         .on_wheel(|state: &mut State, _, _| {
             state.attention.activity();

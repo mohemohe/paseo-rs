@@ -14,6 +14,7 @@ use crate::state::{
     dispatch_plugin_ui_event, increment_plugin_counter,
 };
 use crate::theme::{self, Theme, type_scale};
+use crate::view::pane_key;
 
 /// The shell colours the plugin panel adapter draws with.
 #[derive(Clone, Copy)]
@@ -35,6 +36,7 @@ pub(crate) fn plugin_panel_tab(
     plugin_id: &str,
     panel_id: &str,
     palette: PluginPalette,
+    pane: Option<u64>,
 ) -> El {
     let content = if !state.live_mode
         && plugin_id == MOCK_COUNTER_PLUGIN_ID
@@ -43,7 +45,7 @@ pub(crate) fn plugin_panel_tab(
         mock_counter_panel(state, &palette)
     } else {
         let root = col()
-            .key("live-plugin-panels")
+            .key(pane_key(pane, "live-plugin-panels"))
             .role("group")
             .label("Live plugin workspace panels")
             .w_full()
@@ -54,10 +56,10 @@ pub(crate) fn plugin_panel_tab(
             .iter()
             .find(|plugin| plugin.plugin_id == plugin_id)
         {
-            Some(plugin) => root.children(plugin_runtime_content(plugin, panel_id, &palette)),
+            Some(plugin) => root.children(plugin_runtime_content(plugin, panel_id, &palette, pane)),
             None => root.child(inline_messages(vec![
                 text("このプラグインパネルは実行されていません")
-                    .key("live-plugin-panels-empty")
+                    .key(pane_key(pane, "live-plugin-panels-empty"))
                     .role("status")
                     .font(type_scale::base())
                     .color(palette.theme.foreground_muted)
@@ -67,7 +69,7 @@ pub(crate) fn plugin_panel_tab(
         }
     };
     col()
-        .key("session-pane")
+        .key(pane_key(pane, "session-pane"))
         .role("region")
         .label("Plugin panel")
         .w_full()
@@ -166,6 +168,7 @@ fn plugin_runtime_content(
     plugin: &PluginRuntimeSnapshot,
     panel_id: &str,
     palette: &PluginPalette,
+    pane: Option<u64>,
 ) -> Vec<El> {
     let panel = plugin
         .panels
@@ -252,7 +255,12 @@ fn plugin_runtime_content(
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .child(render_neutral_tree(tree, &panel.plugin_id, palette)),
+                .child(render_panel_tree(
+                    tree,
+                    &panel.plugin_id,
+                    palette,
+                    &pane_key(pane, "root"),
+                )),
         );
     }
     content
@@ -268,6 +276,7 @@ fn loading_text(key: String, message: &str, palette: &PluginPalette) -> El {
         .wrap()
 }
 
+#[cfg(test)]
 fn render_neutral_tree(tree: &NeutralUiTree, plugin_id: &str, palette: &PluginPalette) -> El {
     render_panel_tree(tree, plugin_id, palette, "root")
 }

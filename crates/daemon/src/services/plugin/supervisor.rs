@@ -21,6 +21,7 @@ use tokio::time::{Instant, sleep_until};
 
 use super::SubscriptionRelease;
 use super::subscriptions::Events;
+use crate::services::agent::AgentService;
 
 const RESTART_WINDOW: Duration = Duration::from_secs(60);
 const MAX_RESTARTS: usize = 3;
@@ -138,6 +139,7 @@ impl Process {
         bundle: RuntimePluginBundle,
         log: PluginLogSink,
         shutting_down: watch::Receiver<bool>,
+        agent: Option<AgentService>,
         backoff: Duration,
     ) -> Result<Self, String> {
         let (phase_tx, phase) = watch::channel(Phase::Starting);
@@ -145,6 +147,7 @@ impl Process {
         let (stop, desired) = watch::channel(None);
         let (ready, started) = oneshot::channel();
         let supervisor = Supervisor {
+            agent,
             path,
             bundle,
             log,
@@ -302,6 +305,7 @@ impl Process {
 }
 
 struct Supervisor {
+    agent: Option<AgentService>,
     path: PathBuf,
     bundle: RuntimePluginBundle,
     log: PluginLogSink,
@@ -414,6 +418,9 @@ impl Supervisor {
         let mut exited = None;
         // Scoped to this generation. EOF on each event stream also notifies
         // the session when the child dies without a subscription.closed.
+        // A slow database or subscriber must not stall the child watchdog.
+        // Dropping the set cancels outstanding work on a worker restart.
+        let mut appends = tokio::task::JoinSet::new();
         let mut subscriptions = BTreeMap::<u64, Events>::new();
         let init_deadline = Instant::now() + INITIALIZE_TIMEOUT;
         let mut reason = None;
@@ -450,6 +457,15 @@ impl Supervisor {
                     }
                     break;
                 }
+                Some(reply) = appends.join_next(), if !appends.is_empty() => {
+                    match reply {
+                        Ok(command) => { let _ = commands.send(command); }
+                        Err(error) => {
+                            reason = Some(format!("plugin append task failed: {error}"));
+                            break;
+                        }
+                    }
+                }
                 result = &mut writer => {
                     reason = Some(format!("plugin host stdin closed: {result:?}"));
                     break;
@@ -478,6 +494,24 @@ impl Supervisor {
                             } else {
                                 self.log.emit(PluginLogStream::Stdout, "[paseo] Plugin restarted");
                             }
+                        }
+                        Some(PluginHostEvent::TimelineAppend { request_id, agent_id, item })
+                            if initialized && stopping.is_none() => {
+                            // As with upstream's private plugin socket, the supervised bundle
+                            // owns the session and the worker cannot choose its identity.
+                            let plugin_id = paseo_protocol::PluginId::new(self.bundle.plugin_id.clone());
+                            let agent = self.agent.clone();
+                            appends.spawn(async move {
+                                let result = async {
+                                    let plugin_id = plugin_id?;
+                                    let agent = agent.ok_or("Plugin has no daemon connection")?;
+                                    let (seq, epoch) = agent.append_timeline(
+                                        Some(&plugin_id), &agent_id, item, true
+                                    ).await?;
+                                    Ok(paseo_protocol::AgentTimelineCursor { seq, epoch })
+                                }.await;
+                                PluginHostCommand::TimelineAppendResult { request_id, result }
+                            });
                         }
                         Some(PluginHostEvent::Log { entry }) => self.log.emit(entry.stream, entry.message),
                         Some(PluginHostEvent::Result { request_id, output }) => {

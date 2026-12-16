@@ -384,7 +384,8 @@ fn runtime_port(root: &Path) -> io::Result<u16> {
         .and_then(|m| m["runtime"]["worktreePort"].as_u64())
         .and_then(|p| u16::try_from(p).ok())
         .filter(|p| *p != 0);
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, existing.unwrap_or_default()))?;
+    let listener =
+        TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, existing.unwrap_or_default()))?;
     let port = listener.local_addr()?.port();
     if existing.is_none()
         && let Some(value) = metadata.as_mut()

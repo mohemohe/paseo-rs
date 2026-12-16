@@ -218,6 +218,35 @@ fn sort_rows(rows: &mut [&Workspace], sort: Sort) {
     }
 }
 
+// groups_with_background already supplies creation order.
+fn sort_project(group: &mut ProjectGroup<'_>, layout: &SidebarLayout) {
+    if layout.effective_sort() == Sort::LastPrompt {
+        group
+            .workspaces
+            .sort_by_cached_key(|w| Reverse(last_prompt(w)));
+    }
+}
+
+/// Resolve the project's first row before collapse and display limits. Pinned
+/// workspaces live in a separate section, even for a project with no other rows.
+pub(crate) fn first_project_workspace(state: &State, project: &str) -> Option<String> {
+    let layout = &state.sidebar_layout;
+    let groups = groups_with_background(&state.workspaces, &state.projects, layout.show_background);
+    let mut group = groups.projects.into_iter().find(|g| g.key == project)?;
+    sort_project(&mut group, layout);
+    group
+        .workspaces
+        .first()
+        .copied()
+        .or_else(|| {
+            groups
+                .pinned
+                .into_iter()
+                .find(|w| crate::sidebar_model::project_key(w) == project)
+        })
+        .map(|w| w.id.clone())
+}
+
 pub(crate) enum Header<'a> {
     Pinned,
     Workspaces,
@@ -301,11 +330,7 @@ pub(crate) fn blocks<'a>(state: &'a State) -> Vec<Block<'a>> {
             let rows = if collapsed.projects.contains(&project.avatar_key) {
                 all(vec![])
             } else {
-                if layout.effective_sort() == Sort::LastPrompt {
-                    project
-                        .workspaces
-                        .sort_by_cached_key(|w| Reverse(last_prompt(w)));
-                }
+                sort_project(&mut project, layout);
                 limited(&project.workspaces, &project.key, false)
             };
             result.push(Block {

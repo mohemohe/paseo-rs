@@ -482,13 +482,15 @@ impl AgentService {
             return Vec::new();
         };
         let (available, error) = match available_launch(&self.inner, &provider) {
-            Ok(Some((launch, _))) => match ClaudeCliLocator::with_executable(launch.executable.clone())
-                .probe_version_with(&launch.args, &launch.env)
-                .await
-             {
-                Ok(_) => (true, OptionalNullable::Null),
-                Err(error) => (false, OptionalNullable::Value(error.to_string())),
-            },
+            Ok(Some((launch, _))) => {
+                match ClaudeCliLocator::with_executable(launch.executable.clone())
+                    .probe_version_with(&launch.args, &launch.env)
+                    .await
+                {
+                    Ok(_) => (true, OptionalNullable::Null),
+                    Err(error) => (false, OptionalNullable::Value(error.to_string())),
+                }
+            }
             Ok(None) => (false, OptionalNullable::Null),
             Err(error) => (false, OptionalNullable::Value(error)),
         };

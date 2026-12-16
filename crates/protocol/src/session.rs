@@ -3,6 +3,7 @@
 use crate::agent::*;
 use crate::agent_queue::*;
 use crate::branch_queries::*;
+use crate::browser::*;
 use crate::checkout::*;
 use crate::events::*;
 use crate::forge::CheckoutPrStatusPayload;
@@ -1240,6 +1241,12 @@ pub enum SessionInboundMessage {
         )]
         client_sent_at: Option<i64>,
     },
+    #[serde(rename = "browser.host.register.request")]
+    BrowserHostRegisterRequest(Box<BrowserHostRegisterRequestPayload>),
+    #[serde(rename = "browser.automation.execute.response")]
+    BrowserAutomationExecuteResponse {
+        payload: Box<BrowserAutomationExecuteResponsePayload>,
+    },
     #[serde(rename = "daemon.clients.list.request")]
     DaemonClientsListRequest(Box<DaemonClientsListRequest>),
     #[serde(rename = "daemon.auth.password.set.request")]
@@ -1419,6 +1426,8 @@ pub enum SessionInboundMessage {
     SessionEventsSetSubscription(Box<SessionEventsSetSubscriptionRequestPayload>),
     #[serde(rename = "fetch_agent_timeline_request")]
     FetchAgentTimeline(Box<FetchAgentTimelineRequestPayload>),
+    #[serde(rename = "agent.timeline.append.request")]
+    AgentTimelineAppend(Box<AgentTimelineAppendRequestPayload>),
     #[serde(rename = "agent.timeline.search.request")]
     AgentTimelineSearch(Box<AgentTimelineSearchRequestPayload>),
     #[serde(rename = "agent.timeline.list_prompts.request")]
@@ -1846,6 +1855,12 @@ pub enum SessionOutboundMessage {
     RpcError { payload: Box<RpcErrorPayload> },
     #[serde(rename = "activity_log")]
     ActivityLog { payload: Box<ActivityLogPayload> },
+    #[serde(rename = "browser.host.register.response")]
+    BrowserHostRegisterResponse {
+        payload: Box<BrowserHostRegisterResponsePayload>,
+    },
+    #[serde(rename = "browser.automation.execute.request")]
+    BrowserAutomationExecuteRequest(Box<BrowserAutomationExecuteRequest>),
     #[serde(rename = "daemon.clients.list.response")]
     DaemonClientsListResponse {
         payload: Box<DaemonClientsListResponsePayload>,
@@ -2082,6 +2097,11 @@ pub enum SessionOutboundMessage {
     FetchAgentTimelineResponse {
         #[serde(deserialize_with = "crate::json::deserialize_object")]
         payload: Box<FetchAgentTimelineResponsePayload>,
+    },
+    #[serde(rename = "agent.timeline.append.response")]
+    AgentTimelineAppendResponse {
+        #[serde(deserialize_with = "crate::json::deserialize_object")]
+        payload: Box<AgentTimelineAppendResponsePayload>,
     },
     #[serde(rename = "agent.timeline.search.response")]
     AgentTimelineSearchResponse {
@@ -4949,6 +4969,8 @@ pub fn read_ws_inbound(text: &str) -> WireDecodeResult<WireRead<WSInboundMessage
                 match type_tag(message) {
                     Some(
                         "ping"
+                        | "browser.host.register.request"
+                        | "browser.automation.execute.response"
                         | "daemon.clients.list.request"
                         | "daemon.auth.password.set.request"
                         | "subscription.release.request"
@@ -5000,6 +5022,7 @@ pub fn read_ws_inbound(text: &str) -> WireDecodeResult<WireRead<WSInboundMessage
                         | "agent_permission_response"
                         | "agent.timeline.set_subscription.request"
                         | "session.events.set_subscription.request"
+                        | "agent.timeline.append.request"
                         | "agent.timeline.search.request"
                         | "agent.timeline.list_prompts.request"
                         | "fetch_agent_timeline_request"
@@ -5182,6 +5205,8 @@ pub fn read_ws_outbound(text: &str) -> WireDecodeResult<WireRead<WSOutboundMessa
                     | "status"
                     | "rpc_error"
                     | "activity_log"
+                    | "browser.host.register.response"
+                    | "browser.automation.execute.request"
                     | "daemon.clients.list.response"
                     | "daemon.auth.password.set.response"
                     | "daemon.clients.changed"
@@ -5246,6 +5271,7 @@ pub fn read_ws_outbound(text: &str) -> WireDecodeResult<WireRead<WSOutboundMessa
                     | "workspace_update"
                     | "agent.timeline.set_subscription.response"
                     | "session.events.set_subscription.response"
+                    | "agent.timeline.append.response"
                     | "agent.timeline.search.response"
                     | "agent.timeline.list_prompts.response"
                     | "fetch_agent_timeline_response"
@@ -5602,6 +5628,10 @@ pub fn read_ws_outbound_lenient(text: &str) -> OutboundRead {
 /// correlation id for callers matching permission responses.
 pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
     match message {
+        SessionInboundMessage::BrowserHostRegisterRequest(payload) => Some(&payload.request_id),
+        SessionInboundMessage::BrowserAutomationExecuteResponse { payload } => {
+            Some(&payload.request_id)
+        }
         SessionInboundMessage::Ping { request_id, .. }
         | SessionInboundMessage::SubscriptionRelease { request_id, .. }
         | SessionInboundMessage::FetchAgent { request_id, .. }
@@ -5719,6 +5749,7 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         | SessionInboundMessage::PluginRemove(payload) => Some(&payload.request_id),
         SessionInboundMessage::AgentTimelineSetSubscription(payload) => Some(&payload.request_id),
         SessionInboundMessage::SessionEventsSetSubscription(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AgentTimelineAppend(payload) => Some(&payload.request_id),
         SessionInboundMessage::AgentTimelineSearch(payload) => Some(&payload.request_id),
         SessionInboundMessage::AgentTimelineListPrompts(payload) => Some(&payload.request_id),
         SessionInboundMessage::FetchAgentTimeline(payload) => Some(&payload.request_id),

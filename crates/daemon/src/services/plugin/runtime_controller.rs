@@ -201,6 +201,7 @@ type DrainingWorker = Shared<BoxFuture<'static, ()>>;
 /// old worker is still running. Daemon shutdown uses one deadline for all workers.
 #[derive(Clone)]
 pub(crate) struct PluginRuntimeController {
+    agent: Option<crate::services::agent::AgentService>,
     pub(super) events: Arc<EventSources>,
     states: Arc<Mutex<HashMap<String, PluginRuntimeState>>>,
     draining: Arc<Mutex<HashMap<String, DrainingWorker>>>,
@@ -217,13 +218,17 @@ pub(crate) struct PluginRuntimeController {
 
 impl Default for PluginRuntimeController {
     fn default() -> Self {
-        Self::new(Arc::default())
+        Self::new(Arc::default(), None)
     }
 }
 
 impl PluginRuntimeController {
-    pub(super) fn new(events: Arc<EventSources>) -> Self {
+    pub(super) fn new(
+        events: Arc<EventSources>,
+        agent: Option<crate::services::agent::AgentService>,
+    ) -> Self {
         Self {
+            agent,
             events,
             states: Arc::new(Mutex::new(HashMap::new())),
             draining: Arc::new(Mutex::new(HashMap::new())),
@@ -404,6 +409,7 @@ impl PluginRuntimeController {
                 bundle,
                 sink,
                 self.shutting_down.subscribe(),
+                self.agent.clone(),
                 self.restart_backoff,
             )
             .await?;

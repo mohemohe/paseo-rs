@@ -53,6 +53,9 @@ pub(crate) struct PluginHostState {
     pub registrations: BTreeMap<String, RegisteredRpc>,
     pub cleanup: Option<JsFunction>,
     pub cleanup_invoked: bool,
+    pub timeline_sink: Option<std::sync::Arc<crate::PluginHostEventSink>>,
+    pub timeline_pending: BTreeMap<u64, boa_engine::builtins::promise::ResolvingFunctions>,
+    next_append: u64,
     pub log_sink: PluginLogSink,
 }
 
@@ -62,6 +65,9 @@ impl PluginHostState {
             plugin_id,
             registrations: BTreeMap::new(),
             cleanup: None,
+            timeline_sink: None,
+            timeline_pending: BTreeMap::new(),
+            next_append: 0,
             cleanup_invoked: false,
             log_sink,
         }
@@ -714,9 +720,73 @@ pub(crate) fn create_server_context(context: &mut Context) -> JsObject {
 }
 
 pub(crate) fn create_handler_context(context: &mut Context) -> JsObject {
-    let mut handler = ObjectInitializer::new(context);
-    handler.property(js_string!("paseo"), JsValue::null(), Attribute::all());
-    handler.build()
+    let agents = ObjectInitializer::new(context)
+        .function(
+            NativeFunction::from_copy_closure(agent_ref),
+            js_string!("ref"),
+            1,
+        )
+        .build();
+    let paseo = ObjectInitializer::new(context)
+        .property(js_string!("agents"), agents, Attribute::all())
+        .build();
+    ObjectInitializer::new(context)
+        .property(js_string!("paseo"), paseo, Attribute::all())
+        .build()
+}
+
+fn agent_ref(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let agent = args
+        .first()
+        .ok_or_else(|| type_error("agents.ref requires an agent"))?;
+    let id = if let Some(object) = agent.as_object() {
+        object.get(js_string!("id"), context)?
+    } else {
+        agent.clone()
+    };
+    let id = id
+        .as_string()
+        .ok_or_else(|| type_error("Expected an agent id"))?;
+    let timeline = ObjectInitializer::new(context)
+        .function(
+            NativeFunction::from_copy_closure_with_captures(timeline_append, id.clone()),
+            js_string!("append"),
+            1,
+        )
+        .build();
+    Ok(ObjectInitializer::new(context)
+        .property(js_string!("id"), id, Attribute::all())
+        .property(js_string!("timeline"), timeline, Attribute::all())
+        .build()
+        .into())
+}
+
+fn timeline_append(
+    _this: &JsValue,
+    args: &[JsValue],
+    agent_id: &JsString,
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let item = crate::runtime::timeline_item(args.first().cloned().unwrap_or_default(), context)?;
+    let state = HostStateHandle::get(context)?;
+    let (promise, resolvers) = JsPromise::new_pending(context);
+    let (sink, request_id) = {
+        let mut state = state.0.borrow_mut();
+        let sink = state
+            .timeline_sink
+            .clone()
+            .ok_or_else(|| type_error("No daemon connected"))?;
+        state.next_append += 1;
+        let request_id = state.next_append;
+        state.timeline_pending.insert(request_id, resolvers);
+        (sink, request_id)
+    };
+    sink(&crate::PluginHostEvent::TimelineAppend {
+        request_id,
+        agent_id: agent_id.to_std_string_escaped(),
+        item,
+    });
+    Ok(promise.into())
 }
 
 pub(crate) fn install_console(context: &mut Context) -> JsResult<()> {

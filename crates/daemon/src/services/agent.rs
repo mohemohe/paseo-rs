@@ -140,6 +140,7 @@ pub(crate) enum AgentRequest {
     SetTimelineSubscription(Box<SetAgentTimelineSubscriptionRequestPayload>),
     SetEventsSubscription(Box<SessionEventsSetSubscriptionRequestPayload>),
     FetchTimeline(Box<FetchAgentTimelineRequestPayload>),
+    AppendTimeline(Box<paseo_protocol::AgentTimelineAppendRequestPayload>),
     SearchTimeline(Box<AgentTimelineSearchRequestPayload>),
     ListTimelinePrompts(Box<AgentTimelineListPromptsRequestPayload>),
     Rewind {
@@ -715,6 +716,9 @@ impl AgentService {
             }
             AgentRequest::SetEventsSubscription(payload) => {
                 self.handle_set_events_subscription(ctx, *payload).await;
+            }
+            AgentRequest::AppendTimeline(payload) => {
+                self.handle_append_timeline(ctx, *payload).await;
             }
             AgentRequest::SearchTimeline(payload) => {
                 self.handle_search_timeline(ctx, *payload).await;
@@ -1958,6 +1962,113 @@ impl AgentService {
         }
     }
 
+    async fn handle_append_timeline(
+        &self,
+        ctx: &SessionContext,
+        request: paseo_protocol::AgentTimelineAppendRequestPayload,
+    ) {
+        let result = self
+            .append_timeline(
+                ctx.plugin_id.as_ref(),
+                &request.agent_id,
+                request.item,
+                ctx.applies_timeline_rewinds(),
+            )
+            .await;
+        match result {
+            Ok((seq, epoch)) => {
+                ctx.send_session(SessionOutboundMessage::AgentTimelineAppendResponse {
+                    payload: Box::new(paseo_protocol::AgentTimelineAppendResponsePayload {
+                        request_id: request.request_id,
+                        seq,
+                        epoch,
+                    }),
+                })
+                .await;
+            }
+            Err(error) => {
+                ctx.send_handler_error(request.request_id, "agent.timeline.append.request", &error)
+                    .await;
+            }
+        }
+    }
+
+    pub(super) async fn append_timeline(
+        &self,
+        plugin_id: Option<&paseo_protocol::PluginId>,
+        agent_id: &str,
+        item: paseo_protocol::AgentTimelineAppendItem,
+        applies_rewinds: bool,
+    ) -> Result<(u64, String), String> {
+        let plugin_id = plugin_id.ok_or("Only plugin sessions can append plugin timeline items")?;
+        let paseo_protocol::AgentTimelineAppendItem::Plugin {
+            id,
+            kind,
+            version,
+            data,
+        } = item;
+        let kind = paseo_protocol::PluginId::new(kind.clone()).map_err(|_| format!(
+            "Plugin timeline item kind must start with a lowercase letter and contain only lowercase letters, digits, and dashes: {}", json!(kind)
+        ))?;
+        if serde_json::to_vec(&data)
+            .map_err(|error| error.to_string())?
+            .len()
+            > 65_536
+        {
+            return Err("Plugin timeline item data exceeds 65536 bytes".into());
+        }
+
+        if !self.has_live_agent(agent_id).await {
+            return Err(format!("Unknown agent '{agent_id}'"));
+        }
+        let record = load_agent_record(&self.inner, agent_id).await?;
+        check_visible_agent(agent_id, Some(&record), None)?;
+        let provider = record.provider;
+        let item = AgentTimelineItem::Plugin {
+            id,
+            plugin_id: plugin_id.clone(),
+            kind: kind.into_string(),
+            version: version.0 as f64,
+            data,
+        };
+        let (seq, epoch, count) = persist_timeline_event(
+            self.inner.clone(),
+            agent_id,
+            &provider,
+            &item,
+            None,
+            None,
+            None,
+        )
+        .await
+        .ok_or("Failed to persist plugin timeline item")?;
+        deliver_agent_stream(
+            self.inner.clone(),
+            agent_id,
+            AgentStreamPayload {
+                subscription_id: None,
+                agent_id: agent_id.to_owned(),
+                event: AgentStreamEvent::Timeline {
+                    provider,
+                    item: Box::new(item),
+                    turn_id: None,
+                    turn_metrics: None,
+                },
+                timestamp: iso8601_utc_now(),
+                seq: Some(seq),
+                epoch: Some(epoch.clone()),
+            },
+            count,
+        )
+        .await;
+        update_activity(&self.inner, agent_id, |record| {
+            record.updated_at = workspace_actions::next_updated_at(record);
+        })
+        .await
+        .ok_or("Failed to persist agent snapshot")?;
+        Ok((seq, history::wire_epoch(&epoch, count, applies_rewinds)))
+    }
+
     /// Upstream `handleAgentTimelineSubscription` (session.ts:1673-1705): a new owned
     /// subscription per request (replace semantics for legacy sources), attached before the
     /// response so a row appended meanwhile is delivered live. Agent ids are not validated and
@@ -2810,6 +2921,7 @@ struct ImplicitAgentDelivery {
     /// `agent_stream` / `agent_status` without a timeline subscription.
     streams: bool,
     applies_rewinds: bool,
+    plugin_items: bool,
     /// `agent_permission_request` / `agent_permission_resolved` without an event subscription.
     events: bool,
 }
@@ -2818,6 +2930,7 @@ fn implicit_agent_delivery(ctx: &SessionContext) -> ImplicitAgentDelivery {
     ImplicitAgentDelivery {
         streams: ctx.receives_implicit_agent_streams(),
         applies_rewinds: ctx.applies_timeline_rewinds(),
+        plugin_items: ctx.supports_timeline_item("plugin"),
         events: ctx.receives_implicit_agent_events(),
     }
 }
@@ -6488,6 +6601,7 @@ struct TimelineRecipient {
     outbound: OutboundSender,
     subscription_id: Option<String>,
     applies_rewinds: bool,
+    plugin_items: bool,
 }
 
 /// Upstream `forwardAgentStream`: one frame per matching subscription, plus an
@@ -6514,6 +6628,7 @@ async fn timeline_recipients(
                 outbound,
                 subscription_id: ctx.owned_frame_tag(&response_id),
                 applies_rewinds: ctx.applies_timeline_rewinds(),
+                plugin_items: ctx.supports_timeline_item("plugin"),
             });
         }
     }
@@ -6533,7 +6648,14 @@ async fn deliver_agent_stream(
         return;
     }
     let attention = matches!(payload.event, AgentStreamEvent::AttentionRequired { .. });
+    let plugin_item = matches!(
+        &payload.event,
+        AgentStreamEvent::Timeline { item, .. } if matches!(item.as_ref(), AgentTimelineItem::Plugin { .. })
+    );
     for recipient in timeline_recipients(&inner, agent_id, attention).await {
+        if plugin_item && !recipient.plugin_items {
+            continue;
+        }
         let mut payload = payload.clone();
         payload.subscription_id = recipient.subscription_id;
         if let Some(epoch) = &mut payload.epoch
@@ -6697,6 +6819,7 @@ fn implicit_agent_stream_recipients(
                     outbound: observer.outbound.clone(),
                     subscription_id: None,
                     applies_rewinds: observer.implicit.applies_rewinds,
+                    plugin_items: observer.implicit.plugin_items,
                 },
             );
         }
@@ -6715,6 +6838,7 @@ fn implicit_agent_stream_recipients(
                         outbound: subscriber.outbound.clone(),
                         subscription_id: None,
                         applies_rewinds: subscriber.implicit.applies_rewinds,
+                        plugin_items: subscriber.implicit.plugin_items,
                     });
             }
         }

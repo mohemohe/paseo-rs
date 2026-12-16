@@ -307,7 +307,7 @@ fn live(seq: u64, epoch: &str) -> TrackEvent {
         child: "research".into(),
         epoch: epoch.into(),
         seq,
-        entry: entry(seq),
+        entry: Box::new(entry(seq)),
     }
 }
 

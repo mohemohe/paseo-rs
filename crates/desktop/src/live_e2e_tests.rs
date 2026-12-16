@@ -12,14 +12,14 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use paseo_client::{new_request_id, ClientIdentity, DaemonClient};
+use paseo_client::{ClientIdentity, DaemonClient, new_request_id};
 use paseo_daemon::{DaemonConfig, DaemonHandle};
 use paseo_protocol::{
     SessionInboundMessage, SessionOutboundMessage, WorkspaceCreateRequestPayload,
     WorkspaceCreateSource,
 };
 use rune::{ClipboardContent, ClipboardImage, Env, Key, KeyEvent, Runtime};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::bridge::{self, BridgeOptions};
 use crate::state::{AgentStatus, ConnectionStatus, State};
@@ -628,9 +628,10 @@ fn run_scenario(backend: &Backend) -> String {
         .find(|element| element.key.as_deref() == Some(diff_key.as_str()))
         .and_then(|element| element.label);
     assert_eq!(diff_label.as_deref(), Some("追加 2 行、削除 1 行"));
-    assert!(rt
-        .find(&format!("workspace-{workspace_id}-branch"))
-        .is_some());
+    assert!(
+        rt.find(&format!("workspace-{workspace_id}-branch"))
+            .is_some()
+    );
 
     // Select the workspace and open a draft agent tab.
     // A daemon with many workspaces lists this one below the fold.
@@ -641,10 +642,11 @@ fn run_scenario(backend: &Backend) -> String {
     pump_until(&mut rt, started, "the draft's controls", |rt| {
         rt.find("composer-model").is_some() && rt.find("composer-toggle-fast_mode").is_some()
     });
-    assert!(rt
-        .state
-        .selected_composer_key()
-        .is_some_and(|key| key.is_draft()));
+    assert!(
+        rt.state
+            .selected_composer_key()
+            .is_some_and(|key| key.is_draft())
+    );
 
     // The draft's controls, then the first message creates the agent with them.
     pick(
@@ -1192,9 +1194,14 @@ fn live_desktop_drives_an_upstream_daemon() {
             interrupt_script,
             "full live requires PASEO_FAKE_CLAUDE_SCRIPT=interrupt"
         );
-        assert!(record_dir.as_ref().is_some_and(|path| path.is_dir()),
-            "full live requires PASEO_FAKE_CLAUDE_RECORD_DIR pointing to the launcher's record directory");
-        assert!(markdown_reply, "full live requires PASEO_FAKE_CLAUDE_REPLY matching live_markdown_reply.md including the final newline");
+        assert!(
+            record_dir.as_ref().is_some_and(|path| path.is_dir()),
+            "full live requires PASEO_FAKE_CLAUDE_RECORD_DIR pointing to the launcher's record directory"
+        );
+        assert!(
+            markdown_reply,
+            "full live requires PASEO_FAKE_CLAUDE_REPLY matching live_markdown_reply.md including the final newline"
+        );
     }
     let scratch = interop::scratch();
     assert!(
@@ -1218,6 +1225,8 @@ fn live_desktop_drives_an_upstream_daemon() {
         interop::cleanup(&mut client, &backend.workspace_id, &[&agent_id]).await;
     });
     if full {
-        eprintln!("upstream live passed: launch argv, initial controls, first prompt, interrupt, live controls, attachment inputs, Markdown heading/list/table/code");
+        eprintln!(
+            "upstream live passed: launch argv, initial controls, first prompt, interrupt, live controls, attachment inputs, Markdown heading/list/table/code"
+        );
     }
 }
