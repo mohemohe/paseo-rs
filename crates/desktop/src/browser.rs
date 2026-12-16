@@ -1,4 +1,6 @@
 //! Browser tabs keep an editable address separate from the last committed URL.
+use crate::i18n::{Lang, tr, trf};
+use paseo_core::http_url::{HttpUrlError, normalize_address_bar_input, parse_http_url};
 use rune::TextEdit;
 
 pub(crate) struct BrowserState {
@@ -24,28 +26,32 @@ impl BrowserState {
     }
 
     pub fn title(&self) -> String {
-        host(&self.url).unwrap_or("ブラウザ").to_owned()
+        parse_http_url(&self.url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .unwrap_or_else(|| "ブラウザ".to_owned())
     }
 
     pub fn commit(&mut self) -> bool {
-        let input = self.address.text.trim();
-        let url = validated_url(input).or_else(|| {
-            // A single label followed by a colon can be a non-web scheme
-            // (e.g. tel:123). Only infer a port for localhost or dotted hosts.
-            let authority = input.split(['/', '?', '#']).next()?;
-            if let Some((label, _)) = authority.split_once(':')
-                && !label.eq_ignore_ascii_case("localhost")
-                && !label.contains('.')
-                && !label.starts_with('[')
-            {
-                return None;
-            }
-            validated_url(&format!("https://{input}"))
-        });
-        let Some(url) = url else {
-            self.error = Some("HTTP または HTTPS の URL を入力してください".into());
+        self.commit_in(crate::i18n::resolve("auto"))
+    }
+
+    fn commit_in(&mut self, lang: Lang) -> bool {
+        let url = normalize_address_bar_input(&self.address.text);
+        if url.is_empty() {
             return false;
-        };
+        }
+        if let Err(error) = parse_http_url(&url) {
+            self.error = Some(match error {
+                HttpUrlError::Invalid => tr(lang, "無効なブラウザURL").to_owned(),
+                HttpUrlError::UnsupportedProtocol(protocol) => trf(
+                    lang,
+                    "サポートされていないブラウザURLをブロック: {0}",
+                    &[&protocol],
+                ),
+            });
+            return false;
+        }
         self.address = TextEdit::new(&url);
         self.url = url;
         self.error = None;
@@ -56,55 +62,59 @@ impl BrowserState {
 /// Only explicit web schemes are permitted for plugins, saved tabs and external opens.
 /// Keep the path, query and fragment intact, including signed query parameters.
 pub(crate) fn validated_url(input: &str) -> Option<String> {
-    host(input)?;
+    parse_http_url(input).ok()?;
     Some(input.to_owned())
-}
-
-fn host(input: &str) -> Option<&str> {
-    let (scheme, rest) = input.split_once("://")?;
-    if !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
-        || input
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
-    {
-        return None;
-    }
-    let authority = rest.split(['/', '?', '#']).next()?;
-    // Accept DNS names, IPv4 and bracketed IPv6, with an optional numeric port.
-    let (name, suffix) = if authority.starts_with('[') {
-        let end = authority.find(']')?;
-        authority[1..end].parse::<std::net::Ipv6Addr>().ok()?;
-        authority.split_at(end + 1)
-    } else {
-        let name = authority.split(':').next()?;
-        let domain = name.strip_suffix('.').unwrap_or(name);
-        if domain.split('.').any(|label| {
-            label.is_empty()
-                || !label
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
-        }) {
-            return None;
-        }
-        if domain.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-            domain.parse::<std::net::Ipv4Addr>().ok()?;
-        }
-        authority.split_at(name.len())
-    };
-    if !suffix.is_empty() {
-        let port = suffix.strip_prefix(':')?;
-        if !port.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        port.parse::<u16>().ok()?;
-    }
-    Some(name)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::state::{ActiveTab, State, WorkspaceTab, close_workspace_tab};
+
+    #[test]
+    fn browser_keeps_input_spelling_and_titles_only_show_the_host() {
+        for (input, host) in [
+            ("https://user:pass@example.com/path", "example.com"),
+            ("https://%65xample.com/", "example.com"),
+            ("https:///a", "a"),
+        ] {
+            let browser = BrowserState::new(Some(input.into()));
+            assert_eq!(browser.url, input);
+            assert_eq!(browser.title(), host);
+        }
+    }
+
+    #[test]
+    fn browser_normalizes_submissions_and_localizes_failures() {
+        let mut browser = BrowserState::default();
+        for (input, expected) in [
+            ("localhost:3000", "http://localhost:3000"),
+            ("//example.com/x", "https://example.com/x"),
+        ] {
+            browser.address = TextEdit::new(input);
+            assert!(browser.commit_in(Lang::Ja));
+            assert_eq!(browser.url, expected);
+            assert_eq!(browser.address.text, expected);
+        }
+        browser.address = TextEdit::new("  ");
+        assert!(!browser.commit_in(Lang::Ja));
+        assert!(browser.error.is_none());
+        for (input, lang, message) in [
+            (
+                "example.com:8080",
+                Lang::Ja,
+                "サポートされていないブラウザURLをブロック: example.com:",
+            ),
+            ("ftp://x", Lang::En, "Blocked unsupported browser URL: ftp:"),
+            ("https://%zz/", Lang::En, "Invalid browser URL"),
+            ("bad host", Lang::Ja, "無効なブラウザURL"),
+        ] {
+            browser.address = TextEdit::new(input);
+            assert!(!browser.commit_in(lang));
+            assert_eq!(browser.error.as_deref(), Some(message));
+            assert_eq!(browser.url, "https://example.com/x");
+        }
+    }
 
     #[test]
     fn browser_commit_keeps_identity_and_close_only_removes_its_address() {
@@ -119,16 +129,15 @@ mod tests {
         assert_eq!(s.browsers[id].title(), "ブラウザ");
         s.browsers.get_mut(id).unwrap().address = TextEdit::new(" localhost:8080/path?q=a#b ");
         s.commit_browser_address(id);
-        assert_eq!(s.browsers[id].url, "https://localhost:8080/path?q=a#b");
+        assert_eq!(s.browsers[id].url, "http://localhost:8080/path?q=a#b");
         assert_eq!(s.browsers[id].title(), "localhost");
         assert_eq!(s.active_tab, ActiveTab::Other(tab.clone()));
         for bad in [
-            "",
             "file:///tmp/a",
             "javascript:alert(1)",
             "tel:123",
             "http://",
-            "https:///a",
+            "https://%zz.example/",
             "ftp://example.org",
             "bad host",
             "https://host:65536",
@@ -138,7 +147,7 @@ mod tests {
             s.commit_browser_address(id);
             assert!(s.browsers[id].error.is_some(), "{bad}");
             assert_eq!(s.browsers[id].address.text, bad);
-            assert_eq!(s.browsers[id].url, "https://localhost:8080/path?q=a#b");
+            assert_eq!(s.browsers[id].url, "http://localhost:8080/path?q=a#b");
         }
         s.browsers.get_mut(id).unwrap().address = TextEdit::new("http://[::1]:80");
         s.commit_browser_address(id);
