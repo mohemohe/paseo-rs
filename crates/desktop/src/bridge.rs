@@ -582,6 +582,10 @@ pub enum BridgeCommand {
         revision: u64,
         handler_id: u64,
     },
+    SelectPluginCommand {
+        plugin_id: String,
+        item_id: String,
+    },
     /// Press one plugin composer pill (the contribution's `key`).
     PressPluginComposerPill {
         plugin_id: String,
@@ -789,6 +793,11 @@ impl std::fmt::Debug for BridgeCommand {
                 .field("panel_id", panel_id)
                 .field("revision", revision)
                 .field("handler_id", handler_id)
+                .finish(),
+            Self::SelectPluginCommand { plugin_id, item_id } => formatter
+                .debug_struct("SelectPluginCommand")
+                .field("plugin_id", plugin_id)
+                .field("item_id", item_id)
                 .finish(),
             Self::PressPluginComposerPill {
                 plugin_id,
@@ -3614,6 +3623,7 @@ fn drain_disconnected_commands(
             | Ok(BridgeCommand::FetchPluginLogs { .. })
             | Ok(BridgeCommand::PluginWorkspaceInput { .. })
             | Ok(BridgeCommand::DispatchPluginUiEvent { .. })
+            | Ok(BridgeCommand::SelectPluginCommand { .. })
             | Ok(BridgeCommand::PressPluginComposerPill { .. })
             | Ok(BridgeCommand::SetWorkspacePinned { .. })
             | Ok(BridgeCommand::CreateWorkspace { .. })
@@ -5287,6 +5297,11 @@ async fn run_connected(
                                     revision,
                                     handler_id,
                                 });
+                            }
+                        }
+                        Ok(BridgeCommand::SelectPluginCommand { plugin_id, item_id }) => {
+                            if let Some(supervisor) = &plugin_panels {
+                                supervisor.send(PluginPanelCommand::SelectCommand { plugin_id, item_id });
                             }
                         }
                         Ok(BridgeCommand::PressPluginComposerPill {

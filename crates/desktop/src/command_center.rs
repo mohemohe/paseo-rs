@@ -266,6 +266,12 @@ fn set_sublist(state: &mut State, sublist: Option<Sublist>, tx: &mut Tx) {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ActionKind {
+    Plugin {
+        plugin_id: String,
+        item_id: String,
+        name: String,
+        icon: Option<paseo_plugin_ui::PluginIcon>,
+    },
     Settings,
     Sidebar,
     Sublist(Sublist),
@@ -517,6 +523,35 @@ fn actions(state: &State) -> Vec<CommandAction> {
             Sublist::Files,
             &["search files", "find open quick path"],
         );
+        for snapshot in &state.plugin_runtime_snapshots {
+            let plugin_id = &snapshot.plugin_id;
+            let name = state
+                .plugins
+                .iter()
+                .find(|plugin| plugin.id == *plugin_id)
+                .map(|plugin| &plugin.title)
+                .filter(|title| !title.is_empty())
+                .unwrap_or(plugin_id);
+            for item in &snapshot.command_center_items {
+                // The client host currently supports only workspace callbacks.
+                if item.context != "workspace" {
+                    continue;
+                }
+                list.push(CommandAction {
+                    id: format!("{plugin_id}:{}", item.id),
+                    label: item.title.clone(),
+                    keywords: &[],
+                    always_visible: true,
+                    checked: None,
+                    kind: ActionKind::Plugin {
+                        plugin_id: plugin_id.clone(),
+                        item_id: item.id.clone(),
+                        name: name.clone(),
+                        icon: item.icon.clone(),
+                    },
+                });
+            }
+        }
     }
     list
 }
@@ -643,6 +678,21 @@ pub(crate) fn run_command(state: &mut State, result: &CommandResult, tx: &mut Tx
         }
         CommandResult::Action(action) => match &action.kind {
             ActionKind::Sublist(_) => unreachable!(),
+            ActionKind::Plugin { plugin_id, item_id, .. } => {
+                let sent = state.is_connected() && state.bridge_commands.as_ref().is_some_and(|tx| {
+                    tx.send(crate::bridge::BridgeCommand::SelectPluginCommand {
+                        plugin_id: plugin_id.clone(),
+                        item_id: item_id.clone(),
+                    })
+                    .is_ok()
+                });
+                if !sent {
+                    state.visible_error = Some(crate::state::VisibleError {
+                        title: "Plugin action not sent".into(),
+                        message: "The daemon bridge is not available".into(),
+                    });
+                }
+            }
             ActionKind::Settings => crate::state::open_settings(state),
             ActionKind::Sidebar => crate::state::toggle_sidebar(state),
             ActionKind::Workspace(kind) => run_workspace_action(state, kind, tx),
@@ -778,11 +828,12 @@ pub(crate) fn command_results(state: &State) -> Vec<CommandResult> {
                 continue;
             }
             let label = action.label.to_lowercase();
-            let model_id = match &action.kind {
+            let secondary = match &action.kind {
+                ActionKind::Plugin { name, .. } => name.to_lowercase(),
                 ActionKind::Model(id) => id.to_lowercase(),
                 _ => String::new(),
             };
-            let fields = [label.as_str(), model_id.as_str()];
+            let fields = [label.as_str(), secondary.as_str()];
             let ranked = score(&tokens, &fields, &[])
                 .map(|s| (false, s.sum))
                 .or_else(|| score(&tokens, &fields, action.keywords).map(|s| (true, s.sum)));
@@ -1159,6 +1210,42 @@ fn archived_results(state: &State) -> Vec<CommandResult> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_commands_follow_live_snapshots_and_workspace_selection() {
+        let mut state = State::default();
+        state.plugins[0].title = "Acme Tools".into();
+        let plugin_id = state.plugins[0].id.clone();
+        state.plugin_runtime_snapshots.push(crate::state::PluginRuntimeSnapshot {
+            plugin_id: plugin_id.clone(),
+            error: None,
+            last_shutdown_cleanup_invoked: false,
+            panels: vec![],
+            diagnostics: vec![],
+            command_center_items: vec![paseo_plugin_ui::CommandCenterItemContribution {
+                id: "inspect".into(),
+                title: "Inspect counter".into(),
+                icon: None,
+                context: "workspace".into(),
+            }],
+            attachment_sources: vec![],
+            composer_pills: vec![],
+        });
+        toggle_command_center(&mut state);
+        let listed = |state: &State| {
+            command_results(state).iter().any(|result| {
+                result.key() == format!("command-center-action-{plugin_id}:inspect")
+            })
+        };
+        assert!(listed(&state));
+        state.command_center.as_mut().unwrap().query.text = "ACME counter".into();
+        assert!(listed(&state));
+        state.command_center.as_mut().unwrap().query.text = "unrelated".into();
+        assert!(!listed(&state));
+        state.command_center.as_mut().unwrap().query.text.clear();
+        state.selected_workspace.clear();
+        assert!(!listed(&state));
+    }
 
     #[test]
     fn workspace_visibility_pin_branch_and_label_assignment() {

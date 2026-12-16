@@ -247,6 +247,59 @@ async fn start_counter_bridge(
     (daemon, bridge, workspace_name)
 }
 
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn palette_selection_opens_counter_tab() {
+    use paseo_desktop::State;
+    use paseo_desktop::state::{ActiveTab, WorkspaceTab};
+    use rune::{Env, Key, KeyEvent, Mods, Runtime};
+
+    let home = tempfile::tempdir().unwrap();
+    write_plugin_test_config(&home);
+    let root = tempfile::tempdir().unwrap();
+    let path = copy_local_plugin(&root.path().join("local-example"));
+    let (daemon, bridge, _) = start_counter_bridge(&home, &path).await;
+    let plugin = wait_for_counter_plugin(&bridge.events, "RPC counter: 0", false);
+
+    // Forward just the panel request to Rune, keeping the fixture workspace selected.
+    let (events, rx) = std::sync::mpsc::channel();
+    let mut state = State::default();
+    let workspace = state.selected_workspace().unwrap().clone();
+    let poll = bridge::composer_test_channels(&mut state, bridge.commands.clone(), rx);
+    state.connection = ConnectionStatus::Connected { endpoint: "fixture".into() };
+    state.selected_workspace = workspace.id.clone();
+    state.workspaces.push(workspace);
+    state.plugin_runtime_snapshots.push(plugin);
+    let spec = paseo_desktop::spec();
+    let mut rt = Runtime::new(state, spec.view, spec.size, Env::new(true, 1.0));
+    rt.on_key = spec.on_key;
+    rt.frame(0.016);
+    rt.key(KeyEvent {
+        key: Key::Command('k'),
+        mods: Mods { cmd: true, ..Mods::default() },
+    });
+    rt.frame(0.016);
+    let key = "command-center-action-local-example:open-counter";
+    assert!(rt.find(key).is_some());
+    rt.click(key);
+    rt.frame(0.016);
+    assert!(rt.find("command-center-query").is_none());
+    let request = wait_for_event(&bridge.events, |event| {
+        matches!(event, BridgeEvent::OpenPluginPanel { .. })
+    });
+    events.send(request).unwrap();
+    rt.update(poll);
+    assert_eq!(
+        rt.state.active_tab,
+        ActiveTab::Other(WorkspaceTab::PluginPanel {
+            plugin_id: "local-example".into(),
+            panel_id: "counter".into(),
+        })
+    );
+    shutdown_bridge(&bridge);
+    shutdown_daemon(daemon).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn catalog_runtime_panel_rpc_and_reload_round_trip() {
     let home = tempfile::tempdir().expect("temporary daemon home");

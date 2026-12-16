@@ -79,7 +79,7 @@ pub(super) fn command_center(state: &State, t: &Theme, kit: &Kit, layer: &mut Ve
                     .pb(4.0),
             );
         }
-        list.push_child(result_row(result, Some(index) == active, t));
+        list.push_child(result_row(state, result, Some(index) == active, t));
     }
     let body = col()
         .key("command-center")
@@ -176,7 +176,8 @@ fn tab_strip(selected: CommandTab, t: &Theme) -> El {
     tabs
 }
 
-fn result_row(result: &CommandResult, active: bool, t: &Theme) -> El {
+fn result_row(state: &State, result: &CommandResult, active: bool, t: &Theme) -> El {
+    let symbol = |glyph| icon(glyph, metrics::ICON_SM).color(t.foreground_muted);
     let (glyph, title, subtitle, agent) = match result {
         CommandResult::Workspace {
             title,
@@ -184,36 +185,46 @@ fn result_row(result: &CommandResult, active: bool, t: &Theme) -> El {
             agent,
             ..
         } => (
-            &icons::FOLDER,
+            symbol(&icons::FOLDER),
             title.as_str(),
             subtitle.as_str(),
             agent.as_ref(),
         ),
         CommandResult::Archived {
             title, subtitle, ..
-        } => (&icons::ARCHIVE, title.as_str(), subtitle.as_str(), None),
+        } => (symbol(&icons::ARCHIVE), title.as_str(), subtitle.as_str(), None),
         CommandResult::Action(action) => {
-            let glyph = match &action.kind {
-                ActionKind::Settings => &icons::SETTINGS,
-                ActionKind::Sidebar => &icons::PANEL_LEFT,
-                ActionKind::Sublist(Sublist::Models) | ActionKind::Model(_) => &icons::BOT,
-                ActionKind::Sublist(Sublist::Themes) | ActionKind::Theme(_) => &icons::SETTINGS_2,
-                ActionKind::Sublist(Sublist::Files) => &icons::SEARCH,
-                ActionKind::File(_) => &icons::FILE,
+            let builtin = |glyph| (symbol(glyph), "");
+            let (glyph, subtitle) = match &action.kind {
+                ActionKind::Plugin { name, icon, .. } => (
+                    crate::plugin_icons::glyph(
+                        state,
+                        icon.as_ref(),
+                        metrics::ICON_SM,
+                        t.foreground_muted,
+                    ),
+                    name.as_str(),
+                ),
+                ActionKind::Settings => builtin(&icons::SETTINGS),
+                ActionKind::Sidebar => builtin(&icons::PANEL_LEFT),
+                ActionKind::Sublist(Sublist::Models) | ActionKind::Model(_) => builtin(&icons::BOT),
+                ActionKind::Sublist(Sublist::Themes) | ActionKind::Theme(_) => builtin(&icons::SETTINGS_2),
+                ActionKind::Sublist(Sublist::Files) => builtin(&icons::SEARCH),
+                ActionKind::File(_) => builtin(&icons::FILE),
                 ActionKind::Workspace(kind) => match kind {
-                    WorkspaceAction::NewAgent => &icons::PLUS,
-                    WorkspaceAction::Pin(true) => &icons::PIN,
-                    WorkspaceAction::Pin(false) => &icons::PIN_OFF,
-                    WorkspaceAction::Rename => &icons::PENCIL,
-                    WorkspaceAction::CopyPath | WorkspaceAction::CopyBranch => &icons::COPY,
-                    WorkspaceAction::Label(_) => &icons::TAG,
-                    WorkspaceAction::Archive => &icons::ARCHIVE,
+                    WorkspaceAction::NewAgent => builtin(&icons::PLUS),
+                    WorkspaceAction::Pin(true) => builtin(&icons::PIN),
+                    WorkspaceAction::Pin(false) => builtin(&icons::PIN_OFF),
+                    WorkspaceAction::Rename => builtin(&icons::PENCIL),
+                    WorkspaceAction::CopyPath | WorkspaceAction::CopyBranch => builtin(&icons::COPY),
+                    WorkspaceAction::Label(_) => builtin(&icons::TAG),
+                    WorkspaceAction::Archive => builtin(&icons::ARCHIVE),
                 },
-                ActionKind::NewWorkspace => &icons::PLUS,
-                ActionKind::ImportSession => &icons::DOWNLOAD,
-                ActionKind::AddProject => &icons::FOLDER_PLUS,
+                ActionKind::NewWorkspace => builtin(&icons::PLUS),
+                ActionKind::ImportSession => builtin(&icons::DOWNLOAD),
+                ActionKind::AddProject => builtin(&icons::FOLDER_PLUS),
             };
-            (glyph, action.label.as_str(), "", None)
+            (glyph, action.label.as_str(), subtitle, None)
         }
     };
     let mut content = col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(
@@ -269,11 +280,7 @@ fn result_row(result: &CommandResult, active: bool, t: &Theme) -> El {
             Color::TRANSPARENT
         })
         .hover_fill(t.surface_hover)
-        .child(
-            el().size(16.0, 16.0)
-                .center()
-                .child(icon(glyph, metrics::ICON_SM).color(t.foreground_muted)),
-        )
+        .child(el().size(16.0, 16.0).center().child(glyph))
         .child(content);
     if let CommandResult::Action(action) = result
         && action.checked == Some(true)
