@@ -23,6 +23,7 @@ use super::subscriptions::Events;
 use super::supervisor::{Host, Process};
 use super::{EventSources, SubscriptionRelease, validate_manifest_compatibility};
 
+mod agent_tools;
 pub(super) mod worktree;
 pub(super) use worktree::WorktreeCall;
 
@@ -52,7 +53,7 @@ pub(crate) struct PluginCatalogData {
 #[derive(Clone)]
 enum Worker {
     Process(Process),
-    Thread(Arc<PluginRuntime>),
+    Thread(Arc<PluginRuntime>, u64),
 }
 
 struct RunningPlugin {
@@ -472,7 +473,7 @@ impl PluginRuntimeController {
                 }
             }))
             .map_err(|error| error.to_string())?;
-        Ok(Worker::Thread(runtime))
+        Ok(Worker::Thread(runtime, super::supervisor::next_instance()))
     }
 
     fn record_start_failure(&self, plugin_id: &str, error: String) -> String {
@@ -588,7 +589,7 @@ impl PluginRuntimeController {
     ) -> Result<(), String> {
         let mut shutdown = match runtime {
             Worker::Process(process) => process.shutdown(deadline),
-            Worker::Thread(runtime) => tokio::task::spawn_blocking(move || runtime.shutdown())
+            Worker::Thread(runtime, _) => tokio::task::spawn_blocking(move || runtime.shutdown())
                 .map(|result| {
                     result
                         .map_err(|e| format!("plugin shutdown task failed: {e}"))?
@@ -724,7 +725,7 @@ impl PluginRuntimeController {
                     .subscribe(plugin_id, method, input, self.rpc_timeout, events)
                     .await;
             }
-            Worker::Thread(runtime) => runtime,
+            Worker::Thread(runtime, _) => runtime,
         };
         if !runtime
             .methods()
@@ -777,7 +778,7 @@ impl PluginRuntimeController {
                     .invoke(plugin_id, method, input, self.rpc_timeout)
                     .await;
             }
-            Worker::Thread(runtime) => runtime,
+            Worker::Thread(runtime, _) => runtime,
         };
         if !runtime
             .methods()
@@ -867,7 +868,7 @@ impl PluginRuntimeController {
             let published = matches!(
                 states.get(plugin_id),
                 Some(PluginRuntimeState::Running(RunningPlugin {
-                    runtime: Some(Worker::Thread(current)),
+                    runtime: Some(Worker::Thread(current, _)),
                     ..
                 })) if Arc::ptr_eq(current, runtime)
             );
@@ -1081,7 +1082,7 @@ mod tests {
             .expect("plugin runtime state mutex poisoned");
         match states.get(plugin_id) {
             Some(PluginRuntimeState::Running(RunningPlugin {
-                runtime: Some(Worker::Thread(runtime)),
+                runtime: Some(Worker::Thread(runtime, _)),
                 ..
             })) => Arc::clone(runtime),
             _ => panic!("plugin {plugin_id} should be running with a server worker"),

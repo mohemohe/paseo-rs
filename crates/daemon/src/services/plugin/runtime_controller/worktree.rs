@@ -35,7 +35,12 @@ pub(crate) fn worktree_plugins(home: &Path) -> Option<Arc<PluginRuntimeControlle
         .get(home)?
         .upgrade()?;
     runtime
-        .supports(|caps| !caps.hooks.is_empty() || caps.worktree_manager.is_some())
+        .supports(|caps| {
+            caps.hooks
+                .iter()
+                .any(|hook| matches!(hook.as_str(), BEFORE | AFTER))
+                || caps.worktree_manager.is_some()
+        })
         .then_some(runtime)
 }
 
@@ -74,7 +79,7 @@ impl WorktreeCall {
 impl Worker {
     fn capabilities(&self) -> LifecycleCapabilities {
         match self {
-            Self::Thread(runtime) => runtime.lifecycle_capabilities(),
+            Self::Thread(runtime, _) => runtime.lifecycle_capabilities(),
             Self::Process(process) => process.lifecycle_capabilities(),
         }
     }
@@ -88,7 +93,7 @@ impl Worker {
     ) -> Result<Option<Value>, String> {
         match self {
             Self::Process(process) => process.invoke_worktree(id, call, payload, timeout),
-            Self::Thread(runtime) => match call {
+            Self::Thread(runtime, _) => match call {
                 WorktreeCall::Hook(name) => runtime.invoke_hook(name, payload, timeout),
                 WorktreeCall::Create => {
                     runtime.invoke_worktree_manager(WorktreeManagerMethod::Create, payload, timeout)

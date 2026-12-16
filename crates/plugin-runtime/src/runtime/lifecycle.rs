@@ -45,6 +45,9 @@ fn changed(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsV
     if args[1].to_boolean() {
         hooks.push("worktree.create.after".into());
     }
+    if args[5].to_boolean() {
+        hooks.push("agent.open.before".into());
+    }
     let lifecycle = LifecycleCapabilities {
         hooks,
         worktree_manager: args[2].to_boolean().then(|| WorktreeManagerCapabilities {
@@ -68,6 +71,9 @@ fn changed(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsV
 pub enum LifecycleTarget {
     Hook(String),
     Manager(WorktreeManagerMethod),
+    AgentOpen,
+    AgentToolCall,
+    AgentToolDetach,
 }
 
 impl PluginRuntime {
@@ -95,6 +101,33 @@ impl PluginRuntime {
         timeout: Duration,
     ) -> Result<Option<Value>, PluginError> {
         self.wait_lifecycle(LifecycleTarget::Manager(method), payload, timeout)
+    }
+
+    /// Run the open hooks and return tool descriptors. Definitions stay in Boa.
+    pub fn open_agent_tools(
+        &self,
+        request: Value,
+        timeout: Duration,
+    ) -> Result<Option<Value>, PluginError> {
+        self.wait_lifecycle(LifecycleTarget::AgentOpen, request, timeout)
+    }
+
+    /// The payload contains {agent, name, input}.
+    pub fn call_agent_tool(
+        &self,
+        payload: Value,
+        timeout: Duration,
+    ) -> Result<Option<Value>, PluginError> {
+        self.wait_lifecycle(LifecycleTarget::AgentToolCall, payload, timeout)
+    }
+
+    /// Drop definitions and abort pending calls for {agentId}.
+    pub fn detach_agent_tools(
+        &self,
+        payload: Value,
+        timeout: Duration,
+    ) -> Result<Option<Value>, PluginError> {
+        self.wait_lifecycle(LifecycleTarget::AgentToolDetach, payload, timeout)
     }
 
     fn wait_lifecycle(
@@ -157,6 +190,9 @@ impl PluginRuntime {
             LifecycleTarget::Manager(WorktreeManagerMethod::Create) => "worktree.create",
             LifecycleTarget::Manager(WorktreeManagerMethod::Remove) => "worktree.remove",
             LifecycleTarget::Manager(WorktreeManagerMethod::Restore) => "worktree.restore",
+            LifecycleTarget::AgentOpen => "agent.open.before",
+            LifecycleTarget::AgentToolCall => "tool.call",
+            LifecycleTarget::AgentToolDetach => "tools.detach",
         };
         self.enqueue(ControlMessage::Invoke {
             lifecycle: Some(id),
