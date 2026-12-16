@@ -1024,9 +1024,7 @@ fn meta_row(state: &State, workspace: &Workspace, t: &Theme) -> Option<El> {
                     .radius(4.0)
                     .hover_fill(t.interaction_highlight)
                     .on_press(move |state: &mut State| {
-                        if url.starts_with("https://") {
-                            sidebar_actions::open_help_link(state, &url);
-                        }
+                        sidebar_actions::open_pr_link(state, &url);
                     })
                     .label(trf(
                         lang,
@@ -1057,6 +1055,45 @@ fn meta_row(state: &State, workspace: &Workspace, t: &Theme) -> Option<El> {
                     .children(
                         (display == Checks::IconAndText)
                             .then(|| meta_text(checks.label(lang).to_owned(), color)),
+                    ),
+            );
+        }
+    }
+    if prefs.services
+        && let Some(scripts) = state.setup.scripts.get(&workspace.id)
+    {
+        use paseo_protocol::{
+            WorkspaceScriptHealth, WorkspaceScriptLifecycle, WorkspaceScriptType,
+        };
+        let unhealthy = Some(WorkspaceScriptHealth::Unhealthy);
+        if let Some(service) = scripts
+            .iter()
+            .filter(|s| {
+                s.lifecycle == WorkspaceScriptLifecycle::Running
+                    && s.kind == WorkspaceScriptType::Service
+            })
+            .min_by_key(|s| s.health.0 != unhealthy)
+        {
+            let (label, glyph, name) = if service.health.0 == unhealthy {
+                ("サービス {0} 異常", t.status_danger, t.status_danger)
+            } else {
+                ("サービス {0} 実行中", t.status_success, t.foreground_muted)
+            };
+            items.push(
+                row()
+                    .key(format!("workspace-{}-service", workspace.id))
+                    .role("text")
+                    .label(trf(lang, label, &[&service.script_name]))
+                    .gap(3.0)
+                    .center_y()
+                    .shrink()
+                    .min_w(0.0)
+                    .child(icon(&icons::GLOBE, metrics::ICON_XS).color(glyph))
+                    .child(
+                        meta_text(service.script_name.clone(), name)
+                            .shrink()
+                            .min_w(0.0)
+                            .truncate(),
                     ),
             );
         }
@@ -1589,54 +1626,19 @@ fn usage_row(state: &State, t: &Theme) -> Option<El> {
         - 32.0;
     let layout = footer_layout(&sources, available);
     if layout == UsageLayout::Wrapped {
-        let mut rows = col().w_full().gap(2.);
-        let mut current = row().w_full().center_y().clip_rounded(0.);
-        let mut width = 0.;
-        let mut wrapped = false;
+        let mut groups = row()
+            .w_full()
+            .min_w(0.)
+            .flex_wrap()
+            .gaps(4., 12.)
+            .max_h(36.)
+            .clip_rounded(0.);
         for source in &sources {
-            for (index, value) in source.values.iter().enumerate() {
-                let lead = metrics::ICON_SM
-                    + 6.
-                    + if source.has_error {
-                        metrics::ICON_XS + 4.
-                    } else {
-                        0.
-                    };
-                let item = usage_width(&value.value_text);
-                let gap = if index == 0 { lead + 12. } else { 8. };
-                if !wrapped && width > 0. && width + gap + item > available {
-                    rows.push_child(current);
-                    current = row().w_full().center_y().clip_rounded(0.);
-                    width = 0.;
-                    wrapped = true;
-                }
-                if index == 0 || width == 0. {
-                    let mut glyph =
-                        icon(usage_glyph(source.glyph), metrics::ICON_SM).color(t.foreground_muted);
-                    if width > 0. {
-                        glyph = glyph.ml(12.)
-                    }
-                    current.push_child(glyph);
-                    if source.has_error {
-                        current.push_child(
-                            icon(&icons::TRIANGLE_ALERT, metrics::ICON_XS)
-                                .ml(4.)
-                                .color(t.status_danger),
-                        );
-                    }
-                }
-                let first = index == 0 || width == 0.;
-                current.push_child(
-                    text(value.value_text.clone())
-                        .key(format!("usage-value-{}", value.key))
-                        .ml(if first { 6. } else { 8. })
-                        .font(type_scale::sm())
-                        .color(t.foreground),
-                );
-                width += item + if width == 0. { lead } else { gap };
-            }
+            let mut group = row().h(16.).center_y();
+            push_usage_source(&mut group, true, source, layout, t);
+            groups.push_child(group);
         }
-        return Some(line.child(rows.child(current)));
+        return Some(line.child(groups));
     }
     for (index, source) in sources.iter().enumerate() {
         push_usage_source(&mut line, index == 0, source, layout, t);

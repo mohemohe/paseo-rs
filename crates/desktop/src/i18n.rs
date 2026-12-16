@@ -541,6 +541,8 @@ static EN: &[(&str, &str)] = &[
     ("サポートされていないブラウザURLをブロック: {0}", "Blocked unsupported browser URL: {0}"),
     ("サポートされていないワークスペース操作です", "Unsupported workspace action"),
     ("サービスURLを開く", "Open service URL"),
+    ("サービス {0} 実行中", "Service {0} running"),
+    ("サービス {0} 異常", "Service {0} unhealthy"),
     ("サービスとして実行", "Run as a service"),
     ("システム", "System"),
     ("システムの外観に従います（現在: {0}）", "Follow system appearance (currently {0})"),

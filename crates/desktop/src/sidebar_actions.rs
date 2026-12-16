@@ -1499,6 +1499,20 @@ pub(crate) fn toggle_help_menu(state: &mut State) {
 /// A help menu link: closes the menu and opens `url` in the browser (upstream
 /// `openExternalUrl`). Mock mode records the intent.
 pub(crate) fn open_help_link(state: &mut State, url: &str) {
+    open_sidebar_link(state, url, editors::open_url);
+}
+
+pub(crate) fn open_pr_link(state: &mut State, url: &str) {
+    if crate::browser::validated_url(url).is_some() {
+        open_sidebar_link(state, url, editors::open_browser_url);
+    }
+}
+
+fn open_sidebar_link(
+    state: &mut State,
+    url: &str,
+    open: fn(crate::i18n::Lang, &str) -> Result<(), String>,
+) {
     state.open_menu = None;
     if !state.live_mode {
         state
@@ -1508,7 +1522,7 @@ pub(crate) fn open_help_link(state: &mut State, url: &str) {
             });
         return;
     }
-    if let Err(message) = editors::open_url(state.settings.lang(), url) {
+    if let Err(message) = open(state.settings.lang(), url) {
         state.visible_error = Some(VisibleError {
             title: tr(state.settings.lang(), "リンクを開けませんでした").to_owned(),
             message,
