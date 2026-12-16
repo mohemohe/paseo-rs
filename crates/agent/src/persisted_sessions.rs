@@ -1,5 +1,6 @@
 //! Blocking, offline discovery and replay of Claude Code project transcripts.
 mod replay;
+pub use replay::envelope;
 mod workflow;
 use replay::{ChildHistoryEntry, subtitle, translate};
 
@@ -439,7 +440,14 @@ fn content_frame(mut row: Value, session_id: &str) -> Option<ClaudeInboundFrame>
                     && visible(text)
                     && let Some(part) = prompt(text)
                 {
-                    parts.push(part);
+                    // An empty (image-only) delivery still needs its marker delimiter.
+                    if text.starts_with("\n\n<paseo-message ")
+                        && envelope::decode(text, None).is_some()
+                    {
+                        parts.push(text.to_owned());
+                    } else {
+                        parts.push(part);
+                    }
                 }
             }
         }

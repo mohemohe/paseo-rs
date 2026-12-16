@@ -6659,17 +6659,7 @@ async fn record_submitted_prompt(
     let write =
         prompt::record_submitted_prompt(inner, agent_id, prompt, provider_message_id, steered_turn);
     if !prompt.attachments.is_empty() {
-        // Use wire order (typed slash commands move last), then mirror
-        // content_frame's trimming and separator. Images contribute no text.
-        let content = prompt.to_claude().to_content();
-        let text = content
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|block| block["text"].as_str().map(str::trim))
-            .filter(|text| !text.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n\n");
+        let text = prompt.comparison_text();
         PROVIDER_PROMPT_TEXT.scope(text, write).await;
     } else {
         write.await;
@@ -7206,7 +7196,7 @@ async fn flush_agent_queue(
             }
             Err(error) => return queue_storage_failure(inner, agent_id, ids, error).await,
         }
-        let text = prompt::combine(&submitted);
+        let text = prompt::combine(&mut submitted);
         let ready = match urgency {
             Some(QueuedMessageUrgency::Steer) => Ok(()),
             Some(QueuedMessageUrgency::Interrupt) => {
