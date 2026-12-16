@@ -31,7 +31,6 @@ struct State {
     targets: BTreeSet<Option<String>>,
     record: Option<Record>,
     started: Option<Instant>,
-    invalidate: bool,
 }
 
 #[derive(Clone)]
@@ -226,21 +225,21 @@ impl AgentService {
 
     async fn snapshot(&self, target: CatalogTarget) -> Record {
         let manager = &self.inner.snapshots;
-        let mut state = manager.state.lock().await;
-        let provider = claude_provider(&self.inner).await;
-        state.targets.insert(target.cwd.clone());
-        if state.provider.as_ref() != Some(&provider) {
-            state.invalidate = state.provider.is_some();
-            state.provider = Some(provider.clone());
-            state.record = None;
+        loop {
+            let mut state = manager.state.lock().await;
+            state.targets.insert(target.cwd.clone());
+            if let Some(record) = &state.record
+                && state.provider.as_ref() == Some(&claude_provider(&self.inner).await)
+            {
+                let mut record = record.clone();
+                record.cwd = target.cwd;
+                return record;
+            }
+            // Warm rechecks the cache under the refresh lock, so cold readers
+            // share discovery even when they arrive during another probe.
+            drop(state);
+            self.refresh(None, Refresh::Warm, REFRESH_INTERVAL).await;
         }
-        let mut record = if let Some(record) = &state.record {
-            record.clone()
-        } else {
-            self.initial_record(provider).await
-        };
-        record.cwd = target.cwd;
-        record
     }
 
     async fn initial_record(&self, mut initial: Result<ProviderOverride, String>) -> Record {
@@ -278,8 +277,7 @@ impl AgentService {
         if reason == Refresh::Background && provider.is_err() {
             return;
         }
-        let changed =
-            state.invalidate || state.provider.as_ref().is_some_and(|old| old != &provider);
+        let changed = state.provider.as_ref().is_some_and(|old| old != &provider);
         if !changed {
             match reason {
                 Refresh::Config => return,
@@ -307,7 +305,6 @@ impl AgentService {
             }
         }
         state.provider = Some(provider.clone());
-        state.invalidate = false;
         if changed {
             state.record = None;
         }
@@ -345,9 +342,6 @@ impl AgentService {
         }
         let record = Record::new(entry);
         let mut state = manager.state.lock().await;
-        if state.provider.as_ref() != Some(&provider) || state.invalidate {
-            return;
-        }
         if background
             && let Some(old) = &mut state.record
             && (old.content_hash == record.content_hash
@@ -357,7 +351,11 @@ impl AgentService {
             old.checked = Instant::now();
             return;
         }
+        let initial = reason == Refresh::Warm && !changed && state.record.is_none();
         state.record = Some(record.clone());
+        if initial {
+            return;
+        }
         let targets = state.targets.clone();
         drop(state);
         record.publish(manager, targets).await;
@@ -419,8 +417,7 @@ impl AgentService {
             }),
         })
         .await;
-        if record.entry.fetched_at.is_none() || record.checked.elapsed() >= Duration::from_secs(60)
-        {
+        if record.checked.elapsed() >= Duration::from_secs(60) {
             self.inner.snapshots.wake.notify_one();
         }
     }
