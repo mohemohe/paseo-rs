@@ -557,6 +557,23 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             } => {
                 state.fail_plugin_logs(&plugin_id, code, message);
             }
+            BridgeEvent::OpenPluginBrowser {
+                plugin_id,
+                url,
+                workspace_id,
+                server_id,
+            } => {
+                if crate::state::host_id(state) == Some(server_id.as_str())
+                    && state.plugin_approval(&plugin_id) == Some(true)
+                    && state.workspaces.iter().any(|ws| ws.id == workspace_id)
+                    && let Some(url) = crate::browser::validated_url(&url)
+                {
+                    state.page = crate::state::Page::Workspace;
+                    state.sync_settings_screen();
+                    crate::state::select_workspace(state, &workspace_id);
+                    state.open_browser_tab(Some(url));
+                }
+            }
             BridgeEvent::OpenPluginPanel {
                 plugin_id,
                 panel_id,
@@ -855,6 +872,47 @@ mod host_tests {
     use super::*;
     use crate::state::{ServerInfoView, request_daemon_restart, request_host_providers};
     use rune::{Env, Runtime};
+
+    #[test]
+    fn plugin_browser_routes_only_valid_requests_to_known_workspaces() {
+        let mut state = State::default();
+        crate::scenes::live_plugin_panel_scene(&mut state);
+        let original = state.selected_workspace.clone();
+        let target = state
+            .workspaces
+            .iter()
+            .find(|ws| ws.id != original)
+            .unwrap()
+            .id
+            .clone();
+        let host = crate::state::host_id(&state).unwrap().to_owned();
+        let (events, incoming) = std::sync::mpsc::channel();
+        state.bridge_events = Some(incoming);
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        let request = |rt: &mut Runtime<State>, server_id: &str, workspace_id: &str, url: &str| {
+            events
+                .send(BridgeEvent::OpenPluginBrowser {
+                    plugin_id: "local-example".into(),
+                    server_id: server_id.into(),
+                    workspace_id: workspace_id.into(),
+                    url: url.into(),
+                })
+                .unwrap();
+            rt.update(|state, tx| {
+                poll(state, 0.0, tx);
+            });
+        };
+        let url = "http://localhost:3000/";
+        request(&mut rt, "unknown", &target, url);
+        request(&mut rt, &host, "missing", url);
+        request(&mut rt, &host, &target, "file:///tmp");
+        assert_eq!(rt.state.selected_workspace, original);
+        assert!(rt.state.browsers.is_empty());
+        request(&mut rt, &host, &target, url);
+        assert_eq!(rt.state.selected_workspace, target);
+        assert_eq!(rt.state.browsers.len(), 1);
+        assert_eq!(rt.state.browsers.values().next().unwrap().url, url);
+    }
 
     #[test]
     fn daemon_update_waits_for_same_host_and_installed_version() {

@@ -1334,6 +1334,12 @@ pub enum BridgeEvent {
         agent_id: Option<String>,
         location: String,
     },
+    OpenPluginBrowser {
+        plugin_id: String,
+        url: String,
+        workspace_id: String,
+        server_id: String,
+    },
     PluginPanelsUpdated {
         plugins: Vec<PluginRuntimeSnapshot>,
     },
@@ -4355,9 +4361,10 @@ async fn run_connected(
                         if directory.ready()
                             && let Some(supervisor) = &plugin_panels
                         {
-                            supervisor.send(PluginPanelCommand::AgentsChanged(plugin_agents(
-                                &directory,
-                            )));
+                            supervisor.send(PluginPanelCommand::DirectoryChanged {
+                                agents: plugin_agents(&directory),
+                                workspace_ids: directory.workspaces.keys().cloned().collect(),
+                            });
                         }
                     }
                     // A retry or timeout may have retired the request. A late

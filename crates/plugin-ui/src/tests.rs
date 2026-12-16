@@ -328,10 +328,51 @@ fn navigation_open_browser_is_neutral_event_without_external_side_effect() {
         .expect("browser handler dispatches");
     assert!(runtime.drain_events().iter().any(|event| matches!(
         event,
-        PluginUiEvent::OpenBrowserRequested { url, workspace_id }
-            if url == "https://paseo.sh/docs/plugins" && workspace_id.as_deref() == Some("workspace-1")
+        PluginUiEvent::OpenBrowserRequested { url, workspace_id, server_id: None }
+            if url == "https://paseo.sh/docs/plugins" && workspace_id == "workspace-1"
     )));
     runtime.shutdown().expect("shutdown");
+}
+
+#[test]
+fn navigation_open_browser_validates_options_and_preserves_server() {
+    let runtime = start_synthetic(r#"export default function contribute(client) {
+        client.addWorkspacePanel({id:"test", title:"Test", Component({ navigation }) {
+            if (!navigation?.openBrowser) return null;
+            const url = "http://localhost:3000/";
+            for (const options of [{url}, {url, workspaceId:"  "}, {url:"file:///tmp", workspaceId:"w"}]) {
+                try { navigation.openBrowser(options); }
+                catch (_) { continue; }
+                throw new Error("invalid request succeeded");
+            }
+            navigation.openBrowser({url, workspaceId:"w", serverId:"host"});
+            return null;
+        }});
+        return () => {};
+    }"#).unwrap();
+    let mut unavailable = input();
+    unavailable.browser_available = false;
+    runtime.render_workspace_panel("test", unavailable).unwrap();
+    assert!(
+        !runtime
+            .drain_events()
+            .iter()
+            .any(|event| matches!(event, PluginUiEvent::OpenBrowserRequested { .. }))
+    );
+    runtime.render_workspace_panel("test", input()).unwrap();
+    let requests = runtime
+        .drain_events()
+        .into_iter()
+        .filter(|event| matches!(event, PluginUiEvent::OpenBrowserRequested { .. }))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        requests,
+        vec![PluginUiEvent::OpenBrowserRequested {
+            url: "http://localhost:3000/".into(),
+            workspace_id: "w".into(),
+            server_id: Some("host".into()),
+        }]
+    );
 }
 
 #[test]

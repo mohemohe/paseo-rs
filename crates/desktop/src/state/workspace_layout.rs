@@ -1,5 +1,6 @@
 //! Workspace navigation and the durable subset of the desktop tab strip.
 use super::*;
+use crate::browser::BrowserState;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Write};
@@ -49,13 +50,21 @@ enum TabId {
     Setup { setup: () },
     Agent(String),
     Panel { plugin_id: String, panel_id: String },
+    Browser { browser_id: String, url: String },
 }
 
 impl TabId {
-    fn from_slot(slot: &WorkspaceTabSlot) -> Option<Self> {
+    fn from_slot(
+        slot: &WorkspaceTabSlot,
+        browsers: &BTreeMap<String, BrowserState>,
+    ) -> Option<Self> {
         match slot {
             WorkspaceTabSlot::Other(WorkspaceTab::Setup) => Some(Self::Setup { setup: () }),
             WorkspaceTabSlot::Agent(id) => Some(Self::Agent(id.clone())),
+            WorkspaceTabSlot::Other(WorkspaceTab::Browser { browser_id }) => Some(Self::Browser {
+                browser_id: browser_id.clone(),
+                url: browsers.get(browser_id)?.url.clone(),
+            }),
             WorkspaceTabSlot::Other(WorkspaceTab::PluginPanel {
                 plugin_id,
                 panel_id,
@@ -71,6 +80,9 @@ impl TabId {
         match self {
             Self::Setup { .. } => WorkspaceTabSlot::Other(WorkspaceTab::Setup),
             Self::Agent(id) => WorkspaceTabSlot::Agent(id.clone()),
+            Self::Browser { browser_id, .. } => WorkspaceTabSlot::Other(WorkspaceTab::Browser {
+                browser_id: browser_id.clone(),
+            }),
             Self::Panel {
                 plugin_id,
                 panel_id,
@@ -151,6 +163,7 @@ impl State {
             self.layout.selections.clear();
             self.layout.visits.clear();
             self.workspace_tabs.clear();
+            self.browsers.clear();
         }
     }
 
@@ -177,6 +190,14 @@ impl State {
                 }
                 if let Some(index) = tabs.iter().position(|tab| tab == &slot) {
                     ordered.push(tabs.remove(index));
+                } else if let TabId::Browser { browser_id, url } = id {
+                    if !browser_id.is_empty()
+                        && let std::collections::btree_map::Entry::Vacant(entry) =
+                            self.browsers.entry(browser_id.clone())
+                    {
+                        entry.insert(BrowserState::new(Some(url.clone())));
+                        ordered.push(slot);
+                    }
                 } else if matches!(id, TabId::Panel { .. } | TabId::Setup { .. })
                     || ws
                         .agents
@@ -230,13 +251,14 @@ impl State {
                     .get(&ws.id)
                     .map(Vec::as_slice)
                     .unwrap_or_default();
-                let order = tabs.iter().filter_map(TabId::from_slot).collect();
+                let from_slot = |slot: &WorkspaceTabSlot| TabId::from_slot(slot, &self.browsers);
+                let order = tabs.iter().filter_map(from_slot).collect();
                 let selected = self
                     .layout
                     .selections
                     .get(&ws.id)
                     .filter(|slot| tabs.contains(slot))
-                    .and_then(TabId::from_slot);
+                    .and_then(from_slot);
                 doc.workspaces
                     .insert(format!("{prefix}{}", ws.id), Tabs { order, selected });
             }
@@ -516,6 +538,78 @@ mod tests {
         assert!(!json.contains("pending"));
         assert!(!json.contains("NewAgent"));
         assert!(json.contains("local mock endpoint:ws-paseo"));
+    }
+
+    #[test]
+    fn browser_round_trip_preserves_order_selection_and_only_committed_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-layout.json");
+        let restart = || {
+            let mut s = State::default();
+            s.set_layout_store_path(&path);
+            s.connect_layout("srv", "local mock endpoint");
+            s.replace_live_workspaces(s.workspaces.clone());
+            s
+        };
+        let mut s = restart();
+        s.open_browser_tab(None);
+        s.open_browser_tab(Some("https://example.org/".into()));
+        let ActiveTab::Other(WorkspaceTab::Browser { browser_id }) = s.active_tab.clone() else {
+            panic!("expected active browser");
+        };
+        assert!(s.move_workspace_tab(A, s.selected_workspace_tabs().len() - 1, 0));
+        s.flush_layout();
+        s.browsers.get_mut(&browser_id).unwrap().address =
+            TextEdit::new("http://localhost:8080/test");
+        s.commit_browser_address(&browser_id);
+        assert!(s.layout.dirty);
+        s.browsers.get_mut(&browser_id).unwrap().address = TextEdit::new("draft");
+        s.flush_layout();
+
+        let mut restored = restart();
+        assert_eq!(restored.active_tab, s.active_tab);
+        assert_eq!(
+            restored.selected_workspace_tabs(),
+            s.selected_workspace_tabs()
+        );
+        let browser = &restored.browsers[&browser_id];
+        assert_eq!(browser.url, "http://localhost:8080/test");
+        assert_eq!(browser.address.text, browser.url);
+        assert_eq!(restored.browsers.len(), 2);
+        assert!(restored.browsers.values().any(|b| b.url.is_empty()));
+        assert!(restored.select_adjacent_workspace_tab(1));
+        assert_eq!(restored.active_tab, ActiveTab::Agent);
+        assert!(restored.select_workspace_tab_at(0));
+        assert!(restored.close_active_tab());
+        restored.flush_layout();
+        assert!(!restart().browsers.contains_key(&browser_id));
+    }
+
+    #[test]
+    fn version_one_layout_without_browser_tabs_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-layout.json");
+        fs::write(
+            &path,
+            r#"{
+            "version":1, "last_workspace":null, "focus_mode":false,
+            "workspaces":{"srv:ws-paseo":{
+                "order":[{"plugin_id":"p","panel_id":"panel"},"agent-review","agent-claude"],
+                "selected":"agent-review"
+            }}
+        }"#,
+        )
+        .unwrap();
+        let mut s = State::default();
+        s.set_layout_store_path(path);
+        s.connect_layout("srv", "local mock endpoint");
+        s.replace_live_workspaces(s.workspaces.clone());
+        assert_eq!(s.selected_agent, "agent-review");
+        assert!(matches!(
+            s.selected_workspace_tabs()[0],
+            WorkspaceTabSlot::Other(WorkspaceTab::PluginPanel { .. })
+        ));
+        assert!(s.browsers.is_empty());
     }
 
     #[test]

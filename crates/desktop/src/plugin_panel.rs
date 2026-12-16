@@ -114,7 +114,10 @@ pub(crate) enum PluginPanelCommand {
         code: Option<String>,
         message: String,
     },
-    AgentsChanged(Vec<PluginAgent>),
+    DirectoryChanged {
+        agents: Vec<PluginAgent>,
+        workspace_ids: BTreeSet<String>,
+    },
     WorkspaceChanged {
         host_label: String,
         workspace_id: String,
@@ -228,6 +231,7 @@ impl RuntimeEntry {
 }
 
 struct SupervisorState {
+    workspace_ids: Arc<Mutex<BTreeSet<String>>>,
     server_id: String,
     settings: Arc<Mutex<PreferenceStore>>,
     control_commands: tokio_mpsc::Sender<ControlCommand>,
@@ -259,6 +263,7 @@ impl SupervisorState {
             control_commands,
             events,
             waker,
+            workspace_ids: Arc::default(),
             server_id: String::new(),
             settings: Arc::default(),
             plugins: BTreeMap::new(),
@@ -336,7 +341,13 @@ impl SupervisorState {
                     self.emit_snapshot();
                 }
             }
-            PluginPanelCommand::AgentsChanged(agents) => self.replace_agents(agents),
+            PluginPanelCommand::DirectoryChanged {
+                agents,
+                workspace_ids,
+            } => {
+                *lock(&self.workspace_ids) = workspace_ids;
+                self.replace_agents(agents);
+            }
             PluginPanelCommand::WorkspaceChanged {
                 host_label,
                 workspace_id,
@@ -611,6 +622,8 @@ impl SupervisorState {
             return;
         };
         let host = Arc::new(DesktopPluginHost::new(
+            self.server_id.clone(),
+            self.workspace_ids.clone(),
             self.settings.clone(),
             plugin_id.to_owned(),
             self.control_commands.clone(),
@@ -884,7 +897,23 @@ impl SupervisorState {
                         stream: paseo_plugin_ui::ConsoleStream::Stderr,
                         message,
                     } => eprintln!("paseo-desktop: plugin {plugin_id}: {message}"),
-                    PluginUiEvent::Console { .. } | PluginUiEvent::OpenBrowserRequested { .. } => {}
+                    PluginUiEvent::Console { .. } => {}
+                    PluginUiEvent::OpenBrowserRequested {
+                        url,
+                        workspace_id,
+                        server_id,
+                    } => {
+                        let _ = emit(
+                            &self.events,
+                            &self.waker,
+                            BridgeEvent::OpenPluginBrowser {
+                                plugin_id: plugin_id.clone(),
+                                url,
+                                workspace_id,
+                                server_id: server_id.unwrap_or_else(|| self.server_id.clone()),
+                            },
+                        );
+                    }
                 }
             }
             if render_contributions {
@@ -1065,6 +1094,8 @@ impl PendingShutdown {
 }
 
 struct DesktopPluginHost {
+    server_id: String,
+    workspace_ids: Arc<Mutex<BTreeSet<String>>>,
     settings: Arc<Mutex<PreferenceStore>>,
     plugin_id: String,
     control_commands: tokio_mpsc::Sender<ControlCommand>,
@@ -1076,11 +1107,15 @@ struct DesktopPluginHost {
 
 impl DesktopPluginHost {
     fn new(
+        server_id: String,
+        workspace_ids: Arc<Mutex<BTreeSet<String>>>,
         settings: Arc<Mutex<PreferenceStore>>,
         plugin_id: String,
         control_commands: tokio_mpsc::Sender<ControlCommand>,
     ) -> Self {
         Self {
+            server_id,
+            workspace_ids,
             settings,
             plugin_id,
             control_commands,
@@ -1142,6 +1177,23 @@ impl DesktopPluginHost {
 }
 
 impl PluginClientHost for DesktopPluginHost {
+    fn validate_browser_request(
+        &self,
+        url: &str,
+        workspace_id: &str,
+        server_id: Option<&str>,
+    ) -> Result<(), String> {
+        if crate::browser::validated_url(url).is_none() {
+            return Err("Only absolute HTTP(S) URLs are supported.".into());
+        }
+        if server_id.is_some_and(|id| id != self.server_id)
+            || !lock(&self.workspace_ids).contains(workspace_id)
+        {
+            return Err("Workspace is unavailable on the requested host.".into());
+        }
+        Ok(())
+    }
+
     fn read_device_settings(&self, id: &str) -> Result<Option<Value>, String> {
         Ok(lock(&self.settings).get(&self.settings_key(id)).cloned())
     }
@@ -1276,6 +1328,8 @@ mod tests {
         let (commands, _receiver) = tokio_mpsc::channel(1);
         let open = |plugin: &str| {
             DesktopPluginHost::new(
+                String::new(),
+                Arc::default(),
                 Arc::new(Mutex::new(PreferenceStore::load(path.clone()))),
                 plugin.into(),
                 commands.clone(),

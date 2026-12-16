@@ -1032,6 +1032,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "pending-permission",
             "plugin-counter",
             "live-plugin-panel",
+            "browser",
             "disconnected",
             "visible-error",
             "onboarding",
@@ -1149,11 +1150,14 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
         assert_eq!(rt.find("workspace-setup-panel").is_some(), setup_tab);
         assert_eq!(
             rt.find("timeline-scroll").is_some(),
-            !plugin_tab && !setup_tab,
+            !plugin_tab && !setup_tab && name != "browser",
             "{name} renders the timeline only on agent tabs"
         );
         assert_eq!(rt.find("explorer").is_some(), name.starts_with("explorer-"));
-        assert_eq!(rt.find("explorer-draft").is_some(), name == "explorer-rename");
+        assert_eq!(
+            rt.find("explorer-draft").is_some(),
+            name == "explorer-rename"
+        );
         match name {
             "composer-queue" => {
                 assert!(rt.find("composer-queue").is_some());
@@ -1207,6 +1211,10 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
                 assert_eq!(rt.state.counter.value, 7);
                 assert!(rt.find("plugin-counter-panel").is_some());
                 assert!(rt.find("tab-plugin-local-example-counter").is_some());
+            }
+            "browser" => {
+                assert!(rt.find("browser-tab").is_some());
+                assert!(rt.find("browser-open").is_some());
             }
             "live-plugin-panel" => {
                 assert!(rt.find("live-plugin-panels").is_some());
@@ -1684,6 +1692,31 @@ fn mock_counter_tab_acts_for_its_own_plugin_whatever_settings_selected() {
     rt.click("new-tab-button");
     assert!(rt.find("new-tab-agent").is_some());
     assert!(rt.find("new-tab-plugin-local-example-counter").is_none());
+}
+
+#[test]
+fn browser_launcher_enter_and_close_use_the_same_tab() {
+    let mut rt = runtime(State::default());
+    rt.frame(0.0);
+    rt.click("new-tab-button");
+    rt.click("new-tab-browser");
+    let ActiveTab::Other(crate::state::WorkspaceTab::Browser { browser_id }) =
+        rt.state.active_tab.clone()
+    else {
+        panic!("expected a browser tab");
+    };
+    rt.click(&format!("browser-address-{browser_id}"));
+    type_text(&mut rt, "example.org/docs");
+    assert!(rt.state.browsers[&browser_id].url.is_empty());
+    rt.key(KeyEvent::from(Key::Enter));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.browsers[&browser_id].url,
+        "https://example.org/docs"
+    );
+    rt.click(&format!("tab-browser-{browser_id}-close"));
+    assert!(rt.find("browser-tab").is_none());
+    assert!(rt.state.browsers.is_empty());
 }
 
 #[test]

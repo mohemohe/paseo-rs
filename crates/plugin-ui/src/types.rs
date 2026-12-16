@@ -199,7 +199,7 @@ impl PanelRenderInput {
             workspace_name: workspace_name.into(),
             theme: PanelTheme::default(),
             layout: PanelLayout::default(),
-            browser_available: false,
+            browser_available: true,
         }
     }
 }
@@ -247,7 +247,8 @@ pub enum PluginUiEvent {
     },
     OpenBrowserRequested {
         url: String,
-        workspace_id: Option<String>,
+        workspace_id: String,
+        server_id: Option<String>,
     },
     Diagnostic {
         diagnostic: PluginUiDiagnostic,
@@ -505,6 +506,16 @@ pub struct AgentListInvocation {
 /// called on the Boa worker thread, but implementations must complete through
 /// the supplied owned handles and may use their own threads.
 pub trait PluginClientHost: Send + Sync + 'static {
+    /// Let a host with a workspace directory reject navigation synchronously in JS.
+    fn validate_browser_request(
+        &self,
+        _url: &str,
+        _workspace_id: &str,
+        _server_id: Option<&str>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Device records are shared by plugin ID and definition ID across servers.
     fn read_device_settings(&self, _id: &str) -> Result<Option<Value>, String> {
         Ok(None)

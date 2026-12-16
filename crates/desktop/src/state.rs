@@ -328,17 +328,28 @@ pub enum WorkspaceTab {
     Setup,
     /// A draft "new agent" tab. Its composer will create the agent; until then it shows the
     /// empty new-agent state.
-    NewAgent { id: u32 },
+    NewAgent {
+        id: u32,
+    },
     /// The new-workspace form owns a draft while its destination does not yet exist.
-    NewWorkspace { id: u32 },
+    NewWorkspace {
+        id: u32,
+    },
+    Browser {
+        browser_id: String,
+    },
     /// A plugin-contributed workspace panel, opened from the tab bar's "+" menu.
-    PluginPanel { plugin_id: String, panel_id: String },
+    PluginPanel {
+        plugin_id: String,
+        panel_id: String,
+    },
 }
 
 impl WorkspaceTab {
     /// The stable element key of the tab's chip.
     pub fn key(&self) -> String {
         match self {
+            Self::Browser { browser_id } => format!("tab-browser-{browser_id}"),
             Self::Setup => "tab-setup".into(),
             Self::NewAgent { id } => format!("tab-new-agent-{id}"),
             Self::NewWorkspace { id } => format!("tab-new-workspace-{id}"),
@@ -1326,7 +1337,9 @@ pub struct State {
     pub open_menu: Option<ShellMenu>,
     /// Workspace, source and current drop target during a horizontal tab drag.
     pub(crate) tab_drag: Option<(String, WorkspaceTabSlot, WorkspaceTabSlot)>,
-    /// Agents, drafts and plugin panels in display order, keyed by workspace id.
+    pub(crate) browsers: BTreeMap<String, crate::browser::BrowserState>,
+    next_browser_id: u64,
+    /// Agents, drafts, browsers and plugin panels in display order, keyed by workspace id.
     pub workspace_tabs: BTreeMap<String, Vec<WorkspaceTabSlot>>,
     /// The selected workspace's active tab.
     pub active_tab: ActiveTab,
@@ -1689,6 +1702,8 @@ impl Default for State {
             switcher: None,
             layout: Default::default(),
             tab_drag: None,
+            browsers: BTreeMap::new(),
+            next_browser_id: 0,
             workspace_tabs: BTreeMap::new(),
             active_tab: ActiveTab::Agent,
             next_draft_id: 1,
@@ -1821,6 +1836,7 @@ impl State {
         self.plugin_events.clear();
         self.open_menu = None;
         self.workspace_tabs.clear();
+        self.browsers.clear();
         self.layout = Default::default();
         self.active_tab = ActiveTab::Agent;
         self.next_timeline_seq = 1;
@@ -4545,6 +4561,42 @@ fn open_workspace_tab(state: &mut State, tab: WorkspaceTab) {
     state.sync_composer_owner();
 }
 
+impl State {
+    pub(crate) fn open_browser_tab(&mut self, url: Option<String>) {
+        if self.selected_workspace().is_none() {
+            self.open_menu = None;
+            return;
+        }
+        // Restored tabs may already occupy ids from this sequence.
+        let browser_id = loop {
+            self.next_browser_id += 1;
+            let id = self.next_browser_id.to_string();
+            if !self.browsers.contains_key(&id) {
+                break id;
+            }
+        };
+        self.browsers
+            .insert(browser_id.clone(), crate::browser::BrowserState::new(url));
+        open_workspace_tab(self, WorkspaceTab::Browser { browser_id });
+    }
+
+    pub(crate) fn commit_browser_address(&mut self, id: &str) {
+        if let Some(browser) = self.browsers.get_mut(id)
+            && browser.commit()
+        {
+            self.layout.dirty = true;
+        }
+    }
+
+    pub(crate) fn launch_browser(&mut self, id: &str) {
+        if let Some(browser) = self.browsers.get_mut(id)
+            && let Err(error) = crate::editors::open_browser_url(&browser.url)
+        {
+            browser.error = Some(error);
+        }
+    }
+}
+
 /// Opens a draft "new agent" tab in the selected workspace and activates it.
 pub(crate) fn open_new_agent_tab(state: &mut State) {
     open_draft_tab(state, None);
@@ -4648,6 +4700,9 @@ pub(crate) fn close_workspace_tab(state: &mut State, tab: &WorkspaceTab) {
     state.sync_composer_owner();
     if matches!(tab, WorkspaceTab::PluginPanel { .. }) {
         state.notify_plugin_workspace();
+    }
+    if let WorkspaceTab::Browser { browser_id } = tab {
+        state.browsers.remove(browser_id);
     }
     // A closed draft's composer is never shown again (draft ids are not reused): its text,
     // attachments and choices go with it, unless its agent is being created from them. Such a

@@ -1421,12 +1421,48 @@ fn navigation_open_browser(
     let workspace_id = options
         .get(js_string!("workspaceId"), context)?
         .as_string()
-        .map(|value| value.to_std_string_escaped());
+        .map(|value| value.to_std_string_escaped())
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| crate::host::type_error("workspaceId is required."))?;
+    let server = options.get(js_string!("serverId"), context)?;
+    let server_id = if server.is_null_or_undefined() {
+        None
+    } else {
+        Some(
+            server
+                .as_string()
+                .ok_or_else(|| crate::host::type_error("serverId must be a string."))?
+                .to_std_string_escaped(),
+        )
+    };
+    if !url.split_once("://").is_some_and(|(scheme, rest)| {
+        (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+            && !rest
+                .split(['/', '?', '#'])
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .is_empty()
+    }) {
+        return Err(crate::host::type_error(
+            "Only absolute HTTP(S) URLs are supported.",
+        ));
+    }
     let state = HostStateHandle::get(context)?;
     let shared = state.0.borrow().shared.clone();
+    state
+        .0
+        .borrow()
+        .host
+        .validate_browser_request(&url, &workspace_id, server_id.as_deref())
+        .map_err(crate::host::type_error)?;
     emit_event(
         &shared,
-        PluginUiEvent::OpenBrowserRequested { url, workspace_id },
+        PluginUiEvent::OpenBrowserRequested {
+            url,
+            workspace_id,
+            server_id,
+        },
     );
     Ok(JsValue::undefined())
 }

@@ -91,6 +91,9 @@ pub(super) fn main_pane(
             layer,
         ),
         ActiveTab::Other(WorkspaceTab::Setup) => super::setup::panel(state, t),
+        ActiveTab::Other(WorkspaceTab::Browser { browser_id }) => {
+            browser_tab(state, browser_id, t, kit)
+        }
         ActiveTab::Other(WorkspaceTab::PluginPanel {
             plugin_id,
             panel_id,
@@ -107,6 +110,82 @@ pub(super) fn main_pane(
         );
     }
     pane.child(content)
+}
+
+fn browser_tab(state: &State, browser_id: &str, t: &Theme, kit: &Kit) -> El {
+    let Some(browser) = state.browsers.get(browser_id) else {
+        return empty_state(
+            "browser-unavailable",
+            "ブラウザタブを復元できませんでした",
+            t,
+        );
+    };
+    let edit = browser_id.to_owned();
+    let submit = edit.clone();
+    let launch = edit.clone();
+    let input = TextInput::new(&browser.address)
+        .label("ブラウザURL")
+        .placeholder("URLを入力")
+        .width(None)
+        .text_style(type_scale::base())
+        .on_edit(move |s: &mut State| &mut s.browsers.entry(edit.clone()).or_default().address)
+        .on_submit(move |s: &mut State, tx| {
+            s.commit_browser_address(&submit);
+            tx.blur();
+        })
+        .build(kit)
+        .key(format!("browser-address-{browser_id}"))
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0);
+    let open = "システムブラウザで開く";
+    let mut pane = col()
+        .key("browser-tab")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .px(16.0)
+        .py(16.0)
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(input)
+                .child(super::action_button(
+                    "browser-open",
+                    open,
+                    open,
+                    !browser.url.is_empty(),
+                    t.accent,
+                    t.accent_foreground,
+                    move |s, _| s.launch_browser(&launch),
+                )),
+        );
+    if let Some(error) = &browser.error {
+        pane.push_child(
+            text(error.clone())
+                .key("browser-address-error")
+                .role("alert")
+                .font(type_scale::sm())
+                .color(t.destructive),
+        );
+    }
+    // While editing, keep the button's actual destination visible.
+    if !browser.url.is_empty() && browser.address.text != browser.url {
+        pane.push_child(
+            text(format!("開くURL: {}", browser.url))
+                .font(type_scale::sm())
+                .color(t.foreground)
+                .truncate(),
+        );
+    }
+    pane.child(
+        text("EnterでURLを確定します。このビルドではアプリ内でのページ表示に対応していません。")
+            .font(type_scale::sm())
+            .color(t.foreground_muted),
+    )
 }
 
 fn empty_state(key: &str, message: &str, t: &Theme) -> El {
@@ -1295,6 +1374,13 @@ fn other_tab(state: &State, tab: &WorkspaceTab, active: bool, t: &Theme) -> El {
             (title, TabGlyph::Static(&icons::SQUARE_PEN))
         }
         WorkspaceTab::Setup => ("セットアップ".into(), TabGlyph::Static(&icons::SETTINGS)),
+        WorkspaceTab::Browser { browser_id } => (
+            state
+                .browsers
+                .get(browser_id)
+                .map_or_else(|| "ブラウザ".to_owned(), |browser| browser.title()),
+            TabGlyph::Static(&icons::GLOBE),
+        ),
         WorkspaceTab::PluginPanel {
             plugin_id,
             panel_id,
@@ -1327,7 +1413,7 @@ fn other_tab(state: &State, tab: &WorkspaceTab, active: bool, t: &Theme) -> El {
     .on_press(move |state: &mut State| select_workspace_tab(state, &select))
 }
 
-/// The "+" button after the last tab and its new-tab menu: a draft agent tab, then the plugin
+/// The "+" button after the last tab and its new-tab menu: a draft agent tab, a browser, then the plugin
 /// workspace panels available for this workspace.
 fn new_tab_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
     let open = state.open_menu == Some(ShellMenu::NewTab);
@@ -1352,6 +1438,12 @@ fn new_tab_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El 
                 .key("new-tab-agent")
                 .icon(&icons::SQUARE_PEN)
                 .on_select(open_new_agent_tab),
+        )
+        .item(
+            MenuItem::new("ブラウザ")
+                .key("new-tab-browser")
+                .icon(&icons::GLOBE)
+                .on_select(|s: &mut State| s.open_browser_tab(None)),
         );
     // Upstream lists plugin panels in the same unlabelled group as the agent item.
     let panels = state.available_plugin_panels();

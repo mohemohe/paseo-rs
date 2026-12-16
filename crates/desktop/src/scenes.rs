@@ -1041,6 +1041,10 @@ pub(crate) static SCENES: SceneTable = &[
     ("pending-permission", pending_permission_scene),
     ("plugin-counter", plugin_counter_scene),
     ("live-plugin-panel", live_plugin_panel_scene),
+    ("browser", |state| {
+        default_scene(state);
+        state.open_browser_tab(Some("https://example.org/docs".to_owned()));
+    }),
     ("disconnected", disconnected_scene),
     ("visible-error", visible_error_scene),
     ("onboarding", |state| {
