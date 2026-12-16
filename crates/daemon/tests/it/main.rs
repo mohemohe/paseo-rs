@@ -26,6 +26,7 @@ mod agent_reload;
 mod agent_resume;
 mod agent_rewind;
 mod agent_skills;
+mod agent_timeline_append;
 mod agent_turns;
 mod branch_queries;
 mod checkout_actions;

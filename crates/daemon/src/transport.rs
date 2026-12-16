@@ -17,12 +17,13 @@ use paseo_core::{
     start_pid_lock_heartbeat, update_pid_lock, write_new_private_file_atomic,
 };
 use paseo_protocol::{
-    DaemonPermission, NonEmptyString, OptionalNullable, RpcErrorPayload, ServerInfoStatusLiteral,
-    ServerInfoStatusPayload, SessionInboundMessage, SessionOutboundMessage, TrimmedNonEmptyString,
-    WS_PROTOCOL_VERSION, WSInboundMessage, WSOutboundMessage, decode_file_transfer_frame,
-    decode_ws_inbound, encode_ws_outbound,
+    DaemonPermission, NonEmptyString, OptionalNullable, PluginId, RpcErrorPayload,
+    ServerInfoStatusLiteral, ServerInfoStatusPayload, SessionInboundMessage,
+    SessionOutboundMessage, TrimmedNonEmptyString, WS_PROTOCOL_VERSION, WSInboundMessage,
+    WSOutboundMessage, decode_file_transfer_frame, decode_ws_inbound, encode_ws_outbound,
 };
 use serde_json::Value;
+use tokio::io::{AsyncRead, AsyncWrite, DuplexStream};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex as AsyncMutex, OnceCell, mpsc, watch};
 
@@ -46,7 +47,7 @@ use tokio_tungstenite::tungstenite::handshake::server::{
 use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode};
 use tokio_tungstenite::tungstenite::protocol::frame::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
-use tokio_tungstenite::tungstenite::protocol::{Message, WebSocketConfig};
+use tokio_tungstenite::tungstenite::protocol::{Message, Role, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{self, Error as WsError};
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
@@ -206,8 +207,8 @@ struct DaemonSignals {
 }
 
 pub struct DaemonHandle {
-    restart: watch::Sender<Option<RestartRequest>>,
-    shutdown_request: watch::Sender<bool>,
+    signals: DaemonSignals,
+    server_info: Arc<ServerInfoStatusPayload>,
     local_addr: SocketAddr,
     runtime: Arc<DaemonRuntime>,
 }
@@ -237,9 +238,37 @@ impl DaemonHandle {
         self.local_addr
     }
 
+    /// Attach a private plugin socket, as upstream attachPluginSocket does. Only
+    /// the daemon owner can bind an identity. The peer still has to send hello.
+    pub async fn attach_plugin_socket(
+        &self,
+        plugin_id: PluginId,
+    ) -> Result<WebSocketStream<DuplexStream>, DaemonError> {
+        let (server, client) = tokio::io::duplex(64 * 1024);
+        let server =
+            WebSocketStream::from_raw_socket(server, Role::Server, Some(websocket_config())).await;
+        let mut connections = self.runtime.connections.lock().await;
+        if *self.signals.shutdown.borrow() {
+            return Err(DaemonError::Internal {
+                message: format!("Cannot attach plugin session while shutting down: {plugin_id}"),
+            });
+        }
+        while connections.try_join_next().is_some() {}
+        connections.spawn(run_websocket(
+            server,
+            self.server_info.clone(),
+            self.runtime.services.clone(),
+            self.signals.clone(),
+            HELLO_TIMEOUT,
+            Some(plugin_id),
+        ));
+        drop(connections);
+        Ok(WebSocketStream::from_raw_socket(client, Role::Client, Some(websocket_config())).await)
+    }
+
     /// Wait until a shutdown acknowledgement has been flushed to a client.
     pub async fn wait_shutdown_request(&self) {
-        let mut requests = self.shutdown_request.subscribe();
+        let mut requests = self.signals.shutdown_request.subscribe();
         requests
             .wait_for(|requested| *requested)
             .await
@@ -250,7 +279,7 @@ impl DaemonHandle {
     /// request remains available until shutdown. Only the owner decides whether
     /// to shut down this daemon and start a replacement.
     pub async fn wait_restart_request(&self) -> RestartRequest {
-        let mut requests = self.restart.subscribe();
+        let mut requests = self.signals.restart.subscribe();
         requests
             .wait_for(Option::is_some)
             .await
@@ -380,7 +409,13 @@ pub async fn start_daemon_with_integrations_and_options(
     options: DaemonLaunchOptions,
     integrations: DaemonIntegrations,
 ) -> Result<DaemonHandle, DaemonError> {
-    start_with_sender_and_options(config, options, integrations, DaemonIntegrations::default_push_sender()).await
+    start_with_sender_and_options(
+        config,
+        options,
+        integrations,
+        DaemonIntegrations::default_push_sender(),
+    )
+    .await
 }
 
 /// Inject a push transport alongside the daemon's existing external integrations.
@@ -389,7 +424,8 @@ pub async fn start_daemon_with_push_sender(
     integrations: DaemonIntegrations,
     sender: Arc<dyn PushSender>,
 ) -> Result<DaemonHandle, DaemonError> {
-    start_with_sender_and_options(config, DaemonLaunchOptions::default(), integrations, sender).await
+    start_with_sender_and_options(config, DaemonLaunchOptions::default(), integrations, sender)
+        .await
 }
 
 async fn start_with_sender_and_options(
@@ -653,17 +689,18 @@ async fn start_daemon_internal(
     let accept_connections = Arc::clone(&connections);
     let accept_server_info = Arc::clone(&server_info);
     let accept_services = Arc::clone(&services);
+    let signals = DaemonSignals {
+        gh_program,
+        shutdown: shutdown_rx,
+        restart,
+        shutdown_request,
+    };
     tasks.accept_task = Some(tokio::spawn(accept_loop(
         listener,
         accept_server_info,
         accept_services,
         hello_timeout,
-        DaemonSignals {
-            gh_program,
-            shutdown: shutdown_rx,
-            restart: restart.clone(),
-            shutdown_request: shutdown_request.clone(),
-        },
+        signals.clone(),
         accept_connections,
         websocket_config,
     )));
@@ -682,8 +719,8 @@ async fn start_daemon_internal(
     drop(tasks);
 
     Ok(DaemonHandle {
-        restart,
-        shutdown_request,
+        signals,
+        server_info,
         local_addr,
         runtime,
     })
@@ -1192,9 +1229,6 @@ fn encode_server_info(
     encode_ws_outbound(&message).expect("server_info is always JSON serializable")
 }
 
-type ServerWebSocket = WebSocketStream<TcpStream>;
-type ServerWriter = SplitSink<ServerWebSocket, Message>;
-
 fn websocket_config() -> WebSocketConfig {
     websocket_config_with_max_size(MAX_WEBSOCKET_MESSAGE_BYTES)
 }
@@ -1265,7 +1299,6 @@ async fn run_connection(
     hello_timeout: Duration,
     websocket_config: WebSocketConfig,
 ) {
-    let mut shutdown_rx = signals.shutdown;
     let Ok(Some(stream)) = file_download::route(stream, &services.download_tokens).await else {
         return;
     };
@@ -1295,6 +1328,26 @@ async fn run_connection(
         Err(_) => return,
     };
 
+    run_websocket(
+        websocket,
+        server_info,
+        services,
+        signals,
+        hello_timeout,
+        None,
+    )
+    .await;
+}
+
+async fn run_websocket<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    websocket: WebSocketStream<S>,
+    server_info: Arc<ServerInfoStatusPayload>,
+    services: Arc<DaemonServices>,
+    signals: DaemonSignals,
+    hello_timeout: Duration,
+    plugin_id: Option<PluginId>,
+) {
+    let mut shutdown_rx = signals.shutdown;
     let (writer, mut reader) = websocket.split();
     let (disconnect_tx, disconnect_rx) = watch::channel(false);
     let (outbound, outbound_receiver) =
@@ -1307,7 +1360,8 @@ async fn run_connection(
         disconnect_tx.clone(),
     ));
     let connection_id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
-    let ctx = SessionContext::new(connection_id, outbound.clone(), disconnect_rx.clone());
+    let mut ctx = SessionContext::new(connection_id, outbound.clone(), disconnect_rx.clone());
+    ctx.plugin_id = plugin_id;
     let mut disconnect_watch = disconnect_rx;
     let mut connection = ConnectionState {
         gh_program: signals.gh_program,
@@ -1431,8 +1485,8 @@ async fn handle_binary_message(
     }
 }
 
-async fn outbound_writer(
-    mut writer: ServerWriter,
+async fn outbound_writer<S: AsyncRead + AsyncWrite + Unpin>(
+    mut writer: SplitSink<WebSocketStream<S>, Message>,
     mut frames: mpsc::Receiver<OutboundFrame>,
     restart: watch::Sender<Option<RestartRequest>>,
     shutdown_request: watch::Sender<bool>,
@@ -1596,12 +1650,19 @@ async fn handle_text_message(
                 .await;
                 return false;
             }
-            if client_id.as_str().trim().is_empty() {
+            let client_id = client_id.as_str().trim();
+            if client_id.is_empty() {
                 send_close(outbound, WS_CLOSE_INVALID_HELLO, "Invalid hello").await;
                 return false;
             }
+            // The reserved namespace is available only on the corresponding
+            // daemon-bound socket. A hello alone never grants plugin identity.
+            if client_id.strip_prefix("plugin:") != ctx.plugin_id.as_ref().map(PluginId::as_str) {
+                send_close(outbound, WS_CLOSE_INVALID_HELLO, "Invalid plugin clientId").await;
+                return false;
+            }
             connection.client = Some(Arc::clone(&services.clients));
-            ctx.set_client_id(client_id.as_str().to_owned());
+            ctx.set_client_id(client_id.to_owned());
             ctx.set_owned_subscriptions(
                 capabilities
                     .as_ref()
@@ -1711,18 +1772,24 @@ async fn handle_text_message(
                 send_close(outbound, WS_CLOSE_INVALID_HELLO, "Invalid hello").await;
                 false
             } else {
-                send_invalid_message_error(outbound, text, &error.message).await
+                send_invalid_message_error(ctx, text, &error.message).await
             }
         }
     }
 }
 
-async fn send_invalid_message_error(
-    outbound: &OutboundSender,
-    text: &str,
-    decode_error: &str,
-) -> bool {
+async fn send_invalid_message_error(ctx: &SessionContext, text: &str, decode_error: &str) -> bool {
     let (request_id, request_type, session_wrapped) = extract_session_request_info(text);
+    // The typed append codec rejects an invalid item tag or version before dispatch.
+    if session_wrapped
+        && let (Some(id), Some("agent.timeline.append.request")) =
+            (request_id.as_deref(), request_type.as_deref())
+    {
+        ctx.send_handler_error(id, "agent.timeline.append.request", decode_error)
+            .await;
+        return true;
+    }
+    let outbound = &ctx.outbound();
     let unknown_schema = session_wrapped && request_id.is_some();
     let error = if unknown_schema {
         format!(

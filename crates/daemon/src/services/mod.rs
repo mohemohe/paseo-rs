@@ -25,8 +25,8 @@ pub(crate) mod git;
 pub(crate) mod plugin;
 pub(crate) mod process;
 pub(crate) mod provider_installation;
-pub(crate) mod schedule;
 pub(crate) mod push;
+pub(crate) mod schedule;
 pub(crate) mod suggestions;
 pub(crate) mod text_match;
 pub(crate) mod upload;
@@ -174,11 +174,16 @@ impl DaemonServices {
             daemon_config: daemon_config.clone(),
             config_gate,
             workspace,
-            agent,
+            agent: agent.clone(),
             schedule,
             push: Arc::new(push::PushService::new(&paseo_home, sender)),
             provider_installation,
-            plugin: PluginService::new(paseo_home.clone(), Arc::clone(&events), daemon_config),
+            plugin: PluginService::new(
+                paseo_home.clone(),
+                Arc::clone(&events),
+                daemon_config,
+                agent,
+            ),
             usage,
             events,
             paseo_home,

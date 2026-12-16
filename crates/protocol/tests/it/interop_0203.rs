@@ -301,6 +301,33 @@ fn timeline_entries(message: SessionOutboundMessage) -> Vec<AgentTimelineEntry> 
 }
 
 #[test]
+fn timeline_append_roundtrips_and_correlates() {
+    let mut request = json!({
+        "type": "agent.timeline.append.request", "agentId": "a", "requestId": "write",
+        "item": {"type":"plugin", "id":"status", "kind":"ci-check", "version":1, "data":null}
+    });
+    for data in [Value::Null, json!({"items":[1,"二",true]}), json!("ready")] {
+        request["item"]["data"] = data;
+        let inbound = assert_inbound_roundtrip(request.clone());
+        assert_eq!(request_id(&inbound), Some("write"));
+    }
+    for (field, value) in [
+        ("type", json!("notification")),
+        ("version", json!(0)),
+        ("version", json!(-1)),
+        ("version", json!(1.5)),
+    ] {
+        let mut invalid = request.clone();
+        invalid["item"][field] = value;
+        assert!(decode_ws_inbound(&session(invalid).to_string()).is_err());
+    }
+    assert_outbound_roundtrip(json!({
+        "type":"agent.timeline.append.response",
+        "payload":{"requestId":"write", "seq":0, "epoch":"e.r2"}
+    }));
+}
+
+#[test]
 fn timeline_search_and_list_prompts_roundtrip_and_correlate() {
     let mut search = json!({
         "type": "agent.timeline.search.request", "agentId": "a", "requestId": "s", "query": "hello"

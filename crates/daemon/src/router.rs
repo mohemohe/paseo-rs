@@ -297,6 +297,7 @@ pub(crate) struct SessionContext {
     outbound: OutboundSender,
     subscriptions: Arc<SubscriptionRegistry>,
     disconnect: watch::Receiver<bool>,
+    pub(crate) plugin_id: Option<paseo_protocol::PluginId>,
     client_id: Arc<OnceLock<String>>,
     effective_permissions: Arc<OnceLock<Vec<DaemonPermission>>>,
     /// Set from the hello `owned_subscriptions` capability (upstream
@@ -318,6 +319,7 @@ impl SessionContext {
             outbound,
             subscriptions: Arc::new(SubscriptionRegistry::default()),
             disconnect,
+            plugin_id: None,
             client_id: Arc::new(OnceLock::new()),
             effective_permissions: Arc::new(OnceLock::new()),
             owned_subscriptions: Arc::new(OnceLock::new()),
@@ -825,7 +827,8 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::CancelAgent { .. } => {
             InboundPermissionRequirement::Any(WORKSPACE_WRITE_OR_HUB_EXECUTE)
         }
-        SessionInboundMessage::ImportAgent(_)
+        SessionInboundMessage::AgentTimelineAppend(_)
+        | SessionInboundMessage::ImportAgent(_)
         | SessionInboundMessage::AgentRewind { .. }
         | SessionInboundMessage::ClearAgentAttention { .. }
         | SessionInboundMessage::DeleteAgent { .. } => {
@@ -1103,6 +1106,7 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::SessionEventsSetSubscription(_) => {
             "session.events.set_subscription.request"
         }
+        SessionInboundMessage::AgentTimelineAppend(_) => "agent.timeline.append.request",
         SessionInboundMessage::AgentTimelineSearch(_) => "agent.timeline.search.request",
         SessionInboundMessage::AgentTimelineListPrompts(_) => "agent.timeline.list_prompts.request",
         SessionInboundMessage::FetchAgentTimeline(_) => "fetch_agent_timeline_request",
@@ -1270,6 +1274,7 @@ fn inbound_request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::SessionEventsSetSubscription(payload) => {
             Some(payload.request_id.as_str())
         }
+        SessionInboundMessage::AgentTimelineAppend(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::AgentTimelineSearch(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::AgentTimelineListPrompts(payload) => {
             Some(payload.request_id.as_str())
@@ -1851,6 +1856,12 @@ fn request_handler(
                     .reset_status_fingerprints(ctx.connection_id());
                 services.workspace.kick_observer();
             }
+        }
+        SessionInboundMessage::AgentTimelineAppend(payload) => {
+            services
+                .agent
+                .handle(&ctx, AgentRequest::AppendTimeline(payload))
+                .await;
         }
         SessionInboundMessage::AgentTimelineSearch(payload) => {
             services

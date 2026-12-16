@@ -1255,6 +1255,8 @@ pub enum SessionInboundMessage {
     SessionEventsSetSubscription(Box<SessionEventsSetSubscriptionRequestPayload>),
     #[serde(rename = "fetch_agent_timeline_request")]
     FetchAgentTimeline(Box<FetchAgentTimelineRequestPayload>),
+    #[serde(rename = "agent.timeline.append.request")]
+    AgentTimelineAppend(Box<AgentTimelineAppendRequestPayload>),
     #[serde(rename = "agent.timeline.search.request")]
     AgentTimelineSearch(Box<AgentTimelineSearchRequestPayload>),
     #[serde(rename = "agent.timeline.list_prompts.request")]
@@ -1848,6 +1850,11 @@ pub enum SessionOutboundMessage {
     FetchAgentTimelineResponse {
         #[serde(deserialize_with = "crate::json::deserialize_object")]
         payload: Box<FetchAgentTimelineResponsePayload>,
+    },
+    #[serde(rename = "agent.timeline.append.response")]
+    AgentTimelineAppendResponse {
+        #[serde(deserialize_with = "crate::json::deserialize_object")]
+        payload: Box<AgentTimelineAppendResponsePayload>,
     },
     #[serde(rename = "agent.timeline.search.response")]
     AgentTimelineSearchResponse {
@@ -4482,6 +4489,7 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                         | "agent_permission_response"
                         | "agent.timeline.set_subscription.request"
                         | "session.events.set_subscription.request"
+                        | "agent.timeline.append.request"
                         | "agent.timeline.search.request"
                         | "agent.timeline.list_prompts.request"
                         | "fetch_agent_timeline_request"
@@ -4687,6 +4695,7 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "workspace_update"
                     | "agent.timeline.set_subscription.response"
                     | "session.events.set_subscription.response"
+                    | "agent.timeline.append.response"
                     | "agent.timeline.search.response"
                     | "agent.timeline.list_prompts.response"
                     | "fetch_agent_timeline_response"
@@ -5148,6 +5157,7 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         | SessionInboundMessage::PluginRemove(payload) => Some(&payload.request_id),
         SessionInboundMessage::AgentTimelineSetSubscription(payload) => Some(&payload.request_id),
         SessionInboundMessage::SessionEventsSetSubscription(payload) => Some(&payload.request_id),
+        SessionInboundMessage::AgentTimelineAppend(payload) => Some(&payload.request_id),
         SessionInboundMessage::AgentTimelineSearch(payload) => Some(&payload.request_id),
         SessionInboundMessage::AgentTimelineListPrompts(payload) => Some(&payload.request_id),
         SessionInboundMessage::FetchAgentTimeline(payload) => Some(&payload.request_id),

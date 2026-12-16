@@ -110,6 +110,39 @@ pub struct SetAgentTimelineSubscriptionResponsePayload {
     pub agents: Option<BTreeMap<String, AgentSnapshot>>,
 }
 
+/// Upstream accepts only plugin items. The daemon supplies the stored pluginId.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type")]
+pub enum AgentTimelineAppendItem {
+    #[serde(rename = "plugin")]
+    Plugin {
+        id: String,
+        kind: String,
+        version: crate::PositiveU64,
+        data: serde_json::Value,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentTimelineAppendRequestPayload {
+    pub request_id: String,
+    pub agent_id: String,
+    pub item: AgentTimelineAppendItem,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentTimelineAppendResponsePayload {
+    pub request_id: String,
+    #[serde(
+        deserialize_with = "crate::json::deserialize_nonnegative_js_safe_u64",
+        serialize_with = "crate::json::serialize_nonnegative_js_safe_u64"
+    )]
+    pub seq: u64,
+    pub epoch: String,
+}
+
 /// `agent.timeline.search.request` (without the `type` tag).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

@@ -45,8 +45,8 @@ pub fn offline(home: &Path) -> (DaemonConfig, DaemonIntegrations) {
     )
 }
 
-pub struct Client {
-    socket: WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
+pub struct Client<S = MaybeTlsStream<tokio::net::TcpStream>> {
+    socket: WebSocketStream<S>,
     pub events: Vec<Value>,
 }
 
@@ -74,11 +74,29 @@ impl Client {
         let (socket, _) = connect_async(format!("ws://{}/ws", daemon.local_addr()))
             .await
             .unwrap();
+        Self::hello(
+            socket,
+            uuid::Uuid::new_v4().to_string(),
+            permissions,
+            capabilities,
+        )
+        .await
+    }
+}
+
+impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Client<S> {
+    pub async fn hello(
+        socket: WebSocketStream<S>,
+        client_id: String,
+        permissions: Option<Value>,
+        capabilities: Option<Value>,
+    ) -> (Self, Value) {
         let mut client = Self {
             socket,
             events: Vec::new(),
         };
-        let mut hello = json!({"type":"hello","protocolVersion":1,"clientType":"cli","clientId":uuid::Uuid::new_v4().to_string()});
+        let mut hello =
+            json!({"type":"hello","protocolVersion":1,"clientType":"cli","clientId":client_id});
         if let Some(capabilities) = capabilities {
             hello["capabilities"] = capabilities;
         }
