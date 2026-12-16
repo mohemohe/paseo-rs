@@ -1445,6 +1445,15 @@ impl<R: ProcessRunner> GitClient<R> {
         cwd: &Path,
         source: &WorktreeSource,
     ) -> io::Result<Option<UntrustedWorkspaceSource>> {
+        self.resolved_ref_untrusted_source(cwd, source, None)
+    }
+
+    fn resolved_ref_untrusted_source(
+        &self,
+        cwd: &Path,
+        source: &WorktreeSource,
+        resolved_base: Option<&str>,
+    ) -> io::Result<Option<UntrustedWorkspaceSource>> {
         let config = |key: &str| self.git_optional(cwd, &["config", "--get", "--", key]);
         let marker = |key: &str| -> io::Result<Option<UntrustedWorkspaceSource>> {
             config(&format!("{key}.paseoUntrustedSource"))?.map(|raw| {
@@ -1526,21 +1535,29 @@ impl<R: ProcessRunner> GitClient<R> {
             Ok(None)
         };
         match source {
-            WorktreeSource::CheckoutBranch { branch_name } => lookup(branch_name),
+            WorktreeSource::CheckoutBranch { branch_name } => {
+                lookup(&format!("refs/heads/{branch_name}"))
+            }
             WorktreeSource::BranchOff {
                 branch_name,
                 base_ref,
                 start_point,
             } => {
-                for reference in [Some(branch_name), start_point.as_ref(), Some(base_ref)]
-                    .into_iter()
-                    .flatten()
+                if let Some(source) = lookup(&format!("refs/heads/{branch_name}"))? {
+                    return Ok(Some(source));
+                }
+                if let Some(start) = start_point
+                    && let Some(source) = lookup(start)?
                 {
-                    if let Some(source) = lookup(reference)? {
-                        return Ok(Some(source));
+                    return Ok(Some(source));
+                }
+                match resolved_base {
+                    Some(reference) => lookup(reference),
+                    None => {
+                        let base = resolve_branch_off_comparison_base(self, cwd, base_ref)?;
+                        lookup(&base.reference)
                     }
                 }
-                Ok(None)
             }
             WorktreeSource::ChangeRequest { .. } => Ok(None),
         }
@@ -2431,10 +2448,15 @@ fn provision_worktree<R: ProcessRunner>(
             ensure_workspace_cwd_inside_worktree(&normalized_path, &workspace_cwd)?;
         }
         let mut lookup = None;
-        let untrusted_source = original_untrusted.or_else(|| match &source {
-            WorktreeSource::ChangeRequest { target, .. } => target.untrusted_source(),
-            _ => None,
-        });
+        // Checkout may have just created a local branch tracking the only cached remote.
+        // Branch-off uses --no-track, so retain the exact base selected by the plan.
+        let untrusted_source = match (&source, original_untrusted) {
+            (_, Some(source)) => Some(source),
+            (WorktreeSource::ChangeRequest { target, .. }, None) => target.untrusted_source(),
+            (_, None) => {
+                git.resolved_ref_untrusted_source(repo_root, &source, plan.base_ref.as_deref())?
+            }
+        };
         if let WorktreeSource::ChangeRequest { target, branch_off } = &source {
             let branch = &plan.branch_name;
             let mut hint = serde_json::json!({"headRef": branch, "localBranchName": branch});
@@ -2504,10 +2526,7 @@ fn provision_worktree<R: ProcessRunner>(
                 &provisioning_root.root_path,
                 slug,
             )?;
-            (
-                reservation,
-                git.worktree_ref_untrusted_source(repo_root, &source)?,
-            )
+            (reservation, None)
         }
         WorktreePlacement::Explicit(options) => {
             let WorktreeStageOptions {

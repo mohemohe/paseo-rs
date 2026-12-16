@@ -443,6 +443,35 @@ async fn paseo_request_handles_fork_prefix_collision_and_skips_setup() {
 }
 
 #[tokio::test]
+async fn bare_fork_head_blocks_branch_off_and_checkout() {
+    let mut f = Fixture::new(true).await;
+    let fork = f.create(json!({"checkoutSource":source()})).await;
+    f.check_fork(&fork, "dev/feature").await;
+    // Only the fork remote has feature. Keep origin's refs/heads/feature absent.
+    git(
+        &f.repo,
+        &["update-ref", "refs/remotes/paseo-pr-7/feature", &f.tip],
+    );
+    for (request, branch) in [
+        (
+            json!({"action":"branch-off","refName":"feature","branchName":"stacked"}),
+            "stacked",
+        ),
+        (json!({"action":"checkout","refName":"feature"}), "feature"),
+    ] {
+        let reply = f.create(request).await;
+        let path = f.check_head(&reply, branch);
+        assert_eq!(reply["setupSkippedReason"], fork["setupSkippedReason"]);
+        let status = setup_status(&mut f.client, &reply["workspace"]["id"]).await;
+        assert_eq!(status["status"], "blocked", "{status}");
+        assert_eq!(status["blockedSource"], metadata(&path)["untrustedSource"]);
+        assert_eq!(status["blockedSource"]["number"], 7);
+        assert!(!path.join("setup-marker").exists());
+    }
+    f.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn branch_off_uses_fetched_pull_ref() {
     let mut f = Fixture::new(false).await;
     let reply = f
