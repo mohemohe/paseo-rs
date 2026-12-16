@@ -5,7 +5,8 @@ use paseo_protocol::{
 };
 
 #[derive(Default)]
-pub(crate) struct HostDevices {
+#[doc(hidden)]
+pub struct HostDevices {
     pub tailscale: Option<TailscaleStatus>,
     pub extra_listeners: Vec<ExtraListener>,
     pub clients: Vec<DaemonSessionSummary>,

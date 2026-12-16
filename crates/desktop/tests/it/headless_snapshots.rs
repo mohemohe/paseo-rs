@@ -6,7 +6,7 @@
 //! byte-identical PNGs run after run. Other GPUs and drivers may round
 //! anti-aliased edges differently, so the comparison allows a small per-channel difference on a
 //! small fraction of pixels. Regenerate the goldens after an intentional UI change with
-//! `PASEO_UPDATE_GOLDEN=1 cargo test -p paseo-desktop --test it -- headless_snapshots::`, then look at
+//! `PASEO_UPDATE_GOLDEN=1 cargo test -p paseo-desktop-app --test it -- headless_snapshots::`, then look at
 //! every changed PNG before committing it.
 //!
 //! Scenes render in the dark (`paseo`) theme, Rune's headless default, with the app's own

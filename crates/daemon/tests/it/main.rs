@@ -5,7 +5,7 @@ mod fake_claude;
 #[cfg(unix)]
 #[path = "../../../../tests/support/isolated.rs"]
 mod isolated;
-#[path = "../../../desktop/tests/support/offline_daemon.rs"]
+#[path = "../../../desktop/tests/support/offline_integrations.rs"]
 mod offline_daemon;
 #[path = "../support/plugin_activity.rs"]
 mod plugin_activity;

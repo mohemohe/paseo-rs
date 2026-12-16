@@ -198,7 +198,7 @@ impl Fixture {
     fn spawn_bridge(home: &Path) -> BridgeHandle {
         bridge::spawn(
             BridgeOptions {
-                daemon_integrations: offline_daemon::integrations(),
+                daemon_launcher: offline_daemon::launcher(),
                 home: home.to_path_buf(),
                 auto_start_daemon: false,
                 connect_timeout: Duration::from_secs(2),

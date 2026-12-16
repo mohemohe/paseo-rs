@@ -54,7 +54,7 @@ async fn start_test_daemon(home: &TempDir) -> DaemonHandle {
 fn spawn_test_bridge(home: &TempDir) -> BridgeHandle {
     bridge::spawn(
         BridgeOptions {
-            daemon_integrations: offline_daemon::integrations(),
+            daemon_launcher: offline_daemon::launcher(),
             home: home.path().to_path_buf(),
             auto_start_daemon: false,
             connect_timeout: Duration::from_secs(2),

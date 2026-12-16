@@ -125,7 +125,7 @@ async fn command_center_import_opens_the_external_session_timeline() {
     let handle = bridge::spawn(
         BridgeOptions {
             usage_reports: false,
-            daemon_integrations: offline_daemon::integrations(),
+            daemon_launcher: offline_daemon::launcher(),
             ..BridgeOptions::for_home(home.path(), false)
         },
         Arc::new(|| {}),

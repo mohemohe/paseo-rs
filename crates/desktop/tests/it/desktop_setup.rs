@@ -86,7 +86,7 @@ async fn desktop_setup_progress_and_script_lifecycle() {
     let handle = bridge::spawn(
         BridgeOptions {
             usage_reports: false,
-            daemon_integrations: offline_daemon::integrations(),
+            daemon_launcher: offline_daemon::launcher(),
             ..BridgeOptions::for_home(home.path(), false)
         },
         Arc::new(|| {}),

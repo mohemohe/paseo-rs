@@ -10,10 +10,11 @@ mod offline_daemon;
 mod png_decode;
 #[path = "../support/rune_gpu.rs"]
 mod rune_gpu;
-#[path = "../../../../tests/support/paths.rs"]
+#[path = "../support/paths.rs"]
 mod test_paths;
 
 mod bridge;
+mod bridge_daemon;
 mod composer_bridge;
 mod desktop_import_session;
 mod desktop_setup;
@@ -21,8 +22,10 @@ mod directory_bootstrap_retry;
 mod explorer_bridge;
 mod file_tab_bridge;
 mod headless_snapshots;
+mod live_e2e_tests;
 mod owned_subscriptions;
 mod permission_detail;
+mod plugin_e2e_tests;
 #[cfg(debug_assertions)]
 mod plugin_greeting;
 mod plugin_panel;

@@ -162,7 +162,7 @@ paseo_macos_app_main() {
 
   local display_name bundle_id
   local -a cargo_args=(build --locked --message-format=json-render-diagnostics
-    -p paseo-desktop -p paseo-cli -p paseo-plugin-runtime
+    -p paseo-desktop-app -p paseo-cli -p paseo-plugin-runtime
     --bin paseo-desktop --bin paseo-rs --bin paseo-plugin-host)
   case $profile in
     release)
@@ -214,8 +214,8 @@ paseo_macos_app_main() {
   metadata=$(mbx metadata --format-version 1 --no-deps --locked)
   target_dir=$(paseo_app_json_get "$metadata" target_directory) ||
     paseo_app_die "could not read target_directory from cargo metadata"
-  raw_version=$(paseo_app_package_version "$metadata" paseo-desktop) ||
-    paseo_app_die "could not find package paseo-desktop in cargo metadata"
+  raw_version=$(paseo_app_package_version "$metadata" paseo-desktop-app) ||
+    paseo_app_die "could not find package paseo-desktop-app in cargo metadata"
   # CFBundleVersion / CFBundleShortVersionString must be dotted numbers: drop
   # any semver pre-release or build suffix.
   version=${raw_version%%[-+]*}

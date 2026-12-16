@@ -671,7 +671,7 @@ impl Harness {
         .expect("publish the relay as the bridge home's daemon");
         let bridge = bridge::spawn(
             BridgeOptions {
-                daemon_integrations: offline_daemon::integrations(),
+                daemon_launcher: offline_daemon::launcher(),
                 home: bridge_home.path().to_path_buf(),
                 auto_start_daemon: false,
                 connect_timeout: request_timeout,

@@ -3,7 +3,7 @@ set -euo pipefail
 
 die() { echo "$*" >&2; exit 2; }
 usage() { die "Usage: $0 [run|start] [--profile stream|interrupt|markdown|live] [-- filters...] | stop <scratch>
-For run, live filters select --lib tests with PASEO_RS_UPSTREAM_REQUIRE_FULL_LIVE=1 (default filter: live_e2e).
+For run, live filters select --test it tests with PASEO_RS_UPSTREAM_REQUIRE_FULL_LIVE=1 (default filter: live_e2e).
 Other profiles send filters to --test it. Without filters they also run the live suite afterward.
 Set PASEO_RS_TEST_LOCK to a lock file path to run tests under lockf -k. Unset or empty disables locking."; }
 bin=${PASEO_RS_UPSTREAM_BIN:-/Applications/Paseo.app/Contents/Resources/bin/paseo}
@@ -161,7 +161,6 @@ run_live=false
 target=(--test it)
 if [[ $profile == live ]]; then
     export PASEO_RS_UPSTREAM_REQUIRE_FULL_LIVE=1
-    target=(--lib)
     if (($# == 0)); then
         set -- live_e2e
     fi

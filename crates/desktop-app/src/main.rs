@@ -5,7 +5,7 @@ fn main() {
     let args = std::env::args_os()
         .skip(1)
         .map(|arg| arg.to_string_lossy().into_owned());
-    if let Err(error) = paseo_desktop::start(args) {
+    if let Err(error) = paseo_desktop::start_with(args, paseo_desktop_app::host()) {
         eprintln!("paseo-desktop: {error}");
         std::process::exit(2);
     }

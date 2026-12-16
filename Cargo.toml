@@ -9,6 +9,7 @@ members = [
     "crates/plugin-runtime",
     "crates/plugin-ui",
     "crates/desktop",
+    "crates/desktop-app",
     "crates/cli",
     "crates/client",
 ]

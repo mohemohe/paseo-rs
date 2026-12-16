@@ -149,7 +149,7 @@ async fn find_reveals_an_unloaded_projected_reply_then_navigates_back_to_the_tai
     let bridge = bridge::spawn(
         BridgeOptions {
             usage_reports: false,
-            daemon_integrations: offline_daemon::integrations(),
+            daemon_launcher: offline_daemon::launcher(),
             home: home.path().into(),
             auto_start_daemon: false,
             connect_timeout: Duration::from_secs(5),

@@ -617,7 +617,8 @@ pub struct HostProviderView {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum DaemonAction {
+#[doc(hidden)]
+pub enum DaemonAction {
     Idle,
     Restarting(String),
     Restarted,

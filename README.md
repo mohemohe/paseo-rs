@@ -38,7 +38,7 @@ The commands below use a throwaway home so they never touch a real upstream `~/.
 cargo build --workspace --locked
 ```
 
-This produces `target/debug/paseo-rs` (package `paseo-cli`) and `target/debug/paseo-desktop` (package `paseo-desktop`).
+This produces `target/debug/paseo-rs` (package `paseo-cli`) and `target/debug/paseo-desktop` (package `paseo-desktop-app`).
 
 ### 2. Create an isolated home
 

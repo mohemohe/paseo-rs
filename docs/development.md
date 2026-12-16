@@ -21,7 +21,7 @@ Before running daemon, CLI, or desktop tests with server plugins, build the work
 
 ## Integration tests
 
-Each crate with integration tests has one target, `tests/it/main.rs`. Register new test files there with `mod` and load shared helpers once at the root. To run one module, use `--test it -- <module>::`, for example `--test it -- agent_attention::` for the daemon.
+Each crate with integration tests has one target, `tests/it/main.rs`. The `paseo-desktop-app` package builds `crates/desktop/tests/it/main.rs`. Register new test files there with `mod` and load shared helpers once at the root. To run one module, use `--test it -- <module>::`, for example `--test it -- agent_attention::` for the daemon.
 
 Tests in a crate run concurrently in the same process. Use child-only environment overrides and temporary directories. The config mode test changes the process umask, the provider diagnostic needs a login shell with a custom home, and rendering a headless scene fixes timestamp formatting for the rest of the process. These tests use `tests/support/isolated.rs` to run in child processes of the same test binary.
 
@@ -38,7 +38,7 @@ Tests must never read or write the developer's real `~/.paseo`.
 - Never write to `tests/fixtures/upstream/**`. Tests that install the plugin fixture copy `tests/fixtures/upstream/plugin-examples/local-plugin` into a temporary directory first.
 - Tests never use the real `claude` binary or a paid API. Tests exercise explicit permission answers and automatic decisions under a configured tool policy against the fake CLI.
 - `crates/cli/tests/it/daemon_lifecycle.rs` launches the real managed child with Claude disabled, a temporary home and a conflicting `PASEO_LISTEN`. It checks that the saved listener wins.
-- Tests that inject a daemon or desktop bridge backend use offline integrations, so they never reach the developer's forge logins, the Claude Code Keychain item or credentials file, or the network: `paseo_daemon::start_daemon_with_integrations` (or `BridgeOptions::daemon_integrations`) with fake or nonexistent `gh`, `glab` and SSH programs and a `ClaudeUsageBackend` with no login or with fake credentials and canned OAuth profile and usage responses, as `crates/desktop/tests/support/offline_daemon.rs` and `crates/daemon/tests/it/sidebar_git.rs` do. `start_daemon` and `BridgeOptions::default` (and `for_home`) use the real integrations. A bridge connected to a daemon it did not start (the upstream interop test) sets `BridgeOptions::usage_reports` to `false`, so that daemon is never asked for usage reports, which would read the user's Claude login.
+- Tests that inject a daemon or desktop bridge backend use offline integrations, so they never reach the developer's forge logins, the Claude Code Keychain item or credentials file, or the network: `paseo_daemon::start_daemon_with_integrations` (or `BridgeOptions::daemon_launcher`) with fake or nonexistent `gh`, `glab` and SSH programs and a `ClaudeUsageBackend` with no login or with fake credentials and canned OAuth profile and usage responses, as `crates/desktop/tests/support/offline_daemon.rs` and `crates/daemon/tests/it/sidebar_git.rs` do. `start_daemon` uses real integrations. Default bridge options use the installed host launcher and cannot start a daemon without one. A bridge connected to a daemon it did not start (the upstream interop test) sets `BridgeOptions::usage_reports` to `false`, so that daemon is never asked for usage reports, which would read the user's Claude login.
 
 For reload regressions, see `crates/cli/tests/it/daemon_config.rs` and `crates/daemon/tests/it/daemon_config_rpc.rs`. Check the first save on a fresh home, malformed listener rejection and repeated reloads. Pending restart paths should repeat until reverted or restarted. A live `pluginsEnabled` change should appear once. See `crates/daemon/tests/it/plugin_management.rs` for the restart check after plugin operations.
 
@@ -122,22 +122,22 @@ The fake implements only the scripted cases the tests need. Running against a re
 List them:
 
 ```sh
-cargo run -p paseo-desktop -- --list-scenes
+cargo run -p paseo-desktop-app -- --list-scenes
 ```
 
 Write a scene's element tree as JSON:
 
 ```sh
-cargo run -p paseo-desktop -- --scene default --tree /tmp/paseo-tree.json
+cargo run -p paseo-desktop-app -- --scene default --tree /tmp/paseo-tree.json
 ```
 
 Render a scene to a PNG without opening a window:
 
 ```sh
-cargo run -p paseo-desktop -- --scene pending-permission --snap /tmp/paseo-permission.png
+cargo run -p paseo-desktop-app -- --scene pending-permission --snap /tmp/paseo-permission.png
 ```
 
-These flags belong to Rune, not to `paseo-desktop`. `cargo run -p paseo-desktop -- --help` prints Rune's full tooling flag list (for example `--size`, `--theme`, `--at`, `--script`, `--frames`, `--out`, `--video`, `--strip`, `--tree-at`). The pinned Rune revision enables these flags in debug builds. Desktop tests also enable Rune's `tooling` feature through a dev-dependency. Ordinary release builds exclude that dev-dependency and ship without headless flags.
+These flags belong to Rune, not to `paseo-desktop`. `cargo run -p paseo-desktop-app -- --help` prints Rune's full tooling flag list (for example `--size`, `--theme`, `--at`, `--script`, `--frames`, `--out`, `--video`, `--strip`, `--tree-at`). The pinned Rune revision enables these flags in debug builds. Desktop tests also enable Rune's `tooling` feature through a dev-dependency. Ordinary release builds exclude that dev-dependency and ship without headless flags.
 
 
 The `commit-dialog` scene shows file selection on a host advertising `checkoutCommitPaths`. Git success captions expire after one second in both headless and live runs.
@@ -149,15 +149,15 @@ The desktop tests drive Rune in process through `rune::App::args(..).try_run()`.
 
 ```sh
 MBX_DISPLAY=plain mbx test -j 3 --workspace --locked --lib -- tests::script_replay --test-threads=4
-MBX_DISPLAY=plain mbx test -j 3 --workspace --locked --lib -- plugin_e2e_tests:: --test-threads=4
-MBX_DISPLAY=plain mbx test -j 3 --workspace --locked --lib -- live_e2e_tests:: --test-threads=4
+MBX_DISPLAY=plain mbx test -j 3 --workspace --locked --test it -- plugin_e2e_tests:: --test-threads=4
+MBX_DISPLAY=plain mbx test -j 3 --workspace --locked --test it -- live_e2e_tests:: --test-threads=4
 MBX_DISPLAY=plain mbx test -j 3 --workspace --locked --test it -- headless_snapshots:: --test-threads=4
 ```
 
 - **Element tree and accessibility**: unit tests in `crates/desktop/src/tests.rs` render every scene with `rune::Runtime` and check keys, roles, labels, and accessibility state.
 - **Scripted input** (`tests::script_replay` in `crates/desktop/src/tests.rs`): Rune's `--script` runner replays the JSON fixtures in `crates/desktop/tests/fixtures/scripts/` and `tests/fixtures/ui/primary_flow.json` against a scene. Rune does the hit testing, focus, and key routing; the tests do not call handlers directly. Each test checks the `--tree` and `--tree-at mark:NAME` element dumps, plus a copy of the final state taken by an observing `AppSpec::poll` hook that wraps the real `live::poll`. The scripts cover typing and pressing Enter in the composer, approving and denying a permission card, the primary navigation → prompt → interrupt → counter flow, pressing the `live-plugin-panel` counter, and reloading a plugin from the Settings page. For the live-mode scripts, an in-memory channel stands in for the bridge, so no thread or daemon is started. For the counter, a later panel render (revision 2, handler 2) is delivered mid-script. The test then asserts that each press sends `DispatchPluginUiEvent` with the revision and handler id of the tree on screen at that moment. For the reload (`plugin_settings_reload.json`), the script opens Settings from the sidebar footer, goes to ホスト → プラグイン, selects `local-example` and taps its Reload control. The test asserts that the UI sends one `ReloadPlugin` for that id and shows the reload as in progress with the plugin's controls disabled. It then feeds the bridge's reload result, a refreshed plugin list, and the restarted runtime's panel through the channel. At the `reloaded` mark the Settings page must show `Local example を再読み込みしました` and the refreshed version; the script then taps 戻る, and the plugin panel tab, still open, must show the restarted runtime's first render. The element tree after reload must also show `Previous runtime cleanup: completed`.
-- **Plugin end-to-end test** (`crates/desktop/src/plugin_e2e_tests.rs`) clicks the counter through Rune and updates it via RPC through a real daemon. After a reload from 設定 → プラグイン, the test checks that the previous runtime ran its cleanup callback, the client console output is still visible and the counter responds to another click. The console keeps up to 200 entries and 16 KiB of message text in total.
-- **Desktop end-to-end tests** (`crates/desktop/src/live_e2e_tests.rs`) use the Rust daemon in a temporary `PASEO_HOME` with the fake Claude CLI configured for `interrupt` and a Markdown reply. The local test requires Git and skips if the fake is missing. Rune input passes through the views, `live::poll` and the bridge. The tests check the sidebar branch and diff, draft model, effort, mode and Fast settings, the first prompt, interruption and live control changes including Ultracode. They compare launch arguments, control request order and input including attachments against `argv.json`, `controls.jsonl` and `stdin.jsonl`. They also check Markdown headings, lists, tables and code, expanding and collapsing Thinking, Tokens and Cache in the statistics popover and forking to a draft with history. See the manual checklist below for attachment input methods.
+- **Plugin end-to-end test** (`crates/desktop/tests/it/plugin_e2e_tests.rs`) clicks the counter through Rune and updates it via RPC through a real daemon. After a reload from 設定 → プラグイン, the test checks that the previous runtime ran its cleanup callback, the client console output is still visible and the counter responds to another click. The console keeps up to 200 entries and 16 KiB of message text in total.
+- **Desktop end-to-end tests** (`crates/desktop/tests/it/live_e2e_tests.rs`) use the Rust daemon in a temporary `PASEO_HOME` with the fake Claude CLI configured for `interrupt` and a Markdown reply. The local test requires Git and skips if the fake is missing. Rune input passes through the views, `live::poll` and the bridge. The tests check the sidebar branch and diff, draft model, effort, mode and Fast settings, the first prompt, interruption and live control changes including Ultracode. They compare launch arguments, control request order and input including attachments against `argv.json`, `controls.jsonl` and `stdin.jsonl`. They also check Markdown headings, lists, tables and code, expanding and collapsing Thinking, Tokens and Cache in the statistics popover and forking to a draft with history. See the manual checklist below for attachment input methods.
 - **PNG snapshots** (`crates/desktop/tests/it/headless_snapshots.rs`) use `--snap` with `--chrome` to include the title bar. At 1280×800 with `--scale 1`, the dark theme covers every scene and the light theme (`-light.png`) covers eight scenes (`default`, `composer-attachments`, `pending-permission`, `model-menu`, `schedules-list`, `explorer-files`, `timeline-tools` and `settings-plugins`). Only `default` and `composer-attachments` also run in the dark theme at 2× (2560×1600, `-2x.png`) and at 960×640 (`-960x640.png`). The tests share `crates/desktop/tests/support/png_decode.rs` with the tests in `src/view/session/markdown.rs`. They check dimensions, reject blank images and compare the renders with `crates/desktop/tests/golden/`.
 
   A pixel counts as different when any RGBA channel differs by more than 16. The pixelmatch-style anti-aliasing check looks for a pixel in either image with both darker and brighter neighbors and at most two equal-luma neighbors in its 3×3 neighborhood. The darkest or brightest neighbor must have enough identical RGBA neighbors in both images (three, or two at the image boundary). Luma is computed over white. At most 0.5% of all pixels may have anti-aliasing differences and at most 0.02% may have unexplained differences. A failing render is written to `$CARGO_TARGET_TMPDIR/paseo-desktop-snapshots/`.
@@ -212,7 +212,7 @@ scripts/test_upstream_interop.sh stop "$scratch"
 
 `stream` (the default) uses a plain reply. `markdown` uses a Markdown reply. `interrupt` and `live` use Markdown and wait for an interrupt on the first turn.
 
-With `run --profile live`, the launcher sets `PASEO_RS_UPSTREAM_REQUIRE_FULL_LIVE=1` and runs each filter after `--` against `--lib -- <filter>`. Without filters it uses `live_e2e`. All other profiles run supplied filters against `--test it -- <filter>` and skip the follow-up live run.
+With `run --profile live`, the launcher sets `PASEO_RS_UPSTREAM_REQUIRE_FULL_LIVE=1` and runs each filter after `--` against `--test it -- <filter>`. Without filters it uses `live_e2e`. All other profiles run supplied filters against `--test it -- <filter>` and skip the follow-up live run.
 
 `PASEO_RS_UPSTREAM_BIN` defaults to `/Applications/Paseo.app/Contents/Resources/bin/paseo`. `PASEO_RS_UPSTREAM_ALLOW_VERSION` specifies an accepted version output prefix. `PASEO_RS_TEST_WRAPPER` selects an executable in place of `MBX_DISPLAY=plain mbx`. Set `PASEO_RS_TEST_LOCK` to a lock file path to run the default command or wrapper under `lockf -k "$PASEO_RS_TEST_LOCK"`. If the variable is unset or empty, the launcher runs the command directly.
 
