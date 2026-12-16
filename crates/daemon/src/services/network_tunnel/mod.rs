@@ -1,5 +1,7 @@
+mod destination_policy;
 mod detection;
 mod listeners;
+mod session;
 pub(crate) mod ticket_store;
 
 use super::DaemonServices;

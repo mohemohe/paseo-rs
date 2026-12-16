@@ -46,6 +46,9 @@ fn transform_hello(frame: Message, parent: &str) -> Result<Message, Error> {
     };
     let invalid = || error("permission_denied", "Invalid hello");
     let mut hello: Value = serde_json::from_str(&text).map_err(|_| invalid())?;
+    if hello["type"] == "tunnel_hello" && hello["ticket"].as_str().is_some_and(|t| !t.is_empty()) {
+        return Ok(Message::Text(text));
+    }
     if hello["type"] != "hello" {
         return Err(invalid());
     }

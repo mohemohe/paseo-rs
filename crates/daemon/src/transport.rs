@@ -1063,6 +1063,8 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
         features: Some(BTreeMap::from([
             ("connectedHosts".into(), Value::Bool(true)),
             ("hostMultiplexing".into(), Value::Bool(true)),
+            ("networkTunnel".into(), Value::Bool(true)),
+            ("routedNetworkTunnel".into(), Value::Bool(true)),
             ("importSessionWorkspaceTarget".into(), Value::Bool(true)),
             ("importSessionSearch".into(), Value::Bool(true)),
             ("pushTokenRevocation".into(), Value::Bool(true)),
@@ -1339,6 +1341,7 @@ pub(crate) async fn run_session(
         uploads: ConnectionUploads::new(services.paseo_home.clone()),
     };
     let hello_deadline = Instant::now() + hello_timeout;
+    let mut first_message = true;
 
     loop {
         if *shutdown_rx.borrow() {
@@ -1374,6 +1377,16 @@ pub(crate) async fn run_session(
             incoming = reader.next() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
+                        if std::mem::take(&mut first_message)
+                            && let Ok(paseo_protocol::TunnelMessage::Hello { ticket }) =
+                                serde_json::from_str(text.as_str())
+                        {
+                            services.network.run_tunnel(
+                                &ticket, server_info.permissions.as_deref(), &mut reader,
+                                &outbound, shutdown_rx, disconnect_watch,
+                            ).await;
+                            break;
+                        }
                         if !handle_text_message(
                             text.as_str(),
                             &mut connection,
@@ -1391,6 +1404,7 @@ pub(crate) async fn run_session(
                     Some(Ok(Message::Ping(_))) => {}
                     Some(Ok(Message::Pong(_))) => {}
                     Some(Ok(Message::Binary(bytes))) => {
+                        first_message = false;
                         if connection.client.is_some()
                             && !handle_binary_message(&bytes, &ctx, &mut connection.uploads).await
                         {

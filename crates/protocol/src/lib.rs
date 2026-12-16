@@ -30,6 +30,7 @@ pub mod file_transfer;
 pub mod forge;
 pub mod hosts;
 pub mod json;
+pub mod network_tunnel;
 pub mod plugin;
 pub mod provider;
 pub mod schedule;

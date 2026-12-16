@@ -3,7 +3,6 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 #[derive(Debug)]
-#[allow(dead_code)] // Consumed by the future tunnel handshake.
 pub(crate) struct Identity {
     pub principal_id: String,
     pub permissions: Vec<DaemonPermission>,
@@ -60,7 +59,6 @@ impl TicketStore {
             expires_at_ms,
         }
     }
-    #[allow(dead_code)]
     pub(crate) fn redeem(&mut self, ticket: &str, now: i64) -> Option<Identity> {
         self.entries
             .remove(ticket)
