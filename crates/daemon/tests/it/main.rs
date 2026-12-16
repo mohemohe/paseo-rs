@@ -78,4 +78,5 @@ mod workspace_naming;
 mod workspace_recovery;
 mod workspace_scripts;
 mod workspace_setup;
+mod worktree_plugin_hooks;
 mod worktree_sessions;

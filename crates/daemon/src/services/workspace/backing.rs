@@ -407,7 +407,7 @@ pub(super) fn preflight(
 
 /// A nested checkout can belong to a different repository, so the outer
 /// repository's worktree list alone cannot prove the directory is safe.
-fn assert_no_nested_linked_worktrees(root: &Path) -> io::Result<()> {
+pub(super) fn assert_no_nested_linked_worktrees(root: &Path) -> io::Result<()> {
     let mut pending = vec![root.to_owned()];
     while let Some(directory) = pending.pop() {
         let entries = match fs::read_dir(&directory) {
@@ -446,6 +446,46 @@ fn assert_no_nested_linked_worktrees(root: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// A manager may decline, but a failed or incomplete removal must not trigger
+/// a second, Git-based deletion. Shared by archive and creation rollback.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_manager_remove(
+    paseo_home: &Path,
+    plugin_id: &str,
+    repo: &Path,
+    root: &Path,
+    branch: Option<&str>,
+    reason: &str,
+    force: bool,
+    untrusted: bool,
+) -> io::Result<bool> {
+    let Some(plugins) = crate::services::plugin::worktree_plugins(paseo_home) else {
+        return Ok(false);
+    };
+    let request = serde_json::json!({
+        "repoRoot": repo,
+        "path": root,
+        "branch": branch,
+        "reason": reason,
+        "force": force,
+        "untrusted": untrusted,
+    });
+    if !plugins
+        .try_worktree_managers_remove(plugin_id, request)
+        .map_err(io::Error::other)?
+    {
+        return Ok(false);
+    }
+    if root.try_exists()? {
+        return Err(io::Error::other(format!(
+            "Plugin {plugin_id} worktree.remove reported removed, but the directory still exists: {}",
+            root.display(),
+        )));
+    }
+    let _ = git(repo, &["worktree", "prune"]);
+    Ok(true)
 }
 
 fn remove(
@@ -541,6 +581,20 @@ fn remove(
     )?;
     if canceled.load(Ordering::Acquire) {
         return Ok(None);
+    }
+    if let Some(plugin_id) = workspace.worktree_manager_plugin_id.as_deref()
+        && try_manager_remove(
+            paseo_home,
+            plugin_id,
+            repo,
+            &root,
+            checkout.head.strip_prefix("refs/heads/"),
+            "archive",
+            force,
+            blocked,
+        )?
+    {
+        return Ok(Some(true));
     }
     // Never fall back to recursive deletion if Git fails, even with force.
     git(repo, &args)?;

@@ -55,7 +55,22 @@
     for (const handler of hooks.get(name) ?? []) {
       if (name === before) {
         const result = await handler({ request: clone(input) }, context);
-        if (result !== undefined) input = replacement = result;
+        if (result === undefined) continue;
+        // Null would otherwise cross the lifecycle transport as a decline.
+        if (result === null || typeof result !== "object" || Array.isArray(result))
+          throw new Error("Invalid worktree.create.before request");
+        // Keep read-only fields intact between handlers of this same plugin.
+        // The daemon also validates the complete replacement on receipt.
+        const next = clone(result);
+        if (input.repoRoot !== next.repoRoot || input.sourceCheckout !== next.sourceCheckout)
+          throw new Error("worktree.create.before hooks cannot change repoRoot or sourceCheckout");
+        if (next.kind === "branch-off") {
+          const start = input.kind === "branch-off" ? input.startPoint : undefined;
+          if (next.startPoint !== undefined && next.startPoint !== start)
+            throw new Error("worktree.create.before hooks cannot change startPoint");
+          if (start !== undefined) next.startPoint = start;
+        }
+        input = replacement = next;
       } else {
         await handler(clone(input), context);
       }

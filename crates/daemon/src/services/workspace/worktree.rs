@@ -12,12 +12,18 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::Duration;
 
+use crate::services::plugin;
 use paseo_core::get_pid_lock_info;
 use paseo_core::paths::{are_equivalent_paths, last_path_segment};
+use paseo_core::registry::UntrustedWorkspaceSource;
 use paseo_core::registry::{
     ProjectAllocationInput, ProjectKind, ProjectRecord, ProjectRegistry, WorkspaceKind,
     WorkspaceRecord, WorkspaceRegistry, apply_metadata_patch, create_workspace_record,
     get_or_create_active_project,
+};
+use paseo_core::workspace_provisioning::{
+    self as provisioning, ChangeRequestCheckoutTarget, CheckoutRef, CreatedWorktree,
+    WorktreeStageOptions,
 };
 use paseo_core::workspace_provisioning::{
     GitClient, SystemProcessRunner, WorktreeSource, create_paseo_worktree_from_source,
@@ -25,6 +31,7 @@ use paseo_core::workspace_provisioning::{
     validate_branch_slug,
 };
 use paseo_protocol::{EntityMetadata, WorktreeAction};
+use serde_json::{Value, json};
 
 use super::{GitRuntimeService, derive_project_key_for_checkout};
 use crate::router::iso8601_utc_now;
@@ -83,6 +90,7 @@ impl WorktreeError {
 pub(crate) struct ProvisionedWorktree {
     pub workspace: WorkspaceRecord,
     pub project: ProjectRecord,
+    paseo_home: PathBuf,
     repo_cwd: PathBuf,
     worktree_root: PathBuf,
 }
@@ -157,48 +165,391 @@ pub(crate) fn provision_worktree_workspace(
     // 169-179); the source cwd only selects the mapped subdirectory and the seeded config.
     let repo_cwd = PathBuf::from(&repo_root);
     let (slug, source) = resolve_creation_intent(&repo_cwd, request)?;
-    let created = create_paseo_worktree_from_source(
-        &git,
-        &repo_cwd,
-        &source_cwd,
-        paseo_home,
-        worktrees_root.as_deref(),
-        &slug,
-        source,
-    )
-    .map_err(map_create_error)?;
+    let plugins = plugin::worktree_plugins(paseo_home);
+    let (created, auto_name) = if let Some(plugins) = &plugins {
+        PluginCreation {
+            git: &git,
+            plugins,
+            repo: &repo_cwd,
+            home: paseo_home,
+            source_cwd: &source_cwd,
+            source_checkout: &checkout.root_path,
+        }
+        .stage(worktrees_root.as_deref(), &slug, source)?
+    } else {
+        let auto_name = !matches!(
+            source,
+            WorktreeSource::CheckoutBranch { .. }
+                | WorktreeSource::ChangeRequest {
+                    branch_off: None,
+                    ..
+                }
+        );
+        (
+            create_paseo_worktree_from_source(
+                &git,
+                &repo_cwd,
+                &source_cwd,
+                paseo_home,
+                worktrees_root.as_deref(),
+                &slug,
+                source,
+            )
+            .map_err(map_create_error)?,
+            auto_name,
+        )
+    };
 
-    let registered = register_worktree_workspace(
-        paseo_home,
-        projects,
-        workspaces,
-        request,
-        &source_cwd,
-        &repo_root,
-        &created,
-    );
+    let registered = (|| {
+        if let Some(plugins) = &plugins {
+            plugins
+                .run_worktree_create_after(json!({
+                    "path": created.worktree_root,
+                    "branch": created.branch_name,
+                    "sourceCheckout": checkout.root_path,
+                    "untrusted": created.untrusted_source.is_some(),
+                }))
+                .map_err(WorktreeError::unknown)?;
+        }
+        if request.branch_name.is_none()
+            && auto_name
+            && created.worktree_manager_plugin_id.is_none()
+        {
+            provisioning::write_first_agent_branch_auto_name_pending(
+                &created.worktree_root,
+                &created.branch_name,
+            )
+            .map_err(map_create_error)?;
+        }
+        if plugins.is_some() {
+            provisioning::seed_paseo_config_file(&source_cwd, &created.workspace_cwd)
+                .map_err(map_create_error)?;
+        }
+        register_worktree_workspace(
+            paseo_home,
+            projects,
+            workspaces,
+            request,
+            &source_cwd,
+            &repo_root,
+            &created,
+        )
+    })();
     match registered {
         Ok((workspace, project)) => Ok(ProvisionedWorktree {
             workspace,
             project,
+            paseo_home: paseo_home.to_owned(),
             repo_cwd,
             worktree_root: created.worktree_root,
         }),
-        Err(error) => {
-            remove_worktree(&repo_cwd, &created.worktree_root);
-            Err(error)
+        Err(error) => Err(with_rollback(
+            error,
+            rollback_checkout(
+                paseo_home,
+                &repo_cwd,
+                &created.worktree_root,
+                created.worktree_manager_plugin_id.as_deref(),
+                Some(&created.branch_name),
+                created.untrusted_source.is_some(),
+            ),
+        )),
+    }
+}
+
+struct PluginCreation<'a> {
+    git: &'a GitClient<SystemProcessRunner>,
+    plugins: &'a plugin::WorktreePlugins,
+    repo: &'a Path,
+    home: &'a Path,
+    source_cwd: &'a Path,
+    source_checkout: &'a str,
+}
+
+impl PluginCreation<'_> {
+    fn stage(
+        &self,
+        worktrees_root: Option<&str>,
+        slug: &str,
+        source: WorktreeSource,
+    ) -> Result<(CreatedWorktree, bool), WorktreeError> {
+        let original_distrust = source_distrust(&source);
+        let mut intent = match source {
+            WorktreeSource::ChangeRequest {
+                target,
+                branch_off: Some(branch),
+            } => provisioning::prepare_plugin_branch_off(self.git, self.repo, &target, branch)
+                .map_err(map_create_error)?,
+            other => other,
+        };
+        if let WorktreeSource::BranchOff { base_ref, .. } = &mut intent {
+            *base_ref = provisioning::resolve_plugin_base_ref(self.git, self.repo, base_ref)
+                .map_err(map_create_error)?;
+        }
+        let default_path = provisioning::resolve_default_worktree_path(
+            self.git,
+            self.repo,
+            self.home,
+            worktrees_root,
+            slug,
+        )
+        .map_err(map_create_error)?;
+        let mut request = describe_intent(&intent);
+        request["repoRoot"] = json!(self.repo);
+        request["sourceCheckout"] = json!(self.source_checkout);
+        request["slug"] = json!(slug);
+        request["path"] = json!(default_path);
+        let mut request = self
+            .plugins
+            .run_worktree_create_before(request)
+            .map_err(WorktreeError::unknown)?;
+        let source = transformed_intent(&request);
+        let auto_name = matches!(source, WorktreeSource::BranchOff { .. });
+        let untrusted_source = original_distrust
+            .or_else(|| source_distrust(&source))
+            .or_else(|| self.ref_distrust(&source));
+        let untrusted = untrusted_source.is_some();
+        let mut path = PathBuf::from(request["path"].as_str().unwrap_or_default());
+        let mut manager = None;
+        if self.plugins.has_worktree_managers() {
+            let snapshot = provisioning::snapshot_worktree_manager(self.git, self.repo, &source)
+                .map_err(map_create_error)?;
+            request["untrusted"] = json!(untrusted);
+            if let Some(sha) = &snapshot.head_sha {
+                request["headSha"] = json!(sha);
+            } else if let Some(base) = &snapshot.base_ref {
+                request["baseRef"] = json!(base);
+            }
+            if let Some((id, returned)) = self
+                .plugins
+                .try_worktree_managers_create(request.clone())
+                .map_err(WorktreeError::unknown)?
+            {
+                path = plugin::validate_worktree_path(Path::new(&returned), self.repo, true)
+                    .map_err(|err| {
+                        WorktreeError::unknown(format!("Plugin {id} worktree.create failed: {err}"))
+                    })?;
+                manager = Some((id, snapshot));
+            }
+        }
+        let options = WorktreeStageOptions {
+            path: path.clone(),
+            untrusted_source,
+            manager: manager.clone(),
+        };
+        let slug = request["slug"].as_str().unwrap_or_default();
+        match provisioning::stage_paseo_worktree(
+            self.git,
+            self.repo,
+            self.source_cwd,
+            slug,
+            source,
+            options,
+        ) {
+            Ok(created) => Ok((created, auto_name)),
+            Err(err) => {
+                let error = map_create_error(err);
+                if let Some((id, snapshot)) = manager
+                    && snapshot.can_rollback(self.git, self.repo, &path)
+                {
+                    let branch = current_branch(&path).ok().flatten();
+                    return Err(with_rollback(
+                        error,
+                        rollback_checkout(
+                            self.home,
+                            self.repo,
+                            &path,
+                            Some(&id),
+                            branch.as_deref(),
+                            untrusted,
+                        ),
+                    ));
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn ref_distrust(&self, source: &WorktreeSource) -> Option<UntrustedWorkspaceSource> {
+        let read = |key: &str| {
+            let value = git_stdout(
+                self.repo,
+                &[
+                    "config",
+                    "--get",
+                    "--",
+                    &format!("{key}.paseoUntrustedSource"),
+                ],
+            )
+            .ok()?;
+            serde_json::from_str(&value).ok()
+        };
+        let lookup = |reference: &str| {
+            if let Some(name) = reference.strip_prefix("refs/heads/") {
+                return read(&format!("branch.{name}"));
+            }
+            let remote = if let Some(rest) = reference.strip_prefix("refs/remotes/") {
+                rest
+            } else if reference.starts_with("refs/") {
+                return None;
+            } else if let Some(source) = read(&format!("branch.{reference}")) {
+                return Some(source);
+            } else {
+                reference
+            };
+            read(&format!("remote.{}", remote.split_once('/')?.0))
+        };
+        match source {
+            WorktreeSource::BranchOff {
+                branch_name,
+                base_ref,
+                ..
+            } => read(&format!("branch.{branch_name}")).or_else(|| lookup(base_ref)),
+            WorktreeSource::CheckoutBranch { branch_name } => lookup(branch_name),
+            WorktreeSource::ChangeRequest { .. } => None,
         }
     }
 }
 
-/// Undo a provisioned worktree whose agent could not be created: remove the worktree and
-/// archive its workspace, like upstream `cleanupCreatedWorktreeAfterFailedAgentCreate`
-/// (agent/create-agent-lifecycle-dispatch.ts:122).
+fn source_distrust(source: &WorktreeSource) -> Option<UntrustedWorkspaceSource> {
+    match source {
+        WorktreeSource::ChangeRequest { target, .. } => target.untrusted_source(),
+        _ => None,
+    }
+}
+
+fn describe_intent(source: &WorktreeSource) -> Value {
+    let mut value = match source {
+        WorktreeSource::BranchOff {
+            base_ref,
+            branch_name,
+            start_point,
+        } => json!({
+            "kind": "branch-off", "baseRef": base_ref, "branch": branch_name, "startPoint": start_point,
+        }),
+        WorktreeSource::CheckoutBranch { branch_name } => json!({
+            "kind": "checkout-branch", "branch": branch_name,
+        }),
+        WorktreeSource::ChangeRequest { target, .. } => {
+            let refs: Vec<_> = target
+                .checkout_refs
+                .iter()
+                .map(|r| {
+                    let mut entry = json!({"remoteRef": r.remote_ref});
+                    if let Some(name) = &r.remote_name {
+                        entry["remoteName"] = json!(name);
+                    }
+                    entry
+                })
+                .collect();
+            json!({
+                "kind": "checkout-change-request", "branch": target.local_branch_name,
+                "baseRef": target.base_ref, "forge": target.forge, "changeRequestNumber": target.number,
+                "headRef": target.head_ref, "headRepositoryOwner": target.head_repository_owner,
+                "headRepository": target.head_repository, "checkoutRefs": refs,
+                "pushRemoteUrl": target.push_remote_url, "trackOriginHead": target.track_origin_head.then_some(true),
+            })
+        }
+    };
+    value.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+    value
+}
+
+// The lifecycle boundary validates each complete replacement and strips unknown fields.
+fn transformed_intent(request: &Value) -> WorktreeSource {
+    let optional = |key: &str| request[key].as_str().map(str::to_owned);
+    let branch_name = optional("branch").unwrap_or_default();
+    let base_ref = optional("baseRef").unwrap_or_default();
+    match request["kind"].as_str() {
+        Some("branch-off") => WorktreeSource::BranchOff {
+            branch_name,
+            base_ref,
+            start_point: optional("startPoint"),
+        },
+        Some("checkout-branch") => WorktreeSource::CheckoutBranch { branch_name },
+        _ => {
+            let number = request["changeRequestNumber"]
+                .as_u64()
+                .or_else(|| request["githubPrNumber"].as_u64())
+                .unwrap_or_default();
+            let checkout_refs = match request["checkoutRefs"].as_array() {
+                Some(refs) => refs
+                    .iter()
+                    .map(|r| CheckoutRef {
+                        remote_name: r["remoteName"].as_str().map(str::to_owned),
+                        remote_ref: r["remoteRef"].as_str().unwrap_or_default().to_owned(),
+                    })
+                    .collect(),
+                None => vec![CheckoutRef {
+                    remote_name: Some("origin".into()),
+                    remote_ref: format!("refs/pull/{number}/head"),
+                }],
+            };
+            WorktreeSource::ChangeRequest {
+                branch_off: None,
+                target: Box::new(ChangeRequestCheckoutTarget {
+                    forge: optional("forge").unwrap_or_else(|| "github".into()),
+                    number,
+                    base_ref,
+                    head_ref: optional("headRef").unwrap_or_default(),
+                    head_repository_owner: optional("headRepositoryOwner"),
+                    head_repository: optional("headRepository"),
+                    is_cross_repository: request["headRepository"]
+                        .as_str()
+                        .is_some_and(|r| !r.is_empty()),
+                    local_branch_name: branch_name,
+                    checkout_refs,
+                    push_remote_url: optional("pushRemoteUrl"),
+                    track_origin_head: request["trackOriginHead"].as_bool().unwrap_or(false),
+                }),
+            }
+        }
+    }
+}
+
+fn with_rollback(mut error: WorktreeError, result: io::Result<()>) -> WorktreeError {
+    if let Err(failure) = result {
+        error
+            .message
+            .push_str(&format!(" (rollback failed: {failure})"));
+    }
+    error
+}
+
+fn rollback_checkout(
+    home: &Path,
+    repo: &Path,
+    root: &Path,
+    manager: Option<&str>,
+    branch: Option<&str>,
+    untrusted: bool,
+) -> io::Result<()> {
+    super::backing::assert_no_nested_linked_worktrees(root)?;
+    if let Some(id) = manager
+        && super::backing::try_manager_remove(
+            home, id, repo, root, branch, "rollback", true, untrusted,
+        )?
+    {
+        return Ok(());
+    }
+    remove_worktree(repo, root);
+    Ok(())
+}
+
+/// Undo a provisioned worktree whose agent could not be created.
 pub(crate) fn rollback_provisioned_worktree(
     workspaces: &WorkspaceRegistry,
     provisioned: &ProvisionedWorktree,
 ) -> io::Result<()> {
-    remove_worktree(&provisioned.repo_cwd, &provisioned.worktree_root);
+    let record = &provisioned.workspace;
+    rollback_checkout(
+        &provisioned.paseo_home,
+        &provisioned.repo_cwd,
+        &provisioned.worktree_root,
+        record.worktree_manager_plugin_id.as_deref(),
+        record.branch.as_deref(),
+        record.untrusted_source.is_some(),
+    )?;
     workspaces
         .archive(&provisioned.workspace.workspace_id, iso8601_utc_now())
         .map(|_| ())
@@ -492,16 +843,6 @@ fn register_worktree_workspace(
     repo_root: &str,
     created: &paseo_core::workspace_provisioning::CreatedWorktree,
 ) -> Result<(WorkspaceRecord, ProjectRecord), WorktreeError> {
-    if request.branch_name.is_none()
-        && (request.action == Some(WorktreeAction::BranchOff)
-            || (request.action.is_none() && request.change_request.is_none()))
-    {
-        paseo_core::workspace_provisioning::write_first_agent_branch_auto_name_pending(
-            &created.worktree_root,
-            &created.branch_name,
-        )
-        .map_err(|error| WorktreeError::unknown(error.to_string()))?;
-    }
     let project = resolve_source_project(
         paseo_home,
         projects,
@@ -523,6 +864,7 @@ fn register_worktree_workspace(
     );
     record.workspace_id = request.workspace_id.clone();
     record.branch = branch;
+    record.worktree_manager_plugin_id = created.worktree_manager_plugin_id.clone();
     record.untrusted_source = created.untrusted_source.clone();
     record.worktree_root = Some(created.worktree_root.to_string_lossy().into_owned());
     record.base_branch = created.base_ref.clone();

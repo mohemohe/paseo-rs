@@ -803,6 +803,10 @@ pub fn default_worktree_path_in_root(
 ) -> PathBuf {
     let identity = normalize_path_for_identity(repo_root);
     let base = worktrees_root.join(derive_short_alphanumeric_hash(&identity));
+    available_worktree_path(&base, slug)
+}
+
+fn available_worktree_path(base: &Path, slug: &str) -> PathBuf {
     let original = base.join(slug);
     let mut candidate = original.clone();
     let mut suffix = 1;
@@ -856,7 +860,7 @@ pub struct CheckoutRef {
 }
 
 impl ChangeRequestCheckoutTarget {
-    fn untrusted_source(&self) -> Option<UntrustedWorkspaceSource> {
+    pub fn untrusted_source(&self) -> Option<UntrustedWorkspaceSource> {
         self.is_cross_repository.then(|| UntrustedWorkspaceSource {
             kind: UntrustedWorkspaceSourceKind::ChangeRequest,
             forge: self.forge.clone(),
@@ -895,6 +899,7 @@ pub struct CreatedWorktree {
     pub base_ref: Option<String>,
     pub base_ref_name: Option<String>,
     pub untrusted_source: Option<UntrustedWorkspaceSource>,
+    pub worktree_manager_plugin_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1184,6 +1189,14 @@ fn resolve_exact_remote_comparison_base<R: ProcessRunner>(
         return validated_comparison_base_from_reference(git, repo_cwd, &reference).map(Some);
     }
     Ok(None)
+}
+
+pub fn resolve_plugin_base_ref<R: ProcessRunner>(
+    git: &GitClient<R>,
+    cwd: &Path,
+    base_ref: &str,
+) -> io::Result<String> {
+    resolve_branch_off_comparison_base(git, cwd, base_ref).map(|base| base.reference)
 }
 
 fn resolve_branch_off_comparison_base<R: ProcessRunner>(
@@ -1500,6 +1513,34 @@ fn fetch_change_request<'a, R: ProcessRunner>(
     )))
 }
 
+/// Resolve a PR branch-off to the same immutable start point exposed to hooks.
+pub fn prepare_plugin_branch_off<R: ProcessRunner>(
+    git: &GitClient<R>,
+    repo_root: &Path,
+    target: &ChangeRequestCheckoutTarget,
+    branch_name: String,
+) -> io::Result<WorktreeSource> {
+    git.validate_branch_name(repo_root, &target.head_ref)?;
+    let destination = format!("refs/paseo/change-requests/{}", target.number);
+    let remote = fetch_change_request(git, repo_root, &target.checkout_refs, &destination)?;
+    let base = if target.track_origin_head {
+        &target.head_ref
+    } else {
+        &target.base_ref
+    };
+    let reference = format!("refs/remotes/{remote}/{base}");
+    git.refresh_remote_base_ref(repo_root, &reference)?;
+    Ok(WorktreeSource::BranchOff {
+        branch_name,
+        base_ref: if git.ref_exists(repo_root, &reference)? {
+            reference
+        } else {
+            base.clone()
+        },
+        start_point: Some(destination),
+    })
+}
+
 fn prepare_change_request_plan<R: ProcessRunner>(
     git: &GitClient<R>,
     cwd: &Path,
@@ -1809,7 +1850,7 @@ pub fn write_paseo_worktree_metadata(
     base_ref_name: &str,
     base_ref: Option<&str>,
 ) -> io::Result<()> {
-    write_worktree_metadata(worktree_root, base_ref_name, base_ref, None, None)
+    write_worktree_metadata(worktree_root, base_ref_name, base_ref, None, None, None)
 }
 
 fn write_worktree_metadata(
@@ -1817,6 +1858,7 @@ fn write_worktree_metadata(
     base_ref_name: &str,
     base_ref: Option<&str>,
     lookup: Option<serde_json::Value>,
+    manager_id: Option<&str>,
     untrusted_source: Option<&UntrustedWorkspaceSource>,
 ) -> io::Result<()> {
     let git_dir = git_dir_for_worktree_root(worktree_root)?;
@@ -1828,6 +1870,9 @@ fn write_worktree_metadata(
         metadata["baseRef"] = base_ref.into();
     } else if let Some(object) = metadata.as_object_mut() {
         object.remove("baseRef");
+    }
+    if let Some(id) = manager_id {
+        metadata["worktreeManagerPluginId"] = id.into();
     }
     if let Some(lookup) = lookup {
         metadata["changeRequestLookupTarget"] = lookup;
@@ -1936,6 +1981,226 @@ fn reserve_unique_worktree_path(
     }
 }
 
+/// Select a path without reserving it. A plugin can replace it or create it itself.
+pub fn resolve_default_worktree_path<R: ProcessRunner>(
+    git: &GitClient<R>,
+    repo_root: &Path,
+    paseo_home: &Path,
+    worktrees_root: Option<&str>,
+    slug: &str,
+) -> io::Result<PathBuf> {
+    validate_branch_slug(slug).map_err(io::Error::other)?;
+    let base = resolve_paseo_worktrees_base_root(paseo_home, worktrees_root);
+    let project = base.join(git.worktree_project_hash(repo_root));
+    let path = available_worktree_path(&project, slug);
+    validate_worktree_destination_inside_project_root(&project, &path)?;
+    Ok(path)
+}
+
+/// Git state recorded before invoking a manager. Only a new checkout of this
+/// repository can be adopted or rolled back.
+#[derive(Clone)]
+pub struct WorktreeManagerSnapshot {
+    existing: HashSet<String>,
+    pub head_sha: Option<String>,
+    pub base_ref: Option<String>,
+}
+
+pub fn snapshot_worktree_manager<R: ProcessRunner>(
+    git: &GitClient<R>,
+    repo_root: &Path,
+    source: &WorktreeSource,
+) -> io::Result<WorktreeManagerSnapshot> {
+    // NUL delimiters keep every path exact, including newlines and Git-quoted names.
+    let existing = git
+        .git(repo_root, &["worktree", "list", "--porcelain", "-z"])?
+        .split('\0')
+        .filter_map(|field| field.strip_prefix("worktree "))
+        .map(normalize_path_for_identity)
+        .collect();
+    let mut head_sha = None;
+    let base_ref = match source {
+        WorktreeSource::BranchOff {
+            base_ref,
+            start_point,
+            ..
+        } => {
+            let base = resolve_branch_off_comparison_base(git, repo_root, base_ref)?;
+            git.refresh_remote_base_ref(repo_root, &base.reference)?;
+            if let Some(start) = start_point
+                && start != &base.reference
+            {
+                git.refresh_remote_base_ref(repo_root, start)?;
+            }
+            Some(base.reference)
+        }
+        WorktreeSource::ChangeRequest { target, .. } => {
+            let destination = format!("refs/paseo/change-requests/{}", target.number);
+            let remote = fetch_change_request(git, repo_root, &target.checkout_refs, &destination)?;
+            head_sha = Some(git.commit_tip(repo_root, &destination)?);
+            let reference = format!("refs/remotes/{remote}/{}", target.base_ref);
+            git.ref_exists(repo_root, &reference)?.then_some(reference)
+        }
+        WorktreeSource::CheckoutBranch { .. } => None,
+    };
+    Ok(WorktreeManagerSnapshot {
+        existing,
+        head_sha,
+        base_ref,
+    })
+}
+
+impl WorktreeManagerSnapshot {
+    fn verify_root<R: ProcessRunner>(
+        &self,
+        git: &GitClient<R>,
+        repo_root: &Path,
+        path: &Path,
+        id: &str,
+    ) -> io::Result<()> {
+        let identity = normalized_worktree_identity(path);
+        if self.existing.contains(&identity) {
+            return Err(io::Error::other(format!(
+                "Plugin {id} returned an already-existing worktree: {identity}"
+            )));
+        }
+        let root = git
+            .git(path, &["rev-parse", "--show-toplevel"])
+            .map_err(|_| {
+                io::Error::other(format!(
+                    "Plugin {id} did not create a Git worktree at: {identity}"
+                ))
+            })?;
+        if normalize_path_for_identity(&root) != identity {
+            return Err(io::Error::other(format!(
+                "Plugin {id} created a worktree whose root is not the returned path: {identity}"
+            )));
+        }
+        let common_dir = |cwd: &Path| -> io::Result<String> {
+            let common = git.git(cwd, &["rev-parse", "--git-common-dir"])?;
+            Ok(normalized_worktree_identity(&resolve_git_rev_parse_path(
+                cwd, &common,
+            )))
+        };
+        let common = common_dir(repo_root)?;
+        if common_dir(path)? != common {
+            return Err(io::Error::other(format!(
+                "Plugin {id} created a worktree outside the repository: {identity}"
+            )));
+        }
+        let main = Path::new(&common)
+            .parent()
+            .filter(|_| common.ends_with("/.git"));
+        for existing in &self.existing {
+            if is_strictly_inside_path(&identity, existing) {
+                return Err(io::Error::other(format!(
+                    "Plugin {id} created a worktree enclosing an existing worktree ({existing}): {identity}"
+                )));
+            }
+            if Some(Path::new(existing)) != main && is_strictly_inside_path(existing, &identity) {
+                return Err(io::Error::other(format!(
+                    "Plugin {id} created a worktree nested inside an existing worktree ({existing}): {identity}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn can_rollback<R: ProcessRunner>(
+        &self,
+        git: &GitClient<R>,
+        repo_root: &Path,
+        path: &Path,
+    ) -> bool {
+        self.verify_root(git, repo_root, path, "").is_ok()
+    }
+
+    fn adopt<R: ProcessRunner>(
+        &self,
+        git: &GitClient<R>,
+        repo_root: &Path,
+        path: &Path,
+        id: &str,
+        source: &WorktreeSource,
+    ) -> io::Result<WorktreeAddPlan> {
+        self.verify_root(git, repo_root, path, id)?;
+        let branch_name = git.current_branch(path)?.ok_or_else(|| {
+            io::Error::other(format!(
+                "Plugin {id} created a worktree with a detached HEAD: {}",
+                path.display()
+            ))
+        })?;
+        if let Some(expected) = &self.head_sha {
+            let actual = git.commit_tip(path, "HEAD")?;
+            if actual != *expected {
+                return Err(io::Error::other(format!(
+                    "Plugin {id} checked out {actual}, expected change request head {expected}"
+                )));
+            }
+        }
+        let (base_ref, base_ref_name) = match source {
+            WorktreeSource::CheckoutBranch { .. } => {
+                let base = resolve_checkout_branch_comparison_base(
+                    git,
+                    repo_root,
+                    repo_root,
+                    &branch_name,
+                )?;
+                (Some(base.reference), Some(base.name))
+            }
+            WorktreeSource::ChangeRequest { target, .. } => {
+                (self.base_ref.clone(), Some(target.base_ref.clone()))
+            }
+            WorktreeSource::BranchOff { .. } => (
+                self.base_ref.clone(),
+                self.base_ref.as_deref().map(branch_name_from_ref),
+            ),
+        };
+        Ok(WorktreeAddPlan {
+            branch_name,
+            base_ref,
+            base_ref_name,
+            add_arguments: Vec::new(),
+            created_branch_tip: None,
+        })
+    }
+}
+
+/// The caller validates the transformed path before staging and owns rollback
+/// for a managed checkout, including errors returned during adoption.
+pub struct WorktreeStageOptions {
+    pub path: PathBuf,
+    pub untrusted_source: Option<UntrustedWorkspaceSource>,
+    pub manager: Option<(String, WorktreeManagerSnapshot)>,
+}
+
+enum WorktreePlacement<'a> {
+    Default {
+        paseo_home: &'a Path,
+        worktrees_root: Option<&'a str>,
+    },
+    Explicit(Box<WorktreeStageOptions>),
+}
+
+/// Create or adopt a worktree, leaving config seeding until the after hook succeeds.
+pub fn stage_paseo_worktree<R: ProcessRunner>(
+    git: &GitClient<R>,
+    repo_root: &Path,
+    source_cwd: &Path,
+    slug: &str,
+    source: WorktreeSource,
+    options: WorktreeStageOptions,
+) -> io::Result<CreatedWorktree> {
+    provision_worktree(
+        git,
+        repo_root,
+        source_cwd,
+        slug,
+        source,
+        WorktreePlacement::Explicit(Box::new(options)),
+    )
+}
+
 /// Creates a Paseo-owned worktree with every git command run in `repo_cwd`; the subdirectory
 /// of `repo_cwd` is mapped into the new worktree and its `paseo.json` seeds the new checkout.
 pub fn create_paseo_worktree<R: ProcessRunner>(
@@ -1972,6 +2237,27 @@ pub fn create_paseo_worktree_from_source<R: ProcessRunner>(
     slug: &str,
     source: WorktreeSource,
 ) -> io::Result<CreatedWorktree> {
+    provision_worktree(
+        git,
+        repo_root,
+        source_cwd,
+        slug,
+        source,
+        WorktreePlacement::Default {
+            paseo_home,
+            worktrees_root,
+        },
+    )
+}
+
+fn provision_worktree<R: ProcessRunner>(
+    git: &GitClient<R>,
+    repo_root: &Path,
+    source_cwd: &Path,
+    slug: &str,
+    source: WorktreeSource,
+    placement: WorktreePlacement<'_>,
+) -> io::Result<CreatedWorktree> {
     validate_branch_slug(slug)
         .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
     let provisioning_root = git.provisioning_root(repo_root)?;
@@ -1981,15 +2267,126 @@ pub fn create_paseo_worktree_from_source<R: ProcessRunner>(
     } else {
         git.checkout(source_cwd)?.root_path
     };
-    let base_root = resolve_paseo_worktrees_base_root(paseo_home, worktrees_root);
-    let project_hash = git.worktree_project_hash(repo_root);
-    let mut reservation = reserve_unique_worktree_path(
-        &base_root.join(project_hash),
-        &provisioning_root.root_path,
-        slug,
-    )?;
-    let path = reservation.path.clone();
+    let seed_config = matches!(placement, WorktreePlacement::Default { .. });
+    let finish = |path: &Path,
+                  plan: &WorktreeAddPlan,
+                  manager_id: Option<String>,
+                  original_untrusted: Option<UntrustedWorkspaceSource>|
+     -> io::Result<CreatedWorktree> {
+        let normalized = normalize_path_for_identity(&path.to_string_lossy());
+        let normalized_path = PathBuf::from(normalized);
+        let workspace_cwd =
+            resolve_worktree_workspace_cwd(source_cwd, &source_checkout_root, &normalized_path);
+        if workspace_cwd != normalized_path && !workspace_cwd.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "selected project subdirectory does not exist in the new worktree: {}",
+                    workspace_cwd.display()
+                ),
+            ));
+        }
+        if workspace_cwd != normalized_path {
+            ensure_workspace_cwd_inside_worktree(&normalized_path, &workspace_cwd)?;
+        }
+        let mut lookup = None;
+        let untrusted_source = original_untrusted.or_else(|| match &source {
+            WorktreeSource::ChangeRequest { target, .. } => target.untrusted_source(),
+            _ => None,
+        });
+        if let WorktreeSource::ChangeRequest { target, branch_off } = &source {
+            let branch = &plan.branch_name;
+            let mut hint = serde_json::json!({"headRef": branch, "localBranchName": branch});
+            if branch_off.is_none() {
+                configure_change_request_remote(
+                    git,
+                    repo_root,
+                    branch,
+                    target,
+                    untrusted_source.as_ref(),
+                )?;
+                hint["headRef"] = target.head_ref.clone().into();
+                hint["changeRequestNumber"] = target.number.into();
+                if let Some(owner) = &target.head_repository_owner {
+                    hint["headRepositoryOwner"] = owner.clone().into();
+                }
+            }
+            lookup = Some(hint);
+        }
+        if let Some(source) = &untrusted_source {
+            let branch = &plan.branch_name;
+            git.git(
+                repo_root,
+                &[
+                    "config",
+                    "--",
+                    &format!("branch.{branch}.paseoUntrustedSource"),
+                    &serde_json::to_string(source)?,
+                ],
+            )?;
+        }
+        write_worktree_metadata(
+            &normalized_path,
+            plan.base_ref_name.as_deref().unwrap_or(slug),
+            plan.base_ref.as_deref(),
+            lookup,
+            manager_id.as_deref(),
+            untrusted_source.as_ref(),
+        )?;
+        if seed_config {
+            seed_paseo_config_file(source_cwd, &workspace_cwd)?;
+        }
+        Ok(CreatedWorktree {
+            path: normalized_path.clone(),
+            worktree_root: normalized_path,
+            workspace_cwd,
+            branch_name: plan.branch_name.clone(),
+            base_ref: plan.base_ref.clone(),
+            base_ref_name: plan.base_ref_name.clone(),
+            untrusted_source,
+            worktree_manager_plugin_id: manager_id,
+        })
+    };
 
+    let (mut reservation, original_untrusted) = match placement {
+        WorktreePlacement::Default {
+            paseo_home,
+            worktrees_root,
+        } => {
+            let base_root = resolve_paseo_worktrees_base_root(paseo_home, worktrees_root);
+            let project_hash = git.worktree_project_hash(repo_root);
+            let reservation = reserve_unique_worktree_path(
+                &base_root.join(project_hash),
+                &provisioning_root.root_path,
+                slug,
+            )?;
+            (reservation, None)
+        }
+        WorktreePlacement::Explicit(options) => {
+            let WorktreeStageOptions {
+                path,
+                untrusted_source,
+                manager,
+            } = *options;
+            if let Some((id, snapshot)) = manager {
+                let plan = snapshot.adopt(git, repo_root, &path, &id, &source)?;
+                return finish(&path, &plan, Some(id), untrusted_source);
+            }
+            // An explicit path must remain exact even when another creator wins a race.
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::create_dir(&path)?;
+            (
+                WorktreePathReservation {
+                    path,
+                    disarmed: false,
+                },
+                untrusted_source,
+            )
+        }
+    };
+    let path = reservation.path.clone();
     let registered_before = git
         .worktree_entries(repo_root)?
         .iter()
@@ -2043,72 +2440,7 @@ pub fn create_paseo_worktree_from_source<R: ProcessRunner>(
     let result = (|| {
         git.create_worktree(repo_root, &path, &plan.add_arguments)?;
         created = true;
-        let normalized = normalize_path_for_identity(&path.to_string_lossy());
-        let normalized_path = PathBuf::from(normalized);
-        let workspace_cwd =
-            resolve_worktree_workspace_cwd(source_cwd, &source_checkout_root, &normalized_path);
-        if workspace_cwd != normalized_path && !workspace_cwd.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!(
-                    "selected project subdirectory does not exist in the new worktree: {}",
-                    workspace_cwd.display()
-                ),
-            ));
-        }
-        if workspace_cwd != normalized_path {
-            ensure_workspace_cwd_inside_worktree(&normalized_path, &workspace_cwd)?;
-        }
-        let mut lookup = None;
-        let mut untrusted_source = None;
-        if let WorktreeSource::ChangeRequest { target, branch_off } = &source {
-            let branch = &plan.branch_name;
-            untrusted_source = target.untrusted_source();
-            let mut hint = serde_json::json!({"headRef": branch, "localBranchName": branch});
-            if branch_off.is_none() {
-                configure_change_request_remote(
-                    git,
-                    repo_root,
-                    branch,
-                    target,
-                    untrusted_source.as_ref(),
-                )?;
-                hint["headRef"] = target.head_ref.clone().into();
-                hint["changeRequestNumber"] = target.number.into();
-                if let Some(owner) = &target.head_repository_owner {
-                    hint["headRepositoryOwner"] = owner.clone().into();
-                }
-            }
-            lookup = Some(hint);
-            if let Some(source) = &untrusted_source {
-                git.git(
-                    repo_root,
-                    &[
-                        "config",
-                        "--",
-                        &format!("branch.{branch}.paseoUntrustedSource"),
-                        &serde_json::to_string(source)?,
-                    ],
-                )?;
-            }
-        }
-        write_worktree_metadata(
-            &normalized_path,
-            plan.base_ref_name.as_deref().unwrap_or(slug),
-            plan.base_ref.as_deref(),
-            lookup,
-            untrusted_source.as_ref(),
-        )?;
-        seed_paseo_config_file(source_cwd, &workspace_cwd)?;
-        Ok(CreatedWorktree {
-            path: normalized_path.clone(),
-            worktree_root: normalized_path,
-            workspace_cwd,
-            branch_name: plan.branch_name.clone(),
-            base_ref: plan.base_ref.clone(),
-            base_ref_name: plan.base_ref_name.clone(),
-            untrusted_source,
-        })
+        finish(&path, &plan, None, original_untrusted)
     })();
     if result.is_err() {
         let registered_by_attempt = if created {
@@ -2162,7 +2494,7 @@ fn ensure_workspace_cwd_inside_worktree(
     }
 }
 
-fn seed_paseo_config_file(source_cwd: &Path, target_cwd: &Path) -> io::Result<()> {
+pub fn seed_paseo_config_file(source_cwd: &Path, target_cwd: &Path) -> io::Result<()> {
     let source = source_cwd.join("paseo.json");
     let destination = target_cwd.join("paseo.json");
     let mut input = match fs::File::open(&source) {

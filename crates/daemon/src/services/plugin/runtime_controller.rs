@@ -23,6 +23,9 @@ use super::subscriptions::Events;
 use super::supervisor::{Host, Process};
 use super::{EventSources, SubscriptionRelease, validate_manifest_compatibility};
 
+pub(super) mod worktree;
+pub(super) use worktree::WorktreeCall;
+
 const PLUGIN_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const PLUGIN_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
