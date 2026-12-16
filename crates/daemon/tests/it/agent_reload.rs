@@ -31,7 +31,8 @@ fn write_claude_command_config(home: &Path, command: &Path) {
         "agents": {
             "providers": {
                 "claude": {
-                    "command": [command.to_string_lossy()]
+                    "command": [command.to_string_lossy()],
+                    "env": {"CLAUDE_CONFIG_DIR":home.join("claude")}
                 }
             }
         }
@@ -315,6 +316,54 @@ impl Fixture {
         );
     }
 
+    fn rows(&self) -> Vec<Value> {
+        use paseo_core::timeline::{
+            TIMELINE_SCHEMA, TimelineScope, create_sqlite_timeline_backend,
+        };
+        let db = open_paseo_database(self.home.path(), &[TIMELINE_SCHEMA]).unwrap();
+        create_sqlite_timeline_backend(&db)
+            .read_rows(&TimelineScope::root(&self.id))
+            .unwrap()
+            .iter()
+            .map(|row| serde_json::to_value(row).unwrap())
+            .collect()
+    }
+
+    fn transcript(&self, session: &str, first: &str, extra: bool) {
+        let cwd = self._workdir.path();
+        let dir = paseo_agent::claude_project_dir(&self.home.path().join("claude"), cwd);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rows = self.rows();
+        let prompt = rows
+            .iter()
+            .find(|r| r["item"]["type"] == "user_message")
+            .unwrap();
+        let id = prompt
+            .get("providerMessageId")
+            .unwrap_or(&prompt["item"]["messageId"]);
+        assert!(id.is_string());
+        let mut lines = vec![
+            json!({"type":"user","cwd":cwd,"sessionId":session,"uuid":id,"message":{"role":"user","content":first}}),
+            json!({"type":"assistant","uuid":"reply","message":{"id":"msg-1","role":"assistant","content":[{"type":"text","text":"replayed output"}]}}),
+        ];
+        if extra {
+            lines.extend([
+                json!({"type":"user","uuid":"next","timestamp":"2025-01-01T00:00:00.000Z","message":{"role":"user","content":"second"}}),
+                json!({"type":"assistant","uuid":"answer","timestamp":"2025-01-01T00:01:00.000Z","message":{"id":"msg-2","role":"assistant","content":[{"type":"text","text":"done"}]}}),
+            ]);
+        }
+        std::fs::write(
+            dir.join(format!("{session}.jsonl")),
+            lines
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+    }
+
     fn timeline_size(&self) -> i64 {
         use paseo_core::timeline::{
             TIMELINE_SCHEMA, TimelineScope, create_sqlite_timeline_backend,
@@ -441,6 +490,8 @@ async fn idle_and_stopped_refresh_reuse_the_saved_session_and_timeline() {
     };
     let mut f = Fixture::new(&fake, "stream").await;
     let session = f.completed_turn().await;
+    f.transcript(&session, "first", false);
+    let original = f.rows();
     let size = f.timeline_size();
     for stopped in [false, true] {
         if stopped {
@@ -454,6 +505,7 @@ async fn idle_and_stopped_refresh_reuse_the_saved_session_and_timeline() {
             json!({"status":"agent_refreshed", "requestId":"refresh",
             "agentId":f.id, "timelineSize":size})
         );
+        assert_eq!(f.rows(), original);
         assert_live_update(&events, &f.id);
         f.assert_relaunched(&session);
         assert_eq!(
@@ -688,5 +740,57 @@ async fn live_refresh_before_first_turn_starts_fresh_with_empty_timeline() {
     assert_eq!(reply["status"], "agent_refreshed");
     assert_eq!(reply["timelineSize"], 0);
     assert!(flag_value(&recorded_argv(&f.record_dir), "--resume").is_none());
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn refresh_streams_extra_turn_before_reply() {
+    let mut f = Fixture::new(&fake_claude::find().expect("fake Claude"), "stream").await;
+    let session = f.completed_turn().await;
+    f.transcript(&session, "first", true);
+    let before = f.rows();
+    let mut f = f.restart(true).await;
+    let (sub,_) = request(&mut f.client,json!({"type":"agent.timeline.set_subscription.request","requestId":"timeline","agentIds":[f.id]}),"agent.timeline.set_subscription.response").await;
+    assert!(sub["subscriptionId"].is_string());
+    let (reply, events) = request(&mut f.client, refresh(&f.id), "status").await;
+    assert_eq!(reply["timelineSize"], before.len() + 2, "{reply}");
+    assert!(reply.get("historyDiverged").is_none());
+    let rows = f.rows();
+    assert_eq!(&rows[..before.len()], before);
+    let added = &rows[before.len()..];
+    assert_eq!(added[0]["providerMessageId"], "next");
+    assert_eq!(added[0]["timestamp"], "2025-01-01T00:00:00.000Z");
+    assert_eq!(added[0]["item"]["text"], "second");
+    assert_eq!(added[1]["item"]["text"], "done");
+    let streamed: Vec<_> = events
+        .iter()
+        .filter(|e| is_stream_event(e, &f.id, "timeline"))
+        .collect();
+    assert_eq!(streamed.len(), 2, "{events:?}");
+    for (event, row) in streamed.iter().zip(added) {
+        let payload = &event["payload"];
+        assert_eq!(payload["subscriptionId"], sub["subscriptionId"]);
+        assert_eq!(payload["event"]["item"], row["item"]);
+        assert_eq!(payload["timestamp"], row["timestamp"]);
+        assert_eq!(payload["seq"], row["seq"]);
+    }
+    let (again, events) = request(&mut f.client, refresh(&f.id), "status").await;
+    assert_eq!(again, reply);
+    assert!(!events.iter().any(|e| is_stream_event(e, &f.id, "timeline")));
+    assert_eq!(f.rows(), rows);
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn refresh_reports_edited_prompt_without_appending() {
+    let mut f = Fixture::new(&fake_claude::find().expect("fake Claude"), "stream").await;
+    let session = f.completed_turn().await;
+    f.transcript(&session, "edited", true);
+    let before = f.rows();
+    let (reply, events) = request(&mut f.client, refresh(&f.id), "status").await;
+    assert_eq!(reply["historyDiverged"], true, "{reply}");
+    assert_eq!(reply["timelineSize"], before.len());
+    assert_eq!(f.rows(), before);
+    assert!(!events.iter().any(|e| is_stream_event(e, &f.id, "timeline")));
     f.shutdown().await;
 }

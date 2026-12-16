@@ -173,6 +173,12 @@ impl Drop for TimelineEntry {
 }
 
 impl TimelineEntry {
+    /// Apply the timeline content budget before comparing and committing replay.
+    pub fn limit_content(&mut self) {
+        let limited = limit_timeline_item_content_exact(&self.item, &HashMap::new());
+        drop_json_value_iteratively(std::mem::replace(&mut self.item, limited.value));
+    }
+
     pub fn new(item: Value) -> Self {
         Self {
             item,
