@@ -88,6 +88,15 @@ pub(crate) fn close(s: &mut State, tab: Slot) -> bool {
     request_close(s, targets(s.selected_workspace_tabs(), &tab, Scope::Single))
 }
 
+fn archive_id<'a>(s: &State, tab: &'a Slot) -> Option<&'a str> {
+    let Slot::Agent(id) = tab else {
+        return None;
+    };
+    agent(s, id)
+        .is_none_or(|a| a.parent_agent_id.is_none())
+        .then_some(id)
+}
+
 struct CloseWarning {
     title: &'static str,
     message: String,
@@ -123,10 +132,7 @@ fn close_warning(s: &State, tabs: &[Slot], pane: bool) -> Option<CloseWarning> {
                         .is_some_and(|fork| fork.history.is_some()))
         })
         .count();
-    let agents = tabs
-        .iter()
-        .filter(|tab| matches!(tab, Slot::Agent(_)))
-        .count();
+    let agents = tabs.iter().filter_map(|tab| archive_id(s, tab)).count();
     if pane {
         let others = tabs.len() - agents;
         let mut message = match (agents, others) {
@@ -158,7 +164,7 @@ fn close_warning(s: &State, tabs: &[Slot], pane: bool) -> Option<CloseWarning> {
         });
     }
     let running = tabs.iter().any(|tab| {
-        tab.agent_id()
+        archive_id(s, tab)
             .and_then(|id| agent(s, id))
             .is_some_and(AgentSession::turn_running)
     });
@@ -260,11 +266,11 @@ fn commit_close(s: &mut State, mut tabs: Vec<Slot>) {
     tabs.retain(|tab| order.contains(tab) && !matches!(tab, Slot::PendingAgent(_)));
     let agents: Vec<_> = tabs
         .iter()
-        .filter_map(Slot::agent_id)
+        .filter_map(|tab| archive_id(s, tab))
         .map(str::to_owned)
         .collect();
     if !agents.is_empty() && !send(s, BridgeCommand::ArchiveAgents(agents)) {
-        tabs.retain(|tab| matches!(tab, Slot::Other(_)));
+        tabs.retain(|tab| archive_id(s, tab).is_none());
     }
     let active = match &s.active_tab {
         ActiveTab::Other(tab) => Slot::Other(tab.clone()),
@@ -294,6 +300,10 @@ fn commit_close(s: &mut State, mut tabs: Vec<Slot>) {
         if let Slot::Agent(id) = slot
             && tabs.contains(slot)
         {
+            if archive_id(s, slot).is_none() {
+                s.closed_child_tabs.insert(id.clone());
+                continue;
+            }
             let pane_id = s.workspace_tabs[&ws].focused_pane_id;
             s.pending_archives
                 .insert(id.clone(), (ws.clone(), pane_id, index));
@@ -868,6 +878,55 @@ mod tests {
             },
         );
         assert!(close_warning(&s, &tabs, false).is_none());
+    }
+
+    #[test]
+    fn close_pane_archives_only_unparented_agents() {
+        use crate::state::PaneDirection::{Left, Right};
+        let mut s = State::default();
+        s.workspaces[0].agents[1].parent_agent_id = Some("agent-claude".into());
+        assert!(s.split_pane(Right));
+        let remaining = s.selected_workspace_tabs().to_vec();
+        assert!(s.focus_adjacent_pane(Left));
+        let (tx, rx) = std::sync::mpsc::channel();
+        s.live_mode = true;
+        s.bridge_commands = Some(tx);
+        assert!(s.close_pane());
+        let (_, tabs, warning) = s.tab_actions.confirm.take().unwrap();
+        assert_eq!(
+            warning.message,
+            "1件のエージェントをアーカイブし、1件のタブを閉じます。"
+        );
+        commit_close(&mut s, tabs);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BridgeCommand::ArchiveAgents(vec!["agent-claude".into()])
+        );
+        assert!(
+            !rx.try_iter()
+                .any(|cmd| matches!(cmd, BridgeCommand::ArchiveAgents(_)))
+        );
+        assert!(!s.pending_archives.contains_key("agent-review"));
+        s.reconcile_workspace_tabs();
+        assert!(agent(&s, "agent-review").is_some());
+        assert_eq!(s.selected_workspace_layout().unwrap().panes().count(), 1);
+        assert_eq!(s.selected_workspace_tabs(), remaining);
+    }
+
+    #[test]
+    fn running_child_tab_closes_without_archive_and_can_reopen() {
+        let mut s = State::default();
+        let child = &mut s.workspaces[0].agents[1];
+        child.parent_agent_id = Some("agent-claude".into());
+        child.turn_open = true;
+        let tab = Slot::Agent(child.id.clone());
+        assert!(close(&mut s, tab.clone()));
+        assert!(s.tab_actions.confirm.is_none());
+        assert!(!s.selected_workspace_tabs().contains(&tab));
+        let ws = s.selected_workspace.clone();
+        select_agent(&mut s, &ws, "agent-review");
+        s.reconcile_workspace_tabs();
+        assert!(s.selected_workspace_tabs().contains(&tab));
     }
 
     #[test]

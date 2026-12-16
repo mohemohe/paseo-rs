@@ -445,7 +445,11 @@ impl State {
         if ws != &self.selected_workspace || !self.can_maximize_pane() {
             return None;
         }
-        self.selected_workspace_layout()?.root.pane_node(*id)
+        let layout = self.selected_workspace_layout()?;
+        if layout.focused_pane_id != *id {
+            return None;
+        }
+        layout.root.pane_node(*id)
     }
 
     pub(crate) fn toggle_pane_maximized(&mut self, id: u64) {
@@ -466,13 +470,16 @@ impl State {
             .filter_map(|p| p.selected.as_ref()?.listed_agent())
     }
 
-    pub(crate) fn pane_changed(&mut self) {
+    pub(super) fn reconcile_maximized_pane(&mut self) {
         if let Some((ws, _)) = &self.layout.maximized_pane
             && ws == &self.selected_workspace
             && self.maximized_pane().is_none()
         {
             self.layout.maximized_pane = None;
         }
+    }
+
+    pub(crate) fn pane_changed(&mut self) {
         self.history_controls.reopening = None;
         self.reconcile_pane_focus();
     }
@@ -709,6 +716,30 @@ mod tests {
         assert!(!s.can_maximize_pane());
         s.toggle_focus_mode();
         assert!(s.maximized_pane().is_none());
+    }
+
+    #[test]
+    fn split_panes_maximize_restores_on_focus_change() {
+        let mut s = two_agents();
+        let id = focused(&s);
+        s.toggle_pane_maximized(id);
+        assert!(!s.focus_adjacent_pane(Right));
+        assert!(s.maximized_pane().is_some());
+        assert!(s.focus_adjacent_pane(Left));
+        assert_ne!(focused(&s), id);
+        assert!(s.layout.maximized_pane.is_none());
+
+        s.toggle_pane_maximized(focused(&s));
+        assert!(s.maximized_pane().is_some());
+        select_agent(&mut s, WS, A);
+        assert_eq!(focused(&s), id);
+        assert!(s.layout.maximized_pane.is_none());
+
+        s.toggle_pane_maximized(id);
+        assert!(s.maximized_pane().is_some());
+        assert!(s.split_pane(Right));
+        assert_ne!(focused(&s), id);
+        assert!(s.layout.maximized_pane.is_none());
     }
 
     #[test]

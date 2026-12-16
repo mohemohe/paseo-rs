@@ -1720,9 +1720,12 @@ fn split_panes_maximize_and_restore_preserve_geometry() {
     assert!(s.resize_split(id, &[0.65, 0.35]));
     let root = s.selected_workspace_layout().unwrap().root.clone();
     let mut rt = tab_menu_runtime(s, "pane-0-tab-agent-review");
+    let bounds = rt.presented(&format!("split-group-{id}")).unwrap().0;
     rt.click("pane-0-tab-menu-maximize-pane");
     rt.frame(0.4);
-    assert!(rt.find("pane-0").is_some());
+    assert_eq!(rt.presented("pane-0").unwrap().0, bounds);
+    let timeline = rt.presented("pane-0-timeline-scroll").unwrap().0;
+    assert!(timeline[2] > 0. && timeline[3] > bounds[3] / 2.);
     assert!(rt.find("pane-1").is_none());
     let mut rt = tab_menu_runtime(rt.state, "pane-0-tab-agent-review");
     rt.click("pane-0-tab-menu-maximize-pane");

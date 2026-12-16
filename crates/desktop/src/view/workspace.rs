@@ -73,11 +73,13 @@ pub(super) fn main_pane(
         workspace,
     };
     let content = if let Some(layout) = split {
-        view.node(
-            state.maximized_pane().unwrap_or(&layout.root),
-            layout.focused_pane_id,
-            layer,
-        )
+        if let Some(leaf) = state.maximized_pane() {
+            view.node(leaf, layout.focused_pane_id, layer)
+                .w_full()
+                .grow(1.)
+        } else {
+            view.node(&layout.root, layout.focused_pane_id, layer)
+        }
     } else {
         // Preserve the original hierarchy, including the full-width rail above the explorer.
         if show_tabs {
