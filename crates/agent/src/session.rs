@@ -453,6 +453,7 @@ impl ClaudeAgentSession {
         command
             .args(&spec.args)
             .current_dir(&spec.cwd)
+            .envs(crate::login_shell::child_env())
             .envs(&spec.env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -541,7 +542,9 @@ impl ClaudeAgentSession {
 
         Ok(Self {
             uses_daemon_login: stock_claude_launch(&spec.program.to_string_lossy(), &spec.args)
-                && uses_daemon_login(&spec.env, |key| std::env::var(key).ok()),
+                && uses_daemon_login(&spec.env, |key| {
+                    crate::login_shell::var(key).and_then(|v| v.into_string().ok())
+                }),
             launch: Box::new(Relaunch {
                 spec,
                 initialize_timeout,

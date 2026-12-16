@@ -174,7 +174,7 @@ impl AvailabilityCache {
             Ok(provider) if provider.enabled == Some(false) => Ok(false),
             Ok(provider) => resolve_claude_launch(inner, provider, None).and_then(|launch| {
                 ClaudeCliLocator::with_executable(launch.executable)
-                    .locate()
+                    .locate_with_env(&launch.env)
                     .map(|_| true)
                     .map_err(|error| error.to_string())
             }),
@@ -291,7 +291,7 @@ async fn resolved_models(
         .as_ref()
         .and_then(|env| env.get("CLAUDE_CONFIG_DIR"))
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from))
+        .or_else(|| paseo_agent::login_shell::var("CLAUDE_CONFIG_DIR").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from(expand_tilde("~/.claude")));
     let settings = tokio::task::spawn_blocking(move || {
         std::fs::read(dir.join("settings.json"))
@@ -333,7 +333,10 @@ fn available_launch(
     }
     let launch = resolve_claude_launch(inner, provider, None)?;
     let locator = ClaudeCliLocator::with_executable(launch.executable.clone());
-    Ok(locator.locate().ok().map(|path| (launch, path)))
+    Ok(locator
+        .locate_with_env(&launch.env)
+        .ok()
+        .map(|path| (launch, path)))
 }
 
 pub(super) struct CatalogTarget {

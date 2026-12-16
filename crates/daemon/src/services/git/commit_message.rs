@@ -41,8 +41,9 @@ fn run_cli(request: CommitMessageRequest, provider: ProviderOverride) -> Result<
     if command.is_empty() || command.iter().any(|arg| arg.trim().is_empty()) {
         return Err(Error("Invalid Claude command".into()));
     }
+    let env = provider.env.unwrap_or_default();
     let executable = ClaudeCliLocator::with_executable(expand_tilde(&command[0]))
-        .locate()
+        .locate_with_env(&env)
         .map_err(|e| Error(e.to_string()))?;
     let mut args: Vec<_> = command[1..].iter().map(String::as_str).collect();
     args.extend([
@@ -55,13 +56,13 @@ fn run_cli(request: CommitMessageRequest, provider: ProviderOverride) -> Result<
         "--output-format",
         "json",
     ]);
-    let env = provider.env.unwrap_or_default();
-    let env: Vec<_> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let mut child_env: Vec<(&str, &str)> = paseo_agent::login_shell::child_env().collect();
+    child_env.extend(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     let output = run_bounded(
         &executable,
         &args,
         &request.cwd,
-        &env,
+        &child_env,
         Some(request.prompt.as_bytes()),
         Duration::from_secs(60),
     )

@@ -25,6 +25,7 @@ mod discovery;
 mod error;
 mod launch;
 mod locator;
+pub mod login_shell;
 mod metrics;
 mod models;
 mod persisted_sessions;

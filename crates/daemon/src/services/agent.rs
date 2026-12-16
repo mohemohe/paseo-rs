@@ -534,7 +534,7 @@ impl AgentService {
                 Ok(launch) => {
                     if tokio::task::spawn_blocking(move || {
                         ClaudeCliLocator::with_executable(launch.executable)
-                            .locate()
+                            .locate_with_env(&launch.env)
                             .is_ok()
                     })
                     .await
@@ -4913,7 +4913,26 @@ fn read_claude_provider(
 fn claude_root(env: &BTreeMap<String, String>) -> Result<PathBuf, String> {
     match env.get("CLAUDE_CONFIG_DIR") {
         Some(path) => Ok(PathBuf::from(path)),
-        None => paseo_agent::claude_config_dir().map_err(io_error_message),
+        None => paseo_agent::login_shell::var("CLAUDE_CONFIG_DIR")
+            .map(PathBuf::from)
+            .map_or_else(paseo_agent::claude_config_dir, Ok)
+            .map_err(io_error_message),
+    }
+}
+
+// Desktop shares the daemon's provider environment without a direct agent dependency.
+impl crate::DaemonIntegrations {
+    pub fn print_shell_env(marker: &str) {
+        paseo_agent::login_shell::print_env_dump(marker);
+    }
+
+    pub async fn load_shell_env(
+        dump_command: Vec<String>,
+    ) -> Result<(), paseo_agent::login_shell::LoginShellError> {
+        use paseo_agent::login_shell::{ResolveOptions, install_overlay, resolve};
+        let env = resolve(ResolveOptions::inherited(dump_command)).await?;
+        install_overlay(env);
+        Ok(())
     }
 }
 
