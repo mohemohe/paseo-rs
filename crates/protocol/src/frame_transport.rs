@@ -246,300 +246,72 @@ impl FrameDecoder {
     }
 }
 
-// RFC 1951 section 3.2.5. Both directions use the same base/extra-bit tables.
-const LENGTH: [usize; 29] = [
-    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
-    163, 195, 227, 258,
-];
-const DIST: [usize; 30] = [
-    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
-    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
-];
-fn length_bits(i: usize) -> usize {
-    if i == 28 {
-        0
-    } else {
-        (i / 4).saturating_sub(1)
-    }
-}
-fn distance_bits(i: usize) -> usize {
-    (i / 2).saturating_sub(1)
-}
-
-struct Bits<'a> {
-    bytes: &'a [u8],
-    bit: usize,
-}
-
-impl Bits<'_> {
-    fn read(&mut self, n: usize) -> TransportResult<usize> {
-        let mut value = 0;
-        for shift in 0..n {
-            let byte = *self.bytes.get(self.bit / 8).ok_or(Truncated)?;
-            value |= usize::from((byte >> (self.bit % 8)) & 1) << shift;
-            self.bit += 1;
-        }
-        Ok(value)
-    }
-}
-
-// Canonical codes of each width are consecutive, in symbol order.
-struct Huffman {
-    counts: [usize; 16],
-    symbols: Vec<usize>,
-}
-
-impl Huffman {
-    fn new(widths: &[usize], code_lengths: bool) -> TransportResult<Self> {
-        let mut counts = [0; 16];
-        for &w in widths {
-            if w != 0 {
-                counts[w] += 1;
-            }
-        }
-        let mut free = 1usize;
-        let mut symbols = Vec::with_capacity(widths.len());
-        for (w, &count) in counts.iter().enumerate().skip(1) {
-            free = (free * 2).checked_sub(count).ok_or(InvalidDeflate)?;
-            if count > 0 {
-                symbols.extend(
-                    widths
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, &v)| (w == v).then_some(i)),
-                )
-            }
-        }
-        // Only literal/distance alphabets allow a lone one-bit code.
-        // An empty distance alphabet is valid until a match needs it.
-        if free != 0 && (code_lengths || symbols.len() != counts[1]) {
-            return Err(InvalidDeflate);
-        }
-        Ok(Self { counts, symbols })
-    }
-    fn symbol(&self, bits: &mut Bits<'_>) -> TransportResult<usize> {
-        let (mut offset, mut code) = (0, 0);
-        for &count in &self.counts[1..] {
-            code = code * 2 + bits.read(1)?;
-            if code < count {
-                return Ok(self.symbols[offset + code]);
-            }
-            code -= count;
-            offset += count;
-        }
-        Err(InvalidDeflate)
-    }
-}
-fn fixed() -> TransportResult<(Huffman, Huffman)> {
-    let mut widths = [8; 288];
-    widths[144..256].fill(9);
-    widths[256..280].fill(7);
-    Ok((
-        Huffman::new(&widths, false)?,
-        Huffman::new(&[5; 32], false)?,
-    ))
-}
-fn dynamic(bits: &mut Bits<'_>) -> TransportResult<(Huffman, Huffman)> {
-    let literals = bits.read(5)? + 257;
-    let distances = bits.read(5)? + 1;
-    if literals > 286 || distances > 30 {
-        return Err(InvalidDeflate);
-    }
-    let order = [
-        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
-    ];
-    let mut codes = [0; 19];
-    for &i in &order[..bits.read(4)? + 4] {
-        codes[i] = bits.read(3)?
-    }
-    let tree = Huffman::new(&codes, true)?;
-    let total = literals + distances;
-    let mut widths = Vec::with_capacity(total);
-    while widths.len() < total {
-        let (value, n) = match tree.symbol(bits)? {
-            16 => (*widths.last().ok_or(InvalidDeflate)?, bits.read(2)? + 3),
-            17 => (0, bits.read(3)? + 3),
-            18 => (0, bits.read(7)? + 11),
-            w => (w, 1),
-        };
-        if widths.len() + n > total {
-            return Err(InvalidDeflate);
-        }
-        widths.resize(widths.len() + n, value);
-    }
-    if widths[256] == 0 {
-        return Err(InvalidDeflate);
-    }
-    Ok((
-        Huffman::new(&widths[..literals], false)?,
-        Huffman::new(&widths[literals..], false)?,
-    ))
-}
-
 /// Decode one complete stream, bounding output before every append.
 pub fn inflate_raw(input: &[u8], max_output: usize) -> TransportResult<Vec<u8>> {
-    let mut bits = Bits {
-        bytes: input,
-        bit: 0,
-    };
-    let mut out = Vec::new();
-    loop {
-        let last = bits.read(1)? != 0;
-        let (lit, dist) = match bits.read(2)? {
-            0 => {
-                bits.bit = bits.bit.next_multiple_of(8);
-                let n = bits.read(16)?;
-                if bits.read(16)? != n ^ 0xffff {
-                    return Err(InvalidDeflate);
-                }
-                if n > max_output - out.len() {
-                    return Err(TooLarge);
-                }
-                let start = bits.bit / 8;
-                out.extend_from_slice(input.get(start..start + n).ok_or(Truncated)?);
-                bits.bit += n * 8;
-                if last {
-                    break;
-                }
-                continue;
+    use flate2::{Decompress, FlushDecompress, Status};
+
+    let mut decoder = Decompress::new(false);
+    // miniz_oxide's streaming dictionary is zero-filled. A one-shot decode
+    // checks backwards distances against actual output for the first 32 KiB.
+    // Beyond that window every legal distance has enough history.
+    let mut output = Vec::with_capacity(max_output.min(32 * 1024));
+    let mut status = decoder
+        .decompress_vec(input, &mut output, FlushDecompress::Finish)
+        .map_err(|_| InvalidDeflate)?;
+    if status != Status::StreamEnd {
+        // Finish cannot resume. Replay to distinguish incomplete input from
+        // a full buffer and continue growing as needed.
+        output.clear();
+        decoder.reset(false);
+    }
+    while status != Status::StreamEnd {
+        let consumed = decoder.total_in() as usize;
+        let produced = output.len();
+        let remaining = &input[consumed..];
+        status = if produced == max_output {
+            // The final block may still need to end. Probe without growing the output.
+            let status = decoder.decompress(remaining, &mut [0], FlushDecompress::None);
+            if decoder.total_out() > max_output as u64 {
+                return Err(TooLarge);
             }
-            1 => fixed()?,
-            2 => dynamic(&mut bits)?,
-            _ => return Err(InvalidDeflate),
-        };
-        loop {
-            match lit.symbol(&mut bits)? {
-                v @ 0..=255 => {
-                    if out.len() == max_output {
-                        return Err(TooLarge);
-                    }
-                    out.push(v as u8);
-                }
-                256 => break,
-                v @ 257..=285 => {
-                    let i = v - 257;
-                    let n = LENGTH[i] + bits.read(length_bits(i))?;
-                    let d = dist.symbol(&mut bits)?;
-                    let back = DIST.get(d).ok_or(InvalidDeflate)? + bits.read(distance_bits(d))?;
-                    if back > out.len() {
-                        return Err(InvalidDeflate);
-                    }
-                    if n > max_output - out.len() {
-                        return Err(TooLarge);
-                    }
-                    // Matches may overlap their own output.
-                    for _ in 0..n {
-                        out.push(out[out.len() - back]);
-                    }
-                }
-                _ => return Err(InvalidDeflate),
+            status
+        } else {
+            if produced == output.capacity() {
+                output.reserve_exact(produced.max(8192).min(max_output - produced));
             }
+            decoder.decompress_vec(remaining, &mut output, FlushDecompress::None)
         }
-        if last {
-            break;
+        .map_err(|_| InvalidDeflate)?;
+
+        if status != Status::StreamEnd
+            && decoder.total_in() == consumed as u64
+            && output.len() == produced
+        {
+            return Err(Truncated);
         }
     }
-    if bits.bit.div_ceil(8) != input.len() {
+    if decoder.total_in() < input.len() as u64 {
         return Err(TrailingData);
     }
-    Ok(out)
+    Ok(output)
 }
 
-#[derive(Default)]
-struct Writer {
-    bytes: Vec<u8>,
-    pending: usize,
-    used: usize,
-}
-
-impl Writer {
-    fn put(&mut self, value: usize, width: usize) {
-        self.pending |= value << self.used;
-        self.used += width;
-        while self.used >= 8 {
-            self.bytes.push(self.pending as u8);
-            self.pending >>= 8;
-            self.used -= 8;
-        }
-    }
-    // Huffman codes alone are transmitted most significant bit first.
-    fn code(&mut self, value: usize, width: usize) {
-        self.put(
-            value.reverse_bits() >> (usize::BITS as usize - width),
-            width,
-        )
-    }
-    fn fixed(&mut self, symbol: usize) {
-        match symbol {
-            0..=143 => self.code(48 + symbol, 8),
-            144..=255 => self.code(400 + symbol - 144, 9),
-            256..=279 => self.code(symbol - 256, 7),
-            _ => self.code(192 + symbol - 280, 8),
-        }
-    }
-    fn emit_match(&mut self, n: usize, back: usize) {
-        let i = LENGTH.partition_point(|&base| base <= n) - 1;
-        self.fixed(257 + i);
-        self.put(n - LENGTH[i], length_bits(i));
-        let d = DIST.partition_point(|&base| base <= back) - 1;
-        self.code(d, 5);
-        self.put(back - DIST[d], distance_bits(d));
-    }
-}
-
-/// Emit one final fixed-Huffman block with a 32 KiB LZ77 window.
+/// Encode one raw DEFLATE stream at the same compression level as Node.
 pub fn deflate_raw(input: &[u8]) -> Vec<u8> {
-    const WINDOW: usize = 32768;
-    let mut writer = Writer::default();
-    writer.put(3, 3); // final, fixed Huffman
-    let mut heads = vec![usize::MAX; WINDOW];
-    let mut prev = vec![usize::MAX; WINDOW];
-    let mut pos = 0;
-    while pos < input.len() {
-        let mut best = 2;
-        let mut distance = 0;
-        let limit = (input.len() - pos).min(258);
-        if limit >= 3 {
-            let hash = ((input[pos] as usize * 251 + input[pos + 1] as usize) * 251
-                + input[pos + 2] as usize)
-                % WINDOW;
-            let previous = heads[hash];
-            let mut candidate = previous;
-            heads[hash] = pos;
-            // Bound chain traversal even for collision-heavy inputs.
-            for _ in 0..64 {
-                if candidate == usize::MAX || pos - candidate > WINDOW {
-                    break;
-                }
-                let mut n = 0;
-                while n < limit && input[pos + n] == input[candidate + n] {
-                    n += 1;
-                }
-                if n > best {
-                    best = n;
-                    distance = pos - candidate;
-                    if best == limit {
-                        break;
-                    }
-                }
-                candidate = prev[candidate % WINDOW];
-            }
-            // Update after searching so a distance of exactly WINDOW stays usable.
-            prev[pos % WINDOW] = previous;
-        }
-        if distance == 0 {
-            writer.fixed(input[pos] as usize);
-            pos += 1;
-        } else {
-            writer.emit_match(best, distance);
-            pos += best;
+    use flate2::{Compress, Compression, FlushCompress, Status};
+
+    let mut encoder = Compress::new(Compression::new(4), false);
+    let mut output = Vec::new();
+    loop {
+        output.reserve(8192);
+        let remaining = &input[encoder.total_in() as usize..];
+        let status = encoder
+            .compress_vec(remaining, &mut output, FlushCompress::Finish)
+            .expect("raw DEFLATE compression failed");
+        if status == Status::StreamEnd {
+            return output;
         }
     }
-    writer.fixed(256);
-    if writer.used != 0 {
-        writer.bytes.push(writer.pending as u8);
-    }
-    writer.bytes
 }
 
 #[cfg(test)]
@@ -553,6 +325,40 @@ mod tests {
                 (x >> 24) as u8
             })
             .collect()
+    }
+
+    #[test]
+    fn node_vectors() {
+        // Node zlib.deflateRawSync at level 4, except the stored block at level 0.
+        assert_eq!(inflate_raw(&[3, 0], 0).unwrap(), b"");
+        let text = [
+            243, 72, 205, 201, 201, 215, 81, 8, 72, 44, 78, 205, 87, 4, 0,
+        ];
+        assert_eq!(inflate_raw(&text, 13).unwrap(), b"Hello, Paseo!");
+        let json = [
+            237, 193, 65, 13, 0, 32, 16, 3, 48, 47, 147, 129, 155, 37, 72, 224, 71, 240, 126, 62,
+            72, 219, 155, 221, 211, 172, 20, 0, 0, 0, 248, 83, 222, 0,
+        ];
+        let expected = format!(r#"{{"data":"{}"}}"#, "a".repeat(4085));
+        assert_eq!(inflate_raw(&json, 4096).unwrap(), expected.as_bytes());
+        let stored = [1, 6, 0, 249, 255, 115, 116, 111, 114, 101, 100];
+        assert_eq!(inflate_raw(&stored, 6).unwrap(), b"stored");
+    }
+
+    #[test]
+    fn compression_bomb() {
+        let data = vec![0; 65536];
+        let compressed = deflate_raw(&data);
+        assert!(compressed.len() < 256);
+        assert_eq!(inflate_raw(&compressed, 32), Err(TooLarge));
+        assert_eq!(inflate_raw(&compressed, data.len()).unwrap(), data);
+    }
+
+    #[test]
+    fn stream_errors() {
+        assert_eq!(inflate_raw(&[3], 0), Err(Truncated));
+        assert_eq!(inflate_raw(&[7], 100), Err(InvalidDeflate));
+        assert_eq!(inflate_raw(&[3, 2, 0], 100), Err(InvalidDeflate));
     }
 
     #[test]
@@ -674,7 +480,7 @@ mod tests {
         headers(
             check(config(true, true), LogicalMessage::Binary(data)),
             1,
-            &[5, 4, 6],
+            &[5, 4, 4, 6],
         );
     }
 
