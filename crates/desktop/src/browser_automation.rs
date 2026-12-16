@@ -39,7 +39,22 @@ pub(crate) struct TabInfo {
     pub is_loading: bool,
 }
 
-pub(crate) trait AutomationHost {
+// A load notification arrives after the mutable host borrow has ended.
+// Keep only a handle to the tab registry, never the whole State.
+type EvaluateWait = Box<dyn Fn(&str) -> Result<(), String>>;
+
+pub(crate) trait WaitEvaluator {
+    fn wait_evaluator(&self, browser_id: String) -> EvaluateWait;
+}
+
+impl WaitEvaluator for crate::state::State {
+    fn wait_evaluator(&self, browser_id: String) -> EvaluateWait {
+        let tabs = self.browser_tabs.clone();
+        Box::new(move |script| tabs.borrow().evaluate(&browser_id, script))
+    }
+}
+
+pub(crate) trait AutomationHost: WaitEvaluator {
     fn tabs(&self) -> Vec<TabInfo>;
     fn evaluate(&mut self, browser_id: &str, script: &str) -> Result<(), String>;
     fn load_url(&mut self, browser_id: &str, url: &str) -> Result<(), String>;
@@ -52,11 +67,20 @@ pub(crate) trait AutomationHost {
     fn close_tab(&mut self, browser_id: &str) -> bool;
 }
 
+const WAIT_REPLY_GRACE_MS: u64 = 500;
+
+struct PendingWait {
+    args: Value,
+    epoch_deadline: u128,
+    evaluate: EvaluateWait,
+}
+
 struct Pending {
     browser_id: String,
     workspace_id: Option<String>,
     command: Command,
     deadline: u64,
+    wait: Option<PendingWait>,
 }
 
 impl Pending {
@@ -114,6 +138,7 @@ impl AutomationRunner {
         now_ms: u64,
         host: &mut dyn AutomationHost,
     ) -> Result<Option<Value>, Error> {
+        let started = std::time::SystemTime::now();
         let command = request.command.command;
         let args = &mut request.command.args;
         if !SUPPORTED_COMMANDS.contains(&command) {
@@ -153,6 +178,17 @@ impl AutomationRunner {
             .into_iter()
             .find(|tab| tab.browser_id == id)
             .ok_or_else(missing)?;
+        let duration = if command == Wait {
+            args["timeoutMs"].as_u64().unwrap_or(5000)
+        } else {
+            14_000
+        };
+        let epoch_deadline = started
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            + u128::from(duration);
+        let call_id = &request.request_id;
         match command {
             CloseTab => {
                 if !host.close_tab(id) {
@@ -162,13 +198,18 @@ impl AutomationRunner {
             }
             Navigate => host.load_url(id, args["url"].as_str().unwrap_or_default()),
             Reload => host.reload(id),
-            _ => host.evaluate(id, &scripts::build(&request.request_id, command, args)),
+            _ => host.evaluate(id, &scripts::build(call_id, command, args, epoch_deadline)),
         }
         .map_err(unknown)?;
-        let duration = if command == Wait {
-            args["timeoutMs"].as_u64().unwrap_or(5000) + 500
+        if command == Evaluate {
+            host.evaluate(id, &scripts::watchdog(call_id, epoch_deadline))
+                .map_err(unknown)?;
+        }
+        // Allow the page timeout reply to reach the host after polling stops.
+        let grace = if command == Wait {
+            WAIT_REPLY_GRACE_MS
         } else {
-            14_000
+            0
         };
         self.pending.insert(
             request.request_id.clone(),
@@ -176,7 +217,12 @@ impl AutomationRunner {
                 browser_id: tab.browser_id,
                 workspace_id: tab.workspace_id,
                 command,
-                deadline: now_ms.saturating_add(duration),
+                deadline: now_ms.saturating_add(duration + grace),
+                wait: (command == Wait).then(|| PendingWait {
+                    args: args.clone(),
+                    epoch_deadline,
+                    evaluate: host.wait_evaluator(id.to_owned()),
+                }),
             },
         );
         Ok(None)
@@ -197,9 +243,6 @@ impl AutomationRunner {
             return None;
         }
         if wire["ok"].as_bool()? {
-            if pending.navigation() {
-                return None;
-            }
             let result = wire["result"].as_object_mut()?;
             result.insert("command".into(), json!(pending.command));
             result.insert("browserId".into(), json!(browser_id));
@@ -227,8 +270,23 @@ impl AutomationRunner {
         url: &str,
         now_ms: u64,
     ) -> Vec<Response> {
-        self.finish(|p| {
-            if p.browser_id != browser_id || !p.navigation() {
+        self.finish(|id, p| {
+            if p.browser_id != browser_id {
+                return None;
+            }
+            if let Some(wait) = &p.wait {
+                let remaining = p
+                    .deadline
+                    .saturating_sub(now_ms.saturating_add(WAIT_REPLY_GRACE_MS));
+                if remaining == 0 {
+                    return Some(Err(timeout()));
+                }
+                let mut args = wait.args.clone();
+                args["timeoutMs"] = json!(remaining);
+                let script = scripts::build(id, Wait, &args, wait.epoch_deadline);
+                return (wait.evaluate)(&script).err().map(|e| Err(unknown(e)));
+            }
+            if !p.navigation() {
                 return None;
             }
             if now_ms >= p.deadline {
@@ -243,23 +301,23 @@ impl AutomationRunner {
     }
 
     pub(crate) fn on_tab_closed(&mut self, browser_id: &str) -> Vec<Response> {
-        self.finish(|p| {
+        self.finish(|_, p| {
             (p.browser_id == browser_id)
                 .then(|| Err(error(Code::BrowserTabClosed, "Browser tab was closed.")))
         })
     }
 
     pub(crate) fn tick(&mut self, now_ms: u64) -> Vec<Response> {
-        self.finish(|p| (now_ms >= p.deadline).then(|| Err(timeout())))
+        self.finish(|_, p| (now_ms >= p.deadline).then(|| Err(timeout())))
     }
 
     fn finish(
         &mut self,
-        complete: impl Fn(&Pending) -> Option<Result<Value, Error>>,
+        complete: impl Fn(&str, &Pending) -> Option<Result<Value, Error>>,
     ) -> Vec<Response> {
         let mut replies = Vec::new();
         self.pending.retain(|id, p| {
-            if let Some(outcome) = complete(p) {
+            if let Some(outcome) = complete(id, p) {
                 replies.push(response(id.clone(), outcome));
                 false
             } else {

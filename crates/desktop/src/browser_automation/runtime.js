@@ -1,5 +1,23 @@
 (() => {
   if (window.__PASEO_BROWSER_AUTOMATION__) return;
+  if (window === window.top) {
+    let lastHref = location.href;
+    function reportLocation() {
+      if (location.href === lastHref) return;
+      lastHref = location.href;
+      window.ipc.postMessage(JSON.stringify({ paseoLocation: 1, href: location.href }));
+    }
+    for (const method of ["pushState", "replaceState"]) {
+      const original = history[method];
+      history[method] = function (...args) {
+        const result = original.apply(this, args);
+        reportLocation();
+        return result;
+      };
+    }
+    window.addEventListener("popstate", reportLocation);
+    window.addEventListener("hashchange", reportLocation);
+  }
   const entries = [];
   const captures = new Map();
   function record(level, message) {
@@ -34,6 +52,9 @@
   }
 
   const runtime = {
+    started: Object.create(null),
+    // A synchronous result may arrive before WebKit runs the watchdog.
+    awaitingWatchdog: new Set(),
     refs: new Map(),
     entries,
     resolve(ref) {
@@ -47,14 +68,17 @@
     },
     begin(callId, duration) {
       // An unresolved user promise must not suppress dialogs forever.
+      clearTimeout(captures.get(callId)?.timer);
       const timer = setTimeout(() => runtime.end(callId), duration);
       captures.set(callId, { dialogs: [], timer });
     },
     end(callId) {
+      delete runtime.started[callId];
       clearTimeout(captures.get(callId)?.timer);
       captures.delete(callId);
     },
     reply(callId, payload) {
+      delete runtime.started[callId];
       const dialogs = captures.get(callId)?.dialogs ?? [];
       window.ipc.postMessage(JSON.stringify({ paseoAutomation: 1, callId, ...payload, dialogs }));
     }

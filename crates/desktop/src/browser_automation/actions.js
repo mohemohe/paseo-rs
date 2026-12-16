@@ -59,7 +59,7 @@
       const x = Math.max(0, Math.min(second.left + second.width / 2, window.innerWidth - 1));
       const y = Math.max(0, Math.min(second.top + second.height / 2, window.innerHeight - 1));
       const hit = document.elementFromPoint(x, y);
-      if (hit && element.contains(hit)) return { element, x, y };
+      if (hit && element.contains(hit)) return { element, hit, x, y };
       await sleep(25);
     }
     fail("browser_timeout", `Timed out waiting for browser element ${id} to become actionable.`);
@@ -78,7 +78,7 @@
   function mouse(target, type, buttons = 0, detail = 0) {
     const pointer = type.startsWith("pointer");
     const EventClass = pointer && window.PointerEvent ? PointerEvent : MouseEvent;
-    return target.element.dispatchEvent(new EventClass(type, {
+    return (target.hit ?? target.element).dispatchEvent(new EventClass(type, {
       ...eventOptions, ...modifiers(args.modifiers ?? []),
       bubbles: !type.endsWith("enter"), clientX: target.x, clientY: target.y,
       pointerType: "mouse", pointerId: 1, isPrimary: true, button, buttons, detail,
@@ -112,11 +112,11 @@
         event = new MouseEvent(type, options);
         Object.defineProperty(event, "dataTransfer", { value: dataTransfer });
       }
-      at.element.dispatchEvent(event);
+      (at.hit ?? at.element).dispatchEvent(event);
     }
     move(source);
     down(source, 1);
-    move({ element: source.element, x: (source.x + target.x) / 2, y: (source.y + target.y) / 2 }, pressed);
+    move({ ...source, x: (source.x + target.x) / 2, y: (source.y + target.y) / 2 }, pressed);
     drag(source, "dragstart");
     move(target, pressed);
     drag(target, "dragenter");
@@ -147,16 +147,18 @@
 
   if (command === "scroll") {
     const { deltaX, deltaY } = args;
-    const { x, y, element } = target ?? { x: window.innerWidth / 2, y: window.innerHeight / 2, element: window };
-    let scroller = target?.element;
+    const x = target?.x ?? window.innerWidth / 2;
+    const y = target?.y ?? window.innerHeight / 2;
+    const element = target?.element ?? document.elementFromPoint(x, y) ?? document.scrollingElement;
+    let scroller = element;
     while (scroller) {
       const style = getComputedStyle(scroller);
       if ((deltaY && /^(auto|scroll|overlay)$/.test(style.overflowY) && scroller.scrollHeight > scroller.clientHeight) ||
           (deltaX && /^(auto|scroll|overlay)$/.test(style.overflowX) && scroller.scrollWidth > scroller.clientWidth)) break;
       scroller = scroller.parentElement;
     }
-    if (element.dispatchEvent(new WheelEvent("wheel", { ...eventOptions, deltaX, deltaY, clientX: x, clientY: y }))) {
-      (scroller ?? window).scrollBy(deltaX, deltaY);
+    if ((element ?? window).dispatchEvent(new WheelEvent("wheel", { ...eventOptions, deltaX, deltaY, clientX: x, clientY: y }))) {
+      (scroller ?? document.scrollingElement ?? window).scrollBy(deltaX, deltaY);
     }
     return { ...result, x, y, deltaX, deltaY };
   }
@@ -211,6 +213,24 @@
     return result;
   }
 
+  function implicitSubmit(form) {
+    // form.elements omits image buttons. Search the whole tree for external submitters too.
+    const buttons = form.getRootNode().querySelectorAll(
+      "button:not([type]),button[type=submit],input[type=submit],input[type=image]"
+    );
+    const candidates = Array.from(buttons).filter(el => el.form === form);
+    const submitter = candidates.find(el => !el.matches(":disabled"));
+    if (submitter) {
+      submitter.click();
+      return;
+    }
+    if (candidates.length) return;
+    const fields = Array.from(form.elements).filter(el => el.matches("input") &&
+      ["text", "search", "tel", "url", "email", "password", "date", "month", "week",
+        "time", "datetime-local", "number"].includes(el.type));
+    if (fields.length === 1) form.requestSubmit();
+  }
+
   const parts = args.key.split("+");
   const rawKey = parts.pop() || "+";
   const flags = modifiers(parts);
@@ -218,6 +238,7 @@
   const code = /^[a-z]$/i.test(key) ? "Key" + key.toUpperCase() :
     /^[0-9]$/.test(key) ? "Digit" + key : key === " " ? "Space" : key;
   const send = type => active.dispatchEvent(new KeyboardEvent(type, { ...eventOptions, ...flags, key, code }));
+  let activateSpace = false;
   if (send("keydown") && send("keypress")) {
     if (flags.ctrlKey || flags.metaKey) {
       if (key.toLowerCase() === "a") {
@@ -233,13 +254,17 @@
     } else if (key === "Enter") {
       if (active.matches("button,a[href],input[type=button],input[type=submit]")) active.click();
       else if (active.matches("textarea") || active.isContentEditable) edit("\n");
-      else active.form?.requestSubmit();
+      else if (active.form) implicitSubmit(active.form);
+    } else if (key === " " && active.matches(
+      "button,input[type=button],input[type=submit],input[type=reset],input[type=image],input[type=checkbox],input[type=radio],summary,[role=button]"
+    )) {
+      activateSpace = true;
     } else if (key === "Backspace" || key === "Delete") {
       edit("", key === "Backspace" ? "delete" : "forwardDelete");
     } else if (key.length === 1 && !flags.altKey) {
       edit(key);
     }
   }
-  send("keyup");
+  if (send("keyup") && activateSpace) active.click();
   return { ...result, key: args.key };
 })

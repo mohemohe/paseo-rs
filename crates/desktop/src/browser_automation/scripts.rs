@@ -4,7 +4,7 @@ pub(super) const INIT: &str = include_str!("runtime.js");
 
 const WAIT: &str = r#"(async () => {
   const matched = args.text ? "text" : "url";
-  const deadline = Date.now() + args.timeoutMs;
+  const deadline = Math.min(epochDeadline, Date.now() + args.timeoutMs);
   do {
     const value = args.text ? document.body?.innerText ?? "" : location.href;
     if (value.includes(args[matched])) return { matched };
@@ -40,24 +40,66 @@ const EVALUATE: &str = r#"(async () => {
     : { resultJson: JSON.stringify(resultJson.slice(0, 79000)), truncated: true };
 })()"#;
 
-pub(super) fn build(id: &str, command: Command, args: &Value) -> String {
+const HISTORY: &str = r#"new Promise((done, reject) => {
+  const events = ["popstate", "hashchange", "pagehide"];
+  const timer = setTimeout(() => finish(), 1500);
+  function finish(event) {
+    clearTimeout(timer);
+    for (const type of events) window.removeEventListener(type, finish);
+    if (!event) {
+      reject(Object.assign(new Error("There is nothing to go " + command + " to."),
+        {code: "browser_denied"}));
+    } else {
+      done(event.type === "pagehide" ? null : {});
+    }
+  }
+  for (const type of events) window.addEventListener(type, finish, {once: true});
+  history[command]();
+})"#;
+
+fn prelude(id: &str, deadline: u128) -> String {
+    format!(
+        r#"if (Date.now() > {deadline}) return;
+      if (!window.__PASEO_BROWSER_AUTOMATION__) {{ {INIT} }}
+      const runtime = window.__PASEO_BROWSER_AUTOMATION__;
+      const callId = {id}, epochDeadline = {deadline};"#,
+        id = json!(id)
+    )
+}
+
+pub(super) fn watchdog(id: &str, deadline: u128) -> String {
+    format!(
+        r#"(() => {{
+      {setup}
+      const ran = runtime.awaitingWatchdog.delete(callId);
+      if (!runtime.started[callId] && !ran) runtime.reply(callId, {{ok:false, error:{{
+        code:"browser_unknown_error", message:"function could not be parsed: check the JavaScript syntax"
+      }}}});
+    }})()"#,
+        setup = prelude(id, deadline)
+    )
+}
+
+pub(super) fn build(id: &str, command: Command, args: &Value, deadline: u128) -> String {
     use Command::*;
     let body = match command {
-        Back | Forward => r#"
-          if (history.length <= 1) fail("browser_denied", "There is nothing to go " + command + " to.");
-          history[command]();
-          return;"#.to_owned(),
+        Back | Forward => format!(
+            "const result = await {HISTORY}; if (result) runtime.reply(callId, {{ok:true, result}});"
+        ),
         _ => {
             let expression = match command {
                 Wait => WAIT,
                 Logs => LOGS,
                 Evaluate => EVALUATE,
                 Snapshot => concat!(include_str!("snapshot.js"), "(args, runtime)"),
-                Click | Hover | Fill | Select | Drag | Scroll | Type | Keypress =>
-                    concat!(include_str!("actions.js"), "(command, args, resolve, fail)"),
+                Click | Hover | Fill | Select | Drag | Scroll | Type | Keypress => {
+                    concat!(include_str!("actions.js"), "(command, args, resolve, fail)")
+                }
                 _ => unreachable!("native command"),
             };
-            format!("const result = await {expression}; runtime.reply(callId, {{ok:true, result}});")
+            format!(
+                "const result = await {expression}; runtime.reply(callId, {{ok:true, result}});"
+            )
         }
     };
     // Like upstream, inject the function as code outside the wrapper's lexical
@@ -65,12 +107,12 @@ pub(super) fn build(id: &str, command: Command, args: &Value) -> String {
     let function = args["function"].as_str().unwrap_or("undefined");
     format!(
         r#"(async (readFunction) => {{
-      if (!window.__PASEO_BROWSER_AUTOMATION__) {{ {INIT} }}
-      const runtime = window.__PASEO_BROWSER_AUTOMATION__;
-      const callId = {id}, command = {command}, args = {args};
+      {setup}
+      {mark_started}
+      const command = {command}, args = {args};
       const resolve = runtime.resolve;
       function fail(code, message) {{ throw Object.assign(new Error(message), {{code}}); }}
-      runtime.begin(callId, command === "wait" ? args.timeoutMs + 500 : 14000);
+      runtime.begin(callId, epochDeadline - Date.now() + 500);
       try {{
         {body}
       }} catch (e) {{
@@ -83,7 +125,12 @@ pub(super) fn build(id: &str, command: Command, args: &Value) -> String {
       }}
     }})(() => ({function}
     ))"#,
-        id = json!(id),
+        setup = prelude(id, deadline),
+        mark_started = if command == Evaluate {
+            "runtime.started[callId] = true; runtime.awaitingWatchdog.add(callId);"
+        } else {
+            ""
+        },
         command = json!(command)
     )
 }

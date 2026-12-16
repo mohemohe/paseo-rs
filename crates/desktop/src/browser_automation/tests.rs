@@ -6,8 +6,20 @@ use std::process::{Command as Process, Stdio};
 #[derive(Default)]
 struct Host {
     script: String,
+    scripts: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
     navigation: String,
     closed: bool,
+}
+
+impl WaitEvaluator for Host {
+    fn wait_evaluator(&self, id: String) -> EvaluateWait {
+        assert_eq!(id, "1");
+        let scripts = self.scripts.clone();
+        Box::new(move |script| {
+            scripts.borrow_mut().push(script.into());
+            Ok(())
+        })
+    }
 }
 
 impl AutomationHost for Host {
@@ -23,7 +35,10 @@ impl AutomationHost for Host {
     }
     fn evaluate(&mut self, id: &str, script: &str) -> Result<(), String> {
         assert_eq!(id, "1");
-        self.script = script.into();
+        self.scripts.borrow_mut().push(script.into());
+        if self.script.is_empty() {
+            self.script = script.into();
+        }
         Ok(())
     }
     fn load_url(&mut self, id: &str, url: &str) -> Result<(), String> {
@@ -147,7 +162,7 @@ fn navigation_waits_for_load() {
         match command {
             Navigate => assert_eq!(host.navigation, "https://example.org"),
             Reload => assert_eq!(host.navigation, "reload"),
-            _ => assert!(host.script.contains("history.length <= 1")),
+            _ => assert!(host.script.contains("history[command]()")),
         }
         assert!(runner.on_page_load_finished("2", "", 99).is_empty());
         let mut expected = json!({"command":command,"browserId":"1"});
@@ -285,11 +300,53 @@ fn page_scripts() {
         if !matches!(command, Snapshot | Back | Forward | Wait | Logs) {
             assert!(host.script.contains("@e1") && host.script.contains("resolve("));
         }
-        source.push_str(&host.script);
-        source.push_str(";\n");
+        for script in host.scripts.borrow().iter() {
+            assert!(
+                script
+                    .lines()
+                    .nth(1)
+                    .is_some_and(|line| line.trim().starts_with("if (Date.now() > "))
+            );
+            source.push_str(script);
+            source.push_str(";\n");
+        }
     }
     source.push('}');
     node(&source);
+}
+
+fn test_deadline() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        + 14_000
+}
+
+#[test]
+fn history_page_events() {
+    let script = scripts::build("history", Forward, &json!({}), test_deadline());
+    node(&format!(
+        r#"
+const assert = require("node:assert/strict");
+const handlers = new Map(), replies = [];
+const window = {{
+  addEventListener(type,fn) {{handlers.set(type,fn)}},
+  removeEventListener(type,fn) {{if(handlers.get(type)===fn) handlers.delete(type)}},
+  ipc: {{postMessage(s) {{replies.push(JSON.parse(s))}}}}
+}};
+let event;
+const history = {{forward() {{ handlers.get(event)({{type:event}}); }} }};
+(async () => {{
+  for(event of ["popstate","hashchange","pagehide"]) {{
+    await {script};
+    assert.equal(handlers.size,1); // Only the runtime error listener remains.
+    if(event !== "pagehide") assert.deepEqual(replies.pop().result,{{}});
+    assert.equal(replies.length,0);
+  }}
+}})();
+"#
+    ));
 }
 
 #[test]
@@ -300,11 +357,12 @@ const assert = require("node:assert/strict");
 let reply, onError;
 const window = {
   ipc: {postMessage(s) {reply = JSON.parse(s)}},
-  addEventListener(type, handler) {onError = handler},
+  addEventListener(type, handler) {if (type === "error") onError = handler},
+  removeEventListener() {},
   confirm() {return true}
 };
 const console = {log() {}};
-const history = {length: 1};
+const history = {back() {}};
 const document = {body:{innerText:"hello"}};
 const performance = {now: Date.now, getEntriesByType() {return []}};
 (async () => {
@@ -361,11 +419,164 @@ const performance = {now: Date.now, getEntriesByType() {return []}};
         ),
     ] {
         source.push_str("reply = null; await ");
-        source.push_str(&scripts::build("call-42", command, &args));
+        source.push_str(&scripts::build("call-42", command, &args, test_deadline()));
         source.push_str("; assert.equal(reply.callId,'call-42');");
         source.push_str(check);
         source.push_str(&init_script());
     }
     source.push_str("})().catch(e => {process.stderr.write(e.stack);process.exitCode=1});");
     node(&source);
+}
+
+#[test]
+fn actions_in_simulated_dom() {
+    node(concat!(
+        "const actions = ",
+        include_str!("actions.js"),
+        ";\n",
+        include_str!("actions.test.js")
+    ));
+}
+
+#[test]
+fn history_first_completion_wins() {
+    let ok = r#"{"paseoAutomation":1,"callId":"call-42","ok":true,"result":{}}"#;
+    for command in [Back, Forward] {
+        for ipc_first in [true, false] {
+            let mut runner = AutomationRunner::default();
+            let mut host = Host::default();
+            runner.start(request(command, json!({})), 0, &mut host);
+            assert!(
+                host.script
+                    .contains(r#"["popstate", "hashchange", "pagehide"]"#)
+            );
+            assert!(host.script.contains("finish(), 1500"));
+            assert!(!host.script.contains("history.length"));
+            let mut replies = Vec::new();
+            if ipc_first {
+                replies.extend(runner.on_ipc("1", ok, 1));
+                assert!(runner.is_idle());
+            }
+            replies.extend(runner.on_page_load_finished("1", "", 2));
+            replies.extend(runner.on_ipc("1", ok, 3));
+            assert_eq!(
+                replies,
+                [response(
+                    "call-42".into(),
+                    Ok(json!({"command":command,"browserId":"1"}))
+                )]
+            );
+        }
+    }
+}
+
+#[test]
+fn wait_restarts_with_original_deadline() {
+    let mut runner = AutomationRunner::default();
+    let mut host = Host::default();
+    runner.start(
+        request(Wait, json!({"url":"final","timeoutMs":1000})),
+        10,
+        &mut host,
+    );
+    assert!(runner.on_page_load_finished("2", "", 100).is_empty());
+    for now in [210, 610] {
+        assert!(runner.on_page_load_finished("1", "", now).is_empty());
+    }
+    {
+        let scripts = host.scripts.borrow();
+        assert_eq!(scripts.len(), 3);
+        for (script, ms) in scripts.iter().zip([1000, 800, 400]) {
+            assert!(script.contains(&format!(r#""timeoutMs":{ms}"#)));
+            assert!(script.contains(r#""url":"final""#) && script.contains("call-42"));
+            assert_eq!(scripts[0].lines().nth(1), script.lines().nth(1));
+        }
+    }
+    let ok = r#"{"paseoAutomation":1,"callId":"call-42","ok":true,"result":{"matched":"url"}}"#;
+    assert_eq!(runner.on_ipc("1", ok, 700).len(), 1);
+    assert!(runner.on_ipc("1", ok, 701).is_empty());
+    assert!(runner.on_page_load_finished("1", "", 800).is_empty());
+    assert_eq!(host.scripts.borrow().len(), 3);
+    runner.start(
+        request(Wait, json!({"text":"ready","timeoutMs":100})),
+        900,
+        &mut host,
+    );
+    assert_eq!(
+        runner.on_page_load_finished("1", "", 1000),
+        [response("call-42".into(), Err(timeout()))]
+    );
+    assert!(runner.tick(2000).is_empty());
+}
+
+#[test]
+fn evaluate_watchdog_is_independent() {
+    let mut runner = AutomationRunner::default();
+    let mut host = Host::default();
+    runner.start(
+        request(Evaluate, json!({"function":"() => ("})),
+        0,
+        &mut host,
+    );
+    let scripts = host.scripts.borrow();
+    assert_eq!(scripts.len(), 2);
+    assert!(scripts[0].contains("runtime.started[callId] = true"));
+    assert!(scripts[1].contains("if (!runtime.started[callId]"));
+    assert_eq!(scripts[0].lines().nth(1), scripts[1].lines().nth(1));
+    let valid = scripts::build(
+        "call-42",
+        Evaluate,
+        &json!({"function":"() => 7"}),
+        test_deadline(),
+    );
+    let expired = scripts::build("expired", Evaluate, &json!({"function":"() => 7"}), 1);
+    node(&format!(
+        r#"
+const assert = require("node:assert/strict");
+const replies = [];
+const window = {{addEventListener() {{}},ipc:{{postMessage(s) {{replies.push(JSON.parse(s))}}}}}};
+(async () => {{
+  {expired};
+  assert.equal(window.__PASEO_BROWSER_AUTOMATION__,undefined);
+  {watch};
+  assert.deepEqual(replies.pop().error,{{code:"browser_unknown_error",message:"function could not be parsed: check the JavaScript syntax"}});
+  await {valid};
+  {watch};
+  assert.equal(replies.length,1);
+  assert.equal(replies[0].result.resultJson,"7");
+  assert.equal(window.__PASEO_BROWSER_AUTOMATION__.started["call-42"], undefined);
+}})();
+"#,
+        watch = scripts[1]
+    ));
+}
+
+#[test]
+fn location_and_automation_prefixes() {
+    let init = init_script();
+    assert!(init.contains("JSON.stringify({ paseoAutomation: 1,"));
+    assert!(init.contains("JSON.stringify({ paseoLocation: 1,"));
+    assert!(init.contains("window === window.top"));
+    node(&format!(
+        r#"
+const assert = require("node:assert/strict");
+const handlers = {{}}, bodies = [], location = {{href:"initial"}};
+const window = {{addEventListener(type,fn) {{ handlers[type]=fn; }},ipc:{{postMessage(s){{bodies.push(s)}}}}}};
+window.top = window;
+const history = {{pushState(url) {{location.href=url}},replaceState(url) {{location.href=url}}}};
+{init}
+history.pushState("one"); history.replaceState("two"); history.replaceState("two");
+location.href="three"; handlers.popstate(); handlers.hashchange();
+location.href="four"; handlers.hashchange();
+assert.deepEqual(bodies,["one","two","three","four"].map(href=>JSON.stringify({{paseoLocation:1,href}})));
+"#
+    ));
+    let mut runner = AutomationRunner::default();
+    runner.start(request(Back, json!({})), 0, &mut Host::default());
+    assert!(
+        runner
+            .on_ipc("1", r#"{"paseoLocation":1,"href":"new"}"#, 1)
+            .is_empty()
+    );
+    assert!(!runner.is_idle());
 }
