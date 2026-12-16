@@ -108,15 +108,28 @@ async fn empty_home_returns_upstream_defaults_without_writing() {
 }
 
 #[tokio::test]
-async fn first_save_applies_edited_path_and_reports_seeded_main() {
+async fn first_save_on_empty_home_applies_usage_without_restart() {
     let home = tempfile::tempdir().unwrap();
     let daemon = start(home.path()).await;
     let mut client = Client::connect(&daemon, None).await;
     assert!(!home.path().join("config.json").exists());
     let usage = "daemon.usage.enabled";
     set_persisted_config_value(home.path(), usage, json!(false)).unwrap();
-    // The first save seeds 6767, while this daemon launched on "0".
-    reload(&mut client, &[usage], &["daemon.listen"], &[]).await;
+    // The seeded main matches the managed default at startup.
+    reload(&mut client, &[usage], &[], &[]).await;
+    reload(&mut client, &[], &[], &[]).await;
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn reload_compares_main_to_startup_config_even_when_launch_listen_matches_edit() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("config.json");
+    fs::write(&path, "{}").unwrap();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    fs::write(&path, r#"{"daemon":{"listen":"0"}}"#).unwrap();
+    reload(&mut client, &[], &["daemon.listen"], &[]).await;
     reload(&mut client, &[], &["daemon.listen"], &[]).await;
     daemon.shutdown().await.unwrap();
 }
@@ -443,7 +456,7 @@ async fn reload_replies_before_closing_its_own_extra_listener() {
     let extra = free_address();
     let listen = format!("127.0.0.1:6767,{extra}");
     fs::write(&path, json!({"daemon":{"listen":listen}}).to_string()).unwrap();
-    reload(&mut client, &["daemon.listen"], &["daemon.listen"], &[]).await;
+    reload(&mut client, &["daemon.listen"], &[], &[]).await;
 
     let (mut socket, _) = connect_async(format!("ws://{extra}/ws")).await.unwrap();
     socket
@@ -661,7 +674,6 @@ async fn plugin_replacement_removes_entries_added_since_startup() {
         &mut client,
         &[],
         &[
-            "daemon.listen",
             "plugins.new-plugin.enabled",
             "plugins.new-plugin.path",
             "plugins.new-plugin.source",

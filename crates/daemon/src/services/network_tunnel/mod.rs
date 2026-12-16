@@ -39,7 +39,6 @@ pub(super) struct ListenerReload<'a> {
 impl ListenerReload<'_> {
     pub(super) async fn apply(
         &self,
-        fallback: Option<&str>,
         endpoint: Option<SocketAddr>,
         persisted: Option<&str>,
         payload: &mut paseo_protocol::DaemonConfigReloadResponsePayload,
@@ -47,17 +46,12 @@ impl ListenerReload<'_> {
         if self.state.stopped {
             return (Vec::new(), false);
         }
-        let main = paseo_core::get_main_listen_address(&self.state.startup);
         let entries = match persisted {
             Some(listen) => split_listen(listen).expect("validated listen"),
-            None => vec![fallback.unwrap_or(&main).to_owned()],
+            None => Vec::new(),
         };
-        if entries[0] != main {
-            payload.restart_required_paths.push("daemon.listen".into());
-            payload.restart_required_paths.sort();
-        }
         let desired = if self.manager.main.is_some() {
-            &entries[1..]
+            entries.get(1..).unwrap_or_default()
         } else {
             &[]
         };

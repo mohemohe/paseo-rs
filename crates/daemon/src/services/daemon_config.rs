@@ -43,7 +43,6 @@ struct Snapshots {
     request_policy_env: RequestPolicyEnv,
     plugins_enabled: bool,
     startup: PersistedConfig,
-    listen_fallback: Option<String>,
     last: Value,
     view: Value,
 }
@@ -134,26 +133,6 @@ impl DaemonConfigStore {
         // Startup already runs on the blocking pool. As with the plugin service,
         // an unreadable config must not prevent fixing it and retrying via RPC.
         let initial = Document::read(&home).unwrap_or_else(|_| Document::missing());
-        // With no configured listen, the launch string itself records the default.
-        // Otherwise capture the fallback for a later deletion of daemon.listen.
-        let listen_fallback = initial
-            .persisted
-            .daemon
-            .as_ref()
-            .and_then(|d| d.listen.as_ref())
-            .map(|_| {
-                paseo_core::config::resolve_listen_address(
-                    None,
-                    |key| {
-                        if key == "PORT" && !launch.options.desktop_managed {
-                            std::env::var(key).ok()
-                        } else {
-                            None
-                        }
-                    },
-                    &Default::default(),
-                )
-            });
         let (sender, policy) = tokio::sync::watch::channel(RequestPolicy::resolve(
             &initial.persisted,
             launch.main_tcp.as_ref().map(|(h, p)| (h.as_str(), *p)),
@@ -169,7 +148,6 @@ impl DaemonConfigStore {
                 plugins_enabled: initial.persisted.plugins_enabled.unwrap_or(false),
                 last: json!(initial.persisted),
                 startup: initial.persisted,
-                listen_fallback,
                 view: initial.view,
             })),
             config_gate,
@@ -386,7 +364,6 @@ impl DaemonConfigStore {
                     {
                         listeners
                             .apply(
-                                state.listen_fallback.as_deref(),
                                 ctx.local_endpoint,
                                 state.last["daemon"]["listen"].as_str(),
                                 payload,
@@ -584,6 +561,13 @@ impl Snapshots {
             .into_iter()
             .find(|owner| belongs(&path, owner));
             restart.insert(owner.unwrap_or(&path).to_owned());
+        }
+        // Compare persisted mains even when the launcher bound an ephemeral port.
+        if !listen_override
+            && paseo_core::get_main_listen_address(&resolve_managed_listen_address(&doc.persisted))
+                != paseo_core::get_main_listen_address(&resolve_managed_listen_address(&self.startup))
+        {
+            restart.insert("daemon.listen".to_owned());
         }
         // A compacted owner is fully live only when all its edits are.
         applied.retain(|path| !restart.contains(path));
