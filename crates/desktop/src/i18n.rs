@@ -958,6 +958,8 @@ static EN: &[(&str, &str)] = &[
     ("ホストを選択", "Select host"),
     ("ホストを選択してください", "Choose a host"),
     ("ホストオフライン", "Host offline"),
+    ("ホスト上のディレクトリパス", "Directory path on this host"),
+    ("ホスト上の絶対パスまたは ~/ で始まるパスを入力してください", "Enter an absolute path or a path starting with ~/ on this host"),
     ("ホスト経由", "Via host"),
     ("ポート", "Port"),
     ("マイホスト", "My Host"),

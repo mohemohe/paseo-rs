@@ -3108,7 +3108,8 @@ fn response_timeout(message: &SessionInboundMessage, default: Duration) -> Optio
         // Upstream waits for queued checkout and teardown until the response or disconnect.
         SessionInboundMessage::ArchiveWorkspace { .. }
         | SessionInboundMessage::ProjectRemove(_) => None,
-        SessionInboundMessage::PluginSourceInstall(_) => Some(PLUGIN_SOURCE_TIMEOUT),
+        SessionInboundMessage::PluginSourceInstall(_)
+        | SessionInboundMessage::PluginDirectoryInstall(_) => Some(PLUGIN_SOURCE_TIMEOUT),
         // The workspace lane must wait for filesystem work that outlives a socket timeout.
         SessionInboundMessage::FsEntryDuplicate(_) | SessionInboundMessage::FsEntryDelete(_) => None,
         SessionInboundMessage::AgentForkContext { .. } => Some(Duration::from_secs(15)),
@@ -3849,6 +3850,17 @@ mod tests {
                 plugin_path: None,
             },
         ));
+        let directory = SessionInboundMessage::PluginDirectoryInstall(Box::new(
+            paseo_protocol::PluginDirectoryInstallRequestPayload {
+                request_id: "r".into(),
+                path: paseo_protocol::NonEmptyString::new("/plugin".to_owned()).unwrap(),
+                id: None,
+            },
+        ));
+        assert_eq!(
+            response_timeout(&directory, default),
+            Some(Duration::from_secs(300))
+        );
         assert_eq!(
             response_timeout(&install, default),
             Some(Duration::from_secs(300))

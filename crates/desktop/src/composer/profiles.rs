@@ -127,9 +127,13 @@ pub(crate) fn apply_profile(state: &mut State, id: &str) {
     else {
         return;
     };
-    let model = trimmed(&profile.model)
-        .and_then(|id| catalog.model(id))
-        .map(|m| m.id.clone());
+    let model = trimmed(&profile.model).and_then(|id| {
+        if catalog.models.is_empty() {
+            Some(id.to_owned())
+        } else {
+            catalog.model(id).map(|m| m.id.clone())
+        }
+    });
     let profile = profile.clone();
     let provider = profile.provider.trim();
     let draft = state.compose.drafts.entry(key.clone()).or_default();

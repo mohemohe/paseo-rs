@@ -119,7 +119,7 @@ fn remote_idle(state: &State) -> bool {
 }
 
 fn remote_ready(state: &State) -> bool {
-    remote_idle(state) && !state.remote_settings.plugin_preview_pending
+    remote_idle(state) && state.remote_settings.plugins_enabled.is_some()
 }
 
 fn send_remote(state: &mut State, command: impl FnOnce(String) -> BridgeCommand) {
@@ -135,7 +135,15 @@ fn send_remote(state: &mut State, command: impl FnOnce(String) -> BridgeCommand)
 
 fn install_source(state: &mut State) {
     let source = state.remote_settings.plugin_source.text.trim().to_owned();
-    if !source.is_empty() {
+    if !source.is_empty() && remote_ready(state) {
+        if let Err(error) = crate::bridge::host_plugins::install_source(
+            state.settings.lang(),
+            &source,
+            state.settings_supports("pluginSourceInstallation"),
+        ) {
+            state.remote_settings.plugin_error = Some(error);
+            return;
+        }
         send_remote(state, |server_id| BridgeCommand::HostPluginInstallSource {
             server_id,
             source,
@@ -150,10 +158,14 @@ fn source_card(state: &State, t: &Theme) -> El {
     let label = tr(lang, "ソースからインストール");
     let input = TextInput::new(&settings.plugin_source)
         .label(label)
-        .placeholder(tr(
-            lang,
-            "オーナー/スラッグ、ディレクトリ、Git URL、または npm パッケージ",
-        ))
+        .placeholder(if state.settings_supports("pluginSourceInstallation") {
+            tr(
+                lang,
+                "オーナー/スラッグ、ディレクトリ、Git URL、または npm パッケージ",
+            )
+        } else {
+            tr(lang, "ホスト上のディレクトリパス")
+        })
         .on_edit(|s: &mut State| &mut s.remote_settings.plugin_source)
         .build(&crate::theme::kit(t.dark))
         .key("plugin-source")
@@ -166,9 +178,7 @@ fn source_card(state: &State, t: &Theme) -> El {
         "plugin-source-install",
         install,
         install,
-        ready
-            && settings.plugins_enabled.is_some()
-            && !settings.plugin_source.text.trim().is_empty(),
+        ready && !settings.plugin_source.text.trim().is_empty(),
         t.surface3,
         t.foreground,
         |s, _| install_source(s),
@@ -246,11 +256,13 @@ fn update_button(
         key,
         label,
         label,
-        remote_ready(state) && !proposals.is_empty(),
+        remote_ready(state)
+            && !state.remote_settings.plugin_preview_pending
+            && !proposals.is_empty(),
         t.surface3,
         t.foreground,
         move |s, _| {
-            if s.managed_host == host {
+            if s.managed_host == host && !s.remote_settings.plugin_preview_pending {
                 send_remote(s, |server_id| BridgeCommand::HostPluginUpdateApply {
                     server_id,
                     proposals: proposals.clone(),
@@ -772,7 +784,24 @@ mod tests {
         rt.frame(0.);
         rt.click("plugin-source-install");
         assert!(next_command().is_none());
-        rt.update(|s, _| s.remote_settings.plugins_enabled = Some(true));
+        rt.update(|s, _| {
+            s.remote_settings.plugins_enabled = Some(false);
+            s.remote_settings.plugin_preview_pending = true;
+        });
+        rt.frame(0.);
+        rt.click("plugin-update-remote");
+        rt.click("plugin-source-install");
+        assert!(next_command().is_none());
+        assert!(rt.state.remote_settings.plugin_error.is_some());
+        assert!(!rt.state.remote_settings.plugin_pending);
+        rt.update(|s, _| {
+            s.remote_settings.plugins_enabled = Some(true);
+            s.remote_settings
+                .info
+                .get_or_insert_default()
+                .features
+                .insert("pluginSourceInstallation".into());
+        });
         rt.frame(0.);
         rt.click("plugin-source-install");
         assert!(
@@ -809,6 +838,8 @@ mod tests {
                 .iter()
                 .any(|el| el.text.as_deref() == Some("install failed"))
         );
+        rt.update(|s, _| s.remote_settings.plugin_preview_pending = false);
+        rt.frame(0.);
         rt.click("plugin-update-remote");
         assert!(
             matches!(next_command(), Some(BridgeCommand::HostPluginUpdateApply {server_id, proposals}) if server_id == target && proposals == vec![proposal.clone()])
@@ -895,6 +926,7 @@ mod tests {
                 ..local[0].clone()
             }]))
         });
+        rt.update(|s, _| s.remote_settings.plugin_preview_pending = true);
         rt.frame(0.);
         rt.click("plugin-remove-remote");
         rt.frame(0.);

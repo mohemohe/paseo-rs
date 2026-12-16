@@ -84,7 +84,7 @@ pub(crate) type HostControlsResult = Result<
     ),
     String,
 >;
-mod host_plugins;
+pub(crate) mod host_plugins;
 mod host_projects;
 mod host_remote_data;
 mod host_settings;

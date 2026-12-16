@@ -4367,6 +4367,26 @@ fn profile_picker_searches_names_and_stays_hidden_on_agents_and_forks() {
 }
 
 #[test]
+fn profile_model_reaches_create_without_catalog_models() {
+    let (mut state, received) = live_state();
+    let mut catalog = codex_catalog();
+    catalog.models.clear();
+    state.compose.catalogs.push(catalog);
+    state.compose.profiles = saved_profiles();
+    open_new_agent_tab(&mut state);
+    apply_profile(&mut state, "review");
+    state.selected_composer_mut().replace_text("start");
+    let mut rt = runtime(state);
+    drain(&received);
+    rt.update(submit);
+    let commands = drain(&received);
+    let [BridgeCommand::CreateAgent(request)] = commands.as_slice() else {
+        panic!("{commands:?}");
+    };
+    assert_eq!(request.model.as_deref(), Some("gpt-b"));
+}
+
+#[test]
 fn applying_a_profile_copies_choices_and_options_to_both_creation_requests() {
     use serde_json::json;
     for workspace in [false, true] {
