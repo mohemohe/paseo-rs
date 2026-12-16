@@ -15,6 +15,7 @@ mod bridge_composer;
 mod bridge_sidebar;
 mod browser;
 pub(crate) mod browser_automation;
+mod browser_tabs;
 pub mod browser_webview;
 mod command_center;
 pub mod commit;
@@ -424,7 +425,7 @@ pub fn start_with(
         load_shell_env(&rune_args);
         // Dynamic Rune windows otherwise keep the event loop alive after the
         // primary (which owns any managed daemon) closes.
-        live_app().on_close(|_, tx| tx.quit())
+        browser_tabs::install(live_app(), State::default).on_close(|_, tx| tx.quit())
     };
     let app = if cfg!(debug_assertions) {
         app.args(rune_args)
@@ -463,13 +464,12 @@ fn project_window(
 ) -> rune::WindowSpec<State> {
     static NEXT_WINDOW: AtomicUsize = AtomicUsize::new(1);
     let key = format!("project-{}", NEXT_WINDOW.fetch_add(1, Ordering::Relaxed));
-    let app = app
-        .init(move || {
-            let mut state = State::for_project_window(project, workspace_id);
-            state.quit_guard = guard;
-            state
-        })
-        .on_close(live::disconnect_bridge);
+    let app = browser_tabs::install(app, move || {
+        let mut state = State::for_project_window(project, workspace_id);
+        state.quit_guard = guard;
+        state
+    })
+    .on_close(live::disconnect_bridge);
     rune::WindowSpec::from_app(key, app)
 }
 

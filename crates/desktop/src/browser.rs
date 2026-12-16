@@ -7,6 +7,9 @@ pub(crate) struct BrowserState {
     pub address: TextEdit,
     pub url: String,
     pub error: Option<String>,
+    pub page_title: Option<String>,
+    pub loading: bool,
+    pub webview_error: Option<String>,
 }
 
 impl Default for BrowserState {
@@ -22,14 +25,43 @@ impl BrowserState {
             address: TextEdit::new(&url),
             url,
             error: None,
+            page_title: None,
+            loading: false,
+            webview_error: None,
         }
     }
 
     pub fn title(&self) -> String {
+        if let Some(title) = &self.page_title {
+            return title.clone();
+        }
         parse_http_url(&self.url)
             .ok()
             .and_then(|url| url.host_str().map(str::to_owned))
             .unwrap_or_else(|| "ブラウザ".to_owned())
+    }
+
+    pub(crate) fn title_changed(&mut self, title: String) {
+        self.page_title = (!title.trim().is_empty()).then_some(title);
+    }
+
+    pub(crate) fn load_started(&mut self) {
+        self.loading = true;
+        self.webview_error = None;
+    }
+
+    /// Returns whether the persisted URL changed. Keep a draft typed during navigation.
+    pub(crate) fn load_finished(&mut self, url: &str) -> bool {
+        self.loading = false;
+        if url == self.url || parse_http_url(url).is_err() {
+            return false;
+        }
+        if self.address.text == self.url {
+            self.address = TextEdit::new(url);
+            self.error = None;
+        }
+        self.url = url.to_owned();
+        true
     }
 
     pub(crate) fn commit_in(&mut self, lang: Lang) -> bool {
@@ -50,6 +82,8 @@ impl BrowserState {
         }
         self.address = TextEdit::new(&url);
         self.url = url;
+        self.page_title = None;
+        self.webview_error = None;
         self.error = None;
         true
     }

@@ -2049,6 +2049,53 @@ fn mock_counter_tab_acts_for_its_own_plugin_whatever_settings_selected() {
 }
 
 #[test]
+fn browser_viewport_tracks_selected_tab() {
+    let mut state = State::default();
+    state.open_browser_tab(Some("https://example.org/".into()));
+    state.browser_webview_available = true;
+    let id = state.browsers.keys().next().unwrap().clone();
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    assert!(rt.find(&format!("browser-viewport-{id}")).is_some());
+    let tabs = crate::browser_tabs::tab_views(&rt);
+    assert_eq!(tabs.len(), 1);
+    assert_eq!(tabs[0].browser_id, id);
+    assert_eq!(tabs[0].url.as_deref(), Some("https://example.org/"));
+    let [_, _, w, h] = tabs[0].rect.expect("visible browser");
+    assert!(w > 0. && h > 0.);
+
+    rt.click("tab-agent-review");
+    let tabs = crate::browser_tabs::tab_views(&rt);
+    assert_eq!(tabs.len(), 1);
+    assert_eq!(tabs[0].rect, None);
+}
+
+#[test]
+fn browser_viewports_in_split_panes_hide_while_menu_is_open() {
+    let mut state = State::default();
+    state.open_browser_tab(None);
+    state.browser_webview_available = true;
+    assert!(state.split_pane(crate::state::PaneDirection::Right));
+    state.open_browser_tab(None);
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    let tabs = crate::browser_tabs::tab_views(&rt);
+    assert_eq!(tabs.len(), 2);
+    let mut rects = [tabs[0].rect.unwrap(), tabs[1].rect.unwrap()];
+    assert!(rects.iter().all(|r| r[2] > 0. && r[3] > 0.));
+    rects.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    assert!(rects[0][0] + rects[0][2] <= rects[1][0]);
+
+    rt.click("pane-1-new-tab-button");
+    assert_eq!(rt.state.open_menu, Some(ShellMenu::NewTab));
+    assert!(
+        crate::browser_tabs::tab_views(&rt)
+            .iter()
+            .all(|tab| tab.rect.is_none())
+    );
+}
+
+#[test]
 fn browser_launcher_enter_and_close_use_the_same_tab() {
     let mut rt = runtime(State::default());
     rt.frame(0.0);

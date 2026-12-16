@@ -213,7 +213,7 @@ impl State {
             self.workspace_tabs.clear();
             self.files.clear();
             self.quit_guard.publish(&self.files);
-            self.browsers.clear();
+            self.clear_browser_tabs();
         }
     }
 
