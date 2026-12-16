@@ -403,7 +403,7 @@ impl Identity {
             ip_source: OptionalNullable::Null,
             auth_method: OptionalNullable::Value(auth.into()),
             via_session_id: self.via_session_id,
-            serves_host_link: None,
+            serves_host_link: self.host_link.then_some(true),
             permissions: self.permissions,
             socket_count: 0,
         }
@@ -424,11 +424,9 @@ impl Session {
                 .iter()
                 .find_map(|(_, socket)| socket.via_session_id.clone());
         }
-        s.serves_host_link = self
-            .sockets
-            .iter()
-            .any(|(_, socket)| socket.host_link)
-            .then_some(true);
+        if self.sockets.iter().any(|(_, socket)| socket.host_link) {
+            s.serves_host_link = Some(true);
+        }
         s.transport = match socket.peer_ip {
             _ if s.via_session_id.is_some() => DaemonSessionTransport::Via,
             None => DaemonSessionTransport::LocalIpc,
@@ -517,7 +515,7 @@ mod tests {
         let summary = Identity {
             client_id: key.client_id.clone(),
             via_session_id: None,
-            host_link: false,
+            host_link: true,
             client_type: ClientType::Browser,
             client_info: None,
             app_version: None,
@@ -526,16 +524,16 @@ mod tests {
             permissions: vec![],
         }
         .summary(AuthMethod::Unprotected, None, None);
-        let socket = |peer_ip| {
+        let socket = |peer_ip, host_link| {
             Arc::new(SocketIdentity {
                 peer_ip,
                 user_agent: None,
                 via_session_id: None,
-                host_link: false,
+                host_link,
             })
         };
-        let tcp = socket(Some("127.0.0.1".parse().unwrap()));
-        let ipc = socket(None);
+        let tcp = socket(Some("127.0.0.1".parse().unwrap()), false);
+        let ipc = socket(None, true);
         registry.sessions.lock().unwrap().insert(
             key.clone(),
             Session {
@@ -566,6 +564,7 @@ mod tests {
         );
         close(9);
         let retained = snapshot();
+        assert_eq!(retained.serves_host_link, Some(true));
         assert_eq!(retained.transport, DaemonSessionTransport::LocalIpc);
         assert!(retained.remote_ip.is_null());
         assert!(retained.ip_source.is_null());

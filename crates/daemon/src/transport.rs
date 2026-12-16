@@ -199,6 +199,7 @@ struct DaemonTasks {
 }
 
 struct DaemonRuntime {
+    request_tasks: Arc<AsyncMutex<JoinSet<()>>>,
     ownership_lost: AtomicBool,
     shutdown_tx: watch::Sender<bool>,
     teardown_complete_tx: watch::Sender<bool>,
@@ -219,6 +220,7 @@ pub struct RestartRequest {
 #[derive(Clone)]
 pub(crate) struct DaemonSignals {
     endpoint: Option<SocketAddr>,
+    request_tasks: Arc<AsyncMutex<JoinSet<()>>>,
     gh_program: Arc<PathBuf>,
     shutdown: watch::Receiver<bool>,
     restart: watch::Sender<Option<RestartRequest>>,
@@ -387,8 +389,11 @@ async fn perform_daemon_teardown(runtime: Arc<DaemonRuntime>) {
     .await;
     if close_wait.is_err() {
         let mut tasks = runtime.connections.lock().await;
-        tasks.abort_all();
+        tasks.shutdown().await;
     }
+    // No connection can admit more requests. Drain handlers that survived
+    // their socket before shutting down services and releasing the home.
+    runtime.request_tasks.lock().await.shutdown().await;
 
     // An agent creation outlives the connection that asked for it: it must not persist an agent
     // or start its prompt once the home is released.
@@ -747,6 +752,7 @@ async fn start_daemon_internal(
     let (teardown_complete_tx, _teardown_complete_rx) = watch::channel(false);
     let connections = Arc::new(AsyncMutex::new(JoinSet::new()));
     let runtime = Arc::new(DaemonRuntime {
+        request_tasks: Arc::new(AsyncMutex::new(JoinSet::new())),
         ownership_lost: AtomicBool::new(false),
         shutdown_tx,
         teardown_complete_tx,
@@ -772,6 +778,7 @@ async fn start_daemon_internal(
     let mut tasks = runtime.tasks.lock().await;
     let signals = DaemonSignals {
         endpoint: None,
+        request_tasks: runtime.request_tasks.clone(),
         gh_program,
         shutdown: shutdown_rx,
         restart,
@@ -1533,7 +1540,7 @@ pub(crate) async fn run_session(
         gh_program: signals.gh_program,
         receipt: 0,
         client: None,
-        request_tasks: JoinSet::new(),
+        request_tasks: signals.request_tasks,
         uploads: ConnectionUploads::new(services.paseo_home.clone()),
     };
     let hello_deadline = Instant::now() + hello_timeout;
@@ -1632,14 +1639,7 @@ pub(crate) async fn run_session(
     drop(connection.client.take());
     services.password.unregister(connection_id);
     connection.uploads.cancel_all().await;
-    finish_connection(
-        ctx,
-        outbound,
-        disconnect_tx,
-        writer_task,
-        connection.request_tasks,
-    )
-    .await;
+    finish_connection(ctx, outbound, disconnect_tx, writer_task).await;
 }
 
 /// File-transfer frames (upstream `handleBinaryFrame`): they need `workspace.write`, like the
@@ -1790,14 +1790,9 @@ async fn finish_connection(
     outbound: OutboundSender,
     disconnect_tx: watch::Sender<bool>,
     mut writer_task: JoinHandle<()>,
-    mut request_tasks: JoinSet<()>,
 ) {
     let close_queued = outbound.close_was_queued();
     let _ = disconnect_tx.send_replace(true);
-
-    // Like upstream detach(source), retire this socket's replies and signal
-    // cooperative waits, but let admitted requests finish their side effects.
-    request_tasks.detach_all();
 
     ctx.release_browser_hosts().await;
     drop(ctx);
@@ -1833,10 +1828,10 @@ struct ConnectionState {
     decoder: FrameDecoder,
     admission: SessionAdmission,
     evict: Option<tokio::sync::oneshot::Sender<&'static str>>,
+    request_tasks: Arc<AsyncMutex<JoinSet<()>>>,
     gh_program: Arc<PathBuf>,
     receipt: u64,
     client: Option<crate::services::clients::Attachment>,
-    request_tasks: JoinSet<()>,
     uploads: ConnectionUploads,
 }
 
@@ -2148,8 +2143,10 @@ async fn handle_text_message(
                 crate::router::dispatch(Arc::clone(services), request_ctx, message).await;
                 return true;
             }
-            while connection.request_tasks.try_join_next().is_some() {}
-            connection.request_tasks.spawn(GH_PROGRAM.scope(
+            // Socket teardown retires replies, but admitted mutations belong to the daemon.
+            let mut requests = connection.request_tasks.lock().await;
+            while requests.try_join_next().is_some() {}
+            requests.spawn(GH_PROGRAM.scope(
                 Arc::clone(&connection.gh_program),
                 crate::router::dispatch(Arc::clone(services), request_ctx, message),
             ));

@@ -13,6 +13,15 @@ use crate::workspace_rpc::{Client, offline};
 
 #[tokio::test]
 async fn clone_registers_project_after_disconnect_without_replying_to_sibling() {
+    gated_clone(false).await;
+}
+
+#[tokio::test]
+async fn shutdown_cancels_disconnected_clone_before_registration() {
+    gated_clone(true).await;
+}
+
+async fn gated_clone(shutdown_before_release: bool) {
     let home = tempfile::tempdir().unwrap();
     let parent = tempfile::tempdir().unwrap();
     let (config, mut integrations) = offline(home.path());
@@ -64,6 +73,25 @@ mkdir "$4"
     })
     .await
     .expect("requester torn down while gh is blocked");
+    if shutdown_before_release {
+        timeout(Duration::from_secs(5), daemon.shutdown())
+            .await
+            .expect("shutdown must not wait for gh")
+            .unwrap();
+        let registry = home.path().join("projects/projects.json");
+        let before = fs::read(&registry).unwrap_or_default();
+        fs::write(parent.path().join("release"), b"go").unwrap();
+        timeout(Duration::from_secs(5), async {
+            while !parent.path().join("sample").exists() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("blocking clone finished");
+        sleep(Duration::from_millis(200)).await;
+        assert_eq!(fs::read(registry).unwrap_or_default(), before);
+        return;
+    }
     fs::write(parent.path().join("release"), b"go").unwrap();
 
     // spawn_blocking can finish the clone even with an aborted handler. Only

@@ -301,6 +301,17 @@ pub(crate) struct DeliveryCapabilities {
     pub(crate) timeline_provider_switches: bool,
 }
 
+impl DeliveryCapabilities {
+    pub(crate) fn supports_timeline_item(&self, kind: &str) -> bool {
+        match kind {
+            "notification" => self.timeline_notifications,
+            "plugin" => self.plugin_timeline_items,
+            "provider_switch" => self.timeline_provider_switches,
+            _ => true,
+        }
+    }
+}
+
 /// One `agent.timeline.set_subscription` owned by a source.
 struct TimelineSubscriptionEntry {
     id: String,
@@ -468,13 +479,7 @@ impl SessionContext {
     }
 
     pub(crate) fn supports_timeline_item(&self, kind: &str) -> bool {
-        let caps = self.delivery_capabilities();
-        match kind {
-            "notification" => caps.timeline_notifications,
-            "plugin" => caps.plugin_timeline_items,
-            "provider_switch" => caps.timeline_provider_switches,
-            _ => true,
-        }
+        self.delivery_capabilities().supports_timeline_item(kind)
     }
 
     /// Upstream `CLIENT_CAPS.reasoningMergeEnum`: without it `reasoning_merge`

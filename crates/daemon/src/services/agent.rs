@@ -3051,8 +3051,7 @@ fn agent_permission_event_access(ctx: &SessionContext) -> AgentPermissionEventAc
 struct ImplicitAgentDelivery {
     /// `agent_stream` / `agent_status` without a timeline subscription.
     streams: bool,
-    applies_rewinds: bool,
-    plugin_items: bool,
+    capabilities: crate::router::DeliveryCapabilities,
     /// `agent_permission_request` / `agent_permission_resolved` without an event subscription.
     events: bool,
 }
@@ -3060,8 +3059,7 @@ struct ImplicitAgentDelivery {
 fn implicit_agent_delivery(ctx: &SessionContext) -> ImplicitAgentDelivery {
     ImplicitAgentDelivery {
         streams: ctx.receives_implicit_agent_streams(),
-        applies_rewinds: ctx.applies_timeline_rewinds(),
-        plugin_items: ctx.supports_timeline_item("plugin"),
+        capabilities: ctx.delivery_capabilities(),
         events: ctx.receives_implicit_agent_events(),
     }
 }
@@ -6816,7 +6814,7 @@ struct TimelineRecipient {
     outbound: OutboundSender,
     subscription_id: Option<String>,
     applies_rewinds: bool,
-    plugin_items: bool,
+    capabilities: crate::router::DeliveryCapabilities,
 }
 
 /// Upstream `forwardAgentStream`: one frame per matching subscription, plus an
@@ -6843,7 +6841,7 @@ async fn timeline_recipients(
                 outbound,
                 subscription_id: ctx.owned_frame_tag(&response_id),
                 applies_rewinds: ctx.applies_timeline_rewinds(),
-                plugin_items: ctx.supports_timeline_item("plugin"),
+                capabilities: ctx.delivery_capabilities(),
             });
         }
     }
@@ -6851,6 +6849,15 @@ async fn timeline_recipients(
         &state, agent_id, &delivered, true,
     ));
     recipients
+}
+
+fn supports_live_item(caps: crate::router::DeliveryCapabilities, item: &AgentTimelineItem) -> bool {
+    caps.supports_timeline_item(match item {
+        AgentTimelineItem::Notification { .. } => "notification",
+        AgentTimelineItem::Plugin { .. } => "plugin",
+        AgentTimelineItem::ProviderSwitch { .. } => "provider_switch",
+        _ => return true,
+    })
 }
 
 async fn deliver_agent_stream(
@@ -6863,12 +6870,10 @@ async fn deliver_agent_stream(
         return;
     }
     let attention = matches!(payload.event, AgentStreamEvent::AttentionRequired { .. });
-    let plugin_item = matches!(
-        &payload.event,
-        AgentStreamEvent::Timeline { item, .. } if matches!(item.as_ref(), AgentTimelineItem::Plugin { .. })
-    );
     for recipient in timeline_recipients(&inner, agent_id, attention).await {
-        if plugin_item && !recipient.plugin_items {
+        if let AgentStreamEvent::Timeline { item, .. } = &payload.event
+            && !supports_live_item(recipient.capabilities, item)
+        {
             continue;
         }
         let mut payload = payload.clone();
@@ -7036,8 +7041,8 @@ fn implicit_agent_stream_recipients(
                 TimelineRecipient {
                     outbound: observer.outbound.clone(),
                     subscription_id: None,
-                    applies_rewinds: observer.implicit.applies_rewinds,
-                    plugin_items: observer.implicit.plugin_items,
+                    applies_rewinds: observer.implicit.capabilities.timeline_rewind_operations,
+                    capabilities: observer.implicit.capabilities,
                 },
             );
         }
@@ -7052,8 +7057,8 @@ fn implicit_agent_stream_recipients(
                         .or_insert_with(|| TimelineRecipient {
                             outbound: source.outbound.clone(),
                             subscription_id: None,
-                            applies_rewinds: source.implicit.applies_rewinds,
-                            plugin_items: source.implicit.plugin_items,
+                            applies_rewinds: source.implicit.capabilities.timeline_rewind_operations,
+                            capabilities: source.implicit.capabilities,
                         });
                 }
             }
@@ -7065,8 +7070,8 @@ fn implicit_agent_stream_recipients(
                     .or_insert_with(|| TimelineRecipient {
                         outbound: subscriber.outbound.clone(),
                         subscription_id: None,
-                        applies_rewinds: subscriber.implicit.applies_rewinds,
-                        plugin_items: subscriber.implicit.plugin_items,
+                        applies_rewinds: subscriber.implicit.capabilities.timeline_rewind_operations,
+                        capabilities: subscriber.implicit.capabilities,
                     });
             }
         }
@@ -9852,6 +9857,24 @@ mod tests {
                 let _ = proceeding.await;
             })
         })
+    }
+
+    #[test]
+    fn clients_hello_notification_delivery_requires_opt_in() {
+        let item = serde_json::from_value(json!({
+            "type": "notification", "level": "error", "message": "stop hook failed"
+        }))
+        .unwrap();
+        for enabled in [false, true] {
+            let client = test_connection(1);
+            client.ctx.set_delivery_capabilities(crate::router::DeliveryCapabilities {
+                timeline_notifications: enabled,
+                ..Default::default()
+            });
+            let implicit = implicit_agent_delivery(&client.ctx);
+            assert!(implicit.streams);
+            assert_eq!(supports_live_item(implicit.capabilities, &item), enabled);
+        }
     }
 
     struct TestConnection {
