@@ -5,7 +5,8 @@ use crate::locale_time::iso8601_now;
 use crate::state::{ActiveTab, Page, State};
 use paseo_protocol::{
     AgentAttentionRequiredPayload, AttentionReason, ClientDeviceType, ClientHeartbeatPayload,
-    OptionalNullable,
+    OptionalNullable, PluginNotificationPayload, TerminalAttentionReason,
+    TerminalAttentionRequiredPayload,
 };
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -175,6 +176,36 @@ pub(crate) fn cleared(state: &mut State, id: &str, result: Result<AttentionClear
     {
         agent.requires_attention = false;
         agent.attention_reason = None;
+    }
+}
+
+#[cfg(debug_assertions)]
+impl State {
+    #[doc(hidden)]
+    pub fn set_test_notification_sink(&mut self, sink: fn(&str, &str)) {
+        self.attention.sink = sink;
+    }
+}
+
+pub(crate) fn deliver_terminal(state: &State, payload: &TerminalAttentionRequiredPayload) {
+    let prefs = &state.settings.notifications;
+    let enabled = match payload.reason {
+        TerminalAttentionReason::NeedsInput => prefs.events.terminal_needs_input,
+        TerminalAttentionReason::Finished => prefs.events.terminal_finished,
+    };
+    if payload.should_notify && prefs.enabled && enabled {
+        (state.attention.sink)(&payload.title, &payload.body);
+    }
+}
+
+pub(crate) fn deliver_plugin(state: &State, payload: &PluginNotificationPayload) {
+    let prefs = &state.settings.notifications;
+    if payload.should_notify
+        && prefs.enabled
+        && prefs.plugins.enabled
+        && !prefs.plugins.muted.contains(&payload.plugin_id)
+    {
+        (state.attention.sink)(&payload.title, &payload.body);
     }
 }
 
@@ -408,6 +439,71 @@ mod tests {
             BridgeCommand::ClearAgentAttention(id)
         );
         assert!(matches!(rx.try_recv(), Ok(BridgeCommand::SendMessage(_))));
+    }
+
+    #[test]
+    fn terminal_notifications_follow_reason_master_and_recipient() {
+        use std::sync::Mutex;
+        static MESSAGES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let mut state = State::default();
+        state.attention.sink = |title, body| {
+            MESSAGES.lock().unwrap().push(format!("{title}/{body}"));
+        };
+        let mut payload: TerminalAttentionRequiredPayload =
+            serde_json::from_value(serde_json::json!({
+                "terminalId": "term", "cwd": "/work", "reason": "needs_input",
+                "title": "Terminal needs input", "body": "shell", "shouldNotify": true
+            }))
+            .unwrap();
+        deliver_terminal(&state, &payload);
+        state.settings.notifications.events.terminal_needs_input = false;
+        deliver_terminal(&state, &payload);
+        payload.reason = TerminalAttentionReason::Finished;
+        payload.title = "Terminal finished".into();
+        deliver_terminal(&state, &payload);
+        state.settings.notifications.events.terminal_finished = true;
+        deliver_terminal(&state, &payload);
+        state.settings.notifications.enabled = false;
+        deliver_terminal(&state, &payload);
+        state.settings.notifications.enabled = true;
+        payload.should_notify = false;
+        deliver_terminal(&state, &payload);
+        assert_eq!(
+            *MESSAGES.lock().unwrap(),
+            ["Terminal needs input/shell", "Terminal finished/shell"]
+        );
+    }
+
+    #[test]
+    fn plugin_notifications_follow_mutes_switches_and_recipient() {
+        use std::sync::Mutex;
+        static MESSAGES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+        let mut state = State::default();
+        state.attention.sink = |title, body| {
+            MESSAGES.lock().unwrap().push((title.into(), body.into()));
+        };
+        let mut payload: PluginNotificationPayload = serde_json::from_value(serde_json::json!({
+            "pluginId": "example", "notificationId": "1", "title": " Hello ",
+            "body": "本文", "shouldNotify": true
+        }))
+        .unwrap();
+        state.settings.notifications.plugins.muted = vec!["other".into()];
+        deliver_plugin(&state, &payload);
+        state.settings.notifications.enabled = false;
+        deliver_plugin(&state, &payload);
+        state.settings.notifications.enabled = true;
+        state.settings.notifications.plugins.enabled = false;
+        deliver_plugin(&state, &payload);
+        state.settings.notifications.plugins.enabled = true;
+        payload.should_notify = false;
+        deliver_plugin(&state, &payload);
+        payload.should_notify = true;
+        state.settings.notifications.plugins.muted = vec![payload.plugin_id.clone()];
+        deliver_plugin(&state, &payload);
+        assert_eq!(
+            *MESSAGES.lock().unwrap(),
+            [(" Hello ".into(), "本文".into())]
+        );
     }
 
     #[test]

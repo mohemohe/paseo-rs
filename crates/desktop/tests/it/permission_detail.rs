@@ -210,7 +210,7 @@ fn bash_permission_input_command_is_card_detail_and_rendered() {
     let request = bare_bash_request(input_with_command("git status --short"), None);
     let projection = permission_request_parts("agent-claude", "ws-paseo", &request);
 
-    assert!(projection.summary.as_str() == "Allow Bash?");
+    assert!(projection.summary.as_str() == "Bash を許可しますか？");
     assert!(projection.detail.as_str() == "git status --short");
     assert_permission_card_rendered(projection, "git status --short");
 }
@@ -264,7 +264,7 @@ fn parsed_permission_detail_precedes_input_and_is_redacted_from_debug() {
     let request = bare_bash_request(input_with_command("printf input-fallback"), Some(detail));
     let projection = permission_request_parts("agent-claude", "ws-paseo", &request);
 
-    assert!(projection.summary.as_str() == "Allow Bash?");
+    assert!(projection.summary.as_str() == "Bash を許可しますか？");
     assert!(projection.detail.as_str() == "printf parsed-detail");
     let debug = format!("{projection:?}");
     assert!(!debug.contains("printf parsed-detail"));

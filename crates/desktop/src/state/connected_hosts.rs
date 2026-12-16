@@ -216,7 +216,8 @@ impl State {
             );
         self.remote_settings.daemon_config_saving = sent;
         self.remote_settings.devices.relay_pending = sent && relay;
-        self.remote_settings.daemon_config_error = (!sent).then(|| "ホストが利用できません".into());
+        self.remote_settings.daemon_config_error =
+            (!sent).then(|| tr(self.settings.lang(), "ホストが利用できません").into());
     }
 
     pub fn settings_target_server_id(&self) -> Option<&str> {
@@ -309,8 +310,9 @@ impl State {
         };
         let sent = self.settings_online() && send_host_command(self, command);
         self.remote_settings.busy = sent;
-        self.remote_settings.daemon_config_error = (!sent).then(|| "ホストが利用できません".into());
-        self.remote_settings.error = (!sent).then(|| "ホストが利用できません".into());
+        let error = (!sent).then(|| tr(self.settings.lang(), "ホストが利用できません").to_owned());
+        self.remote_settings.daemon_config_error = error.clone();
+        self.remote_settings.error = error;
     }
 }
 
@@ -375,7 +377,8 @@ fn send_change(state: &mut State, command: impl FnOnce(String) -> BridgeCommand)
     };
     let sent = send_host_command(state, command(id.to_owned()));
     state.host_management.pending = sent;
-    state.host_management.error = (!sent).then(|| "ホストが利用できません".into());
+    state.host_management.error =
+        (!sent).then(|| tr(state.settings.lang(), "ホストが利用できません").into());
 }
 
 pub(crate) fn open_add_host(state: &mut State) {

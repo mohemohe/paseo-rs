@@ -60,6 +60,8 @@ impl State {
     }
 }
 
+// The editor uses this key to block saving until reload and translates it at render time.
+pub(crate) const STALE_PROJECT_CONFIG: &str = "ディスク上の設定が変更されました";
 pub(crate) const UNEXPECTED: &str = "ホストから予期しない応答がありました";
 pub(crate) const TIMEOUT: &str = "使用状況の取得がタイムアウトしました";
 

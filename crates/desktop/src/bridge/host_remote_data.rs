@@ -6,13 +6,14 @@ use paseo_protocol::workspace::FetchWorkspacesResponsePayload;
 pub(super) async fn fetch(connector: &ComposerConnector, server_id: String) -> BridgeEvent {
     let data = match host_client(connector, &server_id).await {
         Ok(mut client) => {
-            let snapshot = workspaces(&mut client).await;
-            let projects = projects(&mut client, &server_id, snapshot.as_ref()).await;
+            let snapshot = workspaces(&connector.lang, &mut client).await;
+            let projects =
+                projects(&connector.lang, &mut client, &server_id, snapshot.as_ref()).await;
             let workspaces =
                 snapshot.map(|page| count(page.page_info.total_count, page.entries.len()));
-            let agents = agents(&mut client).await;
-            let plugins = plugins(&mut client).await;
-            let usage = time::timeout(connector.timeout, usage(&mut client))
+            let agents = agents(&connector.lang, &mut client).await;
+            let plugins = plugins(&connector.lang, &mut client).await;
+            let usage = time::timeout(connector.timeout, usage(&connector.lang, &mut client))
                 .await
                 .unwrap_or_else(|_| Err(TIMEOUT.into()));
             HostRemoteData {
@@ -37,7 +38,10 @@ fn count(total: Option<u64>, returned: usize) -> usize {
         .unwrap_or(returned)
 }
 
-async fn workspaces(client: &mut DaemonClient) -> Result<FetchWorkspacesResponsePayload, String> {
+async fn workspaces(
+    lang: &LangHandle,
+    client: &mut DaemonClient,
+) -> Result<FetchWorkspacesResponsePayload, String> {
     let request_id = new_request_id();
     let request = SessionInboundMessage::FetchWorkspaces(Box::new(FetchWorkspacesRequestPayload {
         include_background: client.supports_background_workspaces().then_some(true),
@@ -51,14 +55,14 @@ async fn workspaces(client: &mut DaemonClient) -> Result<FetchWorkspacesResponse
     match client
         .request(request, &request_id)
         .await
-        .map_err(connected_host_error)?
+        .map_err(|e| connected_host_error(lang.get(), e))?
     {
         SessionOutboundMessage::FetchWorkspacesResponse { payload } => Ok(*payload),
         _ => Err(UNEXPECTED.into()),
     }
 }
 
-async fn agents(client: &mut DaemonClient) -> Result<usize, String> {
+async fn agents(lang: &LangHandle, client: &mut DaemonClient) -> Result<usize, String> {
     let request_id = new_request_id();
     let request = SessionInboundMessage::FetchAgents(Box::new(FetchAgentsRequestPayload {
         request_id: request_id.clone(),
@@ -74,7 +78,7 @@ async fn agents(client: &mut DaemonClient) -> Result<usize, String> {
     match client
         .request(request, &request_id)
         .await
-        .map_err(connected_host_error)?
+        .map_err(|e| connected_host_error(lang.get(), e))?
     {
         SessionOutboundMessage::FetchAgentsResponse { payload } => {
             Ok(count(payload.page_info.total_count, payload.entries.len()))
@@ -84,6 +88,7 @@ async fn agents(client: &mut DaemonClient) -> Result<usize, String> {
 }
 
 async fn projects(
+    lang: &LangHandle,
     client: &mut DaemonClient,
     server_id: &str,
     snapshot: Result<&FetchWorkspacesResponsePayload, &String>,
@@ -94,7 +99,7 @@ async fn projects(
         match client
             .request(request, &request_id)
             .await
-            .map_err(connected_host_error)?
+            .map_err(|e| connected_host_error(lang.get(), e))?
         {
             SessionOutboundMessage::ProjectListResponse { payload } => payload.projects,
             _ => return Err(UNEXPECTED.into()),
@@ -129,8 +134,11 @@ async fn projects(
     .collect())
 }
 
-async fn plugins(client: &mut DaemonClient) -> Result<Vec<PluginInstallation>, String> {
-    match list_plugins_control_events(client).await.pop() {
+async fn plugins(
+    lang: &LangHandle,
+    client: &mut DaemonClient,
+) -> Result<Vec<PluginInstallation>, String> {
+    match list_plugins_control_events(lang, client).await.pop() {
         Some(ControlEvent::PluginsListed { plugins }) => {
             Ok(plugins.into_iter().map(plugin_installation).collect())
         }
@@ -141,23 +149,26 @@ async fn plugins(client: &mut DaemonClient) -> Result<Vec<PluginInstallation>, S
     }
 }
 
-async fn usage(client: &mut DaemonClient) -> Result<Vec<UsageReportView>, String> {
+async fn usage(
+    lang: &LangHandle,
+    client: &mut DaemonClient,
+) -> Result<Vec<UsageReportView>, String> {
     if !client.supports_usage_reports() {
         return Ok(Vec::new());
     }
     // The modern protocol streams updates before the final response. Keep a
     // route-local accumulator for both those updates and the legacy snapshot.
-    let mut reports = SidebarRequests::default();
+    let mut reports = SidebarRequests::new(lang.clone());
     reports.legacy_usage = !client.supports_usage_sources();
     client
         .send(reports.usage_request(false))
         .await
-        .map_err(connected_host_error)?;
+        .map_err(|e| connected_host_error(lang.get(), e))?;
     loop {
         let message = client
             .next_session_message()
             .await
-            .map_err(connected_host_error)?;
+            .map_err(|e| connected_host_error(lang.get(), e))?;
         let Some(mut observed) = reports.observe(&message) else {
             continue;
         };

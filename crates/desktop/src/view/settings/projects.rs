@@ -1,4 +1,5 @@
 use crate::bridge::BridgeCommand;
+use crate::state::host_remote_data::STALE_PROJECT_CONFIG;
 use crate::state::{ProjectEditor, ProjectScriptEdit, send_host_command};
 use crate::view::action_button;
 use paseo_protocol::ProjectConfigRevision;
@@ -110,7 +111,6 @@ pub(super) fn projects_page(state: &State, t: &Theme) -> El {
 
 const HOOKS: [&str; 2] = ["setup", "teardown"];
 const META: [&str; 3] = ["branchName", "commitMessage", "pullRequest"];
-const STALE: &str = "ディスク上の設定が変更されました";
 
 impl State {
     pub(crate) fn apply_project_change(
@@ -605,7 +605,7 @@ fn panel(state: &State, title: &str, t: &Theme) -> El {
         panel.push_child(button(
             "project-save",
             "保存",
-            !busy && d.config_error.as_deref() != Some(STALE),
+            !busy && d.config_error.as_deref() != Some(STALE_PROJECT_CONFIG),
             save_config,
         ));
     }
@@ -896,13 +896,15 @@ mod tests {
                 })
             }
         );
-        rt.update(|s, _| s.apply_project_config("manager", "/app", Err(STALE.into())));
+        rt.update(|s, _| s.apply_project_config("manager", "/app", Err(STALE_PROJECT_CONFIG.into())));
         rt.frame(0.);
         assert!(
             rt.elements()
                 .iter()
                 .any(|e| e.text.as_deref() == Some("Config changed on disk"))
         );
+        rt.click("project-save");
+        assert!(rx.try_recv().is_err());
         rt.click("project-reload");
         assert_eq!(rx.try_recv().unwrap(), read);
     }

@@ -70,6 +70,9 @@ impl OutboundSender {
     }
 
     pub(crate) async fn send_session(&self, message: SessionOutboundMessage) -> bool {
+        if *self.cancellation.borrow() {
+            return false;
+        }
         let outbound = WSOutboundMessage::Session { message };
         let text = encode_ws_outbound(&outbound).expect("protocol outbound values serialize");
         self.send_text(text).await
@@ -121,6 +124,12 @@ impl OutboundSender {
         let Ok(Some(permit)) = result else {
             return false;
         };
+        // Capacity and disconnect can become ready together. Keep the watch
+        // read guard through enqueue so a detached reply cannot slip through.
+        let disconnected = self.cancellation.borrow();
+        if !ignore_cancellation && *disconnected {
+            return false;
+        }
         // Never hold the registry lock while waiting for capacity. Removal
         // and enqueue share this lock, so release cannot acknowledge first.
         if let Some((registry, id)) = &self.owner {
@@ -292,6 +301,17 @@ pub(crate) struct DeliveryCapabilities {
     pub(crate) timeline_provider_switches: bool,
 }
 
+impl DeliveryCapabilities {
+    pub(crate) fn supports_timeline_item(&self, kind: &str) -> bool {
+        match kind {
+            "notification" => self.timeline_notifications,
+            "plugin" => self.plugin_timeline_items,
+            "provider_switch" => self.timeline_provider_switches,
+            _ => true,
+        }
+    }
+}
+
 /// One `agent.timeline.set_subscription` owned by a source.
 struct TimelineSubscriptionEntry {
     id: String,
@@ -459,13 +479,7 @@ impl SessionContext {
     }
 
     pub(crate) fn supports_timeline_item(&self, kind: &str) -> bool {
-        let caps = self.delivery_capabilities();
-        match kind {
-            "notification" => caps.timeline_notifications,
-            "plugin" => caps.plugin_timeline_items,
-            "provider_switch" => caps.timeline_provider_switches,
-            _ => true,
-        }
+        self.delivery_capabilities().supports_timeline_item(kind)
     }
 
     /// Upstream `CLIENT_CAPS.reasoningMergeEnum`: without it `reasoning_merge`
@@ -700,6 +714,17 @@ impl SessionContext {
         self.disconnect.clone()
     }
 
+    /// Only for requester-owned waits. Mutations must already be handed off
+    /// before their caller can abandon the result.
+    pub(crate) async fn until_disconnect<F: Future>(&self, wait: F) -> Option<F::Output> {
+        let mut disconnect = self.disconnect_watch();
+        tokio::select! {
+            biased;
+            _ = disconnect.wait_for(|closed| *closed) => None,
+            result = wait => Some(result),
+        }
+    }
+
     /// Registers a begun subscription and returns the releases of the
     /// subscriptions it displaced (the same id, or a legacy source's earlier
     /// subscription of the same family); callers run them.
@@ -720,6 +745,12 @@ impl SessionContext {
         release: SubscriptionReleaseHandle,
         publish: impl FnOnce(),
     ) -> Vec<SubscriptionReleaseHandle> {
+        // A detached browser registration must publish before teardown takes
+        // its host snapshot, or release without ever replacing a live host.
+        let disconnected = self.disconnect.borrow();
+        if family == BROWSER_HOST && *disconnected {
+            return vec![release];
+        }
         self.subscriptions.register(
             family,
             ids,
@@ -2861,7 +2892,15 @@ fn request_handler(
             crate::services::schedule::delete(&ctx, &services, *request).await;
         }
         SessionInboundMessage::ScheduleRunOnce(request) => {
-            crate::services::schedule::run_once(&ctx, &services, *request).await;
+            // Poll first even on an already closed socket: dispatch spawns
+            // the schedule execution before its first suspension. Only the
+            // wait for that potentially unbounded turn belongs to the RPC.
+            let mut disconnect = ctx.disconnect_watch();
+            tokio::select! {
+                biased;
+                () = crate::services::schedule::run_once(&ctx, &services, *request) => {},
+                _ = disconnect.wait_for(|closed| *closed) => {},
+            }
         }
         SessionInboundMessage::ScheduleUpdate(request) => {
             crate::services::schedule::update(&ctx, &services, *request).await;
@@ -3079,6 +3118,41 @@ mod subscription_ownership_tests {
 
     fn noop_release() -> SubscriptionReleaseHandle {
         Box::new(|| -> SubscriptionReleaseFuture { Box::pin(async {}) })
+    }
+
+    #[tokio::test]
+    async fn request_disconnect_rejects_blocked_and_late_replies() {
+        let (disconnect, signal) = watch::channel(false);
+        let (outbound, mut frames) = outbound_channel(1, signal);
+        assert!(outbound.send_text("full".into()).await);
+        let blocked = outbound.send_text("blocked".into());
+        tokio::pin!(blocked);
+        assert!(futures_util::poll!(&mut blocked).is_pending());
+
+        disconnect.send_replace(true);
+        assert_eq!(
+            futures_util::poll!(&mut blocked),
+            std::task::Poll::Ready(false)
+        );
+        frames.try_recv().unwrap();
+        assert!(!outbound.send_text("late".into()).await);
+        assert!(frames.is_empty());
+    }
+
+    #[tokio::test]
+    async fn request_disconnect_prevents_late_browser_host_publication() {
+        let (disconnect, signal) = watch::channel(false);
+        let (outbound, _frames) = outbound_channel(1, signal.clone());
+        let ctx = SessionContext::new(1, outbound, signal);
+        let ids = ctx.begin_subscription("register", None).unwrap();
+        disconnect.send_replace(true);
+        ctx.release_browser_hosts().await;
+        let displaced =
+            ctx.register_subscription_with_publish(BROWSER_HOST, ids, noop_release(), || {
+                panic!("published a browser host after disconnect")
+            });
+        assert_eq!(displaced.len(), 1);
+        assert!(ctx.browser_host_ids().is_empty());
     }
 
     #[test]

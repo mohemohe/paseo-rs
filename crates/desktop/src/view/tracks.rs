@@ -5,18 +5,24 @@ use rune::{El, ScrollSpec, col, icon, row, text};
 use rune_kit::{Placement, Popover};
 
 use super::{action_button, composer::pill};
+use crate::i18n::{tr, trf};
 use crate::icons;
 use crate::sidebar_model::iso_millis;
 use crate::state::{ShellMenu, State, set_open_menu};
 use crate::theme::{self, Theme, type_scale};
 use crate::timeline::format_duration;
-use crate::tracks::ChildRow;
+use crate::tracks::{ChildRow, status_label};
 
 pub(super) fn append(state: &State, t: &Theme, layer: &mut Vec<El>, pills: &mut Vec<El>) {
+    let lang = state.settings.lang();
     let rows = state.track_rows();
     if !rows.is_empty() {
         let count = rows.len();
-        let label = format!("{count} subagent{}", if count == 1 { "" } else { "s" });
+        let label = if count == 1 {
+            tr(lang, "サブエージェント 1 件").to_owned()
+        } else {
+            trf(lang, "サブエージェント {0} 件", &[&count.to_string()])
+        };
         let mut trigger = pill("composer-subagents-pill", t)
             .child(text(label.clone()).font(type_scale::SM).color(t.foreground));
         for (status, glyph, ink) in [
@@ -27,7 +33,11 @@ pub(super) fn append(state: &State, t: &Theme, layer: &mut Vec<El>, pills: &mut 
         ] {
             let n = rows.iter().filter(|child| child.status == status).count();
             if n > 0 {
-                let summary = format!("{n} {status}");
+                let summary = trf(
+                    lang,
+                    "{0} 件{1}",
+                    &[&n.to_string(), status_label(lang, status)],
+                );
                 trigger.push_child(
                     row()
                         .center_y()
@@ -57,10 +67,11 @@ pub(super) fn append(state: &State, t: &Theme, layer: &mut Vec<El>, pills: &mut 
     }
     let count = state.work_count();
     if count > 0 {
-        let label = format!(
-            "{count} background task{}",
-            if count == 1 { "" } else { "s" }
-        );
+        let label = if count == 1 {
+            tr(lang, "バックグラウンドタスク1件").to_owned()
+        } else {
+            trf(lang, "バックグラウンドタスク{0}件", &[&count.to_string()])
+        };
         let trigger = pill("composer-background-pill", t)
             .child(icon(&icons::TERMINAL, 14.0).color(t.foreground_muted))
             .child(text(label.clone()).font(type_scale::SM).color(t.foreground));
@@ -123,6 +134,7 @@ fn popover(
 }
 
 fn child_row(state: &State, child: ChildRow, t: &Theme) -> El {
+    let lang = state.settings.lang();
     let id = child.id.clone();
     let (kind, glyph) = if child.provider {
         ("provider", &icons::WORKFLOW)
@@ -158,7 +170,7 @@ fn child_row(state: &State, child: ChildRow, t: &Theme) -> El {
         .child(icon(glyph, 16.0).color(t.foreground_muted))
         .child(details)
         .child(
-            text(child.status)
+            text(status_label(lang, child.status))
                 .font(type_scale::SM)
                 .color(t.foreground_muted),
         );
@@ -176,7 +188,7 @@ fn child_row(state: &State, child: ChildRow, t: &Theme) -> El {
     }
     let pending = state.track_pending(&id, false);
     let error = state.track_error(&id, false);
-    let label = if pending { "Detaching…" } else { "Detach" };
+    let label = tr(lang, if pending { "切り離し中…" } else { "切り離す" });
     line.push_child(action_button(
         format!("detach-{id}"),
         label,
@@ -208,7 +220,7 @@ fn work_list(state: &State, t: &Theme) -> El {
         list.push_child(inline_error(error, t));
     } else if state.work_items().is_empty() {
         list.push_child(
-            text("Loading…")
+            text(tr(state.settings.lang(), "読み込み中…"))
                 .font(type_scale::SM)
                 .color(t.foreground_muted),
         );
@@ -260,7 +272,7 @@ fn work_row(state: &State, item: &AgentBackgroundWorkItem, now: i64, t: &Theme) 
     let mut line = row().w_full().center_y().gap(8.0).child(details);
     if state.tracks.features.stop && item.can_stop == Some(true) && item.stop_token.is_some() {
         let pending = state.track_pending(&item.id, true);
-        let label = if pending { "Stopping…" } else { "Stop" };
+        let label = tr(state.settings.lang(), if pending { "停止中…" } else { "停止" });
         let task = item.clone();
         line.push_child(action_button(
             format!("stop-{}", item.id),

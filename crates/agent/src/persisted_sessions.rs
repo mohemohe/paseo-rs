@@ -48,27 +48,12 @@ pub fn claude_project_dir(root: &Path, cwd: &Path) -> PathBuf {
 
 #[cfg(target_os = "macos")]
 fn normalize_project_path(path: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, str> {
+    use unicode_normalization::UnicodeNormalization;
+
     if path.is_ascii() {
         return path;
     }
-    // Use the system Unicode normalizer without loading user Perl modules.
-    std::process::Command::new("/usr/bin/perl")
-        .env_clear()
-        .args([
-            "-T",
-            "-CAO",
-            "-MUnicode::Normalize=NFC",
-            "-e",
-            "print NFC($ARGV[0])",
-            "--",
-        ])
-        .arg(path.as_ref())
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .and_then(|out| String::from_utf8(out.stdout).ok())
-        .map(std::borrow::Cow::Owned)
-        .unwrap_or(path)
+    std::borrow::Cow::Owned(path.as_ref().nfc().collect::<String>())
 }
 
 fn encode(path: &str) -> String {
@@ -520,6 +505,14 @@ mod tests {
             encode(&"a".repeat(201)),
             format!("{}-rkvsv5", "a".repeat(200))
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn normalize_project_path_composes_and_preserves_nfc() {
+        assert_eq!(normalize_project_path("か\u{3099}/e\u{301}".into()), "が/é");
+        assert_eq!(normalize_project_path("が/é".into()), "が/é");
+        assert_eq!(normalize_project_path("a/b".into()), "a/b");
     }
 
     #[cfg(target_os = "macos")]

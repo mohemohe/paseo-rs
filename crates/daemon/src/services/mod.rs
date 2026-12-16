@@ -14,6 +14,9 @@ use crate::integrations::DaemonIntegrations;
 pub(crate) mod agent;
 pub(crate) mod agent_skills;
 pub(crate) mod browser;
+// Used by the agent transport once browser tool registration is wired up.
+#[allow(dead_code)]
+pub mod browser_tools;
 pub(crate) mod clients;
 mod collation;
 pub(crate) mod connected_hosts;
@@ -195,6 +198,8 @@ impl DaemonServices {
             )),
         ));
         agent.set_schedule_service(Arc::downgrade(&schedule));
+        let browser = browser::BrowserToolsBroker::default();
+        agent.set_browser_mcp(browser.clone(), daemon_config.clone());
         Self {
             connected_hosts: connected_hosts::ConnectedHostsService::new(
                 &paseo_home,
@@ -210,7 +215,7 @@ impl DaemonServices {
             launch,
             started: std::time::Instant::now(),
             listen,
-            browser: Default::default(),
+            browser,
             download_tokens: Default::default(),
             file_observers: Default::default(),
             agent_skills: agent_skills::AgentSkills::new(

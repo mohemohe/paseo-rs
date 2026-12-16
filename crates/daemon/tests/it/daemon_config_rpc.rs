@@ -429,13 +429,6 @@ async fn ignored_unchanged_and_invalid_patches_preserve_bytes_and_emit_nothing()
     daemon.shutdown().await.unwrap();
 }
 
-fn free_address() -> std::net::SocketAddr {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-}
-
 #[tokio::test]
 async fn reload_reconciles_extra_listeners_without_interrupting_retained_connections() {
     let home = tempfile::tempdir().unwrap();
@@ -445,13 +438,13 @@ async fn reload_reconciles_extra_listeners_without_interrupting_retained_connect
     save("0");
     let daemon = start(home.path()).await;
     let mut client = Client::connect(&daemon, None).await;
-    let extra = free_address();
+    let extra = crate::ports::reserved_addr();
     save(&format!("0,{extra}"));
     reload(&mut client, &["daemon.listen"], &[], &[]).await;
     let (mut socket, _) = connect_async(format!("ws://{extra}/ws")).await.unwrap();
     reload(&mut client, &[], &[], &[]).await;
 
-    let other = free_address();
+    let other = crate::ports::reserved_addr();
     save(&format!("0,{extra},{other},{extra}"));
     reload(&mut client, &["daemon.listen"], &[], &[]).await;
     assert_eq!(daemon.extra_local_addrs(), vec![extra, other]);
@@ -473,7 +466,23 @@ async fn reload_reconciles_extra_listeners_without_interrupting_retained_connect
 
     save("0");
     reload(&mut client, &["daemon.listen"], &[], &[]).await;
-    assert!(tokio::net::TcpStream::connect(extra).await.is_err());
+    assert!(daemon.extra_local_addrs().is_empty());
+    // Reload joins the accept tasks before replying. Probe the TCP endpoint
+    // separately, since another process can briefly reuse the released port.
+    timeout(Duration::from_secs(10), async {
+        loop {
+            match tokio::net::TcpStream::connect(extra).await {
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => break,
+                Err(error) => panic!("unexpected error connecting to {extra}: {error}"),
+                Ok(stream) => {
+                    drop(stream);
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("removed listener {extra} did not refuse connections"));
     timeout(Duration::from_secs(5), async {
         while let Some(Ok(frame)) = socket.next().await {
             if frame.is_close() {
@@ -484,7 +493,7 @@ async fn reload_reconciles_extra_listeners_without_interrupting_retained_connect
     .await
     .unwrap();
     reload(&mut client, &[], &[], &[]).await;
-    save(&free_address().to_string());
+    save(&crate::ports::reserved_addr().to_string());
     reload(&mut client, &[], &["daemon.listen"], &[]).await;
     let _fresh = Client::connect(&daemon, None).await;
     daemon.shutdown().await.unwrap();
@@ -498,7 +507,7 @@ async fn reload_replies_before_closing_its_own_extra_listener() {
     let daemon = start(home.path()).await;
     let mut client = Client::connect(&daemon, None).await;
     reload(&mut client, &[], &[], &[]).await;
-    let extra = free_address();
+    let extra = crate::ports::reserved_addr();
     let listen = format!("127.0.0.1:6767,{extra}");
     fs::write(&path, json!({"daemon":{"listen":listen}}).to_string()).unwrap();
     reload(&mut client, &["daemon.listen"], &[], &[]).await;
@@ -593,7 +602,7 @@ async fn listen_restart_is_sticky_but_override_is_only_reported_on_change() {
                 reload(&mut client, &[], &["daemon.listen"], &[]).await;
             }
         }
-        let extra = free_address();
+        let extra = crate::ports::reserved_addr();
         let listen = format!("127.0.0.1:6767,{extra}");
         fs::write(&path, json!({"daemon":{"listen":listen}}).to_string()).unwrap();
         if listen_override {

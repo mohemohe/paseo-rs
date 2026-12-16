@@ -17,16 +17,21 @@ pub(super) async fn run(
                 let config = client
                     .get_daemon_config()
                     .await
-                    .map_err(plugin_error_message)?;
+                    .map_err(|e| plugin_error_message(&connector.lang, e))?;
                 if !config.plugins_enabled.unwrap_or(false)
-                    && !set_plugins_enabled(&mut client, true).await?
+                    && !set_plugins_enabled(&connector.lang, &mut client, true).await?
                 {
-                    return Err("Plugins are disabled".into());
+                    return Err(tr(connector.lang.get(), "プラグインが無効になっています").into());
                 }
-                install_plugin(&mut client, PluginInstallSource::Registry(source)).await?;
+                install_plugin(
+                    &connector.lang,
+                    &mut client,
+                    PluginInstallSource::Registry(source),
+                )
+                .await?;
             }
             Operation::Remove(id) => {
-                remove_plugin(&mut client, id).await?;
+                remove_plugin(&connector.lang, &mut client, id).await?;
             }
         }
         Ok(())
@@ -50,12 +55,13 @@ pub(super) async fn preview(connector: &ComposerConnector, server_id: String) ->
                     )
                 ) || (code.is_none() && {
                     let message = message.to_ascii_lowercase();
-                    message.starts_with("unknown request") || message.starts_with("unsupported request")
+                    message.starts_with("unknown request")
+                        || message.starts_with("unsupported request")
                 }) =>
             {
                 Ok(Vec::new())
             }
-            result => result.map_err(plugin_error_message),
+            result => result.map_err(|e| plugin_error_message(&connector.lang, e)),
         }
     }
     .await;
@@ -72,7 +78,7 @@ pub(super) async fn apply(
             .await?
             .apply_plugin_updates(proposals)
             .await
-            .map_err(plugin_error_message)
+            .map_err(|e| plugin_error_message(&connector.lang, e))
     }
     .await;
     BridgeEvent::HostPluginUpdateApplied { server_id, result }

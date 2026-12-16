@@ -1,7 +1,7 @@
 use super::*;
 use crate::preferences::SendShortcut;
 use crate::shortcuts::{self as bindings, Binding};
-use crate::view::action_button;
+use crate::view::{action_button, sidebar::shortcut_chord};
 
 pub(super) fn shortcuts_page(state: &State, t: &Theme) -> El {
     let lang = state.settings.lang();
@@ -20,6 +20,7 @@ pub(super) fn shortcuts_page(state: &State, t: &Theme) -> El {
             t.surface3,
             t.foreground,
             |s, _| {
+                s.shortcut_pending = None;
                 s.shortcut_capture = None;
                 s.prefs.reset_shortcut(None);
             },
@@ -72,6 +73,7 @@ fn shortcut_row(state: &State, binding: &Binding, t: &Theme) -> El {
             t.surface3,
             t.foreground,
             move |s, tx| {
+                s.shortcut_pending = None;
                 s.shortcut_capture = None;
                 handler(s, id);
                 if s.shortcut_capture.is_some() {
@@ -81,29 +83,55 @@ fn shortcut_row(state: &State, binding: &Binding, t: &Theme) -> El {
         )
     };
     let mut controls = row().gap(6.).center_y();
-    let hint = if state.shortcut_capture == Some(id) {
-        controls.push_child(button("cancel", "キャンセル", |_, _| {}));
-        Some(
-            tr(
-                lang,
-                if binding.indexed() {
-                    "最後に1〜9の数字を入力してください。"
-                } else {
-                    "ショートカットを押してください..."
+    let hint = if let Some(capture) = state.shortcut_capture.as_ref().filter(|c| c.id == id) {
+        let labels = capture.labels();
+        let empty = labels.is_empty();
+        let combo = capture.combo();
+        let complete = combo.is_some();
+        if !empty {
+            controls.push_child(shortcut_chord(labels, t).key(format!("shortcut-keys-{id}")));
+            let done = tr(lang, "完了 (ショートカット)").trim_end_matches(" (ショートカット)");
+            controls.push_child(action_button(
+                format!("shortcut-done-{id}"),
+                done,
+                format!("{label} {done}"),
+                complete,
+                t.surface3,
+                t.foreground,
+                move |s, _| {
+                    if let Some(combo) = &combo {
+                        s.prefs.set_shortcut(id, Some(combo.clone()));
+                        s.shortcut_pending = None;
+                        s.shortcut_capture = None;
+                    }
                 },
-            )
-            .to_owned(),
-        )
+            ));
+        }
+        controls.push_child(button("cancel", "キャンセル", |_, _| {}));
+        if !complete && binding.indexed() {
+            Some(tr(lang, "最後に1〜9の数字を入力してください。").to_owned())
+        } else if empty {
+            Some(tr(lang, "ショートカットを押してください...").to_owned())
+        } else {
+            None
+        }
     } else {
-        let keys = binding.keys(&state.prefs);
-        controls.push_child(value_text(
-            format!("shortcut-keys-{id}"),
-            keys.as_deref().unwrap_or(tr(lang, "未設定")).to_owned(),
-            t,
+        let keys = binding.labels(&state.prefs);
+        let key = format!("shortcut-keys-{id}");
+        controls.push_child(match keys.as_deref() {
+            None => value_text(key, tr(lang, "未設定"), t),
+            Some([single]) => value_text(key, single.clone(), t),
+            Some(labels) => shortcut_chord(labels.to_vec(), t).key(key),
+        });
+        controls.push_child(button(
+            "edit",
+            if lang == Lang::En {
+                "再割り当て"
+            } else {
+                "変更"
+            },
+            |s, id| s.shortcut_capture = Some(bindings::Capture::new(id)),
         ));
-        controls.push_child(button("edit", if lang == Lang::En { "再割り当て" } else { "変更" }, |s, id| {
-            s.shortcut_capture = Some(id)
-        }));
         if keys.is_some() {
             controls.push_child(button("clear", "クリア", |s, id| {
                 s.prefs.set_shortcut(id, None)
@@ -131,6 +159,65 @@ mod tests {
     use rune::{Env, Key, KeyEvent, Runtime};
 
     #[test]
+    fn japanese_capture_edits_and_round_trips_a_sequence() {
+        let mut state = State::default();
+        crate::scenes::settings_scene(&mut state);
+        state.settings_section = SettingsSection::Shortcuts;
+        let mut rt = Runtime::new(state, crate::view, (1280., 800.), Env::new(true, 1.));
+        rt.on_key = crate::spec().on_key;
+        rt.frame(0.);
+        let id = bindings::COMMAND_CENTER;
+        let edit = format!("shortcut-edit-{id}");
+        let done = format!("shortcut-done-{id}");
+        let shown = |rt: &Runtime<State>, label: &str| {
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some(label))
+        };
+        let mut first = KeyEvent::from(Key::Command('k'));
+        first.mods.cmd = true;
+        let first_name = if cfg!(target_os = "macos") {
+            "Cmd+K"
+        } else {
+            "Ctrl+K"
+        };
+        let first_label = rune::Chord::parse(first_name).unwrap().label();
+        assert!(rt.find(&done).is_none());
+        rt.click(&edit);
+        assert!(rt.find(&done).is_none());
+        rt.key(first.clone());
+        rt.repeat_key(first);
+        rt.key(Key::Text("x".into()).into());
+        rt.frame(0.);
+        assert!(shown(&rt, "完了"));
+        assert!(shown(&rt, "X"));
+        rt.key(Key::Backspace.into());
+        rt.key(Key::Text("j".into()).into());
+        rt.frame(0.);
+        assert!(shown(&rt, &first_label));
+        assert!(shown(&rt, "J"));
+        assert!(!shown(&rt, "X"));
+        assert!(rt.state.prefs.shortcut_overrides().is_none());
+        rt.click(&done);
+        assert_eq!(
+            rt.state.prefs.shortcut_overrides().unwrap()[id],
+            format!("{first_name} J")
+        );
+        assert_eq!(bindings::caps(id, &rt.state), [first_label, "J".into()]);
+        assert!(rt.find(&done).is_none());
+        assert!(shown(&rt, "J"));
+        rt.click(&edit);
+        rt.key(Key::Delete.into());
+        rt.key(Key::Escape.into());
+        rt.frame(0.);
+        assert!(rt.state.shortcut_capture.is_none());
+        assert_eq!(
+            rt.state.prefs.shortcut_overrides().unwrap()[id],
+            format!("{first_name} J")
+        );
+    }
+
+    #[test]
     fn english_controls_capture_clear_cancel_and_reset() {
         let mut state = State::default();
         crate::scenes::settings_scene(&mut state);
@@ -156,19 +243,22 @@ mod tests {
         assert!(shown(&rt, "Clear"));
         assert!(shown(&rt, "Rebind"));
         rt.click(&edit);
-        assert_eq!(rt.state.shortcut_capture, Some(id));
+        assert_eq!(rt.state.shortcut_capture.as_ref().map(|c| c.id), Some(id));
         assert!(shown(&rt, "Press shortcut..."));
         rt.key(key(Key::Backspace));
         rt.frame(0.);
-        assert_eq!(rt.state.shortcut_capture, Some(id));
+        assert_eq!(rt.state.shortcut_capture.as_ref().map(|c| c.id), Some(id));
         rt.key(key(Key::Escape));
         rt.frame(0.);
-        assert_eq!(rt.state.shortcut_capture, None);
+        assert!(rt.state.shortcut_capture.is_none());
         assert!(rt.state.prefs.shortcut_overrides().is_none());
         rt.frame(0.);
         rt.click(&edit);
         rt.key(key(Key::Delete));
         rt.frame(0.);
+        assert!(shown(&rt, "Done"));
+        assert!(rt.state.prefs.shortcut_overrides().is_none());
+        rt.click(&format!("shortcut-done-{id}"));
         assert_eq!(rt.state.prefs.shortcut_overrides().unwrap()[id], "Delete");
         assert!(shown(&rt, "Reset all"));
         rt.click(&clear);
@@ -184,5 +274,33 @@ mod tests {
         rt.click(&clear);
         rt.click("shortcut-reset-all");
         assert!(rt.state.prefs.shortcut_overrides().is_none());
+    }
+
+    #[test]
+    fn clearing_or_resetting_discards_a_pending_sequence() {
+        let id = bindings::COMMAND_CENTER;
+        for button in [
+            format!("shortcut-clear-{id}"),
+            format!("shortcut-reset-{id}"),
+            "shortcut-reset-all".into(),
+        ] {
+            let mut state = State::default();
+            crate::scenes::settings_scene(&mut state);
+            state.settings_section = SettingsSection::Shortcuts;
+            state.prefs.set_shortcut(id, Some("Mod+K J".into()));
+            let mut rt = Runtime::new(state, crate::view, (1280., 800.), Env::new(true, 1.));
+            rt.on_key = crate::spec().on_key;
+            rt.frame(0.);
+            let mut first = KeyEvent::from(Key::Command('k'));
+            first.mods.cmd = true;
+            rt.key(first);
+            rt.frame(0.);
+            assert!(rt.state.shortcut_pending.is_some());
+            rt.click(&button);
+            assert!(rt.state.shortcut_pending.is_none(), "{button}");
+            rt.key(Key::Text("j".into()).into());
+            rt.frame(0.);
+            assert!(rt.state.command_center.is_none());
+        }
     }
 }

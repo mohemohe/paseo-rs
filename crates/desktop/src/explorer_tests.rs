@@ -300,7 +300,9 @@ fn explorer_search_debounces_and_reveals_nested_matches() {
     m.search = rune::TextEdit::new(" api ");
     m.search_changed(now + SEARCH_DELAY);
     s.apply_explorer(&id, "a", first, Err("stale".into()));
-    assert_eq!(s.explorer_model().unwrap().empty_search_message(), "Searching files...");
+    let model = s.explorer_model().unwrap();
+    assert_eq!(model.empty_search_message(Lang::Ja), "ファイルを検索中…");
+    assert_eq!(model.empty_search_message(Lang::En), "Searching files...");
     assert!(s.poll_explorer_search(now + SEARCH_DELAY * 2));
     let BridgeCommand::ExplorerSearch { query, cwd, generation, .. } = rx.try_recv().unwrap() else {
         panic!("missing second search");
@@ -493,7 +495,7 @@ fn explorer_external_open_records_only_local_targets() {
     let mut s = State::default();
     let folder = s.explorer_copy_path("src", false);
     let file = s.explorer_copy_path("src/lib.rs", false);
-    assert_eq!(s.explorer_external_label(true).as_deref(), Some("Open in VS Code"));
+    assert_eq!(s.explorer_external_label(true).as_deref(), Some("VS Codeで開く"));
     s.explorer_open_external("src", true);
     s.explorer_open_external("src/lib.rs", false);
     s.explorer_open_default_app("src/lib.rs");

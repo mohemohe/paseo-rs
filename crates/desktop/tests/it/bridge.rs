@@ -378,7 +378,7 @@ async fn bridge_reports_distinct_error_when_daemon_is_missing() {
         unreachable!()
     };
     assert!(
-        reason.starts_with("daemon unreachable:"),
+        reason.starts_with("デーモンに接続できません:"),
         "missing daemon should be distinct from startup failure: {reason}"
     );
     assert!(

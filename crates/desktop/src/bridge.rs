@@ -60,6 +60,7 @@ use crate::composer::{
     ConfigChange, DraftControlsQuery, ForkSetup, NewAgentRequest, OutgoingMessage, ProviderCatalog,
     ProviderNotice, SendBehavior, ToggleControl, UploadedFile,
 };
+use crate::i18n::{Lang, LangHandle, tr, trf};
 use crate::plugin_panel::{PluginPanelCommand, PluginPanelSupervisor};
 use crate::schedules::{AgentDirectory, Reply as ScheduleReply, Request as ScheduleRequest};
 use crate::sidebar_model::{ProjectInfo, UsageReportView};
@@ -133,7 +134,7 @@ const TIMELINE_CATCH_UP_MAX_PAGES: usize = 5;
 /// Session events the desktop renders, owned through
 /// `session.events.set_subscription.request` (a subset of upstream's
 /// `session-context.tsx` set). A modern daemon delivers them only through it.
-const DESKTOP_SESSION_EVENTS: [SessionEventSubscription; 11] = [
+const DESKTOP_SESSION_EVENTS: [SessionEventSubscription; 12] = [
     // Upstream's directory sync observes `project.update` (renames, adds and removals of
     // projects, including those without workspaces).
     SessionEventSubscription::ProjectUpdate,
@@ -141,6 +142,7 @@ const DESKTOP_SESSION_EVENTS: [SessionEventSubscription; 11] = [
     SessionEventSubscription::AgentPermissionRequest,
     SessionEventSubscription::AgentPermissionResolved,
     SessionEventSubscription::AgentAttentionRequired,
+    SessionEventSubscription::TerminalAttentionRequired,
     SessionEventSubscription::StatusUsageReportChanged,
     SessionEventSubscription::StatusPluginCatalogChanged,
     SessionEventSubscription::StatusPluginSettingsChanged,
@@ -322,6 +324,7 @@ const DIAGNOSTICS_TIMEOUT: Duration = Duration::from_secs(60);
 /// One probe per socket. Retry replaces both pending requests, so a late pong
 /// or report can never satisfy the new run. Only the report uses the UI id.
 struct DiagnosticsProbe {
+    lang: LangHandle,
     server_id: String,
     request_id: String,
     ping_id: String,
@@ -335,6 +338,7 @@ impl DiagnosticsProbe {
         server_id: String,
         request_id: String,
         supported: bool,
+        lang: LangHandle,
     ) -> (Self, Vec<SessionInboundMessage>) {
         let ping_id = format!("{request_id}-ping");
         let mut messages = vec![SessionInboundMessage::Ping {
@@ -348,6 +352,7 @@ impl DiagnosticsProbe {
         }
         (
             Self {
+                lang,
                 server_id,
                 request_id,
                 ping_id,
@@ -379,10 +384,10 @@ impl DiagnosticsProbe {
 
     fn expire(&mut self, elapsed: Duration) -> Option<BridgeEvent> {
         if self.ping_pending && elapsed >= PING_TIMEOUT {
-            return Some(self.latency(Err("timed out".into())));
+            return Some(self.latency(Err(tr(self.lang.get(), "タイムアウトしました").into())));
         }
         if self.report_pending && elapsed >= DIAGNOSTICS_TIMEOUT {
-            return Some(self.report(Err("timed out".into())));
+            return Some(self.report(Err(tr(self.lang.get(), "タイムアウトしました").into())));
         }
         None
     }
@@ -399,7 +404,7 @@ impl DiagnosticsProbe {
                 Some(self.latency(if elapsed < PING_TIMEOUT {
                     Ok(elapsed)
                 } else {
-                    Err("timed out".into())
+                    Err(tr(self.lang.get(), "タイムアウトしました").into())
                 }))
             }
             Ok(SessionOutboundMessage::DiagnosticsResponse { payload })
@@ -408,7 +413,7 @@ impl DiagnosticsProbe {
                 Some(self.report(if elapsed < DIAGNOSTICS_TIMEOUT {
                     Ok(payload.diagnostic.clone())
                 } else {
-                    Err("timed out".into())
+                    Err(tr(self.lang.get(), "タイムアウトしました").into())
                 }))
             }
             Err(
@@ -1204,6 +1209,7 @@ impl FileRequest {
         &mut self,
         client: &mut DaemonClient,
         subscriptions: &mut HashMap<String, String>,
+        lang: &LangHandle,
     ) -> Result<FileReply, String> {
         use paseo_protocol::{FileVersion, FileVersionKind};
         match &mut self.operation {
@@ -1218,41 +1224,55 @@ impl FileRequest {
                     match response.initial {
                         FileVersion::Ready { size, kind, .. } => {
                             if matches!(kind, Some(FileVersionKind::Binary | FileVersionKind::Image)) {
-                                return Ok(FileReply::ReadOnly(BINARY));
+                                return Ok(FileReply::ReadOnly(tr(lang.get(), BINARY)));
                             }
                             if size > MAX_DISPLAY_BYTES {
-                                return Ok(FileReply::ReadOnly(TOO_LARGE));
+                                return Ok(FileReply::ReadOnly(tr(lang.get(), TOO_LARGE)));
                             }
                         }
-                        FileVersion::Missing { .. } => return Err("ファイルはディスク上から削除されました".into()),
+                        FileVersion::Missing { .. } => {
+                            return Err(
+                                tr(lang.get(), "ファイルはディスク上から削除されました").into()
+                            );
+                        }
                         FileVersion::Error { error, .. } => return Err(error),
                     }
                 }
                 let file = match client.read_file_bytes(cwd, path, Some(MAX_DISPLAY_BYTES)).await {
                     Ok(file) => file,
-                    Err(error) => return match error.to_string().as_str() {
-                        "File is too large to display" | "file size mismatch" | "missing file content" =>
-                            Ok(FileReply::ReadOnly(TOO_LARGE)),
-                        "missing file" => Err("ファイルを読み込めませんでした。".into()),
-                        _ => Err(error.to_string()),
-                    },
+                    Err(error) => {
+                        return match error.to_string().as_str() {
+                            "File is too large to display"
+                            | "file size mismatch"
+                            | "missing file content" => {
+                                Ok(FileReply::ReadOnly(tr(lang.get(), TOO_LARGE)))
+                            }
+                            "missing file" => {
+                                Err(tr(lang.get(), "ファイルの読み込みに失敗しました").into())
+                            }
+                            _ => Err(error.to_string()),
+                        };
+                    }
                 };
                 if file.encoding != paseo_protocol::FileTransferEncoding::Utf8 {
-                    return Ok(FileReply::ReadOnly(BINARY));
+                    return Ok(FileReply::ReadOnly(tr(lang.get(), BINARY)));
                 }
                 let Ok(text) = String::from_utf8(file.bytes) else {
-                    return Ok(FileReply::ReadOnly(BINARY));
+                    return Ok(FileReply::ReadOnly(tr(lang.get(), BINARY)));
                 };
-                Ok(file_content(paseo_protocol::FileExplorerFile {
-                    path: path.clone(),
-                    kind: "text".into(),
-                    encoding: "utf-8".into(),
-                    content: Some(text),
-                    mime_type: Some(file.mime),
-                    size: file.size,
-                    modified_at: file.modified_at,
-                    revision: file.revision,
-                }))
+                Ok(file_content(
+                    lang.get(),
+                    paseo_protocol::FileExplorerFile {
+                        path: path.clone(),
+                        kind: "text".into(),
+                        encoding: "utf-8".into(),
+                        content: Some(text),
+                        mime_type: Some(file.mime),
+                        size: file.size,
+                        modified_at: file.modified_at,
+                        revision: file.revision,
+                    },
+                ))
             }
             FileOperation::Write {
                 cwd, path, content, expected_modified_at, expected_revision,
@@ -1269,13 +1289,13 @@ impl FileRequest {
     }
 }
 
-fn file_content(file: paseo_protocol::FileExplorerFile) -> FileReply {
+fn file_content(lang: Lang, file: paseo_protocol::FileExplorerFile) -> FileReply {
     if file.kind != "text" || file.encoding != "utf-8" {
-        FileReply::ReadOnly(BINARY)
+        FileReply::ReadOnly(tr(lang, BINARY))
     } else if file.size > MAX_DISPLAY_BYTES
         || file.content.as_ref().is_none_or(|text| text.len() as u64 != file.size)
     {
-        FileReply::ReadOnly(TOO_LARGE)
+        FileReply::ReadOnly(tr(lang, TOO_LARGE))
     } else {
         FileReply::Content(file)
     }
@@ -1293,17 +1313,29 @@ fn file_tab_never_edits_binary_oversized_or_partial_content() {
         modified_at: "now".into(),
         revision: None,
     };
-    assert!(matches!(file_content(file.clone()), FileReply::Content(_)));
+    assert!(matches!(
+        file_content(Lang::Ja, file.clone()),
+        FileReply::Content(_)
+    ));
     file.size = 4;
-    assert_eq!(file_content(file.clone()), FileReply::ReadOnly(TOO_LARGE));
+    assert_eq!(
+        file_content(Lang::Ja, file.clone()),
+        FileReply::ReadOnly(TOO_LARGE)
+    );
     file.size = MAX_EDITABLE_BYTES + 1;
     file.content = Some("x".repeat(file.size as usize));
-    assert!(matches!(file_content(file.clone()), FileReply::Content(_)));
+    assert!(matches!(
+        file_content(Lang::Ja, file.clone()),
+        FileReply::Content(_)
+    ));
     file.size = MAX_DISPLAY_BYTES + 1;
-    assert_eq!(file_content(file.clone()), FileReply::ReadOnly(TOO_LARGE));
+    assert_eq!(
+        file_content(Lang::Ja, file.clone()),
+        FileReply::ReadOnly(TOO_LARGE)
+    );
     file.kind = "binary".into();
     file.content = None;
-    assert_eq!(file_content(file), FileReply::ReadOnly(BINARY));
+    assert_eq!(file_content(Lang::Ja, file), FileReply::ReadOnly(BINARY));
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1402,6 +1434,7 @@ async fn http_download(
     token: &str,
     destination: &Path,
     size: Option<u64>,
+    lang: &LangHandle,
 ) -> io::Result<()> {
     use tokio::io::{AsyncWriteExt, BufReader, BufWriter};
     // Both daemons issue URL-safe tokens. Reject unexpected request delimiters.
@@ -1409,7 +1442,10 @@ async fn http_download(
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
     {
-        return Err(io::Error::other("Invalid file download token"));
+        return Err(io::Error::other(tr(
+            lang.get(),
+            "ファイルのダウンロードトークンが無効です",
+        )));
     }
     let request = format!(
         "GET /api/files/download?token={token} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
@@ -1431,9 +1467,12 @@ async fn http_download(
     let file = options.open(&path).await?;
     let partial = PartialDownload(path);
     let mut writer = BufWriter::with_capacity(128 * 1024, file);
-    let received = read_download_response(BufReader::new(stream), &mut writer).await?;
+    let received = read_download_response(BufReader::new(stream), &mut writer, lang).await?;
     if size.is_some_and(|expected| expected != received) {
-        return Err(io::Error::other("File transfer incomplete or file changed"));
+        return Err(io::Error::other(tr(
+            lang.get(),
+            "ファイルの転送が完了していないか、ファイルが変更されました",
+        )));
     }
     writer.flush().await?;
     #[cfg(unix)]
@@ -1458,9 +1497,13 @@ async fn http_download(
 async fn read_download_response(
     mut reader: impl tokio::io::AsyncBufRead + Unpin,
     writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    lang: &LangHandle,
 ) -> io::Result<u64> {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
-    async fn line(reader: &mut (impl tokio::io::AsyncBufRead + Unpin)) -> io::Result<String> {
+    async fn line(
+        reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+        lang: &LangHandle,
+    ) -> io::Result<String> {
         let mut value = String::new();
         time::timeout(
             DOWNLOAD_IDLE_TIMEOUT,
@@ -1468,33 +1511,41 @@ async fn read_download_response(
         )
         .await??;
         if !value.ends_with("\r\n") {
-            return Err(io::Error::other("Invalid HTTP download response"));
+            return Err(io::Error::other(tr(
+                lang.get(),
+                "ダウンロード時のHTTP応答が不正です",
+            )));
         }
         value.truncate(value.len() - 2);
         Ok(value)
     }
 
-    let status = line(&mut reader).await?;
+    let status = line(&mut reader, lang).await?;
     let mut fields = status.split_ascii_whitespace();
     if !matches!(fields.next(), Some("HTTP/1.0" | "HTTP/1.1")) {
-        return Err(io::Error::other("Invalid HTTP download status"));
+        return Err(io::Error::other(tr(
+            lang.get(),
+            "ダウンロード時のHTTPステータスが不正です",
+        )));
     }
     let code = fields.next().unwrap_or_default();
     if code != "200" {
-        return Err(io::Error::other(format!(
-            "File download failed (HTTP {code})"
+        return Err(io::Error::other(trf(
+            lang.get(),
+            "ファイルのダウンロードに失敗しました (HTTP {0})",
+            &[code],
         )));
     }
     let mut length = None;
     let mut chunked = false;
     loop {
-        let header = line(&mut reader).await?;
+        let header = line(&mut reader, lang).await?;
         if header.is_empty() {
             break;
         }
         let (name, value) = header
             .split_once(':')
-            .ok_or_else(|| io::Error::other("Invalid header"))?;
+            .ok_or_else(|| io::Error::other(tr(lang.get(), "ヘッダーが不正です")))?;
         if name.eq_ignore_ascii_case("content-length") {
             length = Some(value.trim().parse::<u64>().map_err(io::Error::other)?);
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
@@ -1505,15 +1556,20 @@ async fn read_download_response(
     let mut buffer = vec![0; 64 * 1024];
     loop {
         let size = if chunked {
-            let header = line(&mut reader).await?;
+            let header = line(&mut reader, lang).await?;
             let size = header.split(';').next().unwrap_or_default().trim();
             u64::from_str_radix(size, 16).map_err(io::Error::other)?
         } else {
-            length.ok_or_else(|| io::Error::other("Missing download length"))?
+            length.ok_or_else(|| {
+                io::Error::other(tr(
+                    lang.get(),
+                    "ダウンロードするデータの長さが指定されていません",
+                ))
+            })?
         };
         if size == 0 {
             if chunked {
-                while !line(&mut reader).await?.is_empty() {}
+                while !line(&mut reader, lang).await?.is_empty() {}
             }
             return Ok(received);
         }
@@ -1521,7 +1577,10 @@ async fn read_download_response(
         while body.limit() != 0 {
             let n = time::timeout(DOWNLOAD_IDLE_TIMEOUT, body.read(&mut buffer)).await??;
             if n == 0 {
-                return Err(io::Error::other("Incomplete download"));
+                return Err(io::Error::other(tr(
+                    lang.get(),
+                    "ダウンロードが完了していません",
+                )));
             }
             writer.write_all(&buffer[..n]).await?;
             received += n as u64;
@@ -1529,18 +1588,41 @@ async fn read_download_response(
         if !chunked {
             return Ok(received);
         }
-        if !line(&mut reader).await?.is_empty() {
-            return Err(io::Error::other("Invalid download chunk"));
+        if !line(&mut reader, lang).await?.is_empty() {
+            return Err(io::Error::other(tr(
+                lang.get(),
+                "ダウンロードしたデータのチャンクが不正です",
+            )));
         }
     }
 }
 
 #[tokio::test]
+async fn download_errors_follow_the_current_language() {
+    let lang = LangHandle::new(Lang::En);
+    let worker = lang.clone();
+    let response = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
+    for (language, expected) in [
+        (Lang::En, "File download failed (HTTP 403)"),
+        (Lang::Ja, "ファイルのダウンロードに失敗しました (HTTP 403)"),
+    ] {
+        lang.set(language);
+        let error = read_download_response(&response[..], &mut Vec::new(), &worker)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), expected);
+    }
+}
+
+#[tokio::test]
 async fn explorer_download_decodes_chunks_and_rejects_failed_or_incomplete_responses() {
+    let lang = LangHandle::new(Lang::Ja);
     let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n\xff\0\r\n1\r\nA\r\n0\r\n\r\n";
     let mut bytes = Vec::new();
     assert_eq!(
-        read_download_response(&response[..], &mut bytes).await.unwrap(),
+        read_download_response(&response[..], &mut bytes, &lang)
+            .await
+            .unwrap(),
         3
     );
     assert_eq!(bytes, b"\xff\0A");
@@ -1548,7 +1630,11 @@ async fn explorer_download_decodes_chunks_and_rejects_failed_or_incomplete_respo
         b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".as_slice(),
         b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nab".as_slice(),
     ] {
-        assert!(read_download_response(bad, &mut bytes).await.is_err());
+        assert!(
+            read_download_response(bad, &mut bytes, &lang)
+                .await
+                .is_err()
+        );
     }
 }
 
@@ -1571,7 +1657,8 @@ async fn explorer_download_over_unix_preserves_destination_on_short_body() {
             .await
             .unwrap();
     };
-    let download = http_download(client, "localhost", "test", &destination, Some(3));
+    let lang = LangHandle::new(Lang::Ja);
+    let download = http_download(client, "localhost", "test", &destination, Some(3), &lang);
     let ((), result) = tokio::join!(serve, download);
     assert!(result.is_err());
     assert_eq!(std::fs::read(destination).unwrap(), b"original");
@@ -1582,6 +1669,7 @@ async fn explorer_download_token(
     client: &mut DaemonClient,
     cwd: &str,
     path: &str,
+    lang: &LangHandle,
 ) -> Result<(String, Option<u64>), String> {
     let metadata = client
         .file_download_token(cwd, path)
@@ -1590,7 +1678,10 @@ async fn explorer_download_token(
     if let Some(error) = metadata.error.0 {
         return Err(error);
     }
-    let token = metadata.token.0.ok_or("Missing file download token")?;
+    let token = metadata
+        .token
+        .0
+        .ok_or_else(|| tr(lang.get(), "ファイルのダウンロードトークンがありません"))?;
     Ok((token, metadata.size.0))
 }
 
@@ -1599,12 +1690,14 @@ async fn download_explorer_file(
     token: String,
     size: Option<u64>,
     destination: &Path,
+    lang: &LangHandle,
 ) -> Result<ExplorerReply, String> {
     download_with_config(
         transport,
         token,
         size,
         destination,
+        lang,
         paseo_core::tls::client_config,
     )
     .await
@@ -1626,6 +1719,7 @@ async fn download_with_config(
     token: String,
     size: Option<u64>,
     destination: &Path,
+    lang: &LangHandle,
     config: impl FnOnce() -> io::Result<Arc<rustls::ClientConfig>>,
 ) -> Result<ExplorerReply, String> {
     use paseo_client::DaemonTransport;
@@ -1635,7 +1729,7 @@ async fn download_with_config(
             let connect = tokio::net::TcpStream::connect(address);
             let stream = time::timeout(DOWNLOAD_IDLE_TIMEOUT, connect)
                 .await
-                .map_err(|_| "File download timed out")?
+                .map_err(|_| tr(lang.get(), "ファイルのダウンロードがタイムアウトしました"))?
                 .map_err(|e| e.to_string())?;
             if tls {
                 let name = paseo_core::tls::server_name(host).map_err(|e| e.to_string())?;
@@ -1643,11 +1737,11 @@ async fn download_with_config(
                     tokio_rustls::TlsConnector::from(config().map_err(|e| e.to_string())?);
                 let stream = time::timeout(DOWNLOAD_IDLE_TIMEOUT, connector.connect(name, stream))
                     .await
-                    .map_err(|_| "File download timed out")?
+                    .map_err(|_| tr(lang.get(), "ファイルのダウンロードがタイムアウトしました"))?
                     .map_err(|e| format!("TLS handshake with {authority} failed: {e}"))?;
-                http_download(stream, &authority, &token, destination, size).await
+                http_download(stream, &authority, &token, destination, size, lang).await
             } else {
-                http_download(stream, &authority, &token, destination, size).await
+                http_download(stream, &authority, &token, destination, size, lang).await
             }
         }
         #[cfg(unix)]
@@ -1655,11 +1749,17 @@ async fn download_with_config(
             let connect = tokio::net::UnixStream::connect(socket_path);
             let stream = time::timeout(DOWNLOAD_IDLE_TIMEOUT, connect)
                 .await
-                .map_err(|_| "File download timed out")?
+                .map_err(|_| tr(lang.get(), "ファイルのダウンロードがタイムアウトしました"))?
                 .map_err(|e| e.to_string())?;
-            http_download(stream, "localhost", &token, destination, size).await
+            http_download(stream, "localhost", &token, destination, size, lang).await
         }
-        _ => return Err("Unsupported HTTP download transport".into()),
+        _ => {
+            return Err(tr(
+                lang.get(),
+                "この接続方式ではHTTPダウンロードを利用できません",
+            )
+            .into());
+        }
     }
     .map_err(|e| e.to_string())?;
     Ok(ExplorerReply::Downloaded)
@@ -1669,19 +1769,22 @@ async fn download_over_session(
     client: &mut DaemonClient,
     cwd: &str,
     path: &str,
+    lang: &LangHandle,
 ) -> Result<Vec<u8>, String> {
     client
         .read_file_bytes(cwd, path, Some(EXPLORER_DOWNLOAD_LIMIT))
         .await
         .map(|file| file.bytes)
         .map_err(|error| match error.to_string().as_str() {
-            "missing file" => "Missing file".into(),
+            "missing file" => tr(lang.get(), "対象のファイルが見つかりません").into(),
             "missing file content" | "daemon did not provide inline file bytes" => {
-                "The daemon did not return the file contents".into()
+                tr(lang.get(), "デーモンからファイルの内容が返されませんでした").into()
             }
-            "file size mismatch" | "file exceeds declared size" => {
-                "File transfer incomplete or too large".into()
-            }
+            "file size mismatch" | "file exceeds declared size" => tr(
+                lang.get(),
+                "ファイルの転送が完了していないか、ファイルが大きすぎます",
+            )
+            .into(),
             _ => error.to_string(),
         })
 }
@@ -1721,15 +1824,21 @@ async fn explorer_session_download_exceeds_inline_limit() {
         generation: 1,
         destination: destination.clone(),
     };
-    assert_eq!(execute_explorer(&mut client, &command).await, Ok(ExplorerReply::Downloaded));
+    let lang = LangHandle::new(Lang::Ja);
+    assert_eq!(
+        execute_explorer(&mut client, &command, &lang).await,
+        Ok(ExplorerReply::Downloaded)
+    );
     let saved = std::fs::read(&destination).unwrap();
     assert_eq!(saved.len(), 51 * 1024 * 1024);
     assert_eq!(&saved[..3], &[0xff, 0, 1]);
 
     file.set_len(EXPLORER_DOWNLOAD_LIMIT + 1).unwrap();
     assert_eq!(
-        execute_explorer(&mut client, &command).await.unwrap_err(),
-        "File exceeds the 64 MB download limit"
+        execute_explorer(&mut client, &command, &lang)
+            .await
+            .unwrap_err(),
+        "ファイルがダウンロード上限の64 MBを超えています"
     );
     drop(client);
     daemon.shutdown().await.unwrap();
@@ -1838,6 +1947,7 @@ impl DiffSubscriptions {
 async fn execute_explorer(
     client: &mut DaemonClient,
     command: &BridgeCommand,
+    lang: &LangHandle,
 ) -> Result<ExplorerReply, String> {
     use ExplorerReply::*;
     let failure = |err: paseo_client::ClientError| err.to_string();
@@ -1845,7 +1955,7 @@ async fn execute_explorer(
         if success {
             Ok(())
         } else {
-            Err(error.unwrap_or_else(|| "File operation failed".into()))
+            Err(error.unwrap_or_else(|| tr(lang.get(), "ファイル操作に失敗しました").into()))
         }
     };
     match command {
@@ -1859,7 +1969,7 @@ async fn execute_explorer(
             }
             r.directory
                 .map(|d| Listed(d.entries))
-                .ok_or_else(|| "Missing directory".into())
+                .ok_or_else(|| tr(lang.get(), "ディレクトリが見つかりません").into())
         }
         BridgeCommand::ExplorerSearch { cwd, query, .. } => {
             let response = client
@@ -1891,10 +2001,9 @@ async fn execute_explorer(
                 .await
                 .map_err(failure)?;
             check(r.success, r.error.0)?;
-            r.path
-                .0
-                .map(Created)
-                .ok_or_else(|| "Missing entry path".into())
+            r.path.0.map(Created).ok_or_else(|| {
+                tr(lang.get(), "ファイルまたはディレクトリのパスがありません").into()
+            })
         }
         BridgeCommand::ExplorerRename {
             cwd, path, name, ..
@@ -1904,10 +2013,9 @@ async fn execute_explorer(
                 .await
                 .map_err(failure)?;
             check(r.success, r.error.0)?;
-            r.renamed_path
-                .0
-                .map(Renamed)
-                .ok_or_else(|| "Missing entry path".into())
+            r.renamed_path.0.map(Renamed).ok_or_else(|| {
+                tr(lang.get(), "ファイルまたはディレクトリのパスがありません").into()
+            })
         }
         BridgeCommand::ExplorerDownload {
             cwd,
@@ -1915,13 +2023,21 @@ async fn execute_explorer(
             destination,
             ..
         } => {
-            let (_, size) = explorer_download_token(client, cwd, path).await?;
+            let (_, size) = explorer_download_token(client, cwd, path, lang).await?;
             if size.is_some_and(|size| size > EXPLORER_DOWNLOAD_LIMIT) {
-                return Err("File exceeds the 64 MB download limit".into());
+                return Err(tr(
+                    lang.get(),
+                    "ファイルがダウンロード上限の64 MBを超えています",
+                )
+                .into());
             }
-            let bytes = download_over_session(client, cwd, path).await?;
+            let bytes = download_over_session(client, cwd, path, lang).await?;
             if size.is_some_and(|size| size != bytes.len() as u64) {
-                return Err("File transfer incomplete or file changed".into());
+                return Err(tr(
+                    lang.get(),
+                    "ファイルの転送が完了していないか、ファイルが変更されました",
+                )
+                .into());
             }
             tokio::fs::write(destination, bytes)
                 .await
@@ -1934,10 +2050,9 @@ async fn execute_explorer(
                 .await
                 .map_err(failure)?;
             check(r.success, r.error.0)?;
-            r.duplicated_path
-                .0
-                .map(Duplicated)
-                .ok_or_else(|| "Missing entry path".into())
+            r.duplicated_path.0.map(Duplicated).ok_or_else(|| {
+                tr(lang.get(), "ファイルまたはディレクトリのパスがありません").into()
+            })
         }
         BridgeCommand::ExplorerDelete { cwd, path, .. } => {
             let r = client.fs_entry_delete(cwd, path).await.map_err(failure)?;
@@ -1992,6 +2107,8 @@ fn attention_stored_reply_must_match_requested_agent() {
 #[derive(Clone, Debug, PartialEq)]
 pub enum BridgeEvent {
     Attention(Box<paseo_protocol::AgentAttentionRequiredPayload>),
+    TerminalAttention(Box<paseo_protocol::TerminalAttentionRequiredPayload>),
+    PluginNotification(Box<paseo_protocol::PluginNotificationPayload>),
     AttentionCleared {
         agent_id: String,
         result: Result<AttentionClear, String>,
@@ -2508,16 +2625,32 @@ pub fn composer_test_channels(
     }
 }
 
+/// Include navigation surfaces that are split out of the public runtime snapshots.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn plugin_test_diagnostics(state: &crate::state::State) -> String {
+    format!(
+        "page {:?}, projects_loaded {}, onboarding {:?}, surfaces {:?}",
+        state.page, state.projects_loaded, state.onboarding, state.plugin_surfaces
+    )
+}
+
 /// Start the dedicated bridge thread. The returned command sender is stored in desktop `State`;
 /// `events` is drained by `AppSpec::poll` on the UI thread.
 pub fn spawn(options: BridgeOptions, waker: BridgeWaker) -> io::Result<BridgeHandle> {
-    spawn_for_window(options, waker, crate::live::WindowRole::Primary)
+    spawn_for_window(
+        options,
+        waker,
+        crate::live::WindowRole::Primary,
+        LangHandle::default(),
+    )
 }
 
 pub(crate) fn spawn_for_window(
     mut options: BridgeOptions,
     waker: BridgeWaker,
     role: crate::live::WindowRole,
+    lang: LangHandle,
 ) -> io::Result<BridgeHandle> {
     if role == crate::live::WindowRole::Project {
         // Follow this home's published PID lock, including across restarts.
@@ -2539,13 +2672,24 @@ pub(crate) fn spawn_for_window(
             match runtime {
                 Ok(runtime) => {
                     let runtime_shutdown_timeout = options.daemon_shutdown_timeout;
-                    runtime.block_on(run_bridge(options, waker, command_receiver, events, role));
+                    runtime.block_on(run_bridge(
+                        options,
+                        waker,
+                        command_receiver,
+                        events,
+                        role,
+                        lang,
+                    ));
                     runtime.shutdown_timeout(runtime_shutdown_timeout);
                 }
                 Err(error) => {
                     let _ = events.send(BridgeEvent::ConnectionChanged(
                         ConnectionStatus::Disconnected {
-                            reason: format!("daemon startup failed: bridge runtime: {error}"),
+                            reason: trf(
+                                lang.get(),
+                                "デーモンの起動に失敗しました（ブリッジランタイム）: {0}",
+                                &[&error.to_string()],
+                            ),
                         },
                     ));
                     waker();
@@ -2698,6 +2842,7 @@ impl TimelineRead {
 }
 
 struct DirectoryState {
+    lang: LangHandle,
     provider_icon_hash: Option<String>,
     prs: crate::bridge_sidebar::SidebarPrs,
     checkouts: BTreeMap<String, CheckoutFacts>,
@@ -2749,6 +2894,7 @@ impl DirectoryState {
         agent_subscription: DirectorySubscription,
     ) -> Self {
         Self {
+            lang: LangHandle::default(),
             provider_icon_hash: None,
             prs: Default::default(),
             checkouts: BTreeMap::new(),
@@ -2923,19 +3069,24 @@ impl DirectoryState {
         code: Option<String>,
         message: String,
     ) -> BridgeEvent {
+        let lang = self.lang.get();
         let title = if request_id == self.workspace_subscription.request_id {
-            "Workspace list unavailable"
+            "ワークスペース一覧を取得できません"
         } else if request_id == self.agent_subscription.request_id {
-            "Agent list unavailable"
+            "エージェント一覧を取得できません"
         } else {
-            "Daemon request rejected"
+            "デーモンがリクエストを拒否しました"
         };
         let message = daemon_error_message(code, message);
         BridgeEvent::Error {
-            title: title.to_owned(),
+            title: tr(lang, title).to_owned(),
             message: match request_type {
-                Some(request_type) => format!("daemon rejected {request_type}: {message}"),
-                None => format!("daemon rejected the request: {message}"),
+                Some(request_type) => trf(
+                    lang,
+                    "デーモンが{0}を拒否しました: {1}",
+                    &[request_type, &message],
+                ),
+                None => trf(lang, "デーモンがリクエストを拒否しました: {0}", &[&message]),
             },
         }
     }
@@ -3008,6 +3159,8 @@ struct LiveSubscriptions {
     requested: HashMap<String, u64>,
     events_pending: Option<PendingSubscription>,
     events_current: Option<LiveSubscription>,
+    plugin_pending: Option<String>,
+    plugin_subscription: Option<String>,
     /// Request ids of `subscription.release.request`s awaiting their echo.
     releases: BTreeSet<String>,
 }
@@ -3110,6 +3263,23 @@ impl LiveSubscriptions {
         tracks::extend_subscriptions(client, &mut events);
         let message = client.events_subscription_request(&request_id, &events, Some(true))?;
         self.events_pending = Some(PendingSubscription::new(request_id, Vec::new()));
+        Some(message)
+    }
+
+    fn plugin_notifications_request(
+        &mut self,
+        client: &DaemonClient,
+    ) -> Option<SessionInboundMessage> {
+        if !self.owned || !setup::supports(client, "pluginNotifications") {
+            return None;
+        }
+        let request_id = new_request_id();
+        let message = client.events_subscription_request(
+            &request_id,
+            &[SessionEventSubscription::PluginNotification],
+            Some(true),
+        )?;
+        self.plugin_pending = Some(request_id);
         Some(message)
     }
 
@@ -3249,7 +3419,11 @@ impl LiveSubscriptions {
                 }
             }
             SessionOutboundMessage::SessionEventsSetSubscriptionResponse { payload } => {
-                if self
+                if self.plugin_pending.as_ref() == Some(&payload.request_id) {
+                    self.plugin_subscription =
+                        self.accepted_id(payload.subscription_id.as_ref())?;
+                    self.plugin_pending = None;
+                } else if self
                     .events_pending
                     .as_ref()
                     .is_some_and(|p| p.request_id == payload.request_id)
@@ -3295,6 +3469,10 @@ impl LiveSubscriptions {
     /// Handles the daemon's rejection of one request. Returns `None` when the request is not one
     /// of these subscriptions.
     fn reject(&mut self, request_id: &str) -> Option<LiveRejection> {
+        if self.plugin_pending.as_deref() == Some(request_id) {
+            self.plugin_pending = None;
+            return Some(LiveRejection::Fallback);
+        }
         if self
             .timeline_pending
             .as_ref()
@@ -3329,6 +3507,7 @@ impl LiveSubscriptions {
                 .events_pending
                 .as_ref()
                 .is_some_and(|p| p.request_id == request_id)
+            || self.plugin_pending.as_deref() == Some(request_id)
             || self.releases.contains(request_id)
     }
 }
@@ -3698,15 +3877,24 @@ impl ControlEvent {
 }
 
 /// UI error for a failed agent operation on the control connection.
-fn agent_failure_event(agent_id: &str, kind: ControlFailureKind, message: &str) -> BridgeEvent {
+fn agent_failure_event(
+    lang: Lang,
+    agent_id: &str,
+    kind: ControlFailureKind,
+    message: &str,
+) -> BridgeEvent {
     match kind {
         ControlFailureKind::Operation => BridgeEvent::Error {
-            title: "Agent operation failed".to_owned(),
-            message: format!("Agent {agent_id}: {message}"),
+            title: tr(lang, "エージェントの操作に失敗しました").to_owned(),
+            message: trf(lang, "エージェント {0}: {1}", &[agent_id, message]),
         },
         ControlFailureKind::Protocol => BridgeEvent::Error {
-            title: "Daemon protocol error".to_owned(),
-            message: format!("daemon protocol error: {message} (agent {agent_id})"),
+            title: tr(lang, "デーモンのプロトコルエラー").to_owned(),
+            message: trf(
+                lang,
+                "デーモンのプロトコルエラー: {0}（エージェント {1}）",
+                &[message, agent_id],
+            ),
         },
     }
 }
@@ -3888,6 +4076,7 @@ const MAX_IDLE_COMPOSER_CONNECTIONS: usize = 1;
 /// Opens the extra composer connections requests of different lanes run on.
 #[derive(Clone)]
 struct ComposerConnector {
+    lang: LangHandle,
     manager_id: String,
     endpoint: String,
     home: PathBuf,
@@ -3987,26 +4176,38 @@ impl ConnectFailure {
         }
     }
 
-    fn disconnected_reason(&self) -> String {
+    fn disconnected_reason(&self, lang: Lang) -> String {
         match self.kind {
-            ConnectFailureKind::Unreachable => format!("daemon unreachable: {}", self.message),
-            ConnectFailureKind::Startup => format!("daemon startup failed: {}", self.message),
-            ConnectFailureKind::Protocol => format!("daemon protocol error: {}", self.message),
+            ConnectFailureKind::Unreachable => {
+                trf(lang, "デーモンに接続できません: {0}", &[&self.message])
+            }
+            ConnectFailureKind::Startup => {
+                trf(lang, "デーモンの起動に失敗しました: {0}", &[&self.message])
+            }
+            ConnectFailureKind::Protocol => {
+                trf(lang, "デーモンのプロトコルエラー: {0}", &[&self.message])
+            }
         }
     }
 }
 
 /// Disconnect reason after the event connection fails mid-session.
-fn connection_lost_reason(error: paseo_client::ClientError) -> String {
+fn connection_lost_reason(lang: Lang, error: paseo_client::ClientError) -> String {
     match error {
         paseo_client::ClientError::Protocol { message }
         | paseo_client::ClientError::InvalidResponse { message, .. } => {
-            format!("daemon protocol error: {message}")
+            trf(lang, "デーモンのプロトコルエラー: {0}", &[&message])
         }
-        paseo_client::ClientError::Rpc { message, .. } => {
-            format!("daemon request rejected: {message}")
-        }
-        other => format!("daemon unreachable: connection lost: {other}"),
+        paseo_client::ClientError::Rpc { message, .. } => trf(
+            lang,
+            "デーモンへのリクエストが拒否されました: {0}",
+            &[&message],
+        ),
+        other => trf(
+            lang,
+            "デーモンに接続できません。接続が切れました: {0}",
+            &[&other.to_string()],
+        ),
     }
 }
 
@@ -4032,6 +4233,7 @@ enum EventStreamError {
 /// An error answering one of the sidebar's requests becomes that request's failure event; any
 /// other error is handed back.
 fn sidebar_rejection(
+    lang: Lang,
     sidebar: &mut SidebarRequests,
     error: paseo_client::ClientError,
 ) -> Result<BridgeEvent, paseo_client::ClientError> {
@@ -4049,7 +4251,10 @@ fn sidebar_rejection(
             request_id,
             message,
             ..
-        } => sidebar.reject(request_id, format!("daemon protocol error: {message}")),
+        } => sidebar.reject(
+            request_id,
+            trf(lang, "デーモンのプロトコルエラー: {0}", &[message]),
+        ),
         _ => None,
     };
     rejected.ok_or(error)
@@ -4060,6 +4265,7 @@ fn event_stream_error(
     live: &mut LiveSubscriptions,
     error: paseo_client::ClientError,
 ) -> EventStreamError {
+    let lang = directory.lang.get();
     match error {
         paseo_client::ClientError::Rpc {
             request_id,
@@ -4068,9 +4274,10 @@ fn event_stream_error(
             message,
         } => match live.reject(&request_id) {
             Some(LiveRejection::Fallback) => EventStreamError::SubscriptionFallback,
-            Some(LiveRejection::ReleaseFailed) => EventStreamError::Lost(format!(
-                "daemon protocol error: Subscription release failed: {}",
-                daemon_error_message(code, message)
+            Some(LiveRejection::ReleaseFailed) => EventStreamError::Lost(trf(
+                lang,
+                "デーモンのプロトコルエラー: 購読の解除に失敗しました: {0}",
+                &[&daemon_error_message(code, message)],
             )),
             None => EventStreamError::Rejected {
                 subscription: directory.pending_subscription(&request_id),
@@ -4090,12 +4297,12 @@ fn event_stream_error(
         } if live.owns_request(&request_id)
             || directory.pending_subscription(&request_id).is_some() =>
         {
-            EventStreamError::Lost(format!("daemon protocol error: {message}"))
+            EventStreamError::Lost(trf(lang, "デーモンのプロトコルエラー: {0}", &[&message]))
         }
         // An undecodable answer to a request this connection never sent: upstream's client only
         // fails a pending request, so nothing happens.
         paseo_client::ClientError::InvalidResponse { .. } => EventStreamError::Ignored,
-        other => EventStreamError::Lost(connection_lost_reason(other)),
+        other => EventStreamError::Lost(connection_lost_reason(lang, other)),
     }
 }
 
@@ -4142,6 +4349,7 @@ async fn run_bridge(
     commands: Receiver<BridgeCommand>,
     events: Sender<BridgeEvent>,
     role: crate::live::WindowRole,
+    lang: LangHandle,
 ) {
     let mut backoff = options.reconnect_initial;
 
@@ -4153,11 +4361,12 @@ async fn run_bridge(
     let prepared_sends = SharedPreparedSends::default();
 
     loop {
-        if drain_disconnected_commands(&commands, &mut viewed, &events, &waker) {
+        if drain_disconnected_commands(lang.get(), &commands, &mut viewed, &events, &waker) {
             break;
         }
 
-        let established = establish_session(&options, &mut cache.daemon, &events, &waker).await;
+        let established =
+            establish_session(&lang, &options, &mut cache.daemon, &events, &waker).await;
         let session = match established {
             Ok(session) => session,
             Err(failure) => {
@@ -4165,13 +4374,14 @@ async fn run_bridge(
                     &events,
                     &waker,
                     BridgeEvent::ConnectionChanged(ConnectionStatus::Disconnected {
-                        reason: failure.disconnected_reason(),
+                        reason: failure.disconnected_reason(lang.get()),
                     }),
                 );
                 if !disconnected {
                     break;
                 }
                 if wait_backoff(
+                    &lang,
                     &mut cache.daemon,
                     backoff,
                     &commands,
@@ -4238,7 +4448,7 @@ async fn run_bridge(
                     &events,
                     &waker,
                     BridgeEvent::ConnectionChanged(ConnectionStatus::Disconnected {
-                        reason: "再起動中…".into(),
+                        reason: tr(lang.get(), "再起動中...").into(),
                     }),
                 );
                 cache.daemon.prepare_restart().await;
@@ -4256,6 +4466,7 @@ async fn run_bridge(
         }
 
         if wait_backoff(
+            &lang,
             &mut cache.daemon,
             backoff,
             &commands,
@@ -4301,29 +4512,31 @@ pub(crate) fn emit(events: &Sender<BridgeEvent>, waker: &BridgeWaker, event: Bri
 /// The outcome events a composer command dropped while disconnected owes the UI, so nothing
 /// waits forever for an answer (an upload's spinner, a pending creation or config change, a
 /// sent message's draft, a catalogue request).
-fn dropped_composer_command_events(command: BridgeCommand) -> Vec<BridgeEvent> {
-    const DISCONNECTED: &str = "The desktop is not connected to the daemon";
+fn dropped_composer_command_events(lang: Lang, command: BridgeCommand) -> Vec<BridgeEvent> {
+    let disconnected = tr(lang, "デスクトップアプリがデーモンに接続されていません");
     match command {
-        BridgeCommand::SendMessage(message) => {
-            failed_composer_command_events(ComposerCommand::SendMessage(message), DISCONNECTED)
-        }
+        BridgeCommand::SendMessage(message) => failed_composer_command_events(
+            lang,
+            ComposerCommand::SendMessage(message),
+            disconnected,
+        ),
         BridgeCommand::ClearAgentAttention(agent_id) => vec![BridgeEvent::AttentionCleared {
             agent_id,
-            result: Err(DISCONNECTED.into()),
+            result: Err(disconnected.into()),
         }],
         BridgeCommand::Rewind { agent_id, .. } => vec![BridgeEvent::RewindFinished {
             agent_id,
-            result: Err("ホストが接続されていません".to_owned()),
+            result: Err(tr(lang, "ホストが接続されていません").to_owned()),
         }],
         BridgeCommand::ForkContext { request_id, .. } => vec![BridgeEvent::ForkContextFinished {
             request_id,
-            result: Err("ホストが接続されていません".to_owned()),
+            result: Err(tr(lang, "ホストが接続されていません").to_owned()),
         }],
         BridgeCommand::CreateAgent(request) | BridgeCommand::CreateForkAgent(request, _) => {
             vec![BridgeEvent::AgentCreateFailed {
                 workspace_id: request.workspace_id,
                 draft_id: request.draft_id,
-                message: DISCONNECTED.to_owned(),
+                message: disconnected.to_owned(),
                 agent_id_spent: false,
             }]
         }
@@ -4331,28 +4544,33 @@ fn dropped_composer_command_events(command: BridgeCommand) -> Vec<BridgeEvent> {
             vec![BridgeEvent::AgentConfigFinished {
                 agent_id,
                 seq,
-                error: Some(DISCONNECTED.to_owned()),
+                error: Some(disconnected.to_owned()),
                 notice: None,
             }]
         }
         BridgeCommand::DirectorySuggestions(request) => failed_composer_command_events(
+            lang,
             ComposerCommand::DirectorySuggestions(request),
-            DISCONNECTED,
+            disconnected,
         ),
-        BridgeCommand::SearchAttachments(r) => {
-            failed_composer_command_events(ComposerCommand::SearchAttachments(r), DISCONNECTED)
-        }
-        BridgeCommand::ListCommands(request) => {
-            failed_composer_command_events(ComposerCommand::ListCommands(request), DISCONNECTED)
-        }
+        BridgeCommand::SearchAttachments(r) => failed_composer_command_events(
+            lang,
+            ComposerCommand::SearchAttachments(r),
+            disconnected,
+        ),
+        BridgeCommand::ListCommands(request) => failed_composer_command_events(
+            lang,
+            ComposerCommand::ListCommands(request),
+            disconnected,
+        ),
         BridgeCommand::FetchMessageImage { path } => vec![BridgeEvent::MessageImageFailed { path }],
         BridgeCommand::UploadFile { attachment_id, .. } => vec![BridgeEvent::FileUploadFinished {
             attachment_id,
-            result: Err(DISCONNECTED.to_owned()),
+            result: Err(disconnected.to_owned()),
         }],
         BridgeCommand::FetchProviders { generation, .. } => vec![BridgeEvent::ProvidersFailed {
             generation,
-            message: DISCONNECTED.to_owned(),
+            message: disconnected.to_owned(),
         }],
         BridgeCommand::FetchDraftControls(query) => vec![BridgeEvent::DraftControlsFailed {
             provider: query.provider,
@@ -4365,6 +4583,7 @@ fn dropped_composer_command_events(command: BridgeCommand) -> Vec<BridgeEvent> {
 }
 
 fn drain_disconnected_commands(
+    lang: Lang,
     commands: &Receiver<BridgeCommand>,
     viewed: &mut ViewedAgents,
     events: &Sender<BridgeEvent>,
@@ -4381,7 +4600,11 @@ fn drain_disconnected_commands(
                 let _ = emit(
                     events,
                     waker,
-                    BridgeEvent::Schedule(server_id, request, Err("Daemon disconnected".into())),
+                    BridgeEvent::Schedule(
+                        server_id,
+                        request,
+                        Err(tr(lang, "デーモンとの接続が切れました").into()),
+                    ),
                 );
             }
             Ok(
@@ -4397,7 +4620,10 @@ fn drain_disconnected_commands(
                 let _ = emit(
                     events,
                     waker,
-                    explorer_event(command, Err("Daemon disconnected".into())),
+                    explorer_event(
+                        command,
+                        Err(tr(lang, "デーモンとの接続が切れました").into()),
+                    ),
                 );
             }
             Ok(
@@ -4442,7 +4668,7 @@ fn drain_disconnected_commands(
                     BridgeEvent::TimelineSearchFinished {
                         agent_id,
                         request_id,
-                        result: Err("Host disconnected".into()),
+                        result: Err(tr(lang, "ホストとの接続が切断されました").into()),
                     },
                 );
             }
@@ -4471,7 +4697,7 @@ fn drain_disconnected_commands(
                     BridgeEvent::TimelineWindowFinished {
                         agent_id,
                         request_id,
-                        result: Err("Host disconnected".into()),
+                        result: Err(tr(lang, "ホストとの接続が切断されました").into()),
                     },
                 );
             }
@@ -4491,7 +4717,7 @@ fn drain_disconnected_commands(
                 | BridgeCommand::FetchProviders { .. }
                 | BridgeCommand::FetchDraftControls(_)),
             ) => {
-                for event in dropped_composer_command_events(command) {
+                for event in dropped_composer_command_events(lang, command) {
                     let _ = emit(events, waker, event);
                 }
             }
@@ -4501,7 +4727,7 @@ fn drain_disconnected_commands(
                     waker,
                     BridgeEvent::Track(TrackEvent::Finished {
                         command,
-                        error: Some("Host disconnected".into()),
+                        error: Some(tr(lang, "ホストとの接続が切断されました").into()),
                     }),
                 );
             }
@@ -4512,7 +4738,7 @@ fn drain_disconnected_commands(
                         waker,
                         BridgeEvent::AgentArchiveFinished {
                             agent_id,
-                            error: Some("ホストが接続されていません".into()),
+                            error: Some(tr(lang, "ホストが接続されていません").into()),
                         },
                     );
                 }
@@ -4521,7 +4747,7 @@ fn drain_disconnected_commands(
                 let _ = emit(
                     events,
                     waker,
-                    tab_error("ホストが接続されていません".into()),
+                    tab_error(tr(lang, "ホストが接続されていません").into()),
                 );
             }
             Ok(
@@ -4550,7 +4776,7 @@ fn drain_disconnected_commands(
                 | BridgeCommand::RemoveConnectedHost { .. }
                 | BridgeCommand::PatchHostProviders { .. }),
             ) => {
-                let message = "デーモンに接続されていません".to_owned();
+                let message = tr(lang, "デーモンに接続されていません").to_owned();
                 let event = match command {
                     BridgeCommand::RestartDaemon { server_id, .. } =>
                         BridgeEvent::DaemonRestart { server_id, result: Err(message) },
@@ -4645,25 +4871,25 @@ fn drain_disconnected_commands(
                 emit(events, waker, event);
             }
             Ok(BridgeCommand::AddProject { reply, .. }) => {
-                reply.send(Err("ホストが接続されていません".into()));
+                reply.send(Err(tr(lang, "ホストが接続されていません").into()));
                 waker();
             }
             Ok(BridgeCommand::ListArchivedWorkspaces { reply, .. }) => {
-                reply.send(Err("ホストが接続されていません".into()));
+                reply.send(Err(tr(lang, "ホストが接続されていません").into()));
                 waker();
             }
             Ok(BridgeCommand::RecoverWorkspace { reply, .. }) => {
-                reply.send(Err("ホストが接続されていません".into()));
+                reply.send(Err(tr(lang, "ホストが接続されていません").into()));
                 waker();
             }
             Ok(BridgeCommand::Branch(query)) => {
-                query.reject("ホストが接続されていません");
+                query.reject(tr(lang, "ホストが接続されていません"));
                 waker();
             }
             // ConnectionChanged already cancelled any in-flight probe in the UI.
             Ok(BridgeCommand::CollectDiagnostics { .. }) => {}
             Ok(BridgeCommand::SearchFiles { reply, .. }) => {
-                reply.send(Err("ホストが接続されていません".into()));
+                reply.send(Err(tr(lang, "ホストが接続されていません").into()));
                 waker();
             }
             Ok(BridgeCommand::ListImportSessions { generation, .. }) => {
@@ -4672,7 +4898,7 @@ fn drain_disconnected_commands(
                     waker,
                     BridgeEvent::ImportSessionsListed {
                         generation,
-                        result: Err("ホストが接続されていません".into()),
+                        result: Err(tr(lang, "ホストが接続されていません").into()),
                     },
                 );
             }
@@ -4682,7 +4908,7 @@ fn drain_disconnected_commands(
                     waker,
                     BridgeEvent::SessionImported {
                         generation,
-                        result: Err("ホストが接続されていません".into()),
+                        result: Err(tr(lang, "ホストが接続されていません").into()),
                     },
                 );
             }
@@ -4690,7 +4916,7 @@ fn drain_disconnected_commands(
                 let _ = emit(
                     events,
                     waker,
-                    action.reject("ホストが接続されていません".to_owned()),
+                    action.reject(tr(lang, "ホストが接続されていません").to_owned(), lang),
                 );
             }
             Ok(
@@ -4709,7 +4935,7 @@ fn drain_disconnected_commands(
                     events,
                     waker,
                     BridgeEvent::PluginGallery(PluginGalleryUpdate::Failed(
-                        "The desktop is not connected to the daemon".into(),
+                        tr(lang, "デスクトップアプリがデーモンに接続されていません").into(),
                     )),
                 );
             }
@@ -4748,6 +4974,7 @@ fn drain_disconnected_commands(
 }
 
 async fn wait_backoff(
+    lang: &LangHandle,
     daemon: &mut DaemonLifecycle,
     duration: Duration,
     commands: &Receiver<BridgeCommand>,
@@ -4766,7 +4993,7 @@ async fn wait_backoff(
             }
             _ = &mut deadline => return false,
             _ = command_tick.tick() => {
-                if drain_disconnected_commands(commands, viewed, events, waker) {
+                if drain_disconnected_commands(lang.get(), commands, viewed, events, waker) {
                     return true;
                 }
             }
@@ -4774,7 +5001,7 @@ async fn wait_backoff(
     }
 }
 
-async fn published_listen(home: PathBuf) -> Result<Option<String>, String> {
+async fn published_listen(lang: &LangHandle, home: PathBuf) -> Result<Option<String>, String> {
     let result = tokio::task::spawn_blocking(move || match read_running_lock(&home) {
         Ok(info) => match info.listen {
             Some(listen) => normalize_host_target(&listen)
@@ -4788,17 +5015,22 @@ async fn published_listen(home: PathBuf) -> Result<Option<String>, String> {
     .await;
     match result {
         Ok(result) => result,
-        Err(error) => Err(format!("daemon liveness task failed: {error}")),
+        Err(error) => Err(trf(
+            lang.get(),
+            "デーモンの稼働確認に失敗しました: {0}",
+            &[&error.to_string()],
+        )),
     }
 }
 
 async fn wait_for_published_listen(
+    lang: &LangHandle,
     home: PathBuf,
     timeout: Duration,
 ) -> Result<Option<String>, String> {
     let deadline = time::Instant::now() + timeout;
     loop {
-        if let Some(listen) = published_listen(home.clone()).await? {
+        if let Some(listen) = published_listen(lang, home.clone()).await? {
             return Ok(Some(listen));
         }
         let remaining = deadline.saturating_duration_since(time::Instant::now());
@@ -4809,13 +5041,19 @@ async fn wait_for_published_listen(
     }
 }
 
-fn configured_listen(home: &std::path::Path) -> Result<String, String> {
-    let config = read_persisted_config(home, true)
-        .map_err(|error| format!("failed to read config.json in {}: {error}", home.display()))?;
+fn configured_listen(lang: Lang, home: &std::path::Path) -> Result<String, String> {
+    let config = read_persisted_config(home, true).map_err(|error| {
+        trf(
+            lang,
+            "{0} の config.json を読み込めませんでした: {1}",
+            &[&home.display().to_string(), &error.to_string()],
+        )
+    })?;
     Ok(paseo_core::config::resolve_managed_listen_address(&config))
 }
 
 async fn resolve_endpoint(
+    lang: &LangHandle,
     options: &BridgeOptions,
     daemon: &mut DaemonLifecycle,
 ) -> Result<String, ConnectFailure> {
@@ -4824,7 +5062,7 @@ async fn resolve_endpoint(
     }
 
     let home = options.home.clone();
-    match published_listen(home.clone()).await {
+    match published_listen(lang, home.clone()).await {
         Ok(Some(listen)) => return Ok(listen),
         Ok(None) => {}
         Err(message) => return Err(ConnectFailure::unreachable(message)),
@@ -4842,7 +5080,7 @@ async fn resolve_endpoint(
 
     let listen = match &daemon.restart_listen {
         Some(listen) => listen.clone(),
-        None => configured_listen(&options.home).map_err(ConnectFailure::startup)?,
+        None => configured_listen(lang.get(), &options.home).map_err(ConnectFailure::startup)?,
     };
     match start_daemon_with_integrations_and_options(
         DaemonConfig {
@@ -4864,11 +5102,12 @@ async fn resolve_endpoint(
             Ok(endpoint)
         }
         Err(DaemonError::AlreadyRunning) => {
-            match wait_for_published_listen(home, options.connect_timeout).await {
+            match wait_for_published_listen(lang, home, options.connect_timeout).await {
                 Ok(Some(listen)) => Ok(listen),
-                Ok(None) => Err(ConnectFailure::unreachable(
-                    "daemon startup raced, and the winning daemon is not ready yet",
-                )),
+                Ok(None) => Err(ConnectFailure::unreachable(tr(
+                    lang.get(),
+                    "別のプロセスがデーモンを起動中です。まだ接続できません",
+                ))),
                 Err(message) => Err(ConnectFailure::unreachable(message)),
             }
         }
@@ -4877,12 +5116,13 @@ async fn resolve_endpoint(
 }
 
 async fn establish_session(
+    lang: &LangHandle,
     options: &BridgeOptions,
     daemon: &mut DaemonLifecycle,
     events: &Sender<BridgeEvent>,
     waker: &BridgeWaker,
 ) -> Result<Box<ConnectedSession>, ConnectFailure> {
-    let endpoint = resolve_endpoint(options, daemon).await?;
+    let endpoint = resolve_endpoint(lang, options, daemon).await?;
     // Keep query credentials out of connection events and server identity.
     let display_endpoint = endpoint.split('?').next().unwrap_or_default().to_owned();
     let _ = emit(
@@ -4911,12 +5151,14 @@ async fn establish_session(
     )
     .map_err(ConnectFailure::client)?;
 
-    let directory = send_subscriptions(&mut events_client)
+    let mut directory = send_subscriptions(&mut events_client)
         .await
         .map_err(ConnectFailure::client)?;
 
+    directory.lang = lang.clone();
     Ok(Box::new(ConnectedSession {
         composer_connector: ComposerConnector {
+            lang: lang.clone(),
             manager_id: events_client.server_info().server_id.as_str().to_owned(),
             endpoint,
             home: options.home.clone(),
@@ -4997,8 +5239,8 @@ fn provider_config(mut config: paseo_protocol::MutableDaemonConfig) -> serde_jso
     config.extra.remove("providers").unwrap_or_default()
 }
 
-fn connected_host_error(error: paseo_client::ClientError) -> String {
-    let (code, message) = client_error_parts(error);
+fn connected_host_error(lang: Lang, error: paseo_client::ClientError) -> String {
+    let (code, message) = client_error_parts(lang, error);
     daemon_error_message(code, message)
 }
 
@@ -5014,8 +5256,11 @@ async fn settings_command(connector: &ComposerConnector, command: BridgeCommand)
         BridgeCommand::SetHostDaemonConfig { server_id, patch } => {
             let result = async {
                 let patch = serde_json::from_value(patch).map_err(|e| e.to_string())?;
-                let config = host_client(connector, &server_id).await?
-                    .set_daemon_config(patch).await.map_err(connected_host_error)?;
+                let config = host_client(connector, &server_id)
+                    .await?
+                    .set_daemon_config(patch)
+                    .await
+                    .map_err(|e| connected_host_error(connector.lang.get(), e))?;
                 serde_json::to_value(config).map_err(|e| e.to_string())
             }.await;
             BridgeEvent::HostDaemonConfig { server_id, result }
@@ -5064,9 +5309,14 @@ async fn settings_command(connector: &ComposerConnector, command: BridgeCommand)
                 connection, label, metadata: None, source_key: None,
             };
             let result = async {
-                manager_client(connector, &server_id).await?.hosts_add(input).await
-                    .map(|_| ()).map_err(connected_host_error)
-            }.await;
+                manager_client(connector, &server_id)
+                    .await?
+                    .hosts_add(input)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| connected_host_error(connector.lang.get(), e))
+            }
+            .await;
             BridgeEvent::ConnectedHostChange { server_id, result }
         }
         BridgeCommand::UpdateConnectedHost { server_id, registration_id, enabled, label } => {
@@ -5076,16 +5326,26 @@ async fn settings_command(connector: &ComposerConnector, command: BridgeCommand)
                 ..Default::default()
             };
             let result = async {
-                manager_client(connector, &server_id).await?.hosts_update(&registration_id, patch).await
-                    .map(|_| ()).map_err(connected_host_error)
-            }.await;
+                manager_client(connector, &server_id)
+                    .await?
+                    .hosts_update(&registration_id, patch)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| connected_host_error(connector.lang.get(), e))
+            }
+            .await;
             BridgeEvent::ConnectedHostChange { server_id, result }
         }
         BridgeCommand::RemoveConnectedHost { server_id, registration_id } => {
             let result = async {
-                manager_client(connector, &server_id).await?.hosts_remove(&registration_id).await
-                    .map(|_| ()).map_err(connected_host_error)
-            }.await;
+                manager_client(connector, &server_id)
+                    .await?
+                    .hosts_remove(&registration_id)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| connected_host_error(connector.lang.get(), e))
+            }
+            .await;
             BridgeEvent::ConnectedHostChange { server_id, result }
         }
         BridgeCommand::FetchHostProviderControls {
@@ -5096,7 +5356,7 @@ async fn settings_command(connector: &ComposerConnector, command: BridgeCommand)
         BridgeCommand::FetchHostProviders { server_id } => {
             let (entries, config) = match host_client(connector, &server_id).await {
                 Ok(mut client) => {
-                    let entries = host_providers(&mut client).await;
+                    let entries = host_providers(&connector.lang, &mut client).await;
                     let config = client.get_daemon_config().await.map(provider_config)
                         .map_err(|error| error.to_string());
                     (entries, config)
@@ -5120,8 +5380,13 @@ async fn settings_command(connector: &ComposerConnector, command: BridgeCommand)
                 match host_client(connector, &server_id).await?.request(request, &id).await
                     .map_err(|error| error.to_string())? {
                     SessionOutboundMessage::RefreshProvidersSnapshotResponse { payload }
-                        if payload.acknowledged => Ok(None),
-                    _ => Err("プロバイダーを更新できませんでした".to_owned()),
+                        if payload.acknowledged =>
+                    {
+                        Ok(None)
+                    }
+                    _ => Err(
+                        tr(connector.lang.get(), "プロバイダーを更新できませんでした").to_owned(),
+                    ),
                 }
             }.await;
             BridgeEvent::HostProviderChange { server_id, result, removed: false }
@@ -5131,9 +5396,10 @@ async fn settings_command(connector: &ComposerConnector, command: BridgeCommand)
 }
 
 async fn host_providers(
+    lang: &LangHandle,
     client: &mut DaemonClient,
 ) -> Result<Vec<crate::state::HostProviderView>, String> {
-    bridge_composer::fetch_provider_entries(client, None)
+    bridge_composer::fetch_provider_entries(client, None, lang)
         .await
         .map(|entries| {
             entries
@@ -5181,6 +5447,7 @@ async fn run_connected(
     let (control_events, mut control_event_receiver) = tokio_mpsc::channel(16);
     let (composer_commands, composer_command_receiver) = tokio_mpsc::unbounded_channel();
     let checkout_connector = composer_connector.clone();
+    let lang = &checkout_connector.lang;
     let mut import_listings = JoinSet::new();
     let mut schedule_tasks = JoinSet::new();
     let mut schedule_pages = JoinSet::new();
@@ -5209,8 +5476,8 @@ async fn run_connected(
             events,
             waker,
             BridgeEvent::Error {
-                title: "Plugin list unavailable".to_owned(),
-                message: "The daemon command queue is full".to_owned(),
+                title: tr(lang.get(), "プラグイン一覧を取得できません").to_owned(),
+                message: tr(lang.get(), "デーモンのコマンドキューがいっぱいです").to_owned(),
             },
         );
     }
@@ -5223,6 +5490,7 @@ async fn run_connected(
         &home,
         events_client.server_info().server_id.as_str(),
         cache.role,
+        lang.clone(),
     ) {
         Ok(supervisor) => Some(supervisor),
         Err(error) => {
@@ -5230,8 +5498,12 @@ async fn run_connected(
                 events,
                 waker,
                 BridgeEvent::Error {
-                    title: "Plugin panels unavailable".to_owned(),
-                    message: format!("Could not start the plugin panel worker: {error}"),
+                    title: tr(lang.get(), "プラグインパネルが利用できません").to_owned(),
+                    message: trf(
+                        lang.get(),
+                        "プラグインパネルのワーカーを起動できませんでした: {0}",
+                        &[&error.to_string()],
+                    ),
                 },
             );
             None
@@ -5240,11 +5512,11 @@ async fn run_connected(
 
     let mut older_reads = HashMap::<String, OlderRequest>::new();
     let mut live = LiveSubscriptions::for_client(&events_client);
-    let mut sidebar = SidebarRequests::default();
+    let mut sidebar = SidebarRequests::new(lang.clone());
     let mut observed_setup = BTreeSet::new();
     let mut file_search: Option<FileSearch> = None;
     let mut diagnostics: Option<DiagnosticsProbe> = None;
-    let mut track_requests = tracks::Requests::default();
+    let mut track_requests = tracks::Requests::new(lang.clone());
     let usage_supported = usage_reports && events_client.supports_usage_reports();
     sidebar.legacy_usage = usage_supported && !events_client.supports_usage_sources();
     if !usage_supported {
@@ -5310,6 +5582,7 @@ async fn run_connected(
         sidebar.labels = Some(LabelSubscription::new(
             events_client.subscribe_request(),
             replica,
+            lang.clone(),
         ));
     }
     let cached = cache.projects.remove(&directory.server_id);
@@ -5322,11 +5595,12 @@ async fn run_connected(
     });
     // The footer's usage is read on connect and every five minutes (upstream `useUsageHostReports`).
     let mut usage_due = usage_supported.then(|| time::Instant::now() + USAGE_POLL_INTERVAL);
-    let mut queue = queue::QueueRequests::default();
+    let mut queue = queue::QueueRequests::new(lang.clone());
     let queue_supported = events_client.supports_agent_message_queue();
     let initial_requests = [
         hosts_request.as_deref().map(|id| paseo_client::hosts_list_request(id, true)),
         live.events_request(&events_client),
+        live.plugin_notifications_request(&events_client),
         viewed
             .focused
             .as_deref()
@@ -5349,7 +5623,7 @@ async fn run_connected(
                 cache.labels.insert(directory.server_id, labels.replica);
             }
             *shown_timelines = std::mem::take(&mut directory.shown);
-            return LoopExit::Disconnected(connection_lost_reason(error));
+            return LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
         }
     }
 
@@ -5379,7 +5653,7 @@ async fn run_connected(
         // socket, leaving control reads and the events socket's archive preflight alone.
         while let Some(request) = directory.prs.next_request() {
             if let Err(error) = events_client.send(request).await {
-                break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
             }
         }
         if let Some((cwd, request_id)) = sidebar.checkout_request() {
@@ -5402,14 +5676,14 @@ async fn run_connected(
         tokio::select! {
             permit = control_commands.reserve(), if plugin_list_pending => {
                 let Ok(permit) = permit else {
-                    break 'connected LoopExit::Disconnected("plugin control channel closed".into());
+                    break 'connected LoopExit::Disconnected(tr(lang.get(), "プラグインの制御チャネルが閉じられました").into());
                 };
                 plugin_list_pending = false;
                 permit.send(ControlCommand::ListPlugins);
             }
             permit = control_commands.reserve(), if !archive_batches.is_empty() => {
                 let Ok(permit) = permit else {
-                    break 'connected LoopExit::Disconnected("archive control channel closed".into());
+                    break 'connected LoopExit::Disconnected(tr(lang.get(), "アーカイブの制御チャネルが閉じられました").into());
                 };
                 permit.send(ControlCommand::ArchiveAgents(archive_batches.pop_front().unwrap()));
             }
@@ -5445,7 +5719,7 @@ async fn run_connected(
                         | paseo_client::ClientError::InvalidResponse { request_id, .. }
                         if hosts_request.as_deref() == Some(request_id)) => {
                         emit(events, waker, BridgeEvent::ConnectedHosts {
-                            server_id: directory.server_id.clone(), result: Err(connected_host_error(error)),
+                            server_id: directory.server_id.clone(), result: Err(connected_host_error(lang.get(), error)),
                         });
                     }
                     Ok(message) => {
@@ -5453,9 +5727,7 @@ async fn run_connected(
                             Ok(actions) => actions,
                             Err(reason) => {
                                 // Upstream's client closes the transport and reconnects.
-                                break 'connected LoopExit::Disconnected(format!(
-                                    "daemon protocol error: {reason}"
-                                ));
+                                break 'connected LoopExit::Disconnected(trf(lang.get(), "デーモンのプロトコルエラー: {0}", &[&reason]));
                             }
                         };
                         if let Some(event) = queue.reply(&message, &mut actions.release)
@@ -5467,6 +5739,7 @@ async fn run_connected(
                             let release = live.release_request(&subscription_id);
                             if let Err(error) = events_client.send(release).await {
                                 break 'connected LoopExit::Disconnected(connection_lost_reason(
+                                    lang.get(),
                                     error,
                                 ));
                             }
@@ -5598,6 +5871,7 @@ async fn run_connected(
                                 && let Err(error) = events_client.send(follow_up).await
                             {
                                 break 'connected LoopExit::Disconnected(connection_lost_reason(
+                                    lang.get(),
                                     error,
                                 ));
                             }
@@ -5626,7 +5900,7 @@ async fn run_connected(
                         if directory.project_baseline_needed {
                             let request = directory.request_projects(true);
                             if let Err(error) = events_client.send(request).await {
-                                break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                                break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
                             }
                         }
                         live.request_visible_history(viewed, &control_commands, &mut directory, events, waker);
@@ -5667,7 +5941,7 @@ async fn run_connected(
                             }
                             queue.reject(request_id);
                         }
-                        sidebar_rejection(&mut sidebar, error)
+                        sidebar_rejection(lang.get(), &mut sidebar, error)
                     }) {
                         Ok(event) => {
                             if matches!(event, BridgeEvent::UsageFailed { .. }) {
@@ -5707,7 +5981,7 @@ async fn run_connected(
                 if !sidebar.usage_pending()
                     && let Err(error) = events_client.send(sidebar.usage_request(false)).await
                 {
-                    break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                    break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
                 }
             }
             Some(_) = cache.host_tasks.join_next() => {}
@@ -5718,7 +5992,7 @@ async fn run_connected(
                             break 'connected LoopExit::Shutdown;
                         }
                     }
-                    Err(error) => break 'connected LoopExit::Disconnected(format!("import listing task failed: {error}")),
+                    Err(error) => break 'connected LoopExit::Disconnected(trf(lang.get(), "インポート対象の一覧を取得できませんでした: {0}", &[&error.to_string()])),
                 }
             }
             Some(finished) = schedule_pages.join_next() => {
@@ -5737,7 +6011,7 @@ async fn run_connected(
                             break 'connected LoopExit::Shutdown;
                         }
                     }
-                    Err(error) => break 'connected LoopExit::Disconnected(format!("schedule task failed: {error}")),
+                    Err(error) => break 'connected LoopExit::Disconnected(trf(lang.get(), "スケジュールの処理に失敗しました: {0}", &[&error.to_string()])),
                 }
             }
             Some(finished) = checkout_tasks.join_next() => {
@@ -5752,7 +6026,7 @@ async fn run_connected(
                         }
                     }
                     Ok(Err(id)) => sidebar.checkout_rejected(&id),
-                    Err(error) => break 'connected LoopExit::Disconnected(format!("checkout task failed: {error}")),
+                    Err(error) => break 'connected LoopExit::Disconnected(trf(lang.get(), "チェックアウト処理に失敗しました: {0}", &[&error.to_string()])),
                 }
             }
             control_event = async {
@@ -5957,7 +6231,7 @@ async fn run_connected(
                         let _ = emit(
                             events,
                             waker,
-                            agent_failure_event(&agent_id, kind, &message),
+                            agent_failure_event(lang.get(), &agent_id, kind, &message),
                         );
                     }
                     Some(ControlEvent::PluginsListed { plugins }) => {
@@ -6012,7 +6286,7 @@ async fn run_connected(
                             events,
                             waker,
                             BridgeEvent::Error {
-                                title: "Plugin list unavailable".to_owned(),
+                                title: tr(lang.get(), "プラグイン一覧を取得できません").to_owned(),
                                 message: daemon_error_message(code, message),
                             },
                         ) {
@@ -6086,12 +6360,12 @@ async fn run_connected(
                     }
                     Some(ControlEvent::ControlClosed) => {
                         break 'connected LoopExit::Disconnected(
-                            "the daemon closed the control connection".to_owned(),
+                            tr(lang.get(), "デーモンが制御用の接続を閉じました").to_owned(),
                         );
                     }
                     Some(ControlEvent::ComposerClosed) => {
                         break 'connected LoopExit::Disconnected(
-                            "the daemon closed the composer connection".to_owned(),
+                            tr(lang.get(), "デーモンがメッセージ作成用の接続を閉じました").to_owned(),
                         );
                     }
                     None => {
@@ -6104,7 +6378,7 @@ async fn run_connected(
                     match send_subscription(&mut events_client, kind).await {
                         Ok(subscription) => directory.replace_subscription(kind, subscription),
                         Err(error) => {
-                            break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                            break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
                         }
                     }
                 }
@@ -6122,7 +6396,7 @@ async fn run_connected(
                     }
                 }
                 if let Some(search) = file_search.take_if(|search| time::Instant::now() >= search.deadline) {
-                    search.reply.send(Err("ファイル検索がタイムアウトしました".into()));
+                    search.reply.send(Err(tr(lang.get(), "ファイル検索がタイムアウトしました").into()));
                     waker();
                 }
                 directory.expire_setup_runs(time::Instant::now(), waker);
@@ -6132,12 +6406,12 @@ async fn run_connected(
                     }
                 }
                 if live.expired(time::Instant::now()) || queue.expired(time::Instant::now()) {
-                    break 'connected LoopExit::Disconnected("Daemon subscription timed out".to_owned());
+                    break 'connected LoopExit::Disconnected(tr(lang.get(), "デーモンの購読がタイムアウトしました").to_owned());
                 }
                 if let Some(message) = sidebar.labels.as_mut().and_then(LabelSubscription::retry)
                     && let Err(error) = events_client.send(message).await
                 {
-                    break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                    break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
                 }
                 loop {
                     match commands.try_recv() {
@@ -6146,7 +6420,7 @@ async fn run_connected(
                                 && !matches!(request, ScheduleRequest::RunNow(_) | ScheduleRequest::Metadata(_))
                             {
                                 schedule_directory_requested |= matches!(request, ScheduleRequest::List(_));
-                                queue_control_request(&control_commands, ControlCommand::Schedule(server_id, request), events, waker);
+                                queue_control_request(lang.get(), &control_commands, ControlCommand::Schedule(server_id, request), events, waker);
                             } else {
                                 // A routed request or long-running agent must not hold the control socket.
                                 schedule_tasks.spawn(schedule_host::dispatch(checkout_connector.clone(), server_id, request));
@@ -6158,7 +6432,7 @@ async fn run_connected(
                                 && let ControlCommand::File(request) = error.into_inner()
                                 && let Some(reply) = &file_events
                             {
-                                reply.clone().send(request.reply(Err("The daemon command queue is full".into())));
+                                reply.clone().send(request.reply(Err(tr(lang.get(), "デーモンのコマンドキューがいっぱいです").into())));
                                 waker();
                             }
                         }
@@ -6172,6 +6446,7 @@ async fn run_connected(
                             | BridgeCommand::ExplorerDuplicate { .. }
                             | BridgeCommand::ExplorerDelete { .. })) => {
                             queue_control_request(
+                                lang.get(),
                                 &control_commands,
                                 ControlCommand::Explorer(Box::new(command)),
                                 events,
@@ -6227,25 +6502,25 @@ async fn run_connected(
                             {
                                 let _ = emit(events, waker, BridgeEvent::Track(TrackEvent::Finished {
                                     command,
-                                    error: Some("Host does not support Detach".into()),
+                                    error: Some(tr(lang.get(), "このホストは切り離しに対応していません").into()),
                                 }));
                                 continue;
                             }
                             let request = track_requests.start(command);
                             if let Err(error) = events_client.send(request).await {
-                                break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                                break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
                             }
                         }
                         Ok(command @ (BridgeCommand::WithdrawQueued { .. } | BridgeCommand::PromoteQueued { .. })) => {
                             if queue_supported && let Err(error) = events_client.send(queue.action(command)).await {
-                                break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                                break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
                             }
                         }
                         Ok(BridgeCommand::SyncQueue { agent_id }) => {
                             if queue_supported && viewed.focused.as_ref() == Some(&agent_id)
                                 && let Err(error) = queue.select(&mut events_client, &mut live, Some(&agent_id)).await
                             {
-                                break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                                break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
                             }
                         }
                         Ok(BridgeCommand::FetchTimelineWindow { agent_id, cursor, request_id }) => {
@@ -6254,7 +6529,7 @@ async fn run_connected(
                             let error = if !request.still_current(&directory.shown) {
                                 "History changed; search again"
                             } else if control_commands.try_send(ControlCommand::FetchWindow(request)).is_err() {
-                                "The daemon command queue is full"
+                                tr(lang.get(), "デーモンのコマンドキューがいっぱいです")
                             } else {
                                 continue;
                             };
@@ -6267,7 +6542,7 @@ async fn run_connected(
                                 agent_id: agent_id.clone(), request_id, query, cursor,
                             }).is_err() {
                                 emit(events, waker, BridgeEvent::TimelineSearchFinished {
-                                    agent_id, request_id, result: Err("The daemon command queue is full".into()),
+                                    agent_id, request_id, result: Err(tr(lang.get(), "デーモンのコマンドキューがいっぱいです").into()),
                                 });
                             }
                         }
@@ -6310,17 +6585,18 @@ async fn run_connected(
                             if queue_supported && queue.selected() != focused
                                 && let Err(error) = queue.select(&mut events_client, &mut live, focused).await
                             {
-                                break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                                break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
                             }
                             if let Some(message) = live.subscribe_timeline(&events_client, &directory.shown, viewed)
                                 && let Err(error) = events_client.send(message).await
                             {
-                                break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                                break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
                             }
                             live.request_visible_history(viewed, &control_commands, &mut directory, events, waker);
                         }
                         Ok(BridgeCommand::SendPrompt { agent_id, text }) => {
                             queue_composer_command(
+                                lang.get(),
                                 &composer_commands,
                                 ComposerCommand::SendMessage(Box::new(OutgoingMessage {
                                     send_id: None,
@@ -6338,6 +6614,7 @@ async fn run_connected(
                         }
                         Ok(BridgeCommand::SendMessage(message)) => {
                             queue_composer_command(
+                                lang.get(),
                                 &composer_commands,
                                 ComposerCommand::SendMessage(message),
                                 events,
@@ -6346,6 +6623,7 @@ async fn run_connected(
                         }
                         Ok(BridgeCommand::CreateAgent(request)) => {
                             queue_composer_command(
+                                lang.get(),
                                 &composer_commands,
                                 ComposerCommand::CreateAgent(request, None),
                                 events,
@@ -6354,6 +6632,7 @@ async fn run_connected(
                         }
                         Ok(BridgeCommand::CreateForkAgent(request, setup)) => {
                             queue_composer_command(
+                                lang.get(),
                                 &composer_commands,
                                 ComposerCommand::CreateAgent(request, Some(setup)),
                                 events,
@@ -6362,14 +6641,15 @@ async fn run_connected(
                         }
                         Ok(BridgeCommand::Heartbeat(payload)) => {
                             if let Err(error) = events_client.send_client_heartbeat(payload).await {
-                                break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                                break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
                             }
                         }
                         Ok(BridgeCommand::ClearAgentAttention(id)) => {
-                            queue_composer_command(&composer_commands, ComposerCommand::ClearAgentAttention(id), events, waker);
+                            queue_composer_command(lang.get(), &composer_commands, ComposerCommand::ClearAgentAttention(id), events, waker);
                         }
                         Ok(BridgeCommand::Rewind { agent_id, message_id, mode }) => {
                             queue_composer_command(
+                                lang.get(),
                                 &composer_commands,
                                 ComposerCommand::Rewind { agent_id, message_id, mode },
                                 events,
@@ -6378,6 +6658,7 @@ async fn run_connected(
                         }
                         Ok(BridgeCommand::ForkContext { request_id, agent_id, boundary_cursor, boundary_message_id }) => {
                             queue_composer_command(
+                                lang.get(),
                                 &composer_commands,
                                 ComposerCommand::ForkContext { request_id, agent_id, boundary_cursor, boundary_message_id },
                                 events,
@@ -6391,6 +6672,7 @@ async fn run_connected(
                             change,
                         }) => {
                             queue_composer_command(
+                                lang.get(),
                                 &composer_commands,
                                 ComposerCommand::SetAgentConfig {
                                     agent_id,
@@ -6404,15 +6686,17 @@ async fn run_connected(
                         }
                         Ok(BridgeCommand::DirectorySuggestions(request)) => {
                             queue_composer_command(
+                                lang.get(),
                                 &composer_commands,
                                 ComposerCommand::DirectorySuggestions(request),
                                 events,
                                 waker,
                             );
                         }
-                        Ok(BridgeCommand::SearchAttachments(r)) => queue_composer_command(&composer_commands, ComposerCommand::SearchAttachments(r), events, waker),
+                        Ok(BridgeCommand::SearchAttachments(r)) => queue_composer_command(lang.get(), &composer_commands, ComposerCommand::SearchAttachments(r), events, waker),
                         Ok(BridgeCommand::ListCommands(request)) => {
                             queue_composer_command(
+                                lang.get(),
                                 &composer_commands,
                                 ComposerCommand::ListCommands(request),
                                 events,
@@ -6421,6 +6705,7 @@ async fn run_connected(
                         }
                         Ok(BridgeCommand::FetchMessageImage { path }) => {
                             queue_composer_command(
+                                lang.get(),
                                 &composer_commands,
                                 ComposerCommand::FetchMessageImage { path },
                                 events,
@@ -6434,6 +6719,7 @@ async fn run_connected(
                             mime_type,
                         }) => {
                             queue_composer_command(
+                                lang.get(),
                                 &composer_commands,
                                 ComposerCommand::UploadFile {
                                     attachment_id,
@@ -6447,6 +6733,7 @@ async fn run_connected(
                         }
                         Ok(BridgeCommand::FetchProviders { cwd, generation, if_none_match }) => {
                             queue_control_request(
+                                lang.get(),
                                 &control_commands,
                                 ControlCommand::FetchProviders { cwd, generation, cached_hash: if_none_match, icon_hash: directory.provider_icon_hash.clone() },
                                 events,
@@ -6455,6 +6742,7 @@ async fn run_connected(
                         }
                         Ok(BridgeCommand::FetchDraftControls(query)) => {
                             queue_control_request(
+                                lang.get(),
                                 &control_commands,
                                 ControlCommand::FetchDraftControls(query),
                                 events,
@@ -6464,7 +6752,7 @@ async fn run_connected(
                         Ok(BridgeCommand::ArchiveAgents(ids)) => archive_batches.push_back(ids),
                         Ok(BridgeCommand::RenameAgent { agent_id, name }) => {
                             if control_commands.try_send(ControlCommand::RenameAgent(agent_id, name)).is_err() {
-                                let _ = emit(events, waker, tab_error("名前の変更要求を送信できません".into()));
+                                let _ = emit(events, waker, tab_error(tr(lang.get(), "名前の変更要求を送信できません").into()));
                             }
                         }
                         Ok(BridgeCommand::InterruptAgent { agent_id }) => {
@@ -6477,8 +6765,8 @@ async fn run_connected(
                                     events,
                                     waker,
                                     BridgeEvent::Error {
-                                        title: "Interrupt not sent".to_owned(),
-                                        message: "The daemon command queue is full".to_owned(),
+                                        title: tr(lang.get(), "中断要求を送信できませんでした").to_owned(),
+                                        message: tr(lang.get(), "デーモンのコマンドキューがいっぱいです").to_owned(),
                                     },
                                 );
                             }
@@ -6513,49 +6801,53 @@ async fn run_connected(
                         }
                         Ok(BridgeCommand::RefreshPlugins) => {
                             plugin_list_pending = true;
-                            queue_plugin_control_command(&control_commands, ControlCommand::LoadPluginSettings, "Plugin settings unavailable", events, waker);
+                            queue_plugin_control_command(lang.get(), &control_commands, ControlCommand::LoadPluginSettings, "プラグイン設定が利用できません", events, waker);
                         }
                         Ok(BridgeCommand::InstallPlugin { source, enable_first }) => {
-                            queue_plugin_control_command(&control_commands, ControlCommand::InstallPlugin { source, enable_first }, "Plugin install not sent", events, waker);
+                            queue_plugin_control_command(lang.get(), &control_commands, ControlCommand::InstallPlugin { source, enable_first }, "プラグインのインストール要求を送信できませんでした", events, waker);
                         }
                         Ok(BridgeCommand::SetPluginsEnabled { enabled }) => {
-                            queue_plugin_control_command(&control_commands, ControlCommand::SetPluginsEnabled { enabled }, "Plugin setting not sent", events, waker);
+                            queue_plugin_control_command(lang.get(), &control_commands, ControlCommand::SetPluginsEnabled { enabled }, "プラグインの設定変更要求を送信できませんでした", events, waker);
                         }
                         Ok(BridgeCommand::RemovePlugin { plugin_id }) => {
-                            queue_plugin_control_command(&control_commands, ControlCommand::RemovePlugin { plugin_id }, "Plugin removal not sent", events, waker);
+                            queue_plugin_control_command(lang.get(), &control_commands, ControlCommand::RemovePlugin { plugin_id }, "プラグインの削除要求を送信できませんでした", events, waker);
                         }
                         Ok(BridgeCommand::EnablePlugin { plugin_id }) => {
                             queue_plugin_control_command(
+                                lang.get(),
                                 &control_commands,
                                 ControlCommand::EnablePlugin { plugin_id },
-                                "Plugin enable not sent",
+                                "プラグインの有効化要求を送信できませんでした",
                                 events,
                                 waker,
                             );
                         }
                         Ok(BridgeCommand::DisablePlugin { plugin_id }) => {
                             queue_plugin_control_command(
+                                lang.get(),
                                 &control_commands,
                                 ControlCommand::DisablePlugin { plugin_id },
-                                "Plugin disable not sent",
+                                "プラグインの無効化要求を送信できませんでした",
                                 events,
                                 waker,
                             );
                         }
                         Ok(BridgeCommand::ReloadPlugin { plugin_id }) => {
                             queue_plugin_control_command(
+                                lang.get(),
                                 &control_commands,
                                 ControlCommand::ReloadPlugin { plugin_id },
-                                "Plugin reload not sent",
+                                "プラグインの再読み込み要求を送信できませんでした",
                                 events,
                                 waker,
                             );
                         }
                         Ok(BridgeCommand::FetchPluginLogs { plugin_id }) => {
                             queue_plugin_control_command(
+                                lang.get(),
                                 &control_commands,
                                 ControlCommand::FetchPluginLogs { plugin_id },
-                                "Plugin logs request not sent",
+                                "プラグインのログ取得要求を送信できませんでした",
                                 events,
                                 waker,
                             );
@@ -6634,7 +6926,7 @@ async fn run_connected(
                             if let Some(message) = command.request(&events_client, &mut observed_setup, &mut directory, waker)
                                 && let Err(error) = events_client.send(message).await
                             {
-                                break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                                break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
                             }
                         }
                         Ok(BridgeCommand::WatchProjectHeaders(reply)) => {
@@ -6652,36 +6944,36 @@ async fn run_connected(
                                 continue;
                             };
                             if let Err(error) = events_client.send(message).await {
-                                break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                                break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
                             }
                         }
                         Ok(BridgeCommand::ProjectAction {project_id, action, reply}) => {
                             let message = sidebar.project_request(project_id, action, reply);
                             if let Err(error) = events_client.send(message).await {
-                                break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                                break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
                             }
                         }
                         Ok(BridgeCommand::RemoveProject { project_id, reply }) => {
                             if !events_client.supports_project_remove() {
-                                reply.send(Err("プロジェクトを削除するにはホストを更新してください。".into()));
+                                reply.send(Err(tr(lang.get(), "プロジェクトを削除するにはホストを更新してください。").into()));
                                 continue;
                             }
                             let message = sidebar.remove_project_request(project_id, reply);
                             if let Err(error) = events_client.send(message).await {
-                                break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                                break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
                             }
                         }
                         Ok(BridgeCommand::ListArchivedWorkspaces { query, include_background, reply }) => {
                             if let Err(error) = control_commands.try_send(ControlCommand::ListArchivedWorkspaces(query, include_background, reply, waker.clone()))
                                 && let ControlCommand::ListArchivedWorkspaces(_, _, reply, _) = error.into_inner() {
-                                reply.send(Err("The daemon command queue is full".into()));
+                                reply.send(Err(tr(lang.get(), "デーモンのコマンドキューがいっぱいです").into()));
                                 waker();
                             }
                         }
                         Ok(BridgeCommand::RecoverWorkspace { workspace_id, reply }) => {
                             if let Err(error) = control_commands.try_send(ControlCommand::RecoverWorkspace(workspace_id, reply, waker.clone()))
                                 && let ControlCommand::RecoverWorkspace(_, reply, _) = error.into_inner() {
-                                reply.send(Err("The daemon command queue is full".into()));
+                                reply.send(Err(tr(lang.get(), "デーモンのコマンドキューがいっぱいです").into()));
                                 waker();
                             }
                         }
@@ -6692,6 +6984,7 @@ async fn run_connected(
                                 // A new edit replaces the UI's slot. Wait outside the control
                                 // worker so typing never holds up unrelated requests.
                                 let slot = Arc::downgrade(reply);
+                                let lang = lang.clone();
                                 let commands = control_commands.clone();
                                 let wake = waker.clone();
                                 tokio::spawn(async move {
@@ -6699,13 +6992,13 @@ async fn run_connected(
                                     if slot.strong_count() > 1
                                         && let Err(error) = commands.try_send(ControlCommand::Branch(query, wake.clone()))
                                         && let ControlCommand::Branch(query, _) = error.into_inner() {
-                                        query.reject("The daemon command queue is full");
+                                        query.reject(tr(lang.get(), "デーモンのコマンドキューがいっぱいです"));
                                         wake();
                                     }
                                 });
                             } else if let Err(error) = control_commands.try_send(ControlCommand::Branch(query,waker.clone()))
                                 && let ControlCommand::Branch(query, _) = error.into_inner() {
-                                query.reject("The daemon command queue is full");
+                                query.reject(tr(lang.get(), "デーモンのコマンドキューがいっぱいです"));
                                 waker();
                             }
                         }
@@ -6726,18 +7019,18 @@ async fn run_connected(
                             if control_commands.try_send(ControlCommand::ImportSession { generation, options }).is_err() {
                                 emit(events, waker, BridgeEvent::SessionImported {
                                     generation,
-                                    result: Err("The daemon command queue is full".into()),
+                                    result: Err(tr(lang.get(), "デーモンのコマンドキューがいっぱいです").into()),
                                 });
                             }
                         }
                         Ok(BridgeCommand::WorkspaceAction(action)) => {
                             if !action.supported(&events_client) {
-                                let _ = emit(events, waker, action.reject("Unsupported workspace action".to_owned()));
+                                let _ = emit(events, waker, action.reject(tr(lang.get(), "サポートされていないワークスペース操作です").to_owned(), lang.get()));
                                 continue;
                             }
                             let message = sidebar.action_request(action);
                             if let Err(error) = events_client.send(message).await {
-                                break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                                break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
                             }
                         }
                         Ok(BridgeCommand::SetWorkspacePinned {
@@ -6746,13 +7039,14 @@ async fn run_connected(
                         }) => {
                             if !workspace_actions::supports_pinning(&events_client) {
                                 let _ = emit(events, waker, BridgeEvent::WorkspacePinFinished {
-                                    workspace_id, error: Some("Unsupported workspace pinning".to_owned()),
+                                    workspace_id, error: Some(tr(lang.get(), "ワークスペースのピン留めに対応していません").to_owned()),
                                 });
                                 continue;
                             }
                             let message = sidebar.pin_request(workspace_id, pinned);
                             if let Err(error) = events_client.send(message).await {
                                 break 'connected LoopExit::Disconnected(connection_lost_reason(
+                                    lang.get(),
                                     error,
                                 ));
                             }
@@ -6761,6 +7055,7 @@ async fn run_connected(
                             let message = sidebar.create_workspace_request(project_id, path);
                             if let Err(error) = events_client.send(message).await {
                                 break 'connected LoopExit::Disconnected(connection_lost_reason(
+                                    lang.get(),
                                     error,
                                 ));
                             }
@@ -6768,30 +7063,31 @@ async fn run_connected(
                         Ok(BridgeCommand::RefreshHistoryAgent { request_id, agent_id }) => {
                             let message = sidebar.refresh_request(request_id, agent_id);
                             if let Err(error) = events_client.send(message).await {
-                                break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                                break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
                             }
                         }
                         Ok(BridgeCommand::CollectDiagnostics { server_id, request_id, supported }) => {
                             let (mut probe, messages) = DiagnosticsProbe::start(
-                                server_id, request_id, supported && diagnostics_supported,
+                                server_id, request_id, supported && diagnostics_supported, lang.clone(),
                             );
                             // The connection may have changed while the command was queued.
                             if probe.server_id != directory.server_id {
-                                let _ = emit(events, waker, probe.latency(Err("オフライン".into())));
+                                let offline = tr(lang.get(), "オフライン");
+                                let _ = emit(events, waker, probe.latency(Err(offline.into())));
                                 if supported {
-                                    let _ = emit(events, waker, probe.report(Err("オフライン".into())));
+                                    let _ = emit(events, waker, probe.report(Err(offline.into())));
                                 }
                                 continue;
                             }
                             if supported && !diagnostics_supported {
                                 let _ = emit(events, waker, probe.report(Err(
-                                    "このホストではサポートされていません".into(),
+                                    tr(lang.get(), "このホストではサポートされていません").into(),
                                 )));
                             }
                             diagnostics = Some(probe);
                             for message in messages {
                                 if let Err(error) = events_client.send(message).await {
-                                    break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                                    break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
                                 }
                             }
                         }
@@ -6813,7 +7109,7 @@ async fn run_connected(
                                 deadline: time::Instant::now() + Duration::from_secs(10),
                             });
                             if let Err(error) = events_client.send(message).await {
-                                break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                                break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
                             }
                         }
                         Ok(command @ (BridgeCommand::FetchHistory | BridgeCommand::FetchHistoryPage(_))) => {
@@ -6825,13 +7121,14 @@ async fn run_connected(
                             if query.workspace_id.is_some() && !archived_agents_filter {
                                 let _ = emit(events, waker, BridgeEvent::HistoryFailed {
                                     request_id: query.request_id,
-                                    message: "このホストはアーカイブ済みエージェントの絞り込みに対応していません".into(),
+                                    message: tr(lang.get(), "このホストはアーカイブ済みエージェントの絞り込みに対応していません").into(),
                                 });
                                 continue;
                             }
                             let message = sidebar.history_request(query, agent_history_search);
                             if let Err(error) = events_client.send(message).await {
                                 break 'connected LoopExit::Disconnected(connection_lost_reason(
+                                    lang.get(),
                                     error,
                                 ));
                             }
@@ -6842,7 +7139,7 @@ async fn run_connected(
                                     events,
                                     waker,
                                     BridgeEvent::UsageFailed {
-                                        message: "このホストは使用状況を提供していません".to_owned(),
+                                        message: tr(lang.get(), "このホストは使用状況を提供していません").to_owned(),
                                     },
                                 );
                             } else if force || !sidebar.usage_pending() {
@@ -6850,7 +7147,7 @@ async fn run_connected(
                                 let message = sidebar.usage_request(force);
                                 if let Err(error) = events_client.send(message).await {
                                     break 'connected LoopExit::Disconnected(
-                                        connection_lost_reason(error),
+                                        connection_lost_reason(lang.get(), error),
                                     );
                                 }
                             }
@@ -6858,7 +7155,7 @@ async fn run_connected(
                         Ok(BridgeCommand::CommitDiff { cwd, request_id }) => {
                             let message = sidebar.commit_diff_request(cwd, request_id);
                             if let Err(error) = events_client.send(message).await {
-                                break 'connected LoopExit::Disconnected(connection_lost_reason(error));
+                                break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
                             }
                         }
                         Ok(BridgeCommand::GitAction {
@@ -6869,6 +7166,7 @@ async fn run_connected(
                             let message = sidebar.git_request(workspace_id, cwd, request);
                             if let Err(error) = events_client.send(message).await {
                                 break 'connected LoopExit::Disconnected(connection_lost_reason(
+                                    lang.get(),
                                     error,
                                 ));
                             }
@@ -6893,7 +7191,9 @@ async fn run_connected(
         .await;
     }
     if let Some(search) = file_search {
-        search.reply.send(Err("ホストとの接続が切れました".into()));
+        search
+            .reply
+            .send(Err(tr(lang.get(), "ホストとの接続が切れました").into()));
         waker();
     }
     if let Some(hash) = directory.provider_icon_hash.take() {
@@ -6923,6 +7223,7 @@ async fn run_connected(
 /// fails only when the composer loop has stopped; the failure is visible, with the outcome
 /// event the UI waits for where it waits for one.
 fn queue_composer_command(
+    lang: Lang,
     composer_commands: &tokio_mpsc::UnboundedSender<ComposerCommand>,
     command: ComposerCommand,
     events: &Sender<BridgeEvent>,
@@ -6931,22 +7232,28 @@ fn queue_composer_command(
     let Err(error) = composer_commands.send(command) else {
         return;
     };
-    for event in
-        failed_composer_command_events(error.0, "The daemon composer connection has stopped")
-    {
+    for event in failed_composer_command_events(
+        lang,
+        error.0,
+        tr(lang, "デーモンとのメッセージ作成用の接続が停止しました"),
+    ) {
         let _ = emit(events, waker, event);
     }
 }
 
 /// The events a composer command that could not be sent owes the UI: a visible error for a
 /// message, and the outcome event the UI waits for where it waits for one.
-fn failed_composer_command_events(command: ComposerCommand, message: &str) -> Vec<BridgeEvent> {
+fn failed_composer_command_events(
+    lang: Lang,
+    command: ComposerCommand,
+    message: &str,
+) -> Vec<BridgeEvent> {
     match command {
         ComposerCommand::SendMessage(message_to_send) => {
             let mut events = Vec::new();
             if message_to_send.dispatch.fail() {
                 events.push(BridgeEvent::Error {
-                    title: crate::composer::FAILED_TO_SEND.to_owned(),
+                    title: tr(lang, crate::composer::FAILED_TO_SEND).to_owned(),
                     message: message.to_owned(),
                 });
             }
@@ -7010,6 +7317,7 @@ fn failed_composer_command_events(command: ComposerCommand, message: &str) -> Ve
 
 /// Report a full control queue through the original request result event.
 fn queue_control_request(
+    lang: Lang,
     control_commands: &tokio_mpsc::Sender<ControlCommand>,
     command: ControlCommand,
     events: &Sender<BridgeEvent>,
@@ -7018,17 +7326,19 @@ fn queue_control_request(
     let Err(error) = control_commands.try_send(command) else {
         return;
     };
-    const FULL: &str = "The daemon command queue is full";
+    let full = tr(lang, "デーモンのコマンドキューがいっぱいです");
     let event = match error.into_inner() {
-        ControlCommand::Schedule(server_id, request) => BridgeEvent::Schedule(server_id, request, Err(FULL.into())),
+        ControlCommand::Schedule(server_id, request) => {
+            BridgeEvent::Schedule(server_id, request, Err(full.into()))
+        }
         ControlCommand::Explorer(command)
             if !matches!(*command, BridgeCommand::ExplorerChangesUnsubscribe { .. }) =>
         {
-            explorer_event(*command, Err(FULL.into()))
+            explorer_event(*command, Err(full.into()))
         }
         ControlCommand::FetchProviders { generation, .. } => BridgeEvent::ProvidersFailed {
             generation,
-            message: FULL.to_owned(),
+            message: full.to_owned(),
         },
         ControlCommand::FetchDraftControls(query) => BridgeEvent::DraftControlsFailed {
             provider: query.provider,
@@ -7037,35 +7347,38 @@ fn queue_control_request(
             model: query.model,
         },
         _ => BridgeEvent::Error {
-            title: "Request not sent".to_owned(),
-            message: FULL.to_owned(),
+            title: tr(lang, "リクエストを送信できませんでした").to_owned(),
+            message: full.to_owned(),
         },
     };
     let _ = emit(events, waker, event);
 }
 
 fn queue_plugin_control_command(
+    lang: Lang,
     control_commands: &tokio_mpsc::Sender<ControlCommand>,
     command: ControlCommand,
     title: &str,
     events: &Sender<BridgeEvent>,
     waker: &BridgeWaker,
 ) {
+    let title = tr(lang, title);
+    let full = tr(lang, "デーモンのコマンドキューがいっぱいです");
     let failure_event = match &command {
         ControlCommand::InstallPlugin { .. }
         | ControlCommand::RemovePlugin { .. }
         | ControlCommand::SetPluginsEnabled { .. } => BridgeEvent::PluginGallery(
-            PluginGalleryUpdate::Failed(format!("{title}: The daemon command queue is full")),
+            PluginGalleryUpdate::Failed(trf(lang, "{0}：{1}", &[title, full])),
         ),
-        ControlCommand::LoadPluginSettings => BridgeEvent::PluginGallery(
-            PluginGalleryUpdate::LoadFailed("The daemon command queue is full".into()),
-        ),
+        ControlCommand::LoadPluginSettings => {
+            BridgeEvent::PluginGallery(PluginGalleryUpdate::LoadFailed(full.into()))
+        }
         ControlCommand::EnablePlugin { plugin_id } => BridgeEvent::PluginActionFinished {
             plugin_id: plugin_id.clone(),
             action: PluginActionKind::Enable,
             outcome: PluginActionOutcome::Failed {
                 code: None,
-                message: "The daemon command queue is full".to_owned(),
+                message: full.to_owned(),
             },
         },
         ControlCommand::DisablePlugin { plugin_id } => BridgeEvent::PluginActionFinished {
@@ -7073,7 +7386,7 @@ fn queue_plugin_control_command(
             action: PluginActionKind::Disable,
             outcome: PluginActionOutcome::Failed {
                 code: None,
-                message: "The daemon command queue is full".to_owned(),
+                message: full.to_owned(),
             },
         },
         ControlCommand::ReloadPlugin { plugin_id } => BridgeEvent::PluginActionFinished {
@@ -7081,17 +7394,17 @@ fn queue_plugin_control_command(
             action: PluginActionKind::Reload,
             outcome: PluginActionOutcome::Failed {
                 code: None,
-                message: "The daemon command queue is full".to_owned(),
+                message: full.to_owned(),
             },
         },
         ControlCommand::FetchPluginLogs { plugin_id } => BridgeEvent::PluginLogsFailed {
             plugin_id: plugin_id.clone(),
             code: None,
-            message: "The daemon command queue is full".to_owned(),
+            message: full.to_owned(),
         },
         _ => BridgeEvent::Error {
             title: title.to_owned(),
-            message: "The daemon command queue is full".to_owned(),
+            message: full.to_owned(),
         },
     };
     if control_commands.try_send(command).is_err() {
@@ -7284,6 +7597,7 @@ async fn subscribe_command_activity(
 }
 
 fn command_activity(
+    lang: Lang,
     server_id: &str,
     message: Result<SessionOutboundMessage, paseo_client::ClientError>,
 ) -> Result<Option<ControlEvent>, paseo_client::ClientError> {
@@ -7300,7 +7614,7 @@ fn command_activity(
         // Fire-and-forget requests can receive a late rejection on an idle socket.
         Err(error @ (ClientError::Rpc { .. } | ClientError::InvalidResponse { .. })) => {
             BridgeEvent::Error {
-                title: "Daemon request failed".to_owned(),
+                title: tr(lang, "デーモンへのリクエストに失敗しました").to_owned(),
                 message: error.to_string(),
             }
         }
@@ -7313,6 +7627,7 @@ fn command_activity(
 // after its response. Poll every idle socket until it is needed for another RPC.
 // next_session_message keeps partial reads on the client across cancellation.
 async fn next_command_activity(
+    lang: &LangHandle,
     clients: &mut [DaemonClient],
     diffs: Option<&DiffSubscriptions>,
 ) -> Result<ControlEvent, paseo_client::ClientError> {
@@ -7334,7 +7649,7 @@ async fn next_command_activity(
             continue;
         }
         let server = clients[index].server_info().server_id.as_str();
-        if let Some(event) = command_activity(server, message)? {
+        if let Some(event) = command_activity(lang.get(), server, message)? {
             return Ok(event);
         }
     }
@@ -7378,7 +7693,7 @@ async fn composer_loop(
             ));
         }
         tokio::select! {
-            activity = next_command_activity(&mut idle, None), if commands_open && !idle.is_empty() => {
+            activity = next_command_activity(&connector.lang, &mut idle, None), if commands_open && !idle.is_empty() => {
                 let Ok(event) = activity else {
                     let _ = events.send(ControlEvent::ComposerClosed).await;
                     return;
@@ -7487,17 +7802,21 @@ async fn run_composer_command(
     command: ComposerCommand,
     prepared_sends: SharedPreparedSends,
 ) -> ComposerRun {
+    let lang = &connector.lang;
     let mut client = match client {
         Some(client) => client,
         None => match connector.connect_composer().await {
             Ok(client) => client,
             Err(error) => {
-                let message =
-                    format!("Could not open a composer connection to the daemon: {error}");
+                let message = trf(
+                    lang.get(),
+                    "デーモンとのメッセージ作成用の接続を開けませんでした: {0}",
+                    &[&error.to_string()],
+                );
                 return ComposerRun {
                     lane,
                     client: None,
-                    produced: failed_composer_command_events(command, &message)
+                    produced: failed_composer_command_events(lang.get(), command, &message)
                         .into_iter()
                         .map(|event| ControlEvent::Emit(Box::new(event)))
                         .collect(),
@@ -7507,16 +7826,17 @@ async fn run_composer_command(
     };
     let produced: Vec<ControlEvent> = match command {
         ComposerCommand::SendMessage(message) => {
-            send_message_control_events(&mut client, *message, &prepared_sends).await
+            send_message_control_events(lang, &mut client, *message, &prepared_sends).await
         }
         ComposerCommand::CreateAgent(request, setup) => vec![ControlEvent::Emit(Box::new(
-            bridge_composer::create_agent(&mut client, *request, &prepared_sends, setup).await,
+            bridge_composer::create_agent(&mut client, *request, &prepared_sends, setup, lang)
+                .await,
         ))],
         ComposerCommand::ClearAgentAttention(agent_id) => {
             let result = client
                 .clear_agent_attention(paseo_protocol::AgentIds::One(agent_id.clone()))
                 .await
-                .map_err(|error| client_error_parts(error).1)
+                .map_err(|error| client_error_parts(lang.get(), error).1)
                 .and_then(|response| attention_clear_result(&agent_id, response));
             vec![ControlEvent::Emit(Box::new(
                 BridgeEvent::AttentionCleared { agent_id, result },
@@ -7531,7 +7851,7 @@ async fn run_composer_command(
                 .rewind_agent(&agent_id, &message_id, mode)
                 .await
                 .map(|_| ())
-                .map_err(|error| client_error_parts(error).1);
+                .map_err(|error| client_error_parts(lang.get(), error).1);
             let mut events = Vec::new();
             if result.is_ok()
                 && mode != AgentRewindMode::Files
@@ -7552,6 +7872,7 @@ async fn run_composer_command(
             boundary_message_id,
         } => {
             let result = fork_context(
+                lang,
                 &mut client,
                 &request_id,
                 &agent_id,
@@ -7569,7 +7890,7 @@ async fn run_composer_command(
             seq,
             change,
         } => vec![ControlEvent::Emit(Box::new(
-            bridge_composer::apply_config(&mut client, agent_id, provider, seq, change).await,
+            bridge_composer::apply_config(&mut client, agent_id, provider, seq, change, lang).await,
         ))],
         ComposerCommand::DirectorySuggestions(request) => vec![ControlEvent::Emit(Box::new(
             bridge_composer::directory_suggestions(&mut client, request).await,
@@ -7577,7 +7898,7 @@ async fn run_composer_command(
         ComposerCommand::SearchAttachments(r) => vec![ControlEvent::Emit(Box::new(
             BridgeEvent::AttachmentResults(
                 r.id().to_owned(),
-                search_attachments(&mut client, r).await,
+                search_attachments(lang, &mut client, r).await,
             ),
         ))],
         ComposerCommand::ListCommands(request) => vec![ControlEvent::Emit(Box::new(
@@ -7592,8 +7913,15 @@ async fn run_composer_command(
             file_name,
             mime_type,
         } => vec![ControlEvent::Emit(Box::new(
-            bridge_composer::upload_file(&mut client, attachment_id, path, file_name, mime_type)
-                .await,
+            bridge_composer::upload_file(
+                &mut client,
+                attachment_id,
+                path,
+                file_name,
+                mime_type,
+                lang,
+            )
+            .await,
         ))],
     };
     ComposerRun {
@@ -7614,10 +7942,10 @@ fn fork_request(
     agent_id: &str,
     cursor: Option<AgentTimelineCursor>,
     message_id: Option<String>,
-) -> Result<SessionInboundMessage, String> {
+) -> Result<SessionInboundMessage, &'static str> {
     let message_id = message_id.filter(|id| !id.is_empty());
     if !supported || (!cursor_supported && cursor.is_some() && message_id.is_none()) {
-        return Err(FORK_UNAVAILABLE.to_owned());
+        return Err(FORK_UNAVAILABLE);
     }
     Ok(paseo_client::agent_fork_context_request(
         request_id,
@@ -7628,6 +7956,7 @@ fn fork_request(
 }
 
 async fn fork_context(
+    lang: &LangHandle,
     client: &mut DaemonClient,
     request_id: &str,
     agent_id: &str,
@@ -7641,7 +7970,8 @@ async fn fork_context(
         agent_id,
         cursor,
         message_id,
-    )?;
+    )
+    .map_err(|key| tr(lang.get(), key))?;
     // DaemonClient::request correlates payload.requestId and applies the 15s fork deadline.
     let response = client
         .request(request, request_id)
@@ -7737,7 +8067,7 @@ fn spawn_entry_worker(
                 break;
             }
             let result = match connector.connect().await {
-                Ok(mut client) => execute_explorer(&mut client, &command).await,
+                Ok(mut client) => execute_explorer(&mut client, &command, &connector.lang).await,
                 Err(error) => Err(error.to_string()),
             };
             let event = explorer_event(*command, result);
@@ -7771,6 +8101,7 @@ async fn control_loop(
     mut commands: tokio_mpsc::Receiver<ControlCommand>,
     events: tokio_mpsc::Sender<ControlEvent>,
 ) {
+    let lang = &connector.lang;
     // Local ids exist before the subscribe round trip so a tab can close while
     // opening. Only the ids returned by this socket's daemon go on the wire.
     let mut file_subscriptions = HashMap::<String, String>::new();
@@ -7782,7 +8113,7 @@ async fn control_loop(
                 let Some(command) = command else { return };
                 command
             }
-            activity = next_command_activity(std::slice::from_mut(&mut client), Some(&diffs)) => {
+            activity = next_command_activity(lang, std::slice::from_mut(&mut client), Some(&diffs)) => {
                 let Ok(mut event) = activity else {
                     let _ = events.send(ControlEvent::ControlClosed).await;
                     return;
@@ -7804,7 +8135,7 @@ async fn control_loop(
         let produced: Vec<ControlEvent> = match command {
             ControlCommand::FetchPluginCatalog {
                 cached_client_bundles,
-            } => fetch_plugin_catalog_control_event(&mut client, cached_client_bundles)
+            } => fetch_plugin_catalog_control_event(lang, &mut client, cached_client_bundles)
                 .await
                 .into_iter()
                 .collect(),
@@ -7823,7 +8154,7 @@ async fn control_loop(
                             .await
                     {
                         events.send(RpcSubscriptionEvent::Closed(Some(
-                            client_error_parts(error).1,
+                            client_error_parts(Lang::En, error).1,
                         )));
                     }
                 });
@@ -7834,7 +8165,7 @@ async fn control_loop(
                 Vec::new()
             }
             ControlCommand::FetchWindow(request) => {
-                let result = navigation::fetch_window(&mut client, &request).await;
+                let result = navigation::fetch_window(lang, &mut client, &request).await;
                 vec![ControlEvent::Window(request, result)]
             }
             ControlCommand::SearchTimeline {
@@ -7843,7 +8174,7 @@ async fn control_loop(
                 query,
                 cursor,
             } => {
-                let result = navigation::search(&mut client, &agent_id, &query, cursor).await;
+                let result = navigation::search(lang, &mut client, &agent_id, &query, cursor).await;
                 vec![ControlEvent::Emit(Box::new(
                     BridgeEvent::TimelineSearchFinished {
                         agent_id,
@@ -7900,24 +8231,24 @@ async fn control_loop(
                 }))]
             }
             ControlCommand::ListArchivedWorkspaces(query, include_background, reply, wake) => {
-                reply.send(recovery::list(&mut client, query, include_background).await);
+                reply.send(recovery::list(lang, &mut client, query, include_background).await);
                 wake();
                 Vec::new()
             }
             ControlCommand::RecoverWorkspace(workspace_id, reply, wake) => {
-                reply.send(recovery::recover(&mut client, &workspace_id).await);
+                reply.send(recovery::recover(lang, &mut client, &workspace_id).await);
                 wake();
                 Vec::new()
             }
             ControlCommand::Branch(query, wake) => {
-                bridge_composer::branch_query(&mut client, query).await;
+                bridge_composer::branch_query(&mut client, query, lang).await;
                 wake();
                 Vec::new()
             }
             ControlCommand::Schedule(server_id, request) => {
                 let result = execute_schedule(&mut client, &request)
                     .await
-                    .map_err(|error| client_error_parts(error).1);
+                    .map_err(|error| client_error_parts(lang.get(), error).1);
                 vec![ControlEvent::Emit(Box::new(BridgeEvent::Schedule(
                     server_id, request, result,
                 )))]
@@ -7929,7 +8260,9 @@ async fn control_loop(
                     }
                     Vec::new()
                 } else {
-                    let result = request.execute(&mut client, &mut file_subscriptions).await;
+                    let result = request
+                        .execute(&mut client, &mut file_subscriptions, lang)
+                        .await;
                     vec![ControlEvent::File(Box::new(request.reply(result)))]
                 }
             }
@@ -7943,7 +8276,10 @@ async fn control_loop(
                         spawn_entry_worker(connector.clone(), events.clone())
                     });
                     if let Err(error) = worker.try_send(command) {
-                        let event = explorer_event(*error.into_inner(), Err("File operation failed".into()));
+                        let event = explorer_event(
+                            *error.into_inner(),
+                            Err(tr(lang.get(), "ファイル操作に失敗しました").into()),
+                        );
                         if events.send(ControlEvent::Emit(Box::new(event))).await.is_err() {
                             return;
                         }
@@ -7971,14 +8307,20 @@ async fn control_loop(
                 } = &*command
                     && let Some(transport) = download_transport(&connector.endpoint)
                 {
-                    match explorer_download_token(&mut client, cwd, path).await {
+                    match explorer_download_token(&mut client, cwd, path, lang).await {
                         Ok((token, size)) => {
                             let destination = destination.clone();
                             let events = events.clone();
+                            let lang = lang.clone();
                             tokio::spawn(async move {
-                                let result =
-                                    download_explorer_file(transport, token, size, &destination)
-                                        .await;
+                                let result = download_explorer_file(
+                                    transport,
+                                    token,
+                                    size,
+                                    &destination,
+                                    &lang,
+                                )
+                                .await;
                                 let event = explorer_event(*command, result);
                                 let _ = events.send(ControlEvent::Emit(Box::new(event))).await;
                             });
@@ -7987,7 +8329,7 @@ async fn control_loop(
                         Err(error) => Err(error),
                     }
                 } else {
-                    execute_explorer(&mut client, &command).await
+                    execute_explorer(&mut client, &command, lang).await
                 };
                 vec![ControlEvent::Emit(Box::new(explorer_event(
                     *command, result,
@@ -8010,7 +8352,7 @@ async fn control_loop(
                 provider_events(reply, generation)
             }
             ControlCommand::FetchDraftControls(query) => vec![ControlEvent::Emit(Box::new(
-                bridge_composer::fetch_draft_controls(&mut client, query).await,
+                bridge_composer::fetch_draft_controls(lang, &mut client, query).await,
             ))],
             ControlCommand::ArchiveAgents(ids) => {
                 for agent_id in ids {
@@ -8037,12 +8379,12 @@ async fn control_loop(
                         .error
                         .as_option()
                         .cloned()
-                        .unwrap_or_else(|| "名前の変更が拒否されました".into())),
+                        .unwrap_or_else(|| tr(lang.get(), "名前の変更が拒否されました").into())),
                     Err(e) => Err(e.to_string()),
                 })
             }
             ControlCommand::InterruptAgent { agent_id } => {
-                match interrupt_agent_control_event(&mut client, agent_id.clone()).await {
+                match interrupt_agent_control_event(lang, &mut client, agent_id.clone()).await {
                     Some(error) => vec![
                         ControlEvent::Emit(Box::new(BridgeEvent::InterruptFailed { agent_id })),
                         error,
@@ -8064,20 +8406,20 @@ async fn control_loop(
                 )
                 .await
             }
-            ControlCommand::ListPlugins => list_plugins_control_events(&mut client).await,
-            ControlCommand::LoadPluginSettings => load_plugin_settings(&mut client).await,
+            ControlCommand::ListPlugins => list_plugins_control_events(lang, &mut client).await,
+            ControlCommand::LoadPluginSettings => load_plugin_settings(lang, &mut client).await,
             ControlCommand::SetPluginsEnabled { enabled } => {
-                let result = set_plugins_enabled(&mut client, enabled)
+                let result = set_plugins_enabled(lang, &mut client, enabled)
                     .await
                     .map(PluginGalleryUpdate::Enabled);
-                finish_gallery_mutation(&mut client, result).await
+                finish_gallery_mutation(lang, &mut client, result).await
             }
             ControlCommand::InstallPlugin {
                 source,
                 enable_first,
             } => {
                 if enable_first {
-                    match set_plugins_enabled(&mut client, true).await {
+                    match set_plugins_enabled(lang, &mut client, true).await {
                         Ok(true) => {
                             if events
                                 .send(gallery_event(PluginGalleryUpdate::Config(Some(true))))
@@ -8088,9 +8430,9 @@ async fn control_loop(
                             }
                         }
                         result => {
-                            let message = result
-                                .err()
-                                .unwrap_or_else(|| "Plugins are disabled".into());
+                            let message = result.err().unwrap_or_else(|| {
+                                tr(lang.get(), "プラグインが無効になっています").into()
+                            });
                             if events
                                 .send(gallery_event(PluginGalleryUpdate::Failed(message)))
                                 .await
@@ -8102,27 +8444,42 @@ async fn control_loop(
                         }
                     }
                 }
-                let result = install_plugin(&mut client, source).await;
-                finish_gallery_mutation(&mut client, result).await
+                let result = install_plugin(lang, &mut client, source).await;
+                finish_gallery_mutation(lang, &mut client, result).await
             }
             ControlCommand::RemovePlugin { plugin_id } => {
-                let result = remove_plugin(&mut client, plugin_id).await;
-                finish_gallery_mutation(&mut client, result).await
+                let result = remove_plugin(lang, &mut client, plugin_id).await;
+                finish_gallery_mutation(lang, &mut client, result).await
             }
             ControlCommand::EnablePlugin { plugin_id } => {
-                plugin_mutation_control_events(&mut client, plugin_id, PluginActionKind::Enable)
-                    .await
+                plugin_mutation_control_events(
+                    lang,
+                    &mut client,
+                    plugin_id,
+                    PluginActionKind::Enable,
+                )
+                .await
             }
             ControlCommand::DisablePlugin { plugin_id } => {
-                plugin_mutation_control_events(&mut client, plugin_id, PluginActionKind::Disable)
-                    .await
+                plugin_mutation_control_events(
+                    lang,
+                    &mut client,
+                    plugin_id,
+                    PluginActionKind::Disable,
+                )
+                .await
             }
             ControlCommand::ReloadPlugin { plugin_id } => {
-                plugin_mutation_control_events(&mut client, plugin_id, PluginActionKind::Reload)
-                    .await
+                plugin_mutation_control_events(
+                    lang,
+                    &mut client,
+                    plugin_id,
+                    PluginActionKind::Reload,
+                )
+                .await
             }
             ControlCommand::FetchPluginLogs { plugin_id } => {
-                fetch_plugin_logs_control_event(&mut client, plugin_id)
+                fetch_plugin_logs_control_event(lang, &mut client, plugin_id)
                     .await
                     .into_iter()
                     .collect()
@@ -8151,13 +8508,14 @@ fn tab_result(result: Result<(), String>) -> Vec<ControlEvent> {
 /// Code and message for a control-connection request failure. Protocol errors
 /// (malformed daemon replies) carry the same `daemon protocol error` label as
 /// handshake and event-stream failures.
-fn client_error_parts(error: paseo_client::ClientError) -> (Option<String>, String) {
+fn client_error_parts(lang: Lang, error: paseo_client::ClientError) -> (Option<String>, String) {
     match error {
         paseo_client::ClientError::Rpc { code, message, .. } => (code, message),
         paseo_client::ClientError::Protocol { message }
-        | paseo_client::ClientError::InvalidResponse { message, .. } => {
-            (None, format!("daemon protocol error: {message}"))
-        }
+        | paseo_client::ClientError::InvalidResponse { message, .. } => (
+            None,
+            trf(lang, "デーモンのプロトコルエラー: {0}", &[&message]),
+        ),
         other => (None, other.to_string()),
     }
 }
@@ -8170,17 +8528,23 @@ fn daemon_error_message(code: Option<String>, message: String) -> String {
 }
 
 fn validated_plugin_id(
+    lang: Lang,
     plugin_id: &str,
 ) -> Result<paseo_protocol::PluginId, (Option<String>, String)> {
     paseo_protocol::PluginId::new(plugin_id).map_err(|error| {
         (
             Some("invalid_plugin_id".to_owned()),
-            format!("Invalid plugin id {plugin_id}: {error}"),
+            trf(
+                lang,
+                "プラグイン ID {0} が無効です: {1}",
+                &[plugin_id, &error],
+            ),
         )
     })
 }
 
 async fn fetch_plugin_catalog_control_event(
+    lang: &LangHandle,
     client: &mut DaemonClient,
     cached_client_bundles: Vec<PluginCatalogCachedClientBundle>,
 ) -> Option<ControlEvent> {
@@ -8204,46 +8568,62 @@ async fn fetch_plugin_catalog_control_event(
         }
         Ok(_other) => ControlEvent::PluginCatalogFailed {
             code: None,
-            message: "unexpected daemon response to plugin catalog".to_owned(),
+            message: tr(
+                lang.get(),
+                "プラグインカタログの取得に対してデーモンから予期しない応答がありました",
+            )
+            .to_owned(),
         },
         Err(error) => {
-            let (code, message) = client_error_parts(error);
+            let (code, message) = client_error_parts(lang.get(), error);
             ControlEvent::PluginCatalogFailed { code, message }
         }
     })
 }
 
 fn forge_auth_guidance(
+    lang: Lang,
     forge: Option<&str>,
     state: Option<&str>,
     host: Option<&str>,
 ) -> Option<String> {
-    Some(
-        match (forge, state?) {
-            (Some("gitlab"), "unauthenticated") => {
-                if let Some(host) = host.filter(|h| !h.is_empty()) {
-                    return Some(format!(
-                        "glab auth login --hostname {host} で GitLab にログインしてください。"
-                    ));
+    let (brand, cli) = match forge {
+        Some("gitlab") => ("GitLab", "glab"),
+        Some("github") => ("GitHub", "gh"),
+        _ => {
+            let guidance = match state? {
+                "unauthenticated" => "リポジトリのホスティングサービスにログインしてください。",
+                "cli_missing" => {
+                    "リポジトリのホスティングサービス用の CLI をインストールしてください。"
                 }
-                "glab auth login で GitLab にログインしてください。"
-            }
-            (Some("gitlab"), "cli_missing") => "GitLab CLI (glab) をインストールしてください。",
-            (Some("github"), "unauthenticated") => {
-                "gh auth login で GitHub にログインしてください。"
-            }
-            (Some("github"), "cli_missing") => "GitHub CLI (gh) をインストールしてください。",
-            (_, "unauthenticated") => "リポジトリのホスティングサービスにログインしてください。",
-            (_, "cli_missing") => {
-                "リポジトリのホスティングサービス用の CLI をインストールしてください。"
-            }
-            _ => return None,
+                _ => return None,
+            };
+            return Some(tr(lang, guidance).to_owned());
         }
-        .to_owned(),
-    )
+    };
+    match state? {
+        "unauthenticated" => {
+            let command = match (forge, host.filter(|h| !h.is_empty())) {
+                (Some("gitlab"), Some(host)) => format!("glab auth login --hostname {host}"),
+                _ => format!("{cli} auth login"),
+            };
+            Some(trf(
+                lang,
+                "{0} の機能を使うには {1} を実行してください。",
+                &[brand, &command],
+            ))
+        }
+        "cli_missing" => Some(trf(
+            lang,
+            "{0} の機能を使うには {1} CLI をインストールしてください。",
+            &[brand, cli],
+        )),
+        _ => None,
+    }
 }
 
 fn decode_plugin_search(
+    lang: Lang,
     schema: Option<&paseo_plugin_ui::PluginSchemaShape>,
     output: Value,
 ) -> Result<Items, String> {
@@ -8257,21 +8637,29 @@ fn decode_plugin_search(
     };
     serde_json::from_value::<Output>(normalized)
         .map(|o| Items::Plugin(o.items))
-        .map_err(|_| "プラグインの検索結果を読み込めませんでした。".into())
+        .map_err(|_| tr(lang, "プラグインの検索結果を読み込めませんでした。").into())
 }
 
 #[test]
 fn only_gitlab_login_targets_the_checkout_host() {
-    let login = |forge| {
+    let login = |lang, forge| {
         forge_auth_guidance(
+            lang,
             Some(forge),
             Some("unauthenticated"),
             Some("gitlab.acme.com"),
         )
         .unwrap()
     };
-    assert!(login("gitlab").starts_with("glab auth login --hostname gitlab.acme.com "));
-    assert!(!login("github").contains("--hostname"));
+    assert_eq!(
+        login(Lang::Ja, "gitlab"),
+        "GitLab の機能を使うには glab auth login --hostname gitlab.acme.com を実行してください。"
+    );
+    assert_eq!(
+        login(Lang::En, "gitlab"),
+        "Run glab auth login --hostname gitlab.acme.com to use GitLab features."
+    );
+    assert!(!login(Lang::Ja, "github").contains("--hostname"));
 }
 
 #[test]
@@ -8280,14 +8668,14 @@ fn forge_guidance_distinguishes_providers_and_unknown_hosts() {
         ("unauthenticated", "glab auth login"),
         ("cli_missing", "glab"),
     ] {
-        let guidance = |forge| forge_auth_guidance(forge, Some(state), None).unwrap();
+        let guidance = |forge| forge_auth_guidance(Lang::Ja, forge, Some(state), None).unwrap();
         assert!(guidance(Some("gitlab")).contains(command));
         assert!(guidance(Some("github")).contains("GitHub"));
         assert_eq!(guidance(None), guidance(Some("other")));
         assert!(!guidance(None).contains("GitHub"));
     }
     assert_eq!(
-        forge_auth_guidance(Some("gitlab"), Some("authenticated"), None),
+        forge_auth_guidance(Lang::Ja, Some("gitlab"), Some("authenticated"), None),
         None
     );
 }
@@ -8311,28 +8699,35 @@ fn plugin_search_applies_item_defaults_before_deserialization() {
         .into(),
     };
     let raw = serde_json::json!({"items":[{"id":"1","identifier":"A-1","title":"Title","url":"https://example.org","text":"Body"}]});
-    assert!(decode_plugin_search(None, raw.clone()).is_err());
-    let Ok(Items::Plugin(items)) = decode_plugin_search(Some(&schema), raw) else {
+    assert!(decode_plugin_search(Lang::Ja, None, raw.clone()).is_err());
+    let Ok(Items::Plugin(items)) = decode_plugin_search(Lang::Ja, Some(&schema), raw) else {
         panic!("default resource type should make the item valid");
     };
     assert_eq!(items[0].resource_type, "issue");
 }
 
-async fn search_attachments(client: &mut DaemonClient, search: Search) -> Result<Items, String> {
+async fn search_attachments(
+    lang: &LangHandle,
+    client: &mut DaemonClient,
+    search: Search,
+) -> Result<Items, String> {
     match search {
         Search::Forge(request, forge, host) => {
             let response = client
                 .forge_search(request)
                 .await
-                .map_err(|e| client_error_parts(e).1)?;
+                .map_err(|e| client_error_parts(lang.get(), e).1)?;
             let provider = response
                 .items
                 .iter()
                 .find_map(|item| item.forge.as_deref())
                 .or(forge.as_deref());
-            if let Some(message) =
-                forge_auth_guidance(provider, response.auth_state.as_deref(), host.as_deref())
-            {
+            if let Some(message) = forge_auth_guidance(
+                lang.get(),
+                provider,
+                response.auth_state.as_deref(),
+                host.as_deref(),
+            ) {
                 return Err(message);
             }
             if let Some(error) = response.error.into_option() {
@@ -8348,6 +8743,7 @@ async fn search_attachments(client: &mut DaemonClient, search: Search) -> Result
             output: schema,
         } => {
             let output = plugin_rpc(
+                lang,
                 client,
                 plugin_id,
                 method,
@@ -8356,20 +8752,21 @@ async fn search_attachments(client: &mut DaemonClient, search: Search) -> Result
             )
             .await
             .map_err(|e| e.message)?;
-            decode_plugin_search(schema.as_ref(), output)
+            decode_plugin_search(lang.get(), schema.as_ref(), output)
         }
     }
 }
 
 async fn plugin_rpc(
+    lang: &LangHandle,
     client: &mut DaemonClient,
     plugin_id: String,
     method: String,
     input: Value,
     request_id: String,
 ) -> Result<Value, HostCallError> {
-    let plugin_id =
-        validated_plugin_id(&plugin_id).map_err(|(_, message)| HostCallError::new(message))?;
+    let plugin_id = validated_plugin_id(lang.get(), &plugin_id)
+        .map_err(|(_, message)| HostCallError::new(message))?;
     let method =
         paseo_protocol::validated::NonEmptyString::new(method).map_err(HostCallError::new)?;
     let input = if input.is_null() {
@@ -8394,11 +8791,12 @@ async fn plugin_rpc(
             let payload = *payload;
             Ok(payload.output.into_option().unwrap_or(Value::Null))
         }
-        Ok(_other) => Err(HostCallError::new(
-            "unexpected daemon response to plugin RPC invocation",
-        )),
+        Ok(_other) => Err(HostCallError::new(tr(
+            lang.get(),
+            "プラグイン RPC の呼び出しに対してデーモンから予期しない応答がありました",
+        ))),
         Err(error) => {
-            let (_, message) = client_error_parts(error);
+            let (_, message) = client_error_parts(lang.get(), error);
             Err(HostCallError::new(message))
         }
     }
@@ -8458,6 +8856,7 @@ async fn invoke_plugin_rpc_control(client: &mut DaemonClient, request: PluginRpc
         cancellations,
     } = request;
 
+    // This callback returns an RPC result to plugin code, not a desktop notification.
     let result = client
         .invoke_plugin_rpc_output(&plugin_id, &method, input)
         .await
@@ -8465,7 +8864,7 @@ async fn invoke_plugin_rpc_control(client: &mut DaemonClient, request: PluginRpc
             paseo_client::PluginRpcOutput::Json(value) => RpcOutput::Json(value),
             paseo_client::PluginRpcOutput::Binary(bytes) => RpcOutput::Binary(bytes),
         })
-        .map_err(|error| HostCallError::new(client_error_parts(error).1));
+        .map_err(|error| HostCallError::new(client_error_parts(Lang::En, error).1));
 
     {
         let mut cancellations = cancellations
@@ -8485,12 +8884,12 @@ fn gallery_event(update: PluginGalleryUpdate) -> ControlEvent {
     ControlEvent::Emit(Box::new(BridgeEvent::PluginGallery(update)))
 }
 
-fn plugin_error_message(error: paseo_client::ClientError) -> String {
-    let (code, message) = client_error_parts(error);
+fn plugin_error_message(lang: &LangHandle, error: paseo_client::ClientError) -> String {
+    let (code, message) = client_error_parts(lang.get(), error);
     daemon_error_message(code, message)
 }
 
-async fn load_plugin_settings(client: &mut DaemonClient) -> Vec<ControlEvent> {
+async fn load_plugin_settings(lang: &LangHandle, client: &mut DaemonClient) -> Vec<ControlEvent> {
     use PluginGalleryUpdate::{Config, LoadFailed, Registry};
     let mut events = match client.get_daemon_config().await {
         // This manager-only read already runs on every connection, even with settings closed.
@@ -8505,7 +8904,7 @@ async fn load_plugin_settings(client: &mut DaemonClient) -> Vec<ControlEvent> {
         Err(paseo_client::ClientError::Rpc { .. }) => vec![gallery_event(Config(None))],
         Err(error) => vec![
             gallery_event(Config(None)),
-            gallery_event(LoadFailed(plugin_error_message(error))),
+            gallery_event(LoadFailed(plugin_error_message(lang, error))),
         ],
     };
     let supported = client
@@ -8542,14 +8941,24 @@ async fn load_plugin_settings(client: &mut DaemonClient) -> Vec<ControlEvent> {
                     .collect(),
             ))
         }
-        Ok(_) => LoadFailed("Unexpected daemon response to plugin registry list".into()),
-        Err(error) => LoadFailed(plugin_error_message(error)),
+        Ok(_) => LoadFailed(
+            tr(
+                lang.get(),
+                "プラグインレジストリの一覧取得に対してデーモンから予期しない応答がありました",
+            )
+            .into(),
+        ),
+        Err(error) => LoadFailed(plugin_error_message(lang, error)),
     };
     events.push(gallery_event(registry));
     events
 }
 
-async fn set_plugins_enabled(client: &mut DaemonClient, enabled: bool) -> Result<bool, String> {
+async fn set_plugins_enabled(
+    lang: &LangHandle,
+    client: &mut DaemonClient,
+    enabled: bool,
+) -> Result<bool, String> {
     client
         .set_daemon_config(paseo_protocol::MutableDaemonConfigPatch {
             plugins_enabled: Some(enabled),
@@ -8557,10 +8966,11 @@ async fn set_plugins_enabled(client: &mut DaemonClient, enabled: bool) -> Result
         })
         .await
         .map(|config| config.plugins_enabled.unwrap_or(false))
-        .map_err(plugin_error_message)
+        .map_err(|e| plugin_error_message(lang, e))
 }
 
 async fn install_plugin(
+    lang: &LangHandle,
     client: &mut DaemonClient,
     source: PluginInstallSource,
 ) -> Result<PluginGalleryUpdate, String> {
@@ -8586,38 +8996,48 @@ async fn install_plugin(
     match client
         .request(request, &request_id)
         .await
-        .map_err(plugin_error_message)?
+        .map_err(|e| plugin_error_message(lang, e))?
     {
         SessionOutboundMessage::PluginSourceInstallResponse { .. }
         | SessionOutboundMessage::PluginDirectoryInstallResponse { .. } => {
             Ok(PluginGalleryUpdate::Installed)
         }
-        _ => Err("Unexpected daemon response to plugin install".into()),
+        _ => Err(tr(
+            lang.get(),
+            "プラグインのインストールに対してデーモンから予期しない応答がありました",
+        )
+        .into()),
     }
 }
 
 async fn remove_plugin(
+    lang: &LangHandle,
     client: &mut DaemonClient,
     plugin_id: String,
 ) -> Result<PluginGalleryUpdate, String> {
     let request_id = new_request_id();
     let request = SessionInboundMessage::PluginRemove(Box::new(PluginIdRequestPayload {
         request_id: request_id.clone(),
-        plugin_id: validated_plugin_id(&plugin_id).map_err(|(_, message)| message)?,
+        plugin_id: validated_plugin_id(lang.get(), &plugin_id).map_err(|(_, message)| message)?,
     }));
     match client
         .request(request, &request_id)
         .await
-        .map_err(plugin_error_message)?
+        .map_err(|e| plugin_error_message(lang, e))?
     {
         SessionOutboundMessage::PluginRemoveResponse { .. } => {
             Ok(PluginGalleryUpdate::Removed(plugin_id))
         }
-        _ => Err("Unexpected daemon response to plugin removal".into()),
+        _ => Err(tr(
+            lang.get(),
+            "プラグインの削除に対してデーモンから予期しない応答がありました",
+        )
+        .into()),
     }
 }
 
 async fn finish_gallery_mutation(
+    lang: &LangHandle,
     client: &mut DaemonClient,
     result: Result<PluginGalleryUpdate, String>,
 ) -> Vec<ControlEvent> {
@@ -8625,11 +9045,14 @@ async fn finish_gallery_mutation(
         result.unwrap_or_else(PluginGalleryUpdate::Failed),
     )];
     // Enabling before an install may have succeeded even if the install failed.
-    events.extend(list_plugins_control_events(client).await);
+    events.extend(list_plugins_control_events(lang, client).await);
     events
 }
 
-async fn list_plugins_control_events(client: &mut DaemonClient) -> Vec<ControlEvent> {
+async fn list_plugins_control_events(
+    lang: &LangHandle,
+    client: &mut DaemonClient,
+) -> Vec<ControlEvent> {
     let request_id = new_request_id();
     let response = client
         .request(
@@ -8648,10 +9071,14 @@ async fn list_plugins_control_events(client: &mut DaemonClient) -> Vec<ControlEv
         }
         Ok(_other) => ControlEvent::PluginListFailed {
             code: None,
-            message: "unexpected daemon response to plugin list".to_owned(),
+            message: tr(
+                lang.get(),
+                "プラグイン一覧の取得に対してデーモンから予期しない応答がありました",
+            )
+            .to_owned(),
         },
         Err(error) => {
-            let (code, message) = client_error_parts(error);
+            let (code, message) = client_error_parts(lang.get(), error);
             ControlEvent::PluginListFailed { code, message }
         }
     };
@@ -8659,11 +9086,12 @@ async fn list_plugins_control_events(client: &mut DaemonClient) -> Vec<ControlEv
 }
 
 async fn plugin_mutation_control_events(
+    lang: &LangHandle,
     client: &mut DaemonClient,
     plugin_id: String,
     action: PluginActionKind,
 ) -> Vec<ControlEvent> {
-    let wire_plugin_id = match validated_plugin_id(&plugin_id) {
+    let wire_plugin_id = match validated_plugin_id(lang.get(), &plugin_id) {
         Ok(plugin_id) => plugin_id,
         Err((code, message)) => {
             return vec![ControlEvent::PluginActionFinished {
@@ -8713,12 +9141,16 @@ async fn plugin_mutation_control_events(
             } else {
                 PluginActionOutcome::Failed {
                     code: None,
-                    message: "unexpected daemon response to plugin mutation".to_owned(),
+                    message: tr(
+                        lang.get(),
+                        "プラグインの変更に対してデーモンから予期しない応答がありました",
+                    )
+                    .to_owned(),
                 }
             }
         }
         Err(error) => {
-            let (code, message) = client_error_parts(error);
+            let (code, message) = client_error_parts(lang.get(), error);
             PluginActionOutcome::Failed { code, message }
         }
     };
@@ -8729,15 +9161,16 @@ async fn plugin_mutation_control_events(
     }];
     // Even a daemon rejection can follow a partial config/runtime transition, so every completed
     // mutation request is followed by an authoritative list refresh.
-    events.extend(list_plugins_control_events(client).await);
+    events.extend(list_plugins_control_events(lang, client).await);
     events
 }
 
 async fn fetch_plugin_logs_control_event(
+    lang: &LangHandle,
     client: &mut DaemonClient,
     plugin_id: String,
 ) -> Option<ControlEvent> {
-    let wire_plugin_id = match validated_plugin_id(&plugin_id) {
+    let wire_plugin_id = match validated_plugin_id(lang.get(), &plugin_id) {
         Ok(plugin_id) => plugin_id,
         Err((code, message)) => {
             return Some(ControlEvent::PluginLogsFailed {
@@ -8774,10 +9207,14 @@ async fn fetch_plugin_logs_control_event(
         Ok(_other) => ControlEvent::PluginLogsFailed {
             plugin_id,
             code: None,
-            message: "unexpected daemon response to plugin logs".to_owned(),
+            message: tr(
+                lang.get(),
+                "プラグインログの取得に対してデーモンから予期しない応答がありました",
+            )
+            .to_owned(),
         },
         Err(error) => {
-            let (code, message) = client_error_parts(error);
+            let (code, message) = client_error_parts(lang.get(), error);
             ControlEvent::PluginLogsFailed {
                 plugin_id,
                 code,
@@ -9112,7 +9549,7 @@ async fn fetch_timeline_page(
             None => Ok(Some(payload)),
         },
         Err(paseo_client::ClientError::Rpc { .. }) => Ok(None),
-        Err(error) => Err(client_error_parts(error).1),
+        Err(error) => Err(client_error_parts(Lang::En, error).1),
     }
 }
 
@@ -9207,6 +9644,7 @@ fn withdrawn_send_events(send_id: Option<u64>) -> Vec<ControlEvent> {
 /// Sends a composer message; a failure is reported, and a composer send is answered with
 /// `MessageSendFinished` either way so its draft is forgotten or put back.
 async fn send_message_control_events(
+    lang: &LangHandle,
     client: &mut DaemonClient,
     message: OutgoingMessage,
     prepared: &Mutex<bridge_composer::PreparedSends>,
@@ -9217,7 +9655,9 @@ async fn send_message_control_events(
     let message_id = message.message_id.clone();
     let request_id = new_request_id();
     let failure =
-        match bridge_composer::send_message_request(client, message, &request_id, prepared).await {
+        match bridge_composer::send_message_request(client, message, &request_id, prepared, lang)
+            .await
+        {
             Ok(request) if dispatch.try_dispatch() => {
                 // The daemon answers once the message is dispatched, which can first relaunch
                 // Claude for a config change: the connection's short default would give up on a
@@ -9229,7 +9669,7 @@ async fn send_message_control_events(
                         bridge_composer::COMPOSER_REQUEST_TIMEOUT,
                     )
                     .await;
-                let failure = send_prompt_response_event(agent_id, response);
+                let failure = send_prompt_response_event(lang.get(), agent_id, response);
                 if failure.is_none() {
                     prepared
                         .lock()
@@ -9240,7 +9680,11 @@ async fn send_message_control_events(
             }
             Err(error) if dispatch.fail() => Some(ControlEvent::agent_failed(
                 agent_id,
-                format!("the message's attachments could not be sent: {error}"),
+                trf(
+                    lang.get(),
+                    "メッセージの添付ファイルを送信できませんでした: {0}",
+                    &[&error],
+                ),
             )),
             _ => return withdrawn_send_events(send_id),
         };
@@ -9256,6 +9700,7 @@ async fn send_message_control_events(
 
 /// Control event for a composer send reply; `None` when the prompt was accepted.
 fn send_prompt_response_event(
+    lang: Lang,
     agent_id: String,
     response: Result<SessionOutboundMessage, paseo_client::ClientError>,
 ) -> Option<ControlEvent> {
@@ -9268,22 +9713,29 @@ fn send_prompt_response_event(
             } else {
                 Some(ControlEvent::agent_failed(
                     agent_id,
-                    format!(
-                        "daemon did not accept the prompt: {}",
-                        error.unwrap_or_else(|| "request rejected".to_owned())
+                    trf(
+                        lang,
+                        "デーモンがプロンプトを受け付けませんでした: {0}",
+                        &[error
+                            .as_deref()
+                            .unwrap_or_else(|| tr(lang, "リクエストが拒否されました"))],
                     ),
                 ))
             }
         }
         Ok(_other) => Some(ControlEvent::agent_failed(
             agent_id,
-            "unexpected daemon response to prompt",
+            tr(
+                lang,
+                "プロンプトに対してデーモンから予期しない応答がありました",
+            ),
         )),
         Err(error) => Some(ControlEvent::agent_client_failed(agent_id, error)),
     }
 }
 
 async fn interrupt_agent_control_event(
+    lang: &LangHandle,
     client: &mut DaemonClient,
     agent_id: String,
 ) -> Option<ControlEvent> {
@@ -9300,22 +9752,23 @@ async fn interrupt_agent_control_event(
     match response {
         Ok(SessionOutboundMessage::CancelAgentResponse { payload }) => {
             let payload = *payload;
-            let error = payload.error.into_option();
-            if error.is_none() {
-                None
-            } else {
-                Some(ControlEvent::agent_failed(
+            payload.error.into_option().map(|error| {
+                ControlEvent::agent_failed(
                     agent_id,
-                    format!(
-                        "daemon did not accept the interrupt: {}",
-                        error.unwrap_or_else(|| "request rejected".to_owned())
+                    trf(
+                        lang.get(),
+                        "デーモンが中断要求を受け付けませんでした: {0}",
+                        &[&error],
                     ),
-                ))
-            }
+                )
+            })
         }
         Ok(_other) => Some(ControlEvent::agent_failed(
             agent_id,
-            "unexpected daemon response to interrupt",
+            tr(
+                lang.get(),
+                "中断要求に対してデーモンから予期しない応答がありました",
+            ),
         )),
         Err(error) => Some(ControlEvent::agent_client_failed(agent_id, error)),
     }
@@ -9871,6 +10324,20 @@ fn process_session_message(
             }
             true
         }
+        SessionOutboundMessage::TerminalAttentionRequired { payload } => {
+            !live.routes_event(payload.subscription_id.as_ref())
+                || emit(events, waker, BridgeEvent::TerminalAttention(payload))
+        }
+        SessionOutboundMessage::PluginNotification { payload } => {
+            let Some(current) = &live.plugin_subscription else {
+                return true;
+            };
+            payload
+                .subscription_id
+                .as_ref()
+                .is_some_and(|id| id != current)
+                || emit(events, waker, BridgeEvent::PluginNotification(payload))
+        }
         SessionOutboundMessage::AgentAttentionRequired { payload } => {
             !live.routes_event(payload.subscription_id.as_ref())
                 || emit(
@@ -9890,7 +10357,12 @@ fn process_session_message(
             if let Some(record) = directory.agents.get(&agent_id)
                 && let Some(workspace_id) = agent_workspace_id(record, &directory.workspaces)
             {
-                let request = permission_request_parts(&agent_id, &workspace_id, &payload.request);
+                let request = localized_permission(
+                    directory.lang.get(),
+                    &agent_id,
+                    &workspace_id,
+                    &payload.request,
+                );
                 return emit(
                     events,
                     waker,
@@ -10046,7 +10518,8 @@ fn process_session_message(
                         && let Some(workspace_id) =
                             agent_workspace_id(record, &directory.workspaces)
                     {
-                        let request = permission_request_parts(
+                        let request = localized_permission(
+                            directory.lang.get(),
                             &payload.agent_id,
                             &workspace_id,
                             request.as_ref(),
@@ -10293,7 +10766,8 @@ fn directory_snapshot(directory: &DirectoryState) -> Vec<Workspace> {
         .workspaces
         .values()
         .map(|workspace| {
-            let mut agents = workspace_agents(
+            let mut agents = localized_workspace_agents(
+                directory.lang.get(),
                 &workspace.id,
                 grouped.remove(&workspace.id).unwrap_or_default(),
             );
@@ -10352,8 +10826,17 @@ fn directory_snapshot(directory: &DirectoryState) -> Vec<Workspace> {
         .collect()
 }
 
-/// Seed missing tabs in creation order. A title or activity update must not change this order.
+#[cfg(test)]
 pub(crate) fn workspace_agents(
+    workspace_id: &str,
+    snapshots: Vec<&AgentSnapshot>,
+) -> Vec<AgentSession> {
+    localized_workspace_agents(Lang::Ja, workspace_id, snapshots)
+}
+
+/// Seed missing tabs in creation order. A title or activity update must not change this order.
+fn localized_workspace_agents(
+    lang: Lang,
     workspace_id: &str,
     mut snapshots: Vec<&AgentSnapshot>,
 ) -> Vec<AgentSession> {
@@ -10366,7 +10849,7 @@ pub(crate) fn workspace_agents(
     snapshots
         .into_iter()
         .map(|snapshot| {
-            let mut session = agent_session(snapshot);
+            let mut session = agent_session(lang, snapshot);
             for permission in session.pending_permissions.iter_mut() {
                 permission.workspace_id = workspace_id.to_owned();
             }
@@ -10447,7 +10930,7 @@ fn agent_workspace_id(
         .or_else(|| by_cwd(&record.snapshot.cwd))
 }
 
-fn agent_session(snapshot: &AgentSnapshot) -> AgentSession {
+fn agent_session(lang: Lang, snapshot: &AgentSnapshot) -> AgentSession {
     let title = snapshot
         .title
         .as_option()
@@ -10470,7 +10953,7 @@ fn agent_session(snapshot: &AgentSnapshot) -> AgentSession {
         title_is_placeholder: title.is_none(),
         title: title
             .cloned()
-            .unwrap_or_else(|| format!("Agent {}", short_id(&snapshot.id))),
+            .unwrap_or_else(|| trf(lang, "エージェント {0}", &[short_id(&snapshot.id)])),
         provider: provider_label(&snapshot.provider),
         status: agent_status(snapshot),
         turn_open: snapshot.active_turn.as_value().is_some(),
@@ -10478,7 +10961,7 @@ fn agent_session(snapshot: &AgentSnapshot) -> AgentSession {
         pending_permissions: snapshot
             .pending_permissions
             .iter()
-            .map(|request| permission_request(snapshot, request))
+            .map(|request| permission_request(lang, snapshot, request))
             .collect(),
         requires_attention: snapshot.requires_attention.unwrap_or(false),
         attention_reason: snapshot.attention_reason.as_value().map(|reason| {
@@ -10509,10 +10992,12 @@ fn agent_session(snapshot: &AgentSnapshot) -> AgentSession {
 }
 
 fn permission_request(
+    lang: Lang,
     snapshot: &AgentSnapshot,
     request: &paseo_protocol::AgentPermissionRequest,
 ) -> PendingPermission {
-    permission_request_parts(
+    localized_permission(
+        lang,
         &snapshot.id,
         snapshot.workspace_id.as_deref().unwrap_or_default(),
         request,
@@ -10524,11 +11009,20 @@ pub fn permission_request_parts(
     workspace_id: &str,
     request: &paseo_protocol::AgentPermissionRequest,
 ) -> PendingPermission {
+    localized_permission(Lang::Ja, agent_id, workspace_id, request)
+}
+
+fn localized_permission(
+    lang: Lang,
+    agent_id: &str,
+    workspace_id: &str,
+    request: &paseo_protocol::AgentPermissionRequest,
+) -> PendingPermission {
     let summary = request
         .title
         .clone()
         .or_else(|| request.description.clone())
-        .unwrap_or_else(|| format!("Allow {}?", request.name));
+        .unwrap_or_else(|| trf(lang, "{0} を許可しますか？", &[&request.name]));
     let detail = permission_action_detail(request)
         .or_else(|| {
             request
@@ -10538,8 +11032,11 @@ pub fn permission_request_parts(
                 .map(|detail| bounded_permission_detail(&detail))
         })
         .unwrap_or_else(|| {
-            "Review this action before approving it; no permission is granted automatically."
-                .to_owned()
+            tr(
+                lang,
+                "承認する前に操作内容を確認してください。自動的に許可されることはありません。",
+            )
+            .to_owned()
         });
     let input = request.input.clone().unwrap_or_default();
     let plan = request
@@ -10558,7 +11055,7 @@ pub fn permission_request_parts(
         kind: request.kind,
         actions: request.actions.clone().unwrap_or_default(),
         plan,
-        preview: permission_preview(request),
+        preview: permission_preview(lang, request),
         input,
         summary,
         detail,
@@ -10567,19 +11064,22 @@ pub fn permission_request_parts(
 
 const MAX_PERMISSION_PREVIEW_BYTES: usize = 256 * 1024;
 
-fn permission_body(body: &str) -> Option<String> {
+fn permission_body(lang: Lang, body: &str) -> Option<String> {
     if body.is_empty() {
         return None;
     }
     if body.len() <= MAX_PERMISSION_PREVIEW_BYTES {
         return Some(body.to_owned());
     }
-    let note = "\n[Preview truncated at 256 KiB]";
+    let note = tr(lang, "\n[プレビューは 256 KiB まで表示されます]");
     let end = body.floor_char_boundary(MAX_PERMISSION_PREVIEW_BYTES - note.len());
     Some(format!("{}{note}", &body[..end]))
 }
 
-fn permission_preview(request: &paseo_protocol::AgentPermissionRequest) -> Option<ToolCallView> {
+fn permission_preview(
+    lang: Lang,
+    request: &paseo_protocol::AgentPermissionRequest,
+) -> Option<ToolCallView> {
     // Timeline sources discard long content before display. Review the original proposal.
     let preview = |detail: &ToolCallDetail| {
         let view = tool_display_with_body(
@@ -10593,15 +11093,12 @@ fn permission_preview(request: &paseo_protocol::AgentPermissionRequest) -> Optio
             },
             ToolStatus::Running,
             None,
-            match detail {
-                ToolCallDetail::Write { .. } => |body| {
-                    if body.is_empty() {
-                        Some("(empty file)".into())
-                    } else {
-                        permission_body(body)
-                    }
-                },
-                _ => permission_body,
+            |body| {
+                if body.is_empty() && matches!(detail, ToolCallDetail::Write { .. }) {
+                    Some(tr(lang, "（空のファイル）").into())
+                } else {
+                    permission_body(lang, body)
+                }
             },
         );
         view.detail.is_some().then_some(view)
@@ -10847,6 +11344,7 @@ fn timeline_entry(
             (format!("{agent_id}-live-{local}"), None)
         }
     };
+    let lang = directory.lang.get();
     let provider = provider_label(provider);
     // Tool rows show paths from the agent's directory (upstream `stripCwdPrefix`).
     let cwd = directory
@@ -10879,7 +11377,11 @@ fn timeline_entry(
                     path: image.path.clone(),
                 })
                 .collect();
-            (TimelineKind::User, "You".to_owned(), text.clone())
+            (
+                TimelineKind::User,
+                tr(lang, "あなた").to_owned(),
+                text.clone(),
+            )
         }
         AgentTimelineItem::AssistantMessage { text, message_id } => {
             entry.message_id = message_id.clone();
@@ -10887,7 +11389,7 @@ fn timeline_entry(
         }
         AgentTimelineItem::Reasoning { text } => (
             TimelineKind::Reasoning,
-            format!("{provider} reasoning"),
+            trf(lang, "{0} の推論", &[&provider]),
             text.clone(),
         ),
         AgentTimelineItem::ToolCall {
@@ -10940,7 +11442,7 @@ fn timeline_entry(
             entry.notice = Some(NoticeLevel::Error);
             (
                 TimelineKind::System,
-                "Agent error".to_owned(),
+                tr(lang, "エージェントエラー").to_owned(),
                 message.clone(),
             )
         }
@@ -10952,7 +11454,7 @@ fn timeline_entry(
             });
             (
                 TimelineKind::System,
-                "Notification".to_owned(),
+                tr(lang, "お知らせ").to_owned(),
                 message.clone(),
             )
         }
@@ -10975,7 +11477,7 @@ fn timeline_entry(
             entry.marker = Some(TimelineMarker::Compaction(compaction));
             (
                 TimelineKind::System,
-                "Compaction".to_owned(),
+                tr(lang, "コンテキストの圧縮").to_owned(),
                 compaction.label(),
             )
         }
@@ -11002,11 +11504,11 @@ fn timeline_entry(
             entry.marker = Some(TimelineMarker::ProviderSwitch);
             (
                 TimelineKind::System,
-                "Provider switch".to_owned(),
-                format!(
-                    "{} から {} に切り替えました",
-                    provider_label(from_provider),
-                    provider_label(to_provider)
+                tr(lang, "プロバイダーの切り替え").to_owned(),
+                trf(
+                    lang,
+                    "{0} から {1} に切り替えました",
+                    &[&provider_label(from_provider), &provider_label(to_provider)],
                 ),
             )
         }
@@ -11103,14 +11605,14 @@ fn tool_display_with_body(
     source: &timeline::ToolSource,
     status: ToolStatus,
     error: Option<String>,
-    body: fn(&str) -> Option<String>,
+    body: impl Fn(&str) -> Option<String>,
 ) -> ToolCallView {
     let detail = &source.detail;
     let cwd = source.cwd.as_deref();
     let text = |value: &str| Some(value.trim().to_owned()).filter(|value| !value.is_empty());
     let shown_path = |value: &str| text(value).map(|path| strip_cwd_prefix(&path, cwd));
     let optional = |value: &Option<String>| value.as_deref().and_then(text);
-    let bounded = |value: &Option<String>| value.as_deref().and_then(body);
+    let bounded = |value: &Option<String>| value.as_deref().and_then(&body);
     let (kind, display_name, summary, detail_text, file_path) = match detail {
         ToolCallDetail::Shell {
             command, output, ..
@@ -11324,14 +11826,14 @@ mod permission_projection_tests {
                 json!({"type":"write","filePath":"file","content":""}),
                 json!({}),
                 ToolKind::Write,
-                "(empty file)",
+                "（空のファイル）",
             ),
             (
                 "Write",
                 json!({"type":"write","filePath":"file"}),
                 json!({"content":""}),
                 ToolKind::Write,
-                "(empty file)",
+                "（空のファイル）",
             ),
             (
                 "Write",
@@ -11393,7 +11895,7 @@ mod permission_projection_tests {
         let body = preview.detail.unwrap();
         assert!(body.len() <= MAX_PERMISSION_PREVIEW_BYTES);
         assert!(body.starts_with(&"文".repeat(5000)));
-        assert!(body.ends_with("[Preview truncated at 256 KiB]"));
+        assert!(body.ends_with("[プレビューは 256 KiB まで表示されます]"));
     }
 
     #[test]
@@ -11563,11 +12065,11 @@ mod protocol_error_tests {
     #[test]
     fn protocol_errors_are_not_reported_as_an_unreachable_daemon() {
         assert_eq!(
-            connection_lost_reason(protocol_error()),
+            connection_lost_reason(Lang::En, protocol_error()),
             "daemon protocol error: daemon sent a malformed frame (invalid JSON)"
         );
         assert_eq!(
-            ConnectFailure::client(protocol_error()).disconnected_reason(),
+            ConnectFailure::client(protocol_error()).disconnected_reason(Lang::En),
             "daemon protocol error: daemon sent a malformed frame (invalid JSON)"
         );
     }
@@ -11579,11 +12081,11 @@ mod protocol_error_tests {
             agent_id,
             kind,
             message,
-        }) = send_prompt_response_event("agent-1".to_owned(), response)
+        }) = send_prompt_response_event(Lang::En, "agent-1".to_owned(), response)
         else {
             panic!("a failed composer send should produce an agent failure event");
         };
-        agent_failure_event(&agent_id, kind, &message)
+        agent_failure_event(Lang::En, &agent_id, kind, &message)
     }
 
     #[test]
@@ -11637,7 +12139,7 @@ mod protocol_error_tests {
     #[test]
     fn plugin_control_protocol_errors_keep_the_protocol_label() {
         assert_eq!(
-            client_error_parts(protocol_error()),
+            client_error_parts(Lang::En, protocol_error()),
             (
                 None,
                 "daemon protocol error: daemon sent a malformed frame (invalid JSON)".to_owned()
@@ -11651,11 +12153,11 @@ mod protocol_error_tests {
             message: "daemon closed the connection".to_owned(),
         };
         assert_eq!(
-            connection_lost_reason(closed()),
+            connection_lost_reason(Lang::En, closed()),
             "daemon unreachable: connection lost: daemon closed the connection"
         );
         assert_eq!(
-            ConnectFailure::client(closed()).disconnected_reason(),
+            ConnectFailure::client(closed()).disconnected_reason(Lang::En),
             "daemon unreachable: daemon closed the connection"
         );
     }
@@ -11677,6 +12179,40 @@ mod directory_subscription_tests {
             DirectorySubscription::requested(WORKSPACE_REQUEST.to_owned(), &modern),
             DirectorySubscription::requested(AGENT_REQUEST.to_owned(), &modern),
         )
+    }
+
+    #[test]
+    fn timeline_errors_follow_language_changes_and_preserve_daemon_text() {
+        let mut directory = modern_directory();
+        let mut state = crate::state::State::default();
+        let mut prefs = crate::preferences::PreferenceStore::in_memory();
+        let mut settings = prefs.app_settings();
+        settings.set_language("en");
+        prefs.set_app_settings(&settings);
+        crate::state::apply_preference_store(&mut state, prefs);
+        directory.lang = state.bridge_lang.clone();
+        let error = AgentTimelineItem::Error {
+            message: "ホストが利用できません".into(),
+        };
+        let project = |directory: &mut DirectoryState| {
+            let row = timeline_entry(
+                directory,
+                "agent",
+                "claude",
+                &error,
+                RowPlace {
+                    timestamp: "",
+                    epoch: None,
+                    seq: None,
+                    turn_id: None,
+                },
+            );
+            assert_eq!(row.body, "ホストが利用できません");
+            row.title
+        };
+        assert_eq!(project(&mut directory), "Agent error");
+        crate::state::update_settings(&mut state, |settings| settings.set_language("ja"));
+        assert_eq!(project(&mut directory), "エージェントエラー");
     }
 
     #[test]
@@ -11708,7 +12244,7 @@ mod directory_subscription_tests {
         assert_eq!(row.kind, TimelineKind::Plugin);
         assert!(row.tool.is_none());
         assert_eq!(row.title, "review · note/2");
-        assert_eq!(row.body, "Plugin timeline item unavailable.");
+        assert_eq!(row.body, "プラグインのタイムライン項目を表示できません。");
         let plugin = row.plugin.unwrap();
         assert_eq!(plugin.version.as_f64(), Some(2.0));
         assert_eq!(plugin.data, serde_json::json!({"a":[1]}));
@@ -11936,8 +12472,9 @@ mod directory_subscription_tests {
             event_stream_error(&directory, &mut LiveSubscriptions::default(), rejected),
             EventStreamError::Rejected {
                 event: Box::new(BridgeEvent::Error {
-                    title: "Workspace list unavailable".to_owned(),
-                    message: "daemon rejected fetch_workspaces_request: handler_error: Request \
+                    title: "ワークスペース一覧を取得できません".to_owned(),
+                    message:
+                        "デーモンがfetch_workspaces_requestを拒否しました: handler_error: Request \
                               failed: Subscription IDs are assigned by the host"
                         .to_owned(),
                 }),
@@ -11959,8 +12496,8 @@ mod directory_subscription_tests {
             ),
             EventStreamError::Rejected {
                 event: Box::new(BridgeEvent::Error {
-                    title: "Agent list unavailable".to_owned(),
-                    message: "daemon rejected the request: fetch failed".to_owned(),
+                    title: "エージェント一覧を取得できません".to_owned(),
+                    message: "デーモンがリクエストを拒否しました: fetch failed".to_owned(),
                 }),
                 subscription: Some(DirectoryKind::Agents),
             }
@@ -11972,7 +12509,8 @@ mod directory_subscription_tests {
         assert_eq!(
             event_stream_error(&directory, &mut LiveSubscriptions::default(), closed),
             EventStreamError::Lost(
-                "daemon unreachable: connection lost: daemon closed the connection".to_owned()
+                "デーモンに接続できません。接続が切れました: daemon closed the connection"
+                    .to_owned()
             )
         );
     }
@@ -12336,7 +12874,7 @@ mod live_subscription_tests {
         };
         assert!(matches!(
             event_stream_error(&directory, &mut live, rejected),
-            EventStreamError::Lost(reason) if reason.contains("Subscription release failed")
+            EventStreamError::Lost(reason) if reason.contains("購読の解除に失敗しました")
         ));
 
         let second = live.release_request("sub-b");
@@ -12520,7 +13058,8 @@ mod sidebar_projection_tests {
 
     #[test]
     fn diagnostics_correlates_the_ping_and_report_independently() {
-        let (mut probe, messages) = DiagnosticsProbe::start("srv".into(), "new".into(), true);
+        let (mut probe, messages) =
+            DiagnosticsProbe::start("srv".into(), "new".into(), true, LangHandle::new(Lang::Ja));
         let [
             SessionInboundMessage::Ping {
                 request_id: ping, ..
@@ -12568,8 +13107,12 @@ mod sidebar_projection_tests {
     #[test]
     fn diagnostics_has_separate_deadlines_and_only_pings_unsupported_hosts() {
         for supported in [false, true] {
-            let (mut probe, messages) =
-                DiagnosticsProbe::start("srv".into(), "run".into(), supported);
+            let (mut probe, messages) = DiagnosticsProbe::start(
+                "srv".into(),
+                "run".into(),
+                supported,
+                LangHandle::new(Lang::Ja),
+            );
             if !supported {
                 assert!(matches!(
                     messages.as_slice(),
@@ -12580,7 +13123,7 @@ mod sidebar_projection_tests {
             assert!(matches!(
                 probe.expire(Duration::from_secs(5)),
                 Some(BridgeEvent::DiagnosticsLatency { result: Err(error), .. })
-                    if error == "timed out"
+                    if error == "タイムアウトしました"
             ));
             assert!(probe.expire(Duration::from_secs(59)).is_none());
             assert_eq!(
@@ -12588,7 +13131,7 @@ mod sidebar_projection_tests {
                 supported.then(|| BridgeEvent::DiagnosticsReport {
                     server_id: "srv".into(),
                     request_id: "run".into(),
-                    result: Err("timed out".into()),
+                    result: Err("タイムアウトしました".into()),
                 })
             );
         }
@@ -12611,14 +13154,14 @@ mod sidebar_projection_tests {
             },
         ] {
             assert!(
-                matches!(command_activity("host", Err(error)), Ok(Some(ControlEvent::Emit(event))) if matches!(*event, BridgeEvent::Error { .. }))
+                matches!(command_activity(Lang::Ja, "host", Err(error)), Ok(Some(ControlEvent::Emit(event))) if matches!(*event, BridgeEvent::Error { .. }))
             );
         }
         let closed = ClientError::Closed {
             message: "closed".into(),
         };
         assert!(matches!(
-            command_activity("host", Err(closed)),
+            command_activity(Lang::Ja, "host", Err(closed)),
             Err(ClientError::Closed { .. })
         ));
     }
@@ -12634,7 +13177,8 @@ mod sidebar_projection_tests {
                 payload["subscriptionId"] = json!(id);
             }
             let message = session(json!({"type": "activity_log", "payload": payload}));
-            let Some(ControlEvent::Emit(event)) = command_activity("host", Ok(message)).unwrap()
+            let Some(ControlEvent::Emit(event)) =
+                command_activity(Lang::Ja, "host", Ok(message)).unwrap()
             else {
                 panic!("missing command activity");
             };
@@ -12643,6 +13187,56 @@ mod sidebar_projection_tests {
                 if server_id == "host" && payload.id == "entry")
             );
         }
+    }
+
+    #[test]
+    fn notifications_terminal_routing_survives_plugin_subscription_rejection() {
+        assert!(
+            DESKTOP_SESSION_EVENTS.contains(&SessionEventSubscription::TerminalAttentionRequired)
+        );
+        let mut directory = directory();
+        let mut live = LiveSubscriptions {
+            owned: true,
+            events_enabled: true,
+            events_pending: Some(PendingSubscription::new("events".into(), Vec::new())),
+            plugin_pending: Some("plugin".into()),
+            ..LiveSubscriptions::default()
+        };
+        assert!(matches!(
+            live.reject("plugin"),
+            Some(LiveRejection::Fallback)
+        ));
+        assert!(live.events_enabled);
+        live.observe(&session(json!({
+            "type": "session.events.set_subscription.response",
+            "payload": {"requestId": "events", "subscriptionId": "current"}
+        })))
+        .unwrap();
+        let (events, received) = std::sync::mpsc::channel();
+        let waker: BridgeWaker = Arc::new(|| {});
+        for id in ["old", "current"] {
+            let message = session(json!({
+                "type": "terminal_attention_required",
+                "payload": {
+                    "subscriptionId": id, "terminalId": "term", "cwd": "/work",
+                    "reason": "finished", "title": "Terminal finished",
+                    "body": "shell", "shouldNotify": true
+                }
+            }));
+            assert!(process_session_message(
+                &mut directory,
+                &live,
+                message,
+                &events,
+                &waker
+            ));
+        }
+        assert!(matches!(
+            received.try_recv(),
+            Ok(BridgeEvent::TerminalAttention(payload))
+                if payload.subscription_id.as_deref() == Some("current")
+        ));
+        assert!(received.try_recv().is_err());
     }
 
     #[test]
@@ -12750,7 +13344,12 @@ mod sidebar_projection_tests {
                     }
                 })
             };
-            let (mut probe, _) = DiagnosticsProbe::start("srv".into(), "run".into(), true);
+            let (mut probe, _) = DiagnosticsProbe::start(
+                "srv".into(),
+                "run".into(),
+                true,
+                LangHandle::new(Lang::Ja),
+            );
             assert!(search.response(&failure("run")).is_none());
             assert!(probe.response(&failure("files")).is_none());
             assert_eq!(
@@ -13456,7 +14055,9 @@ mod sidebar_projection_tests {
                 .unwrap(),
             );
             assert_eq!(
-                agent_session(&snapshot).provider_session_id.as_deref(),
+                agent_session(Lang::Ja, &snapshot)
+                    .provider_session_id
+                    .as_deref(),
                 Some(expected)
             );
         }
@@ -13465,19 +14066,19 @@ mod sidebar_projection_tests {
     #[test]
     fn agent_sessions_carry_what_the_status_bucket_reads() {
         let mut snapshot = projection_agent();
-        let session = agent_session(&snapshot);
+        let session = agent_session(Lang::Ja, &snapshot);
         assert!(session.requires_attention);
         assert_eq!(session.attention_reason.as_deref(), Some("finished"));
         assert!(session.background_work);
         assert_eq!(session.background_count, 1);
         snapshot.background_work.as_mut().unwrap().running_count = None;
-        assert_eq!(agent_session(&snapshot).background_count, 2);
+        assert_eq!(agent_session(Lang::Ja, &snapshot).background_count, 2);
         assert_eq!(session.activity_at, "2026-01-03T00:00:00.000Z");
         assert!(!session.background);
 
         snapshot.attention_timestamp = paseo_protocol::OptionalNullable::Missing;
         snapshot.background = Some(true);
-        let session = agent_session(&snapshot);
+        let session = agent_session(Lang::Ja, &snapshot);
         assert_eq!(session.activity_at, "2026-01-02T00:00:00.000Z");
         assert!(session.background);
     }
@@ -13494,7 +14095,7 @@ mod sidebar_projection_tests {
             message: "Request failed: boom".to_owned(),
         };
         assert!(matches!(
-            sidebar_rejection(&mut sidebar, rejected),
+            sidebar_rejection(Lang::Ja, &mut sidebar, rejected),
             Ok(BridgeEvent::HistoryFailed { message,.. }) if message.contains("boom")
         ));
         let other = paseo_client::ClientError::Rpc {
@@ -13503,7 +14104,7 @@ mod sidebar_projection_tests {
             code: None,
             message: "nope".to_owned(),
         };
-        assert!(sidebar_rejection(&mut sidebar, other).is_err());
+        assert!(sidebar_rejection(Lang::Ja, &mut sidebar, other).is_err());
     }
 }
 
@@ -13603,6 +14204,7 @@ mod disconnected_command_tests {
             })
             .unwrap();
         assert!(!drain_disconnected_commands(
+            Lang::Ja,
             &receiver,
             &mut ViewedAgents::default(),
             &events,
@@ -13674,6 +14276,7 @@ mod disconnected_command_tests {
         }
         let mut viewed = ViewedAgents::default();
         assert!(!drain_disconnected_commands(
+            Lang::Ja,
             &receiver,
             &mut viewed,
             &events,
@@ -13741,6 +14344,7 @@ fn sidebar_project_bridge_shares_the_managed_daemon_without_owning_it() {
             },
             Arc::new(|| {}),
             role,
+            LangHandle::default(),
         )
         .unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(10);

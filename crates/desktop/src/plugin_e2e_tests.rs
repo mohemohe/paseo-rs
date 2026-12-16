@@ -148,7 +148,7 @@ fn plugin_click_rpc_reload_and_click_again() {
                 .plugin_actions
                 .get(ID)
                 .is_some_and(|a| a.status == PluginActionStatus::Succeeded)
-                && visible(rt, "Previous runtime cleanup: completed")
+                && visible(rt, "前回のランタイムのクリーンアップが完了しました")
         },
     );
     let snapshot = rt

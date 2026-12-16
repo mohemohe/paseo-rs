@@ -6,6 +6,7 @@ use std::time::Duration;
 use paseo_protocol::session::ActivityLogPayload;
 
 use crate::bridge::BridgeCommand;
+use crate::i18n::{Lang, tr, trf};
 use crate::preferences::{HOST_LABELS_KEY, PreferenceStore};
 use crate::state::{ConnectionStatus, ServerInfoView, State};
 
@@ -101,6 +102,7 @@ pub(crate) fn open_shortcuts(state: &mut State) {
 }
 
 pub(crate) fn collect(state: &mut State) {
+    let lang = state.settings.lang();
     state.support.dialog = Some(Dialog::Diagnostics);
     let support = &mut state.support;
     for (server_id, host) in &mut support.hosts {
@@ -121,11 +123,11 @@ pub(crate) fn collect(state: &mut State) {
         });
         host.probe = Some(Probe {
             id,
-            latency: (!sent).then(|| Err(OFFLINE.into())),
+            latency: (!sent).then(|| Err(tr(lang, OFFLINE).into())),
             report: if supported {
-                (!sent).then(|| Err(OFFLINE.into()))
+                (!sent).then(|| Err(tr(lang, OFFLINE).into()))
             } else {
-                Some(Err(UNSUPPORTED.into()))
+                Some(Err(tr(lang, UNSUPPORTED).into()))
             },
         });
     }
@@ -144,24 +146,25 @@ fn label(state: &State, id: &str, info: &ServerInfoView) -> String {
         .to_owned()
 }
 
-fn version(info: &ServerInfoView) -> String {
+fn version(lang: Lang, info: &ServerInfoView) -> String {
     info.version.as_deref().map_or_else(
-        || "不明".into(),
+        || tr(lang, "不明").into(),
         |v| format!("v{}", v.trim_start_matches('v')),
     )
 }
 
 pub(crate) fn host_versions(state: &State) -> Vec<String> {
+    let lang = state.settings.lang();
     if state.support.hosts.is_empty() {
         if let Some(info) = &state.server_info {
             let status = if state.is_connected() {
-                version(info)
+                version(lang, info)
             } else {
-                OFFLINE.into()
+                tr(lang, OFFLINE).into()
             };
             return vec![format!("{}  {status}", label(state, &info.server_id, info))];
         }
-        return vec![format!("ローカル  {OFFLINE}")];
+        return vec![format!("{}  {}", tr(lang, "ローカル"), tr(lang, OFFLINE))];
     }
     state
         .support
@@ -169,9 +172,9 @@ pub(crate) fn host_versions(state: &State) -> Vec<String> {
         .iter()
         .map(|(id, host)| {
             let status = if host.online {
-                version(&host.info)
+                version(lang, &host.info)
             } else {
-                OFFLINE.into()
+                tr(lang, OFFLINE).into()
             };
             format!("{}  {status}", label(state, id, &host.info))
         })
@@ -180,16 +183,18 @@ pub(crate) fn host_versions(state: &State) -> Vec<String> {
 
 // Use the same redacted sections for the screen and the clipboard.
 pub(crate) fn sections(state: &State) -> Vec<(String, String)> {
+    let lang = state.settings.lang();
     let home = &state.support.home;
     let storage = PreferenceStore::default_path(home);
     let mut sections = vec![(
-        "アプリ".into(),
+        tr(lang, "アプリ").into(),
         format!(
-            "Paseo v{}\nOS: {}/{}\nPASEO_HOME: {}\nStorage: {}",
+            "Paseo v{}\nOS: {}/{}\nPASEO_HOME: {}\n{}: {}",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             std::env::consts::ARCH,
             home.display(),
+            tr(lang, "ストレージ"),
             storage.display()
         ),
     )];
@@ -199,23 +204,31 @@ pub(crate) fn sections(state: &State) -> Vec<(String, String)> {
             ConnectionStatus::Connected { .. } => "接続済み (server_info 待ち)",
             ConnectionStatus::Disconnected { .. } => OFFLINE,
         };
-        sections.push(("ローカル".into(), status.into()));
+        sections.push((tr(lang, "ローカル").into(), tr(lang, status).into()));
     }
     for (id, host) in &state.support.hosts {
         let name = label(state, id, &host.info);
         let status = if host.online { "接続済み" } else { OFFLINE };
-        let mut body = format!("{status} · Daemon {}", version(&host.info));
+        let mut body = trf(
+            lang,
+            "{0} · デーモン {1}",
+            &[tr(lang, status), &version(lang, &host.info)],
+        );
         if let Some(p) = &host.probe {
             let latency = match &p.latency {
                 Some(Ok(d)) => format!("{:.1} ms", d.as_secs_f64() * 1000.0),
                 Some(Err(e)) => e.clone(),
-                None => "測定中…".into(),
+                None => tr(lang, "測定中…").into(),
             };
             let report = match &p.report {
                 Some(Ok(s) | Err(s)) => s.as_str(),
                 None => "収集中…",
             };
-            body.push_str(&format!("\n往復時間: {latency}\n診断結果: {report}"));
+            body.push_str(&trf(
+                lang,
+                "\n往復時間: {0}\n診断結果: {1}",
+                &[&latency, report],
+            ));
         }
         sections.push((name.clone(), body));
         let mut entries = Vec::new();
@@ -229,9 +242,9 @@ pub(crate) fn sections(state: &State) -> Vec<(String, String)> {
             ));
         }
         sections.push((
-            format!("最近のデーモンアクティビティ · {name}"),
+            trf(lang, "最近のデーモンアクティビティ · {0}", &[&name]),
             if entries.is_empty() {
-                "なし".into()
+                tr(lang, "なし").into()
             } else {
                 entries.join("\n")
             },
@@ -446,6 +459,26 @@ mod tests {
         assert!(text.contains("2026-12-01T00:00:00Z  tool_call  b-200"));
         assert!(text.find("a-200").unwrap() < text.find("a-199").unwrap());
         assert!(!text.contains("hidden"));
+    }
+
+    #[test]
+    fn english_report_preserves_host_text_and_redacts_secrets() {
+        let mut state = State::default();
+        state.settings.language = "en".into();
+        assert_eq!(host_versions(&state), ["Local  Offline"]);
+        state.support.connected(&info("a", true));
+        let (tx, _rx) = mpsc::channel();
+        state.bridge_commands = Some(tx);
+        collect(&mut state);
+        let id = state.support.hosts["a"].probe.as_ref().unwrap().id.clone();
+        state
+            .support
+            .report("a", &id, Ok("不明 {0} token=hidden".into()));
+        let report = report_text(&state);
+        assert!(report.contains("Connected · Daemon v1.2.3"));
+        assert!(report.contains("Round-trip time: Measuring…"));
+        assert!(report.contains("Diagnostic report: 不明 {0} [redacted]"));
+        assert!(!report.contains("hidden"));
     }
 
     #[test]

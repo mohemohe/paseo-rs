@@ -82,7 +82,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         if state.import_session.is_some() {
             return false;
         }
-        if shortcuts::on_key(state, event, tx) {
+        if shortcuts::preview(state, event, tx) {
             return true;
         }
         if event.key != Key::Escape || !tx.focus_within(view::COMPOSER_INPUT_KEY) {
@@ -118,6 +118,7 @@ pub fn spec() -> AppSpec<State> {
 }
 
 fn poll_ui(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
+    shortcuts::expire(state, seconds);
     let expired = state.timeline_copy.expire(seconds);
     let math_changed = view::session::math_changed();
     workspace_switcher::poll(state, seconds, tx) || expired || math_changed
@@ -157,6 +158,8 @@ pub fn app(spec: AppSpec<State>) -> App<State> {
                 state.switcher = None;
                 state.sidebar_numbers = false;
                 state.shortcut_capture = None;
+                state.shortcut_pending = None;
+                state.shortcut_mismatch = false;
             }
         });
     #[cfg(target_os = "macos")]
@@ -209,11 +212,8 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if shortcuts::matches(shortcuts::COMPOSER, state, event, tx)
-        && state.page == state::Page::Workspace
-        && state.command_center.is_none()
-        && state.selected_composer_key().is_some()
+        && run_fallback(shortcuts::COMPOSER, state, tx)
     {
-        tx.focus(view::COMPOSER_INPUT_KEY, false);
         return true;
     }
     if event.key == Key::Escape
@@ -222,35 +222,54 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     {
         return true;
     }
-    if shortcuts::matches(shortcuts::INTERRUPT, state, event, tx)
-        && state.page == state::Page::Workspace
-        && matches!(state.active_tab, state::ActiveTab::Agent)
-        && (composer::can_withdraw(state)
-            || state
-                .selected_agent()
-                .is_some_and(|agent| agent.status.can_interrupt()))
-    {
-        state::interrupt_selected_agent(state);
-        return true;
+    [
+        shortcuts::INTERRUPT,
+        shortcuts::NEW_WORKSPACE,
+        shortcuts::SIDEBAR,
+        shortcuts::COMMAND_CENTER,
+    ]
+    .into_iter()
+    .any(|id| shortcuts::matches(id, state, event, tx) && run_fallback(id, state, tx))
+}
+
+fn fallback_enabled(id: &str, state: &State, tx: &Tx) -> bool {
+    use shortcuts::*;
+    match id {
+        ARCHIVE | UNDO => sidebar_rows::shortcuts_enabled(state, tx),
+        COMPOSER => state.page == state::Page::Workspace
+            && state.command_center.is_none()
+            && state.selected_composer_key().is_some(),
+        INTERRUPT => state.page == state::Page::Workspace
+            && matches!(state.active_tab, state::ActiveTab::Agent)
+            && (composer::can_withdraw(state)
+                || state.selected_agent().is_some_and(|agent| agent.status.can_interrupt())),
+        NEW_WORKSPACE => state.page != state::Page::Settings && state.command_center.is_none(),
+        SIDEBAR => state.page == state::Page::Workspace,
+        COMMAND_CENTER => true,
+        _ => false,
     }
-    if shortcuts::matches(shortcuts::NEW_WORKSPACE, state, event, tx)
-        && state.page != state::Page::Settings
-        && state.command_center.is_none()
-    {
-        sidebar_actions::new_workspace(state);
-        return true;
+}
+
+fn run_fallback(id: &str, state: &mut State, tx: &mut Tx) -> bool {
+    use shortcuts::*;
+    if !fallback_enabled(id, state, tx) {
+        return false;
     }
-    if shortcuts::matches(shortcuts::SIDEBAR, state, event, tx)
-        && state.page == state::Page::Workspace
-    {
-        state::toggle_sidebar(state);
-        return true;
+    match id {
+        ARCHIVE => {
+            if !tx.key_repeat() {
+                sidebar_archive::shortcut(state);
+            }
+        }
+        UNDO => return sidebar_archive::undo(state),
+        COMPOSER => tx.focus(view::COMPOSER_INPUT_KEY, false),
+        INTERRUPT => state::interrupt_selected_agent(state),
+        NEW_WORKSPACE => sidebar_actions::new_workspace(state),
+        SIDEBAR => state::toggle_sidebar(state),
+        COMMAND_CENTER => sidebar_actions::toggle_command_center(state),
+        _ => return false,
     }
-    if shortcuts::matches(shortcuts::COMMAND_CENTER, state, event, tx) {
-        sidebar_actions::toggle_command_center(state);
-        return true;
-    }
-    false
+    true
 }
 
 static HOME_OVERRIDE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();

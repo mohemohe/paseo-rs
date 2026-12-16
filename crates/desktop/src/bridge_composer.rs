@@ -30,6 +30,7 @@ use crate::composer::{
     ImageSource, ModeChoice, ModelChoice, NewAgentRequest, OutgoingMessage, ProviderCatalog,
     ProviderNotice, SendDispatch, ThinkingChoice, ToggleControl, UploadedFile,
 };
+use crate::i18n::{Lang, LangHandle, tr, trf};
 use crate::timeline::NoticeLevel;
 
 /// How long agent creation and control changes may take to be answered. The daemon waits up
@@ -100,6 +101,7 @@ async fn prepare_images(
     images: Vec<ComposerImage>,
     prepared: &mut PreparedImages,
     dispatch: Option<&SendDispatch>,
+    lang: &LangHandle,
 ) -> Result<(), String> {
     let upload = client.supports_uploaded_image_attachments();
     // A retry can resume a mixed prefix of inline images and ordinary uploads.
@@ -118,14 +120,18 @@ async fn prepare_images(
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_else(|| image_file_name(&image.mime_type));
-                (name, read_file(path).await?)
+                (name, read_file(path, lang).await?)
             }
         };
         if dispatch.is_some_and(SendDispatch::withdrawn) {
             break;
         }
         if bytes.len() as u64 > composer::MAX_ATTACHMENT_BYTES {
-            return Err(format!("{file_name} is larger than 50 MB"));
+            return Err(trf(
+                lang.get(),
+                "{0}が大きすぎます（最大50 MB）",
+                &[&file_name],
+            ));
         }
         if let composer::ImageDelivery::Upload(role) =
             composer::image_delivery(&image.mime_type, upload)
@@ -133,7 +139,7 @@ async fn prepare_images(
             let file = client
                 .upload_file(&file_name, &image.mime_type, &bytes, None)
                 .await
-                .map_err(|error| format!("{file_name}: {error}"))?;
+                .map_err(|error| trf(lang.get(), "{0}：{1}", &[&file_name, &error.to_string()]))?;
             prepared.uploaded.push(AgentAttachment::UploadedFile {
                 id: file.id,
                 file_name: file.file_name,
@@ -153,9 +159,11 @@ async fn prepare_images(
             let data = composer::base64_encode(&bytes);
             inline_bytes = inline_bytes.saturating_add(data.len());
             if inline_bytes > MAX_INLINE_IMAGE_BASE64_BYTES {
-                return Err(
-                    "The images are too large to send together; send fewer at a time".to_owned(),
-                );
+                return Err(tr(
+                    lang.get(),
+                    "画像の合計サイズが大きすぎます。一度に送信する枚数を減らしてください。",
+                )
+                .to_owned());
             }
             prepared.inline.push(ImageAttachment {
                 data,
@@ -184,16 +192,17 @@ fn image_file_name(mime_type: &str) -> String {
 
 /// Reads an attachment, which must still be a regular file of at most 50 MB: the file may have
 /// changed since it was attached, and a grown one is never read whole.
-async fn read_file(path: PathBuf) -> Result<Vec<u8>, String> {
+async fn read_file(path: PathBuf, lang: &LangHandle) -> Result<Vec<u8>, String> {
     let shown = path.display().to_string();
+    let file_lang = lang.clone();
     tokio::task::spawn_blocking(move || {
         use std::io::Read;
         let file = std::fs::File::open(&path).map_err(|error| error.to_string())?;
         let metadata = file.metadata().map_err(|error| error.to_string())?;
         if !metadata.is_file() {
-            return Err("not a file".to_owned());
+            return Err(tr(file_lang.get(), "通常のファイルではありません").to_owned());
         }
-        let too_large = || "larger than 50 MB".to_owned();
+        let too_large = || tr(file_lang.get(), "ファイルサイズが50 MBを超えています").to_owned();
         if metadata.len() > composer::MAX_ATTACHMENT_BYTES {
             return Err(too_large());
         }
@@ -207,8 +216,8 @@ async fn read_file(path: PathBuf) -> Result<Vec<u8>, String> {
         Ok(bytes)
     })
     .await
-    .map_err(|error| format!("{shown}: {error}"))?
-    .map_err(|error| format!("{shown}: {error}"))
+    .map_err(|error| trf(lang.get(), "{0}：{1}", &[&shown, &error.to_string()]))?
+    .map_err(|error| trf(lang.get(), "{0}：{1}", &[&shown, &error]))
 }
 
 /// The `send_agent_message_request` for a composer message, its images uploaded first when the
@@ -218,10 +227,18 @@ pub(crate) async fn send_message_request(
     message: OutgoingMessage,
     request_id: &str,
     prepared: &Mutex<PreparedSends>,
+    lang: &LangHandle,
 ) -> Result<SessionInboundMessage, String> {
     let lock = || prepared.lock().unwrap_or_else(PoisonError::into_inner);
     let mut images = take_prepared(&mut lock().by_message, &message.message_id).unwrap_or_default();
-    let result = prepare_images(client, message.images, &mut images, Some(&message.dispatch)).await;
+    let result = prepare_images(
+        client,
+        message.images,
+        &mut images,
+        Some(&message.dispatch),
+        lang,
+    )
+    .await;
     if !images.uploaded.is_empty() {
         keep_prepared(
             &mut lock().by_message,
@@ -263,6 +280,7 @@ pub(crate) async fn create_agent(
     mut request: NewAgentRequest,
     prepared: &Mutex<PreparedSends>,
     setup: Option<Box<ForkSetup>>,
+    lang: &LangHandle,
 ) -> BridgeEvent {
     let workspace_id = request.workspace_id.clone();
     let draft_id = request.draft_id.clone();
@@ -274,7 +292,11 @@ pub(crate) async fn create_agent(
             return BridgeEvent::AgentCreateFailed {
                 workspace_id,
                 draft_id,
-                message: format!("Invalid agent id {requested_id}: {error}"),
+                message: trf(
+                    lang.get(),
+                    "エージェントID「{0}」が無効です: {1}",
+                    &[&requested_id, &error.to_string()],
+                ),
                 agent_id_spent: true,
             };
         }
@@ -292,7 +314,7 @@ pub(crate) async fn create_agent(
         None => {
             let mut images = PreparedImages::default();
             let sources = std::mem::take(&mut request.images);
-            if let Err(message) = prepare_images(client, sources, &mut images, None).await {
+            if let Err(message) = prepare_images(client, sources, &mut images, None, lang).await {
                 return failed(message);
             }
             images
@@ -316,7 +338,7 @@ pub(crate) async fn create_agent(
         request_id.clone(),
     );
     if uses_legacy_options(client)
-        && let Err(error) = route_legacy_options(client, &mut message).await
+        && let Err(error) = route_legacy_options(lang, client, &mut message).await
     {
         return failed(error);
     }
@@ -338,7 +360,7 @@ pub(crate) async fn create_agent(
                     created_workspace_id: workspace.id,
                     agent_id: agent.id,
                 },
-                _ => failed(composer::FAILED_TO_CREATE_AGENT.to_owned()),
+                _ => failed(tr(lang.get(), composer::FAILED_TO_CREATE_AGENT).to_owned()),
             }
         }
         Ok(SessionOutboundMessage::AgentCreateResponse { payload }) if !workspace_fork => {
@@ -360,19 +382,27 @@ pub(crate) async fn create_agent(
                             draft_id,
                             agent_id: requested_id.clone(),
                         },
-                        Some(false) => failed(format!(
-                            "{error}: an earlier attempt to send this message is creating agent \
-                             {requested_id}, which has not appeared yet. Send it again to check \
-                             once more, or edit it to create another agent."
+                        Some(false) => failed(trf(
+                            lang.get(),
+                            "{0}: 前回の送信でエージェント {1} を作成中ですが、まだ表示されていません。再送信してもう一度確認するか、メッセージを編集して別のエージェントを作成してください。",
+                            &[&error, &requested_id],
                         )),
                         None => failed(error),
                     }
                 }
                 (_, Some(error)) => failed(error),
-                (None, None) => failed("The daemon created no agent".to_owned()),
+                (None, None) => {
+                    failed(tr(lang.get(), "デーモンがエージェントを作成しませんでした").to_owned())
+                }
             }
         }
-        Ok(_) => failed("unexpected daemon response to agent creation".to_owned()),
+        Ok(_) => failed(
+            tr(
+                lang.get(),
+                "エージェントの作成要求に対するデーモンの応答が不正です",
+            )
+            .to_owned(),
+        ),
         Err(error) => failed(error.to_string()),
     };
     // A lifecycle reply can be lost between the bridge and the draft. Keep its uploaded
@@ -530,6 +560,7 @@ pub(crate) async fn apply_config(
     provider: String,
     seq: u64,
     change: ConfigChange,
+    lang: &LangHandle,
 ) -> BridgeEvent {
     let request_id = new_request_id();
     let expected = Some(provider.as_str()).filter(|provider| !provider.is_empty());
@@ -584,15 +615,18 @@ pub(crate) async fn apply_config(
                 }
             });
             let error = payload.error.into_option();
-            let error = if payload.accepted {
-                error
-            } else {
-                Some(error.unwrap_or_else(|| "The daemon refused the change".to_owned()))
-            };
+            let error =
+                if payload.accepted {
+                    error
+                } else {
+                    Some(error.unwrap_or_else(|| {
+                        tr(lang.get(), "デーモンが変更を拒否しました").to_owned()
+                    }))
+                };
             (error, notice)
         }
         Ok(_) => (
-            Some("unexpected daemon response to a control change".to_owned()),
+            Some(tr(lang.get(), "設定の変更要求に対するデーモンの応答が不正です").to_owned()),
             None,
         ),
         Err(error) => (Some(error.to_string()), None),
@@ -691,8 +725,9 @@ pub(crate) async fn upload_file(
     path: PathBuf,
     file_name: String,
     mime_type: String,
+    lang: &LangHandle,
 ) -> BridgeEvent {
-    let result = match read_file(path).await {
+    let result = match read_file(path, lang).await {
         Ok(bytes) => client
             .upload_file(&file_name, &mime_type, &bytes, None)
             .await
@@ -763,14 +798,18 @@ pub(crate) async fn list_commands(
 pub(crate) async fn fetch_provider_entries(
     client: &mut DaemonClient,
     cwd: Option<&str>,
+    lang: &LangHandle,
 ) -> Result<Vec<ProviderSnapshotEntry>, String> {
-    fetch_snapshot(client, cwd, None).await?.resolved_entries()
+    fetch_snapshot(client, cwd, None, Some(lang))
+        .await?
+        .resolved_entries()
 }
 
 async fn fetch_snapshot(
     client: &mut DaemonClient,
     cwd: Option<&str>,
     condition: Option<&str>,
+    display_lang: Option<&LangHandle>,
 ) -> Result<paseo_protocol::GetProvidersSnapshotResponsePayload, String> {
     let request_id = new_request_id();
     let request = providers_snapshot_request_with_if_none_match(&request_id, cwd, condition);
@@ -780,7 +819,11 @@ async fn fetch_snapshot(
         .map_err(|error| error.to_string())?
     {
         SessionOutboundMessage::GetProvidersSnapshotResponse { payload } => Ok(*payload),
-        _ => Err("unexpected daemon response to the providers request".to_owned()),
+        _ => Err(tr(
+            display_lang.map_or(Lang::En, LangHandle::get),
+            "プロバイダーの取得要求に対するデーモンの応答が不正です",
+        )
+        .to_owned()),
     }
 }
 
@@ -816,7 +859,8 @@ pub(crate) async fn fetch_providers(
         generation,
         message,
     };
-    let snapshot = match fetch_snapshot(client, cwd.as_deref(), if_none_match).await {
+    // ProvidersFailed is logged only. Host settings display the same request's errors.
+    let snapshot = match fetch_snapshot(client, cwd.as_deref(), if_none_match, None).await {
         Ok(snapshot) => snapshot,
         Err(error) => return failed(error),
     };
@@ -1145,7 +1189,11 @@ async fn pull_requests(
     Ok(items)
 }
 
-pub(super) async fn branch_query(client: &mut DaemonClient, query: crate::bridge::BranchQuery) {
+pub(super) async fn branch_query(
+    client: &mut DaemonClient,
+    query: crate::bridge::BranchQuery,
+    lang: &LangHandle,
+) {
     use crate::bridge::BranchQuery;
     let id = new_request_id();
     match query {
@@ -1159,7 +1207,7 @@ pub(super) async fn branch_query(client: &mut DaemonClient, query: crate::bridge
                 Ok(SessionOutboundMessage::BranchSuggestionsResponse { payload }) => {
                     branch_refs(*payload)
                 }
-                Ok(_) => Err("Unexpected branch suggestions response".into()),
+                Ok(_) => Err(tr(lang.get(), "ブランチ候補の取得要求に対する応答が不正です").into()),
                 Err(error) => Err(error.to_string()),
             };
             let _ = reply.set(result);
@@ -1176,7 +1224,7 @@ pub(super) async fn branch_query(client: &mut DaemonClient, query: crate::bridge
                         Ok(())
                     }
                 }
-                Ok(_) => Err("Unexpected branch validation response".into()),
+                Ok(_) => Err(tr(lang.get(), "ブランチの検証要求に対する応答が不正です").into()),
                 Err(error) => Err(error.to_string()),
             };
             let _ = reply.set(result);
@@ -1194,6 +1242,7 @@ fn uses_legacy_options(client: &DaemonClient) -> bool {
 }
 
 async fn legacy_features(
+    lang: &LangHandle,
     client: &mut DaemonClient,
     draft: ProviderDraftConfig,
 ) -> Result<Vec<AgentFeature>, String> {
@@ -1210,13 +1259,14 @@ async fn legacy_features(
             }
             Ok(payload.features.unwrap_or_default())
         }
-        _ => Err("ホストから予期しない応答がありました".to_owned()),
+        _ => Err(tr(lang.get(), "ホストから予期しない応答がありました").to_owned()),
     }
 }
 
 // Legacy daemons list features for the exact creation config, including non-toggle controls.
 // The draft UI's cached toggles alone cannot identify those keys.
 async fn route_legacy_options(
+    lang: &LangHandle,
     client: &mut DaemonClient,
     message: &mut SessionInboundMessage,
 ) -> Result<(), String> {
@@ -1234,6 +1284,7 @@ async fn route_legacy_options(
         return Ok(());
     }
     let features = legacy_features(
+        lang,
         client,
         ProviderDraftConfig {
             provider: config.provider.clone(),
@@ -1270,6 +1321,7 @@ fn split_legacy_options(config: &mut AgentSessionConfig, features: Vec<AgentFeat
 
 /// `provider.controls.list.request` for a draft.
 pub(crate) async fn fetch_draft_controls(
+    lang: &LangHandle,
     client: &mut DaemonClient,
     query: DraftControlsQuery,
 ) -> BridgeEvent {
@@ -1283,26 +1335,29 @@ pub(crate) async fn fetch_draft_controls(
         provider_options: None,
     };
     let listed = if uses_legacy_options(client) {
-        legacy_features(client, draft).await.ok().map(|features| {
-            features
-                .into_iter()
-                .filter_map(|feature| match feature {
-                    AgentFeature::Toggle {
-                        id,
-                        label,
-                        tooltip,
-                        value,
-                        ..
-                    } => Some(ToggleControl {
-                        key: id,
-                        label,
-                        tooltip,
-                        value,
-                    }),
-                    AgentFeature::Select { .. } => None,
-                })
-                .collect()
-        })
+        legacy_features(lang, client, draft)
+            .await
+            .ok()
+            .map(|features| {
+                features
+                    .into_iter()
+                    .filter_map(|feature| match feature {
+                        AgentFeature::Toggle {
+                            id,
+                            label,
+                            tooltip,
+                            value,
+                            ..
+                        } => Some(ToggleControl {
+                            key: id,
+                            label,
+                            tooltip,
+                            value,
+                        }),
+                        AgentFeature::Select { .. } => None,
+                    })
+                    .collect()
+            })
     } else {
         let request_id = new_request_id();
         let message = provider_controls_list_request(&request_id, draft);

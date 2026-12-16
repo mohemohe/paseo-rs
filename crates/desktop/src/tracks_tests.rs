@@ -79,8 +79,8 @@ fn tracks_hide_when_empty_and_count_both_kinds_of_children() {
     assert!(rt.find(WORK).is_none());
     receive(&mut rt, provider());
     receive(&mut rt, work(&["job"]));
-    assert_label(&rt, CHILDREN, "1 subagent");
-    assert_label(&rt, WORK, "1 background task");
+    assert_label(&rt, CHILDREN, "サブエージェント 1 件");
+    assert_label(&rt, WORK, "バックグラウンドタスク1件");
     rt.update(|state, _| {
         state
             .agent_by_id_mut("agent-review")
@@ -89,8 +89,8 @@ fn tracks_hide_when_empty_and_count_both_kinds_of_children() {
     });
     receive(&mut rt, provider());
     receive(&mut rt, work(&["job", "build"]));
-    assert_label(&rt, CHILDREN, "2 subagents");
-    assert_label(&rt, WORK, "2 background tasks");
+    assert_label(&rt, CHILDREN, "サブエージェント 2 件");
+    assert_label(&rt, WORK, "バックグラウンドタスク2件");
     receive(
         &mut rt,
         TrackEvent::Remove {
@@ -98,7 +98,7 @@ fn tracks_hide_when_empty_and_count_both_kinds_of_children() {
             child: "research".into(),
         },
     );
-    assert_label(&rt, CHILDREN, "1 subagent");
+    assert_label(&rt, CHILDREN, "サブエージェント 1 件");
     rt.click(CHILDREN);
     rt.frame(1.0 / 60.0);
     rt.click("child-row-agent-review");
@@ -153,7 +153,7 @@ fn host_flags_gate_track_lists_and_actions_independently() {
         !rx.try_iter()
             .any(|cmd| matches!(cmd, BridgeCommand::Track(TrackCommand::Detach { .. })))
     );
-    assert_label(&rt, "provider-row-research", "Claude subagent");
+    assert_label(&rt, "provider-row-research", "Claude サブエージェント");
     let TrackEvent::Upsert(mut descriptor) = provider() else {
         unreachable!()
     };
@@ -204,7 +204,7 @@ fn detach_targets_only_a_paseo_child_and_preserves_selection() {
             .iter()
             .any(|el| el.label.as_deref() == Some("Detach failed"))
     );
-    assert_label(&rt, "detach-agent-review", "Detach");
+    assert_label(&rt, "detach-agent-review", "切り離す");
 }
 
 #[test]
@@ -216,7 +216,7 @@ fn scheduled_heartbeats_are_neither_listed_nor_stoppable() {
     items[1].kind = "heartbeat".into();
     let heartbeat = items[1].clone();
     receive(&mut rt, TrackEvent::Background { parent, items });
-    assert_label(&rt, WORK, "1 background task");
+    assert_label(&rt, WORK, "バックグラウンドタスク1件");
     rt.click(WORK);
     assert!(rt.find("work-row-job").is_some());
     assert!(rt.find("work-row-schedule").is_none());
@@ -232,7 +232,7 @@ fn opening_work_refreshes_and_stopping_uses_the_matching_token_once() {
     let (mut rt, rx) = runtime();
     rt.update(|state, _| state.agent_by_id_mut(PARENT).unwrap().background_count = 1);
     rt.frame(1.0 / 60.0);
-    assert_label(&rt, WORK, "1 background task");
+    assert_label(&rt, WORK, "バックグラウンドタスク1件");
     rt.click(WORK);
     assert!(
         matches!(rx.try_recv(), Ok(BridgeCommand::Track(TrackCommand::Background(parent))) if parent == PARENT)
@@ -240,8 +240,8 @@ fn opening_work_refreshes_and_stopping_uses_the_matching_token_once() {
     receive(&mut rt, work(&["build", "job"]));
     rt.click("stop-job");
     rt.frame(1.0 / 60.0);
-    assert_label(&rt, "stop-job", "Stopping…");
-    assert_label(&rt, "stop-build", "Stop");
+    assert_label(&rt, "stop-job", "停止中…");
+    assert_label(&rt, "stop-build", "停止");
     let command = TrackCommand::Stop {
         parent: PARENT.into(),
         item: "job".into(),
@@ -262,7 +262,7 @@ fn opening_work_refreshes_and_stopping_uses_the_matching_token_once() {
             .iter()
             .any(|el| el.label.as_deref() == Some("Stop failed"))
     );
-    assert_label(&rt, "stop-job", "Stop");
+    assert_label(&rt, "stop-job", "停止");
 }
 
 fn cursor(seq: u64) -> AgentTimelineCursor {
@@ -385,7 +385,7 @@ fn expanded_unresolved_child_tool_shows_cancellation_without_settling() {
     assert!(
         rt.elements()
             .iter()
-            .any(|e| !e.exiting && e.text.as_deref() == Some("Tool call canceled"))
+            .any(|e| !e.exiting && e.text.as_deref() == Some("ツールの呼び出しがキャンセルされました"))
     );
     let stored = &rt.state.child_timeline().unwrap().entries[0];
     assert_eq!(stored.body, "Tool call running");

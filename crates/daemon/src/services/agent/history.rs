@@ -222,14 +222,19 @@ impl AgentService {
     }
 
     /// Upstream `handleWaitForFinish`: waits until the agent stops running or asks for a
-    /// permission, or until `timeoutMs` passes. A source that disconnects abandons the wait
-    /// (its request task is aborted), as upstream's request signal does.
+    /// permission, or until `timeoutMs` passes. Only a socket request abandons
+    /// the wait on disconnect. A scheduled turn still needs its final result.
     pub(super) async fn handle_wait_for_finish(
         &self,
         ctx: &SessionContext,
         request: WaitForFinishRequestPayload,
     ) {
-        let payload = wait_for_finish(self.inner.clone(), &request).await;
+        let Some(payload) = ctx
+            .until_disconnect(wait_for_finish(self.inner.clone(), &request))
+            .await
+        else {
+            return;
+        };
         ctx.send_session(SessionOutboundMessage::WaitForFinishResponse {
             payload: Box::new(payload),
         })
@@ -631,4 +636,40 @@ async fn last_assistant_message(inner: Arc<AgentServiceInner>, agent_id: &str) -
     .await
     .ok()
     .flatten()
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn request_disconnect_stops_an_unbounded_finish_wait() {
+    use super::tests::{
+        LIFECYCLE_AGENT, agent_with_an_undispatched_queued_message, bounded, test_inner,
+    };
+
+    let home = tempfile::tempdir().unwrap();
+    let inner = test_inner(home.path(), super::default_agent_resumer());
+    let (_session, mut unsettled) =
+        agent_with_an_undispatched_queued_message(&inner, "pending").await;
+    let (disconnect, signal) = tokio::sync::watch::channel(false);
+    let (outbound, frames) = crate::router::outbound_channel(1, signal.clone());
+    let ctx = SessionContext::new(1, outbound, signal);
+    let service = AgentService { inner };
+    let task = tokio::spawn(async move {
+        service
+            .handle_wait_for_finish(
+                &ctx,
+                WaitForFinishRequestPayload {
+                    request_id: "wait".into(),
+                    agent_id: LIFECYCLE_AGENT.into(),
+                    timeout_ms: None,
+                },
+            )
+            .await;
+    });
+
+    bounded(unsettled.recv())
+        .await
+        .expect("waiting on the queued message");
+    disconnect.send_replace(true);
+    bounded(task).await.unwrap();
+    assert!(frames.is_empty());
 }

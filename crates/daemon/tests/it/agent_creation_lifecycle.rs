@@ -446,7 +446,6 @@ async fn one_shot_worktree_inherits_background_workspace_and_removes_checkout() 
     request["worktree"] = json!({"mode":"branch-off","newBranch":"one-shot","base":"main"});
     request["callerAgentId"] = parent["agent"]["id"].clone();
     request["autoArchive"] = json!(true);
-    request["initialPrompt"] = json!("hello");
     let result = client.request(request, CREATE).await;
     let agent = &result["agent"];
     assert!(agent["id"].is_string(), "{result}");
@@ -459,13 +458,58 @@ async fn one_shot_worktree_inherits_background_workspace_and_removes_checkout() 
         workspace.parent_workspace_id.as_deref(),
         parent["agent"]["workspaceId"].as_str()
     );
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while Path::new(&workspace.cwd).exists() {
-            tokio::time::sleep(Duration::from_millis(25)).await;
+    let checkout = Path::new(&workspace.cwd);
+    assert!(checkout.is_dir(), "missing checkout {checkout:?}");
+    let listing = client
+        .request(
+            json!({"type":"fetch_workspaces_request","includeBackground":true,"subscribe":{}}),
+            "fetch_workspaces_response",
+        )
+        .await;
+    let subscription = listing["subscriptionId"].as_str().expect("subscription");
+    assert!(
+        listing["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == id),
+        "{listing}"
+    );
+
+    // Read directly so the prompt response and removal can arrive in either order.
+    client
+        .send_session(
+            json!({"type":"send_agent_message_request","requestId":"one-shot-prompt",
+            "agentId":agent["id"],"text":"hello"}),
+        )
+        .await;
+    let mut frames = Vec::new();
+    tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            let frame = client.next_unbounded().await;
+            let payload = &frame["payload"];
+            if frame["type"] == "send_agent_message_response" {
+                assert_eq!(payload["accepted"], true, "{frame}");
+            }
+            // Archive publishes removal after the backing checkout cleanup attempt.
+            let removed = frame["type"] == "workspace_update"
+                && payload["subscriptionId"] == subscription
+                && payload["kind"] == "remove"
+                && payload["id"] == id;
+            frames.push(frame);
+            if removed {
+                break;
+            }
         }
     })
     .await
-    .expect("one-shot checkout should be removed");
+    .unwrap_or_else(|_| {
+        panic!(
+            "waiting for workspace {id} removal, checkout {checkout:?} exists={}, frames={frames:?}",
+            checkout.exists()
+        )
+    });
+    assert!(!checkout.exists(), "archive retained checkout {checkout:?}");
     // Each registry instance caches its first read.
     let persisted = WorkspaceRegistry::new(RegistryPaths::new(home.path()).workspaces_file);
     assert!(

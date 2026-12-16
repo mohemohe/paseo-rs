@@ -48,10 +48,19 @@ impl Key {
     }
 }
 
+struct SocketIdentity {
+    peer_ip: Option<IpAddr>,
+    user_agent: Option<String>,
+    via_session_id: Option<String>,
+    host_link: bool,
+}
+
 struct Session {
     summary: DaemonSessionSummary,
     client_info: Option<Box<HelloClientInfo>>,
-    sockets: HashSet<u64>,
+    // Attach order can differ from connection ID order (hello arrives later).
+    sockets: Vec<(u64, Arc<SocketIdentity>)>,
+    last_identity: Arc<SocketIdentity>,
     heartbeat: Option<ClientHeartbeatPayload>,
     expiry: Option<Instant>,
 }
@@ -85,9 +94,10 @@ impl Drop for Attachment {
         let Some(session) = sessions.get_mut(&self.key) else {
             return;
         };
-        if !session.sockets.remove(&self.id) {
+        let Some(index) = session.sockets.iter().position(|(id, _)| *id == self.id) else {
             return;
-        }
+        };
+        session.sockets.remove(index);
         self.registry.changes.send_replace(());
         if !session.sockets.is_empty() {
             return;
@@ -157,6 +167,12 @@ impl Registry {
         let previous = sessions
             .remove(&key)
             .filter(|s| s.expiry.is_none_or(|deadline| deadline > Instant::now()));
+        let socket = Arc::new(SocketIdentity {
+            peer_ip: identity.peer_ip,
+            user_agent: identity.user_agent.take(),
+            via_session_id: identity.via_session_id.clone(),
+            host_link: identity.host_link,
+        });
         let mut session = if let Some(mut session) = previous {
             // Retain explicit hello metadata, but recompute inferred defaults for this socket.
             if identity.client_info.is_some() {
@@ -167,6 +183,7 @@ impl Registry {
                 session.client_info.as_deref(),
                 Some(session.summary),
             );
+            session.last_identity = socket.clone();
             session.expiry = None;
             session
         } else {
@@ -174,13 +191,14 @@ impl Registry {
             Session {
                 summary: identity.summary(method, client_info.as_deref(), None),
                 client_info,
-                sockets: HashSet::new(),
+                sockets: Vec::new(),
+                last_identity: socket.clone(),
                 heartbeat: None,
                 expiry: None,
             }
         };
         ctx.hosts.set_session_id(session.summary.session_id.clone());
-        session.sockets.insert(id);
+        session.sockets.push((id, socket));
         sessions.insert(key.clone(), session);
         self.changes.send_replace(());
         Attachment {
@@ -196,7 +214,7 @@ impl Registry {
             .lock()
             .expect("client registry")
             .values_mut()
-            .find(|s| s.sockets.contains(&id))
+            .find(|s| s.sockets.iter().any(|(socket_id, _)| *socket_id == id))
         {
             session.heartbeat = Some(heartbeat.clone());
         }
@@ -205,7 +223,10 @@ impl Registry {
     fn snapshot(&self, id: u64, internal: bool) -> Vec<DaemonSessionSummary> {
         let mut result = Vec::new();
         for session in self.sessions.lock().expect("client registry").values() {
-            let current = session.sockets.contains(&id);
+            let current = session
+                .sockets
+                .iter()
+                .any(|(socket_id, _)| *socket_id == id);
             if !current
                 && !internal
                 && matches!(
@@ -215,7 +236,7 @@ impl Registry {
             {
                 continue;
             }
-            let mut summary = session.summary.clone();
+            let mut summary = session.visible_summary();
             summary.is_current_session = current;
             summary.socket_count = session.sockets.len() as u64;
             result.push(summary);
@@ -323,6 +344,10 @@ impl Identity {
         info: Option<&HelloClientInfo>,
         previous: Option<DaemonSessionSummary>,
     ) -> DaemonSessionSummary {
+        let serves_host_link = self
+            .host_link
+            .then_some(true)
+            .or_else(|| previous.as_ref().and_then(|s| s.serves_host_link));
         let (session_id, connected_at, mut app_version) = match previous {
             Some(s) => (s.session_id, s.connected_at, s.app_version),
             None => (
@@ -341,7 +366,7 @@ impl Identity {
             AuthMethod::LocalCredential => "local_credential",
             AuthMethod::Plugin => "plugin",
         };
-        let mut s = DaemonSessionSummary {
+        DaemonSessionSummary {
             session_id,
             connected_at,
             device_key: Some(format!("client:owner:{}", self.client_id)),
@@ -377,22 +402,47 @@ impl Identity {
                     .and_then(|v| clean(v.as_str())),
             ),
             app_version,
-            transport: match self.peer_ip {
-                _ if self.via_session_id.is_some() => DaemonSessionTransport::Via,
-                None => DaemonSessionTransport::LocalIpc,
-                Some(ip) if ip.is_loopback() => DaemonSessionTransport::Local,
-                Some(_) => DaemonSessionTransport::Direct,
-            },
-            remote_ip: nullable(self.peer_ip.map(|ip| ip.to_string())),
-            ip_source: nullable(self.peer_ip.map(|_| DaemonSessionIpSource::Direct)),
+            transport: DaemonSessionTransport::Direct,
+            remote_ip: OptionalNullable::Null,
+            ip_source: OptionalNullable::Null,
             auth_method: OptionalNullable::Value(auth.into()),
             via_session_id: self.via_session_id,
-            serves_host_link: self.host_link.then_some(true),
+            serves_host_link,
             permissions: self.permissions,
             socket_count: 0,
+        }
+    }
+}
+
+impl Session {
+    fn visible_summary(&self) -> DaemonSessionSummary {
+        let mut s = self.summary.clone();
+        // lastIdentity changes only on attach, even if that socket closes first.
+        let socket = self
+            .sockets
+            .last()
+            .map_or(&self.last_identity, |(_, socket)| socket);
+        if !self.sockets.is_empty() {
+            s.via_session_id = self
+                .sockets
+                .iter()
+                .find_map(|(_, socket)| socket.via_session_id.clone());
+        }
+        if self.sockets.iter().any(|(_, socket)| socket.host_link) {
+            s.serves_host_link = Some(true);
+        }
+        s.transport = match socket.peer_ip {
+            _ if s.via_session_id.is_some() => DaemonSessionTransport::Via,
+            None => DaemonSessionTransport::LocalIpc,
+            Some(ip) if ip.is_loopback() => DaemonSessionTransport::Local,
+            Some(_) => DaemonSessionTransport::Direct,
         };
-        if let Some(ua) = self.user_agent {
-            apply_user_agent(&mut s, &ua);
+        if s.via_session_id.is_none() {
+            s.remote_ip = nullable(socket.peer_ip.map(|ip| ip.to_string()));
+            s.ip_source = nullable(socket.peer_ip.map(|_| DaemonSessionIpSource::Direct));
+        }
+        if let Some(ua) = &socket.user_agent {
+            apply_user_agent(&mut s, ua);
         }
         if s.client_type == ClientType::Hub {
             s.name.0.get_or_insert_with(|| "Paseo Hub".into());
@@ -455,5 +505,95 @@ fn apply_user_agent(s: &mut DaemonSessionSummary, ua: &str) {
             OptionalNullable::Value(os) => format!("{name} on {os}"),
             _ => name.into(),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn identity(host_link: bool) -> Identity {
+        Identity {
+            client_id: "shared".into(),
+            via_session_id: None,
+            host_link,
+            client_type: ClientType::Browser,
+            client_info: None,
+            app_version: None,
+            peer_ip: None,
+            user_agent: None,
+            permissions: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn clients_non_host_sibling_preserves_host_link_after_host_disconnects() {
+        let registry = Arc::new(Registry::default());
+        let attach = |id, host_link| {
+            let (_tx, rx) = watch::channel(false);
+            let (outbound, _frames) = crate::router::outbound_channel(4, rx.clone());
+            let ctx = SessionContext::new(id, outbound, rx);
+            ctx.set_auth_method(AuthMethod::Unprotected);
+            registry.attach(&ctx, identity(host_link))
+        };
+        let host = attach(1, true);
+        let sibling = attach(2, false);
+        for (socket, remaining) in [(host, 1), (sibling, 0)] {
+            drop(socket);
+            let snapshot = registry.snapshot(0, false).pop().unwrap();
+            assert_eq!(snapshot.socket_count, remaining);
+            assert_eq!(snapshot.serves_host_link, Some(true));
+        }
+    }
+
+    #[tokio::test]
+    async fn clients_snapshot_uses_attach_order_then_retains_last_attachment() {
+        let registry = Arc::new(Registry::default());
+        let key = Key::new(AuthMethod::Unprotected, "shared");
+        let summary = identity(true).summary(AuthMethod::Unprotected, None, None);
+        let socket = |peer_ip, host_link| {
+            Arc::new(SocketIdentity {
+                peer_ip,
+                user_agent: None,
+                via_session_id: None,
+                host_link,
+            })
+        };
+        let tcp = socket(Some("127.0.0.1".parse().unwrap()), false);
+        let ipc = socket(None, true);
+        registry.sessions.lock().unwrap().insert(
+            key.clone(),
+            Session {
+                summary,
+                client_info: None,
+                sockets: vec![(9, tcp), (3, ipc.clone())],
+                last_identity: ipc,
+                heartbeat: None,
+                expiry: None,
+            },
+        );
+        let close = |id| {
+            drop(Attachment {
+                registry: registry.clone(),
+                key: key.clone(),
+                id,
+            })
+        };
+        let snapshot = || registry.snapshot(0, false).pop().unwrap();
+        assert_eq!(snapshot().transport, DaemonSessionTransport::LocalIpc);
+        close(3);
+        let live = snapshot();
+        assert_eq!(live.transport, DaemonSessionTransport::Local);
+        assert_eq!(live.remote_ip, nullable(Some("127.0.0.1".into())));
+        assert_eq!(
+            live.ip_source,
+            nullable(Some(DaemonSessionIpSource::Direct))
+        );
+        close(9);
+        let retained = snapshot();
+        assert_eq!(retained.serves_host_link, Some(true));
+        assert_eq!(retained.transport, DaemonSessionTransport::LocalIpc);
+        assert!(retained.remote_ip.is_null());
+        assert!(retained.ip_source.is_null());
     }
 }

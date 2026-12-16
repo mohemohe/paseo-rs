@@ -38,9 +38,15 @@ async fn verified_download() {
     let addr = proxy.addr();
     let transport = || download_transport(&format!("tcp://{addr}?ssl=true")).unwrap();
     let other = tls_proxy::TlsProxy::start(upstream, &["127.0.0.1"]).await;
-    let error = download_with_config(transport(), "secret".into(), Some(3), &destination, || {
-        paseo_core::tls::client_config_with_roots(other.roots())
-    })
+    let lang = LangHandle::new(Lang::En);
+    let error = download_with_config(
+        transport(),
+        "secret".into(),
+        Some(3),
+        &destination,
+        &lang,
+        || paseo_core::tls::client_config_with_roots(other.roots()),
+    )
     .await
     .unwrap_err();
     assert!(error.contains("TLS handshake"), "{error}");
@@ -59,10 +65,14 @@ async fn verified_download() {
             .await
             .unwrap();
     };
-    let download =
-        download_with_config(transport(), "secret".into(), Some(3), &destination, || {
-            paseo_core::tls::client_config_with_roots(proxy.roots())
-        });
+    let download = download_with_config(
+        transport(),
+        "secret".into(),
+        Some(3),
+        &destination,
+        &lang,
+        || paseo_core::tls::client_config_with_roots(proxy.roots()),
+    );
     let (result, ()) = time::timeout(Duration::from_secs(5), async {
         tokio::join!(download, serve)
     })

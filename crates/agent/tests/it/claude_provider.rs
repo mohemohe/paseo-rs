@@ -2286,15 +2286,28 @@ async fn version_probe_waits_for_delayed_helper_output_within_original_budget() 
 
 #[tokio::test(flavor = "current_thread")]
 async fn nonzero_version_probe_with_descendant_held_pipes_preserves_exit_and_stderr() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let executable = copy_fake_claude(&temp, "fake-claude-version-nonzero-descendant-hold");
+    let locator = ClaudeCliLocator::with_executable(fake_claude_path())
+        .with_probe_timeout(Duration::from_secs(8));
+    let env = std::collections::BTreeMap::from([
+        (
+            "PASEO_FAKE_CLAUDE_SCRIPT".into(),
+            "version-nonzero-descendant-hold".into(),
+        ),
+        ("PASEO_FAKE_CLAUDE_HOLD_MS".into(), "6000".into()),
+    ]);
+    let started = std::time::Instant::now();
     let error = tokio::time::timeout(
-        Duration::from_secs(1),
-        probe_executable_version(&executable, Duration::from_millis(250)),
+        Duration::from_secs(15),
+        locator.probe_version_with(&[], &env),
     )
     .await
     .expect("version probe exceeded its test deadline")
     .expect_err("nonzero version probe must fail");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "probe took {elapsed:?}, expected bounded drain before descendant EOF at 6s"
+    );
     match error {
         ClaudeError::VersionProbeFailed {
             message,
@@ -2312,6 +2325,30 @@ async fn nonzero_version_probe_with_descendant_held_pipes_preserves_exit_and_std
             "descendant-held pipes must not reclassify a known nonzero exit as a timeout: {other}"
         ),
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn hung_version_probe_times_out() {
+    let locator = ClaudeCliLocator::with_executable(fake_claude_path())
+        .with_probe_timeout(Duration::from_secs(1));
+    let env = std::collections::BTreeMap::from([
+        ("PASEO_FAKE_CLAUDE_SCRIPT".into(), "hold-open".into()),
+        ("PASEO_FAKE_CLAUDE_HOLD_MS".into(), "10000".into()),
+    ]);
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        locator.probe_version_with(&[], &env),
+    )
+    .await
+    .expect("hung probe exceeded watchdog")
+    .expect_err("hung child must time out");
+    assert!(matches!(
+        error,
+        ClaudeError::VersionProbeTimeout {
+            timeout_ms: 1000,
+            ..
+        }
+    ));
 }
 
 async fn yield_until_exists(path: &std::path::Path) {

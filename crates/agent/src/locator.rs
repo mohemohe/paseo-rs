@@ -207,16 +207,12 @@ async fn probe_with_launch(
     let deadline = tokio::time::Instant::now() + timeout;
     let deadline_sleep = tokio::time::sleep_until(deadline);
     tokio::pin!(deadline_sleep);
-    let mut child_wait = Box::pin(child.wait());
     let mut wait_result: Option<std::io::Result<std::process::ExitStatus>> = None;
     let mut stdout_read = None;
     let mut stderr_read = None;
     let mut expired = false;
     let mut failure_drain_deadline = None;
     loop {
-        if expired {
-            break;
-        }
         if matches!(&wait_result, Some(Err(_))) {
             break;
         }
@@ -226,6 +222,8 @@ async fn probe_with_launch(
             if stderr_read.is_some() || tokio::time::Instant::now() >= *drain_deadline {
                 break;
             }
+        } else if expired {
+            break;
         } else if wait_result.is_some() {
             if stdout_read.is_some() && stderr_read.is_some() {
                 break;
@@ -238,7 +236,8 @@ async fn probe_with_launch(
             }
         }
         tokio::select! {
-            status = &mut child_wait, if wait_result.is_none() => {
+            biased;
+            status = child.wait(), if wait_result.is_none() => {
                 wait_result = Some(status);
             }
             read = &mut stdout_reader, if stdout_read.is_none() => {
@@ -248,14 +247,18 @@ async fn probe_with_launch(
                 stderr_read = Some(read);
             }
             _ = tokio::time::sleep(PROBE_DRAIN_POLL), if wait_result.is_some() => {},
-            _ = &mut deadline_sleep => {
+            _ = &mut deadline_sleep, if !expired => {
                 expired = true;
+                // Exit notification can lag the OS status. Give a late failure
+                // the same bounded stderr drain as a normally observed exit.
+                if wait_result.is_none() {
+                    wait_result = child.try_wait().transpose();
+                }
             }
         }
     }
 
     let Some(wait_result) = wait_result else {
-        drop(child_wait);
         let _ = child.start_kill();
         let _ = tokio::time::timeout(PROBE_KILL_REAP_GRACE, child.wait()).await;
         return Err(ClaudeError::VersionProbeTimeout {
@@ -284,12 +287,6 @@ async fn probe_with_launch(
         });
     }
     let version = reported_version(&stdout_bytes, &stderr_bytes);
-    if expired && version.is_none() {
-        return Err(ClaudeError::VersionProbeTimeout {
-            program,
-            timeout_ms: timeout.as_millis() as u64,
-        });
-    }
     let version_output = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
     Ok(ClaudeCliProbe {
         executable: executable.to_path_buf(),

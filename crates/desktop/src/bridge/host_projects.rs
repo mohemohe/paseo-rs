@@ -1,14 +1,17 @@
 use super::*;
-use crate::state::host_remote_data::UNEXPECTED;
+use crate::state::host_remote_data::{STALE_PROJECT_CONFIG, UNEXPECTED};
 use paseo_protocol::{ProjectConfigError, ProjectConfigResult, RequiredNullable};
 
-fn config_error(error: ProjectConfigError) -> String {
-    match error {
-        ProjectConfigError::StaleProjectConfig { .. } => "ディスク上の設定が変更されました",
-        ProjectConfigError::InvalidProjectConfig => "paseo.json を解析できませんでした",
-        ProjectConfigError::ProjectNotFound => "このホストにプロジェクトがありません",
-        ProjectConfigError::WriteFailed => "paseo.json を保存できませんでした",
-    }
+fn config_error(lang: Lang, error: ProjectConfigError) -> String {
+    tr(
+        lang,
+        match error {
+            ProjectConfigError::StaleProjectConfig { .. } => return STALE_PROJECT_CONFIG.into(),
+            ProjectConfigError::InvalidProjectConfig => "paseo.json を解析できませんでした",
+            ProjectConfigError::ProjectNotFound => "このホストにプロジェクトがありません",
+            ProjectConfigError::WriteFailed => "paseo.json を保存できませんでした",
+        },
+    )
     .into()
 }
 
@@ -68,12 +71,16 @@ pub(super) async fn run(connector: &ComposerConnector, command: BridgeCommand) -
     let response = async {
         let mut client = host_client(connector, &server_id).await?;
         if remove && !client.supports_project_remove() {
-            return Err("このホストはプロジェクトの削除に対応していません".into());
+            return Err(tr(
+                connector.lang.get(),
+                "このホストはプロジェクトの削除に対応していません",
+            )
+            .into());
         }
         client
             .request(request, &id)
             .await
-            .map_err(connected_host_error)
+            .map_err(|e| connected_host_error(connector.lang.get(), e))
     }
     .await;
     // request() correlates by request ID. The daemon may normalize the root,
@@ -87,15 +94,19 @@ pub(super) async fn run(connector: &ComposerConnector, command: BridgeCommand) -
                     config.0.unwrap_or_else(|| serde_json::json!({})),
                     revision.0,
                 )),
-                ProjectConfigResult::Failure { error, .. } => Err(config_error(error)),
+                ProjectConfigResult::Failure { error, .. } => {
+                    Err(config_error(connector.lang.get(), error))
+                }
             },
             WriteProjectConfigResponse { payload } if write => match payload.result {
                 ProjectConfigResult::Success {
                     config, revision, ..
                 } => Ok((config, Some(revision))),
-                ProjectConfigResult::Failure { error, .. } => Err(config_error(error)),
+                ProjectConfigResult::Failure { error, .. } => {
+                    Err(config_error(connector.lang.get(), error))
+                }
             },
-            _ => Err(UNEXPECTED.into()),
+            _ => Err(tr(connector.lang.get(), UNEXPECTED).into()),
         });
         return BridgeEvent::HostProjectConfig {
             server_id,
@@ -111,14 +122,14 @@ pub(super) async fn run(connector: &ComposerConnector, command: BridgeCommand) -
             ProjectRemoveResponse { payload } if remove && payload.project_id == target => {
                 (payload.accepted, payload.error.0)
             }
-            _ => return Err(UNEXPECTED.into()),
+            _ => return Err(tr(connector.lang.get(), UNEXPECTED).into()),
         };
         if let Some(error) = error {
             Err(error)
         } else if accepted {
             Ok(())
         } else {
-            Err("プロジェクトの変更に失敗しました".into())
+            Err(tr(connector.lang.get(), "プロジェクトの変更に失敗しました").into())
         }
     });
     BridgeEvent::HostProjectChanged {

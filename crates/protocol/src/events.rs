@@ -188,6 +188,43 @@ pub struct AgentAttentionRequiredPayload {
     pub notification: Option<AttentionNotification>,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalAttentionReason {
+    Finished,
+    NeedsInput,
+}
+
+/// `terminal_attention_required` payload on the session events channel.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalAttentionRequiredPayload {
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub subscription_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub server_id: Option<String>,
+    pub terminal_id: String,
+    pub cwd: String,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub workspace_id: Option<String>,
+    pub reason: TerminalAttentionReason,
+    pub title: String,
+    pub body: String,
+    pub should_notify: bool,
+}
+
 /// Navigation requested when a plugin notification is opened.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(

@@ -3,6 +3,7 @@
 use crate::{
     State,
     bridge::{BridgeCommand, ExplorerReply},
+    i18n::{Lang, tr, trf},
     state::{ConnectionStatus, Page, WorkspaceTab, WorkspaceTabSlot, open_workspace_tab},
 };
 pub(crate) use paseo_protocol::{FileExplorerEntry as Entry, FileExplorerEntryKind as Kind};
@@ -179,11 +180,13 @@ impl Model {
         self.search_changed(Instant::now());
     }
 
-    pub(crate) fn empty_search_message(&self) -> &str {
+    pub(crate) fn empty_search_message(&self, lang: Lang) -> &str {
         if self.search_due.is_some() || self.search_request.is_some() {
-            "Searching files..."
+            tr(lang, "ファイルを検索中…")
         } else {
-            self.search_error.as_deref().unwrap_or("No matching files")
+            self.search_error
+                .as_deref()
+                .unwrap_or_else(|| tr(lang, "一致するファイルはありません"))
         }
     }
 
@@ -507,7 +510,8 @@ impl State {
             .as_ref()
             .is_some_and(|tx| tx.send(command).is_ok())
         {
-            self.apply_explorer(id, path, generation, Err("Daemon unavailable".into()));
+            let error = tr(self.settings.lang(), "デーモンが利用できません");
+            self.apply_explorer(id, path, generation, Err(error.into()));
         }
     }
 
@@ -535,13 +539,14 @@ impl State {
         };
         self.explorer_generation = generation;
         let sent = self.bridge_commands.as_ref().is_some_and(|tx| tx.send(command).is_ok());
+        let lang = self.settings.lang();
         let m = self.explorer_model_mut();
         m.search_due = None;
         m.search_request = sent.then_some(generation);
         m.search_error = None;
         if !sent {
             m.matches.clear();
-            m.search_error = Some("Daemon unavailable".into());
+            m.search_error = Some(tr(lang, "デーモンが利用できません").into());
         }
     }
 
@@ -629,7 +634,8 @@ impl State {
             generation,
         };
         if !self.bridge_commands.as_ref().is_some_and(|tx| tx.send(command).is_ok()) {
-            self.apply_explorer(&workspace, ROOT, generation, Err("Daemon unavailable".into()));
+            let error = tr(self.settings.lang(), "デーモンが利用できません");
+            self.apply_explorer(&workspace, ROOT, generation, Err(error.into()));
         }
     }
 
@@ -783,7 +789,8 @@ impl State {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = path;
-            self.explorer_model_mut().error = Some("Save dialog unavailable".into());
+            let error = tr(self.settings.lang(), "保存ダイアログが利用できません");
+            self.explorer_model_mut().error = Some(error.into());
         }
     }
 
@@ -867,11 +874,12 @@ impl State {
             return None;
         }
         let editor = crate::sidebar_actions::preferred_editor(self)?;
+        let lang = self.settings.lang();
         // The existing file launcher reveals in Finder for non-code targets.
         Some(if !directory && matches!(editor.id.as_str(), "finder" | "terminal") {
-            "Reveal in Finder".into()
+            tr(lang, "Finderで表示").into()
         } else {
-            format!("Open in {}", editor.label)
+            trf(lang, "{0}で開く", &[&editor.label])
         })
     }
 
@@ -890,10 +898,11 @@ impl State {
         // Only this explicit action uses bare macOS open. Timeline links use
         // open_file, which intentionally reveals files without a code editor.
         let (send, receive) = std::sync::mpsc::channel();
+        let lang = self.settings.lang();
         let worker = std::thread::Builder::new()
             .name("paseo-desktop-open-default".into())
             .spawn(move || {
-                let result = crate::editors::resolve_file(None, &path).and_then(|file| {
+                let result = crate::editors::resolve_file(lang, None, &path).and_then(|file| {
                     let output = std::process::Command::new("open")
                         .arg(file)
                         .output()
@@ -929,7 +938,7 @@ impl State {
                 path,
             });
         } else {
-            match crate::editors::launch(&editor_id, &path) {
+            match crate::editors::launch(self.settings.lang(), &editor_id, &path) {
                 Ok(result) => self.pending_editors.push(result),
                 Err(error) => self.explorer_model_mut().error = Some(error),
             }
@@ -999,12 +1008,13 @@ impl State {
             .bridge_commands
             .as_ref()
             .is_some_and(|tx| tx.send(command).is_ok());
+        let lang = self.settings.lang();
         let m = self.explorer_model_mut();
         if sent {
             m.error = None;
             m.mutations.insert(generation);
         } else {
-            m.error = Some("Daemon unavailable".into());
+            m.error = Some(tr(lang, "デーモンが利用できません").into());
         }
     }
 

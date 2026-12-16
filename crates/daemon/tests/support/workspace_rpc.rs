@@ -1,7 +1,9 @@
 use std::{path::Path, time::Duration};
 
 use futures_util::{SinkExt, StreamExt};
-use paseo_daemon::{DaemonConfig, DaemonHandle, DaemonIntegrations, start_daemon_with_integrations};
+use paseo_daemon::{
+    DaemonConfig, DaemonHandle, DaemonIntegrations, start_daemon_with_integrations,
+};
 use serde_json::{Value, json};
 use tokio::time::timeout;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
@@ -100,16 +102,18 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Client<S> {
     }
 
     pub(crate) async fn next(&mut self) -> Value {
-        timeout(Duration::from_secs(15), async {
-            loop {
-                if let Message::Text(text) = self.socket.next().await.unwrap().unwrap() {
-                    let frame: Value = serde_json::from_str(&text).unwrap();
-                    return frame["message"].clone();
-                }
+        timeout(Duration::from_secs(15), self.next_unbounded())
+            .await
+            .expect("session frame")
+    }
+
+    pub(crate) async fn next_unbounded(&mut self) -> Value {
+        loop {
+            if let Message::Text(text) = self.socket.next().await.unwrap().unwrap() {
+                let frame: Value = serde_json::from_str(&text).unwrap();
+                return frame["message"].clone();
             }
-        })
-        .await
-        .expect("session frame")
+        }
     }
 
     pub async fn send_session(&mut self, message: Value) {

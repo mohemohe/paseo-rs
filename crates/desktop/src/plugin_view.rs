@@ -9,7 +9,7 @@ use paseo_plugin_ui::{HostComponentKind, NeutralNode, NeutralUiTree};
 use rune::{Align, Color, El, ScrollSpec, Tx, col, el, row, text};
 use serde_json::Value;
 
-use crate::i18n::{Lang, tr};
+use crate::i18n::{Lang, tr, trf};
 use crate::state::{
     MOCK_COUNTER_PANEL_ID, MOCK_COUNTER_PLUGIN_ID, PluginRuntimeSnapshot, PluginScreenRoute,
     PluginWorkspacePanelSnapshot, State, dispatch_plugin_ui_event, increment_plugin_counter,
@@ -40,10 +40,11 @@ pub(crate) fn plugin_panel_tab(
     palette: PluginPalette,
     pane: Option<u64>,
 ) -> El {
+    let lang = state.settings.lang();
     let content = if agent_id.is_some_and(|id| !state.plugin_agent_available(id)) {
         inline_messages(vec![loading_text(
             pane_key(pane, "live-plugin-panels-empty"),
-            tr(state.settings.lang(), "プラグインを利用できません"),
+            tr(lang, "プラグインを利用できません"),
             &palette,
         )])
     } else if !state.live_mode
@@ -55,7 +56,7 @@ pub(crate) fn plugin_panel_tab(
         let root = col()
             .key(pane_key(pane, "live-plugin-panels"))
             .role("group")
-            .label("Live plugin workspace panels")
+            .label(tr(lang, "実行中のプラグインのワークスペースパネル"))
             .w_full()
             .grow(1.0)
             .min_h(0.0);
@@ -65,14 +66,14 @@ pub(crate) fn plugin_panel_tab(
             .find(|plugin| plugin.plugin_id == plugin_id)
         {
             Some(plugin) => root.children(plugin_runtime_content(
-                state.settings.lang(),
+                lang,
                 plugin,
                 state.plugin_panel(plugin_id, panel_id, agent_id, "workspace"),
                 &palette,
                 pane,
             )),
             None => root.child(inline_messages(vec![
-                text("このプラグインパネルは実行されていません")
+                text(tr(lang, "このプラグインパネルは実行されていません"))
                     .key(pane_key(pane, "live-plugin-panels-empty"))
                     .role("status")
                     .font(type_scale::base())
@@ -85,7 +86,7 @@ pub(crate) fn plugin_panel_tab(
     col()
         .key(pane_key(pane, "session-pane"))
         .role("region")
-        .label("Plugin panel")
+        .label(tr(lang, "プラグインパネル"))
         .w_full()
         .grow(1.0)
         .shrink()
@@ -138,7 +139,7 @@ pub(crate) fn sidebar_item(
                 "sidebar-plugin-error-{}-{}",
                 panel.plugin_id, panel.panel_id
             ),
-            error.clone(),
+            panel_error(state.settings.lang(), error),
             &PluginPalette::new(t),
         ));
     }
@@ -250,7 +251,7 @@ fn plugin_runtime_content(
     if let Some(error) = &plugin.error {
         messages.push(error_text(
             format!("live-plugin-error-{}", plugin.plugin_id),
-            format!("プラグインクライアントのエラー: {error}"),
+            trf(lang, "プラグインクライアントのエラー: {0}", &[error]),
             palette,
         ));
     }
@@ -260,18 +261,20 @@ fn plugin_runtime_content(
                 "live-plugin-diagnostic-{}-{index}-{}-{}",
                 plugin.plugin_id, diagnostic.phase, diagnostic.message
             ),
-            format!(
-                "プラグインの診断（{}）: {}",
-                diagnostic.phase, diagnostic.message
+            trf(
+                lang,
+                "プラグインの診断（{0}）: {1}",
+                &[&diagnostic.phase, &diagnostic.message],
             ),
             palette,
         ));
     }
     if plugin.diagnostics.len() > 3 {
         messages.push(
-            text(format!(
-                "ほかに {} 件の診断があります",
-                plugin.diagnostics.len() - 3
+            text(trf(
+                lang,
+                "ほかに {0} 件の診断があります",
+                &[&(plugin.diagnostics.len() - 3).to_string()],
             ))
             .font(type_scale::sm())
             .color(palette.theme.status_warning)
@@ -282,7 +285,7 @@ fn plugin_runtime_content(
     match panel {
         None if plugin.error.is_none() => messages.push(loading_text(
             format!("live-plugin-loading-{}", plugin.plugin_id),
-            "プラグインのワークスペースパネルを待っています",
+            tr(lang, "プラグインのワークスペースパネルを待っています"),
             palette,
         )),
         None => {}
@@ -305,7 +308,7 @@ fn plugin_runtime_content(
                     if panel.location == "screen" {
                         tr(lang, "読み込み中...")
                     } else {
-                        "パネルはワークスペースの入力を待っています"
+                        tr(lang, "パネルはワークスペースの入力を待っています")
                     },
                     palette,
                 ));
@@ -330,7 +333,7 @@ fn plugin_runtime_content(
                 .label(if panel.location == "screen" {
                     panel.title.clone()
                 } else {
-                    format!("Plugin workspace panel {}", panel.title)
+                    trf(lang, "プラグインのワークスペースパネル {0}", &[&panel.title])
                 })
                 .w_full()
                 .grow(1.0)
@@ -1071,29 +1074,25 @@ fn collect_runs(
 
 /// One line per kind of non-panel contribution a live plugin registered (command-center items,
 /// composer pills), naming their titles.
-pub(crate) fn contribution_lines(plugin: &PluginRuntimeSnapshot) -> Vec<String> {
+pub(crate) fn contribution_lines(lang: Lang, plugin: &PluginRuntimeSnapshot) -> Vec<String> {
     let mut lines = Vec::new();
     if !plugin.command_center_items.is_empty() {
-        lines.push(format!(
-            "Command-center items: {}",
-            plugin
-                .command_center_items
-                .iter()
-                .map(|item| item.title.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
+        let titles = plugin
+            .command_center_items
+            .iter()
+            .map(|item| item.title.as_str())
+            .collect::<Vec<_>>()
+            .join(tr(lang, "、"));
+        lines.push(trf(lang, "コマンドセンターの項目: {0}", &[&titles]));
     }
     if !plugin.composer_pills.is_empty() {
-        lines.push(format!(
-            "Composer pills: {}",
-            plugin
-                .composer_pills
-                .iter()
-                .map(|pill| pill.title.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
+        let titles = plugin
+            .composer_pills
+            .iter()
+            .map(|pill| pill.title.as_str())
+            .collect::<Vec<_>>()
+            .join(tr(lang, "、"));
+        lines.push(trf(lang, "入力欄のピル: {0}", &[&titles]));
     }
     lines
 }

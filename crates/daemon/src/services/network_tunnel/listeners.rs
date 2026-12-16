@@ -160,10 +160,14 @@ mod tests {
     use super::*;
     use tokio::net::TcpListener;
 
+    mod ports {
+        include!("../../../tests/support/ports.rs");
+    }
+
     #[tokio::test]
     async fn occupied_address_retries_then_stops() {
-        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = occupied.local_addr().unwrap();
+        let address = ports::reserved_addr();
+        let occupied = TcpListener::bind(address).await.unwrap();
         let manager = Manager::default();
         let (tx, _rx) = mpsc::channel(32);
         manager.sender.set(tx).unwrap();
@@ -186,15 +190,6 @@ mod tests {
         assert!(manager.status().is_empty());
         assert!(!manager.owns_destination(&[address]));
 
-        // A parallel test can briefly claim the released ephemeral port.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        while let Err(error) = TcpListener::bind(address).await {
-            if error.kind() != std::io::ErrorKind::AddrInUse
-                || tokio::time::Instant::now() >= deadline
-            {
-                panic!("failed to rebind {address} after removal: {error}");
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+        TcpListener::bind(address).await.unwrap();
     }
 }

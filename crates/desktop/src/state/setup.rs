@@ -100,7 +100,7 @@ impl State {
                     for id in std::mem::take(&mut self.setup.pending_runs) {
                         self.setup.apply(SetupUpdate::RunResult(
                             id,
-                            Some("ホストとの接続が切れました".into()),
+                            Some(tr(self.settings.lang(), "ホストとの接続が切れました").into()),
                         ));
                     }
                 }
@@ -142,11 +142,14 @@ impl State {
             if !send_host_command(self, BridgeCommand::Setup(SetupCommand::Run(id.clone()))) {
                 self.setup.apply(SetupUpdate::RunResult(
                     id,
-                    Some("ホストが接続されていません".into()),
+                    Some(tr(self.settings.lang(), "ホストが接続されていません").into()),
                 ));
             }
         } else if !send_host_command(self, BridgeCommand::Setup(command)) && self.live_mode {
-            crate::sidebar_archive::toast(self, "ホストが接続されていません");
+            crate::sidebar_archive::toast(
+                self,
+                tr(self.settings.lang(), "ホストが接続されていません"),
+            );
         }
     }
 }

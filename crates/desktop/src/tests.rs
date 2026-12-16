@@ -1006,6 +1006,152 @@ fn epoch_reset_keeps_new_epoch_live_rows_and_merges_history_before_them() {
     );
 }
 
+fn service_url_dialog() -> Runtime<State> {
+    let app = spec();
+    let mut state = State::default();
+    let (_, apply) = app
+        .scenes
+        .iter()
+        .find(|s| s.0 == "workspace-scripts")
+        .unwrap();
+    apply(&mut state);
+    state.settings.service_url_behavior = crate::preferences::ServiceUrlBehavior::Ask;
+    let mut rt = runtime(state);
+    rt.on_key = app.on_key;
+    rt.frame(0.);
+    rt.click("workspace-service-open-api");
+    rt.frame(0.);
+    assert!(rt.state.service_url_prompt.is_some());
+    rt
+}
+
+#[test]
+fn workspace_scripts_service_url_blocks_shortcuts_and_returns_to_origin() {
+    let mut rt = service_url_dialog();
+    let origin = rt.state.selected_workspace.clone();
+    rt.key(KeyEvent {
+        key: Key::Command(']'),
+        mods: Mods {
+            cmd: true,
+            ..Default::default()
+        },
+    });
+    rt.frame(0.);
+    assert_eq!(rt.state.selected_workspace, origin);
+
+    let other = rt
+        .state
+        .workspaces
+        .iter()
+        .find(|ws| ws.id != origin)
+        .unwrap()
+        .id
+        .clone();
+    crate::state::select_workspace(&mut rt.state, &other);
+    rt.frame(0.);
+    assert_eq!(rt.state.selected_workspace, other);
+    rt.key(KeyEvent::from(Key::Enter));
+    rt.frame(0.);
+    assert!(rt.state.service_url_prompt.is_none());
+    assert_eq!(rt.state.selected_workspace, origin);
+    assert_eq!(rt.state.browsers.len(), 1);
+}
+
+#[test]
+fn workspace_scripts_service_url_tab_reaches_both_choices() {
+    let mut rt = service_url_dialog();
+    let mut external = false;
+    let mut internal = false;
+    for _ in 0..4 {
+        rt.key(KeyEvent::from(Key::Tab));
+        rt.frame(0.);
+        rt.update(|_, tx| {
+            external |= tx.focus_within("service-url-external");
+            internal |= tx.focus_within("service-url-in-app");
+        });
+    }
+    assert!(external && internal);
+}
+
+#[test]
+fn workspace_scripts_service_url_escape_remembers_external() {
+    use crate::preferences::ServiceUrlBehavior;
+    let mut rt = service_url_dialog();
+    let url = rt.state.service_url_prompt.as_ref().unwrap().url.clone();
+    rt.click("service-url-remember");
+    rt.frame(0.);
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(0.);
+    assert!(rt.state.service_url_prompt.is_none());
+    assert_eq!(
+        rt.state.outgoing_actions,
+        vec![MockOutgoingAction::ExternalUrlRequested { url }]
+    );
+    assert_eq!(
+        rt.state.prefs.app_settings().service_url_behavior,
+        ServiceUrlBehavior::External
+    );
+}
+
+#[test]
+fn workspace_scripts_service_url_choices() {
+    use crate::preferences::ServiceUrlBehavior::*;
+    let app = spec();
+    let (_, apply) = app
+        .scenes
+        .iter()
+        .find(|s| s.0 == "workspace-scripts")
+        .unwrap();
+    for (initial, choice, remember) in [
+        (External, External, false),
+        (InApp, InApp, false),
+        (Ask, InApp, false),
+        (Ask, External, false),
+        (Ask, InApp, true),
+        (Ask, External, true),
+    ] {
+        let mut state = State::default();
+        apply(&mut state);
+        state.settings.service_url_behavior = initial;
+        state.connection = crate::state::ConnectionStatus::Connected {
+            endpoint: "192.168.1.5:6767".into(),
+        };
+        let mut rt = runtime(state);
+        rt.frame(0.);
+        rt.click("workspace-service-open-api");
+        rt.frame(0.);
+        assert_eq!(rt.find("service-url-in-app").is_some(), initial == Ask);
+        if initial == Ask {
+            assert!(rt.state.browsers.is_empty());
+            assert!(rt.state.outgoing_actions.is_empty());
+            if remember {
+                rt.click("service-url-remember");
+            }
+            rt.click(if choice == InApp {
+                "service-url-in-app"
+            } else {
+                "service-url-external"
+            });
+            assert_eq!(
+                rt.state.prefs.app_settings().service_url_behavior,
+                if remember { choice } else { Ask }
+            );
+        }
+        assert!(rt.state.service_url_prompt.is_none());
+        let url = "http://192.168.1.5:8080";
+        if choice == InApp {
+            assert_eq!(rt.state.browsers.values().next().unwrap().url, url);
+            assert!(rt.state.outgoing_actions.is_empty());
+        } else {
+            assert!(rt.state.browsers.is_empty());
+            assert_eq!(
+                rt.state.outgoing_actions,
+                vec![MockOutgoingAction::ExternalUrlRequested { url: url.into() }]
+            );
+        }
+    }
+}
+
 #[test]
 fn workspace_scripts_open_remote_service_in_system_browser() {
     let mut state = State::default();
@@ -1020,6 +1166,7 @@ fn workspace_scripts_open_remote_service_in_system_browser() {
         endpoint: "192.168.1.5:6767".into(),
     };
     state.live_mode = true;
+    state.settings.service_url_behavior = crate::preferences::ServiceUrlBehavior::External;
     let mut rt = runtime(state);
     rt.frame(0.0);
     rt.click("workspace-service-open-api");
@@ -2040,7 +2187,7 @@ fn plugin_client_console_and_cleanup_error_are_scoped_to_selection() {
     assert!(
         lines
             .iter()
-            .any(|s| s == "Previous runtime cleanup: failed: callback threw")
+            .any(|s| s == "前回のランタイムのクリーンアップに失敗しました: callback threw")
     );
     assert!(
         lines
@@ -2115,25 +2262,25 @@ fn live_settings_plugins_show_runtime_errors_diagnostics_contributions_and_offli
     assert_eq!(error.role, "alert");
     assert_eq!(
         error.text.as_deref(),
-        Some("Plugin client error: client entry threw")
+        Some("プラグインクライアントのエラー: client entry threw")
     );
     let diagnostic = info(&rt, "plugin-runtime-diagnostic-local-example-0");
     assert_eq!(diagnostic.role, "alert");
     assert_eq!(
         diagnostic.text.as_deref(),
-        Some("Plugin diagnostic in render: unknown host component")
+        Some("プラグインの診断（render）: unknown host component")
     );
     assert_eq!(
         info(&rt, "plugin-runtime-contribution-local-example-0")
             .text
             .as_deref(),
-        Some("Command-center items: Open counter")
+        Some("コマンドセンターの項目: Open counter")
     );
     assert_eq!(
         info(&rt, "plugin-runtime-contribution-local-example-1")
             .text
             .as_deref(),
-        Some("Composer pills: Counter pill")
+        Some("入力欄のピル: Counter pill")
     );
     assert_eq!(
         info(&rt, "plugin-runtime-panels-local-example")
@@ -2216,7 +2363,7 @@ fn settings_sections_show_device_and_host_pages_and_the_theme_choice_applies() {
     assert_eq!(status.role, "status");
     assert_eq!(
         status.label.as_deref(),
-        Some("Connected · local mock endpoint")
+        Some("接続済み · local mock endpoint")
     );
     assert_eq!(
         text_of(&rt, "settings-connection-endpoint").as_deref(),
@@ -2832,7 +2979,7 @@ fn disconnected_and_error_scene_shows_banner_and_blocks_submission_without_daemo
         connection
             .label
             .as_deref()
-            .is_some_and(|label| label.starts_with("Disconnected ·"))
+            .is_some_and(|label| label.starts_with("切断 ·"))
     );
     assert!(rt.find("visible-error").is_some());
 
@@ -4013,7 +4160,7 @@ mod script_replay {
         let reloaded = &replay.trees_at[3];
         assert_eq!(
             text(reloaded, "plugin-cleanup-status-local-example"),
-            Some("Previous runtime cleanup: completed")
+            Some("前回のランタイムのクリーンアップが完了しました")
         );
         assert_eq!(
             text(reloaded, "plugin-operation-local-example"),

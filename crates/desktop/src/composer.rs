@@ -2223,7 +2223,11 @@ fn change_agent_config(state: &mut State, agent_id: &str, provider: &str, change
     if !state.is_connected() {
         state.visible_error = Some(VisibleError {
             title: tr(state.settings.lang(), "設定を変更できませんでした").to_owned(),
-            message: "The desktop is not connected to the daemon".to_owned(),
+            message: tr(
+                state.settings.lang(),
+                "デスクトップアプリがデーモンに接続されていません",
+            )
+            .to_owned(),
         });
         return;
     }
@@ -2256,7 +2260,7 @@ fn change_agent_config(state: &mut State, agent_id: &str, provider: &str, change
             state,
             agent_id,
             seq,
-            Some("The daemon bridge is not available".to_owned()),
+            Some(tr(state.settings.lang(), "デーモンブリッジを利用できません").to_owned()),
             None,
         );
     }
@@ -2804,12 +2808,20 @@ pub(crate) fn fail_in_flight(state: &mut State, reason: &str) {
         state.reconcile_workspace_tabs();
         state.visible_error = Some(VisibleError {
             title: tr(state.settings.lang(), FAILED_TO_CREATE_AGENT).to_owned(),
-            message: format!("The daemon connection was lost: {reason}"),
+            message: trf(
+                state.settings.lang(),
+                "デーモンとの接続が切れました: {0}",
+                &[reason],
+            ),
         });
     } else if reverted {
         state.visible_error = Some(VisibleError {
             title: tr(state.settings.lang(), "設定を変更できませんでした").to_owned(),
-            message: format!("The daemon connection was lost: {reason}"),
+            message: trf(
+                state.settings.lang(),
+                "デーモンとの接続が切れました: {0}",
+                &[reason],
+            ),
         });
     }
 }
@@ -2925,14 +2937,22 @@ fn add_paths_to(state: &mut State, key: ComposerDraftKey, paths: &[PathBuf], ima
             Ok(_) => {
                 state.visible_error = Some(VisibleError {
                     title: tr(state.settings.lang(), "ファイルを添付できませんでした").to_owned(),
-                    message: format!("{} is not a file", path.display()),
+                    message: trf(
+                        state.settings.lang(),
+                        "{0}はファイルではありません",
+                        &[&path.to_string_lossy()],
+                    ),
                 });
                 continue;
             }
             Err(error) => {
                 state.visible_error = Some(VisibleError {
                     title: tr(state.settings.lang(), "ファイルを添付できませんでした").to_owned(),
-                    message: format!("{}: {error}", path.display()),
+                    message: trf(
+                        state.settings.lang(),
+                        "{0}：{1}",
+                        &[&path.to_string_lossy(), &error.to_string()],
+                    ),
                 });
                 continue;
             }
@@ -2941,7 +2961,11 @@ fn add_paths_to(state: &mut State, key: ComposerDraftKey, paths: &[PathBuf], ima
         if size > MAX_ATTACHMENT_BYTES {
             state.visible_error = Some(VisibleError {
                 title: tr(state.settings.lang(), "ファイルを添付できませんでした").to_owned(),
-                message: format!("{} is larger than 50 MB", file_name(path)),
+                message: trf(
+                    state.settings.lang(),
+                    "{0}が大きすぎます（最大50 MB）",
+                    &[&file_name(path)],
+                ),
             });
             continue;
         }
@@ -2978,9 +3002,10 @@ fn add_paths_to(state: &mut State, key: ComposerDraftKey, paths: &[PathBuf], ima
         } else if images_only {
             state.visible_error = Some(VisibleError {
                 title: tr(state.settings.lang(), "画像を添付できませんでした").to_owned(),
-                message: format!(
-                    "{} is not a PNG, JPEG, GIF, WebP, BMP or TIFF image",
-                    file_name(path)
+                message: trf(
+                    state.settings.lang(),
+                    "{0}はPNG、JPEG、GIF、WebP、BMP、TIFF形式の画像ではありません",
+                    &[&file_name(path)],
                 ),
             });
         } else {
@@ -3017,6 +3042,7 @@ fn push_attachment(state: &mut State, key: &ComposerDraftKey, attachment: Compos
 }
 
 fn start_upload(
+    lang: Lang,
     commands: Option<&Sender<BridgeCommand>>,
     attempt: u64,
     path: &Path,
@@ -3035,7 +3061,7 @@ fn start_upload(
     }) {
         UploadStatus::Uploading(attempt)
     } else {
-        UploadStatus::Failed("The daemon bridge is not available".to_owned())
+        UploadStatus::Failed(tr(lang, "デーモンブリッジを利用できません").to_owned())
     }
 }
 
@@ -3048,6 +3074,7 @@ pub(crate) fn retry_uploads(state: &mut State) {
             && *status == UploadStatus::Waiting
         {
             *status = start_upload(
+                state.settings.lang(),
                 state.bridge_commands.as_ref(),
                 *next,
                 path,
@@ -3066,7 +3093,14 @@ fn add_file(state: &mut State, key: &ComposerDraftKey, path: &Path, size: u64, m
     let status = if state.live_mode && !state.is_connected() {
         UploadStatus::Waiting
     } else if state.live_mode {
-        start_upload(state.bridge_commands.as_ref(), id, path, &name, mime_type)
+        start_upload(
+            state.settings.lang(),
+            state.bridge_commands.as_ref(),
+            id,
+            path,
+            &name,
+            mime_type,
+        )
     } else {
         UploadStatus::Uploaded(UploadedFile {
             id: format!("upload_mock_{id}"),
@@ -3108,7 +3142,11 @@ pub(crate) fn add_image_bytes(state: &mut State, bytes: Arc<[u8]>) {
     if bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
         state.visible_error = Some(VisibleError {
             title: tr(state.settings.lang(), "画像を添付できませんでした").to_owned(),
-            message: format!("{name} is larger than 50 MB"),
+            message: trf(
+                state.settings.lang(),
+                "{0}が大きすぎます（最大50 MB）",
+                &[name],
+            ),
         });
         return;
     }
@@ -3355,10 +3393,12 @@ fn spawn_picker(
     let picker =
         picker.unwrap_or_else(|| Arc::new(move |images_only| native_picker(lang, images_only)));
     #[cfg(not(target_os = "macos"))]
-    let picker = {
-        let _ = lang;
-        picker.ok_or("The native file picker is only available on macOS")?
-    };
+    let picker = picker.ok_or_else(|| {
+        tr(
+            lang,
+            "ネイティブのファイル選択ダイアログはmacOSでのみ利用できます",
+        )
+    })?;
     std::thread::Builder::new()
         .name("paseo-file-picker".to_owned())
         .spawn(move || {
@@ -3377,7 +3417,13 @@ fn spawn_picker(
             }
         })
         .map(|_| ())
-        .map_err(|error| format!("The file picker thread could not start: {error}"))
+        .map_err(|error| {
+            trf(
+                lang,
+                "ファイル選択スレッドを開始できませんでした: {0}",
+                &[&error.to_string()],
+            )
+        })
 }
 
 /// Live poll hook for asynchronous composer pickers. A wake alone does not
@@ -3639,7 +3685,7 @@ fn send_message(
         } else {
             state.visible_error = Some(VisibleError {
                 title: tr(state.settings.lang(), FAILED_TO_SEND).to_owned(),
-                message: "The daemon bridge is not available".to_owned(),
+                message: tr(state.settings.lang(), "デーモンブリッジを利用できません").to_owned(),
             });
         }
         return;
@@ -3760,7 +3806,7 @@ fn create_agent(
         } else {
             state.visible_error = Some(VisibleError {
                 title: tr(state.settings.lang(), FAILED_TO_CREATE_AGENT).to_owned(),
-                message: "The daemon bridge is not available".to_owned(),
+                message: tr(state.settings.lang(), "デーモンブリッジを利用できません").to_owned(),
             });
         }
         return;

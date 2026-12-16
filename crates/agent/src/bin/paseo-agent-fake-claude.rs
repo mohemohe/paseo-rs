@@ -1175,7 +1175,11 @@ impl FakeMcp {
         let rpc = &response["response"]["mcp_response"];
         let error = match response["subtype"].as_str() {
             Some("error") => Some(response["error"].as_str().unwrap_or("MCP control error")),
-            Some("success") if rpc["id"] == json!(pending.rpc) => rpc["error"]["message"].as_str(),
+            Some("success")
+                if rpc["id"] == json!(pending.rpc) || (pending.rpc.is_none() && rpc["id"] == 0) =>
+            {
+                rpc["error"]["message"].as_str()
+            }
             _ => return Ok(()),
         };
         let PendingMcp { server, phase, .. } = self.pending.take().unwrap();

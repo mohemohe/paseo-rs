@@ -2,6 +2,7 @@
 use super::{
     BridgeEvent, ComposerConnector, HostControlsResult, SessionOutboundMessage, host_client,
 };
+use crate::i18n::{Lang, tr};
 use paseo_client::{ClientError, list_provider_features_request, provider_controls_list_request};
 use paseo_protocol::{
     AgentFeature, AgentOptionChoice, AgentOptionControl, ProviderDraftConfig, ProviderOptions,
@@ -58,19 +59,21 @@ async fn list(
             )
             .await;
         if !unknown_request(&response) {
-            return parse_controls(response, &provider);
+            return parse_controls(connector.lang.get(), response, &provider);
         }
     }
     draft.feature_values = draft.provider_options.take();
     let message = list_provider_features_request(request_id, draft);
-    parse_controls(client.request(message, request_id).await, &provider)
+    let response = client.request(message, request_id).await;
+    parse_controls(connector.lang.get(), response, &provider)
 }
 
 fn parse_controls(
+    lang: Lang,
     response: Result<SessionOutboundMessage, ClientError>,
     provider: &str,
 ) -> HostControlsResult {
-    match response.map_err(|error| super::client_error_parts(error).1)? {
+    match response.map_err(|error| super::client_error_parts(lang, error).1)? {
         SessionOutboundMessage::ProviderControlsListResponse { payload }
             if payload.provider == provider =>
         {
@@ -91,9 +94,9 @@ fn parse_controls(
             payload
                 .features
                 .map(legacy_controls)
-                .ok_or_else(|| "missing provider features".into())
+                .ok_or_else(|| tr(lang, "プロバイダーの機能情報がありません").into())
         }
-        _ => Err("unexpected provider controls response".into()),
+        _ => Err(tr(lang, "プロバイダーのコントロールに対する応答が不正です").into()),
     }
 }
 
@@ -177,9 +180,9 @@ mod tests {
                 .unwrap(),
             })
         };
-        let (controls, options) = parse_controls(response(None), "claude").unwrap();
+        let (controls, options) = parse_controls(Lang::En, response(None), "claude").unwrap();
         assert!(controls.is_empty() && options.is_empty());
-        assert!(parse_controls(response(Some("offline")), "claude").is_err());
+        assert!(parse_controls(Lang::En, response(Some("offline")), "claude").is_err());
         assert!(unknown_request(&response(Some("Unknown request"))));
     }
 
@@ -203,7 +206,10 @@ mod tests {
         )));
         let failed = rpc(None, "offline");
         assert!(!unknown_request(&failed));
-        assert_eq!(parse_controls(failed, "claude").unwrap_err(), "offline");
+        assert_eq!(
+            parse_controls(Lang::En, failed, "claude").unwrap_err(),
+            "offline"
+        );
     }
 
     #[test]

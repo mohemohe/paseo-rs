@@ -22,6 +22,7 @@ use paseo_protocol::{AgentMetric, AgentTimelineCursor, TodoItem, TodoStatus, Too
 use rune::LocalTime;
 use serde_json::Value;
 
+use crate::i18n::{Lang, tr, trf};
 use crate::preferences::TurnDisplayMode;
 use crate::sidebar_model::iso_millis;
 
@@ -70,20 +71,29 @@ pub struct Compaction {
 }
 
 impl Compaction {
-    /// Upstream `getCompactionMarkerLabel` in Japanese.
+    /// Keep the stored marker stable when the display language changes.
     pub(crate) fn label(self) -> String {
+        self.display_label(Lang::Ja)
+    }
+
+    pub(crate) fn display_label(self, lang: Lang) -> String {
         if self.loading {
-            return "コンテキストを圧縮中...".to_owned();
+            return tr(lang, "コンテキストを圧縮中...").to_owned();
         }
         match (self.trigger, self.pre_tokens.filter(|tokens| *tokens > 0)) {
-            (Some(CompactionTrigger::Auto), _) => "コンテキストが自動的に圧縮されました".to_owned(),
-            (Some(CompactionTrigger::Manual), _) => "コンテキストが手動で圧縮されました".to_owned(),
+            (Some(CompactionTrigger::Auto), _) => {
+                tr(lang, "コンテキストが自動的に圧縮されました").to_owned()
+            }
+            (Some(CompactionTrigger::Manual), _) => {
+                tr(lang, "コンテキストが手動で圧縮されました").to_owned()
+            }
             // `Math.round(preTokens / 1000)`.
-            (None, Some(tokens)) => format!(
-                "コンテキストを圧縮しました（{}Kトークン）",
-                tokens.saturating_add(500) / 1000
+            (None, Some(tokens)) => trf(
+                lang,
+                "コンテキストを圧縮しました（{0}Kトークン）",
+                &[&(tokens.saturating_add(500) / 1000).to_string()],
             ),
-            (None, None) => "コンテキストを圧縮しました".to_owned(),
+            (None, None) => tr(lang, "コンテキストを圧縮しました").to_owned(),
         }
     }
 
@@ -122,6 +132,15 @@ impl ToolStatus {
             Self::Completed => "completed",
             Self::Failed => "failed",
             Self::Canceled => "canceled",
+        }
+    }
+
+    pub(crate) fn display_body(self, lang: Lang) -> &'static str {
+        match self {
+            Self::Running => tr(lang, "ツールを呼び出し中"),
+            Self::Completed => tr(lang, "ツールの呼び出しが完了しました"),
+            Self::Failed => tr(lang, "ツールの呼び出しに失敗しました"),
+            Self::Canceled => tr(lang, "ツールの呼び出しがキャンセルされました"),
         }
     }
 
@@ -486,13 +505,12 @@ impl ToolSource {
 impl ToolCallView {
     fn merged(self, mut incoming: Self, source: Option<&ToolSource>) -> Self {
         let status = ToolStatus::merge(self.status, incoming.status);
-        let error = (status == ToolStatus::Failed).then(|| {
-            incoming
-                .error
-                .take()
-                .or(self.error)
-                .unwrap_or_else(|| "Tool call failed".to_owned())
-        });
+        // Keep the absence of a daemon error distinct from the localized fallback.
+        let error = if status == ToolStatus::Failed {
+            incoming.error.take().or(self.error)
+        } else {
+            None
+        };
         if let Some(source) = source {
             return crate::bridge::tool_display(
                 &self.call_id,
@@ -553,7 +571,7 @@ impl TimelineEntry {
             .as_f64()
             .expect("wire version is a JSON number");
         self.title = format!("{} · {}/{version}", plugin.plugin_id, plugin.kind);
-        self.body = "Plugin timeline item unavailable.".into();
+        self.body = "プラグインのタイムライン項目を表示できません。".into();
         self.plugin = Some(Arc::new(plugin));
         self
     }
@@ -639,9 +657,9 @@ fn todo_activity(rows: &[TimelineEntry], entry: &mut TimelineEntry) {
     entry.body.clone_from(&previous.body);
 }
 
-/// The body every tool row carries (its accessible summary).
+/// Stable model text. The view renders the status in the current language.
 pub(crate) fn tool_body(status: ToolStatus) -> String {
-    format!("Tool call {}", status.label())
+    status.display_body(Lang::En).to_owned()
 }
 
 /// Bounds a tool's detail text to what a row shows.
@@ -1494,12 +1512,7 @@ fn keep_settled_status(entry: &mut TimelineEntry, shown: &TimelineEntry) {
         return;
     }
     if status == ToolStatus::Failed && read.error.is_none() {
-        read.error = Some(
-            shown
-                .error
-                .clone()
-                .unwrap_or_else(|| "Tool call failed".to_owned()),
-        );
+        read.error.clone_from(&shown.error);
     }
     read.status = status;
     entry.body = tool_body(status);
@@ -1890,7 +1903,7 @@ fn turn_details(turn: &[TimelineEntry], last: Option<usize>) -> Option<&[Timelin
         .then_some(details)
 }
 
-pub(crate) fn turn_summary(details: &[TimelineEntry]) -> String {
+pub(crate) fn turn_summary(lang: Lang, details: &[TimelineEntry]) -> String {
     let calls: Vec<_> = details
         .iter()
         .filter(|row| {
@@ -1898,9 +1911,9 @@ pub(crate) fn turn_summary(details: &[TimelineEntry]) -> String {
         })
         .collect();
     if calls.is_empty() {
-        "ターンの詳細を表示".into()
+        tr(lang, "ターンの詳細を表示").into()
     } else {
-        work_summary(&calls)
+        work_summary(lang, &calls)
     }
 }
 
@@ -2093,9 +2106,9 @@ fn turn_footer(turn: &[TimelineEntry]) -> Option<TurnFooter> {
     })
 }
 
-/// Upstream `summarizeToolCalls` + `useOverviewSummaryLabel` in Japanese: what a run of tool
+/// Upstream `summarizeToolCalls` + `useOverviewSummaryLabel`: what a run of tool
 /// calls did, such as `2個のファイルを編集 および 3個のコマンドを実行`.
-pub(crate) fn work_summary(calls: &[&TimelineEntry]) -> String {
+pub(crate) fn work_summary(lang: Lang, calls: &[&TimelineEntry]) -> String {
     let mut edited: Vec<&str> = Vec::new();
     let mut read: Vec<&str> = Vec::new();
     let (mut thoughts, mut commands, mut searches, mut others) = (0, 0, 0, 0);
@@ -2124,31 +2137,38 @@ pub(crate) fn work_summary(calls: &[&TimelineEntry]) -> String {
         }
     }
     let mut parts = Vec::new();
-    if !edited.is_empty() {
-        parts.push(format!("{}個のファイルを編集", edited.len()));
-    }
-    if commands > 0 {
-        parts.push(format!("{commands}個のコマンドを実行"));
-    }
-    if !read.is_empty() {
-        parts.push(format!("{}個のファイルを読み取り", read.len()));
-    }
-    if searches > 0 {
-        parts.push(format!("{searches}回検索"));
-    }
-    if others > 0 {
-        parts.push(format!("その他のツールを{others}回使用"));
-    }
+    let mut add = |count: usize, one, many| {
+        if count > 0 {
+            parts.push(trf(
+                lang,
+                if count == 1 { one } else { many },
+                &[&count.to_string()],
+            ));
+        }
+    };
+    add(edited.len(), "1個のファイルを編集", "{0}個のファイルを編集");
+    add(commands, "1個のコマンドを実行", "{0}個のコマンドを実行");
+    add(
+        read.len(),
+        "1個のファイルを読み取り",
+        "{0}個のファイルを読み取り",
+    );
+    add(searches, "1回検索", "{0}回検索");
+    add(
+        others,
+        "その他のツールを1回使用",
+        "その他のツールを{0}回使用",
+    );
     if parts.is_empty() && thoughts > 0 {
-        return "思考".to_owned();
+        return tr(lang, "思考").to_owned();
     }
     match parts.len() {
         0 => String::new(),
         1 => parts.remove(0),
-        2 => format!("{} および {}", parts[0], parts[1]),
+        2 => trf(lang, "{0} および {1}", &[&parts[0], &parts[1]]),
         _ => {
             let last = parts.pop().unwrap_or_default();
-            format!("{}, および {last}", parts.join(", "))
+            trf(lang, "{0}, および {1}", &[&parts.join(", "), &last])
         }
     }
 }
@@ -2609,8 +2629,8 @@ mod tests {
             panic!("{items:?}")
         };
         assert_eq!(entry.body, "answer");
-        assert_eq!(turn_summary(folded), "1個のコマンドを実行");
-        assert_eq!(turn_summary(&folded[..1]), "ターンの詳細を表示");
+        assert_eq!(turn_summary(Lang::Ja, folded), "1個のコマンドを実行");
+        assert_eq!(turn_summary(Lang::Ja, &folded[..1]), "ターンの詳細を表示");
         let expanded = BTreeSet::from([key.clone()]);
         rows[0].id = "refetched".into();
         let reopened = present_with_reasoning(&rows, false, true, CollapseTurns, &expanded);
@@ -3064,7 +3084,7 @@ mod tests {
         assert!(!thinking);
         assert_eq!(run.len(), 4);
         assert_eq!(
-            work_summary(run),
+            work_summary(Lang::Ja, run),
             "2個のファイルを編集 および 1個のコマンドを実行"
         );
         assert!(matches!(
@@ -3532,7 +3552,7 @@ mod tests {
         assert_eq!(humanize_tool_name("web_fetch"), "Web fetch");
         assert_eq!(humanize_tool_name("mcp__github__x"), "mcp__github__x");
         let thought = chunk(1, TimelineKind::Reasoning, "…", None);
-        assert_eq!(work_summary(&[&thought]), "思考");
+        assert_eq!(work_summary(Lang::Ja, &[&thought]), "思考");
         let calls = [
             tool(1, "a", ToolStatus::Completed, None),
             tool(2, "b", ToolStatus::Completed, None),
@@ -3548,7 +3568,11 @@ mod tests {
         }
         let run: Vec<&TimelineEntry> = calls.iter().chain([&read, &search]).collect();
         assert_eq!(
-            work_summary(&run),
+            work_summary(Lang::En, &run),
+            "ran 2 commands, read 1 file, and searched 1 time"
+        );
+        assert_eq!(
+            work_summary(Lang::Ja, &run),
             "2個のコマンドを実行, 1個のファイルを読み取り, および 1回検索"
         );
     }

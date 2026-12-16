@@ -9,6 +9,7 @@ mod fork_context;
 mod history;
 mod idle_runtime_cleanup;
 mod import;
+mod paseo_mcp;
 mod peer_window;
 mod prompt;
 mod provider_snapshot;
@@ -224,6 +225,7 @@ impl From<String> for AgentLaunchError {
 }
 
 struct AgentServiceInner {
+    browser_mcp: std::sync::OnceLock<paseo_mcp::BrowserMcp>,
     daemon_config: Option<super::daemon_config::DaemonConfigStore>,
     usage: Option<super::usage::UsageService>,
     attention: std::sync::OnceLock<attention::Delivery>,
@@ -517,6 +519,7 @@ struct AgentStreamObserver {
 }
 
 struct AgentEventConnection {
+    implicit: ImplicitAgentDelivery,
     outbound: OutboundSender,
     permission_access: AgentPermissionEventAccess,
 }
@@ -648,6 +651,7 @@ impl AgentService {
                 next_session_generation: AtomicU64::new(1),
                 idle_cleanup: Default::default(),
                 agent_changes: watch::channel(0).0,
+                browser_mcp: Default::default(),
                 schedules: Default::default(),
                 claimed_queues: std::sync::Mutex::default(),
                 queue_sync: Default::default(),
@@ -753,6 +757,14 @@ impl AgentService {
         paseo_agent::discover_claude_commands(&launcher, &launch.args, &launch.env, &cwd)
             .await
             .map_err(|e| e.to_string())
+    }
+
+    pub(crate) async fn register_agent_event_connection(
+        &self,
+        ctx: &SessionContext,
+        send_hello: impl Future<Output = bool>,
+    ) -> bool {
+        register_after_hello(self.inner.clone(), ctx, send_hello).await
     }
 
     pub(crate) async fn handle(&self, ctx: &SessionContext, message: AgentRequest) {
@@ -1180,6 +1192,7 @@ impl AgentService {
             delivery,
             None,
             current_queue_stop_generation(self.inner.clone(), id).await,
+            None,
         )
         .await
     }
@@ -1309,11 +1322,8 @@ impl AgentService {
         &self,
         task: impl std::future::Future<Output = Result<T, String>> + Send + 'static,
     ) -> Result<T, String> {
-        // The agent (and a worktree with its workspace) is created, or rolled back, by a daemon
-        // task, as upstream's creation service finishes a creation regardless of the socket: a
-        // requester that disconnects aborts only its wait for the outcome, never the creation
-        // half-way, which would strand a worktree workspace without its agent or a started
-        // prompt without its agent record.
+        // The daemon finishes or rolls back creation even if the requester
+        // disconnects, so a worktree cannot be stranded without its agent.
         // The task is the daemon's, not the connection's: teardown waits for it (see
         // [`Self::finish_creations`]), so it never persists an agent or starts its prompt once
         // another daemon may own the home.
@@ -1603,9 +1613,15 @@ impl AgentService {
             ),
         };
         initial_prompt.client_message_id = request.fields.client_message_id.clone();
-        let mut session = ClaudeAgentSession::start(spec)
-            .await
-            .map_err(|error| format!("Failed to start Claude session: {error}"))?;
+        let mut session = paseo_mcp::start(
+            &inner,
+            spec,
+            &agent_id,
+            &resolved.cwd,
+            Some(&resolved.workspace_id),
+        )
+        .await
+        .map_err(|error| format!("Failed to start Claude session: {error}"))?;
         config::apply_post_launch_settings(&mut session, &settings).await?;
 
         let capabilities = claude_live_capabilities();
@@ -2405,9 +2421,8 @@ impl AgentService {
             .subscribers
             .insert(subscription_id.clone(), subscriber);
 
-        // Watch for disconnect before the first await below: connection shutdown aborts this
-        // request, and a subscriber inserted without its watcher would stay in the fan-out
-        // table after the socket closed.
+        // Watch before awaiting displaced releases so disconnect removes this
+        // subscriber even while registration is still finishing.
         let inner = self.inner.clone();
         let disconnect_subscription_id = subscription_id.clone();
         let disconnect_watch = ctx.disconnect_watch();
@@ -2579,6 +2594,7 @@ async fn send_direct_message(
         DirectDelivery::Client(behavior),
         request.session_mode.clone(),
         queue_stop_generation,
+        Some(ctx),
     )
     .await?;
     Ok(None)
@@ -2966,6 +2982,9 @@ async fn send_agent_message_response(
     agent_id: &str,
     result: Result<Option<QueuedSendReceipt>, SendAgentError>,
 ) {
+    if *ctx.disconnect_watch().borrow() {
+        return;
+    }
     let (queued, error, error_code) = match result {
         Ok(queued) => (queued, None, None),
         Err(SendAgentError::Rejected(error)) => (None, Some(error), None),
@@ -3045,8 +3064,7 @@ fn agent_permission_event_access(ctx: &SessionContext) -> AgentPermissionEventAc
 struct ImplicitAgentDelivery {
     /// `agent_stream` / `agent_status` without a timeline subscription.
     streams: bool,
-    applies_rewinds: bool,
-    plugin_items: bool,
+    capabilities: crate::router::DeliveryCapabilities,
     /// `agent_permission_request` / `agent_permission_resolved` without an event subscription.
     events: bool,
 }
@@ -3054,8 +3072,7 @@ struct ImplicitAgentDelivery {
 fn implicit_agent_delivery(ctx: &SessionContext) -> ImplicitAgentDelivery {
     ImplicitAgentDelivery {
         streams: ctx.receives_implicit_agent_streams(),
-        applies_rewinds: ctx.applies_timeline_rewinds(),
-        plugin_items: ctx.supports_timeline_item("plugin"),
+        capabilities: ctx.delivery_capabilities(),
         events: ctx.receives_implicit_agent_events(),
     }
 }
@@ -3106,26 +3123,40 @@ async fn register_agent_observer(
     });
 }
 
-/// Registers the source for implicit permission broadcasts of every agent (legacy sources
-/// without `explicit_event_subscriptions` only).
+/// Legacy sources opt out of permission events and timeline streams independently.
 async fn register_agent_event_connection(inner: Arc<AgentServiceInner>, ctx: &SessionContext) {
-    if !ctx.receives_implicit_agent_events() {
-        return;
+    register_after_hello(inner, ctx, std::future::ready(true)).await;
+}
+
+async fn register_after_hello(
+    inner: Arc<AgentServiceInner>,
+    ctx: &SessionContext,
+    send_hello: impl Future<Output = bool>,
+) -> bool {
+    let implicit = implicit_agent_delivery(ctx);
+    if !implicit.events && !implicit.streams {
+        return send_hello.await;
     }
     let connection_id = ctx.connection_id();
     let connection = AgentEventConnection {
+        implicit,
         outbound: ctx.outbound(),
         permission_access: agent_permission_event_access(ctx),
     };
     let should_watch = {
         let mut state = inner.state.lock().await;
+        // Queue server_info first in the socket FIFO. Fan-out needs this lock,
+        // so even an immediate write cannot expose a gap before registration.
+        if !send_hello.await {
+            return false;
+        }
         state
             .agent_event_connections
             .insert(connection_id, connection)
             .is_none()
     };
     if !should_watch {
-        return;
+        return true;
     }
     let disconnect_watch = ctx.disconnect_watch();
     tokio::spawn(async move {
@@ -3140,6 +3171,7 @@ async fn register_agent_event_connection(inner: Arc<AgentServiceInner>, ctx: &Se
             .agent_event_connections
             .remove(&connection_id);
     });
+    true
 }
 
 /// Registers a source that owns timeline or event subscriptions, so agent events reach them
@@ -3180,6 +3212,7 @@ async fn send_direct_prompt(
     delivery: DirectDelivery,
     session_mode: Option<String>,
     queue_stop_generation: u64,
+    requester: Option<&SessionContext>,
 ) -> Result<(), String> {
     let (respond, response) = oneshot::channel();
     if commands
@@ -3196,9 +3229,15 @@ async fn send_direct_prompt(
     {
         return Err("Agent session is no longer running".to_owned());
     }
-    response
-        .await
-        .unwrap_or_else(|_| Err(agent_session_stopped_message()))
+    // The actor now owns the prompt. Only the client's start wait is cancellable.
+    let result = match requester {
+        Some(ctx) => ctx
+            .until_disconnect(response)
+            .await
+            .ok_or("Requester disconnected")?,
+        None => response.await,
+    };
+    result.unwrap_or_else(|_| Err(agent_session_stopped_message()))
 }
 
 fn agent_session_stopped_message() -> String {
@@ -3277,9 +3316,8 @@ async fn send_direct_with_receipt(
         }
         DirectMessageClaimAdmission::Claimed => {}
     }
-    // Everything after the claim runs on a daemon task that always finishes it: the request
-    // task can be aborted (its connection closed) at any await, and a claim left behind would
-    // make every retry of the message wait forever.
+    // The daemon task must finish the claim even if the sender abandons its
+    // wait on disconnect. A stranded claim would block every retry.
     let dispatch_inner = inner;
     let dispatch_agent_id = agent_id.to_owned();
     let request = request.clone();
@@ -3319,8 +3357,9 @@ async fn send_direct_with_receipt(
         .await;
         dispatch_result.and(receipt_result.map_err(SendAgentError::Rejected))
     });
-    dispatch
+    ctx.until_disconnect(dispatch)
         .await
+        .ok_or_else(|| "Requester disconnected".to_owned())?
         .map_err(|error| format!("agent message dispatch task failed: {error}"))?
         .map(|()| DirectSendAdmission::Delivered)
 }
@@ -4223,13 +4262,15 @@ async fn resume_agent_session(
             .await
             .map_err(|(reason, error)| AgentResumeError::new(reason, error).resuming(resuming))?;
     let root = claude_root(&spec.env);
-    let mut session = ClaudeAgentSession::start(spec).await.map_err(|error| {
-        AgentResumeError::new(
-            AgentResumeFailureReason::from_start_error(&error),
-            format!("Failed to start Claude session: {error}"),
-        )
-        .resuming(resuming)
-    })?;
+    let mut session = paseo_mcp::start_for_record(&inner, spec, &record)
+        .await
+        .map_err(|error| {
+            AgentResumeError::new(
+                AgentResumeFailureReason::from_start_error(&error),
+                format!("Failed to start Claude session: {error}"),
+            )
+            .resuming(resuming)
+        })?;
     config::apply_post_launch_settings(&mut session, &settings)
         .await
         .map_err(|error| {
@@ -6787,7 +6828,7 @@ async fn broadcast_session_message(
 ) {
     let recipients = {
         let state = inner.state.lock().await;
-        implicit_agent_stream_recipients(&state, agent_id, &HashSet::new())
+        implicit_agent_stream_recipients(&state, agent_id, &HashSet::new(), false)
     };
     if recipients.is_empty() {
         return;
@@ -6802,7 +6843,7 @@ struct TimelineRecipient {
     outbound: OutboundSender,
     subscription_id: Option<String>,
     applies_rewinds: bool,
-    plugin_items: bool,
+    capabilities: crate::router::DeliveryCapabilities,
 }
 
 /// Upstream `forwardAgentStream`: one frame per matching subscription, plus an
@@ -6829,14 +6870,23 @@ async fn timeline_recipients(
                 outbound,
                 subscription_id: ctx.owned_frame_tag(&response_id),
                 applies_rewinds: ctx.applies_timeline_rewinds(),
-                plugin_items: ctx.supports_timeline_item("plugin"),
+                capabilities: ctx.delivery_capabilities(),
             });
         }
     }
     recipients.extend(implicit_agent_stream_recipients(
-        &state, agent_id, &delivered,
+        &state, agent_id, &delivered, true,
     ));
     recipients
+}
+
+fn supports_live_item(caps: crate::router::DeliveryCapabilities, item: &AgentTimelineItem) -> bool {
+    caps.supports_timeline_item(match item {
+        AgentTimelineItem::Notification { .. } => "notification",
+        AgentTimelineItem::Plugin { .. } => "plugin",
+        AgentTimelineItem::ProviderSwitch { .. } => "provider_switch",
+        _ => return true,
+    })
 }
 
 async fn deliver_agent_stream(
@@ -6849,12 +6899,10 @@ async fn deliver_agent_stream(
         return;
     }
     let attention = matches!(payload.event, AgentStreamEvent::AttentionRequired { .. });
-    let plugin_item = matches!(
-        &payload.event,
-        AgentStreamEvent::Timeline { item, .. } if matches!(item.as_ref(), AgentTimelineItem::Plugin { .. })
-    );
     for recipient in timeline_recipients(&inner, agent_id, attention).await {
-        if plugin_item && !recipient.plugin_items {
+        if let AgentStreamEvent::Timeline { item, .. } = &payload.event
+            && !supports_live_item(recipient.capabilities, item)
+        {
             continue;
         }
         let mut payload = payload.clone();
@@ -6970,7 +7018,9 @@ fn agent_permission_event_recipients(
 ) -> Vec<OutboundSender> {
     let mut by_connection: HashMap<u64, OutboundSender> = HashMap::new();
     for (connection_id, connection) in &state.agent_event_connections {
-        if agent_permission_event_allowed(connection.permission_access, message) {
+        if connection.implicit.events
+            && agent_permission_event_allowed(connection.permission_access, message)
+        {
             by_connection.insert(*connection_id, connection.outbound.clone());
         }
     }
@@ -7006,6 +7056,7 @@ fn implicit_agent_stream_recipients(
     state: &AgentServiceState,
     agent_id: &str,
     delivered: &HashSet<u64>,
+    include_idle_sources: bool,
 ) -> Vec<TimelineRecipient> {
     let internal = state.live.get(agent_id).is_some_and(|live| live.internal);
     let mut by_connection: HashMap<u64, TimelineRecipient> = HashMap::new();
@@ -7019,18 +7070,28 @@ fn implicit_agent_stream_recipients(
                 TimelineRecipient {
                     outbound: observer.outbound.clone(),
                     subscription_id: None,
-                    applies_rewinds: observer.implicit.applies_rewinds,
-                    plugin_items: observer.implicit.plugin_items,
+                    applies_rewinds: observer.implicit.capabilities.timeline_rewind_operations,
+                    capabilities: observer.implicit.capabilities,
                 },
             );
         }
     }
     if !internal {
-        // Upstream legacy clients receive agent streams without an explicit
-        // selective timeline subscription. Directory subscribers are the only
-        // subscription-capable connections modeled by this MVP slice, so they
-        // stand in for that legacy fan-out; exact-id observers above remain
-        // the selective path and are also the only recipients for internal agents.
+        // Only agent_stream reaches idle sources. Keep agent_status observer-scoped.
+        if include_idle_sources {
+            for (id, source) in &state.agent_event_connections {
+                if source.implicit.streams && source.permission_access.request {
+                    by_connection
+                        .entry(*id)
+                        .or_insert_with(|| TimelineRecipient {
+                            outbound: source.outbound.clone(),
+                            subscription_id: None,
+                            applies_rewinds: source.implicit.capabilities.timeline_rewind_operations,
+                            capabilities: source.implicit.capabilities,
+                        });
+                }
+            }
+        }
         for subscriber in state.subscribers.values() {
             if subscriber.implicit.streams && subscriber.permission_access.request {
                 by_connection
@@ -7038,8 +7099,8 @@ fn implicit_agent_stream_recipients(
                     .or_insert_with(|| TimelineRecipient {
                         outbound: subscriber.outbound.clone(),
                         subscription_id: None,
-                        applies_rewinds: subscriber.implicit.applies_rewinds,
-                        plugin_items: subscriber.implicit.plugin_items,
+                        applies_rewinds: subscriber.implicit.capabilities.timeline_rewind_operations,
+                        capabilities: subscriber.implicit.capabilities,
                     });
             }
         }
@@ -8040,6 +8101,7 @@ mod tests {
             next_session_generation: AtomicU64::new(1),
             idle_cleanup: Default::default(),
             agent_changes: watch::channel(0).0,
+            browser_mcp: Default::default(),
             schedules: Default::default(),
             claimed_queues: std::sync::Mutex::default(),
             queue_sync: Default::default(),
@@ -9104,7 +9166,7 @@ mod tests {
     /// admitted into its queue but not dispatched yet (as a retried send leaves it while the
     /// agent loads after a daemon restart). Each time a wait finds the agent unsettled, the
     /// returned receiver gets a signal.
-    async fn agent_with_an_undispatched_queued_message(
+    pub(super) async fn agent_with_an_undispatched_queued_message(
         inner: &Arc<AgentServiceInner>,
         message_id: &str,
     ) -> (FakeSession, mpsc::UnboundedReceiver<()>) {
@@ -9825,6 +9887,24 @@ mod tests {
                 let _ = proceeding.await;
             })
         })
+    }
+
+    #[test]
+    fn clients_hello_notification_delivery_requires_opt_in() {
+        let item = serde_json::from_value(json!({
+            "type": "notification", "level": "error", "message": "stop hook failed"
+        }))
+        .unwrap();
+        for enabled in [false, true] {
+            let client = test_connection(1);
+            client.ctx.set_delivery_capabilities(crate::router::DeliveryCapabilities {
+                timeline_notifications: enabled,
+                ..Default::default()
+            });
+            let implicit = implicit_agent_delivery(&client.ctx);
+            assert!(implicit.streams);
+            assert_eq!(supports_live_item(implicit.capabilities, &item), enabled);
+        }
     }
 
     struct TestConnection {

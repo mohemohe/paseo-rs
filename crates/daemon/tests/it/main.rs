@@ -9,6 +9,8 @@ mod isolated;
 mod offline_daemon;
 #[path = "../support/plugin_activity.rs"]
 mod plugin_activity;
+#[path = "../support/ports.rs"]
+mod ports;
 #[path = "../../../../tests/support/paths.rs"]
 mod test_paths;
 #[path = "../support/workspace_rpc.rs"]
@@ -19,6 +21,7 @@ mod agent_config;
 mod agent_creation_lifecycle;
 mod agent_directory_sync;
 mod agent_fork_metrics;
+mod agent_hello;
 mod agent_import;
 mod agent_lifecycle;
 mod agent_ops;
@@ -30,6 +33,8 @@ mod agent_timeline_append;
 mod agent_turns;
 mod branch_queries;
 mod browser_host;
+mod browser_tools;
+mod browser_tools_agent;
 mod checkout_actions;
 mod checkout_diff_subscription;
 mod checkout_watch;
@@ -68,6 +73,7 @@ mod project_manage;
 mod provider_installation;
 mod provider_snapshot;
 mod provider_work;
+mod request_survives_disconnect;
 mod restart;
 mod schedule_runs;
 mod schedules;

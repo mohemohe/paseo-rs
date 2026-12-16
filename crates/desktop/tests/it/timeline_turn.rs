@@ -187,7 +187,7 @@ async fn fake_claude_thinking_and_metrics_reach_the_desktop_through_our_daemon()
             runtime
                 .elements()
                 .iter()
-                .any(|element| element.label.as_deref() == Some("Thinking"))
+                .any(|element| element.label.as_deref() == Some("思考"))
         );
         assert!(runtime.find(&stats_key).is_some());
     }

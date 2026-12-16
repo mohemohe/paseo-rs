@@ -372,7 +372,8 @@ async fn catalog_runtime_panel_rpc_and_reload_round_trip() {
         .and_then(|plugin| plugin.error.clone())
         .expect("plugin error");
     assert!(
-        error.starts_with("Plugin composer pill failed:") && error.contains("no-such-pill"),
+        error.starts_with("プラグインの入力欄ボタンの処理に失敗しました:")
+            && error.contains("no-such-pill"),
         "unexpected pill error: {error}"
     );
 
@@ -444,7 +445,7 @@ async fn app_requirements_gate_client_evaluation() {
             .unwrap();
     };
     expect_blocked(
-        r#"Plugin "local-example" requires Paseo app >=99.0.0. Your app is 0.21.1. Use a compatible plugin version or update the app."#,
+        "プラグイン「local-example」には Paseo アプリ >=99.0.0 が必要です。現在のアプリのバージョンは 0.21.1 です。互換性のあるバージョンのプラグインを使うか、アプリを更新してください。",
     );
 
     // The daemon accepts <0.21.0. An explicit app range overrides it on desktop.
@@ -456,7 +457,7 @@ async fn app_requirements_gate_client_evaluation() {
     write_requirements(serde_json::json!({"paseo": "<0.21.0"}));
     reload();
     expect_blocked(
-        r#"Plugin "local-example" requires Paseo <0.21.0. Your app is 0.21.1. Use a compatible plugin version or update the app."#,
+        "プラグイン「local-example」には Paseo <0.21.0 が必要です。現在のアプリのバージョンは 0.21.1 です。互換性のあるバージョンのプラグインを使うか、アプリを更新してください。",
     );
     shutdown_bridge(&bridge);
     shutdown_daemon(daemon).await;
