@@ -128,7 +128,7 @@ fn poll_ui(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
 pub fn app(spec: AppSpec<State>) -> App<State> {
     let app = App::new(spec)
         .titlebar(titlebar())
-        .on_close_request(|state, _| match tab_menu::request_quit(state) {
+        .on_close_request(|state, _| match tab_menu::request_window_close(state) {
             rune::QuitResponse::Quit => rune::CloseResponse::Close,
             rune::QuitResponse::Defer => rune::CloseResponse::Defer,
         })
@@ -420,13 +420,18 @@ fn live_app() -> App<State> {
 
 fn project_window(
     app: App<State>,
+    guard: tab_menu::QuitGuard,
     project: String,
     workspace_id: Option<String>,
 ) -> rune::WindowSpec<State> {
     static NEXT_WINDOW: AtomicUsize = AtomicUsize::new(1);
     let key = format!("project-{}", NEXT_WINDOW.fetch_add(1, Ordering::Relaxed));
     let app = app
-        .init(move || State::for_project_window(project, workspace_id))
+        .init(move || {
+            let mut state = State::for_project_window(project, workspace_id);
+            state.quit_guard = guard;
+            state
+        })
         .on_close(live::disconnect_bridge);
     rune::WindowSpec::from_app(key, app)
 }

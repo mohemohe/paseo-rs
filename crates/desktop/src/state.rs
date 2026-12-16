@@ -1369,7 +1369,8 @@ pub struct State {
     explorer_on_workspace_page: bool,
     pub(crate) explorers: BTreeMap<String, crate::explorer::Model>,
     pub(crate) explorer_generation: u64,
-    pub(crate) quit_confirmation: Option<usize>,
+    pub(crate) quit_guard: crate::tab_menu::QuitGuard,
+    pub(crate) quit_confirmation: Option<crate::tab_menu::QuitConfirmation>,
     pub(crate) files: file_tab::Files,
     pub(crate) file_discard: Option<file_tab::Discard>,
     file_events: Option<Receiver<crate::bridge::FileBridgeEvent>>,
@@ -1757,6 +1758,7 @@ impl Default for State {
             explorer_on_workspace_page: true,
             explorers: Default::default(),
             explorer_generation: 0,
+            quit_guard: Default::default(),
             quit_confirmation: None,
             files: Default::default(),
             file_discard: None,
@@ -1918,6 +1920,7 @@ impl State {
         self.explorer_open = false;
         self.explorers.clear();
         self.files.clear();
+        self.quit_guard.publish(&self.files);
         self.explorer_panels.clear();
         self.connection = ConnectionStatus::Connecting {
             endpoint: "local daemon".to_owned(),
@@ -2233,6 +2236,7 @@ impl State {
         let workspace = self.page == Page::Workspace;
         if self.explorer_on_workspace_page != workspace {
             self.explorer_on_workspace_page = workspace;
+            self.sync_changes();
             if self.explorer_open {
                 self.notify_plugin_workspace();
             }
@@ -2703,6 +2707,7 @@ impl State {
             file.close(self.bridge_commands.as_ref());
             false
         });
+        self.quit_guard.publish(&self.files);
         self.explorer_panels.retain(|id, _| retained(id));
         self.compose.cancelling.retain(|id| {
             workspaces
@@ -5043,6 +5048,7 @@ pub(crate) fn finish_workspace_tab_close(state: &mut State, tab: &WorkspaceTab) 
         && let Some(file) = state.files.remove(&(state.selected_workspace.clone(), path.clone()))
     {
         file.close(state.bridge_commands.as_ref());
+        state.quit_guard.publish(&state.files);
     }
     if state.active_tab == ActiveTab::Other(tab.clone()) {
         state.active_tab = match tabs[..index].last() {

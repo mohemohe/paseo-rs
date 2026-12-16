@@ -143,6 +143,36 @@ fn changes_refresh_on_selection_button_and_workspace_update_is_independent_of_tr
 }
 
 #[test]
+fn explorer_f12_page_visibility_releases_and_restores_changes() {
+    for diff_only in [false, true] {
+        let (mut s, rx) = fixture();
+        if diff_only {
+            s.open_working_diff("example");
+        } else {
+            s.select_explorer_tab(ExplorerTab::Changes);
+            s.toggle_explorer();
+        }
+        let subscribe = || rx.try_iter().find_map(|cmd| match cmd {
+            BridgeCommand::ExplorerChanges { generation, .. } => Some(generation),
+            _ => None,
+        });
+        let mut generation = subscribe().unwrap();
+        for page in [Page::History, Page::Schedules, Page::Settings] {
+            s.page = page;
+            s.sync_explorer_page();
+            assert!(rx.try_iter().any(|cmd| matches!(cmd,
+                BridgeCommand::ExplorerChangesUnsubscribe { workspace } if workspace == s.selected_workspace
+            )));
+            s.page = Page::Workspace;
+            s.sync_explorer_page();
+            let next = subscribe().unwrap();
+            assert_ne!(next, generation);
+            generation = next;
+        }
+    }
+}
+
+#[test]
 fn changes_subscription_replaces_snapshots_and_releases_the_last_surface() {
     use crate::state::{WorkspaceTab, close_workspace_tab, open_setup_tab};
     let (mut s, rx) = fixture();

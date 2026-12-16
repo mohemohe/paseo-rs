@@ -95,6 +95,9 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
         .return_inserts_newline(true)
         .read_only(file.reloading || file.read_only())
         .on_edit(move |s: &mut State| &mut s.files.get_mut(&key).expect("open file").edit)
+        .on_change(|s: &mut State, _| {
+            s.quit_guard.publish(&s.files);
+        })
         .build(&kit)
         .key(pane_key(id, "file-editor"));
     body.child(

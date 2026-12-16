@@ -1032,8 +1032,15 @@ mod host_tests {
 
     #[test]
     fn sidebar_closing_project_window_disconnects_only_its_bridge() {
-        let window =
-            || crate::project_window(crate::app(crate::spec()), "proj-awayuki".into(), None);
+        let primary = State::default();
+        let window = || {
+            crate::project_window(
+                crate::app(crate::spec()),
+                primary.quit_guard.project(),
+                "proj-awayuki".into(),
+                None,
+            )
+        };
         let first = window();
         assert_ne!(first.key, window().key);
         let mut rt = first.app.headless_runtime((1280., 800.), Env::default());

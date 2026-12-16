@@ -6,6 +6,10 @@ use crate::state::{
 };
 use crate::view::pane_key;
 use crate::{bridge::BridgeCommand, sidebar_archive::toast, theme::Theme, view::action_button};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use rune::{Color, El, Key, PointerPress, TextEdit, Tx, row, text};
 use rune_kit::{Dialog, Kit, MenuItem, TextInput, context_menu};
 
@@ -287,14 +291,70 @@ fn save(s: &mut State, tx: &mut Tx) {
     }
 }
 
+// Each Rune window owns its buffers. Share only the dirty count
+// with project windows, including those opened from another project window.
+#[derive(Default)]
+pub(crate) struct QuitGuard {
+    total: Arc<AtomicUsize>,
+    local: usize,
+    role: crate::live::WindowRole,
+}
+
+impl QuitGuard {
+    pub(crate) fn project(&self) -> Self {
+        Self {
+            total: self.total.clone(),
+            local: 0,
+            role: crate::live::WindowRole::Project,
+        }
+    }
+
+    pub(crate) fn publish(&mut self, files: &crate::state::file_tab::Files) -> usize {
+        let count = files.values().filter(|file| file.dirty()).count();
+        if count > self.local {
+            self.total.fetch_add(count - self.local, Ordering::Relaxed);
+        } else if count < self.local {
+            self.total.fetch_sub(self.local - count, Ordering::Relaxed);
+        }
+        self.local = count;
+        count
+    }
+}
+
+impl Drop for QuitGuard {
+    fn drop(&mut self) {
+        self.total.fetch_sub(self.local, Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum QuitConfirmation {
+    App(usize),
+    Window(usize),
+}
+
+pub(crate) fn request_window_close(s: &mut State) -> rune::QuitResponse {
+    if s.quit_guard.role == crate::live::WindowRole::Primary {
+        return request_quit(s);
+    }
+    let count = s.quit_guard.publish(&s.files);
+    request_discard(s, QuitConfirmation::Window(count))
+}
+
 pub(crate) fn request_quit(s: &mut State) -> rune::QuitResponse {
-    let count = s.files.values().filter(|file| file.dirty()).count();
+    s.quit_guard.publish(&s.files);
+    let count = s.quit_guard.total.load(Ordering::Relaxed);
+    request_discard(s, QuitConfirmation::App(count))
+}
+
+fn request_discard(s: &mut State, request: QuitConfirmation) -> rune::QuitResponse {
+    let (QuitConfirmation::App(count) | QuitConfirmation::Window(count)) = request;
     if count == 0 {
         s.quit_confirmation = None;
         return rune::QuitResponse::Quit;
     }
     s.tab_actions.confirm = None;
-    s.quit_confirmation = Some(count);
+    s.quit_confirmation = Some(request);
     rune::QuitResponse::Defer
 }
 
@@ -307,13 +367,16 @@ fn cancel_confirmation(s: &mut State, quit: bool) {
 }
 
 fn confirm_quit(s: &mut State, tx: &mut Tx) {
-    if s.quit_confirmation.take().is_some() {
-        tx.quit();
+    match s.quit_confirmation.take() {
+        Some(QuitConfirmation::App(_)) => tx.quit(),
+        Some(QuitConfirmation::Window(_)) => tx.close_window(),
+        None => {}
     }
 }
 
 pub(crate) fn quit_dialog(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
-    if let Some(count) = s.quit_confirmation {
+    if let Some(QuitConfirmation::App(count) | QuitConfirmation::Window(count)) = s.quit_confirmation
+    {
         let warning = CloseWarning {
             title: "未保存の変更",
             message: format!(
@@ -536,6 +599,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn explorer_f12_quit_counts_all_windows_but_project_close_is_local() {
+        use crate::state::file_tab::open_dirty_file;
+        use rune::QuitResponse::Defer;
+
+        let mut primary = State::default();
+        let window = crate::project_window(
+            crate::app(crate::spec()),
+            primary.quit_guard.project(),
+            "proj-awayuki".into(),
+            None,
+        );
+        let mut rt = window.app.headless_runtime((1280., 800.), rune::Env::default());
+        let project = &mut rt.state;
+        open_dirty_file(project, "project.txt");
+        assert_eq!(request_window_close(&mut primary), Defer);
+        assert_eq!(primary.quit_confirmation, Some(QuitConfirmation::App(1)));
+        assert!(project.quit_confirmation.is_none());
+        cancel_confirmation(&mut primary, true);
+        assert!(project.file_tab("project.txt").unwrap().dirty());
+
+        open_dirty_file(&mut primary, "main.txt");
+        assert_eq!(request_quit(&mut primary), Defer);
+        assert_eq!(primary.quit_confirmation, Some(QuitConfirmation::App(2)));
+        cancel_confirmation(&mut primary, true);
+        assert_eq!(request_quit(project), Defer);
+        assert_eq!(project.quit_confirmation, Some(QuitConfirmation::App(2)));
+        cancel_confirmation(project, true);
+        assert_eq!(rt.request_close(), rune::CloseResponse::Defer);
+        assert_eq!(rt.state.quit_confirmation, Some(QuitConfirmation::Window(1)));
+        rt.click("tab-archive");
+        assert!(!rt.quitted());
+        assert!(rt.state.quit_confirmation.is_none());
+        drop(rt);
+        assert_eq!(request_quit(&mut primary), Defer);
+        assert_eq!(primary.quit_confirmation, Some(QuitConfirmation::App(1)));
+    }
+
+    #[test]
     fn explorer_d1_close_and_quit_hooks_share_the_discard_dialog() {
         let mut rt =
             crate::app(crate::spec()).headless_runtime((1280., 800.), rune::Env::default());
@@ -567,7 +668,7 @@ mod tests {
                 rune::QuitResponse::Defer
             })
             .headless_runtime((1280., 800.), rune::Env::default());
-        rt.state.quit_confirmation = Some(1);
+        rt.state.quit_confirmation = Some(QuitConfirmation::App(1));
         assert_eq!(
             rt.request_quit(rune::QuitReason::User),
             rune::QuitResponse::Quit
@@ -583,7 +684,7 @@ mod tests {
         let workspace = std::mem::replace(&mut s.selected_workspace, "other".into());
         for _ in 0..2 {
             assert!(matches!(request_quit(&mut s), rune::QuitResponse::Defer));
-            assert_eq!(s.quit_confirmation, Some(1));
+            assert_eq!(s.quit_confirmation, Some(QuitConfirmation::App(1)));
         }
         cancel_confirmation(&mut s, true);
         assert!(s.quit_confirmation.is_none());
