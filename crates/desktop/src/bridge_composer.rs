@@ -1207,6 +1207,19 @@ pub(super) async fn branch_query(
         BranchQuery::PullRequests { cwd, query, reply } => {
             let _ = reply.set(pull_requests(client, cwd, query).await);
         }
+        BranchQuery::DefaultBase { cwd, reply } => {
+            let message = paseo_client::checkout_status_request(&id, &cwd);
+            let result = match client.request(message, &id).await {
+                Ok(SessionOutboundMessage::CheckoutStatusResponse { payload })
+                    if payload.cwd == cwd =>
+                {
+                    Ok(crate::composer::default_base_ref(&payload))
+                }
+                Ok(_) => Err(tr(lang.get(), "ホストから予期しない応答がありました").into()),
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = reply.set(result);
+        }
         BranchQuery::Suggestions { cwd, query, reply } => {
             let message =
                 paseo_client::branch_suggestions_request(&id, &cwd, Some(query.trim()), None, None);

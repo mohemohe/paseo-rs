@@ -236,6 +236,10 @@ pub type BranchReply<T> = Arc<std::sync::OnceLock<Result<T, String>>>;
 
 #[derive(Clone, PartialEq)]
 pub enum BranchQuery {
+    DefaultBase {
+        cwd: String,
+        reply: BranchReply<Option<String>>,
+    },
     PullRequests {
         cwd: String,
         query: String,
@@ -257,6 +261,9 @@ impl BranchQuery {
     pub(crate) fn reject(self, message: &str) {
         match self {
             Self::PullRequests { reply, .. } => {
+                let _ = reply.set(Err(message.into()));
+            }
+            Self::DefaultBase { reply, .. } => {
                 let _ = reply.set(Err(message.into()));
             }
             Self::Suggestions { reply, .. } => {

@@ -311,6 +311,87 @@ fn fork_workspace_retry_tracks_the_source_settings_and_history() {
 }
 
 #[test]
+fn workspace_base_label_check_and_source_share_the_checkout_default() {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/protocol/checkout_status_response_git.json"
+    ))
+    .unwrap();
+    let main = "refs/remotes/origin/main";
+    let tracked = "refs/remotes/team/topic/ui";
+    let local = "refs/heads/topic/ui";
+    let explicit = "refs/heads/main";
+    for (selected, base, branch, upstream, expected, label) in [
+        (
+            Some(explicit),
+            Some(main),
+            Some("topic/ui"),
+            Some(tracked),
+            Some(explicit),
+            Some("main"),
+        ),
+        (
+            None,
+            Some(main),
+            Some("topic/ui"),
+            Some(tracked),
+            Some(main),
+            Some("main"),
+        ),
+        (
+            None,
+            None,
+            Some("topic/ui"),
+            Some(tracked),
+            Some(tracked),
+            Some("topic/ui"),
+        ),
+        (
+            None,
+            None,
+            Some("topic/ui"),
+            None,
+            Some(local),
+            Some("topic/ui"),
+        ),
+        (None, None, None, Some(tracked), None, None),
+    ] {
+        let (mut state, received) = live_state();
+        open_workspace_form(&mut state);
+        let key = state.selected_composer_key().unwrap();
+        choose_workspace_isolation(&mut state, &key, WorkspaceIsolation::Worktree);
+        let (cwd, reply) = received
+            .try_iter()
+            .find_map(|cmd| match cmd {
+                BridgeCommand::Branch(BranchQuery::DefaultBase { cwd, reply }) => {
+                    Some((cwd, reply))
+                }
+                _ => None,
+            })
+            .unwrap();
+        let form = workspace_form_mut(&mut state, &key).unwrap();
+        assert_eq!(cwd, form.project.checkout);
+        form.worktree.selected_ref = selected.map(str::to_owned);
+        let mut payload = fixture["message"]["payload"].clone();
+        payload["defaultBaseRef"] = base.into();
+        payload["currentBranch"] = branch.into();
+        payload["upstreamRef"] = upstream.into();
+        reply
+            .set(Ok(default_base_ref(
+                &serde_json::from_value(payload).unwrap(),
+            )))
+            .unwrap();
+        assert!(drain_picked_files(&mut state));
+        let form = workspace_form_mut(&mut state, &key).unwrap();
+        assert_eq!(form.resolved_ref().as_deref().map(branch_label), label);
+        for candidate in [explicit, main, tracked, local] {
+            assert_eq!(form.ref_checked(candidate), expected == Some(candidate));
+        }
+        let source = serde_json::to_value(form.clone().into_source()).unwrap();
+        assert_eq!(source["refName"].as_str(), expected);
+    }
+}
+
+#[test]
 fn workspace_picker_pr_source_and_attachment_follow_selection() {
     let (mut state, _) = live_state();
     open_workspace_form(&mut state);
