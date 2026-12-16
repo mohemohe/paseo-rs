@@ -2864,16 +2864,17 @@ fn sidebar_archived_preview_is_independent_from_history_search() {
     crate::state::apply_server_info(&mut state, archive_server());
     let next_list = || {
         commands.try_iter().find_map(|command| match command {
-            BridgeCommand::ListArchivedWorkspaces { query, reply } => Some((query, reply)),
+            BridgeCommand::ListArchivedWorkspaces { query, include_background, reply } => Some((query, include_background, reply)),
             _ => None,
         })
     };
-    let (query, preview) = next_list().expect("missing preview");
+    let (query, background, preview) = next_list().expect("missing preview");
     assert_eq!(query, None);
+    assert_eq!(background, Some(false));
     state.page = Page::History;
     state.history_controls.query.text = "older".into();
     sidebar_actions::request_archives(&mut state);
-    let (Some(query), history) = next_list().expect("missing history search") else {
+    let (Some(query), None, history) = next_list().expect("missing history search") else {
         panic!("missing history query");
     };
     assert_eq!(query, "older");
@@ -2901,7 +2902,25 @@ fn sidebar_archived_preview_is_independent_from_history_search() {
         ]
     );
     crate::state::apply_server_info(&mut state, archive_server());
-    assert!(matches!(next_list(), Some((None, _))));
+    assert!(matches!(next_list(), Some((None, Some(false), _))));
+}
+
+#[test]
+fn sidebar_archived_refreshes_on_background_changes() {
+    let (mut state, commands) = live_state();
+    state.server_info = Some(archive_server());
+    for show in [true, false] {
+        state.set_sidebar_background(show);
+        sidebar_actions::poll_history(&mut state, &mut rune::Tx::default());
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(BridgeCommand::ListArchivedWorkspaces {
+                query: None,
+                include_background: Some(value),
+                ..
+            }) if value == show
+        ));
+    }
 }
 
 #[test]
@@ -2918,7 +2937,7 @@ fn sidebar_archived_restores_once_and_refreshes_after_each_change() {
             error: None,
         },
     );
-    let Ok(BridgeCommand::ListArchivedWorkspaces { query: None, reply }) = commands.try_recv()
+    let Ok(BridgeCommand::ListArchivedWorkspaces { query: None, reply, .. }) = commands.try_recv()
     else {
         panic!("missing refresh after archive");
     };

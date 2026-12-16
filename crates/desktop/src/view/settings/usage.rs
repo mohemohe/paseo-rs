@@ -69,36 +69,39 @@ fn display_as(lang: Lang, current: UsageDisplay, t: &Theme) -> El {
 pub(super) fn usage_page(state: &State, t: &Theme) -> El {
     let settings = &state.settings;
     let lang = settings.lang();
-    let label = tr(lang, "サイドバーに概要を表示");
-    let sidebar = switch(
-        "usage-show-in-sidebar",
-        label,
-        settings.usage_in_sidebar(),
-        false,
-        t,
-        |state| update_settings(state, |s| s.set_usage_in_sidebar(!s.usage_in_sidebar())),
-    );
-    let options = card(
-        "settings-usage-options",
-        vec![
-            setting_row(
-                tr(lang, "割合"),
-                None,
-                Some(display_as(lang, settings.usage.display_as, t)),
-                t,
-            ),
-            setting_row(
-                label,
-                Some(tr(lang, "ピン留めした期間をサイドバーの下部に表示します").into()),
-                Some(sidebar),
-                t,
-            ),
-        ],
-        t,
-    );
-    let mut sources = section("settings-usage-sources", tr(lang, "ソース"), t);
-    let page = page("settings-usage", tr(lang, "使用状況"), None, t).child(options.mb(24.0));
     let remote = state.managed_host.is_some();
+    let mut page = page("settings-usage", tr(lang, "使用状況"), None, t);
+    if !remote {
+        let label = tr(lang, "サイドバーに概要を表示");
+        let sidebar = switch(
+            "usage-show-in-sidebar",
+            label,
+            settings.usage_in_sidebar(),
+            false,
+            t,
+            |state| update_settings(state, |s| s.set_usage_in_sidebar(!s.usage_in_sidebar())),
+        );
+        let options = card(
+            "settings-usage-options",
+            vec![
+                setting_row(
+                    tr(lang, "割合"),
+                    None,
+                    Some(display_as(lang, settings.usage.display_as, t)),
+                    t,
+                ),
+                setting_row(
+                    label,
+                    Some(tr(lang, "ピン留めした期間をサイドバーの下部に表示します").into()),
+                    Some(sidebar),
+                    t,
+                ),
+            ],
+            t,
+        );
+        page.push_child(options.mb(24.0));
+    }
+    let mut sources = section("settings-usage-sources", tr(lang, "ソース"), t);
     let reports = if remote {
         match &state.remote_settings.data.usage {
             None => {
@@ -143,6 +146,12 @@ pub(super) fn usage_page(state: &State, t: &Theme) -> El {
                 .position(|id| id == &report.id)
                 .unwrap_or(usize::MAX)
         });
+        let pins = effective_pins(reports, &settings.usage);
+        for report in ordered {
+            sources
+                .push_child(report_card(report, settings.usage.display_as, &pins, lang, t).mt(12.));
+        }
+        return page.child(sources);
     }
     let rows = ordered
         .iter()
@@ -170,16 +179,6 @@ pub(super) fn usage_page(state: &State, t: &Theme) -> El {
         })
         .collect();
     sources.push_child(card("settings-usage-sources-card", rows, t));
-    if remote {
-        let pins = effective_pins(reports, &settings.usage);
-        for report in ordered
-            .into_iter()
-            .filter(|report| report.is_visible(&settings.usage))
-        {
-            sources
-                .push_child(report_card(report, settings.usage.display_as, &pins, lang, t).mt(12.));
-        }
-    }
     page.child(sources)
 }
 
@@ -280,7 +279,7 @@ mod tests {
         state.managed_host = state.connected_hosts[0].server_id.0.clone();
         let manager = state.usage_reports.clone();
         let mut report = manager[0].clone();
-        report.id = "remote".into();
+        state.settings.usage.card_visibility.insert(report.id.clone(), false);
         report.windows[0].remaining_pct = Some(37.);
         state.settings.usage.display_as = UsageDisplay::Remaining;
         let mut rt = Runtime::new(state, crate::view, (1280., 800.), Env::new(true, 1.));
@@ -288,8 +287,10 @@ mod tests {
         assert!(rt.find("usage-sources-loading").is_some());
         rt.update(|s, _| s.remote_settings.data.usage = Some(Ok(vec![report])));
         rt.frame(0.);
-        assert!(rt.find("usage-report-remote").is_some());
+        assert!(rt.find("usage-report-claude:mock").is_some());
         assert!(rt.find("usage-source-toggle-claude:mock").is_none());
+        assert!(rt.find("usage-show-in-sidebar").is_none());
+        assert!(rt.find("usage-display-used").is_none());
         assert!(
             rt.elements()
                 .iter()

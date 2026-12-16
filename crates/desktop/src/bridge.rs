@@ -512,6 +512,7 @@ pub enum BridgeCommand {
     Branch(BranchQuery),
     ListArchivedWorkspaces {
         query: Option<String>,
+        include_background: Option<bool>,
         reply: ProjectReply<Result<Vec<paseo_protocol::ArchivedWorkspacePayload>, String>>,
     },
     RecoverWorkspace {
@@ -3416,6 +3417,7 @@ pub(crate) enum ControlCommand {
     Branch(BranchQuery, BridgeWaker),
     ListArchivedWorkspaces(
         Option<String>,
+        Option<bool>,
         ProjectReply<Result<Vec<paseo_protocol::ArchivedWorkspacePayload>, String>>,
         BridgeWaker,
     ),
@@ -6187,9 +6189,9 @@ async fn run_connected(
                                 break 'connected LoopExit::Disconnected(connection_lost_reason(error));
                             }
                         }
-                        Ok(BridgeCommand::ListArchivedWorkspaces { query, reply }) => {
-                            if let Err(error) = control_commands.try_send(ControlCommand::ListArchivedWorkspaces(query, reply, waker.clone()))
-                                && let ControlCommand::ListArchivedWorkspaces(_, reply, _) = error.into_inner() {
+                        Ok(BridgeCommand::ListArchivedWorkspaces { query, include_background, reply }) => {
+                            if let Err(error) = control_commands.try_send(ControlCommand::ListArchivedWorkspaces(query, include_background, reply, waker.clone()))
+                                && let ControlCommand::ListArchivedWorkspaces(_, _, reply, _) = error.into_inner() {
                                 reply.send(Err("The daemon command queue is full".into()));
                                 waker();
                             }
@@ -7344,8 +7346,8 @@ async fn control_loop(
                     result,
                 }))]
             }
-            ControlCommand::ListArchivedWorkspaces(query, reply, wake) => {
-                reply.send(recovery::list(&mut client, query).await);
+            ControlCommand::ListArchivedWorkspaces(query, include_background, reply, wake) => {
+                reply.send(recovery::list(&mut client, query, include_background).await);
                 wake();
                 Vec::new()
             }

@@ -585,6 +585,29 @@ fn shift_tab_passes_through_without_an_alternate_mode() {
 }
 
 #[test]
+fn printable_overrides_yield_to_text_fields() {
+    use crate::shortcuts::COMMAND_CENTER;
+    let mut rt = runtime(State::default());
+    rt.state.prefs.set_shortcut(COMMAND_CENTER, Some("J".into()));
+    press(&mut rt, KeyEvent::from(Key::Text("j".into())));
+    assert!(rt.state.command_center.is_some());
+
+    let mut rt = runtime(State::default());
+    rt.click(crate::view::COMPOSER_INPUT_KEY);
+    for (spec, text, shift) in [("J", "j", false), ("Shift+J", "J", true)] {
+        rt.state.prefs.set_shortcut(COMMAND_CENTER, Some(spec.into()));
+        let mut event = KeyEvent::from(Key::Text(text.into()));
+        event.mods.shift = shift;
+        press(&mut rt, event);
+        assert!(rt.state.command_center.is_none());
+    }
+    assert_eq!(rt.state.composer.text, "jJ");
+    rt.state.prefs.set_shortcut(COMMAND_CENTER, Some("Mod+J".into()));
+    press(&mut rt, cmd('j'));
+    assert!(rt.state.command_center.is_some());
+}
+
+#[test]
 fn overrides_match_display_disable_and_restore() {
     use crate::shortcuts::{COMMAND_CENTER, binding};
     let mut rt = runtime(State::default());

@@ -61,6 +61,11 @@ fn save(state: &mut State) {
         let Some(entry) = list.iter_mut().find(|p| p["id"] == id.as_str()) else {
             return;
         };
+        if entry["provider"] != draft.provider.as_str() {
+            // Upstream sends explicit empty options and omits the legacy patch.
+            entry["options"] = json!({});
+            entry.as_object_mut().unwrap().remove("featureValues");
+        }
         entry
     } else {
         list.push(json!({"id":profile_id("agent_profile")}));
@@ -439,6 +444,17 @@ mod tests {
         edited["systemPrompt"] = json!("");
         edited["notes"] = json!("Review changes");
         assert_eq!(next(), json!({"agentProfiles":[edited,other]}));
+
+        rt.update(|s, _| s.remote_settings.daemon_config_saving = false);
+        rt.frame(0.);
+        rt.click("agent-profile-edit-a");
+        rt.update(|s, _| s.remote_settings.agent_profile.provider = "codex".into());
+        rt.frame(0.);
+        rt.click("agent-profile-save");
+        assert_eq!(next(), json!({"agentProfiles":[{
+            "id":"a","name":"Review","provider":"codex","icon":"star",
+            "color":"red","options":{},"future":[1],"systemPrompt":"Clear me"
+        },other]}));
 
         rt.update(|s, _| s.remote_settings.daemon_config_saving = false);
         rt.frame(0.);

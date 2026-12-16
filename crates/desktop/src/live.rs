@@ -402,7 +402,17 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     state.confirm_restart = false;
                 }
                 if connected {
-                    if state.page == crate::state::Page::Settings && state.managed_host.is_some() {
+                    use crate::state::SettingsSection;
+                    if state.page == crate::state::Page::Settings
+                        && (state.settings_section.uses_daemon_config()
+                            || matches!(
+                                state.settings_section,
+                                SettingsSection::Providers
+                                    | SettingsSection::Projects
+                                    | SettingsSection::Usage
+                                    | SettingsSection::Plugins
+                            ))
+                    {
                         state.refresh_settings_host();
                     }
                     if state.page == crate::state::Page::Schedules {
@@ -1126,6 +1136,34 @@ mod host_tests {
         assert_eq!(rt.state.selected_workspace, target);
         assert_eq!(rt.state.browsers.len(), 1);
         assert_eq!(rt.state.browsers.values().next().unwrap().url, url);
+    }
+
+    #[test]
+    fn connected_refreshes_open_manager_daemon_settings() {
+        let (events, incoming) = std::sync::mpsc::channel();
+        let (commands, requests) = std::sync::mpsc::channel();
+        let mut state = State::default();
+        state.live_mode = true;
+        state.page = crate::state::Page::Settings;
+        state.settings_section = crate::state::SettingsSection::Daemon;
+        state.connection = ConnectionStatus::Connecting { endpoint: "local".into() };
+        state.bridge_events = Some(incoming);
+        state.bridge_commands = Some(commands);
+        let mut rt = Runtime::new(state, crate::view, (1280., 800.), Env::new(true, 1.));
+        events.send(BridgeEvent::ServerInfo(ServerInfoView {
+            server_id: "manager".into(),
+            ..Default::default()
+        })).unwrap();
+        events.send(BridgeEvent::ConnectionChanged(ConnectionStatus::Connected {
+            endpoint: "local".into(),
+        })).unwrap();
+        rt.update(|state, tx| {
+            poll(state, 0.0, tx);
+        });
+        assert!(requests.try_iter().any(|command| matches!(
+            command, BridgeCommand::FetchRemoteSettings { server_id } if server_id == "manager"
+        )));
+        assert!(rt.state.remote_settings.daemon_config_error.is_none());
     }
 
     #[test]

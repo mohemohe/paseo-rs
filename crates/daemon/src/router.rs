@@ -987,7 +987,6 @@ fn required_permission_for_inbound(
             InboundPermissionRequirement::Any(WORKSPACE_WRITE_PERMISSION)
         }
         SessionInboundMessage::DaemonTailscaleSet(_)
-        | SessionInboundMessage::DaemonGetPairingOffer(_)
         | SessionInboundMessage::SetDaemonConfig(_)
         | SessionInboundMessage::DaemonConfigReload(_)
         | SessionInboundMessage::ShutdownServer(_)
@@ -1065,7 +1064,8 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::CheckoutPrStatus { .. } => {
             InboundPermissionRequirement::Any(WORKSPACE_READ_PERMISSION)
         }
-        SessionInboundMessage::DaemonClientsListRequest(_) => {
+        SessionInboundMessage::DaemonGetPairingOffer(_)
+        | SessionInboundMessage::DaemonClientsListRequest(_) => {
             InboundPermissionRequirement::Any(&[DaemonPermission::AccessManage])
         }
         SessionInboundMessage::DaemonAuthPasswordSetRequest(_) => {
@@ -2567,8 +2567,15 @@ fn request_handler(
             .await
             .expect("reload task panicked");
         }
-        // Pairing offers are not implemented by this daemon.
-        SessionInboundMessage::DaemonGetPairingOffer(_) => {}
+        SessionInboundMessage::DaemonGetPairingOffer(payload) => {
+            ctx.send_rpc_error(
+                payload.request_id,
+                Some("daemon.get_pairing_offer.request".into()),
+                "Pairing offers are not supported by paseo-rs MVP",
+                Some("mvp_unsupported".into()),
+            )
+            .await;
+        }
         SessionInboundMessage::DaemonGetStatus(payload) => {
             use paseo_protocol::{DaemonGetStatusResponsePayload, OptionalNullable};
             let info = services.server_info();

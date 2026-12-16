@@ -50,19 +50,12 @@ fn listeners(
 
 async fn pairing(
     client: &mut DaemonClient,
-    relay_absent: bool,
 ) -> Result<Option<DaemonGetPairingOfferResponsePayload>, String> {
-    // Upstream 0.20.3 reports relay even if null. The Rust daemon omits it
-    // and accepts the request without ever sending a response.
-    let response = if relay_absent {
-        match time::timeout(Duration::from_secs(2), client.daemon_pairing_offer()).await {
-            Err(_) | Ok(Err(ClientError::Timeout { .. })) => return Ok(None),
-            Ok(result) => result,
-        }
-    } else {
-        client.daemon_pairing_offer().await
-    };
-    response.map(Some).map_err(connected_host_error)
+    match client.daemon_pairing_offer().await {
+        Ok(offer) => Ok(Some(offer)),
+        Err(ClientError::Rpc { code: Some(code), .. }) if code == "mvp_unsupported" => Ok(None),
+        Err(error) => Err(connected_host_error(error)),
+    }
 }
 
 pub(super) async fn fetch(
@@ -76,7 +69,6 @@ pub(super) async fn fetch(
         Err(message) => return failed(events, waker, server_id, message),
     };
     let status = host_settings::status(&mut client).await;
-    let relay_absent = status.as_ref().is_ok_and(|status| status.relay.is_none());
     emit(
         events,
         waker,
@@ -96,7 +88,7 @@ pub(super) async fn fetch(
 
     event(
         &server_id,
-        DevicePart::Pairing(pairing(&mut client, relay_absent).await),
+        DevicePart::Pairing(pairing(&mut client).await),
     )
 }
 

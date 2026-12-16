@@ -403,6 +403,9 @@ pub(crate) fn history_changed(state: &mut State, tx: &mut Tx) {
 }
 
 pub(crate) fn poll_history(state: &mut State, tx: &mut Tx) -> bool {
+    if state.sidebar_archive_background != state.sidebar_layout.show_background {
+        request_sidebar_archives(state);
+    }
     state.poll_setup()
         | crate::view::add_project::poll(state, tx)
         | poll_recovery(state)
@@ -478,8 +481,13 @@ pub(crate) fn request_sidebar_archives(state: &mut State) {
     let (reply, rx) = crate::bridge::ProjectReply::channel();
     if send(
         state,
-        BridgeCommand::ListArchivedWorkspaces { query: None, reply },
+        BridgeCommand::ListArchivedWorkspaces {
+            query: None,
+            include_background: Some(state.sidebar_layout.show_background),
+            reply,
+        },
     ) {
+        state.sidebar_archive_background = state.sidebar_layout.show_background;
         state.sidebar_archive_request = Some(rx);
     }
 }
@@ -495,6 +503,7 @@ pub(crate) fn request_archives(state: &mut State) {
             state,
             BridgeCommand::ListArchivedWorkspaces {
                 query: (!query.is_empty()).then(|| query.to_owned()),
+                include_background: None,
                 reply,
             },
         )

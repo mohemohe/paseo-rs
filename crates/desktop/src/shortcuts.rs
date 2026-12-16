@@ -283,6 +283,13 @@ impl Binding {
     }
 
     fn matches(&self, state: &State, event: &KeyEvent, tx: &Tx) -> bool {
+        let mods = event.mods;
+        if !(mods.cmd || mods.ctrl || mods.alt || mods.logo)
+            && matches!(event.key, Key::Text(_) | Key::Command(_))
+            && tx.text_focused()
+        {
+            return false;
+        }
         self.effective(&state.prefs).is_some_and(|chord| {
             chord.has(rune::ChordMod::Shift) == event.mods.shift && chord.matches_tx(event, tx)
         })

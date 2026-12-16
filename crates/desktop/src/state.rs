@@ -1490,6 +1490,7 @@ pub struct State {
     pub(crate) find: crate::find::Find,
     pub(crate) history_controls: HistoryControls,
     pub(crate) sidebar_archived: Vec<paseo_protocol::ArchivedWorkspacePayload>,
+    pub(crate) sidebar_archive_background: bool,
     pub(crate) sidebar_archive_request: Option<HistoryReply<Vec<paseo_protocol::ArchivedWorkspacePayload>>>,
     /// The 検索 overlay, while open.
     pub command_center: Option<CommandCenter>,
@@ -1879,6 +1880,7 @@ impl Default for State {
             find: Default::default(),
             history_controls: Default::default(),
             sidebar_archived: Vec::new(),
+            sidebar_archive_background: false,
             sidebar_archive_request: None,
             command_center: None,
             import_session: None,
