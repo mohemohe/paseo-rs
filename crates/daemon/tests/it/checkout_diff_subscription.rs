@@ -14,9 +14,7 @@ fn assert_snapshot(payload: &Value, content: &str) {
     assert_eq!(files[1]["path"], "b.txt");
 }
 
-#[tokio::test]
-async fn legacy_diff_stream_sends_full_snapshots_until_unsubscribe() {
-    let home = tempfile::tempdir().unwrap();
+fn staged_repo() -> tempfile::TempDir {
     let repo = tempfile::tempdir().unwrap();
     let cwd = repo.path().canonicalize().unwrap();
     let file = cwd.join("a.txt");
@@ -36,6 +34,15 @@ async fn legacy_diff_stream_sends_full_snapshots_until_unsubscribe() {
         assert!(status.success(), "git {args:?}");
     }
 
+    repo
+}
+
+#[tokio::test]
+async fn legacy_diff_stream_sends_full_snapshots_until_unsubscribe() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = staged_repo();
+    let cwd = repo.path().canonicalize().unwrap();
+    let file = cwd.join("a.txt");
     let daemon = start(home.path()).await;
     let (mut client, _) =
         Client::connect_with_options(&daemon, Some(json!(["workspace.read"])), false).await;
@@ -73,6 +80,52 @@ async fn legacy_diff_stream_sends_full_snapshots_until_unsubscribe() {
         )
         .await;
     assert_snapshot(&current, "third");
+    assert!(
+        timeout(Duration::from_secs(2), client.event(UPDATE))
+            .await
+            .is_err()
+    );
+    drop(client);
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn ignored_writes_do_not_starve_tracked_edits() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = staged_repo();
+    let cwd = repo.path().canonicalize().unwrap();
+    fs::write(cwd.join(".git/info/exclude"), "/service.log\n").unwrap();
+    let daemon = start(home.path()).await;
+    let (mut client, _) =
+        Client::connect_with_options(&daemon, Some(json!(["workspace.read"])), false).await;
+    let compare = json!({"mode":"uncommitted"});
+    let initial = client
+        .request(
+            json!({"type":"subscribe_checkout_diff_request","cwd":cwd,"compare":compare}),
+            "subscribe_checkout_diff_response",
+        )
+        .await;
+    assert_snapshot(&initial, "first");
+    fs::write(cwd.join("a.txt"), "second\n").unwrap();
+    // Keep the checkout busy until delivery. Allow two seconds beyond the
+    // three-second debounce cap for native event delivery and Git.
+    let noise = async {
+        loop {
+            fs::write(cwd.join("service.log"), "busy").unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let update = tokio::select! {
+        result = timeout(Duration::from_secs(5), client.event(UPDATE)) => {
+            result.expect("tracked edit starved by ignored writes")
+        }
+        _ = noise => unreachable!(),
+    };
+    assert_eq!(update["subscriptionId"], initial["subscriptionId"]);
+    assert_snapshot(&update, "second");
+
+    // An ignored write alone must not produce an identical snapshot.
+    fs::write(cwd.join("service.log"), "done").unwrap();
     assert!(
         timeout(Duration::from_secs(2), client.event(UPDATE))
             .await

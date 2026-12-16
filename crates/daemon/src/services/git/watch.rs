@@ -13,9 +13,16 @@ use super::GitRuntimeService;
 
 const DEBOUNCE: Duration = Duration::from_secs(1);
 
+const MAX_DIFF_DEBOUNCE: Duration = Duration::from_secs(3);
+
+struct PendingChange {
+    first: Instant,
+    deadline: Instant,
+}
+
 pub(crate) struct CheckoutWatch {
     watcher: Option<RecommendedWatcher>,
-    deadline: Arc<Mutex<Option<Instant>>>,
+    pending: Arc<Mutex<Option<PendingChange>>>,
 }
 
 impl CheckoutWatch {
@@ -64,8 +71,8 @@ impl CheckoutWatch {
             }
         }
 
-        let deadline = Arc::new(Mutex::new(None));
-        let pending = Arc::clone(&deadline);
+        let pending = Arc::new(Mutex::new(None::<PendingChange>));
+        let callback_pending = Arc::clone(&pending);
         let objects = common_dir.join("objects");
         let mut watcher = RecommendedWatcher::new(
             move |result: notify::Result<notify::Event>| {
@@ -80,12 +87,16 @@ impl CheckoutWatch {
                     Err(err) => debug_failure(&git_dir, &err),
                     _ => {}
                 }
-                let first = pending
-                    .lock()
-                    .expect("watch deadline poisoned")
-                    .replace(Instant::now() + DEBOUNCE)
-                    .is_none();
-                if first {
+                let mut change = callback_pending.lock().expect("watch deadline poisoned");
+                let now = Instant::now();
+                if let Some(change) = change.as_mut() {
+                    change.deadline = now + DEBOUNCE;
+                } else {
+                    *change = Some(PendingChange {
+                        first: now,
+                        deadline: now + DEBOUNCE,
+                    });
+                    drop(change);
                     wake.notify_one();
                 }
             },
@@ -96,33 +107,44 @@ impl CheckoutWatch {
         watcher.update_paths(paths)?;
         Ok(Self {
             watcher: Some(watcher),
-            deadline,
+            pending,
         })
     }
 
     pub(super) async fn wait_for_change(&self, wake: &Notify) {
         loop {
-            match self.deadline() {
-                Some(deadline) => {
-                    tokio::time::sleep_until(deadline).await;
-                    if self.take_due(Instant::now()) {
-                        return;
-                    }
+            // Unlike workspace observation, live diffs have no periodic poll.
+            let deadline = {
+                let mut pending = self.pending.lock().expect("watch deadline poisoned");
+                let deadline = pending
+                    .as_ref()
+                    .map(|change| change.deadline.min(change.first + MAX_DIFF_DEBOUNCE));
+                if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+                    *pending = None;
+                    return;
                 }
+                deadline
+            };
+            match deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
                 None => wake.notified().await,
             }
         }
     }
 
     pub(crate) fn deadline(&self) -> Option<Instant> {
-        *self.deadline.lock().expect("watch deadline poisoned")
+        self.pending
+            .lock()
+            .expect("watch deadline poisoned")
+            .as_ref()
+            .map(|change| change.deadline)
     }
 
     pub(crate) fn take_due(&self, now: Instant) -> bool {
-        self.deadline
+        self.pending
             .lock()
             .expect("watch deadline poisoned")
-            .take_if(|deadline| *deadline <= now)
+            .take_if(|change| change.deadline <= now)
             .is_some()
     }
 }
