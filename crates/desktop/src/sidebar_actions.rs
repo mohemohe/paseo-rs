@@ -1604,24 +1604,20 @@ pub(crate) fn open_plugin_link(state: &mut State, tx: &mut Tx, url: &str) {
     }
 }
 
-/// A link in a reply: an `http(s)` link opens in the browser (only `https`, as upstream), any
-/// other target is a file path, opened in the preferred editor from the selected workspace.
-/// Mock mode records the intent.
+/// Open web links in the browser and local paths in the preferred editor.
 pub(crate) fn open_timeline_link(state: &mut State, target: &str) {
     if file_links::is_web_link(target) {
-        if !state.live_mode {
+        if state.live_mode {
+            if let Err(message) = editors::open_browser_url(state.settings.lang(), target) {
+                state.visible_error = Some(VisibleError {
+                    title: tr(state.settings.lang(), "リンクを開けませんでした").to_owned(),
+                    message,
+                });
+            }
+        } else if let Some(url) = crate::browser::validated_url(target) {
             state
                 .outgoing_actions
-                .push(MockOutgoingAction::ExternalUrlRequested {
-                    url: target.to_owned(),
-                });
-            return;
-        }
-        if let Err(message) = editors::open_url(state.settings.lang(), target) {
-            state.visible_error = Some(VisibleError {
-                title: tr(state.settings.lang(), "リンクを開けませんでした").to_owned(),
-                message,
-            });
+                .push(MockOutgoingAction::ExternalUrlRequested { url });
         }
         return;
     }

@@ -4450,19 +4450,30 @@ fn plugin_external_link_press_only_requests_web_urls() {
     }
 }
 
-/// Links in a reply: https links ask for the browser and file paths for the editor (mock mode
+/// Links in a reply: HTTP(S) links ask for the browser and file paths for the editor (mock mode
 /// records both); other schemes do nothing.
 #[test]
 fn reply_links_open_urls_and_files_in_mock_mode() {
     let mut state = State::default();
-    crate::sidebar_actions::open_timeline_link(&mut state, "https://example.com/docs");
-    crate::sidebar_actions::open_timeline_link(&mut state, "src/query/filter.rs:12");
-    crate::sidebar_actions::open_timeline_link(&mut state, "mailto:someone@example.com");
+    for target in [
+        "http://example.com/docs",
+        "HtTpS://example.com/docs",
+        "src/query/filter.rs:12",
+        "mailto:someone@example.com",
+        "javascript:alert(1)",
+        "ftp://example.com",
+        "http://",
+    ] {
+        crate::sidebar_actions::open_timeline_link(&mut state, target);
+    }
     assert_eq!(
         state.outgoing_actions,
         [
             MockOutgoingAction::ExternalUrlRequested {
-                url: "https://example.com/docs".to_owned(),
+                url: "http://example.com/docs".to_owned(),
+            },
+            MockOutgoingAction::ExternalUrlRequested {
+                url: "HtTpS://example.com/docs".to_owned(),
             },
             MockOutgoingAction::OpenFileRequested {
                 editor_id: Some("vscode".to_owned()),

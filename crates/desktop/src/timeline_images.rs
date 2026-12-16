@@ -264,6 +264,8 @@ impl Images {
 #[test]
 fn daemon_read_targets() {
     for (src, expected_cwd, expected_path) in [
+        ("file:///tmp/a.png?v=2#x", "/", "/tmp/a.png"),
+        ("file:///tmp/a%3Fb.png?v=2", "/", "/tmp/a?b.png"),
         ("file:///tmp/a%20b.png", "/", "/tmp/a b.png"),
         (
             "file:///Paseo%20%28Work%29/a.png",
