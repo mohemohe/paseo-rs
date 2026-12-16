@@ -3,6 +3,7 @@
 use crate::agent::*;
 use crate::agent_queue::*;
 use crate::branch_queries::*;
+use crate::browser::*;
 use crate::checkout::*;
 use crate::events::*;
 use crate::forge::CheckoutPrStatusPayload;
@@ -1080,6 +1081,12 @@ pub enum SessionInboundMessage {
         )]
         client_sent_at: Option<i64>,
     },
+    #[serde(rename = "browser.host.register.request")]
+    BrowserHostRegisterRequest(Box<BrowserHostRegisterRequestPayload>),
+    #[serde(rename = "browser.automation.execute.response")]
+    BrowserAutomationExecuteResponse {
+        payload: Box<BrowserAutomationExecuteResponsePayload>,
+    },
     #[serde(rename = "subscription.release.request")]
     SubscriptionRelease {
         request_id: String,
@@ -1626,6 +1633,12 @@ pub enum SessionOutboundMessage {
     RpcError { payload: Box<RpcErrorPayload> },
     #[serde(rename = "activity_log")]
     ActivityLog { payload: Box<ActivityLogPayload> },
+    #[serde(rename = "browser.host.register.response")]
+    BrowserHostRegisterResponse {
+        payload: Box<BrowserHostRegisterResponsePayload>,
+    },
+    #[serde(rename = "browser.automation.execute.request")]
+    BrowserAutomationExecuteRequest(Box<BrowserAutomationExecuteRequest>),
     #[serde(rename = "subscription.release.response")]
     SubscriptionReleaseResponse {
         payload: Box<SubscriptionReleaseResponsePayload>,
@@ -4440,6 +4453,8 @@ pub fn decode_ws_inbound(text: &str) -> WireDecodeResult<WSInboundMessage> {
                 match type_tag(message) {
                     Some(
                         "ping"
+                        | "browser.host.register.request"
+                        | "browser.automation.execute.response"
                         | "subscription.release.request"
                         | "create_agent_request"
                         | "agent.create.request"
@@ -4634,6 +4649,8 @@ pub fn decode_ws_outbound(text: &str) -> WireDecodeResult<WSOutboundMessage> {
                     | "status"
                     | "rpc_error"
                     | "activity_log"
+                    | "browser.host.register.response"
+                    | "browser.automation.execute.request"
                     | "subscription.release.response"
                     | "agent.create.response"
                     | "validate_branch_response"
@@ -5042,6 +5059,10 @@ pub fn read_ws_outbound_lenient(text: &str) -> OutboundRead {
 /// correlation id for callers matching permission responses.
 pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
     match message {
+        SessionInboundMessage::BrowserHostRegisterRequest(payload) => Some(&payload.request_id),
+        SessionInboundMessage::BrowserAutomationExecuteResponse { payload } => {
+            Some(&payload.request_id)
+        }
         SessionInboundMessage::Ping { request_id, .. }
         | SessionInboundMessage::SubscriptionRelease { request_id, .. }
         | SessionInboundMessage::FetchAgent { request_id, .. }

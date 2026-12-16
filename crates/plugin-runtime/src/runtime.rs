@@ -1578,20 +1578,16 @@ pub(crate) fn timeline_item(
     context: &mut Context,
 ) -> Result<paseo_protocol::AgentTimelineAppendItem, JsError> {
     let output = serialize_transport(value, "timeline item", context).map_err(|error| {
-        JsNativeError::typ().with_message(
-            serialization_error_as_plugin("timeline.append", error).to_string(),
-        )
+        JsNativeError::typ()
+            .with_message(serialization_error_as_plugin("timeline.append", error).to_string())
     })?;
     let PluginOutput::Json(Some(item)) = output else {
         return Err(JsNativeError::typ()
             .with_message("Expected a plugin timeline item")
             .into());
     };
-    serde_json::from_value(item).map_err(|error| {
-        JsNativeError::typ()
-            .with_message(error.to_string())
-            .into()
-    })
+    serde_json::from_value(item)
+        .map_err(|error| JsNativeError::typ().with_message(error.to_string()).into())
 }
 
 fn serialize_transport(

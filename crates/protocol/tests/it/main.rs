@@ -5,6 +5,7 @@ mod agent_list;
 mod agent_queue;
 mod agent_reload_wire;
 mod agent_skills;
+mod browser_host;
 mod composer;
 mod composer_rpc;
 mod daemon_settings_wire;

@@ -2644,6 +2644,16 @@ pub fn events_subscription_request(
     ))
 }
 
+/// Register a browser host and receive an id for `subscription.release.request`.
+pub fn browser_host_register_request(
+    request_id: &str,
+    host: paseo_protocol::BrowserHostCapability,
+) -> SessionInboundMessage {
+    SessionInboundMessage::BrowserHostRegisterRequest(Box::new(
+        host.into_request(request_id.to_owned()),
+    ))
+}
+
 /// `subscription.release.request` for a host-assigned subscription id.
 pub fn subscription_release_request(
     request_id: &str,

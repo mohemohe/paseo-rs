@@ -224,6 +224,10 @@ impl fmt::Debug for DaemonHandle {
 }
 
 impl DaemonHandle {
+    pub fn browser_tools(&self) -> &crate::BrowserToolsBroker {
+        &self.runtime.services.browser
+    }
+
     /// Per-daemon timing override for integration tests, before sending any peers.
     #[doc(hidden)]
     pub async fn set_peer_window_for_tests(&self, quiet: Duration, maximum: Duration) {
@@ -1563,6 +1567,7 @@ async fn finish_connection(
     })
     .await;
 
+    ctx.release_browser_hosts().await;
     drop(ctx);
     drop(outbound);
 
@@ -1678,6 +1683,23 @@ async fn handle_text_message(
             // connection its initial checkout snapshot.
             if !outbound.send_text(server_info).await {
                 return false;
+            }
+            if !ctx.owned_subscriptions()
+                && ctx.has_any_permission(&[DaemonPermission::WorkspaceWrite])
+                && let Some(value) = capabilities
+                    .as_ref()
+                    .and_then(|caps| caps.browser_host.as_ref())
+                && let Ok(host) =
+                    serde_json::from_value::<paseo_protocol::BrowserHostCapability>(value.clone())
+            {
+                services
+                    .browser
+                    .register(
+                        ctx,
+                        host.into_request(uuid::Uuid::new_v4().to_string()),
+                        false,
+                    )
+                    .await;
             }
             services.workspace.register_script_source(ctx);
             services.workspace.register_setup_source(
@@ -1838,10 +1860,17 @@ fn extract_session_request_info(text: &str) -> (Option<String>, Option<String>, 
     if root.get("type").and_then(|value| value.as_str()) == Some("session")
         && let Some(message) = root.get("message").and_then(|value| value.as_object())
     {
-        let request_id = message
-            .get("requestId")
-            .and_then(|value| value.as_str())
-            .map(|value| value.to_owned());
+        let request_id = if message.get("type").and_then(Value::as_str)
+            == Some("browser.automation.execute.response")
+        {
+            message
+                .get("payload")
+                .and_then(|payload| payload.get("requestId"))
+        } else {
+            message.get("requestId")
+        }
+        .and_then(|value| value.as_str())
+        .map(|value| value.to_owned());
         let request_type = message
             .get("type")
             .and_then(|value| value.as_str())

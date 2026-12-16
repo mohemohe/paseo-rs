@@ -29,6 +29,7 @@ mod agent_skills;
 mod agent_timeline_append;
 mod agent_turns;
 mod branch_queries;
+mod browser_host;
 mod checkout_actions;
 mod checkout_watch;
 mod commit_message;

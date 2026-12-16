@@ -117,7 +117,7 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Client<S> {
         (client, info["payload"].clone())
     }
 
-    async fn next(&mut self) -> Value {
+    pub(crate) async fn next(&mut self) -> Value {
         timeout(Duration::from_secs(15), async {
             loop {
                 if let Message::Text(text) = self.socket.next().await.unwrap().unwrap() {

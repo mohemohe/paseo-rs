@@ -19,9 +19,9 @@ use tokio::process::{ChildStderr, ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until};
 
-use crate::services::agent::AgentService;
 use super::SubscriptionRelease;
 use super::subscriptions::Events;
+use crate::services::agent::AgentService;
 
 const RESTART_WINDOW: Duration = Duration::from_secs(60);
 const MAX_RESTARTS: usize = 3;

@@ -9,8 +9,9 @@ mod target;
 pub use client::{
     ClientError, ClientIdentity, DEFAULT_REQUEST_TIMEOUT, DaemonClient, MAX_UPLOAD_BYTES,
     OMITTED_SUBSCRIPTION_ID, ObservedSubscription, PluginRpcEvent, PluginRpcOutput,
-    PluginRpcReceiver, UPLOAD_CHUNK_BYTES, events_subscription_request, new_request_id,
-    subscription_release_request, timeline_subscription_request,
+    PluginRpcReceiver, UPLOAD_CHUNK_BYTES, browser_host_register_request,
+    events_subscription_request, new_request_id, subscription_release_request,
+    timeline_subscription_request,
 };
 pub use requests::{
     ScheduleCreateOptions, SchedulePatch, agent_config_apply_request, agent_fork_context_request,

@@ -17,6 +17,7 @@ use tokio::time;
 
 use crate::services::DaemonServices;
 use crate::services::agent::AgentRequest;
+use crate::services::browser::BROWSER_HOST;
 use crate::services::git::requests::CheckoutMutation;
 use crate::services::plugin::PluginRequest;
 use crate::services::workspace::{ArchiveAction, WorkspaceRequest};
@@ -684,6 +685,26 @@ impl SessionContext {
             .take(subscription_id, !self.owned_subscriptions())
     }
 
+    pub(crate) fn browser_host_ids(&self) -> Vec<String> {
+        self.subscriptions
+            .state
+            .lock()
+            .expect("subscription registry mutex poisoned")
+            .releases
+            .iter()
+            .filter(|(_, entry)| entry.family == BROWSER_HOST)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    pub(crate) async fn release_browser_hosts(&self) {
+        for id in self.browser_host_ids() {
+            if let Some(release) = self.take_subscription_release(&id) {
+                release().await;
+            }
+        }
+    }
+
     async fn release_subscription(&self, request_id: String, subscription_id: String) {
         if let Some(release) = self.take_subscription_release(&subscription_id) {
             release().await;
@@ -827,7 +848,9 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::CancelAgent { .. } => {
             InboundPermissionRequirement::Any(WORKSPACE_WRITE_OR_HUB_EXECUTE)
         }
-        SessionInboundMessage::AgentTimelineAppend(_)
+        SessionInboundMessage::BrowserHostRegisterRequest(_)
+        | SessionInboundMessage::BrowserAutomationExecuteResponse { .. }
+        | SessionInboundMessage::AgentTimelineAppend(_)
         | SessionInboundMessage::ImportAgent(_)
         | SessionInboundMessage::AgentRewind { .. }
         | SessionInboundMessage::ClearAgentAttention { .. }
@@ -1033,6 +1056,10 @@ fn required_permission_for_inbound(
 fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
     match message {
         SessionInboundMessage::Ping { .. } => "ping",
+        SessionInboundMessage::BrowserHostRegisterRequest(_) => "browser.host.register.request",
+        SessionInboundMessage::BrowserAutomationExecuteResponse { .. } => {
+            "browser.automation.execute.response"
+        }
         SessionInboundMessage::SubscriptionRelease { .. } => "subscription.release.request",
         SessionInboundMessage::LegacyAgentCreate(_) => "create_agent_request",
         SessionInboundMessage::AgentCreate(_) => "agent.create.request",
@@ -1234,6 +1261,10 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
 
 fn inbound_request_id(message: &SessionInboundMessage) -> Option<&str> {
     match message {
+        SessionInboundMessage::BrowserHostRegisterRequest(payload) => Some(&payload.request_id),
+        SessionInboundMessage::BrowserAutomationExecuteResponse { payload } => {
+            Some(&payload.request_id)
+        }
         SessionInboundMessage::ClearAgentAttention { request_id, .. } => request_id.as_deref(),
         SessionInboundMessage::PushUnregister { request_id, .. } => Some(request_id),
         SessionInboundMessage::Ping { request_id, .. }
@@ -1424,6 +1455,12 @@ fn request_handler(
                 }),
             })
             .await;
+        }
+        SessionInboundMessage::BrowserHostRegisterRequest(payload) => {
+            services.browser.register(&ctx, *payload, true).await;
+        }
+        SessionInboundMessage::BrowserAutomationExecuteResponse { payload } => {
+            services.browser.receive(&ctx, *payload);
         }
         SessionInboundMessage::SubscriptionRelease {
             request_id,
