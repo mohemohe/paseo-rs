@@ -586,16 +586,27 @@ impl SyntaxThemeId {
 }
 
 pub fn sanitize_font_family(input: &str) -> Option<String> {
-    let trimmed = input.trim();
-    if trimmed.is_empty()
-        || trimmed.chars().count() > 200
-        || input.contains(char::is_control)
-        || trimmed.contains([';', '{', '}', '<', '>'])
-    {
-        None
-    } else {
-        Some(trimmed.to_owned())
+    // Match JavaScript trim() and String.length (UTF-16 code units).
+    let trimmed =
+        input.trim_matches(|c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}'));
+    if trimmed.encode_utf16().count() > 200 {
+        return None;
     }
+    let mut quote = None;
+    let mut escaped = false;
+    for c in trimmed.chars() {
+        match c {
+            '\0'..='\x1f' | ';' | '{' | '}' | '<' | '>' => return None,
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            _ if quote == Some(c) => quote = None,
+            _ if quote.is_some() => {}
+            '\'' | '"' => quote = Some(c),
+            '(' | ')' | '[' | ']' | '/' | '*' => return None,
+            _ => {}
+        }
+    }
+    (quote.is_none() && !escaped).then(|| trimmed.to_owned())
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -933,6 +944,26 @@ mod tests {
     use crate::state::{
         State, ThemePreference, apply_preference_store, set_theme_preference, update_settings,
     };
+
+    #[test]
+    fn settings_font_family_validation() {
+        assert_eq!(sanitize_font_family(" \t\u{feff}\n").as_deref(), Some(""));
+        for valid in ["'JetBrains Mono', monospace", r#""A\"B()[]/*""#, r"A\/B\\"] {
+            assert_eq!(
+                sanitize_font_family(&format!(" {valid} ")).as_deref(),
+                Some(valid)
+            );
+        }
+        for invalid in ["'Mono", "\"Mono", "Mono\\", r"'Mono\'", "'A;B'", "A\tB"] {
+            assert_eq!(sanitize_font_family(invalid), None, "{invalid:?}");
+        }
+        for c in ";{}<>()[]/*".chars() {
+            assert_eq!(sanitize_font_family(&format!("A{c}B")), None);
+        }
+        let limit = "😀".repeat(100);
+        assert!(sanitize_font_family(&limit).is_some());
+        assert!(sanitize_font_family(&format!("{limit}a")).is_none());
+    }
 
     #[test]
     fn sidebar_display_defaults_and_partial_settings_round_trip() {
