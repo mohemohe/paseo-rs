@@ -626,6 +626,9 @@ impl SessionContext {
         };
         match required_permission_for_inbound(message) {
             InboundPermissionRequirement::None => true,
+            InboundPermissionRequirement::All(required) => required
+                .iter()
+                .all(|permission| permissions.contains(permission)),
             InboundPermissionRequirement::Any(required) => required
                 .iter()
                 .any(|permission| permissions.contains(permission)),
@@ -804,6 +807,7 @@ const WORKSPACE_WRITE_OR_HUB_EXECUTE: &[DaemonPermission] = &[
 
 enum InboundPermissionRequirement {
     None,
+    All(&'static [DaemonPermission]),
     Any(&'static [DaemonPermission]),
 }
 
@@ -956,7 +960,32 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::CheckoutPrStatus { .. } => {
             InboundPermissionRequirement::Any(WORKSPACE_READ_PERMISSION)
         }
-        SessionInboundMessage::ScheduleList(_)
+        SessionInboundMessage::DaemonClientsListRequest(_) => {
+            InboundPermissionRequirement::Any(&[DaemonPermission::AccessManage])
+        }
+        SessionInboundMessage::DaemonAuthPasswordSetRequest(_) => {
+            InboundPermissionRequirement::All(&[
+                DaemonPermission::DaemonManage,
+                DaemonPermission::AccessManage,
+            ])
+        }
+        SessionInboundMessage::ChatCreate(_)
+        | SessionInboundMessage::ChatDelete(_)
+        | SessionInboundMessage::ChatPost(_) => {
+            InboundPermissionRequirement::Any(WORKSPACE_WRITE_PERMISSION)
+        }
+        SessionInboundMessage::ChatInspect(_)
+        | SessionInboundMessage::ChatList(_)
+        | SessionInboundMessage::ChatRead(_)
+        | SessionInboundMessage::ChatWait(_) => {
+            InboundPermissionRequirement::Any(WORKSPACE_READ_PERMISSION)
+        }
+        SessionInboundMessage::LoopRun(_)
+        | SessionInboundMessage::LoopList(_)
+        | SessionInboundMessage::LoopInspect(_)
+        | SessionInboundMessage::LoopLogs(_)
+        | SessionInboundMessage::LoopStop(_)
+        | SessionInboundMessage::ScheduleList(_)
         | SessionInboundMessage::ScheduleCreate(_)
         | SessionInboundMessage::ScheduleInspect(_)
         | SessionInboundMessage::ScheduleLogs(_)
@@ -1213,6 +1242,22 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::FsEntryDuplicate(_) => "fs.entry.duplicate.request",
         SessionInboundMessage::FsEntryDelete(_) => "fs.entry.delete.request",
         SessionInboundMessage::FileDownloadToken(_) => "file_download_token_request",
+        SessionInboundMessage::ChatCreate(_) => "chat/create",
+        SessionInboundMessage::ChatList(_) => "chat/list",
+        SessionInboundMessage::ChatInspect(_) => "chat/inspect",
+        SessionInboundMessage::ChatDelete(_) => "chat/delete",
+        SessionInboundMessage::ChatPost(_) => "chat/post",
+        SessionInboundMessage::ChatRead(_) => "chat/read",
+        SessionInboundMessage::ChatWait(_) => "chat/wait",
+        SessionInboundMessage::LoopRun(_) => "loop/run",
+        SessionInboundMessage::LoopList(_) => "loop/list",
+        SessionInboundMessage::LoopInspect(_) => "loop/inspect",
+        SessionInboundMessage::LoopLogs(_) => "loop/logs",
+        SessionInboundMessage::LoopStop(_) => "loop/stop",
+        SessionInboundMessage::DaemonClientsListRequest(_) => "daemon.clients.list.request",
+        SessionInboundMessage::DaemonAuthPasswordSetRequest(_) => {
+            "daemon.auth.password.set.request"
+        }
         SessionInboundMessage::ScheduleList(_) => "schedule/list",
         SessionInboundMessage::ScheduleCreate(_) => "schedule/create",
         SessionInboundMessage::ScheduleInspect(_) => "schedule/inspect",
@@ -2547,6 +2592,35 @@ fn request_handler(
         SessionInboundMessage::FileDownloadToken(request) => {
             crate::services::file_download::token(&ctx, &services, *request).await;
         }
+        SessionInboundMessage::DaemonClientsListRequest(request) => {
+            ctx.send_rpc_error(
+                request.request_id,
+                Some("daemon.clients.list.request".to_owned()),
+                "Daemon client listing is not implemented",
+                Some("unknown_schema".to_owned()),
+            ).await;
+        }
+        SessionInboundMessage::DaemonAuthPasswordSetRequest(request) => {
+            ctx.send_rpc_error(
+                request.request_id,
+                Some("daemon.auth.password.set.request".to_owned()),
+                "Daemon password management is not implemented",
+                Some("unknown_schema".to_owned()),
+            ).await;
+        }
+        // v0.20.3 still authorizes these removed RPCs, then returns without replying.
+        SessionInboundMessage::ChatCreate(_)
+        | SessionInboundMessage::ChatList(_)
+        | SessionInboundMessage::ChatInspect(_)
+        | SessionInboundMessage::ChatDelete(_)
+        | SessionInboundMessage::ChatPost(_)
+        | SessionInboundMessage::ChatRead(_)
+        | SessionInboundMessage::ChatWait(_)
+        | SessionInboundMessage::LoopRun(_)
+        | SessionInboundMessage::LoopList(_)
+        | SessionInboundMessage::LoopInspect(_)
+        | SessionInboundMessage::LoopLogs(_)
+        | SessionInboundMessage::LoopStop(_) => {}
         SessionInboundMessage::ScheduleList(request) => {
             crate::services::schedule::list(&ctx, &services, *request).await;
         }

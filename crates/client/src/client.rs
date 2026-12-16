@@ -2806,6 +2806,7 @@ fn default_capabilities(identity: &ClientIdentity) -> HelloCapabilities {
         timeline_provider_switches: Some(true),
         background_agents: Some(true),
         browser_host: None,
+        binary_chunking_v1: None,
         frame_codecs: None,
         extra,
     }

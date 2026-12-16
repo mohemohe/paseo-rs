@@ -1062,7 +1062,7 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
         password_managed_by_env: Some(false),
         local_credential_auth: Some(false),
         capabilities: None,
-        features: Some(BTreeMap::from([
+        features: Some(paseo_protocol::ServerFeatures::from_flags(BTreeMap::from([
             ("importSessionWorkspaceTarget".into(), Value::Bool(true)),
             ("importSessionSearch".into(), Value::Bool(true)),
             ("pushTokenRevocation".into(), Value::Bool(true)),
@@ -1159,7 +1159,7 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
                 UPLOADED_IMAGE_ATTACHMENTS_FEATURE.to_owned(),
                 Value::Bool(true),
             ),
-        ])),
+        ]))),
         extra: BTreeMap::new(),
     }
 }
