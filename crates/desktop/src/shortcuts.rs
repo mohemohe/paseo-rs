@@ -1005,7 +1005,8 @@ fn handle_key(state: &mut State, event: &KeyEvent, tx: &mut Tx, first: bool) -> 
     if event.key == Key::Escape && state.compose.lightbox.take().is_some() {
         return true;
     }
-    if state.support.dialog.is_some()
+    if state.service_url_prompt.is_some()
+        || state.support.dialog.is_some()
         || state.commit_dialog.is_some()
         || (state.page == Page::Schedules
             && (state.schedules.form.is_some() || state.schedules.pending_delete.is_some()))

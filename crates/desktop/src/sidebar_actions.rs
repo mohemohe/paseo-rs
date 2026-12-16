@@ -1532,6 +1532,7 @@ pub(crate) fn open_help_link(state: &mut State, url: &str) {
 }
 
 pub(crate) struct ServiceUrlPrompt {
+    workspace_id: String,
     pub url: String,
     pub remember: bool,
 }
@@ -1547,6 +1548,7 @@ fn route_service_url(state: &mut State, tx: &mut Tx, url: &str, behavior: Servic
     match behavior {
         ServiceUrlBehavior::Ask => {
             state.service_url_prompt = Some(ServiceUrlPrompt {
+                workspace_id: state.selected_workspace.clone(),
                 url: url.to_owned(),
                 remember: false,
             });
@@ -1562,6 +1564,12 @@ pub(crate) fn choose_service_url(state: &mut State, tx: &mut Tx, choice: Service
     };
     if prompt.remember {
         crate::state::update_settings(state, |s| s.service_url_behavior = choice);
+    }
+    if choice == ServiceUrlBehavior::InApp && state.selected_workspace != prompt.workspace_id {
+        crate::state::select_workspace(state, &prompt.workspace_id);
+        if state.selected_workspace != prompt.workspace_id {
+            return;
+        }
     }
     route_service_url(state, tx, &prompt.url, choice);
 }

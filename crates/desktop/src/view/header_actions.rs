@@ -376,6 +376,9 @@ fn service_url_dialog(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
     if let Some(prompt) = &state.service_url_prompt {
         use crate::preferences::ServiceUrlBehavior;
         use crate::sidebar_actions::choose_service_url;
+        let open_external = |s: &mut State, tx: &mut rune::Tx| {
+            choose_service_url(s, tx, ServiceUrlBehavior::External);
+        };
         let external = tr(lang, "外部ブラウザ");
         let internal = tr(lang, "Paseoで");
         rune_kit::Dialog::new("service-url-dialog", tr(lang, "サービスURLを開く"))
@@ -402,24 +405,32 @@ fn service_url_dialog(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
             .footer(
                 row()
                     .gap(8.)
-                    .child(super::action_button(
-                        "service-url-external",
-                        external,
-                        external,
-                        true,
-                        t.surface3,
-                        t.foreground,
-                        |s, tx| choose_service_url(s, tx, ServiceUrlBehavior::External),
-                    ))
-                    .child(super::action_button(
-                        "service-url-in-app",
-                        internal,
-                        internal,
-                        true,
-                        t.accent,
-                        t.accent_foreground,
-                        |s, tx| choose_service_url(s, tx, ServiceUrlBehavior::InApp),
-                    )),
+                    .on_escape(open_external)
+                    .child(
+                        super::action_button(
+                            "service-url-external",
+                            external,
+                            external,
+                            true,
+                            t.surface3,
+                            t.foreground,
+                            open_external,
+                        )
+                        .tab_always(true),
+                    )
+                    .child(
+                        super::action_button(
+                            "service-url-in-app",
+                            internal,
+                            internal,
+                            true,
+                            t.accent,
+                            t.accent_foreground,
+                            |s, tx| choose_service_url(s, tx, ServiceUrlBehavior::InApp),
+                        )
+                        .tab_always(true)
+                        .default_button(),
+                    ),
             )
             .on_close(|s: &mut State| s.service_url_prompt = None)
             .build(kit, layer);

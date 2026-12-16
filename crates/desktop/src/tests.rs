@@ -1006,6 +1006,93 @@ fn epoch_reset_keeps_new_epoch_live_rows_and_merges_history_before_them() {
     );
 }
 
+fn service_url_dialog() -> Runtime<State> {
+    let app = spec();
+    let mut state = State::default();
+    let (_, apply) = app
+        .scenes
+        .iter()
+        .find(|s| s.0 == "workspace-scripts")
+        .unwrap();
+    apply(&mut state);
+    state.settings.service_url_behavior = crate::preferences::ServiceUrlBehavior::Ask;
+    let mut rt = runtime(state);
+    rt.on_key = app.on_key;
+    rt.frame(0.);
+    rt.click("workspace-service-open-api");
+    rt.frame(0.);
+    assert!(rt.state.service_url_prompt.is_some());
+    rt
+}
+
+#[test]
+fn workspace_scripts_service_url_blocks_shortcuts_and_returns_to_origin() {
+    let mut rt = service_url_dialog();
+    let origin = rt.state.selected_workspace.clone();
+    rt.key(KeyEvent {
+        key: Key::Command(']'),
+        mods: Mods {
+            cmd: true,
+            ..Default::default()
+        },
+    });
+    rt.frame(0.);
+    assert_eq!(rt.state.selected_workspace, origin);
+
+    let other = rt
+        .state
+        .workspaces
+        .iter()
+        .find(|ws| ws.id != origin)
+        .unwrap()
+        .id
+        .clone();
+    crate::state::select_workspace(&mut rt.state, &other);
+    rt.frame(0.);
+    assert_eq!(rt.state.selected_workspace, other);
+    rt.key(KeyEvent::from(Key::Enter));
+    rt.frame(0.);
+    assert!(rt.state.service_url_prompt.is_none());
+    assert_eq!(rt.state.selected_workspace, origin);
+    assert_eq!(rt.state.browsers.len(), 1);
+}
+
+#[test]
+fn workspace_scripts_service_url_tab_reaches_both_choices() {
+    let mut rt = service_url_dialog();
+    let mut external = false;
+    let mut internal = false;
+    for _ in 0..4 {
+        rt.key(KeyEvent::from(Key::Tab));
+        rt.frame(0.);
+        rt.update(|_, tx| {
+            external |= tx.focus_within("service-url-external");
+            internal |= tx.focus_within("service-url-in-app");
+        });
+    }
+    assert!(external && internal);
+}
+
+#[test]
+fn workspace_scripts_service_url_escape_remembers_external() {
+    use crate::preferences::ServiceUrlBehavior;
+    let mut rt = service_url_dialog();
+    let url = rt.state.service_url_prompt.as_ref().unwrap().url.clone();
+    rt.click("service-url-remember");
+    rt.frame(0.);
+    rt.key(KeyEvent::from(Key::Escape));
+    rt.frame(0.);
+    assert!(rt.state.service_url_prompt.is_none());
+    assert_eq!(
+        rt.state.outgoing_actions,
+        vec![MockOutgoingAction::ExternalUrlRequested { url }]
+    );
+    assert_eq!(
+        rt.state.prefs.app_settings().service_url_behavior,
+        ServiceUrlBehavior::External
+    );
+}
+
 #[test]
 fn workspace_scripts_service_url_choices() {
     use crate::preferences::ServiceUrlBehavior::*;
