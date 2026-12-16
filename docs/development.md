@@ -212,7 +212,7 @@ scripts/test_upstream_interop.sh stop "$scratch"
 
 `stream` (the default) uses a plain reply. `markdown` uses a Markdown reply. `interrupt` and `live` use Markdown and wait for an interrupt on the first turn.
 
-With `run --profile live`, the launcher sets `PASEO_RS_UPSTREAM_REQUIRE_FULL_LIVE=1` and runs each filter after `--` against `--lib -- <filter>`. Without filters it uses `live_e2e`. All other profiles run supplied filters against `--test it -- <filter>` and skip the follow-up live run.
+With `run --profile live`, the launcher sets `PASEO_RS_UPSTREAM_REQUIRE_FULL_LIVE=1` and runs each filter after `--` against `--test it -- <filter>`. Without filters it uses `live_e2e`. All other profiles run supplied filters against `--test it -- <filter>` and skip the follow-up live run.
 
 `PASEO_RS_UPSTREAM_BIN` defaults to `/Applications/Paseo.app/Contents/Resources/bin/paseo`. `PASEO_RS_UPSTREAM_ALLOW_VERSION` specifies an accepted version output prefix. `PASEO_RS_TEST_WRAPPER` selects an executable in place of `MBX_DISPLAY=plain mbx`. Set `PASEO_RS_TEST_LOCK` to a lock file path to run the default command or wrapper under `lockf -k "$PASEO_RS_TEST_LOCK"`. If the variable is unset or empty, the launcher runs the command directly.
 

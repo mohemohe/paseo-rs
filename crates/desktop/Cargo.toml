@@ -42,4 +42,5 @@ workspace = true
 
 [dev-dependencies]
 rcgen = { workspace = true }
+rune = { workspace = true, features = ["tooling"] }
 tempfile = "3"

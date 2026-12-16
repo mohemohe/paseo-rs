@@ -61,8 +61,9 @@ pub fn poll(state: &mut State, seconds: f64, tx: &mut rune::Tx) -> bool {
     crate::live::poll(state, seconds, tx)
 }
 
-/// Prepare the desktop for live data.
+/// Prepare the desktop for live data with Japanese UI labels.
 pub fn enter_live_mode(state: &mut State) {
+    state.settings.set_language("ja");
     state.enter_live_mode()
 }
 
