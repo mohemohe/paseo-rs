@@ -297,6 +297,9 @@ The release bundle excludes the test-only tooling feature. Use the debug bundle 
 On macOS and Linux, the desktop app reads the login shell environment once before
 starting the live bridge. This lets the managed daemon find Claude on the shell's
 PATH when launched from Finder. Provider and launch overrides take precedence.
+The packaged macOS launcher exports `PASEO_SHELL_ENV_IMPORTED=1` after its
+probe, even on failure, so the desktop binary skips a second attempt. Direct
+launches without this marker run the probe in process.
 Set `PASEO_SKIP_SHELL_ENV=1` to skip the probe or `PASEO_SHELL_ENV_TIMEOUT_MS` to
 a positive total timeout in milliseconds (default 30000). Failure leaves the
 inherited environment in use. Headless snapshots, the standalone daemon and

@@ -1064,6 +1064,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "composer-tracks",
             "composer-queue",
             "composer-cancelling",
+            "provider-toast",
             "model-menu",
             "mode-menu",
             "git-menu",
