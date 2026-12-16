@@ -1,5 +1,6 @@
 //! History recovery runs on the control connection. The directory subscription
 //! remains responsible for publishing the restored workspace.
+use crate::i18n::{LangHandle, tr};
 use paseo_client::{
     DaemonClient, new_request_id, workspace_archive_list_request,
     workspace_recovery_inspect_request, workspace_recovery_restore_request,
@@ -10,6 +11,7 @@ use paseo_protocol::{
 };
 
 pub(super) async fn list(
+    lang: &LangHandle,
     client: &mut DaemonClient,
     query: Option<String>,
     include_background: Option<bool>,
@@ -26,23 +28,39 @@ pub(super) async fn list(
         Ok(SessionOutboundMessage::WorkspaceArchiveListResponse { payload }) => {
             Ok(payload.workspaces)
         }
-        Ok(_) => Err("Unexpected workspace archive list response".into()),
+        Ok(_) => Err(tr(
+            lang.get(),
+            "ワークスペースのアーカイブ一覧に対する応答が不正です",
+        )
+        .into()),
         Err(error) => Err(error.to_string()),
     }
 }
 
-pub(super) async fn recover(client: &mut DaemonClient, target: &str) -> Result<(), String> {
+pub(super) async fn recover(
+    lang: &LangHandle,
+    client: &mut DaemonClient,
+    target: &str,
+) -> Result<(), String> {
     let id = new_request_id();
     let message = workspace_recovery_inspect_request(&id, target);
     let state = match client.request(message, &id).await {
         Ok(SessionOutboundMessage::WorkspaceRecoveryInspectResponse { payload }) => payload.state,
-        Ok(_) => return Err("Unexpected workspace inspection response".into()),
+        Ok(_) => {
+            return Err(tr(lang.get(), "ワークスペースの確認要求に対する応答が不正です").into());
+        }
         Err(error) => return Err(error.to_string()),
     };
     match state {
         WorkspaceRecoveryState::Unavailable { message, .. } => return Err(message),
         WorkspaceRecoveryState::Recoverable { workspace_id, .. } if workspace_id == target => {}
-        _ => return Err("Unexpected workspace in recovery inspection".into()),
+        _ => {
+            return Err(tr(
+                lang.get(),
+                "復元の確認要求に対して別のワークスペースが返されました",
+            )
+            .into());
+        }
     }
     let id = new_request_id();
     let message = workspace_recovery_restore_request(&id, target);
@@ -53,13 +71,12 @@ pub(super) async fn recover(client: &mut DaemonClient, target: &str) -> Result<(
             if payload.accepted {
                 Ok(())
             } else {
-                Err(payload
-                    .error
-                    .into_option()
-                    .unwrap_or_else(|| "ワークスペースを復元できませんでした".into()))
+                Err(payload.error.into_option().unwrap_or_else(|| {
+                    tr(lang.get(), "ワークスペースを復元できませんでした").into()
+                }))
             }
         }
-        Ok(_) => Err("Unexpected workspace restore response".into()),
+        Ok(_) => Err(tr(lang.get(), "ワークスペースの復元要求に対する応答が不正です").into()),
         Err(error) => Err(error.to_string()),
     }
 }

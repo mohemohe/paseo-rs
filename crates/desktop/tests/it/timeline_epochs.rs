@@ -1936,7 +1936,7 @@ async fn legacy_permission_responses_do_not_block_later_commands() {
     let BridgeEvent::Error { title, message } = failure else {
         unreachable!("the predicate matched an error event");
     };
-    assert_eq!(title, "Agent operation failed", "{message}");
+    assert_eq!(title, "エージェントの操作に失敗しました", "{message}");
     assert!(
         !message.contains("timed out"),
         "the prompt was answered, not timed out: {message}"
@@ -2435,7 +2435,7 @@ async fn an_unmatched_subscribe_reply_reconnects_and_loads_history() {
         "payload": {"requestId":"wrong", "subscriptionId":"unknown", "agentIds":[agent_id]}
     }));
     harness.wait_for_within(Duration::from_secs(70), "the subscription timeout", |event| {
-        matches!(event, BridgeEvent::ConnectionChanged(ConnectionStatus::Disconnected { reason }) if reason.contains("subscription timed out"))
+        matches!(event, BridgeEvent::ConnectionChanged(ConnectionStatus::Disconnected { reason }) if reason.contains("購読がタイムアウトしました"))
     });
     harness.wait_for("reconnect history", |event| {
         history_ids(event, &agent_id).is_some()

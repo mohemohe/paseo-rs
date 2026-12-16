@@ -26,11 +26,11 @@ pub(super) async fn manager_client(
     server_id: &str,
 ) -> Result<DaemonClient, String> {
     if server_id != connector.manager_id {
-        return Err("接続先のホストが変更されました".into());
+        return Err(tr(connector.lang.get(), "接続先のホストが変更されました").into());
     }
     let client = connector.connect().await.map_err(|e| e.to_string())?;
     if client.server_info().server_id.as_str() != server_id {
-        return Err("接続先のホストが変更されました".into());
+        return Err(tr(connector.lang.get(), "接続先のホストが変更されました").into());
     }
     Ok(client)
 }
@@ -51,7 +51,7 @@ pub(super) async fn host_client(
         server_id,
     )
     .await
-    .map_err(connected_host_error)
+    .map_err(|e| connected_host_error(connector.lang.get(), e))
 }
 
 pub(super) async fn remote_settings(
@@ -70,11 +70,11 @@ pub(super) async fn remote_settings(
                     ..Default::default()
                 })
                 .await
-                .map_err(plugin_error_message)?,
+                .map_err(|e| plugin_error_message(&connector.lang, e))?,
             None => client
                 .get_daemon_config()
                 .await
-                .map_err(connected_host_error)?,
+                .map_err(|e| connected_host_error(connector.lang.get(), e))?,
         };
         serde_json::to_value(config).map_err(|e| e.to_string())
     }
@@ -86,13 +86,16 @@ pub(super) async fn remote_settings(
     }
 }
 
-pub(super) async fn status(client: &mut DaemonClient) -> Result<DaemonGetStatusResponsePayload, String> {
+pub(super) async fn status(
+    lang: &LangHandle,
+    client: &mut DaemonClient,
+) -> Result<DaemonGetStatusResponsePayload, String> {
     let status = client
         .daemon_status(false)
         .await
-        .map_err(connected_host_error)?;
+        .map_err(|e| connected_host_error(lang.get(), e))?;
     if status.server_id != client.server_info().server_id.as_str() {
-        return Err("デーモンの状態を確認できませんでした".into());
+        return Err(tr(lang.get(), "デーモンの状態を確認できませんでした").into());
     }
     Ok(status)
 }
@@ -152,7 +155,7 @@ async fn wait_for_replacement(
         loop {
             time::sleep(Duration::from_millis(250)).await;
             if let Ok(mut client) = host_client(connector, server_id).await
-                && let Ok(worker) = status(&mut client).await
+                && let Ok(worker) = status(&connector.lang, &mut client).await
                 && restart_complete(
                     server_id,
                     &worker.server_id,
@@ -160,13 +163,17 @@ async fn wait_for_replacement(
                         previous,
                         current: WorkerInstance::from_status(&worker),
                     },
-                )?
+                )
+                .map_err(|key| tr(connector.lang.get(), key))?
             {
                 if let Some(expected) = expected_version {
-                    let actual = worker.version.as_value().map_or("不明", String::as_str);
-                    if actual != expected {
-                        return Err(format!(
-                            "更新後のバージョンが一致しません。期待値: {expected}、実際: {actual}"
+                    let actual = worker.version.as_value().map(String::as_str);
+                    if actual != Some(expected) {
+                        let lang = connector.lang.get();
+                        return Err(trf(
+                            lang,
+                            "更新後のバージョンが一致しません。期待値: {0}、実際: {1}",
+                            &[expected, actual.unwrap_or_else(|| tr(lang, "不明"))],
                         ));
                     }
                 }
@@ -175,7 +182,7 @@ async fn wait_for_replacement(
         }
     })
     .await
-    .map_err(|_| "ホストの再起動を確認できませんでした".to_owned())?
+    .map_err(|_| tr(connector.lang.get(), "ホストの再起動を確認できませんでした").to_owned())?
 }
 
 pub(super) async fn restart_host(
@@ -186,7 +193,7 @@ pub(super) async fn restart_host(
     let mut client = host_client(connector, server_id).await?;
     let remote = server_id != connector.manager_id;
     let previous = if remote {
-        Some(status(&mut client).await?)
+        Some(status(&connector.lang, &mut client).await?)
     } else {
         None
     };
@@ -199,7 +206,7 @@ pub(super) async fn restart_host(
     {
         Ok(_) => {}
         Err(ClientError::Closed { .. } | ClientError::Timeout { .. }) if remote => {}
-        Err(error) => return Err(connected_host_error(error)),
+        Err(error) => return Err(connected_host_error(connector.lang.get(), error)),
     }
     drop(client);
     if let Some(previous) = previous {
@@ -223,28 +230,32 @@ pub(super) async fn update_host(
     if !client.supports_daemon_self_update()
         || (server_id != connector.manager_id && client.server_info().desktop_managed == Some(true))
     {
-        return Err("このデーモンは更新に対応していません".into());
+        return Err(tr(connector.lang.get(), "このデーモンは更新に対応していません").into());
     }
     let previous = if server_id != connector.manager_id {
-        Some(status(&mut client).await?)
+        Some(status(&connector.lang, &mut client).await?)
     } else {
         None
     };
     let result = client
         .daemon_update_with_progress(progress)
         .await
-        .map_err(connected_host_error)?;
+        .map_err(|e| connected_host_error(connector.lang.get(), e))?;
     drop(client);
     if !result.success {
         return Err(result
             .error
             .0
-            .unwrap_or_else(|| "更新に失敗しました".into()));
+            .unwrap_or_else(|| tr(connector.lang.get(), "デーモンを更新できませんでした").into()));
     }
     let version = result.new_version.0.unwrap_or_default();
     if let Some(previous) = previous {
         if version.is_empty() {
-            return Err("更新後のバージョンを確認できませんでした".into());
+            return Err(tr(
+                connector.lang.get(),
+                "更新後のバージョンを確認できませんでした",
+            )
+            .into());
         }
         wait_for_replacement(
             connector,

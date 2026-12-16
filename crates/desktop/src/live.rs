@@ -9,6 +9,7 @@ use std::time::Duration;
 use rune::{QuitCleanup, Tx, Waker};
 
 use crate::bridge::{self, BridgeCommand, BridgeEvent, BridgeOptions};
+use crate::i18n::{tr, trf};
 use crate::preferences::PreferenceStore;
 use crate::state::{
     ConnectionStatus, DaemonAction, State, TimelineKind, TimelineLoad, VisibleError,
@@ -70,19 +71,28 @@ pub(crate) fn setup(state: &mut State, waker: Waker) {
         WindowRole::Primary
     };
     load_window_stores(state, &options.home, role);
-    match bridge::spawn_for_window(options, waker, role) {
+    match bridge::spawn_for_window(options, waker, role, state.bridge_lang.clone()) {
         Ok(handle) => {
             state.bridge_commands = Some(handle.commands);
             state.bridge_events = Some(handle.events);
             state.bridge_done = Some(handle.done);
         }
         Err(error) => {
+            let lang = state.settings.lang();
             state.connection = ConnectionStatus::Disconnected {
-                reason: format!("daemon startup failed: bridge thread: {error}"),
+                reason: trf(
+                    lang,
+                    "デーモンの起動に失敗しました（ブリッジスレッド）: {0}",
+                    &[&error.to_string()],
+                ),
             };
             state.visible_error = Some(VisibleError {
-                title: "Daemon bridge unavailable".to_owned(),
-                message: format!("The desktop bridge thread could not start: {error}"),
+                title: tr(lang, "デーモンブリッジが利用できません").to_owned(),
+                message: trf(
+                    lang,
+                    "デスクトップのブリッジスレッドを起動できませんでした: {0}",
+                    &[&error.to_string()],
+                ),
             });
         }
     }
@@ -115,31 +125,37 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             Some(Ok(event)) => event,
             Some(Err(std::sync::mpsc::TryRecvError::Empty)) | None => break,
             Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
-                const STOPPED: &str = "daemon bridge stopped unexpectedly";
+                let stopped = tr(
+                    state.settings.lang(),
+                    "デーモンブリッジが予期せず停止しました",
+                );
                 crate::import_session::disconnected(state);
                 state.attention.disconnected();
                 state.support.disconnected();
                 state.connection = ConnectionStatus::Disconnected {
-                    reason: STOPPED.to_owned(),
+                    reason: stopped.to_owned(),
                 };
                 state.confirm_restart = false;
                 if state.daemon_action.busy() {
-                    state.daemon_action = DaemonAction::Error("ホストが利用できません".to_owned());
+                    state.daemon_action = DaemonAction::Error(
+                        tr(state.settings.lang(), "ホストが利用できません").to_owned(),
+                    );
                     state.restart_deadline = None;
                 }
                 state.fail_pending_fork();
                 state.fail_pending_rewinds();
-                state.fail_tab_archives(STOPPED);
-                state.fail_in_flight_sidebar_requests(STOPPED);
-                state.fail_explorer(STOPPED);
-                state.schedules_disconnected(STOPPED);
+                state.fail_tab_archives(stopped);
+                state.fail_in_flight_sidebar_requests(stopped);
+                state.fail_explorer(stopped);
+                state.schedules_disconnected(stopped);
                 state.permission_responses.clear();
                 state.clear_tracks();
                 state.bridge_events = None;
-                composer::fail_in_flight(state, STOPPED);
-                state.fail_in_flight_plugin_requests(
-                    "The daemon bridge stopped before a response arrived",
-                );
+                composer::fail_in_flight(state, stopped);
+                state.fail_in_flight_plugin_requests(tr(
+                    state.settings.lang(),
+                    "応答を受け取る前にデーモンブリッジが停止しました",
+                ));
                 state.requested_rows.clear();
                 state.clear_plugin_snapshots();
                 changed = true;
@@ -183,7 +199,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 &agent_id,
                 composer::ProviderNotice {
                     level: crate::timeline::NoticeLevel::Error,
-                    message: "メッセージはすでに送信中です".into(),
+                    message: tr(state.settings.lang(), "メッセージはすでに送信中です").into(),
                 },
             ),
             BridgeEvent::QueueEdit { agent_id, item } => {
@@ -280,9 +296,11 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                                 Some(std::time::Instant::now() + Duration::from_secs(600));
                             DaemonAction::AwaitingUpdateRestart(version)
                         }
-                        Err(error) => {
-                            DaemonAction::Error(format!("デーモンの更新に失敗しました: {error}"))
-                        }
+                        Err(error) => DaemonAction::Error(trf(
+                            state.settings.lang(),
+                            "デーモンの更新に失敗しました: {0}",
+                            &[&error],
+                        )),
                     };
                 }
             }
@@ -376,8 +394,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                             {
                                 state.provider_settings.busy = true;
                             } else {
-                                state.provider_settings.error =
-                                    Some("ホストが利用できません".into());
+                                state.provider_settings.error = Some(
+                                    tr(state.settings.lang(), "ホストが利用できません").into(),
+                                );
                             }
                             if state.managed_host.is_none() {
                                 composer::request_catalog(state);
@@ -435,8 +454,10 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     state.fail_pending_fork();
                     state.fail_pending_rewinds();
                     composer::fail_in_flight(state, &reason);
-                    state.fail_in_flight_plugin_requests(&format!(
-                        "The daemon connection was lost before a response arrived: {reason}"
+                    state.fail_in_flight_plugin_requests(&trf(
+                        state.settings.lang(),
+                        "応答を受け取る前にデーモンとの接続が切れました: {0}",
+                        &[&reason],
                     ));
                     state.requested_rows.clear();
                     state.clear_plugin_snapshots();
@@ -894,12 +915,16 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             let host = crate::state::host_display_label(state);
             state.daemon_action = DaemonAction::Error(
                 if matches!(state.daemon_action, DaemonAction::AwaitingUpdateRestart(_)) {
-                    format!(
-                        "{host}が更新後にオンラインに戻りませんでした。デーモンが再起動されたことを確認してください。"
+                    trf(
+                        state.settings.lang(),
+                        "{0}が更新後にオンラインに戻りませんでした。デーモンが再起動されたことを確認してください。",
+                        &[&host],
                     )
                 } else {
-                    format!(
-                        "{host}がオンラインに戻りませんでした。再起動されたことを確認してください。"
+                    trf(
+                        state.settings.lang(),
+                        "{0}がオンラインに戻りませんでした。再起動されたことを確認してください。",
+                        &[&host],
                     )
                 },
             );

@@ -3,6 +3,7 @@ use super::*;
 use paseo_client::ClientError;
 
 pub(super) async fn search(
+    lang: &LangHandle,
     client: &mut DaemonClient,
     agent_id: &str,
     query: &str,
@@ -15,9 +16,9 @@ pub(super) async fn search(
             Some(error) => Err(error),
             None => Ok(Some(page)),
         },
-        Ok(_) => Err("search response for another agent".into()),
+        Ok(_) => Err(tr(lang.get(), "別のエージェントの検索結果が返されました").into()),
         Err(error) if unsupported_search(&error) => Ok(None),
-        Err(error) => Err(client_error_parts(error).1),
+        Err(error) => Err(client_error_parts(lang.get(), error).1),
     }
 }
 
@@ -42,15 +43,16 @@ pub(super) async fn prompts(
 }
 
 pub(super) async fn fetch_window(
+    lang: &LangHandle,
     client: &mut DaemonClient,
     request: &OlderRequest,
 ) -> Result<TimelineHistory, String> {
     let mut page = client
         .fetch_agent_timeline_window(&request.agent_id, request.cursor.clone(), OLDER_PAGE_LIMIT)
         .await
-        .map_err(|error| client_error_parts(error).1)?;
+        .map_err(|error| client_error_parts(lang.get(), error).1)?;
     if page.agent_id != request.agent_id {
-        return Err("timeline response for another agent".into());
+        return Err(tr(lang.get(), "別のエージェントのタイムラインが返されました").into());
     }
     if let Some(error) = page.error.0.take() {
         return Err(error);
@@ -67,7 +69,11 @@ pub(super) fn window(
     history: TimelineHistory,
 ) -> Result<TimelineWindow, String> {
     let (Some(start_cursor), Some(end)) = (history.start_cursor, history.end) else {
-        return Err("Missing timeline window cursors".into());
+        return Err(tr(
+            directory.lang.get(),
+            "タイムラインの表示範囲を示すカーソルがありません",
+        )
+        .into());
     };
     // The UI can still discard this window if another jump won the race.
     // Keep its positions out of both the live deduplication set and the

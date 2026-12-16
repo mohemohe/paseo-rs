@@ -1456,6 +1456,7 @@ pub struct State {
     pub(crate) onboarding: Onboarding,
     pub(crate) projects_loaded: bool,
     pub settings: AppSettings,
+    pub(crate) bridge_lang: crate::i18n::LangHandle,
     pub(crate) appearance_drafts: AppearanceDrafts,
     pub(crate) applied_mono: Option<String>,
     pub theme_preference: ThemePreference,
@@ -1853,6 +1854,7 @@ impl Default for State {
             onboarding: Onboarding::Pending,
             projects_loaded: false,
             settings: AppSettings::default(),
+            bridge_lang: Default::default(),
             appearance_drafts: AppearanceDrafts::from(&AppSettings::default()),
             applied_mono: None,
             theme_preference: ThemePreference::System,
@@ -5066,6 +5068,7 @@ pub(crate) fn update_settings(state: &mut State, f: impl FnOnce(&mut AppSettings
     f(&mut state.settings);
     state.settings.sanitize();
     if state.settings != before {
+        state.bridge_lang.set(state.settings.lang());
         state.prefs.set_app_settings(&state.settings);
     }
     sync_theme(state);
@@ -5073,6 +5076,7 @@ pub(crate) fn update_settings(state: &mut State, f: impl FnOnce(&mut AppSettings
 
 pub(crate) fn apply_preference_store(state: &mut State, prefs: PreferenceStore) {
     state.settings = prefs.app_settings();
+    state.bridge_lang.set(state.settings.lang());
     state.sidebar_layout = prefs.sidebar_layout();
     state.sidebar_order = prefs.sidebar_order();
     state.appearance_drafts = AppearanceDrafts::from(&state.settings);

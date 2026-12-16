@@ -7,6 +7,8 @@ use paseo_protocol::{
     WorkspaceProjectDescriptor,
 };
 
+use crate::i18n::{Lang, tr};
+
 /// Hosts without project.add still need a directory workspace to register a project.
 pub fn supports_project_add(features: &BTreeSet<String>) -> bool {
     features.contains("projectAdd")
@@ -92,6 +94,7 @@ impl AddProjectResult {
     pub(crate) fn response(
         message: &SessionOutboundMessage,
         register: impl FnOnce(&WorkspaceProjectDescriptor),
+        lang: Lang,
     ) -> Result<Self, String> {
         use SessionOutboundMessage::*;
         let (project, error) = match message {
@@ -136,14 +139,14 @@ impl AddProjectResult {
                     | GithubSearchResult::Unauthenticated { error, .. } => Err(error.clone()),
                 };
             }
-            _ => return Err("Unexpected add project response".into()),
+            _ => return Err(tr(lang, "プロジェクト追加への応答が不正です").into()),
         };
         if let Some(error) = error.as_option() {
             return Err(error.clone());
         }
         let project = project
             .as_option()
-            .ok_or("プロジェクトを追加できませんでした")?;
+            .ok_or_else(|| tr(lang, "プロジェクトを追加できませんでした"))?;
         register(project);
         Ok(Self::Added(project.project_id.clone()))
     }

@@ -12,6 +12,7 @@ use paseo_protocol::{
 };
 
 use super::BridgeEvent;
+use crate::i18n::{Lang, tr};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkspaceAction {
@@ -165,19 +166,23 @@ impl WorkspaceAction {
         })
     }
 
-    pub(crate) fn reject(self, message: String) -> BridgeEvent {
-        self.finish(Err(message))
+    pub(crate) fn reject(self, message: String, lang: Lang) -> BridgeEvent {
+        self.finish(Err(message), lang)
     }
 
-    pub(crate) fn finish(self, response: Result<&SessionOutboundMessage, String>) -> BridgeEvent {
+    pub(crate) fn finish(
+        self,
+        response: Result<&SessionOutboundMessage, String>,
+        lang: Lang,
+    ) -> BridgeEvent {
         use SessionOutboundMessage as M;
         use WorkspaceActionEvent as E;
-        let mismatch = || "Unexpected workspace action response".to_owned();
+        let mismatch = || tr(lang, "ワークスペース操作への応答が不正です").to_owned();
         let check = |success: bool, error: Option<&String>, fallback: &str| {
             if let Some(error) = error {
                 Err(error.clone())
             } else if !success {
-                Err(fallback.to_owned())
+                Err(tr(lang, fallback).to_owned())
             } else {
                 Ok(())
             }
@@ -215,7 +220,7 @@ impl WorkspaceAction {
                             check(
                                 payload.success,
                                 payload.error.as_option(),
-                                "Failed to mark workspace as unread",
+                                "ワークスペースを未読にできませんでした",
                             )
                         }
                         M::WorkspaceClearAttentionResponse { payload } if !unread => {
@@ -225,7 +230,7 @@ impl WorkspaceAction {
                             check(
                                 payload.success,
                                 payload.error.as_option(),
-                                "Failed to mark workspace as read",
+                                "ワークスペースを既読にできませんでした",
                             )
                         }
                         _ => Err(mismatch()),
@@ -262,7 +267,7 @@ impl WorkspaceAction {
                         }
                         Ok((
                             payload.is_dirty.as_option().copied().ok_or_else(|| {
-                                "ワークスペースのアーカイブに失敗しました".to_owned()
+                                tr(lang, "ワークスペースのアーカイブに失敗しました").to_owned()
                             })?,
                             payload
                                 .ahead_of_origin
@@ -348,7 +353,7 @@ fn archive_preflight_rejects_unknown_dirty_state() {
         cwd: "/tree".into(),
     };
     assert!(matches!(
-        action.finish(Ok(&response)),
+        action.finish(Ok(&response), Lang::Ja),
         BridgeEvent::WorkspaceAction(WorkspaceActionEvent::Preflight { result: Err(_), .. })
     ));
 }

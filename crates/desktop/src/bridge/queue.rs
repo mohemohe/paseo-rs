@@ -1,11 +1,13 @@
 //! Queue RPCs share the events socket. Use the client request builders and route
 //! replies here, since a blocking request() would consume unrelated live frames.
 use super::{BridgeCommand, BridgeEvent, LIVE_SUBSCRIPTION_TIMEOUT, new_request_id, time};
+use crate::i18n::{LangHandle, tr};
 use paseo_protocol::{SessionInboundMessage, SessionOutboundMessage, SyncCursor};
 use std::collections::HashSet;
 
 #[derive(Default)]
 pub(super) struct QueueRequests {
+    lang: LangHandle,
     pending: Option<(String, String, time::Instant)>,
     current: Option<(String, String)>,
     // Keep edits correlated even if the user switches tabs before the reply.
@@ -13,6 +15,13 @@ pub(super) struct QueueRequests {
 }
 
 impl QueueRequests {
+    pub(super) fn new(lang: LangHandle) -> Self {
+        Self {
+            lang,
+            ..Self::default()
+        }
+    }
+
     pub(super) async fn select(
         &mut self,
         client: &mut super::DaemonClient,
@@ -97,6 +106,11 @@ impl QueueRequests {
         message: &SessionOutboundMessage,
         releases: &mut Vec<String>,
     ) -> Option<BridgeEvent> {
+        let lang = self.lang.get();
+        let queue_error = |message: &str| BridgeEvent::Error {
+            title: tr(lang, "メッセージキュー").into(),
+            message: message.into(),
+        };
         match message {
             SessionOutboundMessage::AgentQueueSyncResponse { payload } => {
                 let Some((agent_id, _, _)) =
@@ -122,7 +136,10 @@ impl QueueRequests {
                     &payload.snapshot,
                 ) else {
                     releases.extend(payload.subscription_id.clone());
-                    return Some(queue_error("Incomplete queue subscription response"));
+                    return Some(queue_error(tr(
+                        lang,
+                        "メッセージキューの購読応答が不完全です",
+                    )));
                 };
                 self.current = Some((agent_id.clone(), id.clone()));
                 Some(BridgeEvent::QueueSnapshot {
@@ -164,13 +181,6 @@ impl QueueRequests {
             }
             _ => None,
         }
-    }
-}
-
-fn queue_error(message: &str) -> BridgeEvent {
-    BridgeEvent::Error {
-        title: "メッセージキュー".into(),
-        message: message.into(),
     }
 }
 
