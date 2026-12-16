@@ -468,6 +468,37 @@ pub(crate) fn schedules_list(state: &mut State) {
     state.schedules.list = crate::schedules::ScheduleList::Loaded(rows);
 }
 
+fn schedules_ended(state: &mut State) {
+    schedules_list(state);
+    state.schedules.segment = crate::schedules::Segment::Ended;
+    state.schedules.agents = Some(Default::default());
+    if let crate::schedules::ScheduleList::Loaded(rows) = &mut state.schedules.list {
+        let mut missing = rows.iter().find(|row| row.id == "pulse").unwrap().clone();
+        missing.id = "missing".into();
+        missing.name.0 = Some("Deployment heartbeat".into());
+        missing.target = paseo_protocol::ScheduleTarget::Agent {
+            agent_id: "deployment-agent".into(),
+        };
+        missing.expires_at.0 = None;
+        rows.push(missing);
+    }
+}
+
+fn schedules_details(state: &mut State) {
+    schedules_list(state);
+    let mut record = json!(state.schedules.get("review").unwrap());
+    record["runs"] = json!([{
+        "id": "review-1", "status": "succeeded", "agentId": "a3f79cd123",
+        "scheduledFor": "2026-12-15T11:00:00Z", "startedAt": "2026-12-15T11:00:00Z",
+        "endedAt": "2026-12-15T11:01:00Z", "output": "Reviewed three pull requests.",
+        "error": null
+    }]);
+    state.schedules.details = Some(crate::schedules::Details {
+        tab: crate::schedules::DetailsTab::Inspect,
+        record: Some(Ok(serde_json::from_value(record).unwrap())),
+    });
+}
+
 fn schedules_form(state: &mut State) {
     schedules_empty(state);
     state.schedules_open_create();
@@ -1021,6 +1052,70 @@ pub(crate) fn explorer_files(s: &mut State) {
 pub(crate) static SCENES: SceneTable = &[
     ("default", default_scene),
     ("explorer-files", explorer_files),
+    ("explorer-changes", |s| {
+        explorer_files(s);
+        s.select_explorer_tab(crate::explorer::ExplorerTab::Changes);
+        let modified = paseo_protocol::checkout::ParsedDiffFile {
+            path: "src/main.rs".into(),
+            old_path: None,
+            is_new: false,
+            is_deleted: false,
+            additions: 12.,
+            deletions: 3.,
+            hunks: vec![],
+            status: None,
+        };
+        s.explorer_model_mut().changes = Some(Ok(vec![
+            modified.clone(),
+            paseo_protocol::checkout::ParsedDiffFile {
+                path: "tests/startup.rs".into(),
+                is_new: true,
+                additions: 28.,
+                deletions: 0.,
+                ..modified.clone()
+            },
+            paseo_protocol::checkout::ParsedDiffFile {
+                path: "docs/setup.md".into(),
+                is_deleted: true,
+                additions: 0.,
+                deletions: 17.,
+                ..modified.clone()
+            },
+            paseo_protocol::checkout::ParsedDiffFile {
+                path: "src/lib.rs".into(),
+                old_path: Some("src/core.rs".into()),
+                additions: 0.,
+                deletions: 0.,
+                ..modified
+            },
+        ]));
+    }),
+    ("explorer-search", |s| {
+        explorer_files(s);
+        let m = s.explorer_model_mut();
+        m.search = rune::TextEdit::new("src");
+        m.matches = ["src", "src/lib.rs", "src/main.rs"]
+            .into_iter()
+            .map(|path| m.entry(path).unwrap().clone())
+            .collect();
+    }),
+    ("file-tab", |s| {
+        explorer_files(s);
+        s.explorer_press_row("src/main.rs");
+        let key = (s.selected_workspace.clone(), "src/main.rs".into());
+        let file = s.files.get_mut(&key).unwrap();
+        file.reply(Ok(crate::bridge::FileReply::Content(paseo_protocol::FileExplorerFile {
+            path: key.1,
+            kind: "text".into(),
+            encoding: "utf-8".into(),
+            content: Some("fn main() {\n    println!(\"Hello!\");\n}\n".into()),
+            mime_type: None,
+            size: 38,
+            modified_at: "2026-01-01T00:00:00Z".into(),
+            revision: Some("1".into()),
+        })));
+        file.edit = rune::TextEdit::new("fn main() {\n    println!(\"Hello, Paseo!\");\n}\n");
+    }),
     ("explorer-rename", |s| {
         explorer_files(s);
         s.explorer_begin_rename("src/main.rs");
@@ -1054,6 +1149,8 @@ pub(crate) static SCENES: SceneTable = &[
     ("schedules-empty", schedules_empty),
     ("schedules-list", schedules_list),
     ("schedules-form", schedules_form),
+    ("schedules-ended", schedules_ended),
+    ("schedules-details", schedules_details),
     ("command-center", command_center_scene),
     ("import-session", crate::import_session_view::scene),
     ("composer-attachments", composer_attachments_scene),

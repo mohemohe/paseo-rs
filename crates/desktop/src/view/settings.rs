@@ -381,14 +381,15 @@ pub(crate) const SIDEBAR_GROUPINGS: &[(Grouping, &str, &str)] = &[
 
 pub(crate) fn sidebar_sorts(grouping: Grouping) -> &'static [(Sort, &'static str, &'static str)] {
     const SORTS: &[(Sort, &str, &str)] = &[
+        (Sort::Manual, "manual", "手動"),
         (Sort::Created, "created", "作成日時"),
         (Sort::LastPrompt, "last-prompt", "最後のプロンプト"),
         (Sort::Status, "status", "ステータス"),
         (Sort::StatusChange, "status-change", "ステータス変更"),
     ];
     match grouping {
-        Grouping::Project => &SORTS[..2],
-        Grouping::None => SORTS,
+        Grouping::Project => &SORTS[..3],
+        Grouping::None => &SORTS[1..],
         Grouping::Status => &[],
     }
 }
@@ -498,6 +499,53 @@ fn sidebar_page(state: &State, t: &Theme) -> El {
         Some(reset),
         t,
     ));
+
+    use crate::preferences::{SidebarChecksDisplay as Checks, SidebarWorkspaceTrailing as Trailing, WorkspaceTitleSource as Title};
+    use crate::state::update_settings;
+    let settings = &state.settings;
+    rows.push(sidebar_choices(
+        "settings-sidebar-title", "Title", settings.workspace_title_source,
+        &[(Title::Title, "title", "Title"), (Title::Branch, "branch", "Branch name")],
+        |state, value| update_settings(state, |s| s.workspace_title_source = value), t,
+    ));
+    type Item = fn(&mut crate::preferences::SidebarRowItems) -> &mut bool;
+    let items: [(&str, &str, Item); 6] = [
+        ("branch", "Branch", |i| &mut i.branch),
+        ("project", "Project", |i| &mut i.project),
+        ("host", "Host", |i| &mut i.host),
+        ("changeRequest", "Pull request", |i| &mut i.change_request),
+        ("services", "Services", |i| &mut i.services),
+        ("labels", "Labels", |i| &mut i.labels),
+    ];
+    let mut current = settings.sidebar_row_items;
+    for (key, label, item) in items {
+        let enabled = *item(&mut current);
+        let control = switch(format!("settings-sidebar-{key}"), label, enabled, false, t, move |state| {
+            update_settings(state, |s| *item(&mut s.sidebar_row_items) = !enabled);
+        });
+        rows.push(setting_row(label, None, Some(control), t));
+    }
+    rows.push(sidebar_choices(
+        "settings-sidebar-checks", "Checks", settings.sidebar_checks_display,
+        &[
+            (Checks::IconAndText, "iconAndText", "Icon and text"),
+            (Checks::Icon, "icon", "Icon only"),
+            (Checks::None, "none", "Hidden"),
+        ],
+        |state, value| update_settings(state, |s| s.sidebar_checks_display = value), t,
+    ));
+    for (choice, key, label) in [
+        (Trailing::Timestamp, "timestamp", "Last activity"),
+        (Trailing::Diff, "diff", "Diff stats"),
+    ] {
+        let enabled = settings.sidebar_workspace_trailing == choice;
+        let control = switch(format!("settings-sidebar-{key}"), label, enabled, false, t, move |state| {
+            update_settings(state, |s| {
+                s.sidebar_workspace_trailing = if enabled { Trailing::None } else { choice };
+            });
+        });
+        rows.push(setting_row(label, None, Some(control), t));
+    }
 
     page("settings-sidebar-page", "サイドバー", None, t)
         .child(section("settings-sidebar-display", "表示", t).child(card(

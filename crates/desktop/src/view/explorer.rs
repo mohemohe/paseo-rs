@@ -1,5 +1,6 @@
 //! Workspace explorer and its native Files tab.
 use super::{action_button, icon_button};
+use crate::explorer::Action;
 use crate::{
     State,
     explorer::{ExplorerTab, Kind, Listing, Model, ROOT, Row, Sort, visible_rows},
@@ -46,12 +47,18 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El 
             "ファイル".into(),
             icon(&icons::FOLDER, 16.).color(t.foreground),
             ExplorerTab::Files,
+        ))
+        .child(tab(
+            "explorer-tab-changes".into(),
+            "Changes".into(),
+            icon(&icons::GIT_BRANCH, 16.).color(t.foreground),
+            ExplorerTab::Changes,
         ));
     let mut body = col().grow(1.).min_h(0.).w_full();
     if current == ExplorerTab::Files {
         let empty = Model::default();
         let model = s.explorer_model().unwrap_or(&empty);
-        body = body.child(toolbar(s, model, t));
+        body = body.child(toolbar(s, model, t)).child(search_field(model, t, kit));
         if let Some(error) = &model.error {
             body = body.child(
                 row()
@@ -124,6 +131,21 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El 
                 .build(kit, layer);
         }
     }
+    if current == ExplorerTab::Changes {
+        body = body.child(
+            row()
+                .w_full()
+                .h(36.)
+                .px(8.)
+                .center_y()
+                .child(text("Uncommitted").font(type_scale::base()).color(t.foreground_muted))
+                .child(spacer())
+                .child(
+                    icon_button("explorer-refresh", &icons::ROTATE_CW, "Refresh", 28., 16., t.foreground_muted, t)
+                        .on_press(State::explorer_refresh),
+                ),
+        ).child(changes(s, t));
+    }
     for p in s.explorer_plugin_panels() {
         let id = ExplorerTab::Plugin {
             plugin_id: p.plugin_id.clone(),
@@ -157,6 +179,65 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El 
         .h_full()
         .child(el().w(1.).h_full().fill(t.border))
         .child(col().grow(1.).min_w(0.).h_full().child(tabs).child(body))
+}
+
+fn changes(s: &State, t: &Theme) -> El {
+    let mut list = col()
+        .key("explorer-changes")
+        .grow(1.)
+        .min_h(0.)
+        .w_full()
+        .scroll(ScrollSpec::default());
+    let message = match s.explorer_model().and_then(|m| m.changes.as_ref()) {
+        None => "Loading changes…",
+        Some(Err(message)) => message,
+        Some(Ok(files)) if files.is_empty() => "No changes to display",
+        Some(Ok(files)) => {
+            for file in files {
+                list.push_child(change_row(file, t));
+            }
+            return list;
+        }
+    };
+    list.child(text(message.to_owned()).px(8.).font(type_scale::base()).color(t.foreground_muted).wrap())
+}
+
+fn change_row(file: &paseo_protocol::checkout::ParsedDiffFile, t: &Theme) -> El {
+    let path = file.path.clone();
+    let (folder, name) = path.rsplit_once('/').unwrap_or((ROOT, &path));
+    let title = match &file.old_path {
+        Some(old) => format!("{old} → {name}"),
+        None => name.to_owned(),
+    };
+    let (status, color) = if file.is_deleted {
+        ("Deleted", t.status_danger)
+    } else if file.is_new {
+        ("New", t.status_success)
+    } else {
+        ("Modified", t.foreground_muted)
+    };
+    let item = row()
+        .key(format!("explorer-change-{path}"))
+        .label(format!("{path} {status}"))
+        .w_full()
+        .h(44.)
+        .px(8.)
+        .center_y()
+        .gap(6.)
+        .child(
+            col().grow(1.).min_w(0.)
+                .child(text(title).font(type_scale::base()).color(t.foreground).truncate())
+                .child(text(folder.to_owned()).font(type_scale::sm()).color(t.foreground_muted).truncate()),
+        )
+        .child(text(status).font(type_scale::sm()).color(color))
+        .child(text(format!("+{}", file.additions)).font(type_scale::sm()).color(t.status_success))
+        .child(text(format!("−{}", file.deletions)).font(type_scale::sm()).color(t.status_danger));
+    if file.is_deleted {
+        item
+    } else {
+        item.role("button").hover_fill(t.surface_hover)
+            .on_press(move |s: &mut State| s.open_file_tab(&path))
+    }
 }
 
 fn toolbar(s: &State, m: &Model, t: &Theme) -> El {
@@ -216,6 +297,41 @@ fn toolbar(s: &State, m: &Model, t: &Theme) -> El {
         )
 }
 
+fn search_field(m: &Model, t: &Theme, kit: &Kit) -> El {
+    let mut field = row().w_full().px(8.).py(4.).center_y().gap(4.).child(
+        TextInput::new(&m.search)
+            .label("Search files")
+            .placeholder("Search files")
+            .width(None)
+            .height(30.)
+            .text_style(type_scale::base())
+            .on_edit(|s: &mut State| &mut s.explorer_model_mut().search)
+            .on_change(|s: &mut State, tx| {
+                s.explorer_model_mut().search_changed(std::time::Instant::now());
+                tx.wake_after(crate::explorer::SEARCH_DELAY);
+            })
+            .on_key(|s: &mut State, e, _| {
+                if e.key != Key::Escape {
+                    return false;
+                }
+                s.explorer_model_mut().clear_search();
+                true
+            })
+            .build(kit)
+            .key("explorer-search")
+            .grow(1.)
+            .shrink()
+            .min_w(0.),
+    );
+    if !m.search.text.is_empty() {
+        field.push_child(
+            icon_button("explorer-clear", &icons::X, "Clear search", 24., 14., t.foreground_muted, t)
+                .on_press(|s: &mut State| s.explorer_model_mut().clear_search()),
+        );
+    }
+    field
+}
+
 fn tree(s: &State, m: &Model, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
     let mut list = col()
         .key("explorer-tree")
@@ -224,7 +340,17 @@ fn tree(s: &State, m: &Model, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
         .min_h(0.)
         .scroll(ScrollSpec::default());
     let rows = visible_rows(m);
-    if rows.is_empty() {
+    if rows.is_empty() && m.filtering() {
+        list.push_child(
+            text(m.empty_search_message().to_owned())
+                .font(type_scale::base())
+                .color(t.foreground_muted)
+                .wrap()
+                .w_full()
+                .px(12.)
+                .py(8.),
+        );
+    } else if rows.is_empty() {
         let message = match m.listings.get(ROOT) {
             Some(Listing::Loaded(entries)) if entries.is_empty() => "ファイルなし",
             Some(Listing::Loaded(_)) => "表示可能なファイルなし",
@@ -266,14 +392,21 @@ fn tree(s: &State, m: &Model, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
         .filter(|(path, _)| path == ROOT || m.entry(path).is_some());
     let mut menu = context_menu("explorer-menu", list, target.map(|v| v.1)).label("ファイル操作");
     if let Some((path, _)) = target {
-        for action in actions(
-            path == ROOT,
-            s.explorer_can_edit(),
-            s.explorer_can_duplicate(),
-        ) {
+        let kind = m.entry(path).map(|entry| &entry.kind);
+        let directory = kind == Some(&Kind::Directory);
+        let external = s.explorer_external_label(directory);
+        for action in s.explorer_actions(kind, external.is_some()) {
             let (key, label, glyph) = match action {
                 Action::File => ("file", "新規ファイル", &icons::FILE_PLUS),
                 Action::Folder => ("folder", "新規フォルダ", &icons::FOLDER_PLUS),
+                Action::Open => ("open", "Open file", &icons::FILE_TEXT),
+                Action::External => (
+                    "external",
+                    external.as_deref().unwrap_or_default(),
+                    &icons::CODE_XML,
+                ),
+                Action::Download => ("download", "Download", &icons::DOWNLOAD),
+                Action::AddToChat => ("add-to-chat", "Add to chat", &icons::MESSAGE_CIRCLE),
                 Action::Copy => ("copy", "パスをコピー", &icons::COPY),
                 Action::Relative => ("relative", "相対パスをコピー", &icons::COPY),
                 Action::Rename => ("rename", "名前を変更", &icons::PENCIL),
@@ -283,7 +416,7 @@ fn tree(s: &State, m: &Model, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
             let path = path.clone();
             let workspace = s.selected_workspace.clone();
             menu = menu.item(
-                MenuItem::new(label)
+                MenuItem::new(label.to_owned())
                     .key(format!("explorer-menu-{key}"))
                     .icon(glyph)
                     .on_select_tx(move |s: &mut State, tx| {
@@ -294,6 +427,10 @@ fn tree(s: &State, m: &Model, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
                         match action {
                             Action::File => s.explorer_begin_create(&path, Kind::File),
                             Action::Folder => s.explorer_begin_create(&path, Kind::Directory),
+                            Action::Open => s.explorer_press_row(&path),
+                            Action::External => s.explorer_open_external(&path, directory),
+                            Action::Download => s.explorer_download(&path),
+                            Action::AddToChat => s.explorer_add_to_chat(&path, tx),
                             Action::Copy | Action::Relative => {
                                 tx.copy(s.explorer_copy_path(&path, action == Action::Relative))
                             }
@@ -307,37 +444,6 @@ fn tree(s: &State, m: &Model, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
     }
     menu.on_close(|s: &mut State| s.explorer_model_mut().menu = None)
         .build(kit, layer)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Action {
-    File,
-    Folder,
-    Copy,
-    Relative,
-    Rename,
-    Duplicate,
-    Delete,
-}
-fn actions(root: bool, edit: bool, duplicate: bool) -> Vec<Action> {
-    use Action::*;
-    let mut items = vec![];
-    if edit {
-        items.extend([File, Folder]);
-    }
-    if !root {
-        items.extend([Copy, Relative]);
-        if edit {
-            items.push(Rename);
-        }
-        if duplicate {
-            items.push(Duplicate);
-        }
-        if edit {
-            items.push(Delete);
-        }
-    }
-    items
 }
 
 fn tree_row(item: Row, m: &Model, t: &Theme, kit: &Kit) -> El {
@@ -439,7 +545,8 @@ fn tree_row(item: Row, m: &Model, t: &Theme, kit: &Kit) -> El {
         );
     }
     let path = item.path.clone();
-    line.role("button")
+    let filtering = m.filtering();
+    line = line.role("button")
         .label(item.name.clone())
         .child(
             text(item.name)
@@ -447,26 +554,24 @@ fn tree_row(item: Row, m: &Model, t: &Theme, kit: &Kit) -> El {
                 .color(t.foreground)
                 .shrink()
                 .truncate(),
-        )
-        .on_press(move |s: &mut State| s.explorer_press_row(&path))
+        );
+    if filtering && let Some((directory, _)) = path.rsplit_once('/') {
+        line.push_child(
+            text(directory.to_owned())
+                .font(type_scale::sm())
+                .color(t.foreground_muted)
+                .shrink()
+                .truncate(),
+        );
+    }
+    line.on_press_tx(move |s: &mut State, tx| {
+            s.explorer_press_row(&path);
+            if filtering && dir {
+                tx.focus_when_shown(format!("explorer-row-{path}"), true);
+            }
+        })
         .on_secondary_press(move |s: &mut State, p, _| {
             s.explorer_model_mut().menu = Some((item.path.clone(), p))
         })
 }
 
-#[test]
-fn explorer_menu_capabilities() {
-    use Action::*;
-    assert_eq!(actions(true, true, true), [File, Folder]);
-    assert!(actions(true, false, true).is_empty());
-    assert_eq!(actions(false, false, false), [Copy, Relative]);
-    assert_eq!(actions(false, false, true), [Copy, Relative, Duplicate]);
-    assert_eq!(
-        actions(false, true, false),
-        [File, Folder, Copy, Relative, Rename, Delete]
-    );
-    assert_eq!(
-        actions(false, true, true),
-        [File, Folder, Copy, Relative, Rename, Duplicate, Delete]
-    );
-}

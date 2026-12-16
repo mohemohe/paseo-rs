@@ -8,20 +8,42 @@ use crate::{
 };
 use paseo_protocol::{
     OptionalNullable, ScheduleCadence, ScheduleCreateRequestPayload, ScheduleCreateTarget,
-    ScheduleIsolation, ScheduleNewAgentConfig, ScheduleNewAgentConfigPatch, ScheduleStatus,
-    ScheduleSummary, ScheduleTarget, ScheduleUpdateRequestPayload,
+    ScheduleIsolation, ScheduleNewAgentConfig, ScheduleNewAgentConfigPatch, ScheduleRunStatus,
+    ScheduleStatus, ScheduleSummary, ScheduleTarget, ScheduleUpdateRequestPayload, StoredSchedule,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Request {
     List(u64),
+    Inspect(String, u64),
+    /// Pushed by the bridge's existing agent subscription.
+    AgentDirectory,
     Create(Box<ScheduleCreateRequestPayload>),
     Update(Box<ScheduleUpdateRequestPayload>),
     Pause(String),
     Resume(String),
     Delete(String),
     RunNow(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Reply {
+    List(Vec<ScheduleSummary>),
+    Inspect(Option<Box<StoredSchedule>>),
+    AgentDirectory(BTreeSet<String>),
+    Changed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetailsTab {
+    Inspect,
+    Logs,
+}
+
+pub struct Details {
+    pub tab: DetailsTab,
+    pub record: Option<Result<Box<StoredSchedule>, String>>,
 }
 
 impl Request {
@@ -52,13 +74,14 @@ pub enum Segment {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Badge {
+    TargetGone,
     Active,
     Paused,
     Finished,
     Expired,
 }
 
-pub fn status_badge(row: &ScheduleSummary, now: i64) -> Badge {
+pub fn status_badge(row: &ScheduleSummary, now: i64, agents: Option<&BTreeSet<String>>) -> Badge {
     if row
         .expires_at
         .0
@@ -67,6 +90,11 @@ pub fn status_badge(row: &ScheduleSummary, now: i64) -> Badge {
         .is_some_and(|at| at <= now)
     {
         return Badge::Expired;
+    }
+    if let ScheduleTarget::Agent { agent_id } = &row.target
+        && agents.is_some_and(|ids| !ids.contains(agent_id))
+    {
+        return Badge::TargetGone;
     }
     match row.status {
         ScheduleStatus::Active => Badge::Active,
@@ -169,8 +197,78 @@ pub fn relative_time(timestamp: &str, now: i64) -> String {
     }
 }
 
+pub(crate) type Fields = Vec<(&'static str, String)>;
+
+fn short_agent(id: &str) -> String {
+    id.chars().take(7).collect()
+}
+
+pub(crate) fn inspect_fields(record: &StoredSchedule, now: i64) -> Fields {
+    let date = |at: &Option<String>| at.as_deref().map_or_else(|| "—".into(), |v| relative_time(v, now));
+    let cadence = match &record.cadence {
+        ScheduleCadence::Cron { expression, timezone } => match timezone {
+            Some(zone) => format!("cron:{expression} ({zone})"),
+            None => format!("cron:{expression}"),
+        },
+        ScheduleCadence::Every { every_ms } => format!("every:{every_ms}ms"),
+    };
+    let mut fields = vec![
+        ("Id", record.id.clone()),
+        ("Name", record.name.0.clone().unwrap_or_else(|| "—".into())),
+        ("Prompt", record.prompt.clone()),
+        ("Cadence", cadence),
+    ];
+    match &record.target {
+        ScheduleTarget::Agent { agent_id } => {
+            fields.push(("Target", format!("agent:{}", short_agent(agent_id))));
+        }
+        ScheduleTarget::NewAgent { config } => {
+            let model = config.model.as_ref().map(|m| format!("/{m}")).unwrap_or_default();
+            fields.push(("Target", format!("new-agent:{}{model}", config.provider)));
+            fields.push(("ArchiveOnFinish", config.archive_on_finish.unwrap_or(true).to_string()));
+        }
+    }
+    let status = match record.status {
+        ScheduleStatus::Active => "active",
+        ScheduleStatus::Paused => "paused",
+        ScheduleStatus::Completed => "completed",
+    };
+    fields.extend([
+        ("Status", status.into()),
+        ("CreatedAt", relative_time(&record.created_at, now)),
+        ("UpdatedAt", relative_time(&record.updated_at, now)),
+        ("NextRunAt", date(&record.next_run_at.0)),
+        ("LastRunAt", date(&record.last_run_at.0)),
+        ("PausedAt", date(&record.paused_at.0)),
+        ("ExpiresAt", date(&record.expires_at.0)),
+        ("MaxRuns", record.max_runs.0.map_or_else(|| "—".into(), |n| n.to_string())),
+        ("RunCount", record.runs.len().to_string()),
+    ]);
+    fields
+}
+
+pub(crate) fn log_fields(run: &paseo_protocol::ScheduleRun, now: i64) -> Fields {
+    let status = match run.status {
+        ScheduleRunStatus::Running => "running",
+        ScheduleRunStatus::Succeeded => "succeeded",
+        ScheduleRunStatus::Failed => "failed",
+    };
+    vec![
+        ("Run ID", run.id.clone()),
+        ("Status", status.into()),
+        ("Started", relative_time(&run.started_at, now)),
+        ("Agent", run.agent_id.0.as_deref().map_or_else(|| "—".into(), short_agent)),
+        ("Output", run.output.0.clone().unwrap_or_else(|| "—".into())),
+        ("Error", run.error.0.clone().unwrap_or_else(|| "—".into())),
+    ]
+}
+
 #[derive(Default)]
 pub struct Schedules {
+    // None until the current connection has delivered its initial agent directory.
+    pub(crate) agents: Option<BTreeSet<String>>,
+    pub details: Option<Details>,
+    inspect_generation: u64,
     pub list: ScheduleList,
     pub segment: Segment,
     pub open_row_menu: Option<String>,
@@ -204,7 +302,8 @@ impl Schedules {
         let mut visible: Vec<_> = rows
             .iter()
             .filter(|r| {
-                let active = matches!(status_badge(r, now), Badge::Active | Badge::Paused);
+                let badge = status_badge(r, now, self.agents.as_ref());
+                let active = matches!(badge, Badge::Active | Badge::Paused);
                 active == (self.segment == Segment::Active)
             })
             .collect();
@@ -241,7 +340,17 @@ impl Schedules {
 }
 
 impl State {
+    pub(crate) fn schedules_details(&mut self, id: &str, tab: DetailsTab) {
+        self.schedules.inspect_generation += 1;
+        self.schedules.details = Some(Details { tab, record: None });
+        let request = Request::Inspect(id.into(), self.schedules.inspect_generation);
+        if !send_host_command(self, BridgeCommand::Schedule(request.clone())) {
+            self.schedules_received(request, Err("Daemon disconnected".into()));
+        }
+    }
+
     pub(crate) fn open_schedules(&mut self) {
+        self.schedules.details = None;
         self.row_menu = None;
         self.open_menu = None;
         self.page = Page::Schedules;
@@ -461,13 +570,36 @@ impl State {
     pub(crate) fn schedules_received(
         &mut self,
         request: Request,
-        result: Result<Vec<ScheduleSummary>, String>,
+        result: Result<Reply, String>,
     ) {
         let schedules = &mut self.schedules;
+        if let Request::AgentDirectory = request {
+            if let Ok(Reply::AgentDirectory(ids)) = result {
+                schedules.agents = Some(ids);
+            }
+            return;
+        }
+        if let Request::Inspect(id, generation) = request {
+            if generation == schedules.inspect_generation
+                && let Some(details) = &mut schedules.details
+            {
+                details.record = Some(result.and_then(|reply| match reply {
+                    Reply::Inspect(Some(mut record)) => {
+                        record.runs.sort_by_cached_key(|run| {
+                            std::cmp::Reverse(iso_millis(&run.started_at))
+                        });
+                        Ok(record)
+                    }
+                    _ => Err(format!("Schedule not found: {id}")),
+                }));
+            }
+            return;
+        }
         if let Request::List(generation) = request {
             if generation == schedules.generation {
                 schedules.list = match result {
-                    Ok(rows) => ScheduleList::Loaded(rows),
+                    Ok(Reply::List(rows)) => ScheduleList::Loaded(rows),
+                    Ok(_) => ScheduleList::Failed("Unexpected schedule response".into()),
                     Err(message) => ScheduleList::Failed(message),
                 };
                 schedules.apply_optimistic();
@@ -498,6 +630,13 @@ impl State {
         let schedules = &mut self.schedules;
         schedules.generation += 1;
         schedules.running_now.clear();
+        schedules.agents = None;
+        schedules.inspect_generation += 1;
+        if let Some(details) = &mut schedules.details
+            && details.record.is_none()
+        {
+            details.record = Some(Err(reason.into()));
+        }
         while let Some(id) = schedules.busy.pop_first() {
             schedules.settle(&id, true)
         }
@@ -521,6 +660,10 @@ pub mod test_actions {
 
     pub fn open(state: &mut State) {
         state.open_schedules();
+    }
+
+    pub fn inspect(state: &mut State, id: &str) {
+        state.schedules_details(id, super::DetailsTab::Inspect);
     }
 
     pub fn create(state: &mut State, prompt: String, cwd: String, expression: String) {
@@ -1064,7 +1207,7 @@ mod tests {
             rx.try_recv(),
             Ok(BridgeCommand::Schedule(Request::Pause(_)))
         ));
-        s.schedules_received(Request::RunNow("s1".into()), Ok(vec![]));
+        s.schedules_received(Request::RunNow("s1".into()), Ok(Reply::Changed));
         assert!(s.schedules.running_now.is_empty());
         assert!(s.schedules.busy.contains("s1"));
     }
@@ -1146,6 +1289,71 @@ mod tests {
     }
 
     #[test]
+    fn row_actions_open_the_selected_details_tab() {
+        let mut state = State::default();
+        crate::scenes::schedules_list(&mut state);
+        let spec = crate::spec();
+        let mut rt = rune::Runtime::new(state, spec.view, spec.size, rune::Env::new(true, 1.0));
+        rt.frame(0.);
+        for (action, tab) in [("logs", DetailsTab::Logs), ("inspect", DetailsTab::Inspect)] {
+            rt.click("schedule-kebab-review");
+            rt.click(&format!("schedule-menu-{action}-review"));
+            assert_eq!(rt.state.schedules.details.as_ref().unwrap().tab, tab);
+            assert!(rt.find(&format!("schedule-{action}")).is_some());
+            rt.click("schedule-details-close");
+            assert!(rt.state.schedules.details.is_none());
+        }
+    }
+
+    #[test]
+    fn target_gone_requires_a_loaded_directory_and_ends_the_schedule() {
+        let mut row = summary(json!({"type":"agent","agentId":"abc"}));
+        let mut state = State::default();
+        state.schedules.list = ScheduleList::Loaded(vec![row.clone()]);
+        assert_eq!(status_badge(&row, 0, None), Badge::Active);
+        assert_eq!(status_badge(&row, 0, Some(&BTreeSet::from(["abc".into()]))), Badge::Active);
+        state.schedules_received(Request::AgentDirectory, Ok(Reply::AgentDirectory(BTreeSet::new())));
+        assert!(state.schedules.rows(0).is_empty());
+        state.schedules.segment = Segment::Ended;
+        assert_eq!(state.schedules.rows(0), [&row]);
+        for status in [ScheduleStatus::Active, ScheduleStatus::Paused, ScheduleStatus::Completed] {
+            row.status = status;
+            assert_eq!(status_badge(&row, 0, state.schedules.agents.as_ref()), Badge::TargetGone);
+        }
+        row.expires_at.0 = Some("1970-01-01T00:00:00Z".into());
+        assert_eq!(status_badge(&row, 0, state.schedules.agents.as_ref()), Badge::Expired);
+        state.schedules_disconnected("offline");
+        assert!(state.schedules.agents.is_none());
+    }
+
+    #[test]
+    fn details_show_cli_fields_and_newest_run_first() {
+        let mut data = json!(summary(json!({"type":"new-agent","config":{"provider":"claude","cwd":"/repo"}})));
+        data["runs"] = json!(["01","02"].map(|minute| json!({
+            "id":minute,"scheduledFor":"","startedAt":format!("1970-01-01T00:{minute}:00Z"),
+            "endedAt":null,"status":"failed","agentId":"abcdefghi","output":"partial","error":"failed"
+        })));
+        let mut record: StoredSchedule = serde_json::from_value(data).unwrap();
+        let fields = inspect_fields(&record, 0);
+        assert!(fields.contains(&("ArchiveOnFinish", "true".into())));
+        assert!(fields.contains(&("RunCount", "2".into())));
+        record.target = ScheduleTarget::Agent { agent_id: "abc".into() };
+        assert!(!inspect_fields(&record, 0).iter().any(|(key,_)| *key == "ArchiveOnFinish"));
+        let mut state = State::default();
+        state.schedules.details = Some(Details { tab: DetailsTab::Logs, record: None });
+        state.schedules_received(Request::Inspect("s1".into(), 0), Ok(Reply::Inspect(Some(Box::new(record)))));
+        state.schedules_received(Request::Inspect("older".into(), 1), Err("stale".into()));
+        let details = state.schedules.details.unwrap();
+        assert_eq!(details.tab, DetailsTab::Logs);
+        let record = details.record.unwrap().unwrap();
+        assert_eq!(record.runs[0].id, "02");
+        assert_eq!(log_fields(&record.runs[0], 180_000), [
+            ("Run ID","02".into()), ("Status","failed".into()), ("Started","1m ago".into()),
+            ("Agent","abcdefg".into()), ("Output","partial".into()), ("Error","failed".into()),
+        ]);
+    }
+
+    #[test]
     fn segments_order_and_badge_precedence() {
         let mut first =
             summary(json!({"type":"new-agent","config":{"provider":"claude","cwd":"/repo"}}));
@@ -1156,8 +1364,8 @@ mod tests {
         let mut last = first.clone();
         last.status = ScheduleStatus::Completed;
         last.expires_at.0 = Some(second.created_at.clone());
-        assert_eq!(status_badge(&last, 0), Badge::Finished);
-        assert_eq!(status_badge(&last, 86_400_000), Badge::Expired);
+        assert_eq!(status_badge(&last, 0, None), Badge::Finished);
+        assert_eq!(status_badge(&last, 86_400_000, None), Badge::Expired);
         let mut schedules = Schedules {
             list: ScheduleList::Loaded(vec![first, second, last]),
             ..Default::default()
@@ -1166,13 +1374,13 @@ mod tests {
             schedules
                 .rows(0)
                 .iter()
-                .map(|r| status_badge(r, 0))
+                .map(|r| status_badge(r, 0, None))
                 .collect::<Vec<_>>(),
             [Badge::Paused, Badge::Active]
         );
         schedules.segment = Segment::Ended;
         assert_eq!(schedules.rows(0).len(), 1);
-        assert_eq!(status_badge(schedules.rows(0)[0], 0), Badge::Finished);
+        assert_eq!(status_badge(schedules.rows(0)[0], 0, None), Badge::Finished);
     }
 
     #[test]
@@ -1187,7 +1395,7 @@ mod tests {
             panic!()
         };
         let row = summary(json!({"type":"new-agent","config":{"provider":"claude","cwd":"/repo"}}));
-        state.schedules_received(list, Ok(vec![row]));
+        state.schedules_received(list, Ok(Reply::List(vec![row])));
         state.schedules_pause("s1");
         assert_eq!(
             state.schedules.get("s1").unwrap().status,

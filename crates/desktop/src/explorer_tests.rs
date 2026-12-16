@@ -87,6 +87,122 @@ fn listing(rx: &Receiver<BridgeCommand>, expected: &str) -> u64 {
 }
 
 #[test]
+fn download_uses_basename_and_respects_cancellation() {
+    let (mut state, rx) = fixture();
+    state.explorer_download_with("src/test.txt", |_| None);
+    assert!(rx.try_recv().is_err());
+    state.explorer_download_with("src/test.txt", |name| {
+        assert_eq!(name, "test.txt");
+        Some("copy.txt".into())
+    });
+    let BridgeCommand::ExplorerDownload {
+        path, destination, ..
+    } = rx.try_recv().unwrap()
+    else {
+        panic!("expected download")
+    };
+    assert_eq!(path, "src/test.txt");
+    assert_eq!(destination, std::path::Path::new("copy.txt"));
+}
+
+#[test]
+fn changes_refresh_on_selection_button_and_workspace_update_is_independent_of_tree() {
+    let (mut s, rx) = fixture();
+    let id = s.selected_workspace.clone();
+    s.toggle_explorer();
+    let tree_request = listing(&rx, ROOT);
+    let next_changes = || {
+        rx.try_iter().find_map(|command| match command {
+            BridgeCommand::ExplorerChanges { workspace, generation, .. } => {
+                assert_eq!(workspace, id);
+                Some(generation)
+            }
+            _ => None,
+        })
+    };
+    s.select_explorer_tab(ExplorerTab::Changes);
+    assert_eq!(s.explorer_tab(), ExplorerTab::Changes);
+    let first = next_changes().unwrap();
+    s.explorer_refresh();
+    let second = next_changes().unwrap();
+    s.apply_explorer(&id, ROOT, tree_request, Ok(ExplorerReply::Listed(vec![])));
+    s.apply_explorer(&id, ROOT, second, Ok(ExplorerReply::Changes(vec![])));
+    s.apply_explorer(&id, ROOT, first, Err("stale".into()));
+    let model = s.explorer_model().unwrap();
+    assert_eq!(model.changes, Some(Ok(vec![])));
+    assert_eq!(model.listings[ROOT], Listing::Loaded(vec![]));
+    s.apply_explorer("elsewhere", ROOT, 0, Ok(ExplorerReply::CheckoutUpdated));
+    assert!(next_changes().is_none());
+    s.apply_explorer(&id, ROOT, 0, Ok(ExplorerReply::CheckoutUpdated));
+    let third = next_changes().unwrap();
+    s.apply_explorer(&id, ROOT, third, Err("Not a git repository".into()));
+    assert_eq!(s.explorer_model().unwrap().changes, Some(Err("Not a git repository".into())));
+    s.select_explorer_tab(ExplorerTab::Files);
+    s.apply_explorer(&id, ROOT, 0, Ok(ExplorerReply::CheckoutUpdated));
+    assert!(next_changes().is_none());
+}
+
+#[test]
+fn explorer_search_debounces_and_reveals_nested_matches() {
+    use paseo_protocol::{DirectorySuggestionEntry, DirectorySuggestionKind};
+    let (mut s, rx) = fixture();
+    let id = s.selected_workspace.clone();
+    let now = Instant::now();
+    let m = s.explorer_model_mut();
+    m.search = rune::TextEdit::new("a");
+    m.search_changed(now);
+    assert!(!s.poll_explorer_search(now + Duration::from_millis(99)));
+    assert!(rx.try_recv().is_err());
+    assert!(s.poll_explorer_search(now + SEARCH_DELAY));
+    let BridgeCommand::ExplorerSearch { generation: first, .. } = rx.try_recv().unwrap() else {
+        panic!("missing search");
+    };
+    let m = s.explorer_model_mut();
+    m.search = rune::TextEdit::new(" api ");
+    m.search_changed(now + SEARCH_DELAY);
+    s.apply_explorer(&id, "a", first, Err("stale".into()));
+    assert_eq!(s.explorer_model().unwrap().empty_search_message(), "Searching files...");
+    assert!(s.poll_explorer_search(now + SEARCH_DELAY * 2));
+    let BridgeCommand::ExplorerSearch { query, cwd, generation, .. } = rx.try_recv().unwrap() else {
+        panic!("missing second search");
+    };
+    assert_eq!(query, "api");
+    assert_eq!(cwd, s.selected_workspace().unwrap().path);
+    s.apply_explorer(&id, &query, generation, Ok(ExplorerReply::Matches(vec![
+        DirectorySuggestionEntry { path: "src/api.rs".into(), kind: DirectorySuggestionKind::File },
+        DirectorySuggestionEntry { path: "src/api".into(), kind: DirectorySuggestionKind::Directory },
+    ])));
+    assert_eq!(names(s.explorer_model().unwrap()), ["api.rs", "api"]);
+    s.explorer_press_row("src/api.rs");
+    assert!(s.file_tab("src/api.rs").is_some());
+    s.explorer_press_row("src/api");
+    let m = s.explorer_model().unwrap();
+    assert!(!m.filtering());
+    assert!(m.expanded.contains("src") && m.expanded.contains("src/api"));
+    assert_eq!(m.selected.as_deref(), Some("src/api"));
+    listing(&rx, "src/api");
+    listing(&rx, "src");
+}
+
+#[test]
+fn explorer_search_escape_restores_tree() {
+    let mut state = State::default();
+    state.toggle_explorer();
+    let m = state.explorer_model_mut();
+    m.listings.insert(ROOT.into(), root());
+    m.search = rune::TextEdit::new("beta");
+    m.search_changed(Instant::now());
+    let mut rt = rune::Runtime::new(state, crate::view, (1280.0, 800.0), rune::Env::new(true, 1.0));
+    rt.frame(0.);
+    rt.update(|_, tx| tx.focus("explorer-search", false));
+    rt.key(rune::Key::Escape.into());
+    rt.frame(0.);
+    let m = rt.state.explorer_model().unwrap();
+    assert!(m.search.text.is_empty() && m.search_due.is_none());
+    assert_eq!(names(m), ["z", ".env", "alpha", "Beta"]);
+}
+
+#[test]
 fn lazy_loading_refresh_and_stale_results() {
     let (mut s, rx) = fixture();
     let id = s.selected_workspace.clone();
@@ -172,6 +288,70 @@ fn mutations_relist_and_remap_only_descendants() {
     };
     s.apply_explorer(&id, "moved", generation, Err("denied".into()));
     assert_eq!(s.explorers[&id].error.as_deref(), Some("denied"));
+}
+
+#[test]
+fn explorer_menu_capabilities() {
+    use crate::state::{ActiveTab, WorkspaceTab};
+    use Action::*;
+    let (mut s, _rx) = fixture();
+    assert_eq!(s.explorer_actions(None, true), [File, Folder]);
+    assert_eq!(
+        s.explorer_actions(Some(&Kind::Directory), true),
+        [File, Folder, External, Copy, Relative, Rename, Delete]
+    );
+    s.server_info.as_mut().unwrap().features.insert("fsEntryDuplicate".into());
+    assert_eq!(
+        s.explorer_actions(Some(&Kind::File), true),
+        [File, Folder, Open, External, Copy, Relative, Download, AddToChat, Rename, Duplicate, Delete]
+    );
+    s.active_tab = ActiveTab::Other(WorkspaceTab::File { path: "a".into() });
+    s.server_info.as_mut().unwrap().features = ["fsEntryDuplicate".into()].into();
+    assert!(s.explorer_actions(None, false).is_empty());
+    assert_eq!(
+        s.explorer_actions(Some(&Kind::File), false),
+        [Open, Copy, Relative, Download, Duplicate]
+    );
+    s.server_info = None;
+    assert_eq!(s.explorer_actions(Some(&Kind::Directory), false), [Copy, Relative]);
+    s.active_tab = ActiveTab::Other(WorkspaceTab::NewAgent { id: 1 });
+    assert!(s.explorer_actions(Some(&Kind::File), false).contains(&AddToChat));
+}
+
+#[test]
+fn explorer_chat_replaces_selection_and_skips_non_chat_tabs() {
+    use crate::state::{ActiveTab, WorkspaceTab};
+    let mut s = State::default();
+    let edit = s.selected_composer_mut();
+    edit.replace_text("See this now".to_owned());
+    edit.set_selection(3, 9);
+    let mut tx = rune::Tx::default();
+    s.explorer_add_to_chat("src/lib.rs", &mut tx);
+    assert_eq!(s.composer.text, "See @src/lib.rs now");
+    assert_eq!(s.composer.focus, "See @src/lib.rs ".len());
+    s.active_tab = ActiveTab::Other(WorkspaceTab::Setup);
+    s.explorer_add_to_chat("other", &mut tx);
+    assert_eq!(s.composer.text, "See @src/lib.rs now");
+}
+
+#[test]
+fn explorer_external_open_records_only_local_targets() {
+    use crate::state::MockOutgoingAction;
+    let mut s = State::default();
+    let folder = s.explorer_copy_path("src", false);
+    let file = s.explorer_copy_path("src/lib.rs", false);
+    assert_eq!(s.explorer_external_label(true).as_deref(), Some("Open in VS Code"));
+    s.explorer_open_external("src", true);
+    s.explorer_open_external("src/lib.rs", false);
+    assert!(matches!(
+        s.outgoing_actions.as_slice(),
+        [MockOutgoingAction::OpenInEditorRequested { path: dir, .. },
+         MockOutgoingAction::OpenFileRequested { path, .. }] if dir == &folder && path == &file
+    ));
+    s.row_actions.local = false;
+    assert!(s.explorer_external_label(false).is_none());
+    s.explorer_open_external("src", true);
+    assert_eq!(s.outgoing_actions.len(), 2);
 }
 
 #[test]

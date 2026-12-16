@@ -21,6 +21,61 @@ fn runtime(state: State) -> Runtime<State> {
     rt
 }
 
+#[test]
+fn manual_workspace_drag_and_number_badges() {
+    use crate::sidebar_layout::Sort;
+    let mut state = State::default();
+    state.set_sidebar_sort(Sort::Manual);
+    let mut rt = runtime(state);
+    rt.state.sidebar_numbers = true;
+    rt.frame(0.016);
+    assert!(rt.find("workspace-ws-paseo-shortcut").is_some());
+    rt.state.sidebar_numbers = false;
+    rt.frame(0.016);
+    drag_sidebar(&mut rt, "workspace-ws-plugins", "workspace-ws-paseo", true);
+    let order = crate::shortcuts::sidebar_workspace_order(&rt.state);
+    let index = |id: &str| order.iter().position(|k| k == id).unwrap();
+    assert!(index("ws-plugins") > index("ws-paseo"));
+    assert_eq!(rt.state.prefs.sidebar_order(), rt.state.sidebar_order);
+
+    // Drop over a child. Its own target rejects section payloads, so the
+    // enclosing project must receive this drag.
+    drag_sidebar(
+        &mut rt,
+        "project-proj-dotfiles",
+        "workspace-ws-awayuki-spec",
+        true,
+    );
+    let projects = &rt.state.sidebar_order.project_order;
+    let position = |id: &str| projects.iter().position(|k| k == id).unwrap();
+    assert!(position("proj-dotfiles") > position("proj-awayuki"));
+
+    let mut state = State::default();
+    state.workspaces[0].pinned_at = Some("2026-12-02T00:00:00Z".into());
+    let mut rt = runtime(state);
+    drag_sidebar(&mut rt, "workspace-ws-paseo", "workspace-ws-archlinux", true);
+    assert_eq!(
+        rt.state.prefs.sidebar_order().pinned_workspace_order,
+        [":ws-archlinux", ":ws-paseo"]
+    );
+}
+
+fn drag_sidebar(rt: &mut Runtime<State>, source: &str, target: &str, after: bool) {
+    let [x, y, w, h] = rt.presented(source).unwrap().0;
+    let [_, top, _, height] = rt.presented(target).unwrap().0;
+    let x = x + w * 0.4;
+    let end = top + height * if after { 0.8 } else { 0.2 };
+    rt.pointer_down(x, y + h / 2.);
+    rt.pointer_move(x, end);
+    rt.frame(0.016);
+    rt.pointer_move(x, end);
+    rt.frame(0.016);
+    assert!(rt.state.sidebar_drop.is_some());
+    rt.pointer_up(x, end);
+    rt.frame(0.016);
+    assert!(rt.state.sidebar_drop.is_none());
+}
+
 fn type_text(rt: &mut Runtime<State>, value: &str) {
     for ch in value.chars() {
         rt.key(KeyEvent::from(Key::Text(ch.to_string())));
@@ -65,7 +120,7 @@ fn mock_sidebar_groups_like_the_screenshot() {
         "workspace-ws-plugins-status",
         "workspace-ws-awayuki-spec-pr",
         "workspace-ws-awayuki-spec-checks",
-        "workspace-ws-paseo-diff",
+        "workspace-ws-paseo-timestamp",
         "sidebar-usage-row",
     ] {
         assert!(rt.find(key).is_some(), "{key} is shown");
@@ -125,6 +180,37 @@ fn mock_sidebar_groups_like_the_screenshot() {
         .find(|workspace| workspace.id == "ws-plugins")
         .unwrap();
     assert_eq!(effective_status(running), StatusBucket::Running);
+}
+
+#[test]
+fn sidebar_display_choices_control_independent_row_details() {
+    use crate::preferences::{SidebarChecksDisplay, SidebarWorkspaceTrailing};
+    let mut rt = runtime(State::default());
+    assert!(rt.find("workspace-ws-paseo-branch").is_none());
+    assert!(rt.find("workspace-ws-paseo-diff").is_none());
+    assert!(rt.find("workspace-ws-plugins-status-running-arc").is_some());
+
+    let settings = &mut rt.state.settings;
+    settings.sidebar_workspace_trailing = SidebarWorkspaceTrailing::Diff;
+    settings.sidebar_row_items.branch = true;
+    settings.sidebar_row_items.project = true;
+    settings.sidebar_row_items.change_request = false;
+    settings.sidebar_checks_display = SidebarChecksDisplay::Icon;
+    rt.frame(0.016);
+    for key in ["workspace-ws-paseo-branch", "workspace-ws-paseo-project",
+                "workspace-ws-paseo-diff", "workspace-ws-awayuki-spec-checks"] {
+        assert!(rt.find(key).is_some(), "{key}");
+    }
+    assert!(rt.find("workspace-ws-awayuki-spec-pr").is_none());
+    assert!(rt.find("workspace-ws-paseo-timestamp").is_none());
+    let mut hidden = State::default();
+    hidden.settings.sidebar_workspace_trailing = SidebarWorkspaceTrailing::None;
+    hidden.settings.sidebar_checks_display = SidebarChecksDisplay::None;
+    let rt = runtime(hidden);
+    assert!(rt.find("workspace-ws-awayuki-spec-checks").is_none());
+    assert!(rt.find("workspace-ws-paseo-diff").is_none());
+    assert!(rt.find("workspace-ws-paseo-timestamp").is_none());
+    assert!(rt.find("workspace-ws-paseo-menu-button").is_some());
 }
 
 #[test]

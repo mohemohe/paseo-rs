@@ -1015,6 +1015,9 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
         [
             "default",
             "explorer-files",
+            "explorer-changes",
+            "explorer-search",
+            "file-tab",
             "explorer-rename",
             "session-streaming",
             "timeline-lightbox",
@@ -1041,6 +1044,8 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "schedules-empty",
             "schedules-list",
             "schedules-form",
+            "schedules-ended",
+            "schedules-details",
             "command-center",
             "import-session",
             "composer-attachments",
@@ -1149,10 +1154,14 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
         assert_eq!(rt.find("workspace-setup-panel").is_some(), setup_tab);
         assert_eq!(
             rt.find("timeline-scroll").is_some(),
-            !plugin_tab && !setup_tab,
+            !plugin_tab && !setup_tab && name != "file-tab",
             "{name} renders the timeline only on agent tabs"
         );
-        assert_eq!(rt.find("explorer").is_some(), name.starts_with("explorer-"));
+        assert_eq!(rt.find("file-panel").is_some(), name == "file-tab");
+        assert_eq!(
+            rt.find("explorer").is_some(),
+            name.starts_with("explorer-") || name == "file-tab"
+        );
         assert_eq!(rt.find("explorer-draft").is_some(), name == "explorer-rename");
         match name {
             "composer-queue" => {

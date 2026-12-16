@@ -19,6 +19,7 @@ mod desktop_import_session;
 mod desktop_setup;
 mod directory_bootstrap_retry;
 mod explorer_bridge;
+mod file_tab_bridge;
 mod headless_snapshots;
 mod owned_subscriptions;
 mod permission_detail;

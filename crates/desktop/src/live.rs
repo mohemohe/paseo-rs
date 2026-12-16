@@ -720,6 +720,20 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     if state.turn_overlay.expire(seconds) {
         changed = true;
     }
+    if state.settings.sidebar_workspace_trailing == crate::preferences::SidebarWorkspaceTrailing::Timestamp
+        && state.sidebar_visible()
+        && state.workspaces.iter().any(|w| w.status_entered_at.is_some())
+    {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let ms = now.as_millis() as i64;
+        tx.wake_after(Duration::from_millis(60_000 - (ms as u64 % 60_000)));
+        if state.sidebar_now_ms / 60_000 != ms / 60_000 {
+            state.sidebar_now_ms = ms;
+            changed = true;
+        }
+    }
     if tick_running_elapsed(state, tx) {
         changed = true;
     }

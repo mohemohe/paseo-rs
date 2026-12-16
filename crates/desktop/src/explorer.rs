@@ -7,11 +7,31 @@ use crate::{
 };
 pub(crate) use paseo_protocol::{FileExplorerEntry as Entry, FileExplorerEntryKind as Kind};
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
+
+pub(crate) const SEARCH_DELAY: Duration = Duration::from_millis(100);
 
 pub(crate) const ROOT: &str = ".";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Action {
+    File,
+    Folder,
+    Open,
+    External,
+    Copy,
+    Relative,
+    Download,
+    AddToChat,
+    Rename,
+    Duplicate,
+    Delete,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ExplorerTab {
     Files,
+    Changes,
     Plugin { plugin_id: String, panel_id: String },
 }
 
@@ -44,6 +64,9 @@ pub(crate) enum Draft {
 
 #[derive(Debug)]
 pub(crate) struct Model {
+    changes_selected: bool,
+    changes_request: Option<u64>,
+    pub(crate) changes: Option<Result<Vec<paseo_protocol::checkout::ParsedDiffFile>, String>>,
     pub(crate) listings: BTreeMap<String, Listing>,
     pub(crate) expanded: BTreeSet<String>,
     pub(crate) selected: Option<String>,
@@ -54,6 +77,11 @@ pub(crate) struct Model {
     pub(crate) error: Option<String>,
     pub(crate) menu: Option<(String, rune::PointerPress)>,
     pub(crate) input: rune::TextEdit,
+    pub(crate) search: rune::TextEdit,
+    pub(crate) matches: Vec<Entry>,
+    search_due: Option<Instant>,
+    search_request: Option<u64>,
+    search_error: Option<String>,
     requests: BTreeMap<String, u64>,
     mutations: BTreeSet<u64>,
 }
@@ -62,6 +90,9 @@ impl Default for Model {
     fn default() -> Self {
         Self {
             listings: BTreeMap::new(),
+            changes_selected: false,
+            changes_request: None,
+            changes: None,
             expanded: BTreeSet::new(),
             selected: None,
             sort: Sort::Name,
@@ -71,6 +102,11 @@ impl Default for Model {
             error: None,
             menu: None,
             input: Default::default(),
+            search: Default::default(),
+            matches: vec![],
+            search_due: None,
+            search_request: None,
+            search_error: None,
             requests: BTreeMap::new(),
             mutations: BTreeSet::new(),
         }
@@ -101,7 +137,37 @@ fn under(path: &str, base: &str) -> bool {
 }
 
 impl Model {
+    pub(crate) fn filtering(&self) -> bool {
+        !self.search.text.trim().is_empty()
+    }
+
+    pub(crate) fn search_changed(&mut self, now: Instant) {
+        self.menu = None;
+        self.search_request = None;
+        self.search_error = None;
+        self.search_due = self.filtering().then_some(now + SEARCH_DELAY);
+        if !self.filtering() {
+            self.matches.clear();
+        }
+    }
+
+    pub(crate) fn clear_search(&mut self) {
+        self.search = Default::default();
+        self.search_changed(Instant::now());
+    }
+
+    pub(crate) fn empty_search_message(&self) -> &str {
+        if self.search_due.is_some() || self.search_request.is_some() {
+            "Searching files..."
+        } else {
+            self.search_error.as_deref().unwrap_or("No matching files")
+        }
+    }
+
     pub(crate) fn entry(&self, path: &str) -> Option<&Entry> {
+        if let Some(entry) = self.matches.iter().find(|e| e.path == path) {
+            return Some(entry);
+        }
         let Listing::Loaded(entries) = self.listings.get(parent(path))? else {
             return None;
         };
@@ -156,6 +222,29 @@ impl Model {
 
 /// Create uses an empty path as its draft key. Rename retains the original path.
 pub(crate) fn visible_rows(model: &Model) -> Vec<Row> {
+    if model.filtering() {
+        return model
+            .matches
+            .iter()
+            .filter(|e| model.show_hidden || !e.path.split('/').any(|part| part.starts_with('.')))
+            .map(|e| {
+                let edit = match &model.draft {
+                    Some(Draft::Rename { path, text }) if path == &e.path => Some(text),
+                    _ => None,
+                };
+                Row {
+                    path: e.path.clone(),
+                    name: edit.unwrap_or(&e.name).clone(),
+                    kind: e.kind.clone(),
+                    depth: 0,
+                    expanded: false,
+                    loading: false,
+                    editing: edit.is_some(),
+                    error: false,
+                }
+            })
+            .collect();
+    }
     fn walk(m: &Model, dir: &str, depth: usize, rows: &mut Vec<Row>) {
         if let Some(Draft::Create { parent, kind, text }) = &m.draft
             && parent == dir
@@ -233,6 +322,9 @@ pub(crate) fn visible_rows(model: &Model) -> Vec<Row> {
 
 impl State {
     pub(crate) fn explorer_tab(&self) -> ExplorerTab {
+        if self.explorer_model().is_some_and(|m| m.changes_selected) {
+            return ExplorerTab::Changes;
+        }
         self.explorer_panels
             .get(&self.selected_workspace)
             .filter(|(plugin, panel)| {
@@ -264,8 +356,9 @@ impl State {
     }
 
     pub(crate) fn select_explorer_tab(&mut self, tab: ExplorerTab) {
+        self.explorer_model_mut().changes_selected = tab == ExplorerTab::Changes;
         match tab {
-            ExplorerTab::Files => {
+            ExplorerTab::Files | ExplorerTab::Changes => {
                 self.explorer_panels.remove(&self.selected_workspace);
             }
             ExplorerTab::Plugin {
@@ -281,6 +374,10 @@ impl State {
     }
 
     pub(crate) fn ensure_explorer_root(&mut self) {
+        if self.explorer_open && self.explorer_tab() == ExplorerTab::Changes {
+            self.refresh_changes();
+            return;
+        }
         if self.explorer_open
             && self.explorer_tab() == ExplorerTab::Files
             && self.selected_workspace().is_some()
@@ -291,12 +388,17 @@ impl State {
     }
 
     pub(crate) fn reconnect_explorer(&mut self) {
+        if self.explorer_open && self.explorer_tab() == ExplorerTab::Changes {
+            self.refresh_changes();
+            return;
+        }
         if self.explorer_open
             && self.explorer_tab() == ExplorerTab::Files
             && self.selected_workspace().is_some()
         {
             self.ensure_directory(ROOT);
             self.load_visible_expansions(true);
+            self.search_explorer();
         }
     }
 
@@ -356,9 +458,59 @@ impl State {
         }
     }
 
+    pub(crate) fn poll_explorer_search(&mut self, now: Instant) -> bool {
+        if self.explorer_model().and_then(|m| m.search_due).is_some_and(|due| now >= due) {
+            self.search_explorer();
+            return true;
+        }
+        false
+    }
+
+    fn search_explorer(&mut self) {
+        let Some(ws) = self.selected_workspace() else {
+            return;
+        };
+        let Some(m) = self.explorer_model().filter(|m| m.filtering()) else {
+            return;
+        };
+        let generation = self.explorer_generation + 1;
+        let command = BridgeCommand::ExplorerSearch {
+            workspace: ws.id.clone(),
+            cwd: ws.path.clone(),
+            query: m.search.text.trim().to_owned(),
+            generation,
+        };
+        self.explorer_generation = generation;
+        let sent = self.bridge_commands.as_ref().is_some_and(|tx| tx.send(command).is_ok());
+        let m = self.explorer_model_mut();
+        m.search_due = None;
+        m.search_request = sent.then_some(generation);
+        m.search_error = None;
+        if !sent {
+            m.matches.clear();
+            m.search_error = Some("Daemon unavailable".into());
+        }
+    }
+
+    fn reveal_explorer_directory(&mut self, mut path: &str) {
+        let m = self.explorer_model_mut();
+        m.clear_search();
+        m.selected = Some(path.into());
+        while path != ROOT {
+            self.explorer_model_mut().expanded.insert(path.into());
+            self.ensure_directory(path);
+            path = parent(path);
+        }
+        self.ensure_directory(ROOT);
+    }
+
     pub(crate) fn explorer_press_row(&mut self, path: &str) {
         let m = self.explorer_model_mut();
         if m.entry(path).is_some_and(|e| e.kind == Kind::Directory) {
+            if m.filtering() {
+                self.reveal_explorer_directory(path);
+                return;
+            }
             if !m.expanded.remove(path) {
                 m.expanded.insert(path.into());
                 self.ensure_directory(path);
@@ -366,10 +518,36 @@ impl State {
             }
         } else {
             m.selected = Some(path.into());
+            self.open_file_tab(path);
+        }
+    }
+
+    fn refresh_changes(&mut self) {
+        if !self.live_mode {
+            return;
+        }
+        let Some(cwd) = self.selected_workspace().map(|ws| ws.path.clone()) else {
+            return;
+        };
+        self.explorer_generation += 1;
+        let generation = self.explorer_generation;
+        let workspace = self.selected_workspace.clone();
+        self.explorer_model_mut().changes_request = Some(generation);
+        let command = BridgeCommand::ExplorerChanges {
+            workspace: workspace.clone(),
+            cwd,
+            generation,
+        };
+        if !self.bridge_commands.as_ref().is_some_and(|tx| tx.send(command).is_ok()) {
+            self.apply_explorer(&workspace, ROOT, generation, Err("Daemon unavailable".into()));
         }
     }
 
     pub(crate) fn explorer_refresh(&mut self) {
+        if self.explorer_tab() == ExplorerTab::Changes {
+            self.refresh_changes();
+            return;
+        }
         let id = self.selected_workspace.clone();
         let m = self.explorer_model_mut();
         let expanded: BTreeSet<_> = m
@@ -382,6 +560,7 @@ impl State {
             m.listings.remove(path);
             m.requests.remove(path);
         }
+        self.search_explorer();
         self.list_explorer(&id, ROOT);
         for path in expanded {
             self.list_explorer(&id, &path);
@@ -427,6 +606,10 @@ impl State {
         } else {
             anchor
         };
+        if m.filtering() {
+            self.reveal_explorer_directory(dir);
+        }
+        let m = self.explorer_model_mut();
         if dir != ROOT {
             m.expanded.insert(dir.into());
         }
@@ -499,6 +682,39 @@ impl State {
         });
     }
 
+    pub(crate) fn explorer_download(&mut self, path: &str) {
+        if !self.live_mode || rune::is_headless() {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        self.explorer_download_with(path, |name| {
+            rfd::FileDialog::new().set_file_name(name).save_file()
+        });
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = path;
+            self.explorer_model_mut().error = Some("Save dialog unavailable".into());
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn explorer_download_with(
+        &mut self,
+        path: &str,
+        choose: impl FnOnce(&str) -> Option<std::path::PathBuf>,
+    ) {
+        let Some(destination) = choose(path.rsplit('/').next().unwrap_or(path)) else {
+            return;
+        };
+        self.mutate_explorer(|workspace, cwd, generation| BridgeCommand::ExplorerDownload {
+            workspace,
+            cwd,
+            generation,
+            path: path.into(),
+            destination,
+        });
+    }
+
     pub(crate) fn explorer_duplicate(&mut self, path: &str) {
         if self.explorer_can_duplicate() {
             self.mutate_explorer(
@@ -533,6 +749,107 @@ impl State {
                 path,
             });
         }
+    }
+
+    fn explorer_chat_target(&self) -> bool {
+        use crate::state::{ActiveTab, WorkspaceTab};
+        matches!(
+            self.active_tab,
+            ActiveTab::Agent | ActiveTab::Other(WorkspaceTab::NewAgent { .. })
+        ) && self.selected_composer_key().is_some()
+    }
+
+    pub(crate) fn explorer_add_to_chat(&mut self, path: &str, tx: &mut rune::Tx) {
+        if !self.explorer_chat_target() {
+            return;
+        }
+        let edit = self.selected_composer_mut();
+        let start = edit.anchor.min(edit.focus);
+        let end = edit.anchor.max(edit.focus);
+        let mut text = edit.text[..start].to_owned();
+        if !text.is_empty() && !text.ends_with(char::is_whitespace) {
+            text.push(' ');
+        }
+        text.push('@');
+        text.push_str(path);
+        text.push(' ');
+        let caret = text.len();
+        text.push_str(&edit.text[end..]);
+        edit.replace_text_recorded(text);
+        edit.set_selection(caret, caret);
+        self.compose.completion.close();
+        self.composer_changed(tx);
+        tx.focus(crate::view::COMPOSER_INPUT_KEY, false);
+    }
+
+    pub(crate) fn explorer_external_label(&self, directory: bool) -> Option<String> {
+        if !self.row_actions.local {
+            return None;
+        }
+        let editor = crate::sidebar_actions::preferred_editor(self)?;
+        // The existing file launcher reveals in Finder for non-code targets.
+        Some(if !directory && matches!(editor.id.as_str(), "finder" | "terminal") {
+            "Reveal in Finder".into()
+        } else {
+            format!("Open in {}", editor.label)
+        })
+    }
+
+    pub(crate) fn explorer_open_external(&mut self, path: &str, directory: bool) {
+        if !self.row_actions.local {
+            return;
+        }
+        let Some(editor_id) = crate::sidebar_actions::preferred_editor(self).map(|e| e.id.clone())
+        else {
+            return;
+        };
+        let path = self.explorer_copy_path(path, false);
+        if !directory {
+            crate::sidebar_actions::open_timeline_file(self, path);
+        } else if !self.live_mode {
+            self.outgoing_actions.push(crate::state::MockOutgoingAction::OpenInEditorRequested {
+                editor_id,
+                path,
+            });
+        } else {
+            match crate::editors::launch(&editor_id, &path) {
+                Ok(result) => self.pending_editors.push(result),
+                Err(error) => self.explorer_model_mut().error = Some(error),
+            }
+        }
+    }
+
+    pub(crate) fn explorer_actions(&self, kind: Option<&Kind>, external: bool) -> Vec<Action> {
+        use Action::*;
+        let mut items = vec![];
+        let edit = self.explorer_can_edit();
+        if edit {
+            items.extend([File, Folder]);
+        }
+        let Some(kind) = kind else { return items };
+        if *kind == Kind::File {
+            items.push(Open);
+        }
+        if external {
+            items.push(External);
+        }
+        items.extend([Copy, Relative]);
+        if *kind == Kind::File {
+            items.push(Download);
+            if self.explorer_chat_target() {
+                items.push(AddToChat);
+            }
+        }
+        if edit {
+            items.push(Rename);
+        }
+        if self.explorer_can_duplicate() {
+            items.push(Duplicate);
+        }
+        if edit {
+            items.push(Delete);
+        }
+        items
     }
 
     /// Pass the result to Rune’s tx.copy in the menu callback.
@@ -573,6 +890,13 @@ impl State {
 
     pub(crate) fn fail_explorer(&mut self, message: &str) {
         for m in self.explorers.values_mut() {
+            if m.search_request.take().is_some() {
+                m.matches.clear();
+                m.search_error = Some(message.into());
+            }
+            if m.changes_request.take().is_some() {
+                m.changes = Some(Err(message.into()));
+            }
             for path in std::mem::take(&mut m.requests).into_keys() {
                 m.listings.insert(path, Listing::Failed(message.into()));
             }
@@ -590,9 +914,45 @@ impl State {
         generation: u64,
         result: Result<ExplorerReply, String>,
     ) {
+        if matches!(result, Ok(ExplorerReply::CheckoutUpdated)) {
+            if self.explorer_open && id == self.selected_workspace && self.explorer_tab() == ExplorerTab::Changes {
+                self.refresh_changes();
+            }
+            return;
+        }
         let Some(m) = self.explorers.get_mut(id) else {
             return;
         };
+        if m.changes_request == Some(generation) {
+            m.changes_request = None;
+            m.changes = Some(match result {
+                Ok(ExplorerReply::Changes(files)) => Ok(files),
+                Err(message) => Err(message),
+                _ => return,
+            });
+            return;
+        }
+        if m.search_request == Some(generation) {
+            m.search_request = None;
+            m.matches.clear();
+            match result {
+                Ok(ExplorerReply::Matches(entries)) => {
+                    m.matches = entries.into_iter().map(|entry| Entry {
+                        name: entry.path.rsplit('/').next().unwrap_or_default().to_owned(),
+                        path: entry.path,
+                        kind: match entry.kind {
+                            paseo_protocol::DirectorySuggestionKind::File => Kind::File,
+                            paseo_protocol::DirectorySuggestionKind::Directory => Kind::Directory,
+                        },
+                        size: 0,
+                        modified_at: String::new(),
+                    }).collect();
+                }
+                Err(message) => m.search_error = Some(message),
+                _ => return,
+            }
+            return;
+        }
         if m.requests.get(path) == Some(&generation) {
             m.requests.remove(path);
             m.listings.insert(
@@ -627,9 +987,12 @@ impl State {
                 parent(path)
             }
             Ok(ExplorerReply::Duplicated(_)) => parent(path),
-            Ok(ExplorerReply::Listed(_)) => return,
+            Ok(_) => return,
         };
         self.list_explorer(id, dir);
+        if id == self.selected_workspace {
+            self.search_explorer();
+        }
         for path in descendants {
             self.list_explorer(id, &path);
         }

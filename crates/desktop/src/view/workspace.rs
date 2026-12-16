@@ -1,6 +1,9 @@
 //! The main pane: the workspace header, the tab rail and the active tab's content (upstream
 //! `screens/workspace/workspace-screen.tsx` and `workspace-desktop-tabs-row.tsx`).
 
+#[path = "file_tab.rs"]
+mod file_tab;
+
 use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
 
@@ -91,6 +94,7 @@ pub(super) fn main_pane(
             layer,
         ),
         ActiveTab::Other(WorkspaceTab::Setup) => super::setup::panel(state, t),
+        ActiveTab::Other(WorkspaceTab::File { path }) => file_tab::panel(state, path, t, kit),
         ActiveTab::Other(WorkspaceTab::PluginPanel {
             plugin_id,
             panel_id,
@@ -1073,6 +1077,22 @@ pub(crate) const RING_TURN: &[rune::Beat] = &[
         .easing(rune::Easing::Steps(27, rune::StepPosition::End)),
 ];
 
+pub(super) fn running_ring(key: &str, size: f32, t: &Theme) -> El {
+    let dot = size - 6.0;
+    el().size(size, size)
+        .center()
+        .radius(size / 2.0)
+        .border(1.5, t.status_dot_running.alpha(0.3))
+        .child(el().size(dot, dot).radius(dot / 2.0).fill(t.status_dot_running))
+        .child(
+            icon(&icons::RUNNING_ARC, size)
+                .key(format!("{key}-running-arc"))
+                .absolute(0.0, 0.0)
+                .color(t.status_dot_running.alpha(0.9))
+                .sequence(rune::Sequence::new(RING_TURN).repeating().fps(30.0)),
+        )
+}
+
 /// Upstream `StatusIcon`'s corner mark on a 14 pt tab glyph: a running ring, the amber
 /// needs-input alert, or the red failed dot, each knocked out of the chip's surface.
 fn status_mark(key: &str, status: AgentStatus, backdrop: Color, t: &Theme) -> Option<El> {
@@ -1084,20 +1104,7 @@ fn status_mark(key: &str, status: AgentStatus, backdrop: Color, t: &Theme) -> Op
             .center()
             .radius(7.0)
             .fill(backdrop)
-            .child(
-                el().size(12.0, 12.0)
-                    .center()
-                    .radius(6.0)
-                    .border(1.5, t.status_dot_running.alpha(0.3))
-                    .child(el().size(6.0, 6.0).radius(3.0).fill(t.status_dot_running))
-                    .child(
-                        icon(&icons::RUNNING_ARC, 12.0)
-                            .key(format!("{key}-running-arc"))
-                            .absolute(0.0, 0.0)
-                            .color(t.status_dot_running.alpha(0.9))
-                            .sequence(rune::Sequence::new(RING_TURN).repeating().fps(30.0)),
-                    ),
-            ),
+            .child(running_ring(key, 12.0, t)),
         AgentStatus::WaitingForPermission => el()
             .pin(None, None, Some(-3.0), Some(-3.0))
             .size(12.0, 12.0)
@@ -1295,6 +1302,13 @@ fn other_tab(state: &State, tab: &WorkspaceTab, active: bool, t: &Theme) -> El {
             (title, TabGlyph::Static(&icons::SQUARE_PEN))
         }
         WorkspaceTab::Setup => ("セットアップ".into(), TabGlyph::Static(&icons::SETTINGS)),
+        WorkspaceTab::File { path } => {
+            help = Some(path.clone());
+            let name = path.rsplit('/').next().unwrap_or(path);
+            let dirty = state.file_tab(path).is_some_and(|file| file.dirty());
+            let title = if dirty { format!("● {name}") } else { name.into() };
+            (title, TabGlyph::Static(&icons::FILE_TEXT))
+        }
         WorkspaceTab::PluginPanel {
             plugin_id,
             panel_id,

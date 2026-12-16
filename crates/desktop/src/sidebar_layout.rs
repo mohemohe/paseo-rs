@@ -23,6 +23,7 @@ pub(crate) enum Grouping {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Sort {
+    Manual,
     #[default]
     Created,
     LastPrompt,
@@ -93,9 +94,9 @@ impl Default for SidebarLayout {
 impl SidebarLayout {
     pub fn effective_sort(&self) -> Sort {
         match (self.grouping, self.sort) {
-            (Grouping::Status, _) | (Grouping::Project, Sort::Status | Sort::StatusChange) => {
-                Sort::Created
-            }
+            (Grouping::Status, _)
+            | (Grouping::None, Sort::Manual)
+            | (Grouping::Project, Sort::Status | Sort::StatusChange) => Sort::Created,
             (_, sort) => sort,
         }
     }
@@ -109,10 +110,12 @@ impl State {
     pub(crate) fn set_sidebar_grouping(&mut self, grouping: Grouping) {
         self.sidebar_layout.grouping = grouping;
         self.prefs.set_sidebar_grouping(grouping);
+        self.sync_sidebar_order();
     }
     pub(crate) fn set_sidebar_sort(&mut self, sort: Sort) {
         self.sidebar_layout.sort = sort;
         self.prefs.set_sidebar_sort(sort);
+        self.sync_sidebar_order();
     }
     pub(crate) fn set_sidebar_background(&mut self, show: bool) {
         self.sidebar_layout.show_background = show;
@@ -211,16 +214,165 @@ fn sort_rows(rows: &mut [&Workspace], sort: Sort) {
     // Stable ties use creation order and then workspace id, also across projects.
     rows.sort_by(|a, b| compare_created_desc(a, b));
     match sort {
-        Sort::Created => (),
+        Sort::Manual | Sort::Created => (),
         Sort::LastPrompt => rows.sort_by_cached_key(|w| Reverse(last_prompt(w))),
         Sort::StatusChange => rows.sort_by_cached_key(|w| Reverse(status_time(w))),
         Sort::Status => rows.sort_by_cached_key(|w| (bucket(w), Reverse(status_time(w)))),
     }
 }
 
+// Stable sorting leaves newly discovered keys in their natural order.
+fn rank_by<T>(rows: &mut [T], keys: &[String], prepend: bool, key: impl Fn(&T) -> String) {
+    if keys.is_empty() {
+        return;
+    }
+    let ranks: std::collections::HashMap<_, _> =
+        keys.iter().enumerate().map(|(i, k)| (k, i + 1)).collect();
+    let missing = if prepend { 0 } else { usize::MAX };
+    rows.sort_by_cached_key(|row| ranks.get(&key(row)).copied().unwrap_or(missing));
+}
+
+// Upstream applyStoredOrdering replaces only occupied slots. Fresh pins
+// retain their positions in the default pinnedAt ordering.
+fn apply_pin_order(rows: &mut [&Workspace], server: &str, keys: &[String]) {
+    if keys.is_empty() {
+        return;
+    }
+    let by_key: std::collections::HashMap<_, _> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, w)| (format!("{server}:{}", w.id), (i, *w)))
+        .collect();
+    let ordered: Vec<_> = keys.iter().filter_map(|k| by_key.get(k)).collect();
+    let mut slots: Vec<_> = ordered.iter().map(|(i, _)| *i).collect();
+    slots.sort_unstable();
+    for (index, (_, row)) in slots.into_iter().zip(ordered) {
+        rows[index] = row;
+    }
+}
+
+impl State {
+    pub(crate) fn sync_sidebar_order(&mut self) {
+        let Some(server) = crate::state::host_id(self).map(str::to_owned) else {
+            return;
+        };
+        let manual = self.sidebar_layout.effective_sort() == Sort::Manual;
+        // Discovery precedes background filtering and pin extraction.
+        let groups = crate::sidebar_model::discovery_groups(&self.workspaces, &self.projects);
+        let order = &mut self.sidebar_order;
+        let mut changed = false;
+        for project in groups.projects {
+            if !order.project_order.contains(&project.avatar_key) {
+                order.project_order.push(project.avatar_key.clone());
+                changed = true;
+            }
+            if manual && !project.workspaces.is_empty() {
+                let keys = order
+                    .workspace_order_by_project
+                    .entry(project.avatar_key)
+                    .or_default();
+                let known: BTreeSet<_> = keys.iter().collect();
+                let missing: Vec<_> = project
+                    .workspaces
+                    .iter()
+                    .map(|w| format!("{server}:{}", w.id))
+                    .filter(|k| !known.contains(k))
+                    .collect();
+                if !missing.is_empty() {
+                    keys.splice(..0, missing);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.prefs.set_sidebar_order(order);
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SidebarDrag {
+    Pin(String),
+    Project(String),
+    Child(String, String),
+}
+
+impl SidebarDrag {
+    pub(crate) fn accepts(&self, source: &Self) -> bool {
+        if self == source {
+            return false;
+        }
+        match (self, source) {
+            (Self::Pin(_), Self::Pin(_)) | (Self::Project(_), Self::Project(_)) => true,
+            (Self::Child(a, _), Self::Child(b, _)) => a == b,
+            _ => false,
+        }
+    }
+
+    fn key(&self, server: &str) -> String {
+        match self {
+            Self::Project(key) => key.clone(),
+            Self::Child(_, id) | Self::Pin(id) => format!("{server}:{id}"),
+        }
+    }
+}
+
+pub(crate) fn reorder(state: &mut State, source: &SidebarDrag, target: &SidebarDrag, after: bool) {
+    use SidebarDrag::*;
+    if !target.accepts(source) {
+        return;
+    }
+    let server = crate::state::host_id(state).unwrap_or_default();
+    let mut visible = Vec::new();
+    for block in blocks(state) {
+        match (target, block.header) {
+            (Project(_), Header::Project(p)) => {
+                visible.push(p.avatar_key);
+                continue;
+            }
+            (Pin(_), Header::Pinned) => {}
+            (Child(key, _), Header::Project(p))
+                if *key == p.avatar_key && state.sidebar_layout.effective_sort() == Sort::Manual => {}
+            _ => continue,
+        }
+        visible.extend(
+            block.rows.leading.into_iter().chain(block.rows.visible)
+                .map(|w| format!("{server}:{}", w.id)),
+        );
+    }
+    let from = source.key(server);
+    let to = target.key(server);
+    let Some(i) = visible.iter().position(|k| *k == from) else {
+        return;
+    };
+    visible.remove(i);
+    let Some(j) = visible.iter().position(|k| *k == to) else {
+        return;
+    };
+    let dest = j + usize::from(after);
+    if i == dest {
+        return;
+    }
+    visible.insert(dest, from);
+    let order = &mut state.sidebar_order;
+    let stored = match target {
+        Pin(_) => &mut order.pinned_workspace_order,
+        Project(_) => &mut order.project_order,
+        Child(project, _) => order
+            .workspace_order_by_project
+            .entry(project.clone())
+            .or_default(),
+    };
+    stored.retain(|key| !visible.contains(key));
+    visible.append(stored);
+    *stored = visible;
+    state.prefs.set_sidebar_order(order);
+}
+
 pub(crate) enum Header<'a> {
     Pinned,
     Workspaces,
+    Unowned,
     Project(ProjectGroup<'a>),
     Status(Bucket),
     Flat,
@@ -261,10 +413,18 @@ pub(crate) fn display_blocks(state: &State) -> Vec<Block<'_>> {
     result
 }
 
-pub(crate) fn blocks<'a>(state: &'a State) -> Vec<Block<'a>> {
+pub(crate) fn blocks(state: &State) -> Vec<Block<'_>> {
+    projected_blocks(state, true)
+}
+
+pub(crate) fn projected_blocks<'a>(state: &'a State, clip: bool) -> Vec<Block<'a>> {
     let layout = &state.sidebar_layout;
     let collapsed = &layout.collapsed;
-    let groups = groups_with_background(&state.workspaces, &state.projects, layout.show_background);
+    let mut groups =
+        groups_with_background(&state.workspaces, &state.projects, layout.show_background);
+    let order = &state.sidebar_order;
+    let server = crate::state::host_id(state).unwrap_or_default();
+    apply_pin_order(&mut groups.pinned, server, &order.pinned_workspace_order);
     let mut result = Vec::new();
     let all = |visible| GroupVisibility {
         visible,
@@ -272,6 +432,9 @@ pub(crate) fn blocks<'a>(state: &'a State) -> Vec<Block<'a>> {
         can_toggle: false,
     };
     let limited = |rows: &[&'a Workspace], key: &str, pinned| {
+        if !clip {
+            return all(rows.to_vec());
+        }
         group_visibility(
             rows,
             pinned,
@@ -297,11 +460,30 @@ pub(crate) fn blocks<'a>(state: &'a State) -> Vec<Block<'a>> {
         return result;
     }
     if layout.grouping == Grouping::Project {
+        if !groups.unowned.is_empty() {
+            result.push(Block {
+                header: Header::Unowned,
+                rows: if collapsed.groups.contains("no-project") {
+                    all(vec![])
+                } else {
+                    limited(&groups.unowned, "no-project", false)
+                },
+            });
+        }
+        rank_by(&mut groups.projects, &order.project_order, false, |p| {
+            p.avatar_key.clone()
+        });
         for mut project in groups.projects {
             let rows = if collapsed.projects.contains(&project.avatar_key) {
                 all(vec![])
             } else {
-                if layout.effective_sort() == Sort::LastPrompt {
+                if layout.effective_sort() == Sort::Manual
+                    && let Some(keys) = order.workspace_order_by_project.get(&project.avatar_key)
+                {
+                    rank_by(&mut project.workspaces, keys, true, |w| {
+                        format!("{server}:{}", w.id)
+                    });
+                } else if layout.effective_sort() == Sort::LastPrompt {
                     project
                         .workspaces
                         .sort_by_cached_key(|w| Reverse(last_prompt(w)));
@@ -318,6 +500,7 @@ pub(crate) fn blocks<'a>(state: &'a State) -> Vec<Block<'a>> {
             .projects
             .into_iter()
             .flat_map(|p| p.workspaces)
+            .chain(groups.unowned)
             .collect();
         if layout.grouping == Grouping::None {
             sort_rows(&mut rows, layout.effective_sort());

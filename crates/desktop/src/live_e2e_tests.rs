@@ -588,6 +588,9 @@ fn run_scenario(backend: &Backend) -> String {
     let workspace_id = backend.workspace_id.clone();
     let mut state = State::default();
     state.enter_live_mode();
+    // Exercise the optional sidebar git details asserted below.
+    state.settings.sidebar_row_items.branch = true;
+    state.settings.sidebar_workspace_trailing = crate::preferences::SidebarWorkspaceTrailing::Diff;
     let handle = bridge::spawn(
         BridgeOptions {
             home: backend.home.clone(),

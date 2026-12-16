@@ -46,6 +46,7 @@ struct Tabs {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 enum TabId {
+    File { path: String },
     Setup { setup: () },
     Agent(String),
     Panel { plugin_id: String, panel_id: String },
@@ -54,6 +55,9 @@ enum TabId {
 impl TabId {
     fn from_slot(slot: &WorkspaceTabSlot) -> Option<Self> {
         match slot {
+            WorkspaceTabSlot::Other(WorkspaceTab::File { path }) => {
+                Some(Self::File { path: path.clone() })
+            }
             WorkspaceTabSlot::Other(WorkspaceTab::Setup) => Some(Self::Setup { setup: () }),
             WorkspaceTabSlot::Agent(id) => Some(Self::Agent(id.clone())),
             WorkspaceTabSlot::Other(WorkspaceTab::PluginPanel {
@@ -69,6 +73,7 @@ impl TabId {
 
     fn slot(&self) -> WorkspaceTabSlot {
         match self {
+            Self::File { path } => WorkspaceTabSlot::Other(WorkspaceTab::File { path: path.clone() }),
             Self::Setup { .. } => WorkspaceTabSlot::Other(WorkspaceTab::Setup),
             Self::Agent(id) => WorkspaceTabSlot::Agent(id.clone()),
             Self::Panel {
@@ -128,6 +133,7 @@ impl State {
 
     pub(crate) fn connect_layout(&mut self, server_id: &str, endpoint: &str) {
         self.watch_setup();
+        self.file_events = None;
         let server = if server_id.is_empty() {
             endpoint
         } else {
@@ -151,6 +157,7 @@ impl State {
             self.layout.selections.clear();
             self.layout.visits.clear();
             self.workspace_tabs.clear();
+            self.files.clear();
         }
     }
 
@@ -177,7 +184,7 @@ impl State {
                 }
                 if let Some(index) = tabs.iter().position(|tab| tab == &slot) {
                     ordered.push(tabs.remove(index));
-                } else if matches!(id, TabId::Panel { .. } | TabId::Setup { .. })
+                } else if matches!(id, TabId::Panel { .. } | TabId::Setup { .. } | TabId::File { .. })
                     || ws
                         .agents
                         .iter()
