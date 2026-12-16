@@ -1,0 +1,720 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Paseo WebView Browser Tool Test</title>
+  <style>
+    :root { color-scheme: light; }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans JP", sans-serif;
+      color: #1f2328;
+      background: #eef1f5;
+      line-height: 1.55;
+    }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.92em;
+      background: #e5e7eb;
+      color: #111827;
+      padding: 1px 5px;
+      border-radius: 4px;
+    }
+    .live-bar {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px 18px;
+      padding: 7px 16px;
+      background: #111827;
+      color: #d1d5db;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
+    }
+    .live-bar strong { color: #fff; font-weight: 700; }
+    main { max-width: 900px; margin: 0 auto; padding: 18px 16px 48px; }
+    h1 { margin: 4px 0 6px; font-size: 23px; line-height: 1.3; }
+    .lead { margin: 0 0 14px; font-size: 13px; color: #4b5563; }
+    .warning {
+      margin: 10px 0;
+      padding: 10px 12px;
+      background: #fffbeb;
+      border: 1px solid #f59e0b;
+      border-radius: 8px;
+      color: #92400e;
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .card {
+      background: #fff;
+      border: 1px solid #cbd5e1;
+      border-radius: 10px;
+      padding: 16px 18px;
+      margin: 14px 0;
+      scroll-margin-top: 52px;
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+    }
+    .card h2 { margin: 0 0 6px; font-size: 17px; }
+    .hint { margin: 5px 0 10px; font-size: 12.5px; color: #475569; }
+    .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0; }
+    button, .btn-link {
+      appearance: none;
+      border: 1px solid #94a3b8;
+      background: #f8fafc;
+      color: #0f172a;
+      border-radius: 7px;
+      padding: 7px 12px;
+      font: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      text-decoration: none;
+      display: inline-block;
+    }
+    button:hover, .btn-link:hover { background: #e2e8f0; }
+    button:active { transform: translateY(1px); }
+    button:disabled { opacity: 0.45; cursor: default; transform: none; }
+    #leave-link { background: #fee2e2; border-color: #f87171; color: #991b1b; }
+    #leave-link:hover { background: #fecaca; }
+    .status {
+      display: inline-block;
+      margin: 6px 0 2px;
+      padding: 6px 10px;
+      border-radius: 7px;
+      border: 1px solid;
+      font-size: 13px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+    }
+    .status.ng { background: #fef2f2; border-color: #fca5a5; color: #991b1b; }
+    .status.ok { background: #ecfdf5; border-color: #34d399; color: #065f46; }
+
+    /* 1. hover / drag */
+    #hover-zone {
+      height: 112px;
+      border: 2px dashed #64748b;
+      border-radius: 10px;
+      background: #f8fafc;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 2px;
+      cursor: crosshair;
+      user-select: none;
+      -webkit-user-select: none;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    #hover-zone .big { font-size: 20px; font-weight: 800; letter-spacing: 0.04em; }
+    #hover-zone .small { font-size: 12px; color: #475569; }
+    #hover-zone.hovered { background: #dcfce7; border-color: #16a34a; border-style: solid; }
+
+    .drag-track {
+      position: relative;
+      height: 128px;
+      margin-top: 10px;
+      border: 2px solid #94a3b8;
+      border-radius: 10px;
+      background: repeating-linear-gradient(90deg, #f8fafc, #f8fafc 24px, #f1f5f9 24px, #f1f5f9 48px);
+      overflow: hidden;
+      user-select: none;
+      -webkit-user-select: none;
+      touch-action: none;
+    }
+    .drag-track-label {
+      position: absolute;
+      top: 6px;
+      left: 12px;
+      font-size: 11px;
+      color: #64748b;
+      pointer-events: none;
+    }
+    #drag-puck {
+      position: absolute;
+      left: 8px;
+      top: 26px;
+      width: 88px;
+      height: 86px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      background: #2563eb;
+      color: #fff;
+      border-radius: 10px;
+      font-weight: 800;
+      font-size: 14px;
+      line-height: 1.15;
+      cursor: grab;
+      box-shadow: 0 2px 6px rgba(37, 99, 235, 0.35);
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    #drag-puck:active { cursor: grabbing; }
+    #drop-zone {
+      position: absolute;
+      right: 8px;
+      top: 26px;
+      width: 120px;
+      height: 86px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      border: 2px dashed #64748b;
+      border-radius: 10px;
+      background: #fff;
+      color: #334155;
+      font-weight: 800;
+      font-size: 14px;
+      line-height: 1.15;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    #drop-zone.hover, #drop-zone.hit {
+      background: #dcfce7;
+      border-color: #16a34a;
+      color: #166534;
+      border-style: solid;
+    }
+    body.is-dragging { user-select: none; -webkit-user-select: none; }
+
+    /* 2. screenshot */
+    .screenshot-top {
+      height: 120px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, #1d4ed8, #0f766e);
+      color: #fff;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 3px;
+      text-align: center;
+      padding: 10px;
+    }
+    .screenshot-top .st-big { font-size: 24px; font-weight: 900; letter-spacing: 0.05em; }
+    .screenshot-top .st-sub { font-size: 12px; opacity: 0.9; }
+    .screenshot-top .st-meta { font-size: 12px; margin-top: 4px; font-variant-numeric: tabular-nums; }
+    .screenshot-top .st-meta strong { color: #fff; }
+
+    /* 3. beforeunload */
+    #unload-count { margin: 4px 0 0; font-size: 12.5px; color: #475569; font-variant-numeric: tabular-nums; }
+
+    /* 4. cookies */
+    .cookie-box {
+      background: #f8fafc;
+      border: 1px solid #cbd5e1;
+      border-radius: 8px;
+      padding: 10px 12px;
+      margin: 8px 0;
+      font-size: 13px;
+      word-break: break-all;
+    }
+    .cookie-box strong {
+      font-size: 18px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    .cookie-box .raw { margin-top: 4px; font-size: 12px; color: #475569; }
+    #cookie-input {
+      width: 120px;
+      padding: 7px 9px;
+      border: 1px solid #94a3b8;
+      border-radius: 7px;
+      font: inherit;
+      font-size: 13px;
+    }
+
+    /* below-the-fold screenshot markers */
+    .ruler-title { margin: 26px 0 8px; font-size: 16px; color: #334155; }
+    .marker {
+      height: 520px;
+      margin: 0 0 18px;
+      border: 2px solid var(--c);
+      border-radius: 12px;
+      overflow: hidden;
+      background: #fff;
+      display: flex;
+      flex-direction: column;
+    }
+    .marker-band {
+      background: var(--c);
+      color: #fff;
+      padding: 10px 16px;
+      font-weight: 800;
+      font-size: 16px;
+      letter-spacing: 0.03em;
+      flex: none;
+    }
+    .marker-body {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      background: var(--soft);
+      text-align: center;
+      padding: 12px;
+    }
+    .marker-big {
+      font-size: 46px;
+      font-weight: 900;
+      letter-spacing: 0.04em;
+      color: var(--c);
+      line-height: 1.1;
+    }
+    .marker-pos { font-size: 13px; color: #334155; font-variant-numeric: tabular-nums; }
+    #page-bottom { height: 220px; }
+
+    /* departed view (after ?left=1) */
+    #departed-view {
+      max-width: 720px;
+      margin: 60px auto;
+      padding: 28px;
+      background: #ecfdf5;
+      border: 2px solid #10b981;
+      border-radius: 12px;
+      text-align: center;
+    }
+    #departed-view h1 { color: #065f46; }
+    #departed-view a { color: #1d4ed8; font-weight: 700; }
+  </style>
+</head>
+<body>
+
+<div class="live-bar" aria-label="ライブ状態">
+  <span>VIEWPORT <strong id="live-viewport">-</strong></span>
+  <span>SCROLL Y <strong id="live-scroll">0</strong></span>
+  <span>DOC H <strong id="live-height">-</strong></span>
+  <span>VISIBILITY <strong id="live-visibility">-</strong></span>
+  <span>TIME <strong id="live-time">-</strong></span>
+</div>
+
+<div id="departed-view" hidden>
+  <h1>✓ ページを離れました</h1>
+  <p>beforeunload の確認ダイアログが承諾された、またはガードが無効のまま遷移した場合にこの画面が表示されます。</p>
+  <p>元のページでダイアログが捕捉されてキャンセルされた場合は、この画面に来ず元のページに留まります。</p>
+  <p><a href="index.html">← テストページに戻る</a></p>
+</div>
+
+<main id="main">
+  <h1>WebView ブラウザーツール 動作確認</h1>
+  <p class="lead">このフォルダで <code>python3 -m http.server 8000</code> を実行し、<code>http://localhost:8000/</code> を開いてください。</p>
+  <div id="file-warning" class="warning" hidden>
+    <code>file://</code> で開いています。Cookie テスト（4）は動作しないため、ローカル HTTP サーバー経由で開いてください。
+  </div>
+
+  <!-- 1. hover / drag -->
+  <section class="card" id="section-hover-drag">
+    <h2>1. Hover / Drag</h2>
+    <p class="hint">
+      <code>browser_hover</code> で <strong>HOVER HERE</strong> に、<code>browser_drag</code> で <strong>DRAG ME</strong>（sourceRef）を <strong>DROP HERE</strong>（targetRef）へドラッグします。
+      どちらも到達すると下のステータスが緑色の OK に変わります。
+    </p>
+
+    <div id="hover-zone" role="button" tabindex="0" aria-label="HOVER HERE ホバー確認エリア" data-testid="hover-zone">
+      <div class="big">HOVER HERE</div>
+      <div class="small">ここに mouseover / mousemove が届けば OK</div>
+    </div>
+    <div id="hover-status" class="status ng" data-status="ng" data-detected="false">HOVER: 未検出</div>
+
+    <div id="drag-track" class="drag-track">
+      <div class="drag-track-label">ドラッグして右の DROP HERE へ</div>
+      <div id="drag-puck" role="button" tabindex="0" aria-label="DRAG ME ドラッグ元" data-testid="drag-source">
+        DRAG<br>ME
+      </div>
+      <div id="drop-zone" role="button" tabindex="0" aria-label="DROP HERE ドロップ先" data-testid="drag-target">
+        DROP<br>HERE
+      </div>
+    </div>
+    <div id="drag-status" class="status ng" data-status="ng" data-moved="false" data-dropped="false">DRAG: 未検出</div>
+  </section>
+
+  <!-- 2. screenshot -->
+  <section class="card" id="section-screenshot">
+    <h2>2. Screenshot</h2>
+    <p class="hint">
+      <strong>viewport:</strong> このページ上部が写る /
+      <strong>hidden tab:</strong> タブを表示・アクティブにしていない状態で <code>browser_screenshot</code> を実行し、内容と上部バーの TIME が写れば OK /
+      <strong>fullPage:</strong> <code>fullPage: true</code> で、下の MARKER 1〜4 と BOTTOM OF PAGE まで写れば OK。
+    </p>
+    <div id="screenshot-top" class="screenshot-top">
+      <div class="st-big">SCREENSHOT TOP MARKER</div>
+      <div class="st-sub">viewport 撮影で見えているべき帯</div>
+      <div class="st-meta">現在の viewport: <strong id="shot-viewport">-</strong> / ページ全体の高さ: <strong id="shot-height">-</strong></div>
+    </div>
+  </section>
+
+  <!-- 3. beforeunload -->
+  <section class="card" id="section-beforeunload">
+    <h2>3. beforeunload 確認ダイアログ</h2>
+    <p class="hint">
+      「ページを離れる」をクリックすると beforeunload が発火します。ダイアログが捕捉できていれば、ツールの応答に dialog / navigation cancelled が含まれます。
+      ダイアログを承諾すると <code>?left=1</code> の画面へ遷移します。
+      ガード ON 中はリロードや他のページへの遷移でもダイアログが出ます。テスト後は OFF にできます。
+    </p>
+    <div class="row">
+      <button id="unload-arm" type="button">ガード ON</button>
+      <button id="unload-disarm" type="button">ガード OFF</button>
+      <a id="leave-link" class="btn-link" href="?left=1">ページを離れる →</a>
+    </div>
+    <div id="unload-status" class="status ng" data-status="ng" data-armed="false">beforeunload: OFF（ガード未設定）</div>
+    <p id="unload-count">beforeunload 発火: 0 回</p>
+  </section>
+
+  <!-- 4. cookies / profiles -->
+  <section class="card" id="section-cookie">
+    <h2>4. Cookie / プロファイル分離</h2>
+    <p class="hint">
+      プロファイル1で「A」を設定 → タブのプロファイルを2に切り替えて同じ URL を開く → 再読み込みして「(なし)」なら分離 OK →
+      プロファイル2で「B」を設定 → プロファイル1に戻って再読み込みし「A」が残っていれば OK。
+      Cookie テストは <code>http://</code> でのみ動作します。現在の origin: <code id="cookie-origin">-</code>
+    </p>
+    <div class="cookie-box">
+      <div>Cookie <code>webview_profile_test</code>: <strong id="cookie-value" data-testid="cookie-value" data-has-cookie="false">(読み込み中)</strong></div>
+      <div class="raw">document.cookie: <code id="cookie-raw">-</code></div>
+    </div>
+    <div class="row">
+      <input id="cookie-input" type="text" value="A" aria-label="Cookie の値" placeholder="値 (例: A)">
+      <button id="cookie-set" type="button">Cookie を設定</button>
+      <button id="cookie-clear" type="button">Cookie を削除</button>
+      <button id="cookie-reload" type="button">再読み込み</button>
+    </div>
+  </section>
+
+  <!-- fullPage screenshot markers -->
+  <h2 class="ruler-title">fullPage スクリーンショット用マーカー（ここから下は viewport 外）</h2>
+
+  <div class="marker" id="marker-1" style="--c:#dc2626;--soft:#fef2f2">
+    <div class="marker-band">BELOW FOLD #1</div>
+    <div class="marker-body">
+      <div class="marker-big">MARKER 1</div>
+      <div class="marker-pos" data-pos>-</div>
+    </div>
+  </div>
+
+  <div class="marker" id="marker-2" style="--c:#d97706;--soft:#fffbeb">
+    <div class="marker-band">BELOW FOLD #2</div>
+    <div class="marker-body">
+      <div class="marker-big">MARKER 2</div>
+      <div class="marker-pos" data-pos>-</div>
+    </div>
+  </div>
+
+  <div class="marker" id="marker-3" style="--c:#16a34a;--soft:#f0fdf4">
+    <div class="marker-band">BELOW FOLD #3</div>
+    <div class="marker-body">
+      <div class="marker-big">MARKER 3</div>
+      <div class="marker-pos" data-pos>-</div>
+    </div>
+  </div>
+
+  <div class="marker" id="marker-4" style="--c:#2563eb;--soft:#eff6ff">
+    <div class="marker-band">BELOW FOLD #4</div>
+    <div class="marker-body">
+      <div class="marker-big">MARKER 4</div>
+      <div class="marker-pos" data-pos>-</div>
+    </div>
+  </div>
+
+  <div class="marker" id="page-bottom" style="--c:#be185d;--soft:#fdf2f8">
+    <div class="marker-band">BOTTOM OF PAGE</div>
+    <div class="marker-body">
+      <div class="marker-big">BOTTOM</div>
+      <div>fullPage スクリーンショットでここまで写れば OK</div>
+      <div class="marker-pos" data-pos>-</div>
+    </div>
+  </div>
+</main>
+
+<script>
+(() => {
+  'use strict';
+
+  const $ = id => document.getElementById(id);
+
+  // 状態はブラウザツールの browser_evaluate からも確認できる
+  const state = {
+    hover: { detected: false, moves: 0, lastEvent: '', x: 0, y: 0 },
+    drag: { moved: false, dropped: false, moves: 0, dx: 0 },
+    beforeunload: { armed: false, fired: 0 },
+    cookie: { value: null, raw: '' }
+  };
+  window.__testState = state;
+
+  // ---- ?left=1: 遷移後の画面 ----
+  if (new URLSearchParams(location.search).get('left') === '1') {
+    $('main').hidden = true;
+    $('departed-view').hidden = false;
+  }
+
+  // ---- ライブ表示バー ----
+  const liveViewport = $('live-viewport');
+  const liveScroll = $('live-scroll');
+  const liveHeight = $('live-height');
+  const liveVisibility = $('live-visibility');
+  const liveTime = $('live-time');
+  const shotViewport = $('shot-viewport');
+  const shotHeight = $('shot-height');
+
+  function updateMetrics() {
+    liveViewport.textContent = `${window.innerWidth}×${window.innerHeight} @${window.devicePixelRatio}x`;
+    liveScroll.textContent = String(Math.round(window.scrollY));
+    const h = document.documentElement.scrollHeight;
+    liveHeight.textContent = `${h}px`;
+    if (shotViewport) shotViewport.textContent = `${window.innerWidth}×${window.innerHeight}`;
+    if (shotHeight) shotHeight.textContent = `${h}px`;
+    document.querySelectorAll('[data-pos]').forEach(el => {
+      const marker = el.closest('.marker');
+      if (!marker) return;
+      const top = Math.round(marker.getBoundingClientRect().top + window.scrollY);
+      el.textContent = `document top から ${top}px`;
+    });
+  }
+  function updateClock() {
+    liveTime.textContent = new Date().toLocaleTimeString('ja-JP', { hour12: false });
+  }
+  liveVisibility.textContent = document.visibilityState;
+  updateClock();
+  updateMetrics();
+  setInterval(updateClock, 1000);
+  window.addEventListener('resize', updateMetrics);
+  window.addEventListener('scroll', updateMetrics, { passive: true });
+  window.addEventListener('load', updateMetrics);
+  document.addEventListener('visibilitychange', () => {
+    liveVisibility.textContent = document.visibilityState;
+  });
+
+  // ---- 1. hover ----
+  const hoverZone = $('hover-zone');
+  const hoverStatus = $('hover-status');
+
+  function renderHover(active) {
+    const s = state.hover;
+    hoverZone.classList.toggle('hovered', active && s.detected);
+    if (s.detected) {
+      hoverStatus.className = 'status ok';
+      hoverStatus.dataset.status = 'ok';
+      hoverStatus.dataset.detected = 'true';
+      hoverStatus.textContent =
+        `HOVER: OK ✓ (${s.lastEvent}, move ${s.moves}回, x=${s.x}, y=${s.y})`;
+    } else {
+      hoverStatus.className = 'status ng';
+      hoverStatus.dataset.status = 'ng';
+      hoverStatus.dataset.detected = 'false';
+      hoverStatus.textContent = 'HOVER: 未検出';
+    }
+  }
+  function onHoverEvent(e, countMove) {
+    const s = state.hover;
+    const r = hoverZone.getBoundingClientRect();
+    s.detected = true;
+    s.lastEvent = e.type;
+    if (countMove) s.moves += 1;
+    if (typeof e.clientX === 'number' && typeof e.clientY === 'number') {
+      s.x = Math.round(e.clientX - r.left);
+      s.y = Math.round(e.clientY - r.top);
+    }
+    renderHover(true);
+  }
+  for (const type of ['mouseenter', 'mouseover', 'pointerenter', 'pointerover', 'mousemove', 'pointermove']) {
+    hoverZone.addEventListener(type, e => onHoverEvent(e, type === 'mousemove' || type === 'pointermove'));
+  }
+  hoverZone.addEventListener('mouseleave', () => renderHover(false));
+  hoverZone.addEventListener('pointerleave', () => renderHover(false));
+  renderHover(false);
+
+  // ---- 1. drag ----
+  const dragTrack = $('drag-track');
+  const dragPuck = $('drag-puck');
+  const dropZone = $('drop-zone');
+  const dragStatus = $('drag-status');
+  let dragging = false;
+  let dragStartX = 0;
+  let dragStartLeft = 8;
+
+  function clampPuck(left) {
+    const trackRect = dragTrack.getBoundingClientRect();
+    const puckW = dragPuck.offsetWidth || 88;
+    const max = Math.max(4, trackRect.width - puckW - 4);
+    const next = Math.max(4, Math.min(max, left));
+    dragPuck.style.left = `${next}px`;
+    return next;
+  }
+  function rectsOverlap(a, b) {
+    return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+  }
+  function isOverDrop(x, y) {
+    const r = dropZone.getBoundingClientRect();
+    if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) return true;
+    return rectsOverlap(dragPuck.getBoundingClientRect(), r);
+  }
+  function renderDrag() {
+    const s = state.drag;
+    dropZone.classList.toggle('hit', s.dropped);
+    dragStatus.dataset.moved = String(s.moved);
+    dragStatus.dataset.dropped = String(s.dropped);
+    if (s.moved || s.dropped) {
+      dragStatus.className = 'status ok';
+      dragStatus.dataset.status = 'ok';
+      dragStatus.textContent =
+        `DRAG: OK ✓ (moved=${s.moved}, dx=${s.dx}px, moves=${s.moves}, dropped=${s.dropped})`;
+    } else {
+      dragStatus.className = 'status ng';
+      dragStatus.dataset.status = 'ng';
+      dragStatus.textContent = 'DRAG: 未検出';
+    }
+  }
+  function startDrag(e) {
+    if (typeof e.button === 'number' && e.button !== 0) return;
+    dragging = true;
+    dragStartX = e.clientX;
+    dragStartLeft = parseFloat(dragPuck.style.left) || dragPuck.offsetLeft || 8;
+    document.body.classList.add('is-dragging');
+    e.preventDefault();
+  }
+  dragPuck.addEventListener('mousedown', startDrag);
+  window.addEventListener('mousemove', e => {
+    if (!dragging) return;
+    const s = state.drag;
+    const dx = e.clientX - dragStartX;
+    s.moves += 1;
+    s.dx = Math.round(dx);
+    clampPuck(dragStartLeft + dx);
+    if (Math.abs(dx) > 3) s.moved = true;
+    if (s.moved) renderDrag();
+  });
+  window.addEventListener('mouseup', e => {
+    if (!dragging) return;
+    dragging = false;
+    document.body.classList.remove('is-dragging');
+    const s = state.drag;
+    const dx = e.clientX - dragStartX;
+    if (Math.abs(dx) > 3) s.moved = true;
+    if (s.moved && isOverDrop(e.clientX, e.clientY)) s.dropped = true;
+    renderDrag();
+  });
+
+  // HTML5 drop だけを送るツールにも対応
+  dropZone.addEventListener('dragenter', e => e.preventDefault());
+  dropZone.addEventListener('dragover', e => {
+    e.preventDefault();
+    dropZone.classList.add('hover');
+  });
+  dropZone.addEventListener('dragleave', () => dropZone.classList.remove('hover'));
+  dropZone.addEventListener('drop', e => {
+    e.preventDefault();
+    dropZone.classList.remove('hover');
+    const s = state.drag;
+    dragging = false;
+    document.body.classList.remove('is-dragging');
+    s.moved = true;
+    s.dropped = true;
+    const trackRect = dragTrack.getBoundingClientRect();
+    const dropRect = dropZone.getBoundingClientRect();
+    const puckW = dragPuck.offsetWidth || 88;
+    const centered = dropRect.left - trackRect.left + (dropRect.width - puckW) / 2;
+    const prevLeft = parseFloat(dragPuck.style.left) || 8;
+    const nextLeft = clampPuck(centered);
+    s.dx = Math.round(nextLeft - prevLeft);
+    renderDrag();
+  });
+  renderDrag();
+
+  // ---- 3. beforeunload ----
+  const unloadStatus = $('unload-status');
+  const unloadCount = $('unload-count');
+  const unloadArm = $('unload-arm');
+  const unloadDisarm = $('unload-disarm');
+  const leaveLink = $('leave-link');
+
+  function renderUnload() {
+    const s = state.beforeunload;
+    unloadStatus.className = `status ${s.armed ? 'ok' : 'ng'}`;
+    unloadStatus.dataset.status = s.armed ? 'ok' : 'ng';
+    unloadStatus.dataset.armed = String(s.armed);
+    unloadStatus.textContent = s.armed
+      ? 'beforeunload: ON ✓（次の遷移・リロードで確認ダイアログ）'
+      : 'beforeunload: OFF（ガード未設定）';
+    unloadCount.textContent = `beforeunload 発火: ${s.fired} 回`;
+    unloadArm.disabled = s.armed;
+    unloadDisarm.disabled = !s.armed;
+  }
+  function armUnload() {
+    state.beforeunload.armed = true;
+    renderUnload();
+  }
+  unloadArm.addEventListener('click', armUnload);
+  unloadDisarm.addEventListener('click', () => {
+    state.beforeunload.armed = false;
+    renderUnload();
+  });
+  leaveLink.addEventListener('click', armUnload);
+  window.addEventListener('beforeunload', e => {
+    if (!state.beforeunload.armed) return;
+    state.beforeunload.fired += 1;
+    renderUnload();
+    e.preventDefault();
+    e.returnValue = '';
+  });
+  renderUnload();
+
+  // ---- 4. cookies ----
+  const COOKIE_NAME = 'webview_profile_test';
+  const cookieValue = $('cookie-value');
+  const cookieRaw = $('cookie-raw');
+  const cookieInput = $('cookie-input');
+  const cookieOrigin = $('cookie-origin');
+
+  function readCookie() {
+    let raw = '';
+    try {
+      raw = document.cookie || '';
+    } catch (err) {
+      return { raw: `(取得失敗: ${err.message})`, value: null };
+    }
+    let value = null;
+    for (const part of raw.split(';')) {
+      const item = part.trim();
+      if (item.startsWith(`${COOKIE_NAME}=`)) {
+        const encoded = item.slice(COOKIE_NAME.length + 1);
+        try { value = decodeURIComponent(encoded); } catch { value = encoded; }
+      }
+    }
+    return { raw, value };
+  }
+  function renderCookie() {
+    const { raw, value } = readCookie();
+    cookieValue.textContent = value === null ? '(なし)' : value;
+    cookieValue.dataset.hasCookie = String(value !== null);
+    cookieRaw.textContent = raw === '' ? '(空)' : raw;
+    state.cookie.value = value;
+    state.cookie.raw = raw;
+  }
+  function setCookie(value) {
+    document.cookie = `${COOKIE_NAME}=${encodeURIComponent(value)}; Max-Age=86400; Path=/; SameSite=Lax`;
+    renderCookie();
+  }
+  function clearCookie() {
+    document.cookie = `${COOKIE_NAME}=; Max-Age=0; Path=/; SameSite=Lax`;
+    renderCookie();
+  }
+  $('cookie-set').addEventListener('click', () => setCookie(cookieInput.value));
+  $('cookie-clear').addEventListener('click', clearCookie);
+  $('cookie-reload').addEventListener('click', () => location.reload());
+  cookieOrigin.textContent = location.origin;
+  if (location.protocol === 'file:') {
+    $('file-warning').hidden = false;
+  }
+  renderCookie();
+})();
+</script>
+</body>
+</html>
