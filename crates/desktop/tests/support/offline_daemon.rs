@@ -24,6 +24,7 @@ impl ClaudeUsageBackend for NoClaudeLogin {
 /// Integrations without any external account.
 pub fn integrations() -> DaemonIntegrations {
     DaemonIntegrations {
+        network_interfaces: std::sync::Arc::new(paseo_daemon::integrations::OfflineNetworkInterfaces::default()),
         tunnels: Vec::new(),
         gh_program: PathBuf::from("/nonexistent/paseo-desktop-tests/gh"),
         commit_message_generator: Arc::new(OfflineCommitMessageGenerator),

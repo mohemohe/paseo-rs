@@ -142,6 +142,7 @@ async fn start(root: &Path) -> DaemonHandle {
             listen: "0".into(),
         },
         DaemonIntegrations {
+            network_interfaces: std::sync::Arc::new(paseo_daemon::integrations::OfflineNetworkInterfaces::default()),
             tunnels: Vec::new(),
             gh_program: gh,
             ssh_program: root.join("no-ssh"),

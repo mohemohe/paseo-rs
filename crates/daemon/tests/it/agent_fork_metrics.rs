@@ -38,6 +38,7 @@ async fn start(home: &Path) -> DaemonHandle {
             listen: "0".into(),
         },
         DaemonIntegrations {
+            network_interfaces: std::sync::Arc::new(paseo_daemon::integrations::OfflineNetworkInterfaces::default()),
             tunnels: Vec::new(),
             gh_program: home.join("missing-gh"),
             ssh_program: "/nonexistent/paseo-tests/ssh".into(),

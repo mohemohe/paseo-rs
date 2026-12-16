@@ -142,6 +142,7 @@ async fn exercise_usage() {
             listen: "0".into(),
         },
         DaemonIntegrations {
+            network_interfaces: std::sync::Arc::new(paseo_daemon::integrations::OfflineNetworkInterfaces::default()),
             tunnels: Vec::new(),
             gh_program: home.path().join("missing-gh"),
             glab_program: home.path().join("missing-glab"),

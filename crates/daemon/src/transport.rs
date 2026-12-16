@@ -122,7 +122,7 @@ pub enum DaemonError {
         reason: String,
     },
     /// The listen string is valid upstream syntax but names a transport that
-    /// paseo-rs deliberately does not implement (multiple listeners, Unix
+    /// paseo-rs deliberately does not implement (Unix
     /// sockets, Windows pipes, or a non-loopback host).
     UnsupportedListen {
         listen: String,
@@ -198,6 +198,7 @@ pub struct RestartRequest {
 
 #[derive(Clone)]
 pub(crate) struct DaemonSignals {
+    endpoint: Option<SocketAddr>,
     gh_program: Arc<PathBuf>,
     shutdown: watch::Receiver<bool>,
     restart: watch::Sender<Option<RestartRequest>>,
@@ -643,6 +644,7 @@ async fn start_daemon_internal(
         lock_started_at: acquisition.lock_started_at.clone(),
     });
 
+    services.network.start(&config.listen).await;
     let plugin_startup_services = Arc::clone(&services);
     drop(tokio::spawn(async move {
         plugin_startup_services.start_configured_plugins().await;
@@ -660,6 +662,7 @@ async fn start_daemon_internal(
         accept_services,
         hello_timeout,
         DaemonSignals {
+            endpoint: None,
             gh_program,
             shutdown: shutdown_rx,
             restart: restart.clone(),
@@ -740,12 +743,6 @@ fn parse_loopback_tcp_listen(listen: &str) -> Result<SocketAddr, DaemonError> {
         reason: reason.to_owned(),
     };
     let entries = split_listen(listen).map_err(|error| invalid(error.to_string()))?;
-    if entries.len() != 1 {
-        return Err(unsupported(
-            "multiple listen addresses are not supported by paseo-rs; \
-             configure exactly one loopback TCP host:port",
-        ));
-    }
     let target = parse_listen_string(&entries[0]).map_err(|error| invalid(error.to_string()))?;
     let (host, port) = match target {
         ListenTarget::Tcp { host, port } => (host, port),
@@ -1102,6 +1099,7 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
             (USAGE_SOURCES_FEATURE.to_owned(), Value::Bool(true)),
             (USAGE_REPORT_UPDATES_FEATURE.to_owned(), Value::Bool(true)),
             (PROJECT_LIST_FEATURE.to_owned(), Value::Bool(true)),
+            ("tailscale".to_owned(), Value::Bool(true)),
             ("daemonStatusRpc".to_owned(), Value::Bool(true)),
             ("daemonConfigReload".to_owned(), Value::Bool(true)),
             ("plugins".to_owned(), Value::Bool(true)),
@@ -1230,14 +1228,15 @@ async fn accept_loop(
     connections: Arc<AsyncMutex<JoinSet<()>>>,
     websocket_config: WebSocketConfig,
 ) {
+    let mut extras = services.network.receiver().await;
     loop {
         tokio::select! {
             _ = signals.shutdown.changed() => {
                 break;
             }
-            accepted = listener.accept() => {
+            accepted = extras.accept(&listener) => {
                 match accepted {
-                    Ok((stream, _peer)) => {
+                    Ok((stream, removed)) => {
                         let _ = stream.set_nodelay(true);
                         let connection_info = Arc::clone(&server_info);
                         let connection_services = Arc::clone(&services);
@@ -1245,6 +1244,7 @@ async fn accept_loop(
                         while tasks.try_join_next().is_some() {}
                         tasks.spawn(run_connection(
                             stream,
+                            removed,
                             connection_info,
                             connection_services,
                             signals.clone(),
@@ -1263,12 +1263,15 @@ async fn accept_loop(
 
 async fn run_connection(
     stream: TcpStream,
+    mut removed: watch::Receiver<()>,
     server_info: Arc<ServerInfoStatusPayload>,
     services: Arc<DaemonServices>,
     signals: DaemonSignals,
     hello_timeout: Duration,
     websocket_config: WebSocketConfig,
 ) {
+    let mut signals = signals;
+    signals.endpoint = stream.local_addr().ok();
     let Ok(Some(stream)) = file_download::route(stream, &services.download_tokens).await else {
         return;
     };
@@ -1299,6 +1302,7 @@ async fn run_connection(
     };
 
     let (writer, reader) = websocket.split();
+    let reader = Box::pin(reader.take_until(async move { removed.changed().await.ok() }));
     run_session(reader, writer, server_info, services, signals, hello_timeout).await;
 }
 
@@ -1323,7 +1327,8 @@ pub(crate) async fn run_session(
         disconnect_tx.clone(),
     ));
     let connection_id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
-    let ctx = SessionContext::new(connection_id, outbound.clone(), disconnect_rx.clone());
+    let mut ctx = SessionContext::new(connection_id, outbound.clone(), disconnect_rx.clone());
+    ctx.local_endpoint = signals.endpoint;
     ctx.hosts.attach(host_signals);
     let mut disconnect_watch = disconnect_rx;
     let mut connection = ConnectionState {
@@ -1923,6 +1928,7 @@ mod tests {
 
     #[test]
     fn loopback_tcp_listen_targets_are_accepted() {
+        assert_eq!(parse_loopback_tcp_listen("0,127.0.0.1:6768").unwrap().port(), 0);
         assert_eq!(
             parse_loopback_tcp_listen("127.0.0.1:6767").expect("ipv4 loopback"),
             "127.0.0.1:6767".parse::<SocketAddr>().expect("addr")
@@ -1943,10 +1949,6 @@ mod tests {
 
     #[test]
     fn valid_upstream_listen_values_outside_mvp_scope_are_unsupported_with_distinct_reasons() {
-        assert_unsupported(
-            "127.0.0.1:6767,127.0.0.1:6768",
-            "multiple listen addresses are not supported",
-        );
         assert_unsupported("unix:///tmp/paseo.sock", "Unix socket listen targets");
         assert_unsupported("/tmp/paseo.sock", "Unix socket listen targets");
         assert_unsupported("~/paseo.sock", "Unix socket listen targets");

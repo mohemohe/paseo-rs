@@ -305,6 +305,7 @@ struct OwnedStreams {
 pub(crate) struct SessionContext {
     pub(crate) hosts: Arc<crate::services::connected_hosts::HostSession>,
     receipt: u64,
+    pub(crate) local_endpoint: Option<std::net::SocketAddr>,
     connection_id: u64,
     outbound: OutboundSender,
     subscriptions: Arc<SubscriptionRegistry>,
@@ -327,6 +328,7 @@ impl SessionContext {
         Self {
             hosts: Arc::default(),
             receipt: 0,
+            local_endpoint: None,
             connection_id,
             outbound,
             subscriptions: Arc::new(SubscriptionRegistry::default()),
@@ -1374,19 +1376,6 @@ fn inbound_request_id(message: &SessionInboundMessage) -> Option<&str> {
     }
 }
 
-async fn send_not_implemented(ctx: &SessionContext, message: &SessionInboundMessage) {
-    let request_type = inbound_message_type(message);
-    if let Some(request_id) = inbound_request_id(message) {
-        ctx.send_rpc_error(
-            request_id,
-            Some(request_type.to_owned()),
-            format!("{request_type} is not implemented"),
-            Some("not_implemented".to_owned()),
-        )
-        .await;
-    }
-}
-
 async fn send_authorization_denied(ctx: &SessionContext, message: &SessionInboundMessage) {
     let request_id = inbound_request_id(message).filter(|request_id| !request_id.is_empty());
     let Some(request_id) = request_id else {
@@ -2423,9 +2412,11 @@ fn request_handler(
         SessionInboundMessage::WorkspaceScriptTunnelClose(payload) => {
             services.workspace.handle_workspace_script_tunnel_close(&ctx, *payload).await;
         }
-        request @ (SessionInboundMessage::NetworkTunnelCreateTicket(_)
-        | SessionInboundMessage::DaemonTailscaleSet(_)) => {
-            send_not_implemented(&ctx, &request).await;
+        SessionInboundMessage::NetworkTunnelCreateTicket(payload) => {
+            services.network.issue(&services, &ctx, payload.request_id).await;
+        }
+        SessionInboundMessage::DaemonTailscaleSet(payload) => {
+            services.network.set(&services, &ctx, *payload).await;
         }
 
         SessionInboundMessage::SetDaemonConfig(payload) => {
@@ -2453,6 +2444,7 @@ fn request_handler(
             } else {
                 services.agent.status_providers().await
             };
+            let (tailscale, extras) = services.network.status(&services, &ctx).await;
             ctx.send_session(SessionOutboundMessage::DaemonGetStatusResponse {
                 payload: Box::new(DaemonGetStatusResponsePayload {
                     request_id: payload.request_id,
@@ -2468,8 +2460,8 @@ fn request_handler(
                     started_at: OptionalNullable::Value(services.started_at().to_owned()),
                     listen: RequiredNullable(Some(services.bound_listen().to_string())),
                     providers,
-                    tailscale: None,
-                    extra_listeners: None,
+                    tailscale: Some(serde_json::json!(tailscale)),
+                    extra_listeners: Some(serde_json::json!(extras)),
                     terminal_cleanup_unconfirmed: None,
                     terminals_unavailable: None,
                     password_configured: None,

@@ -31,6 +31,7 @@ pub(crate) mod push;
 pub(crate) mod suggestions;
 pub(crate) mod text_match;
 pub(crate) mod upload;
+pub(crate) mod network_tunnel;
 pub(crate) mod tunnels;
 pub(crate) mod usage;
 pub(crate) mod workspace;
@@ -79,6 +80,7 @@ pub(crate) struct DaemonServices {
     listen: std::net::SocketAddr,
     /// One strong reference per completed hello, plus the service's own.
     pub(crate) clients: Arc<()>,
+    pub(crate) network: network_tunnel::Network,
     pub(crate) download_tokens: file_download::TokenStore,
     pub(crate) file_observers: fs_watch::Observers,
     pub(crate) workspace: WorkspaceService,
@@ -172,6 +174,7 @@ impl DaemonServices {
             started: std::time::Instant::now(),
             listen,
             clients: Arc::new(()),
+            network: network_tunnel::Network::new(integrations.network_interfaces),
             download_tokens: Default::default(),
             file_observers: Default::default(),
             agent_skills: agent_skills::AgentSkills::new(
@@ -198,6 +201,7 @@ impl DaemonServices {
     }
 
     pub(crate) async fn shutdown_plugins(&self) {
+        self.network.shutdown().await;
         self.connected_hosts.shutdown().await;
         self.plugin.shutdown().await;
     }

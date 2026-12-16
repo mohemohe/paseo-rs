@@ -51,6 +51,7 @@ mod plugin_rpc_timeout;
 mod plugin_runtime;
 mod project_add;
 mod project_config;
+mod network_tunnel;
 mod project_manage;
 mod provider_installation;
 mod provider_snapshot;

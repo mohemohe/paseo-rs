@@ -323,6 +323,7 @@ impl DaemonIntegrations {
 /// The daemon's external integrations.
 #[derive(Clone)]
 pub struct DaemonIntegrations {
+    pub network_interfaces: Arc<dyn NetworkInterfaces>,
     pub tunnels: Vec<Arc<dyn TunnelProvider>>,
     /// The GitHub CLI used for pull-request and CI status. A path that cannot be
     /// spawned reads as upstream's `cli_missing` auth state.
@@ -344,6 +345,7 @@ pub struct DaemonIntegrations {
 impl Default for DaemonIntegrations {
     fn default() -> Self {
         Self {
+            network_interfaces: Arc::new(SystemNetworkInterfaces),
             tunnels: crate::services::tunnels::cli::providers(),
             gh_program: PathBuf::from("gh"),
             ssh_program: PathBuf::from("ssh"),
@@ -761,5 +763,74 @@ mod tests {
         .expect("proxied response");
         assert_eq!(proxied.status, 200);
         assert_eq!(proxied.body, "{\"five_hour\":null}");
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct NetworkInterface {
+    pub name: String,
+    pub addrs: Vec<std::net::IpAddr>,
+}
+
+pub trait NetworkInterfaces: Send + Sync {
+    fn list(&self) -> Vec<NetworkInterface>;
+    fn detected_ip_override(&self) -> Option<std::net::IpAddr> {
+        None
+    }
+}
+
+#[derive(Default)]
+pub struct OfflineNetworkInterfaces {
+    pub interfaces: Vec<NetworkInterface>,
+    pub detected_ip: Option<std::net::IpAddr>,
+}
+
+impl NetworkInterfaces for OfflineNetworkInterfaces {
+    fn list(&self) -> Vec<NetworkInterface> {
+        self.interfaces.clone()
+    }
+    fn detected_ip_override(&self) -> Option<std::net::IpAddr> {
+        self.detected_ip
+    }
+}
+
+struct SystemNetworkInterfaces;
+
+impl NetworkInterfaces for SystemNetworkInterfaces {
+    fn list(&self) -> Vec<NetworkInterface> {
+        // Both tools print interface headers followed by indented inet/inet6 rows.
+        let commands: &[(&str, &[&str])] = if cfg!(target_os = "linux") {
+            &[("/usr/sbin/ip", &["addr"]), ("/sbin/ip", &["addr"]), ("/usr/bin/ip", &["addr"])]
+        } else {
+            &[("/sbin/ifconfig", &["-a"])]
+        };
+        let Some(output) = commands.iter().find_map(|(path, args)| {
+            std::process::Command::new(path).args(*args).output().ok().filter(|o| o.status.success())
+        }) else {
+            return Vec::new();
+        };
+        let mut result = Vec::new();
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let mut words = line.split_whitespace();
+            let Some(first) = words.next() else { continue };
+            if !line.starts_with(char::is_whitespace) {
+                let name = if first.trim_end_matches(':').parse::<usize>().is_ok() {
+                    words.next().unwrap_or_default()
+                } else {
+                    first
+                };
+                result.push(NetworkInterface {
+                    name: name.trim_end_matches(':').to_owned(),
+                    addrs: Vec::new(),
+                });
+            } else if matches!(first, "inet" | "inet6")
+                && let Some(interface) = result.last_mut()
+                && let Some(value) = words.next()
+                && let Ok(ip) = value.split(['/', '%']).next().unwrap_or_default().parse()
+            {
+                interface.addrs.push(ip);
+            }
+        }
+        result
     }
 }
