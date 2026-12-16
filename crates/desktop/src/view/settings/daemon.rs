@@ -561,6 +561,26 @@ mod tests {
     }
 
     #[test]
+    fn tls_endpoints_reach_host_registration_unchanged() {
+        for address in [
+            "wss://host",
+            "wss://host:8443/custom?x=1",
+            "tcp://host:6767?ssl=true",
+            "host:443",
+        ] {
+            let (mut rt, rx) = connected_hosts_settings();
+            rt.click("connected-host-add");
+            rt.click("connected-host-connection");
+            rt.paste(address);
+            rt.click("connected-host-add-confirm");
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(BridgeCommand::AddConnectedHost { connection, .. }) if connection == address
+            ));
+        }
+    }
+
+    #[test]
     fn connected_hosts_add_trims_and_keeps_dialog_on_error() {
         let (mut rt, rx) = connected_hosts_settings();
         rt.click("connected-host-add");
