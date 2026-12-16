@@ -6,9 +6,88 @@ use crate::{
 };
 use rune::{Env, Runtime};
 
+#[test]
+fn discovery_and_drop_preserve_filtered_keys_and_project_boundaries() {
+    use crate::sidebar_layout::{SidebarDrag::*, reorder};
+    use crate::state::{ServerInfoView, Workspace};
+    let mut s = State::default();
+    s.server_info = Some(ServerInfoView {
+        server_id: "host".into(),
+        ..Default::default()
+    });
+    s.projects.clear();
+    let row = |id: &str, project: &str| Workspace {
+        id: id.into(),
+        project_id: project.into(),
+        background: id == "b",
+        pinned_at: id.starts_with("pin").then(|| "2026-01-01T00:00:00Z".into()),
+        ..Default::default()
+    };
+    s.workspaces = vec![row("a", "z"), row("b", "z"), row("c", "z")];
+    s.set_sidebar_sort(Sort::Manual);
+    s.workspaces
+        .extend([row("d", "z"), row("pin1", "p"), row("pin2", "p")]);
+    s.sync_sidebar_order();
+    assert_eq!(s.sidebar_order.project_order, ["z", "p"]);
+    let children = |s: &State| s.sidebar_order.workspace_order_by_project["z"].clone();
+    assert_eq!(children(&s), ["host:d", "host:a", "host:b", "host:c"]);
+    let child = |id: &str| Child("z".into(), id.into());
+    reorder(&mut s, &child("c"), &child("d"), false);
+    assert_eq!(children(&s), ["host:c", "host:d", "host:a", "host:b"]);
+    reorder(&mut s, &child("a"), &Child("p".into(), "c".into()), false);
+    s.set_sidebar_sort(Sort::Created);
+    reorder(&mut s, &child("a"), &child("c"), false);
+    assert_eq!(children(&s), ["host:c", "host:d", "host:a", "host:b"]);
+    reorder(&mut s, &Project("z".into()), &Project("p".into()), true);
+    reorder(&mut s, &Pin("pin2".into()), &Pin("pin1".into()), false);
+    assert_eq!(s.sidebar_order.project_order, ["p", "z"]);
+    assert_eq!(s.prefs.sidebar_order(), s.sidebar_order);
+    let ids = crate::shortcuts::sidebar_workspace_order;
+    assert_eq!(ids(&s), ["pin2", "pin1", "a", "c", "d"]);
+    s.set_sidebar_sort(Sort::Manual);
+    assert_eq!(ids(&s), ["pin2", "pin1", "c", "d", "a"]);
+}
+
+#[test]
+fn manual_drop_leaves_hoisted_selection_in_the_hidden_order() {
+    use crate::sidebar_layout::{SidebarDrag::Child, reorder};
+    use crate::state::{ServerInfoView, Workspace};
+    let mut s = State::default();
+    s.server_info = Some(ServerInfoView {
+        server_id: "host".into(),
+        ..Default::default()
+    });
+    s.projects.clear();
+    s.workspaces = (1..=9)
+        .map(|i| Workspace {
+            id: i.to_string(),
+            project_id: "p".into(),
+            ..Default::default()
+        })
+        .collect();
+    s.set_sidebar_sort(Sort::Manual);
+    s.selected_workspace = "9".into();
+    let ids = |s: &State| {
+        crate::sidebar_layout::blocks(s)
+            .into_iter()
+            .flat_map(|block| block.rows.leading.into_iter().chain(block.rows.visible))
+            .map(|row| row.id.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&s), ["9", "1", "2", "3", "4", "5", "6", "7"]);
+    let child = |id: &str| Child("p".into(), id.into());
+    reorder(&mut s, &child("2"), &child("1"), false);
+    s.selected_workspace = "1".into();
+    assert_eq!(ids(&s), ["2", "1", "3", "4", "5", "6", "7"]);
+    assert_eq!(
+        s.prefs.sidebar_order().workspace_order_by_project["p"],
+        ["host:2", "host:1", "host:3", "host:4", "host:5", "host:6", "host:7", "host:8", "host:9"]
+    );
+}
+
 fn runtime(state: State) -> Runtime<State> {
     let spec = crate::spec();
-    let mut rt = Runtime::new(state, spec.view, (1280., 1000.), Env::new(true, 1.));
+    let mut rt = Runtime::new(state, spec.view, (1280., 1600.), Env::new(true, 1.));
     rt.on_key = spec.on_key;
     rt.frame(0.);
     rt.frame(0.016);
@@ -42,8 +121,14 @@ fn display_menu_and_settings_share_preferences() {
     let mut rt = runtime(State::default());
     click(&mut rt, "sidebar-display");
     assert!(rt.find("sidebar-sort-status").is_none());
-    click(&mut rt, "sidebar-grouping-none");
+    click(&mut rt, "sidebar-sort-manual");
+    assert_eq!(rt.state.sidebar_layout.effective_sort(), Sort::Manual);
     click(&mut rt, "sidebar-display");
+    click(&mut rt, "sidebar-grouping-none");
+    assert_eq!(rt.state.sidebar_layout.effective_sort(), Sort::Created);
+    assert_eq!(rt.state.prefs.sidebar_layout().sort, Sort::Manual);
+    click(&mut rt, "sidebar-display");
+    assert!(rt.find("sidebar-sort-manual").is_none());
     click(&mut rt, "sidebar-sort-status-change");
     assert_eq!(rt.state.sidebar_layout.sort, Sort::StatusChange);
     rt.state.set_sidebar_width(480.);
@@ -54,6 +139,18 @@ fn display_menu_and_settings_share_preferences() {
     assert!(rt.find("settings-sidebar-sort").is_none());
     click(&mut rt, "settings-sidebar-background");
     click(&mut rt, "settings-sidebar-reset-width");
+    click(&mut rt, "settings-sidebar-title-branch");
+    click(&mut rt, "settings-sidebar-branch");
+    click(&mut rt, "settings-sidebar-checks-icon");
+    click(&mut rt, "settings-sidebar-timestamp");
+    use crate::preferences::{SidebarChecksDisplay, SidebarWorkspaceTrailing, WorkspaceTitleSource};
+    let display = rt.state.prefs.app_settings();
+    assert_eq!(display.workspace_title_source, WorkspaceTitleSource::Branch);
+    assert!(display.sidebar_row_items.branch);
+    assert_eq!(display.sidebar_checks_display, SidebarChecksDisplay::Icon);
+    assert_eq!(display.sidebar_workspace_trailing, SidebarWorkspaceTrailing::None);
+    click(&mut rt, "settings-sidebar-diff");
+    assert_eq!(rt.state.prefs.app_settings().sidebar_workspace_trailing, SidebarWorkspaceTrailing::Diff);
     click(&mut rt, "sidebar-nav-toggle-usage");
     assert!(!rt.state.settings.usage_in_sidebar());
     let saved = rt.state.prefs.sidebar_layout();

@@ -15,7 +15,16 @@ pub const PREFERRED_EDITOR_LEGACY_KEY: &str = "@paseo:preferred-editor";
 const PLUGIN_APPROVALS_KEY: &str = "@paseo:plugin-execution-approvals";
 const PANEL_STATE_KEY: &str = "panel-state";
 const SIDEBAR_VIEW_KEY: &str = "sidebar-view";
+const SIDEBAR_ORDER_KEY: &str = "sidebar-project-workspace-order";
 const SIDEBAR_COLLAPSED_KEY: &str = "sidebar-collapsed-sections";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SidebarOrder {
+    pub(crate) project_order: Vec<String>,
+    pub(crate) pinned_workspace_order: Vec<String>,
+    pub(crate) workspace_order_by_project: BTreeMap<String, Vec<String>>,
+}
 
 pub fn preferred_editor_key(server_id: &str, project_id: &str) -> String {
     let pair = serde_json::to_string(&[server_id, project_id]).expect("strings serialize to JSON");
@@ -359,6 +368,40 @@ impl PreferenceStore {
         }
     }
 
+    pub(crate) fn sidebar_order(&self) -> SidebarOrder {
+        // Project view keys may end in a space that belongs to the directory name.
+        fn keys(value: &Value) -> Vec<String> {
+            let mut seen = BTreeSet::new();
+            value
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|key| !key.trim().is_empty() && seen.insert(*key))
+                .map(str::to_owned)
+                .collect()
+        }
+        let state = self.persisted_state(SIDEBAR_ORDER_KEY);
+        SidebarOrder {
+            project_order: keys(&state["projectOrder"]),
+            pinned_workspace_order: keys(&state["pinnedWorkspaceOrder"]),
+            workspace_order_by_project: state["workspaceOrderByProject"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(project, _)| !project.trim().is_empty())
+                .map(|(project, order)| (project.clone(), keys(order)))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn set_sidebar_order(&mut self, order: &SidebarOrder) {
+        // Discovery can trigger a write without an explicit edit.
+        if !self.corrupt {
+            self.update_persisted_state(SIDEBAR_ORDER_KEY, 3, json!(order));
+        }
+    }
+
     pub(crate) fn set_sidebar_width(&mut self, layout: &SidebarLayout) {
         self.update_persisted_state(
             PANEL_STATE_KEY,
@@ -434,6 +477,33 @@ macro_rules! setting_enum {
             fn as_str(self) -> &'static str {
                 match self { $(Self::$variant => $wire),+ }
             }
+        }
+    }
+}
+
+setting_enum!(WorkspaceTitleSource, Title, Title => "title", Branch => "branch");
+setting_enum!(SidebarChecksDisplay, IconAndText, IconAndText => "iconAndText", Icon => "icon", None => "none");
+setting_enum!(SidebarWorkspaceTrailing, Timestamp, Timestamp => "timestamp", Diff => "diff", None => "none");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SidebarRowItems {
+    pub branch: bool,
+    pub project: bool,
+    pub host: bool,
+    pub change_request: bool,
+    pub services: bool,
+    pub labels: bool,
+}
+
+impl SidebarRowItems {
+    fn parse(v: &Value) -> Self {
+        Self {
+            branch: v["branch"].as_bool().unwrap_or(false),
+            project: v["project"].as_bool().unwrap_or(false),
+            host: v["host"].as_bool().unwrap_or(true),
+            change_request: v["changeRequest"].as_bool().unwrap_or(true),
+            services: v["services"].as_bool().or_else(|| v["scripts"].as_bool()).unwrap_or(true),
+            labels: v["labels"].as_bool().unwrap_or(true),
         }
     }
 }
@@ -699,6 +769,10 @@ pub struct AppSettings {
     pub auto_expand_reasoning: bool,
     pub notifications: NotificationPrefs,
     pub usage: UsagePrefs,
+    pub workspace_title_source: WorkspaceTitleSource,
+    pub sidebar_checks_display: SidebarChecksDisplay,
+    pub sidebar_workspace_trailing: SidebarWorkspaceTrailing,
+    pub sidebar_row_items: SidebarRowItems,
     pub sidebar_footer_items: Vec<SidebarFooterItem>,
 }
 
@@ -725,6 +799,10 @@ impl AppSettings {
             auto_expand_reasoning: v["autoExpandReasoning"].as_bool().unwrap_or(false),
             notifications: NotificationPrefs::parse(&v["notifications"]),
             usage: UsagePrefs::parse(&v["usage"]),
+            workspace_title_source: WorkspaceTitleSource::parse(&v["workspaceTitleSource"]),
+            sidebar_checks_display: SidebarChecksDisplay::parse(&v["sidebarChecksDisplay"]),
+            sidebar_workspace_trailing: SidebarWorkspaceTrailing::parse(&v["sidebarWorkspaceTrailing"]),
+            sidebar_row_items: SidebarRowItems::parse(&v["sidebarRowItems"]),
             sidebar_footer_items: v["sidebarFooterItems"]
                 .as_array()
                 .and_then(|a| a.iter().map(SidebarFooterItem::parse).collect())
@@ -750,6 +828,17 @@ impl AppSettings {
             "autoExpandReasoning": self.auto_expand_reasoning,
             "notifications": self.notifications.to_json(),
             "usage": self.usage.to_json(),
+            "workspaceTitleSource": self.workspace_title_source.as_str(),
+            "sidebarChecksDisplay": self.sidebar_checks_display.as_str(),
+            "sidebarWorkspaceTrailing": self.sidebar_workspace_trailing.as_str(),
+            "sidebarRowItems": {
+                "branch": self.sidebar_row_items.branch,
+                "project": self.sidebar_row_items.project,
+                "host": self.sidebar_row_items.host,
+                "changeRequest": self.sidebar_row_items.change_request,
+                "services": self.sidebar_row_items.services,
+                "labels": self.sidebar_row_items.labels,
+            },
             "sidebarFooterItems": self.sidebar_footer_items.iter().map(SidebarFooterItem::to_json).collect::<Vec<_>>(),
         })
     }
@@ -796,6 +885,34 @@ mod tests {
     use crate::state::{
         State, ThemePreference, apply_preference_store, set_theme_preference, update_settings,
     };
+
+    #[test]
+    fn sidebar_display_defaults_and_partial_settings_round_trip() {
+        let mut store = PreferenceStore::in_memory();
+        let s = store.app_settings();
+        assert_eq!(s.sidebar_row_items, SidebarRowItems {
+            branch: false, project: false, host: true, change_request: true, services: true, labels: true,
+        });
+        assert_eq!(s.sidebar_checks_display, SidebarChecksDisplay::IconAndText);
+        assert_eq!(s.workspace_title_source, WorkspaceTitleSource::Title);
+        assert_eq!(s.sidebar_workspace_trailing, SidebarWorkspaceTrailing::Timestamp);
+        store.set(APP_SETTINGS_KEY, json!({
+            "sidebarRowItems": {"branch": true, "host": false, "labels": 0, "extra": 42},
+            "sidebarChecksDisplay": "icon", "workspaceTitleSource": "branch",
+            "sidebarWorkspaceTrailing": "invalid", "future": true
+        }));
+        let mut s = store.app_settings();
+        assert!(s.sidebar_row_items.branch && !s.sidebar_row_items.host && s.sidebar_row_items.labels);
+        assert_eq!(s.sidebar_checks_display, SidebarChecksDisplay::Icon);
+        assert_eq!(s.workspace_title_source, WorkspaceTitleSource::Branch);
+        assert_eq!(s.sidebar_workspace_trailing, SidebarWorkspaceTrailing::Timestamp);
+        s.sidebar_workspace_trailing = SidebarWorkspaceTrailing::Diff;
+        store.set_app_settings(&s);
+        assert_eq!(store.app_settings(), s);
+        let raw = store.get(APP_SETTINGS_KEY).unwrap();
+        assert_eq!(raw["sidebarRowItems"]["extra"], 42);
+        assert_eq!(raw["future"], true);
+    }
 
     #[test]
     fn create_agent_choices_round_trip_and_preserve_unrelated_preferences() {
@@ -907,6 +1024,61 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_order_and_manual_sort_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = PreferenceStore::default_path(dir.path());
+        let mut store = PreferenceStore::load(path.clone());
+        assert_eq!(store.sidebar_order(), SidebarOrder::default());
+        let project = "remote:github.com/acme/app";
+        let order = SidebarOrder {
+            project_order: vec![project.into(), "local:srv:/app ".into()],
+            pinned_workspace_order: vec!["srv:pin".into()],
+            workspace_order_by_project: BTreeMap::from([(
+                project.into(),
+                vec!["srv:b".into(), "srv:a".into()],
+            )]),
+        };
+        store.set_sidebar_order(&order);
+        store.set_sidebar_sort(Sort::Manual);
+        store.set_sidebar_grouping(Grouping::None);
+        let mut restored = PreferenceStore::load(path);
+        assert_eq!(restored.sidebar_order(), order);
+        assert_eq!(
+            restored.get("sidebar-project-workspace-order"),
+            Some(&json!({"version": 3, "state": {
+                "projectOrder": [project, "local:srv:/app "],
+                "pinnedWorkspaceOrder": ["srv:pin"],
+                "workspaceOrderByProject": {"remote:github.com/acme/app": ["srv:b", "srv:a"]}
+            }}))
+        );
+        assert_eq!(
+            restored.persisted_state(SIDEBAR_VIEW_KEY)["workspaceSort"],
+            "manual"
+        );
+        assert_eq!(restored.sidebar_layout().effective_sort(), Sort::Created);
+        restored.set_sidebar_grouping(Grouping::Project);
+        assert_eq!(restored.sidebar_layout().effective_sort(), Sort::Manual);
+    }
+
+    #[test]
+    fn sidebar_order_preserves_unknown_fields_and_exact_keys() {
+        let mut store = PreferenceStore::in_memory();
+        store.set(
+            SIDEBAR_ORDER_KEY,
+            json!({"version": 3, "extra": 1, "state": {
+                "future": true, "projectOrder": ["p ", "p ", "", "p"]
+            }}),
+        );
+        let mut order = store.sidebar_order();
+        assert_eq!(order.project_order, ["p ", "p"]);
+        order.pinned_workspace_order.push("srv:pin".into());
+        store.set_sidebar_order(&order);
+        assert_eq!(store.get(SIDEBAR_ORDER_KEY).unwrap()["extra"], 1);
+        assert_eq!(store.persisted_state(SIDEBAR_ORDER_KEY)["future"], true);
+        assert_eq!(store.sidebar_order(), order);
+    }
+
+    #[test]
     fn sidebar_edits_preserve_legacy_version_and_envelope() {
         let mut store = PreferenceStore::in_memory();
         store.set(
@@ -930,7 +1102,7 @@ mod tests {
         let mut store = PreferenceStore::in_memory();
         store.set(
             SIDEBAR_VIEW_KEY,
-            json!({"state": {"groupMode": "future", "workspaceSort": "manual"}}),
+            json!({"state": {"groupMode": "future", "workspaceSort": "futureSort"}}),
         );
         let mut state = State::default();
         apply_preference_store(&mut state, store);
@@ -939,12 +1111,12 @@ mod tests {
         state.set_sidebar_background(true);
         assert_eq!(
             state.prefs.persisted_state(SIDEBAR_VIEW_KEY),
-            &json!({"groupMode": "future", "workspaceSort": "manual", "showBackground": true})
+            &json!({"groupMode": "future", "workspaceSort": "futureSort", "showBackground": true})
         );
         state.set_sidebar_grouping(Grouping::None);
         assert_eq!(
             state.prefs.persisted_state(SIDEBAR_VIEW_KEY)["workspaceSort"],
-            "manual"
+            "futureSort"
         );
         state.set_sidebar_sort(Sort::Created);
         assert_eq!(
@@ -968,7 +1140,8 @@ mod tests {
         let layout = store.sidebar_layout();
         assert_eq!(layout.width, 600.);
         assert_eq!(layout.grouping, Grouping::None);
-        assert_eq!(layout.sort, Sort::Created);
+        assert_eq!(layout.sort, Sort::Manual);
+        assert_eq!(layout.effective_sort(), Sort::Created);
         assert!(!layout.show_background);
         assert!(layout.collapsed.projects.is_empty());
         assert!(layout.collapsed.groups.contains("done"));

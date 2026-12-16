@@ -37,6 +37,7 @@ struct Target {
     diff: Option<DiffStat>,
     dirty: bool,
     ahead: u64,
+    unsaved: Vec<String>,
 }
 
 impl Target {
@@ -60,6 +61,11 @@ impl Target {
         }
         if self.ahead > 0 {
             reasons.push(format!("{}件の未プッシュコミット", self.ahead));
+        }
+        if let [path] = self.unsaved.as_slice() {
+            reasons.push(format!("「{path}」の未保存の変更が破棄されます。"));
+        } else if !self.unsaved.is_empty() {
+            reasons.push(format!("{}件のファイルの未保存の変更が破棄されます。", self.unsaved.len()));
         }
         reasons
     }
@@ -349,6 +355,10 @@ fn begin(state: &mut State, ids: Vec<String>) {
         // use the checkout_status response. A diff count alone never authorizes force.
         let mock_git = row.git.as_ref().filter(|_| worktree && !state.live_mode);
         plan.targets.push(Target {
+            unsaved: state.files.iter()
+                .filter(|((workspace, _), file)| workspace == &id && file.dirty())
+                .map(|((_, path), _)| path.clone())
+                .collect(),
             id,
             name: row.name.clone(),
             cwd: row.path.clone(),
@@ -428,6 +438,13 @@ fn commit(state: &mut State) {
         ..Batch::default()
     };
     redirect(state, &batch.pending);
+    state.files.retain(|(id, _), file| {
+        if !batch.pending.contains(id) {
+            return true;
+        }
+        file.close(state.bridge_commands.as_ref());
+        false
+    });
     state.archive.selection = None;
     for row in std::mem::take(&mut state.workspaces) {
         if batch.pending.contains(&row.id) {
@@ -1039,6 +1056,49 @@ mod tests {
                 result,
             },
         );
+    }
+
+    #[test]
+    fn archive_protects_unsaved_files_in_single_and_bulk_actions() {
+        use crate::state::file_tab::open_dirty_file;
+        const PATH: &str = "draft.txt";
+
+        for bulk in [false, true] {
+            let mut state = State::default();
+            let id = state.selected_workspace.clone();
+            for row in &mut state.workspaces {
+                row.kind = crate::state::WorkspaceKind::Directory;
+            }
+            open_dirty_file(&mut state, PATH);
+            let count = state.workspaces.len();
+            if bulk {
+                press(&mut state, "ws-plugins", true);
+                press(&mut state, &id, false);
+            }
+            let start = |s: &mut State| {
+                if bulk {
+                    shortcut(s);
+                } else {
+                    archive(s, &id);
+                }
+            };
+            start(&mut state);
+            assert!(confirming(&state));
+            let (_, warning) = state.archive.plan.as_ref().unwrap().warning().unwrap();
+            assert!(warning.contains(PATH) && warning.contains("未保存"));
+            assert!(cancel_plan(&mut state));
+            assert_eq!(state.workspaces.len(), count);
+            assert_eq!(state.file_tab(PATH).unwrap().edit.text, "edited");
+            start(&mut state);
+            assert!(confirming(&state));
+            let spec = crate::spec();
+            let mut rt = rune::Runtime::new(state, spec.view, spec.size, rune::Env::new(true, 1.0));
+            rt.frame(0.);
+            rt.click("workspace-archive-confirm");
+            assert_eq!(rt.state.workspaces.len(), count - if bulk { 2 } else { 1 });
+            assert!(!rt.state.workspaces.iter().any(|row| row.id == id));
+            assert!(!rt.state.files.contains_key(&(id, PATH.into())));
+        }
     }
 
     #[test]

@@ -46,7 +46,7 @@ async fn explorer_round_trip() {
         Arc::new(|| {}),
     )
     .unwrap();
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = Instant::now() + Duration::from_secs(30);
     let next = || {
         bridge
             .events
@@ -127,6 +127,62 @@ async fn explorer_round_trip() {
         ExplorerReply::Renamed("two".into())
     );
     assert_eq!(listing(5), ["two"]);
+    let downloads = tempfile::tempdir().unwrap();
+    let destination = downloads.path().join("saved.bin");
+    let block = vec![0xa5; 1024 * 1024];
+    for (generation, contents, repeats) in [
+        (50, "Hello, 世界!\r\n".as_bytes(), 1),
+        (51, b"PK\x03\x04\x00\xff\xfe\x80\r\n".as_slice(), 1),
+        (52, block.as_slice(), 65), // Above the session-only 64 MiB limit.
+    ] {
+        use std::io::{Read, Write};
+        let mut source = std::fs::File::create(checkout.path().join("two")).unwrap();
+        for _ in 0..repeats {
+            source.write_all(contents).unwrap();
+        }
+        drop(source);
+        assert_eq!(
+            request(
+                Command::ExplorerDownload {
+                    workspace: "test".into(),
+                    cwd: cwd.clone(),
+                    path: "two".into(),
+                    generation,
+                    destination: destination.clone(),
+                },
+                generation
+            ),
+            ExplorerReply::Downloaded
+        );
+        let mut saved = std::fs::File::open(&destination).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = saved.metadata().unwrap().permissions().mode() & 0o777;
+            if generation == 50 {
+                let default = std::fs::File::create(downloads.path().join("default"))
+                    .unwrap()
+                    .metadata()
+                    .unwrap()
+                    .permissions()
+                    .mode();
+                std::fs::remove_file(downloads.path().join("default")).unwrap();
+                assert_eq!(mode, default & 0o644);
+                saved
+                    .set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .unwrap();
+            } else {
+                assert_eq!(mode, 0o600);
+            }
+        }
+        let mut bytes = vec![0; contents.len()];
+        for _ in 0..repeats {
+            saved.read_exact(&mut bytes).unwrap();
+            assert_eq!(bytes, contents);
+        }
+        assert_eq!(saved.read(&mut bytes).unwrap(), 0);
+        assert_eq!(std::fs::read_dir(downloads.path()).unwrap().count(), 1);
+    }
     assert_eq!(
         request(
             Command::ExplorerDelete {
@@ -141,6 +197,59 @@ async fn explorer_round_trip() {
     );
     assert!(listing(7).is_empty());
     assert!(!checkout.path().join("two").exists());
+    std::fs::create_dir(checkout.path().join("needle")).unwrap();
+    std::fs::write(checkout.path().join("needle/needle.txt"), "test").unwrap();
+    let ExplorerReply::Matches(matches) = request(
+        Command::ExplorerSearch {
+            workspace: "test".into(),
+            cwd: cwd.clone(),
+            query: "needle".into(),
+            generation: 8,
+        },
+        8,
+    ) else {
+        panic!("expected workspace search results");
+    };
+    use paseo_protocol::DirectorySuggestionKind;
+    assert!(matches.iter().any(|entry| {
+        entry.kind == DirectorySuggestionKind::Directory && entry.path == "needle"
+    }));
+    assert!(matches.iter().any(|entry| {
+        entry.kind == DirectorySuggestionKind::File && entry.path == "needle/needle.txt"
+    }));
+    let repo = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(repo.path())
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.invalid"])
+            .args(["-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    };
+    git(&["init"]);
+    let tracked = repo.path().join("tracked.txt");
+    std::fs::write(&tracked, "before\n").unwrap();
+    git(&["add", "tracked.txt"]);
+    git(&["commit", "-m", "initial"]);
+    std::fs::write(tracked, "after\n").unwrap();
+    std::fs::write(repo.path().join("new.txt"), "added\n").unwrap();
+    let ExplorerReply::Changes(files) = request(
+        Command::ExplorerChanges {
+            workspace: "test".into(),
+            cwd: repo.path().to_string_lossy().into_owned(),
+            generation: 100,
+        },
+        100,
+    ) else {
+        panic!("expected uncommitted changes")
+    };
+    assert_eq!(files.len(), 2);
+    let modified = files.iter().find(|f| f.path == "tracked.txt").unwrap();
+    assert!(!modified.is_new && !modified.is_deleted);
+    assert_eq!((modified.additions, modified.deletions), (1., 1.));
+    assert!(files.iter().any(|f| f.is_new && f.path == "new.txt"));
     assert!(bridge.shutdown(Duration::from_secs(4)));
     tokio::time::timeout(TIMEOUT, daemon.shutdown())
         .await

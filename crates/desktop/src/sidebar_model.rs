@@ -296,6 +296,7 @@ pub fn project_view_keys<'a>(
 #[derive(Debug, PartialEq)]
 pub struct SidebarGroups<'a> {
     pub pinned: Vec<&'a Workspace>,
+    pub unowned: Vec<&'a Workspace>,
     pub projects: Vec<ProjectGroup<'a>>,
 }
 
@@ -343,12 +344,37 @@ pub(crate) fn groups_with_background<'a>(
     projects: &[ProjectInfo],
     show_background: bool,
 ) -> SidebarGroups<'a> {
+    build_groups(workspaces, projects, show_background, true)
+}
+
+pub(crate) fn discovery_groups<'a>(
+    workspaces: &'a [Workspace],
+    projects: &[ProjectInfo],
+) -> SidebarGroups<'a> {
+    build_groups(workspaces, projects, true, false)
+}
+
+fn build_groups<'a>(
+    workspaces: &'a [Workspace],
+    projects: &[ProjectInfo],
+    show_background: bool,
+    extract_pins: bool,
+) -> SidebarGroups<'a> {
     let mut pinned = Vec::new();
+    let mut unowned = Vec::new();
     let mut groups: Vec<ProjectGroup<'a>> = Vec::new();
     for workspace in workspaces
         .iter()
         .filter(|workspace| show_background || !workspace.background)
     {
+        if workspace.project_id.is_empty() {
+            if extract_pins && workspace.pinned_at.is_some() {
+                pinned.push(workspace);
+            } else {
+                unowned.push(workspace);
+            }
+            continue;
+        }
         let key = project_key(workspace);
         let index = match groups.iter().position(|group| group.key == key) {
             Some(index) => index,
@@ -366,7 +392,7 @@ pub(crate) fn groups_with_background<'a>(
                 groups.len() - 1
             }
         };
-        if workspace.pinned_at.is_some() {
+        if extract_pins && workspace.pinned_at.is_some() {
             pinned.push(workspace);
         } else {
             groups[index].workspaces.push(workspace);
@@ -406,8 +432,10 @@ pub(crate) fn groups_with_background<'a>(
     groups.sort_by(|left, right| {
         compare_names(&left.name, &right.name).then_with(|| left.key.cmp(&right.key))
     });
+    unowned.sort_by(|a, b| compare_created_desc(a, b));
     SidebarGroups {
         pinned,
+        unowned,
         projects: groups,
     }
 }
@@ -555,6 +583,38 @@ pub fn compact_count(value: u64) -> String {
         }
     }
     value.to_string()
+}
+
+/// Upstream compact age. For older entries retain the calendar date in the supplied offset.
+pub(crate) fn compact_age(at: &str, now_ms: i64) -> Option<String> {
+    let minutes = now_ms.saturating_sub(iso_millis(at)?) / 60_000;
+    Some(match minutes {
+        ..=0 => "now".to_owned(),
+        1..=59 => format!("{minutes}m"),
+        60..=1439 => format!("{}h", minutes / 60),
+        1440..=10079 => format!("{}d", minutes / 1440),
+        _ => {
+            let mut date = at.trim().split_once(['T', ' '])?.0.split('-');
+            let month = date.nth(1)?.parse::<usize>().ok()?;
+            let day = date.next()?.parse::<u8>().ok()?;
+            let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                          "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+            format!("{} {day}", months.get(month.checked_sub(1)?)?)
+        }
+    })
+}
+
+#[test]
+fn compact_age_boundaries() {
+    let at = "2026-01-05T00:00:00Z";
+    let start = iso_millis(at).unwrap();
+    for (delta, label) in [
+        (-1, "now"), (59_999, "now"), (60_000, "1m"), (3_599_999, "59m"),
+        (3_600_000, "1h"), (86_400_000, "1d"), (604_799_999, "6d"), (604_800_000, "Jan 5"),
+    ] {
+        assert_eq!(compact_age(at, start + delta).as_deref(), Some(label));
+    }
+    assert_eq!(compact_age("bad", start), None);
 }
 
 /// Milliseconds since the Unix epoch of an ISO-8601 UTC/offset timestamp such as

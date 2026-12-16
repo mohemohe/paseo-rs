@@ -61,7 +61,7 @@ use crate::composer::{
     ProviderNotice, SendBehavior, ToggleControl, UploadedFile,
 };
 use crate::plugin_panel::{PluginPanelCommand, PluginPanelSupervisor};
-use crate::schedules::Request as ScheduleRequest;
+use crate::schedules::{Reply as ScheduleReply, Request as ScheduleRequest};
 use crate::sidebar_model::{ProjectInfo, UsageReportView};
 use crate::state::{
     AgentSession, AgentStatus, ConnectionStatus, GitAction, GitRequest, HistoryEntry,
@@ -437,11 +437,24 @@ impl ViewedAgents {
 /// Commands sent by the UI thread to the daemon bridge.
 #[derive(Clone, PartialEq)]
 pub enum BridgeCommand {
+    WatchFiles(ProjectReply<FileBridgeEvent>),
+    File(FileRequest),
     Schedule(ScheduleRequest),
+    ExplorerChanges {
+        workspace: String,
+        cwd: String,
+        generation: u64,
+    },
     ExplorerList {
         workspace: String,
         cwd: String,
         path: String,
+        generation: u64,
+    },
+    ExplorerSearch {
+        workspace: String,
+        cwd: String,
+        query: String,
         generation: u64,
     },
     ExplorerCreate {
@@ -458,6 +471,13 @@ pub enum BridgeCommand {
         path: String,
         generation: u64,
         name: String,
+    },
+    ExplorerDownload {
+        workspace: String,
+        cwd: String,
+        path: String,
+        generation: u64,
+        destination: PathBuf,
     },
     ExplorerDuplicate {
         workspace: String,
@@ -631,6 +651,10 @@ pub enum BridgeCommand {
         panel_id: String,
         revision: u64,
         handler_id: u64,
+    },
+    SelectPluginCommand {
+        plugin_id: String,
+        item_id: String,
     },
     /// Press one plugin composer pill (the contribution's `key`).
     PressPluginComposerPill {
@@ -845,6 +869,11 @@ impl std::fmt::Debug for BridgeCommand {
                 .field("revision", revision)
                 .field("handler_id", handler_id)
                 .finish(),
+            Self::SelectPluginCommand { plugin_id, item_id } => formatter
+                .debug_struct("SelectPluginCommand")
+                .field("plugin_id", plugin_id)
+                .field("item_id", item_id)
+                .finish(),
             Self::PressPluginComposerPill {
                 plugin_id,
                 pill_key,
@@ -863,9 +892,14 @@ impl std::fmt::Debug for BridgeCommand {
             Self::ProjectAction { .. } => formatter.write_str("ProjectAction(..)"),
             Self::RemoveProject { .. } => formatter.write_str("RemoveProject(..)"),
             BridgeCommand::Schedule(_) => formatter.write_str("Schedule(..)"),
+            Self::WatchFiles(_) => formatter.write_str("WatchFiles"),
+            Self::File(_) => formatter.write_str("File(..)"),
             BridgeCommand::ExplorerList { .. }
+            | BridgeCommand::ExplorerChanges { .. }
+            | BridgeCommand::ExplorerSearch { .. }
             | BridgeCommand::ExplorerCreate { .. }
             | BridgeCommand::ExplorerRename { .. }
+            | BridgeCommand::ExplorerDownload { .. }
             | BridgeCommand::ExplorerDuplicate { .. }
             | BridgeCommand::ExplorerDelete { .. } => formatter.write_str("Explorer(..)"),
             Self::Branch(_) => formatter.write_str("Branch(..)"),
@@ -1013,9 +1047,161 @@ pub struct TimelineWindow {
     pub has_older: bool,
 }
 
+/// An id belongs to one opening of one tab on one connection. The control
+/// socket owns both the subscription and the ordered reads and writes.
+#[derive(Clone, PartialEq)]
+pub struct FileRequest {
+    pub subscription_id: String,
+    pub generation: u64,
+    pub operation: FileOperation,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum FileOperation {
+    Read { cwd: String, path: String, subscribe: bool },
+    Write {
+        cwd: String,
+        path: String,
+        content: String,
+        expected_modified_at: String,
+        expected_revision: Option<String>,
+    },
+    Close,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum FileReply {
+    Content(paseo_protocol::FileExplorerFile),
+    ReadOnly(&'static str),
+    Written(paseo_protocol::FileWriteResult),
+}
+
+pub(crate) const MAX_EDITABLE_BYTES: u64 = 1024 * 1024;
+// v0.20.3 desktop uses the web plain-text source budget.
+const MAX_DISPLAY_BYTES: u64 = 50 * 1024 * 1024;
+const TOO_LARGE: &str = "このファイルは大きすぎて表示できません";
+const BINARY: &str = "バイナリプレビューが利用できません";
+
+/// The file stream is scoped to one connection, just like WatchSetup.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FileBridgeEvent {
+    Reply {
+        subscription_id: String,
+        generation: u64,
+        result: Result<FileReply, String>,
+    },
+    Update(Box<paseo_protocol::FsFileUpdatePayload>),
+}
+
+impl FileRequest {
+    fn reply(self, result: Result<FileReply, String>) -> FileBridgeEvent {
+        FileBridgeEvent::Reply {
+            subscription_id: self.subscription_id,
+            generation: self.generation,
+            result,
+        }
+    }
+
+    async fn execute(
+        &mut self,
+        client: &mut DaemonClient,
+        subscriptions: &mut HashMap<String, String>,
+    ) -> Result<FileReply, String> {
+        use paseo_protocol::{FileVersion, FileVersionKind};
+        match &mut self.operation {
+            FileOperation::Read { cwd, path, subscribe } => {
+                if *subscribe {
+                    let requested = (!client.owned_subscriptions()).then(|| self.subscription_id.clone());
+                    let response = client
+                        .fs_file_subscribe(cwd, path, requested)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    subscriptions.insert(self.subscription_id.clone(), response.subscription_id);
+                    match response.initial {
+                        FileVersion::Ready { size, kind, .. } => {
+                            if matches!(kind, Some(FileVersionKind::Binary | FileVersionKind::Image)) {
+                                return Ok(FileReply::ReadOnly(BINARY));
+                            }
+                            if size > MAX_DISPLAY_BYTES {
+                                return Ok(FileReply::ReadOnly(TOO_LARGE));
+                            }
+                        }
+                        FileVersion::Missing { .. } => return Err("ファイルはディスク上から削除されました".into()),
+                        FileVersion::Error { error, .. } => return Err(error),
+                    }
+                }
+                let response = client
+                    .read_file(cwd, path, Some(MAX_DISPLAY_BYTES))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if let Some(error) = response.error {
+                    if error == "File is too large to display" {
+                        return Ok(FileReply::ReadOnly(TOO_LARGE));
+                    }
+                    return Err(error);
+                }
+                let file = response.file.ok_or("ファイルを読み込めませんでした。")?;
+                Ok(file_content(file))
+            }
+            FileOperation::Write {
+                cwd, path, content, expected_modified_at, expected_revision,
+            } => client
+                .fs_file_write(
+                    cwd, path, std::mem::take(content), None, expected_modified_at,
+                    expected_revision.take(),
+                )
+                .await
+                .map(|response| FileReply::Written(response.result))
+                .map_err(|e| e.to_string()),
+            FileOperation::Close => unreachable!("close has no content reply"),
+        }
+    }
+}
+
+fn file_content(file: paseo_protocol::FileExplorerFile) -> FileReply {
+    if file.kind != "text" || file.encoding != "utf-8" {
+        FileReply::ReadOnly(BINARY)
+    } else if file.size > MAX_DISPLAY_BYTES
+        || file.content.as_ref().is_none_or(|text| text.len() as u64 != file.size)
+    {
+        FileReply::ReadOnly(TOO_LARGE)
+    } else {
+        FileReply::Content(file)
+    }
+}
+
+#[test]
+fn file_tab_never_edits_binary_oversized_or_partial_content() {
+    let mut file = paseo_protocol::FileExplorerFile {
+        path: "note".into(),
+        kind: "text".into(),
+        encoding: "utf-8".into(),
+        content: Some("日".into()),
+        mime_type: None,
+        size: 3,
+        modified_at: "now".into(),
+        revision: None,
+    };
+    assert!(matches!(file_content(file.clone()), FileReply::Content(_)));
+    file.size = 4;
+    assert_eq!(file_content(file.clone()), FileReply::ReadOnly(TOO_LARGE));
+    file.size = MAX_EDITABLE_BYTES + 1;
+    file.content = Some("x".repeat(file.size as usize));
+    assert!(matches!(file_content(file.clone()), FileReply::Content(_)));
+    file.size = MAX_DISPLAY_BYTES + 1;
+    assert_eq!(file_content(file.clone()), FileReply::ReadOnly(TOO_LARGE));
+    file.kind = "binary".into();
+    file.content = None;
+    assert_eq!(file_content(file), FileReply::ReadOnly(BINARY));
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExplorerReply {
+    Changes(Vec<paseo_protocol::checkout::ParsedDiffFile>),
+    CheckoutUpdated,
+    Downloaded,
     Listed(Vec<paseo_protocol::FileExplorerEntry>),
+    Matches(Vec<DirectorySuggestionEntry>),
     Created(String),
     Renamed(String),
     Duplicated(String),
@@ -1023,9 +1209,21 @@ pub enum ExplorerReply {
 }
 fn explorer_event(command: BridgeCommand, result: Result<ExplorerReply, String>) -> BridgeEvent {
     match command {
+        BridgeCommand::ExplorerChanges { workspace, generation, .. } => BridgeEvent::Explorer {
+            workspace,
+            path: crate::explorer::ROOT.into(),
+            generation,
+            result,
+        },
         BridgeCommand::ExplorerList {
             workspace,
             path,
+            generation,
+            ..
+        }
+        | BridgeCommand::ExplorerSearch {
+            workspace,
+            query: path,
             generation,
             ..
         }
@@ -1036,6 +1234,12 @@ fn explorer_event(command: BridgeCommand, result: Result<ExplorerReply, String>)
             ..
         }
         | BridgeCommand::ExplorerRename {
+            workspace,
+            path,
+            generation,
+            ..
+        }
+        | BridgeCommand::ExplorerDownload {
             workspace,
             path,
             generation,
@@ -1061,6 +1265,281 @@ fn explorer_event(command: BridgeCommand, result: Result<ExplorerReply, String>)
         _ => unreachable!("expected explorer command"),
     }
 }
+
+const EXPLORER_DOWNLOAD_LIMIT: u64 = 64 * 1024 * 1024;
+
+fn download_transport(endpoint: &str) -> Option<paseo_client::DaemonTransport> {
+    let ws = endpoint.strip_prefix("http://").map(|s| format!("ws://{s}"));
+    let target = paseo_client::parse_daemon_endpoint(ws.as_deref().unwrap_or(endpoint)).ok()?;
+    match target.transport {
+        paseo_client::DaemonTransport::Tcp { .. } => Some(target.transport),
+        #[cfg(unix)]
+        paseo_client::DaemonTransport::Unix { .. } => Some(target.transport),
+        _ => None,
+    }
+}
+
+const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+async fn http_download(
+    mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    authority: &str,
+    token: &str,
+    destination: &Path,
+    size: Option<u64>,
+) -> io::Result<()> {
+    use tokio::io::{AsyncWriteExt, BufReader, BufWriter};
+    // Both daemons issue URL-safe tokens. Reject unexpected request delimiters.
+    if !token
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+    {
+        return Err(io::Error::other("Invalid file download token"));
+    }
+    let request = format!(
+        "GET /api/files/download?token={token} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
+    );
+    time::timeout(DOWNLOAD_IDLE_TIMEOUT, stream.write_all(request.as_bytes())).await??;
+
+    // Keep the original destination intact even on cancellation or a short body.
+    struct PartialDownload(PathBuf);
+    impl Drop for PartialDownload {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let path = destination.with_file_name(format!(".{}.part", new_request_id()));
+    let mut options = tokio::fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let file = options.open(&path).await?;
+    let partial = PartialDownload(path);
+    let mut writer = BufWriter::with_capacity(128 * 1024, file);
+    let received = read_download_response(BufReader::new(stream), &mut writer).await?;
+    if size.is_some_and(|expected| expected != received) {
+        return Err(io::Error::other("File transfer incomplete or file changed"));
+    }
+    writer.flush().await?;
+    #[cfg(unix)]
+    {
+        let permissions = match tokio::fs::metadata(destination).await {
+            Ok(existing) => existing.permissions(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // Let the filesystem apply the process umask to an empty sibling.
+                let probe = partial.0.with_extension("mode");
+                let empty = options.mode(0o644).open(&probe).await?;
+                let _cleanup = PartialDownload(probe);
+                empty.metadata().await?.permissions()
+            }
+            Err(e) => return Err(e),
+        };
+        writer.get_ref().set_permissions(permissions).await?;
+    }
+    drop(writer);
+    tokio::fs::rename(&partial.0, destination).await
+}
+
+async fn read_download_response(
+    mut reader: impl tokio::io::AsyncBufRead + Unpin,
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+) -> io::Result<u64> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+    async fn line(reader: &mut (impl tokio::io::AsyncBufRead + Unpin)) -> io::Result<String> {
+        let mut value = String::new();
+        time::timeout(
+            DOWNLOAD_IDLE_TIMEOUT,
+            reader.take(16 * 1024).read_line(&mut value),
+        )
+        .await??;
+        if !value.ends_with("\r\n") {
+            return Err(io::Error::other("Invalid HTTP download response"));
+        }
+        value.truncate(value.len() - 2);
+        Ok(value)
+    }
+
+    let status = line(&mut reader).await?;
+    let mut fields = status.split_ascii_whitespace();
+    if !matches!(fields.next(), Some("HTTP/1.0" | "HTTP/1.1")) {
+        return Err(io::Error::other("Invalid HTTP download status"));
+    }
+    let code = fields.next().unwrap_or_default();
+    if code != "200" {
+        return Err(io::Error::other(format!(
+            "File download failed (HTTP {code})"
+        )));
+    }
+    let mut length = None;
+    let mut chunked = false;
+    loop {
+        let header = line(&mut reader).await?;
+        if header.is_empty() {
+            break;
+        }
+        let (name, value) = header
+            .split_once(':')
+            .ok_or_else(|| io::Error::other("Invalid header"))?;
+        if name.eq_ignore_ascii_case("content-length") {
+            length = Some(value.trim().parse::<u64>().map_err(io::Error::other)?);
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            chunked = value.trim().eq_ignore_ascii_case("chunked");
+        }
+    }
+    let mut received = 0;
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        let size = if chunked {
+            let header = line(&mut reader).await?;
+            let size = header.split(';').next().unwrap_or_default().trim();
+            u64::from_str_radix(size, 16).map_err(io::Error::other)?
+        } else {
+            length.ok_or_else(|| io::Error::other("Missing download length"))?
+        };
+        if size == 0 {
+            if chunked {
+                while !line(&mut reader).await?.is_empty() {}
+            }
+            return Ok(received);
+        }
+        let mut body = (&mut reader).take(size);
+        while body.limit() != 0 {
+            let n = time::timeout(DOWNLOAD_IDLE_TIMEOUT, body.read(&mut buffer)).await??;
+            if n == 0 {
+                return Err(io::Error::other("Incomplete download"));
+            }
+            writer.write_all(&buffer[..n]).await?;
+            received += n as u64;
+        }
+        if !chunked {
+            return Ok(received);
+        }
+        if !line(&mut reader).await?.is_empty() {
+            return Err(io::Error::other("Invalid download chunk"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn explorer_download_decodes_chunks_and_rejects_failed_or_incomplete_responses() {
+    let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n\xff\0\r\n1\r\nA\r\n0\r\n\r\n";
+    let mut bytes = Vec::new();
+    assert_eq!(
+        read_download_response(&response[..], &mut bytes).await.unwrap(),
+        3
+    );
+    assert_eq!(bytes, b"\xff\0A");
+    for bad in [
+        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".as_slice(),
+        b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nab".as_slice(),
+    ] {
+        assert!(read_download_response(bad, &mut bytes).await.is_err());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn explorer_download_over_unix_preserves_destination_on_short_body() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let dir = tempfile::tempdir().unwrap();
+    let destination = dir.path().join("saved");
+    std::fs::write(&destination, b"original").unwrap();
+    let (client, server) = tokio::net::UnixStream::pair().unwrap();
+    let serve = async {
+        let mut reader = BufReader::new(server);
+        let mut request = String::new();
+        reader.read_line(&mut request).await.unwrap();
+        assert_eq!(request, "GET /api/files/download?token=test HTTP/1.1\r\n");
+        reader
+            .get_mut()
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nab")
+            .await
+            .unwrap();
+    };
+    let download = http_download(client, "localhost", "test", &destination, Some(3));
+    let ((), result) = tokio::join!(serve, download);
+    assert!(result.is_err());
+    assert_eq!(std::fs::read(destination).unwrap(), b"original");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+async fn explorer_download_token(
+    client: &mut DaemonClient,
+    cwd: &str,
+    path: &str,
+) -> Result<(String, Option<u64>), String> {
+    let metadata = client
+        .file_download_token(cwd, path)
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Some(error) = metadata.error.0 {
+        return Err(error);
+    }
+    let token = metadata.token.0.ok_or("Missing file download token")?;
+    Ok((token, metadata.size.0))
+}
+
+async fn download_explorer_file(
+    transport: paseo_client::DaemonTransport,
+    token: String,
+    size: Option<u64>,
+    destination: &Path,
+) -> Result<ExplorerReply, String> {
+    use paseo_client::DaemonTransport;
+    match transport {
+        DaemonTransport::Tcp { authority, .. } => {
+            let address = if authority.ends_with(']') || !authority.contains(':') {
+                format!("{authority}:80")
+            } else {
+                authority.clone()
+            };
+            let connect = tokio::net::TcpStream::connect(address);
+            let stream = time::timeout(DOWNLOAD_IDLE_TIMEOUT, connect)
+                .await
+                .map_err(|_| "File download timed out")?
+                .map_err(|e| e.to_string())?;
+            http_download(stream, &authority, &token, destination, size).await
+        }
+        #[cfg(unix)]
+        DaemonTransport::Unix { socket_path } => {
+            let connect = tokio::net::UnixStream::connect(socket_path);
+            let stream = time::timeout(DOWNLOAD_IDLE_TIMEOUT, connect)
+                .await
+                .map_err(|_| "File download timed out")?
+                .map_err(|e| e.to_string())?;
+            http_download(stream, "localhost", &token, destination, size).await
+        }
+        _ => return Err("Unsupported HTTP download transport".into()),
+    }
+    .map_err(|e| e.to_string())?;
+    Ok(ExplorerReply::Downloaded)
+}
+
+async fn download_over_session(
+    client: &mut DaemonClient,
+    cwd: &str,
+    path: &str,
+) -> Result<Vec<u8>, String> {
+    use base64::prelude::*;
+    let response = client
+        .read_file(cwd, path, Some(EXPLORER_DOWNLOAD_LIMIT))
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Some(error) = response.error {
+        return Err(error);
+    }
+    let file = response.file.ok_or("Missing file")?;
+    let bytes = match (file.encoding.as_str(), file.content) {
+        ("utf-8", Some(text)) => text.into_bytes(),
+        ("base64", Some(data)) => BASE64_STANDARD.decode(data).map_err(|e| e.to_string())?,
+        _ => return Err("The daemon did not return the file contents".into()),
+    };
+    if file.size > EXPLORER_DOWNLOAD_LIMIT || bytes.len() as u64 != file.size {
+        return Err("File transfer incomplete or too large".into());
+    }
+    Ok(bytes)
+}
+
 async fn execute_explorer(
     client: &mut DaemonClient,
     command: &BridgeCommand,
@@ -1075,6 +1554,41 @@ async fn execute_explorer(
         }
     };
     match command {
+        BridgeCommand::ExplorerChanges { cwd, .. } => {
+            use paseo_protocol::checkout::{CheckoutDiffCompare, CheckoutDiffMode};
+            let id = new_request_id();
+            let request = paseo_client::checkout_diff_get_request(
+                &id,
+                cwd,
+                CheckoutDiffCompare {
+                    mode: CheckoutDiffMode::Uncommitted,
+                    base_ref: None,
+                    ignore_whitespace: None,
+                },
+            );
+            let SessionOutboundMessage::CheckoutDiffGetResponse { payload } =
+                client.request(request, &id).await.map_err(failure)?
+            else {
+                return Err("差分を取得できませんでした".into());
+            };
+            if let Some(error) = payload.error.0 {
+                return Err(match error.code {
+                    paseo_protocol::CheckoutErrorCode::NotGitRepo => {
+                        "Git リポジトリではありません".into()
+                    }
+                    _ => error.message,
+                });
+            }
+            if payload.diff_too_large == Some(true) && payload.files.is_empty() {
+                return Err("差分が大きすぎるため表示できません".into());
+            }
+            let mut files = payload.files;
+            // Only summaries are needed for the explorer.
+            for file in &mut files {
+                file.hunks = Vec::new();
+            }
+            Ok(Changes(files))
+        }
         BridgeCommand::ExplorerList { cwd, path, .. } => {
             let r = client
                 .list_directory(cwd, Some(path))
@@ -1086,6 +1600,24 @@ async fn execute_explorer(
             r.directory
                 .map(|d| Listed(d.entries))
                 .ok_or_else(|| "Missing directory".into())
+        }
+        BridgeCommand::ExplorerSearch { cwd, query, .. } => {
+            let response = client
+                .directory_suggestions(DirectorySuggestionsRequest {
+                    request_id: new_request_id(),
+                    cwd: Some(cwd.clone()),
+                    query: query.clone(),
+                    include_files: Some(true),
+                    include_directories: Some(true),
+                    limit: Some(100),
+                    match_mode: None,
+                })
+                .await
+                .map_err(failure)?;
+            if let Some(error) = response.error.0 {
+                return Err(error);
+            }
+            Ok(Matches(response.entries))
         }
         BridgeCommand::ExplorerCreate {
             cwd,
@@ -1116,6 +1648,25 @@ async fn execute_explorer(
                 .0
                 .map(Renamed)
                 .ok_or_else(|| "Missing entry path".into())
+        }
+        BridgeCommand::ExplorerDownload {
+            cwd,
+            path,
+            destination,
+            ..
+        } => {
+            let (_, size) = explorer_download_token(client, cwd, path).await?;
+            if size.is_some_and(|size| size > EXPLORER_DOWNLOAD_LIMIT) {
+                return Err("File exceeds the 64 MB download limit".into());
+            }
+            let bytes = download_over_session(client, cwd, path).await?;
+            if size.is_some_and(|size| size != bytes.len() as u64) {
+                return Err("File transfer incomplete or file changed".into());
+            }
+            tokio::fs::write(destination, bytes)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(Downloaded)
         }
         BridgeCommand::ExplorerDuplicate { cwd, path, .. } => {
             let r = client
@@ -1185,10 +1736,7 @@ pub enum BridgeEvent {
         agent_id: String,
         result: Result<AttentionClear, String>,
     },
-    Schedule(
-        ScheduleRequest,
-        Result<Vec<paseo_protocol::ScheduleSummary>, String>,
-    ),
+    Schedule(ScheduleRequest, Result<ScheduleReply, String>),
     Explorer {
         workspace: String,
         path: String,
@@ -1844,6 +2392,7 @@ struct DirectoryState {
     agent_retry: DirectoryRetry,
     workspaces_loaded: bool,
     agents_loaded: bool,
+    agent_ids_changed: bool,
     pending_timeline: BTreeMap<String, Vec<TimelineEntry>>,
     seen_stream_positions: HashMap<String, BTreeSet<(String, u64)>>,
     next_local_timeline_seq: u64,
@@ -1889,6 +2438,7 @@ impl DirectoryState {
             agent_retry: DirectoryRetry::new(),
             workspaces_loaded: false,
             agents_loaded: false,
+            agent_ids_changed: false,
             pending_timeline: BTreeMap::new(),
             seen_stream_positions: HashMap::new(),
             next_local_timeline_seq: 1,
@@ -2739,6 +3289,7 @@ pub(crate) struct PluginRpcControlRequest {
 }
 
 enum ControlEvent {
+    File(Box<FileBridgeEvent>),
     /// The composer connection was lost: the bridge reconnects, as for the events connection.
     ComposerClosed,
     ControlClosed,
@@ -2836,6 +3387,7 @@ fn agent_failure_event(agent_id: &str, kind: ControlFailureKind, message: &str) 
 }
 
 pub(crate) enum ControlCommand {
+    File(FileRequest),
     Schedule(ScheduleRequest),
     Explorer(Box<BridgeCommand>),
     ImportSession {
@@ -3492,6 +4044,7 @@ fn drain_disconnected_commands(
 ) -> bool {
     loop {
         match commands.try_recv() {
+            Ok(BridgeCommand::WatchFiles(_) | BridgeCommand::File(_)) => {}
             Ok(BridgeCommand::Schedule(request)) => {
                 let _ = emit(
                     events,
@@ -3501,8 +4054,11 @@ fn drain_disconnected_commands(
             }
             Ok(
                 command @ (BridgeCommand::ExplorerList { .. }
+                | BridgeCommand::ExplorerChanges { .. }
+                | BridgeCommand::ExplorerSearch { .. }
                 | BridgeCommand::ExplorerCreate { .. }
                 | BridgeCommand::ExplorerRename { .. }
+                | BridgeCommand::ExplorerDownload { .. }
                 | BridgeCommand::ExplorerDuplicate { .. }
                 | BridgeCommand::ExplorerDelete { .. }),
             ) => {
@@ -3755,6 +4311,7 @@ fn drain_disconnected_commands(
             | Ok(BridgeCommand::PluginTimelineRows(_))
             | Ok(BridgeCommand::PluginWorkspaceInput { .. })
             | Ok(BridgeCommand::DispatchPluginUiEvent { .. })
+            | Ok(BridgeCommand::SelectPluginCommand { .. })
             | Ok(BridgeCommand::PressPluginComposerPill { .. })
             | Ok(BridgeCommand::SetWorkspacePinned { .. })
             | Ok(BridgeCommand::CreateWorkspace { .. })
@@ -4328,6 +4885,7 @@ async fn run_connected(
     let mut archive_batches = VecDeque::new();
     let mut plugin_list_pending = false;
     let mut control_events_open = true;
+    let mut file_events: Option<ProjectReply<FileBridgeEvent>> = None;
     let exit = 'connected: loop {
         // request() consumes unrelated frames. Give each concurrent scan its own
         // socket, leaving control reads and the events socket's archive preflight alone.
@@ -4493,6 +5051,20 @@ async fn run_connected(
                             continue 'connected;
                         }
                         if let Some(status) = sidebar.checkout_status(&message) {
+                            // Even when projected git counts are unchanged, individual files
+                            // may have changed. Route this push independently of directory diffs.
+                            if matches!(&message, SessionOutboundMessage::CheckoutStatusUpdate { .. }) {
+                                for ws in directory.workspaces.values().filter(|ws| ws.workspace_directory == status.cwd) {
+                                    if !emit(events, waker, BridgeEvent::Explorer {
+                                        workspace: ws.id.clone(),
+                                        path: crate::explorer::ROOT.into(),
+                                        generation: 0,
+                                        result: Ok(ExplorerReply::CheckoutUpdated),
+                                    }) {
+                                        break 'connected LoopExit::Shutdown;
+                                    }
+                                }
+                            }
                             let pr_changed = matches!(&message,
                                 SessionOutboundMessage::CheckoutStatusUpdate { payload }
                                     if directory.prs.update(payload));
@@ -4685,6 +5257,12 @@ async fn run_connected(
                     directory.note_read_done(agent_id);
                 }
                 match control_event {
+                    Some(ControlEvent::File(event)) => {
+                        if let Some(reply) = &file_events {
+                            reply.clone().send(*event);
+                            waker();
+                        }
+                    }
                     Some(ControlEvent::Window(request, result)) => {
                         if !request.still_current(&directory.shown) {
                             continue 'connected;
@@ -5055,7 +5633,7 @@ async fn run_connected(
                                 let result = async {
                                     let mut client = connector.connect().await?;
                                     client.schedule_run_once(&id, Duration::from_secs(3600)).await?;
-                                    Ok(Vec::new())
+                                    Ok(ScheduleReply::Changed)
                                 }.await.map_err(|error| client_error_parts(error).1);
                                 BridgeEvent::Schedule(ScheduleRequest::RunNow(id), result)
                             });
@@ -5063,9 +5641,22 @@ async fn run_connected(
                         Ok(BridgeCommand::Schedule(request)) => {
                             queue_control_request(&control_commands, ControlCommand::Schedule(request), events, waker);
                         }
+                        Ok(BridgeCommand::WatchFiles(reply)) => file_events = Some(reply),
+                        Ok(BridgeCommand::File(request)) => {
+                            if let Err(error) = control_commands.try_send(ControlCommand::File(request))
+                                && let ControlCommand::File(request) = error.into_inner()
+                                && let Some(reply) = &file_events
+                            {
+                                reply.clone().send(request.reply(Err("The daemon command queue is full".into())));
+                                waker();
+                            }
+                        }
                         Ok(command @ (BridgeCommand::ExplorerList { .. }
+                            | BridgeCommand::ExplorerChanges { .. }
+                            | BridgeCommand::ExplorerSearch { .. }
                             | BridgeCommand::ExplorerCreate { .. }
                             | BridgeCommand::ExplorerRename { .. }
+                            | BridgeCommand::ExplorerDownload { .. }
                             | BridgeCommand::ExplorerDuplicate { .. }
                             | BridgeCommand::ExplorerDelete { .. })) => {
                             queue_control_request(
@@ -5489,6 +6080,11 @@ async fn run_connected(
                                     revision,
                                     handler_id,
                                 });
+                            }
+                        }
+                        Ok(BridgeCommand::SelectPluginCommand { plugin_id, item_id }) => {
+                            if let Some(supervisor) = &plugin_panels {
+                                supervisor.send(PluginPanelCommand::SelectCommand { plugin_id, item_id });
                             }
                         }
                         Ok(BridgeCommand::PressPluginComposerPill {
@@ -6140,6 +6736,9 @@ fn command_activity(
 ) -> Result<Option<ControlEvent>, paseo_client::ClientError> {
     use paseo_client::ClientError;
     let event = match message {
+        Ok(SessionOutboundMessage::FsFileUpdate { payload }) => {
+            return Ok(Some(ControlEvent::File(Box::new(FileBridgeEvent::Update(payload)))));
+        }
         Ok(SessionOutboundMessage::ActivityLog { payload }) => BridgeEvent::ActivityLog {
             server_id: server_id.to_owned(),
             payload,
@@ -6509,9 +7108,15 @@ async fn fork_context(
 async fn execute_schedule(
     client: &mut DaemonClient,
     request: &ScheduleRequest,
-) -> Result<Vec<paseo_protocol::ScheduleSummary>, paseo_client::ClientError> {
+) -> Result<ScheduleReply, paseo_client::ClientError> {
     match request {
-        ScheduleRequest::List(_) => return Ok(client.schedule_list().await?.schedules),
+        ScheduleRequest::List(_) => {
+            return Ok(ScheduleReply::List(client.schedule_list().await?.schedules));
+        }
+        ScheduleRequest::Inspect(id, _) => {
+            let record = client.schedule_inspect(id).await?.schedule.0;
+            return Ok(ScheduleReply::Inspect(record.map(Box::new)));
+        }
         ScheduleRequest::Create(input) => {
             client
                 .schedule_create(
@@ -6552,8 +7157,9 @@ async fn execute_schedule(
             client.schedule_delete(id).await?;
         }
         ScheduleRequest::RunNow(_) => unreachable!("runs use a dedicated connection"),
+        ScheduleRequest::AgentDirectory => unreachable!("directory updates are pushed"),
     }
-    Ok(Vec::new())
+    Ok(ScheduleReply::Changed)
 }
 
 async fn control_loop(
@@ -6563,6 +7169,9 @@ async fn control_loop(
     mut commands: tokio_mpsc::Receiver<ControlCommand>,
     events: tokio_mpsc::Sender<ControlEvent>,
 ) {
+    // Local ids exist before the subscribe round trip so a tab can close while
+    // opening. Only the ids returned by this socket's daemon go on the wire.
+    let mut file_subscriptions = HashMap::<String, String>::new();
     loop {
         let command = tokio::select! {
             command = commands.recv() => {
@@ -6570,10 +7179,18 @@ async fn control_loop(
                 command
             }
             activity = next_command_activity(std::slice::from_mut(&mut client)) => {
-                let Ok(event) = activity else {
+                let Ok(mut event) = activity else {
                     let _ = events.send(ControlEvent::ControlClosed).await;
                     return;
                 };
+                if let ControlEvent::File(file) = &mut event
+                    && let FileBridgeEvent::Update(update) = file.as_mut()
+                {
+                    let Some((local, _)) = file_subscriptions.iter()
+                        .find(|(_, wire)| **wire == update.subscription_id)
+                    else { continue };
+                    update.subscription_id.clone_from(local);
+                }
                 if events.send(event).await.is_err() {
                     return;
                 }
@@ -6701,8 +7318,41 @@ async fn control_loop(
                     request, result,
                 )))]
             }
+            ControlCommand::File(mut request) => {
+                if matches!(request.operation, FileOperation::Close) {
+                    if let Some(id) = file_subscriptions.remove(&request.subscription_id) {
+                        let _ = client.fs_file_unsubscribe(&id).await;
+                    }
+                    Vec::new()
+                } else {
+                    let result = request.execute(&mut client, &mut file_subscriptions).await;
+                    vec![ControlEvent::File(Box::new(request.reply(result)))]
+                }
+            }
             ControlCommand::Explorer(command) => {
-                let result = execute_explorer(&mut client, &command).await;
+                let result = if let BridgeCommand::ExplorerDownload {
+                    cwd, path, destination, ..
+                } = &*command
+                    && let Some(transport) = download_transport(&connector.endpoint)
+                {
+                    match explorer_download_token(&mut client, cwd, path).await {
+                        Ok((token, size)) => {
+                            let destination = destination.clone();
+                            let events = events.clone();
+                            tokio::spawn(async move {
+                                let result =
+                                    download_explorer_file(transport, token, size, &destination)
+                                        .await;
+                                let event = explorer_event(*command, result);
+                                let _ = events.send(ControlEvent::Emit(Box::new(event))).await;
+                            });
+                            continue;
+                        }
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    execute_explorer(&mut client, &command).await
+                };
                 vec![ControlEvent::Emit(Box::new(explorer_event(
                     *command, result,
                 )))]
@@ -8490,6 +9140,7 @@ fn process_session_message(
                 })
                 .collect();
             directory.agents_loaded = true;
+            directory.agent_ids_changed = true;
             if !directory.ready() {
                 return true;
             }
@@ -8514,6 +9165,7 @@ fn process_session_message(
                         return true;
                     }
                     let agent_id = agent.id.clone();
+                    directory.agent_ids_changed |= !directory.agents.contains_key(&agent_id);
                     upsert_agent(directory, *agent, project.into_option());
                     if !directory.ready() {
                         return true;
@@ -8534,7 +9186,7 @@ fn process_session_message(
                     {
                         return true;
                     }
-                    directory.agents.remove(&agent_id);
+                    directory.agent_ids_changed |= directory.agents.remove(&agent_id).is_some();
                     directory.pending_timeline.remove(&agent_id);
                     directory.seen_stream_positions.remove(&agent_id);
                     return !directory.ready() || emit_directory(directory, events, waker);
@@ -8910,6 +9562,20 @@ fn emit_directory(
     for agent_id in directory.shown.relist(&workspaces) {
         directory.seen_stream_positions.remove(&agent_id);
         directory.pending_timeline.remove(&agent_id);
+    }
+    // Workspace projection can omit an agent awaiting workspace placement.
+    if directory.agents_loaded && std::mem::take(&mut directory.agent_ids_changed) {
+        let ids = directory.agents.keys().cloned().collect();
+        if !emit(
+            events,
+            waker,
+            BridgeEvent::Schedule(
+                ScheduleRequest::AgentDirectory,
+                Ok(ScheduleReply::AgentDirectory(ids)),
+            ),
+        ) {
+            return false;
+        }
     }
     emit(events, waker, BridgeEvent::Directory { workspaces })
 }

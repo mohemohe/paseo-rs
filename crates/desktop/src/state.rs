@@ -28,6 +28,8 @@ use crate::timeline;
 
 mod connected_hosts;
 pub(crate) use connected_hosts::*;
+#[path = "file_tab.rs"]
+pub(crate) mod file_tab;
 mod fork;
 mod navigation;
 mod panes;
@@ -328,6 +330,7 @@ impl ThemePreference {
 /// A tab of the selected workspace other than one of its agents.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkspaceTab {
+    File { path: String },
     /// The workspace's setup commands and their live output.
     Setup,
     /// A draft "new agent" tab. Its composer will create the agent; until then it shows the
@@ -355,6 +358,7 @@ impl WorkspaceTab {
         match self {
             Self::Browser { browser_id } => format!("tab-browser-{browser_id}"),
             Self::Setup => "tab-setup".into(),
+            Self::File { path } => format!("tab-file-{path}"),
             Self::NewAgent { id } => format!("tab-new-agent-{id}"),
             Self::NewWorkspace { id } => format!("tab-new-workspace-{id}"),
             Self::PluginPanel {
@@ -1363,6 +1367,9 @@ pub struct State {
     explorer_on_workspace_page: bool,
     pub(crate) explorers: BTreeMap<String, crate::explorer::Model>,
     pub(crate) explorer_generation: u64,
+    pub(crate) files: file_tab::Files,
+    pub(crate) file_discard: Option<file_tab::Discard>,
+    file_events: Option<Receiver<crate::bridge::FileBridgeEvent>>,
     pub(crate) explorer_panels: BTreeMap<String, (String, String)>,
     pub(crate) plugin_rows: std::cell::RefCell<Vec<crate::view::session::PluginRow>>,
     pub(crate) plugin_theme: std::cell::Cell<crate::theme::PluginTheme>,
@@ -1381,6 +1388,9 @@ pub struct State {
     pub prefs: PreferenceStore,
     pub(crate) provider_cache: PreferenceStore,
     pub(crate) sidebar_layout: crate::sidebar_layout::SidebarLayout,
+    pub(crate) sidebar_order: crate::preferences::SidebarOrder,
+    pub(crate) sidebar_drop: Option<(crate::sidebar_layout::SidebarDrag, bool)>,
+    pub(crate) sidebar_numbers: bool,
     pub(crate) onboarding: Onboarding,
     pub(crate) projects_loaded: bool,
     pub settings: AppSettings,
@@ -1480,6 +1490,7 @@ pub struct State {
     /// Same-epoch replacement tails may lack live metrics. Keep them by cursor until the page arrives.
     replaced_metrics: BTreeMap<String, BTreeMap<(String, u64), Vec<AgentMetric>>>,
     /// The wall-clock second (Unix) the running turn's elapsed time was last drawn at.
+    pub(crate) sidebar_now_ms: i64,
     pub(crate) elapsed_second: i64,
     pub(crate) mock_clock: u32,
     /// Whether workspace/agent data comes from the live daemon bridge rather than mock state.
@@ -1533,6 +1544,7 @@ impl Default for State {
             workspaces: vec![
                 Workspace {
                     id: "ws-paseo".to_owned(),
+                    status_entered_at: Some("2026-12-15T11:55:00Z".into()),
                     name: "fix-bookmarks-author-acct".to_owned(),
                     title: Some("Fix Krile Query bookmarks author.acct filtering".to_owned()),
                     branch: Some("main".to_owned()),
@@ -1742,6 +1754,9 @@ impl Default for State {
             explorer_on_workspace_page: true,
             explorers: Default::default(),
             explorer_generation: 0,
+            files: Default::default(),
+            file_discard: None,
+            file_events: None,
             explorer_panels: BTreeMap::new(),
             plugin_rows: Default::default(),
             plugin_theme: Default::default(),
@@ -1760,6 +1775,9 @@ impl Default for State {
             prefs: PreferenceStore::in_memory(),
             provider_cache: PreferenceStore::in_memory(),
             sidebar_layout: Default::default(),
+            sidebar_order: Default::default(),
+            sidebar_drop: None,
+            sidebar_numbers: false,
             onboarding: Onboarding::Pending,
             projects_loaded: false,
             settings: AppSettings::default(),
@@ -1852,6 +1870,7 @@ impl Default for State {
             pending_rewinds: BTreeMap::new(),
             pending_metrics: Default::default(),
             replaced_metrics: Default::default(),
+            sidebar_now_ms: 1_797_336_000_000, // Fixed mock clock, 2026-12-15 noon UTC.
             elapsed_second: 0,
             mock_clock: 0,
             live_mode: false,
@@ -1894,6 +1913,7 @@ impl State {
         self.live_mode = true;
         self.explorer_open = false;
         self.explorers.clear();
+        self.files.clear();
         self.explorer_panels.clear();
         self.connection = ConnectionStatus::Connecting {
             endpoint: "local daemon".to_owned(),
@@ -2665,6 +2685,13 @@ impl State {
             })
         };
         self.explorers.retain(|id, _| retained(id));
+        self.files.retain(|(id, _), file| {
+            if retained(id) {
+                return true;
+            }
+            file.close(self.bridge_commands.as_ref());
+            false
+        });
         self.explorer_panels.retain(|id, _| retained(id));
         self.compose.cancelling.retain(|id| {
             workspaces
@@ -2673,9 +2700,13 @@ impl State {
                 .any(|agent| agent.id == *id && agent.status.can_interrupt())
         });
         self.workspaces = workspaces;
+        if self.projects_loaded {
+            self.sync_sidebar_order();
+        }
         self.reconcile_workspace_tabs();
         let previous_workspace = self.selected_workspace.clone();
         let restoring = self.restore_layout();
+        self.ensure_file_tabs();
         if let Some(target) = &self.initial_project
             && let Some(id) = target
                 .workspace_id
@@ -2758,6 +2789,13 @@ impl State {
     /// Every visible agent owns a distinct page. Track each one's scroll position,
     /// but keep older-history requests exclusive to the focused agent.
     pub(crate) fn poll_timeline_viewport(&mut self) -> bool {
+        // This workspace poll runs after directory changes, even for background tabs.
+        self.poll_files()
+            | self.poll_explorer_search(std::time::Instant::now())
+            | self.poll_agent_viewport()
+    }
+
+    fn poll_agent_viewport(&mut self) -> bool {
         if self.page != Page::Workspace {
             return false;
         }
@@ -4805,6 +4843,7 @@ pub(crate) fn update_settings(state: &mut State, f: impl FnOnce(&mut AppSettings
 pub(crate) fn apply_preference_store(state: &mut State, prefs: PreferenceStore) {
     state.settings = prefs.app_settings();
     state.sidebar_layout = prefs.sidebar_layout();
+    state.sidebar_order = prefs.sidebar_order();
     state.appearance_drafts = AppearanceDrafts::from(&state.settings);
     state.prefs = prefs;
     sync_theme(state);
@@ -4966,6 +5005,16 @@ pub(crate) fn select_workspace_tab(state: &mut State, tab: &WorkspaceTab) {
 /// Closes one of the selected workspace's non-agent tabs; closing the active one returns to the
 /// tab before it, or to the agent tab.
 pub(crate) fn close_workspace_tab(state: &mut State, tab: &WorkspaceTab) {
+    if let WorkspaceTab::File { path } = tab
+        && state.file_tab(path).is_some_and(file_tab::Model::dirty)
+    {
+        state.request_file_discard(path);
+        return;
+    }
+    finish_workspace_tab_close(state, tab);
+}
+
+pub(crate) fn finish_workspace_tab_close(state: &mut State, tab: &WorkspaceTab) {
     let Some(layout) = state.workspace_tabs.get_mut(&state.selected_workspace) else {
         return;
     };
@@ -4978,6 +5027,11 @@ pub(crate) fn close_workspace_tab(state: &mut State, tab: &WorkspaceTab) {
     };
     state.layout.dirty = true;
     tabs.remove(index);
+    if let WorkspaceTab::File { path } = tab
+        && let Some(file) = state.files.remove(&(state.selected_workspace.clone(), path.clone()))
+    {
+        file.close(state.bridge_commands.as_ref());
+    }
     if state.active_tab == ActiveTab::Other(tab.clone()) {
         state.active_tab = match tabs[..index].last() {
             Some(WorkspaceTabSlot::Other(other)) => ActiveTab::Other(other.clone()),

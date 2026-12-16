@@ -2,8 +2,9 @@ use super::{Chrome, State, Theme, action_button, icon_button, sidebar, workspace
 use crate::{
     icons,
     schedules::{
-        Badge, CadencePreset, FormMenu, FormMode, ScheduleForm, ScheduleList, Segment,
-        cadence_label, relative_time, row_target, row_title, status_badge,
+        Badge, CadencePreset, Details, DetailsTab, Fields, FormMenu, FormMode, ScheduleForm,
+        ScheduleList, Segment, cadence_label, inspect_fields, log_fields, relative_time, row_target,
+        row_title, status_badge,
     },
     theme::{kit, type_scale},
 };
@@ -153,6 +154,9 @@ pub(crate) fn schedules_pane(s: &State, t: &Theme, chrome: Chrome) -> El {
             .on_close(State::schedules_cancel_delete)
             .build(&kit(t.dark), &mut layer);
     }
+    if let Some(details) = &model.details {
+        details_dialog(details, now, t, &mut layer);
+    }
     if let Some(f) = &model.form {
         form_dialog(s, f, t, &mut layer);
     }
@@ -199,12 +203,13 @@ fn product(r: &ScheduleSummary) -> &'static str {
 }
 fn schedule_row(s: &State, r: &ScheduleSummary, now: i64, t: &Theme, layer: &mut Vec<El>) -> El {
     let busy = s.schedules.busy.contains(&r.id);
-    let badge = status_badge(r, now);
+    let badge = status_badge(r, now, s.schedules.agents.as_ref());
     let (status, ink, fill) = match badge {
         Badge::Active => ("Active", t.status_success, t.status_success_tint),
         Badge::Paused => ("Paused", t.status_warning, t.status_warning_tint),
         Badge::Finished => ("Finished", t.foreground_muted, t.surface3),
         Badge::Expired => ("Expired", t.status_danger, t.status_danger_tint),
+        Badge::TargetGone => ("Target gone", t.status_danger, t.status_danger_tint),
     };
     let mut details = vec![
         row_target(s, r),
@@ -247,6 +252,12 @@ fn schedule_row(s: &State, r: &ScheduleSummary, now: i64, t: &Theme, layer: &mut
         .trigger(trigger)
         .open(open && !busy)
         .min_width(190.)
+        .item(item("inspect", "Inspect".into(), |s, id| {
+            s.schedules_details(id, DetailsTab::Inspect)
+        }))
+        .item(item("logs", "Logs".into(), |s, id| {
+            s.schedules_details(id, DetailsTab::Logs)
+        }))
         .item(item(
             "edit",
             format!("Edit {}", product(r)),
@@ -331,6 +342,151 @@ fn schedule_row(s: &State, r: &ScheduleSummary, now: i64, t: &Theme, layer: &mut
         .opacity(if busy { 0.5 } else { 1. })
         .child(edit)
         .child(kebab)
+}
+
+fn log_row(fields: &Fields, header: bool, t: &Theme) -> El {
+    row()
+        .w_full()
+        .gap(10.)
+        .py(8.)
+        .border_sides([0., 0., 1., 0.], t.border)
+        .children(fields.iter().map(|(name, value)| {
+            let label = if header {
+                (*name).to_owned()
+            } else {
+                value.replace(['\r', '\n'], " ")
+            };
+            let cell = text(label)
+                .font(type_scale::sm())
+                .color(if header { t.foreground_muted } else { t.foreground })
+                .min_w(0.)
+                .shrink()
+                .truncate();
+            match *name {
+                "Run ID" => cell.w(108.),
+                "Status" | "Started" => cell.w(82.),
+                "Agent" => cell.w(68.),
+                _ => cell.w(0.).grow(1.),
+            }
+        }))
+}
+
+fn details_dialog(details: &Details, now: i64, t: &Theme, layer: &mut Vec<El>) {
+    let k = kit(t.dark);
+    let logs = details.tab == DetailsTab::Logs;
+    let tabs = SegmentedControl::new(&["Inspect", "Logs"], Some(usize::from(logs)))
+        .fit()
+        .label("Schedule details")
+        .on_pick(|s: &mut State, i, _| {
+            if let Some(details) = &mut s.schedules.details {
+                details.tab = if i == 0 {
+                    DetailsTab::Inspect
+                } else {
+                    DetailsTab::Logs
+                };
+            }
+        })
+        .build(&k)
+        .key("schedule-details-tabs");
+    let fields = |entries: Fields| {
+        col().w_full().gap(9.).children(entries.into_iter().map(|(key, value)| {
+            row()
+                .w_full()
+                .gap(12.)
+                .child(
+                    text(key)
+                        .w(144.)
+                        .font(type_scale::sm())
+                        .color(t.foreground_muted),
+                )
+                .child(
+                    text(value)
+                        .selectable(logs)
+                        .grow(1.)
+                        .shrink()
+                        .min_w(0.)
+                        .wrap()
+                        .font(type_scale::sm())
+                        .color(t.foreground),
+                )
+        }))
+    };
+    let body = col()
+        .key(if logs { "schedule-logs" } else { "schedule-inspect" })
+        .w_full()
+        .shrink()
+        .min_h(0.)
+        .px(16.)
+        .py(16.)
+        .gap(16.)
+        .scroll(ScrollSpec::default());
+    let message = |label| text(label).font(type_scale::base()).color(t.foreground_muted);
+    let body = match &details.record {
+        None => body.child(message("Loading…")),
+        Some(Err(reason)) => body.child(error(reason, t)),
+        Some(Ok(record)) if !logs => body.child(fields(inspect_fields(record, now))),
+        Some(Ok(record)) if record.runs.is_empty() => body.child(message("No runs yet")),
+        Some(Ok(record)) => {
+            let mut table = body.gap(0.);
+            for (index, run) in record.runs.iter().enumerate() {
+                let cells = log_fields(run, now);
+                if index == 0 {
+                    table.push_child(log_row(&cells, true, t));
+                }
+                let id = run.id.clone();
+                table.push_child(
+                    log_row(&cells, false, t)
+                        .key(format!("schedule-run-{id}"))
+                        .role("button")
+                        .label(format!("Toggle run {id}"))
+                        .focusable(true)
+                        .hover_fill(t.surface_hover)
+                        .on_press(move |s: &mut State| {
+                            if let Some(details) = &mut s.schedules.details {
+                                details.toggle_run(&id);
+                            }
+                        }),
+                );
+                if details.expanded_run.as_ref() == Some(&run.id) {
+                    let full = |value: &Option<String>| value.clone().unwrap_or_else(|| "—".into());
+                    table.push_child(
+                        fields(vec![
+                            ("Run ID", run.id.clone()),
+                            ("Agent ID", full(&run.agent_id.0)),
+                            ("Output", full(&run.output.0)),
+                            ("Error", full(&run.error.0)),
+                        ])
+                        .py(12.)
+                        .border_sides([0., 0., 1., 0.], t.border),
+                    );
+                }
+            }
+            table
+        }
+    };
+    Dialog::new("schedule-details", "Schedule details")
+        .open(true)
+        .width(if logs { 800. } else { 560. })
+        .fit()
+        .child(
+            col()
+                .w_full()
+                .shrink()
+                .min_h(0.)
+                .child(row().px(16.).child(tabs))
+                .child(body),
+        )
+        .footer(action_button(
+            "schedule-details-close",
+            "Close",
+            "Close",
+            true,
+            t.surface3,
+            t.foreground,
+            |s, _| s.schedules.details = None,
+        ))
+        .on_close(|s: &mut State| s.schedules.details = None)
+        .build(&k, layer);
 }
 
 fn form_dialog(s: &State, f: &ScheduleForm, t: &Theme, layer: &mut Vec<El>) {

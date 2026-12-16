@@ -10,7 +10,7 @@ use rune::{Chord, Key, KeyEvent, Tx};
 use std::sync::LazyLock;
 
 pub(crate) fn sidebar_workspace_order(state: &State) -> Vec<String> {
-    crate::sidebar_layout::blocks(state)
+    crate::sidebar_layout::projected_blocks(state, false)
         .into_iter()
         .flat_map(|block| block.rows.leading.into_iter().chain(block.rows.visible))
         .map(|w| w.id.clone())
@@ -18,7 +18,11 @@ pub(crate) fn sidebar_workspace_order(state: &State) -> Vec<String> {
 }
 
 fn adjacent(state: &mut State, reverse: bool) {
-    let rows = sidebar_workspace_order(state);
+    let rows: Vec<_> = crate::sidebar_layout::blocks(state)
+        .into_iter()
+        .flat_map(|block| block.rows.leading.into_iter().chain(block.rows.visible))
+        .map(|w| w.id.clone())
+        .collect();
     let n = rows.len();
     if n == 0 {
         return;
@@ -161,6 +165,7 @@ enum Action {
     AdjacentTab(isize),
     Tab(usize),
     Close,
+    SaveFile,
     Focus,
     Explorer,
     ModelMenu,
@@ -192,6 +197,7 @@ static BINDINGS: LazyLock<Vec<(Chord, Action)>> = LazyLock::new(|| {
         ("mod+shift+[", AdjacentTab(-1)),
         ("mod+shift+]", AdjacentTab(1)),
         ("mod+w", Close),
+        ("mod+s", SaveFile),
         ("mod+shift+f", Focus),
         ("mod+e", Explorer),
         ("mod+/", ModelMenu),
@@ -265,6 +271,7 @@ pub(crate) fn help_rows() -> Vec<(&'static str, &'static str, String)> {
             NewTab => (TABS, "新しいタブ"),
             Draft => (TABS, "新しいエージェント"),
             Close => (TABS, "現在のタブを閉じる"),
+            SaveFile => (TABS, "ファイルを保存"),
             Tab(0) => (TABS, "タブにジャンプ"),
             Workspace(_) | Tab(_) => continue,
             AdjacentTab(delta) if *delta < 0 => (TABS, "前のタブ"),
@@ -428,6 +435,14 @@ pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             }
         }
         Find => return state.open_find(tx),
+        SaveFile => {
+            if !matches!(state.active_tab, ActiveTab::Other(WorkspaceTab::File { .. })) {
+                return false;
+            }
+            if !tx.key_repeat() {
+                state.save_file(false);
+            }
+        }
         Pane(binding) => {
             if !panes_available(state)
                 || (matches!(binding.action, PaneAction::FocusPane(_)) && tx.text_focused())

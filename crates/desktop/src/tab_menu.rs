@@ -2,7 +2,7 @@
 use crate::shortcuts::{PANE_BINDINGS, PaneAction};
 use crate::state::{
     ActiveTab, AgentSession, ComposerDraftKey, State, WorkspaceTab, WorkspaceTabSlot as Slot,
-    close_workspace_tab, select_agent, select_workspace_tab,
+    finish_workspace_tab_close, select_agent, select_workspace_tab,
 };
 use crate::view::pane_key;
 use crate::{bridge::BridgeCommand, sidebar_archive::toast, theme::Theme, view::action_button};
@@ -89,6 +89,15 @@ struct CloseWarning {
 }
 
 fn close_warning(s: &State, tabs: &[Slot]) -> Option<CloseWarning> {
+    let dirty_files: Vec<_> = tabs
+        .iter()
+        .filter_map(|tab| match tab {
+            Slot::Other(WorkspaceTab::File { path }) if s.file_tab(path)?.dirty() => {
+                Some(path.as_str())
+            }
+            _ => None,
+        })
+        .collect();
     let modified = tabs
         .iter()
         .filter(|tab| {
@@ -112,7 +121,7 @@ fn close_warning(s: &State, tabs: &[Slot]) -> Option<CloseWarning> {
             .and_then(|id| agent(s, id))
             .is_some_and(AgentSession::turn_running)
     });
-    if modified == 0 && !running {
+    if modified == 0 && !running && dirty_files.is_empty() {
         return None;
     }
     let agents = tabs
@@ -135,6 +144,17 @@ fn close_warning(s: &State, tabs: &[Slot]) -> Option<CloseWarning> {
             ));
         }
     }
+    if let [path] = dirty_files.as_slice() {
+        message.push_str(&format!(
+            "「{path}」には未保存の変更があります。閉じると下書きが破棄されます。"
+        ));
+    } else if !dirty_files.is_empty() {
+        message.push_str(&format!(
+            "{} 件のファイルの未保存の変更が破棄されます（{}）。",
+            dirty_files.len(),
+            dirty_files.join("、")
+        ));
+    }
     Some(CloseWarning {
         title: if running {
             "実行中のエージェントをアーカイブしますか？"
@@ -142,7 +162,7 @@ fn close_warning(s: &State, tabs: &[Slot]) -> Option<CloseWarning> {
             "未保存の変更"
         },
         message,
-        action: if modified > 0 {
+        action: if modified > 0 || !dirty_files.is_empty() {
             "保存せずに閉じる"
         } else {
             "アーカイブ"
@@ -195,7 +215,7 @@ fn commit_close(s: &mut State, mut tabs: Vec<Slot>) {
         });
     for tab in &tabs {
         if let Slot::Other(other) = tab {
-            close_workspace_tab(s, other);
+            finish_workspace_tab_close(s, other);
         }
     }
     for (index, slot) in order.iter().enumerate() {
@@ -461,6 +481,40 @@ pub(crate) fn wrap(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bulk_close_confirms_all_dirty_files_before_closing_clean_tabs_or_agents() {
+        for scope in [Scope::Others, Scope::Right] {
+            let mut s = State::default();
+            let anchor = s.selected_workspace_tabs()[0].clone();
+            s.open_file_tab("clean.txt");
+            crate::state::file_tab::open_dirty_file(&mut s, "one.txt");
+            crate::state::file_tab::open_dirty_file(&mut s, "two.txt");
+            let original = s.selected_workspace_tabs().to_vec();
+            let tabs = targets(&original, &anchor, scope);
+
+            assert!(request_close(&mut s, tabs.clone()));
+            let (_, _, warning) = s.tab_actions.confirm.take().unwrap();
+            assert_eq!(warning.action, "保存せずに閉じる");
+            assert!(warning.message.contains("2 件のファイル"));
+            assert!(warning.message.contains("one.txt"));
+            assert!(warning.message.contains("two.txt"));
+            assert_eq!(s.selected_workspace_tabs(), original);
+            assert!(agent(&s, "agent-review").is_some());
+            assert!(s.file_tab("clean.txt").is_some());
+            assert!(s.file_tab("one.txt").unwrap().dirty());
+            assert!(s.file_tab("two.txt").unwrap().dirty());
+
+            assert!(request_close(&mut s, tabs));
+            let (_, confirmed, _) = s.tab_actions.confirm.take().unwrap();
+            commit_close(&mut s, confirmed);
+            assert_eq!(s.selected_workspace_tabs(), &[anchor]);
+            assert!(s.files.is_empty());
+            assert!(s.file_discard.is_none());
+            assert!(agent(&s, "agent-review").is_none());
+        }
+    }
+
     #[test]
     fn draft_close_checks_visible_text_and_preserves_in_flight_creation() {
         let mut s = State::default();
