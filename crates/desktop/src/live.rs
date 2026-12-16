@@ -312,10 +312,16 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                             if removed {
                                 settings.select(None);
                             }
-                            if crate::state::send_host_command(state, BridgeCommand::FetchHostProviders { server_id }) {
+                            if state.settings_online()
+                                && crate::state::send_host_command(
+                                    state,
+                                    BridgeCommand::FetchHostProviders { server_id },
+                                )
+                            {
                                 state.provider_settings.busy = true;
                             } else {
-                                state.provider_settings.error = Some("ホストが利用できません".into());
+                                state.provider_settings.error =
+                                    Some("ホストが利用できません".into());
                             }
                             if state.managed_host.is_none() {
                                 composer::request_catalog(state);
@@ -334,6 +340,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.clear_tracks();
                 state.connection = status;
                 if !connected {
+                    state.remote_settings = Default::default();
                     crate::import_session::disconnected(state);
                     state.attention.disconnected();
                     state.support.disconnected();

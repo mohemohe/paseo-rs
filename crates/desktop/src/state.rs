@@ -4469,7 +4469,7 @@ pub(crate) fn request_daemon_restart(state: &mut State) {
     let Some(server_id) = state.settings_target_server_id().map(str::to_owned) else {
         return;
     };
-    if state.daemon_action.busy() {
+    if !state.settings_online() || state.daemon_action.busy() {
         return;
     }
     state.daemon_action = if send_host_command(
@@ -4485,7 +4485,7 @@ pub(crate) fn request_daemon_restart(state: &mut State) {
 }
 
 pub(crate) fn request_daemon_update(state: &mut State) {
-    if !supports_daemon_update(state) || state.daemon_action.busy() {
+    if !state.settings_online() || !supports_daemon_update(state) || state.daemon_action.busy() {
         return;
     }
     state.confirm_restart = false;
@@ -4535,6 +4535,7 @@ pub(crate) fn request_host_providers(state: &mut State) {
             description: None,
         }]))
     } else if let Some(server_id) = state.settings_target_server_id().map(str::to_owned)
+        && state.settings_online()
         && send_host_command(state, BridgeCommand::FetchHostProviders { server_id })
     {
         None

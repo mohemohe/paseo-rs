@@ -59,8 +59,8 @@ impl State {
         let id = self.managed_host.as_ref()?;
         self.connected_hosts
             .iter()
-            .filter(|h| h.enabled && h.server_id.as_option() == Some(id))
-            .max_by_key(|h| h.status == paseo_protocol::HostStatus::Online)
+            .filter(|h| h.server_id.as_option() == Some(id))
+            .max_by_key(|h| h.enabled && h.status == paseo_protocol::HostStatus::Online)
     }
 
     pub(crate) fn settings_online(&self) -> bool {
@@ -68,7 +68,7 @@ impl State {
             && (self.managed_host.is_none()
                 || self
                     .selected_remote()
-                    .is_some_and(|h| h.status == paseo_protocol::HostStatus::Online))
+                    .is_some_and(|h| h.enabled && h.status == paseo_protocol::HostStatus::Online))
     }
 
     pub(super) fn reset_settings_name(&mut self) {
@@ -148,7 +148,9 @@ pub(crate) fn apply_connected_hosts(
             if state.managed_host.is_some() {
                 if state.selected_remote().is_none() {
                     state.select_settings_host(None);
-                } else if !was_online && state.settings_online() {
+                } else if !state.settings_online() {
+                    state.remote_settings = RemoteSettings::default();
+                } else if !was_online {
                     state.refresh_settings_host();
                 }
             }

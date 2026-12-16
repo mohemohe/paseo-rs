@@ -66,7 +66,6 @@ fn picker_row(t: &Theme) -> El {
 fn option(state: &State, host: Option<&ConnectedHost>, local_status: HostStatus, t: &Theme) -> El {
     let id = host.and_then(|h| h.server_id.0.clone());
     let status = host.map_or(local_status, |h| h.status);
-    let selectable = host.is_none_or(|h| h.enabled && status == HostStatus::Online);
     let label = host.map_or_else(
         || host_display_label(state),
         |h| remote_label(state, h).to_owned(),
@@ -79,11 +78,7 @@ fn option(state: &State, host: Option<&ConnectedHost>, local_status: HostStatus,
         .child(
             text(label)
                 .font(type_scale::base_medium())
-                .color(if selectable {
-                    t.foreground
-                } else {
-                    t.foreground_muted
-                })
+                .color(t.foreground)
                 .grow(1.)
                 .shrink()
                 .min_w(0.)
@@ -92,8 +87,8 @@ fn option(state: &State, host: Option<&ConnectedHost>, local_status: HostStatus,
     if state.managed_host == id {
         item = item.fill(t.interaction_highlight);
     }
-    if !selectable {
-        return item.disabled(true).focusable(false).child(
+    if host.is_some() && status != HostStatus::Online {
+        item = item.child(
             text(status_label(status))
                 .font(type_scale::sm())
                 .color(t.foreground_muted),
@@ -265,12 +260,38 @@ mod tests {
         unknown.registration_id = "unknown".into();
         unknown.server_id = paseo_protocol::RequiredNullable::null();
         hosts.push(unknown);
+        let offline_id = hosts[1].server_id.0.clone().unwrap();
         deliver(&mut rt, directory("manager", hosts));
+        let (commands, rx) = std::sync::mpsc::channel();
+        rt.state.bridge_commands = Some(commands);
         rt.click("settings-host-header");
         assert!(rt.find("settings-host-option-unknown").is_none());
         assert!(rt.find("settings-host-option-self").is_some());
         rt.click("settings-host-option-reg-offline");
-        assert_eq!(rt.state.settings_target_server_id(), Some("manager"));
+        assert_eq!(rt.state.managed_host.as_ref(), Some(&offline_id));
+        for section in ["daemon", "plugins", "usage", "projects", "providers"] {
+            rt.click(&format!("settings-nav-{section}"));
+            assert!(rt.find("settings-host-offline").is_some());
+        }
+        assert!(rx.try_recv().is_err());
+        let mut restored = sample_connected_hosts();
+        restored[1].status = HostStatus::Online;
+        deliver(&mut rt, directory("manager", restored));
+        assert!(rt.find("settings-host-offline").is_none());
+        use crate::bridge::BridgeCommand;
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BridgeCommand::FetchRemoteSettings {
+                server_id: offline_id.clone()
+            }
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BridgeCommand::FetchHostProviders {
+                server_id: offline_id
+            }
+        );
+        rt.click("settings-host-header");
         rt.click("settings-host-option-reg-online");
         assert_eq!(rt.state.managed_host.as_deref(), Some(online_id.as_str()));
         assert_eq!(
@@ -284,19 +305,24 @@ mod tests {
         );
         deliver(&mut rt, directory("manager", vec![]));
         assert_eq!(rt.state.managed_host, None);
-        let mut disabled = sample_connected_hosts();
-        disabled[0].enabled = false;
-        for event in [directory("manager", disabled), info("other")] {
-            deliver(&mut rt, directory("manager", sample_connected_hosts()));
-            rt.click("settings-host-header");
-            rt.click("settings-host-option-reg-online");
-            assert_eq!(
-                rt.state.settings_target_server_id(),
-                Some(online_id.as_str())
-            );
-            deliver(&mut rt, event);
-            assert_eq!(rt.state.managed_host, None);
+        deliver(&mut rt, directory("manager", sample_connected_hosts()));
+        rt.click("settings-host-header");
+        rt.click("settings-host-option-reg-online");
+        for status in [
+            HostStatus::Connecting,
+            HostStatus::Error,
+            HostStatus::Offline,
+            HostStatus::Disabled,
+        ] {
+            let mut hosts = sample_connected_hosts();
+            hosts[0].enabled = status != HostStatus::Disabled;
+            hosts[0].status = status;
+            deliver(&mut rt, directory("manager", hosts));
+            assert_eq!(rt.state.managed_host.as_ref(), Some(&online_id));
+            assert!(!rt.state.settings_online());
         }
+        deliver(&mut rt, info("other"));
+        assert_eq!(rt.state.managed_host, None);
         assert!(rt.state.connected_hosts.is_empty());
         rt.click("settings-host-header");
         rt.click("settings-add-host");

@@ -49,6 +49,16 @@ pub(super) fn settings_page(
         SettingsSection::Notifications => notifications::notifications_page(state, t),
         SettingsSection::Shortcuts => shortcuts::shortcuts_page(state, t),
         SettingsSection::About => about::about_page(t),
+        SettingsSection::Appearance => {
+            appearance::appearance_page(state, t, system_dark, kit, layer)
+        }
+        _ if state.managed_host.is_some() && !state.settings_online() => page(
+            "settings-host-offline",
+            &host::selected_label(state),
+            None,
+            t,
+        )
+        .child(remote_placeholder("このホストはオフラインです", t)),
         SettingsSection::Providers => providers::providers_page(state, t, kit, layer),
         SettingsSection::Projects if state.managed_host.is_some() => {
             page("settings-projects", "プロジェクト", None, t).child(remote_unavailable(t))
@@ -58,9 +68,6 @@ pub(super) fn settings_page(
         }
         SettingsSection::Projects => projects::projects_page(state, t),
         SettingsSection::Usage => usage::usage_page(state, t),
-        SettingsSection::Appearance => {
-            appearance::appearance_page(state, t, system_dark, kit, layer)
-        }
         SettingsSection::Daemon => daemon::daemon_page(state, t, kit, layer),
         SettingsSection::Plugins => plugins_page(state, t, kit, layer),
     };
@@ -617,12 +624,11 @@ fn sidebar_footer_rows(state: &State, t: &Theme) -> Vec<El> {
 }
 
 fn remote_unavailable(t: &Theme) -> El {
-    value_text(
-        "settings-remote-unavailable",
-        "リモートホストではまだ利用できません",
-        t,
-    )
-    .role("status")
+    remote_placeholder("リモートホストではまだ利用できません", t)
+}
+
+fn remote_placeholder(message: &str, t: &Theme) -> El {
+    value_text("settings-remote-unavailable", message, t).role("status")
 }
 
 fn plugins_page(state: &State, t: &Theme, kit: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
