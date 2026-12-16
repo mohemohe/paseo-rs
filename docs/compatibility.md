@@ -98,7 +98,9 @@ Git, pinning, project and usage operations are covered by `crates/daemon/tests/i
 
 In Settings → ホスト, the picker includes offline hosts. The managing daemon’s デーモン page lets you add, enable, disable and remove connected hosts. プロバイダー shows provider status and supports refresh, enable/disable, custom models, model visibility (`providerShownModels`) and removal of eligible custom providers (`providerRemoval`).
 
-For a selected remote host, the desktop routes provider settings, daemon restart and update requests and the global `pluginsEnabled` switch. The Rust daemon does not support self-update. Projects, Usage and the installed plugins and gallery list show placeholders. There is no Devices section or `daemon.clients.list` RPC.
+The desktop reads and saves host settings with `get_daemon_config_request` and `set_daemon_config_request`. The デバイス page lists connected clients with `daemon.clients.list.request` and changes the Tailscale listener with `daemon.tailscale.set.request`. The desktop checks daemon status with `daemon.get_status.request`. Restarting the daemon sends `restart_server_request` with `killTerminals`. The desktop also sends `daemon.get_pairing_offer.request`. The Rust protocol defines the pairing messages, but the Rust daemon does not serve the request.
+
+For a selected remote host, the desktop shows projects, usage reports and installed plugins. It routes provider settings, daemon restart and update requests and the global `pluginsEnabled` switch. Individual remote plugins are read-only. The Rust daemon does not support self-update.
 
 The desktop’s プロジェクトを追加 dialog uses `project.add.request` when the daemon advertises `projectAdd`. Otherwise it creates a directory workspace with `workspace.create.request`. Path completion uses `directory_suggestions_request`. The host flags `projectSuggestions`, `projectCreateDirectory`, `workspaceGithubRepositorySearch` and `projectGithubClone` control recent projects, folder creation, GitHub search and cloning.
 
