@@ -2017,6 +2017,48 @@ fn resolve_permissions_for_tool_use_ids(
     emit_permission_resolutions(events, permissions);
 }
 
+// Only Claude's own checks are bypassable. Preserve configured asks and unknown reasons.
+fn bypass_approves_ask(tool: &str, extra: &crate::wire::JsonMap) -> bool {
+    let field = |snake: &str, camel: &str| extra.get(snake).or_else(|| extra.get(camel));
+    !matches!(tool, "AskUserQuestion" | "ExitPlanMode")
+        && !field("matched_ask_rule", "matchedAskRule").is_some_and(|v| !v.is_null() && v != false)
+        && field("requires_user_interaction", "requiresUserInteraction") != Some(&Value::Bool(true))
+        && !matches!(
+            field("decision_reason_code", "decisionReasonCode").and_then(Value::as_str),
+            Some("outside_reads_blocked" | "org_ask_ceiling")
+        )
+        && matches!(
+            field("decision_reason_type", "decisionReasonType").and_then(Value::as_str),
+            Some("safetyCheck" | "workingDir" | "mode" | "classifier" | "asyncAgent")
+        )
+}
+
+fn try_bypass_ask(
+    shared: &SharedSession,
+    control: &ClaudeControlClient,
+    id: &str,
+    ask: &crate::wire::ClaudeCanUseToolRequest,
+) -> bool {
+    if lock_control(&shared.control).current_mode.as_deref() != Some("bypassPermissions")
+        || !bypass_approves_ask(&ask.tool_name, &ask.extra)
+    {
+        return false;
+    }
+    let response = crate::wire::JsonMap::from_iter([
+        ("behavior".into(), Value::String("allow".into())),
+        (
+            "updatedInput".into(),
+            Value::Object(btree_to_json_map(&ask.input)),
+        ),
+        ("toolUseID".into(), Value::String(ask.tool_use_id.clone())),
+    ]);
+    spawn_control_response_write(
+        control,
+        ClaudeOutboundFrame::ControlResponse(ClaudeControlResponse::success(id, response)),
+    );
+    true
+}
+
 fn handle_frame(
     frame: &ClaudeInboundFrame,
     shared: &Arc<SharedSession>,
@@ -2053,7 +2095,7 @@ fn handle_frame(
                             response,
                         )),
                     );
-                } else {
+                } else if !try_bypass_ask(shared, control, &request.request_id, can_use_tool) {
                     let public_id = format!("perm-{}", Uuid::new_v4());
                     let pending = PendingPermission {
                         kind: crate::translator::permission_kind(
@@ -2259,6 +2301,9 @@ fn redeliver_pending_requests(
             respond_to_non_tool_request(shared, control, request);
             continue;
         };
+        if try_bypass_ask(shared, control, &request.request_id, can_use_tool) {
+            continue;
+        }
         let request_control_id = &request.request_id;
         let public_id = format!("perm-{}", Uuid::new_v4());
         let pending = PendingPermission {
@@ -2396,6 +2441,28 @@ mod tests {
         ClaudeSystemInit, ClaudeUserOutputMessage,
     };
     use paseo_protocol::{AgentTimelineItem, ToolCallStatus};
+
+    #[test]
+    fn bypass_preserves_configured_and_interactive_asks() {
+        let mut extra = crate::wire::JsonMap::new();
+        assert!(!bypass_approves_ask("Bash", &extra));
+        extra.insert("decision_reason_type".into(), "safetyCheck".into());
+        assert!(bypass_approves_ask("Bash", &extra));
+        for tool in ["ExitPlanMode", "AskUserQuestion"] {
+            assert!(!bypass_approves_ask(tool, &extra));
+        }
+        for (key, value) in [
+            ("matched_ask_rule", Value::Bool(true)),
+            ("requiresUserInteraction", true.into()),
+            ("decisionReasonCode", "org_ask_ceiling".into()),
+            ("decision_reason_code", "outside_reads_blocked".into()),
+            ("decision_reason_type", "subcommandResults".into()),
+        ] {
+            extra.insert(key.into(), value);
+            assert!(!bypass_approves_ask("Bash", &extra));
+            extra.remove(key);
+        }
+    }
 
     #[test]
     fn wire_stdout_budget_includes_padded_image_and_json() {

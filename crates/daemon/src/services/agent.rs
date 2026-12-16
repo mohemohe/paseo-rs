@@ -4737,9 +4737,7 @@ fn parse_claude_permission_mode(mode: &str) -> Result<ClaudePermissionMode, Stri
         "plan" => Ok(ClaudePermissionMode::Plan),
         "dontAsk" => Ok(ClaudePermissionMode::DontAsk),
         "auto" => Ok(ClaudePermissionMode::Auto),
-        "bypassPermissions" => {
-            Err("Claude permission mode bypassPermissions is not supported by paseo-rs MVP".into())
-        }
+        "bypassPermissions" => Ok(ClaudePermissionMode::BypassPermissions),
         other => Err(format!("Unsupported Claude permission mode: {other}")),
     }
 }

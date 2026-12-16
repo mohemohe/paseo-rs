@@ -25,7 +25,7 @@ use paseo_protocol::{
 pub(super) const THINKING_APPLIES_NEXT_TURN: &str = "Thinking level applies next turn";
 
 /// The Claude modes paseo-rs offers: upstream's `CLAUDE_MODES` manifest (with its icons and
-/// color tiers) without `bypassPermissions`, which paseo-rs never enables.
+/// color tiers).
 pub(super) fn claude_modes() -> Vec<AgentMode> {
     let mode = |id: &str, label: &str, description: &str, icon: &str, tier: &str| AgentMode {
         id: id.to_owned(),
@@ -64,6 +64,13 @@ pub(super) fn claude_modes() -> Vec<AgentMode> {
             "ShieldCheck",
             "moderate",
         ),
+        mode(
+            "bypassPermissions",
+            "Bypass",
+            "Skip all permission prompts (use with caution)",
+            "ShieldOff",
+            "dangerous",
+        ),
     ]
 }
 
@@ -92,14 +99,14 @@ pub(super) fn claude_default_mode_id(provider_env: &BTreeMap<String, String>) ->
     }
 }
 
-/// Validates a Claude mode change: upstream's `VALID_CLAUDE_MODES`, with `bypassPermissions`
-/// refused by paseo-rs policy.
+/// Validates a Claude mode change: upstream's `VALID_CLAUDE_MODES`.
 pub(super) fn validate_claude_mode(mode_id: &str) -> Result<ClaudePermissionMode, String> {
     match mode_id {
-        "plan" | "default" | "acceptEdits" | "auto" => parse_claude_permission_mode(mode_id),
-        "bypassPermissions" => parse_claude_permission_mode(mode_id),
+        "plan" | "default" | "acceptEdits" | "auto" | "bypassPermissions" => {
+            parse_claude_permission_mode(mode_id)
+        }
         other => Err(format!(
-            "Invalid mode '{other}' for Claude provider. Valid modes: plan, default, acceptEdits, auto"
+            "Invalid mode '{other}' for Claude provider. Valid modes: plan, default, acceptEdits, auto, bypassPermissions"
         )),
     }
 }

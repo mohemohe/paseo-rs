@@ -371,9 +371,8 @@ async fn launch_options_follow_upstream_mapping_into_sdk_argv() {
         json!({"fastMode":true,"ultracode":true})
     );
     assert!(
-        !argv
-            .iter()
-            .any(|arg| arg.contains("dangerously-skip-permissions"))
+        argv.iter()
+            .any(|arg| arg == "--allow-dangerously-skip-permissions")
     );
     let controls = recorded_jsonl(&temp, "controls.jsonl");
     assert_eq!(

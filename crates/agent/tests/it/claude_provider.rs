@@ -2466,11 +2466,12 @@ async fn permission_plan_switches_before_approval_and_retries_failure() {
         ("permission-plan", "implement", "acceptEdits"),
         ("permission-plan-retry", "implement", "acceptEdits"),
         ("permission-plan", "implement_resume", "auto"),
+        ("permission-plan", "implement_resume", "bypassPermissions"),
     ] {
         let (temp, mut session) = start_fake(script).await;
         if action == "implement_resume" {
             session
-                .set_permission_mode(ClaudePermissionMode::Auto)
+                .set_permission_mode(ClaudePermissionMode::parse(expected).unwrap())
                 .await
                 .unwrap();
             session
@@ -2483,7 +2484,14 @@ async fn permission_plan_switches_before_approval_and_retries_failure() {
         assert_eq!(actions[0].id, "reject");
         assert_eq!(actions[1].id, "implement");
         if action == "implement_resume" {
-            assert_eq!(actions[2].label, "Implement with Auto mode");
+            assert_eq!(
+                actions[2].label,
+                if expected == "auto" {
+                    "Implement with Auto mode"
+                } else {
+                    "Implement with Bypass"
+                }
+            );
             assert_eq!(actions[2].id, action);
         } else {
             assert_eq!(actions.len(), 2);

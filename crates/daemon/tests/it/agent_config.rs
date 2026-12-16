@@ -332,7 +332,7 @@ async fn create_applies_model_mode_thinking_and_options_and_sends_images() {
                 "provider": "claude",
                 "cwd": cwd,
                 "model": "claude-opus-5-5",
-                "modeId": "plan",
+                "modeId": "bypassPermissions",
                 "thinkingOptionId": "high",
                 "featureValues": {"fast_mode": true},
             },
@@ -347,7 +347,7 @@ async fn create_applies_model_mode_thinking_and_options_and_sends_images() {
         "--thinking=adaptive",
         "--effort=high",
         "--model=claude-opus-5-5",
-        "--permission-mode=plan",
+        "--permission-mode=bypassPermissions",
     ] {
         assert!(
             argv.iter().any(|arg| arg == flag),
@@ -379,7 +379,7 @@ async fn create_applies_model_mode_thinking_and_options_and_sends_images() {
     );
 
     assert_eq!(agent["model"], "claude-opus-5-5");
-    assert_eq!(agent["currentModeId"], "plan");
+    assert_eq!(agent["currentModeId"], "bypassPermissions");
     assert_eq!(agent["thinkingOptionId"], "high");
     assert_eq!(agent["options"], json!({"fast_mode": true}));
     let mode_ids: Vec<&str> = agent["availableModes"]
@@ -388,7 +388,16 @@ async fn create_applies_model_mode_thinking_and_options_and_sends_images() {
         .iter()
         .filter_map(|mode| mode["id"].as_str())
         .collect();
-    assert_eq!(mode_ids, ["plan", "default", "acceptEdits", "auto"]);
+    assert_eq!(
+        mode_ids,
+        [
+            "plan",
+            "default",
+            "acceptEdits",
+            "auto",
+            "bypassPermissions"
+        ]
+    );
     let control_keys: Vec<&str> = agent["controls"]
         .as_array()
         .expect("controls")
@@ -543,8 +552,11 @@ async fn live_config_changes_reach_the_running_claude_session() {
         .send(json!({"type": "set_agent_mode_request", "requestId": "bypass", "agentId": agent_id, "modeId": "bypassPermissions"}))
         .await;
     let bypass = fixture.response("set_agent_mode_response", "bypass").await;
-    assert_eq!(bypass["accepted"], false, "{bypass}");
-    assert_eq!(recorded_controls(&record_dir).len(), 6);
+    assert_eq!(bypass["accepted"], true, "{bypass}");
+    assert_eq!(
+        wait_for_controls(&record_dir, 7).await[6]["state"]["permissionMode"],
+        "bypassPermissions"
+    );
 
     fixture.shutdown().await;
 }

@@ -32,6 +32,7 @@ struct SessionConfig {
     partial_messages: bool,
     model: String,
     permission_mode: String,
+    allow_bypass: bool,
     flag_settings: serde_json::Map<String, Value>,
 }
 
@@ -46,6 +47,7 @@ fn with_session_config<T>(apply: impl FnOnce(&mut SessionConfig) -> T) -> T {
         partial_messages: false,
         model: MODEL.to_string(),
         permission_mode: "default".to_string(),
+        allow_bypass: false,
         flag_settings: serde_json::Map::new(),
     });
     apply(config)
@@ -186,6 +188,9 @@ fn run() -> Result<(), String> {
         if let Some(mode) = flag_value(&args, "--permission-mode") {
             config.permission_mode = mode;
         }
+        config.allow_bypass = args
+            .iter()
+            .any(|arg| arg == "--allow-dangerously-skip-permissions");
         config.partial_messages = args.iter().any(|arg| arg == "--include-partial-messages")
             && env::var("PASEO_FAKE_CLAUDE_PARTIAL").as_deref() != Ok("0");
         config.flag_settings = launch_settings;
@@ -1331,15 +1336,10 @@ fn validate_streaming_args(args: &[String]) -> Result<bool, String> {
     if args.iter().any(|arg| arg == "--print") {
         return Err("--print must not be used on the bidirectional stream-json path".to_string());
     }
-    // Upstream Paseo always launches Claude with `--allow-dangerously-skip-permissions` (it can
-    // switch to bypass later); interop runs against upstream opt in to accepting that flag.
-    // paseo-rs never passes either flag.
-    let allow_bypass_launch_flag =
-        env::var("PASEO_FAKE_CLAUDE_ALLOW_BYPASS_LAUNCH_FLAG").is_ok_and(|value| value == "1");
-    if args.iter().any(|arg| {
-        arg == "--dangerously-skip-permissions"
-            || (arg == "--allow-dangerously-skip-permissions" && !allow_bypass_launch_flag)
-    }) {
+    if args
+        .iter()
+        .any(|arg| arg == "--dangerously-skip-permissions")
+    {
         return Err("bypass permissions must never be enabled".to_string());
     }
     let expect_value = |flag: &str, allowed: &[&str]| -> Result<(), String> {
@@ -1449,7 +1449,7 @@ fn handle_session_config_request(
                     .and_then(Value::as_str)
                     .filter(|mode| PERMISSION_MODES.contains(mode))
                     .ok_or_else(|| "set_permission_mode: invalid mode".to_string())?;
-                if mode == "bypassPermissions" {
+                if mode == "bypassPermissions" && !config.allow_bypass {
                     return Err(
                         "Cannot set permission mode to bypassPermissions because the session was not launched with --allow-dangerously-skip-permissions"
                             .to_string(),
