@@ -1,5 +1,9 @@
-use super::{WorkspaceRecord, WorkspaceUpdatePublisher};
-use paseo_core::paseo_config::{PaseoConfig, ScriptConfig, load_paseo_config};
+use super::{
+    KeyedLocks, WorkspaceRecord, WorkspaceUpdatePublisher,
+    service_port_allocator::Allocator,
+    service_port_registry::{Plan, Registry, env_name},
+};
+use paseo_core::paseo_config::{ScriptConfig, load_paseo_config};
 use paseo_protocol::{
     DaemonPermission, ScriptStatusUpdatePayload, SessionEventSubscription, WorkspaceScript,
     WorkspaceScriptLifecycle as Lifecycle, WorkspaceScriptType as Kind,
@@ -118,11 +122,14 @@ struct Runtime {
 #[derive(Default)]
 struct State {
     shutdown: bool,
+    plans: HashMap<String, Plan>,
     workspaces: HashMap<String, HashMap<String, Runtime>>,
 }
 
 pub(super) struct Scripts {
     state: Mutex<State>,
+    registry: Registry,
+    gates: KeyedLocks,
     updates: broadcast::Sender<ScriptStatusUpdatePayload>,
 }
 
@@ -130,12 +137,14 @@ impl Default for Scripts {
     fn default() -> Self {
         Self {
             state: Mutex::default(),
+            registry: Registry::default(),
+            gates: KeyedLocks::default(),
             updates: broadcast::channel(128).0,
         }
     }
 }
 
-fn configured_port(config: &ScriptConfig) -> Option<u16> {
+pub(super) fn configured_port(config: &ScriptConfig) -> Option<u16> {
     config
         .port
         .filter(|p| p.fract() == 0.0 && (1.0..=65535.0).contains(p))
@@ -215,6 +224,11 @@ impl Scripts {
         let stops = {
             let mut state = self.state();
             state.shutdown |= id.is_none();
+            if let Some(id) = id {
+                state.plans.remove(id);
+            } else {
+                state.plans.clear();
+            }
             state
                 .workspaces
                 .iter()
@@ -231,7 +245,7 @@ impl Scripts {
     }
 }
 
-fn free_port() -> Result<u16, String> {
+pub(super) fn free_port() -> Result<u16, String> {
     TcpListener::bind(("127.0.0.1", 0))
         .and_then(|l| l.local_addr())
         .map(|a| a.port())
@@ -249,31 +263,27 @@ fn worktree_port(root: &Path) -> Option<u16> {
         .ok()
 }
 
-fn service_env(
-    cmd: &mut Command,
-    config: &PaseoConfig,
-    entries: &mut HashMap<String, Runtime>,
-    name: &str,
-) -> Result<(), String> {
-    cmd.env("HOST", "127.0.0.1");
-    for (peer, c) in &config.scripts {
-        if !c.service {
-            continue;
-        }
-        let r = entries.entry(peer.clone()).or_default();
-        if r.stop.is_none() {
-            r.port = configured_port(c).or(r.port);
-        }
-        let port = match r.port {
-            Some(p) => p,
-            None => *r.port.insert(free_port()?),
-        };
-        let key = peer
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join("_")
-            .to_ascii_uppercase();
+fn service_host(listen: &str) -> &'static str {
+    let Ok(entries) = paseo_core::split_listen(listen) else {
+        return "127.0.0.1";
+    };
+    if let Some(entry) = entries.first()
+        && let Ok(paseo_core::ListenTarget::Tcp { host, .. }) =
+            paseo_core::parse_listen_string(entry)
+        && !matches!(
+            host.trim().to_ascii_lowercase().as_str(),
+            "" | "localhost" | "127.0.0.1" | "::1" | "[::1]"
+        )
+    {
+        return "0.0.0.0";
+    }
+    "127.0.0.1"
+}
+
+fn service_env(cmd: &mut Command, plan: &Plan, name: &str, listen: &str) {
+    cmd.env("HOST", service_host(listen));
+    for (peer, port) in &plan.ports {
+        let key = env_name(peer);
         let url = format!("http://localhost:{port}");
         cmd.env(format!("PASEO_SERVICE_{key}_PORT"), port.to_string())
             .env(format!("PASEO_SERVICE_{key}_URL"), &url);
@@ -282,7 +292,6 @@ fn service_env(
                 .env("PASEO_URL", url);
         }
     }
-    Ok(())
 }
 
 impl WorkspaceUpdatePublisher {
@@ -374,6 +383,10 @@ impl WorkspaceService {
     }
 
     async fn start_script(&self, id: &str, name: &str) -> Result<WorkspaceScript, String> {
+        let scripts = &self.inner.scripts;
+        // Serialize starts with exits in this workspace only. Recheck archival
+        // after waiting for another start and before committing the plan.
+        let _gate = scripts.gates.lock(id.to_owned()).await;
         let w = self.script_workspace(id).await?;
         let config = load_paseo_config(Path::new(&w.cwd))
             .map_err(|e| e.to_string())?
@@ -403,24 +416,66 @@ impl WorkspaceService {
             None => free_port()?,
         };
         cmd.env("PASEO_WORKTREE_PORT", port.to_string());
-        let mut state = self.inner.scripts.state();
+        let previous = {
+            let mut state = scripts.state();
+            if state.shutdown || self.inner.archives.archiving_at(id).is_some() {
+                return Err("Workspace is closing".into());
+            }
+            if let Some(r) = state
+                .workspaces
+                .get(id)
+                .and_then(|m| m.get(name))
+                .filter(|r| r.stop.is_some())
+            {
+                return Ok(project(name, c, Some(r)));
+            }
+            c.service
+                .then(|| state.plans.entry(id.into()).or_default().clone())
+        };
+        let plan = if let Some(previous) = previous {
+            let daemon = paseo_core::read_persisted_config(&self.inner.paseo_home, false)
+                .map_err(|e| e.to_string())?;
+            let listen = paseo_core::config::resolve_listen_address(
+                None,
+                |key| std::env::var(key).ok(),
+                &daemon,
+            );
+            let allocator = Allocator {
+                policy: config
+                    .worktree
+                    .service_ports
+                    .as_ref()
+                    .or_else(|| daemon.worktrees.as_ref()?.service_ports.as_ref()),
+                cwd: &w.cwd,
+                workspace_id: id,
+                branch: w.branch.as_deref().unwrap_or_default(),
+            };
+            let plan = scripts.registry.plan(previous, &config, &allocator).await?;
+            service_env(&mut cmd, &plan, name, &listen);
+            Some(plan)
+        } else {
+            None
+        };
+        let mut state = scripts.state();
         if state.shutdown || self.inner.archives.archiving_at(id).is_some() {
             return Err("Workspace is closing".into());
         }
-        let entries = state.workspaces.entry(id.into()).or_default();
-        if let Some(r) = entries.get(name).filter(|r| r.stop.is_some()) {
-            return Ok(project(name, c, Some(r)));
-        }
-        if c.service {
-            service_env(&mut cmd, &config, entries, name)?;
+        if plan.is_some() && !state.plans.contains_key(id) {
+            return Err(format!(
+                "Workspace service port plan was released while being created for '{id}'"
+            ));
         }
         let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+        let service_port = plan.map(|plan| {
+            let port = plan.ports[name];
+            state.plans.insert(id.into(), plan);
+            port
+        });
+        let entries = state.workspaces.entry(id.into()).or_default();
         let pid = child.id().expect("just spawned");
         let (cancel, mut stop) = watch::channel(false);
         let r = entries.entry(name.into()).or_default();
-        if !c.service {
-            r.port = None;
-        }
+        r.port = service_port;
         r.stop = Some(cancel);
         r.exit_code = None;
         let script = project(name, c, Some(r));
@@ -443,7 +498,14 @@ impl WorkspaceService {
                 .status()
                 .await;
             {
-                let mut state = publisher.inner.scripts.state();
+                let scripts = &publisher.inner.scripts;
+                let _gate = scripts.gates.lock(w.workspace_id.clone()).await;
+                let mut state = scripts.state();
+                if service_port.is_some()
+                    && let Some(plan) = state.plans.get_mut(&w.workspace_id)
+                {
+                    plan.release(&name);
+                }
                 let r = state
                     .workspaces
                     .get_mut(&w.workspace_id)
@@ -456,5 +518,16 @@ impl WorkspaceService {
             publisher.script_changed(&w).await;
         });
         Ok(script)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn service_host_selection() {
+        for listen in ["", "localhost:6767", "127.0.0.1:6767", "[::1]:6767"] {
+            assert_eq!(super::service_host(listen), "127.0.0.1");
+        }
+        assert_eq!(super::service_host("0.0.0.0:6767"), "0.0.0.0");
     }
 }

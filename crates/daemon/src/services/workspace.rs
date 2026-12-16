@@ -31,6 +31,8 @@ mod recovery;
 pub(crate) mod remote;
 mod runtime;
 mod scripts;
+mod service_port_allocator;
+mod service_port_registry;
 mod setup;
 pub(crate) mod worktree;
 
