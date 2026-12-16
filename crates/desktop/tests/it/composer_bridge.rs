@@ -598,7 +598,7 @@ async fn bridge_creates_an_agent_from_a_draft_with_its_controls_and_attachments(
         agent_id: new_request_id(),
         cwd: fixture.cwd(),
         model: None,
-        mode_id: Some("bypassPermissions".to_owned()),
+        mode_id: Some("invalidMode".to_owned()),
         thinking_option_id: None,
         system_prompt: None,
         options: BTreeMap::new(),
@@ -678,7 +678,7 @@ async fn bridge_changes_controls_and_sends_messages_with_attachments() {
     assert!(opus.thinking.iter().any(|choice| choice.id == "high"));
     assert!(catalog.modes.iter().any(|mode| mode.id == "auto"));
     assert!(
-        !catalog
+        catalog
             .modes
             .iter()
             .any(|mode| mode.id == "bypassPermissions")
@@ -763,7 +763,7 @@ async fn bridge_changes_controls_and_sends_messages_with_attachments() {
             .change(
                 &agent_id,
                 5,
-                ConfigChange::Mode("bypassPermissions".to_owned())
+                ConfigChange::Mode("invalidMode".to_owned())
             )
             .is_some()
     );
