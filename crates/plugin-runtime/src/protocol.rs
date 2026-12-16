@@ -68,6 +68,21 @@ pub enum PluginHostCommand {
         name: String,
         payload: Value,
     },
+    #[serde(rename = "agent.open")]
+    AgentOpen {
+        request_id: u64,
+        payload: Value,
+    },
+    #[serde(rename = "agent.tool.call")]
+    AgentToolCall {
+        request_id: u64,
+        payload: Value,
+    },
+    #[serde(rename = "agent.tool.detach")]
+    AgentToolDetach {
+        request_id: u64,
+        payload: Value,
+    },
     #[serde(rename = "worktree.create")]
     WorktreeCreate {
         request_id: u64,

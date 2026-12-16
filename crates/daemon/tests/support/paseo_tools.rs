@@ -8,9 +8,12 @@
 
 use crate::{
     fake_claude,
-    workspace_rpc::{Client, start},
+    workspace_rpc::{Client, offline},
 };
-use paseo_daemon::DaemonHandle;
+use paseo_daemon::{
+    DaemonHandle, DaemonIntegrations, DaemonLaunchOptions,
+    start_daemon_with_integrations_and_options,
+};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -19,13 +22,25 @@ use std::{
 };
 use tempfile::TempDir;
 
+type Customize = fn(&Path, &mut DaemonIntegrations, &mut DaemonLaunchOptions);
+
+async fn start(home: &Path, customize: Customize) -> DaemonHandle {
+    let (config, mut integrations) = offline(home);
+    let mut options = DaemonLaunchOptions::default();
+    customize(home, &mut integrations, &mut options);
+    start_daemon_with_integrations_and_options(config, options, integrations)
+        .await
+        .unwrap()
+}
+
 pub struct Fixture {
+    customize: Customize,
     pub id: String,
     pub client: Client,
     pub info: Value,
     pub home: TempDir,
     pub cwd: TempDir,
-    daemon: DaemonHandle,
+    pub daemon: DaemonHandle,
     records: HashMap<String, PathBuf>,
 }
 
@@ -44,13 +59,18 @@ pub fn recorded_tools(record: &Path) -> Option<Vec<Value>> {
 
 impl Fixture {
     pub async fn new(config: Option<Value>) -> Self {
+        Self::with_launch(config, |_, _, _| {}).await
+    }
+
+    pub async fn with_launch(config: Option<Value>, customize: Customize) -> Self {
         let home = tempfile::tempdir().unwrap();
         let mut config = config.unwrap_or_else(|| json!({}));
         config["agents"]["providers"]["claude"]["command"] = json!([fake_claude::find().unwrap()]);
         fs::write(home.path().join("config.json"), config.to_string()).unwrap();
-        let daemon = start(home.path()).await;
+        let daemon = start(home.path(), customize).await;
         let (client, info) = Client::connect_with_options(&daemon, None, false).await;
         let mut fixture = Self {
+            customize,
             id: String::new(),
             client,
             info,
@@ -81,14 +101,22 @@ impl Fixture {
     }
 
     pub fn initialize(&self) -> Value {
-        let input = fs::read_to_string(self.records[&self.id].join("stdin.jsonl")).unwrap();
+        let input = self.caller_stdin();
         let init: Value = serde_json::from_str(input.lines().next().unwrap()).unwrap();
         assert_eq!(init["request"]["subtype"], "initialize");
         init["request"].clone()
     }
 
+    pub fn caller_stdin(&self) -> String {
+        fs::read_to_string(self.records[&self.id].join("stdin.jsonl")).unwrap()
+    }
+
     pub fn tools_list(&self) -> Vec<Value> {
-        recorded_tools(&self.records[&self.id]).expect("tools/list response")
+        self.tools_list_for(&self.id)
+    }
+
+    pub fn tools_list_for(&self, id: &str) -> Vec<Value> {
+        recorded_tools(&self.records[id]).expect("tools/list response")
     }
 
     pub fn tools_list_names(&self) -> Vec<String> {
@@ -164,6 +192,14 @@ impl Fixture {
             )
             .await;
         assert!(updated["config"].is_object(), "{updated}");
+    }
+
+    pub async fn restart(mut self) -> Self {
+        drop(self.client);
+        self.daemon.shutdown().await.unwrap();
+        self.daemon = start(self.home.path(), self.customize).await;
+        (self.client, self.info) = Client::connect_with_options(&self.daemon, None, false).await;
+        self
     }
 
     pub async fn shutdown(self) {

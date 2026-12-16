@@ -1,0 +1,476 @@
+//! Stateless agent MCP over the daemon's shared HTTP/WebSocket listener.
+use super::{
+    DaemonServices,
+    paseo_tools::{
+        ToolCaller, ToolScope,
+        mcp::{HTTP_SERVER_INFO, MODERN_VERSION, VERSION_KEY, handle_mcp_message},
+    },
+};
+use futures_util::FutureExt;
+use serde_json::{Value, json};
+use std::{io, panic::AssertUnwindSafe, time::Duration};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio_tungstenite::tungstenite::http::StatusCode;
+
+const LIMIT: usize = 4 * 1024 * 1024;
+
+// Read the same normalized live view as get_daemon_config_request.
+async fn mcp_enabled(services: &DaemonServices) -> Option<bool> {
+    use crate::router::{OutboundFrame, SessionContext, outbound_channel};
+    use paseo_protocol::{SessionOutboundMessage, WSOutboundMessage, decode_ws_outbound};
+    let (_sender, signal) = tokio::sync::watch::channel(false);
+    let (outbound, mut frames) = outbound_channel(1, signal.clone());
+    let ctx = SessionContext::new(0, outbound, signal);
+    services.daemon_config.get(&ctx, "mcp".into()).await;
+    let OutboundFrame::Text(text) = frames.try_recv().ok()? else {
+        return None;
+    };
+    let WSOutboundMessage::Session {
+        message: SessionOutboundMessage::GetDaemonConfigResponse { payload },
+    } = decode_ws_outbound(&text).ok()?
+    else {
+        return None;
+    };
+    payload.config["mcp"]["enabled"].as_bool()
+}
+
+enum Framing {
+    Chunked,
+    Length(usize),
+}
+
+struct Request<'a> {
+    method: &'a str,
+    query: &'a str,
+    headers: &'a str,
+}
+
+impl<'a> Request<'a> {
+    fn parse(head: &'a [u8]) -> Option<Self> {
+        let (line, headers) = std::str::from_utf8(head).ok()?.split_once("\r\n")?;
+        let (method, rest) = line.split_once(' ')?;
+        let (path, _) = rest.split_once(' ')?;
+        let query = path.split_once('?').map_or("", |(_, q)| q);
+        Some(Self {
+            method,
+            query,
+            headers,
+        })
+    }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.split("\r\n").find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            (key.eq_ignore_ascii_case(name) && !value.contains(['\r', '\n'])).then(|| value.trim())
+        })
+    }
+
+    fn allows_origin(&self, services: &DaemonServices, origin: &str) -> bool {
+        services
+            .daemon_config
+            .policy
+            .borrow()
+            .allows_origin(origin, self.header("Host").unwrap_or_default())
+    }
+
+    fn cors(&self, services: &DaemonServices) -> String {
+        let Some(origin) = self.header("Origin") else {
+            return String::new();
+        };
+        if !self.allows_origin(services, origin) {
+            return String::new();
+        }
+        let mut headers = format!("Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\n");
+        if self.method == "OPTIONS" {
+            let allowed = self.header("Access-Control-Request-Headers").unwrap_or("Content-Type, Authorization, Accept, mcp-session-id, mcp-protocol-version, mcp-method, mcp-name");
+            headers.push_str(&format!("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: {allowed}\r\nAccess-Control-Expose-Headers: mcp-session-id\r\n"));
+        }
+        headers
+    }
+
+    async fn authorized(&self, password: &super::password::PasswordStore) -> bool {
+        let Some(hash) = password.hash() else {
+            return true;
+        };
+        let mut parts = self
+            .header("Authorization")
+            .unwrap_or_default()
+            .split_ascii_whitespace();
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some("Bearer"), Some(token), None) => {
+                crate::transport::verify(token.to_owned(), &hash).await
+                    && password.hash() == Some(hash)
+            }
+            _ => false,
+        }
+    }
+
+    fn framing(&self) -> io::Result<Framing> {
+        let mut length = None;
+        let mut chunked = false;
+        for line in self.headers.split("\r\n").filter(|line| !line.is_empty()) {
+            let (key, value) = line.split_once(':').ok_or(io::ErrorKind::InvalidData)?;
+            if key.trim() != key || value.contains(['\r', '\n']) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let value = value.trim_matches([' ', '\t']);
+            if key.eq_ignore_ascii_case("Content-Length") {
+                if chunked || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                let size = value.parse::<usize>().map_err(io::Error::other)?;
+                if length.replace(size).is_some_and(|old| old != size) {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+            } else if key.eq_ignore_ascii_case("Transfer-Encoding") {
+                if chunked || length.is_some() || !value.eq_ignore_ascii_case("chunked") {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                chunked = true;
+            }
+        }
+        Ok(if chunked {
+            Framing::Chunked
+        } else {
+            Framing::Length(length.unwrap_or_default())
+        })
+    }
+
+    async fn body(&self, mut reader: impl AsyncBufRead + Unpin) -> io::Result<Vec<u8>> {
+        let mut body = Vec::new();
+        match self.framing()? {
+            Framing::Chunked => loop {
+                let mut line = String::new();
+                let n = (&mut reader).take(1024).read_line(&mut line).await?;
+                if n == 0 || !line.ends_with("\r\n") {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                let size = usize::from_str_radix(line.split(';').next().unwrap().trim(), 16)
+                    .map_err(io::Error::other)?;
+                if size == 0 {
+                    read_trailers(&mut reader).await?;
+                    break;
+                }
+                append(&mut reader, &mut body, size).await?;
+                if reader.read_u16().await? != u16::from_be_bytes(*b"\r\n") {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+            },
+            Framing::Length(size) => append(&mut reader, &mut body, size).await?,
+        }
+        Ok(body)
+    }
+
+    fn validate_protocol(&self, message: &Value) -> Result<(), Response> {
+        let version = self.header("mcp-protocol-version");
+        let meta = &message["params"]["_meta"];
+        if message.as_array().is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item["params"]["_meta"].get(VERSION_KEY).is_some())
+        }) {
+            return Err(rpc_error(
+                StatusCode::BAD_REQUEST,
+                -32600,
+                "Modern MCP requests cannot be batched",
+            ));
+        }
+        if meta.get(VERSION_KEY).is_none() && version.is_none_or(|v| v < MODERN_VERSION) {
+            return Ok(());
+        }
+        let client = meta.get("io.modelcontextprotocol/clientInfo");
+        if !meta[VERSION_KEY].is_string()
+            || !meta["io.modelcontextprotocol/clientCapabilities"].is_object()
+            || client.is_some_and(|info| !info["name"].is_string() || !info["version"].is_string())
+        {
+            return Err(rpc_error(
+                StatusCode::BAD_REQUEST,
+                -32602,
+                "Invalid MCP request metadata",
+            ));
+        }
+        if version != meta[VERSION_KEY].as_str()
+            || self.header("mcp-method") != message["method"].as_str()
+            || (message["method"] == "tools/call"
+                && self.header("mcp-name") != message["params"]["name"].as_str())
+        {
+            return Err(rpc_error(
+                StatusCode::BAD_REQUEST,
+                -32020,
+                "MCP headers do not match request",
+            ));
+        }
+        if version != Some(MODERN_VERSION) {
+            return Err(json_response(
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "jsonrpc":"2.0","id":message["id"],"error":{"code":-32022,"message":"Unsupported protocol version",
+                    "data":{"supportedVersions":[MODERN_VERSION],"requestedVersion":version}}
+                }),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn respond(
+        &self,
+        reader: impl AsyncBufRead + Unpin,
+        services: &DaemonServices,
+        tcp: bool,
+    ) -> Response {
+        if tcp
+            && !self
+                .header("Host")
+                .is_some_and(|h| services.daemon_config.policy.borrow().allows_host(h))
+        {
+            return json_response(
+                StatusCode::FORBIDDEN,
+                json!({"error":"Invalid Host header"}),
+            );
+        }
+        if self.method == "OPTIONS" {
+            return empty(StatusCode::NO_CONTENT);
+        }
+        let Some(enabled) = mcp_enabled(services).await else {
+            return internal_error();
+        };
+        if !enabled {
+            return json_response(
+                StatusCode::NOT_FOUND,
+                json!({"error":"Agent MCP endpoint disabled"}),
+            );
+        }
+        if matches!(self.method, "POST" | "GET" | "DELETE")
+            && let Some(origin) = self.header("Origin")
+            && !self.allows_origin(services, origin)
+        {
+            return json_response(StatusCode::FORBIDDEN, json!({"error":"Origin not allowed"}));
+        }
+        if !self.authorized(&services.password).await {
+            return json_response(StatusCode::UNAUTHORIZED, json!({"error":"Unauthorized"}));
+        }
+        if self.method != "POST" {
+            return rpc_error(StatusCode::METHOD_NOT_ALLOWED, -32000, "Method not allowed");
+        }
+        if !self.header("Content-Type").is_some_and(|value| {
+            let media_type = value
+                .split_once(';')
+                .map_or(value, |(media_type, _)| media_type);
+            media_type.trim().eq_ignore_ascii_case("application/json")
+        }) {
+            return rpc_error(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                -32000,
+                "Unsupported Media Type: Content-Type must be application/json",
+            );
+        }
+        let body = match tokio::time::timeout(Duration::from_secs(10), self.body(reader)).await {
+            Ok(Ok(body)) => body,
+            Ok(Err(e)) if e.kind() == io::ErrorKind::FileTooLarge => {
+                return json_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    json!({"error":"Payload too large"}),
+                );
+            }
+            Err(_) => return empty(StatusCode::REQUEST_TIMEOUT),
+            _ => return parse_error(),
+        };
+        let Ok(message) = serde_json::from_slice::<Value>(&body) else {
+            return parse_error();
+        };
+        if let Err(response) = self.validate_protocol(&message) {
+            return response;
+        }
+        let Ok(scope) = scope(services, self.query).await else {
+            return internal_error();
+        };
+        if message.as_array().is_some_and(Vec::is_empty) {
+            return rpc_error(StatusCode::OK, -32600, "Invalid Request");
+        }
+        let batch = message.is_array();
+        let messages = match message {
+            Value::Array(items) => items,
+            single => vec![single],
+        };
+        let mut replies = Vec::new();
+        for message in messages {
+            if let Some(reply) =
+                handle_mcp_message(&services.tool_context, &scope, &HTTP_SERVER_INFO, message).await
+            {
+                replies.push(reply);
+            }
+        }
+        if replies.is_empty() {
+            return empty(StatusCode::ACCEPTED);
+        }
+        let accept = self.header("Accept").unwrap_or("*/*").to_ascii_lowercase();
+        if accept.contains("text/event-stream")
+            && !accept.contains("application/json")
+            && !accept.contains("*/*")
+        {
+            let events = replies
+                .iter()
+                .map(|reply| format!("event: message\ndata: {reply}\n\n"))
+                .collect();
+            return (StatusCode::OK, "text/event-stream", events);
+        }
+        json_response(
+            StatusCode::OK,
+            if batch {
+                Value::Array(replies)
+            } else {
+                replies.pop().unwrap()
+            },
+        )
+    }
+}
+
+async fn read_trailers(reader: &mut (impl AsyncBufRead + Unpin)) -> io::Result<()> {
+    let mut trailers = reader.take(16 * 1024);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        trailers.read_until(b'\n', &mut line).await?;
+        if !line.ends_with(b"\r\n") {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if line == b"\r\n" {
+            return Ok(());
+        }
+    }
+}
+
+async fn append(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    body: &mut Vec<u8>,
+    size: usize,
+) -> io::Result<()> {
+    let offset = body.len();
+    if size > LIMIT - offset {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    body.resize(offset + size, 0);
+    reader.read_exact(&mut body[offset..]).await?;
+    Ok(())
+}
+
+fn decode(raw: &str) -> String {
+    let mut bytes = raw.bytes();
+    let mut decoded = Vec::new();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let mut pair = bytes.clone();
+            if let Some(high) = pair.next().and_then(|c| (c as char).to_digit(16))
+                && let Some(low) = pair.next().and_then(|c| (c as char).to_digit(16))
+            {
+                decoded.push((high * 16 + low) as u8);
+                bytes = pair;
+                continue;
+            }
+        }
+        decoded.push(if byte == b'+' { b' ' } else { byte });
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+async fn scope(services: &DaemonServices, query: &str) -> Result<ToolScope, String> {
+    let id = query.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        (decode(key) == "callerAgentId").then(|| decode(value))
+    });
+    let Some(id) = id.filter(|s| !s.is_empty()) else {
+        return Ok(ToolScope::TopLevel);
+    };
+    let Some(record) = services
+        .agent
+        .tool_records()
+        .await?
+        .into_iter()
+        .find(|r| r.id == id)
+    else {
+        return Ok(ToolScope::UnknownAgent(id));
+    };
+    Ok(ToolScope::Agent(ToolCaller {
+        agent_id: record.id,
+        cwd: record.cwd,
+        workspace_id: record.workspace_id,
+        provider_id: "claude",
+    }))
+}
+
+type Response = (StatusCode, &'static str, String);
+fn empty(status: StatusCode) -> Response {
+    (status, "", String::new())
+}
+fn json_response(status: StatusCode, value: Value) -> Response {
+    (status, "application/json", value.to_string())
+}
+fn rpc_error(status: StatusCode, code: i32, message: &str) -> Response {
+    json_response(
+        status,
+        json!({"jsonrpc":"2.0","error":{"code":code,"message":message},"id":null}),
+    )
+}
+fn parse_error() -> Response {
+    rpc_error(StatusCode::BAD_REQUEST, -32700, "Parse error")
+}
+fn internal_error() -> Response {
+    rpc_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        -32603,
+        "Internal MCP server error",
+    )
+}
+
+pub(super) async fn serve(
+    reader: impl AsyncBufRead + Unpin,
+    mut writer: impl AsyncWrite + Unpin,
+    services: &DaemonServices,
+    tcp: bool,
+    head: &[u8],
+) -> io::Result<()> {
+    let Some(request) = Request::parse(head) else {
+        return Ok(());
+    };
+    let (status, mime, body) = AssertUnwindSafe(request.respond(reader, services, tcp))
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|_| internal_error());
+    let mut headers = format!(
+        "HTTP/1.1 {status}\r\nConnection: close\r\n{}",
+        request.cors(services)
+    );
+    if !mime.is_empty() {
+        headers.push_str(&format!("Content-Type: {mime}\r\n"));
+    }
+    if status != StatusCode::NO_CONTENT {
+        headers.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    headers.push_str("\r\n");
+    writer.write_all(headers.as_bytes()).await?;
+    writer.write_all(body.as_bytes()).await?;
+    writer.shutdown().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rejects_password_rotated_during_verification() {
+        let home = tempfile::tempdir().unwrap();
+        let password = super::super::password::PasswordStore::load(home.path(), None).unwrap();
+        let hash = |value| Some(paseo_core::auth::bcrypt_hash(value, 4).unwrap());
+        password.install(hash("old"), None);
+        let request = Request {
+            method: "POST",
+            query: "",
+            headers: "Authorization: Bearer old\r\n",
+        };
+        assert!(request.authorized(&password).await);
+        let mut pending = std::pin::pin!(request.authorized(&password));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        password.install(hash("new"), None);
+        assert!(!pending.await);
+    }
+}

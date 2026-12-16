@@ -380,6 +380,7 @@ impl WorkspaceUpdatePublisher {
         agents: AgentService,
         request: AgentCreateRequest,
         progress: Option<OutboundSender>,
+        runtime_cwd: Option<String>,
     ) -> AgentOutcome {
         let key = request
             .idempotency_key
@@ -449,7 +450,7 @@ impl WorkspaceUpdatePublisher {
                 .insert(identity.clone(), receiver);
             drop(admission);
             let result = agents
-                .launch_standalone_agent(request, receipt.clone())
+                .launch_standalone_agent(request, receipt.clone(), runtime_cwd)
                 .await;
             let outcome = receipt.finish(result).await;
             store

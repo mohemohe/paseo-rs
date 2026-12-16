@@ -809,7 +809,7 @@ pub(super) async fn relaunch(
     } else {
         (spec, settings)
     };
-    let mut relaunched = super::paseo_mcp::start_for_record(&inner, spec, &record)
+    let mut relaunched = super::paseo_mcp::start(&inner, spec, &record, "refresh")
         .await
         .map_err(|error| format!("Failed to restart Claude session: {error}"))?;
     apply_post_launch_settings(&inner.paseo_home, &mut relaunched, &settings).await?;

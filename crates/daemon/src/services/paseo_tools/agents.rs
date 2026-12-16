@@ -1,5 +1,5 @@
 use super::{
-    ToolCaller, ToolContext, ToolDefinition, ToolGroup, ToolOutput, ToolResult, parse_args,
+    ToolContext, ToolDefinition, ToolGroup, ToolOutput, ToolResult, ToolScope, parse_args,
 };
 use paseo_core::agent_storage::StoredAgentRecord;
 use paseo_protocol::{AgentConfigApply, AgentSnapshot, OptionalNullable, ProviderOptions};
@@ -18,6 +18,7 @@ pub(super) fn tool(
         name,
         title: Some(title),
         description,
+        agent_only: false,
         group: ToolGroup::Orchestration,
         input_schema: json!({"type":"object","properties":properties,"required":required,"additionalProperties":name == "create_agent"}),
     }
@@ -277,7 +278,7 @@ struct Update {
 
 pub(super) async fn call(
     ctx: &ToolContext,
-    caller: &ToolCaller,
+    scope: &ToolScope,
     name: &str,
     args: Value,
 ) -> Option<ToolResult> {
@@ -291,12 +292,12 @@ pub(super) async fn call(
         | "get_agent_activity"
         | "set_agent_mode"
         | "list_pending_permissions"
-        | "respond_to_permission" => Some(run(ctx, caller, name, args).await),
+        | "respond_to_permission" => Some(run(ctx, scope, name, args).await),
         _ => None,
     }
 }
 
-async fn run(ctx: &ToolContext, caller: &ToolCaller, name: &str, args: Value) -> ToolResult {
+async fn run(ctx: &ToolContext, scope: &ToolScope, name: &str, args: Value) -> ToolResult {
     let service = ctx.agent()?;
     let output = ToolOutput::structured;
     if let Some(server) = args.get("serverId") {
@@ -337,12 +338,16 @@ async fn run(ctx: &ToolContext, caller: &ToolCaller, name: &str, args: Value) ->
         ));
     }
     let records = service.tool_records().await?;
-    let is_child = |target: &StoredAgentRecord| {
-        descendant(&records, target, &caller.agent_id, ctx.server_id())
+    let is_child = |target: &StoredAgentRecord, caller: &str| {
+        descendant(&records, target, caller, ctx.server_id())
     };
     if name == "list_pending_permissions" {
+        let caller = scope.resolved_caller()?;
         let mut permissions = Vec::new();
-        for record in records.iter().filter(|r| is_child(r)) {
+        for record in records
+            .iter()
+            .filter(|r| caller.is_none_or(|c| is_child(r, &c.agent_id)))
+        {
             let a = service.tool_snapshot(record).await;
             for request in a.pending_permissions {
                 permissions.push(json!({"agentId":a.id,"status":a.status,"request":request}));
@@ -352,7 +357,6 @@ async fn run(ctx: &ToolContext, caller: &ToolCaller, name: &str, args: Value) ->
     }
     let record = resolve(&records, &parse_args::<String>(args["agentId"].clone())?)?;
     let id = &record.id;
-    let own = id == &caller.agent_id;
     match name {
         "get_agent_status" => {
             let snapshot = service.tool_snapshot(record).await;
@@ -372,7 +376,9 @@ async fn run(ctx: &ToolContext, caller: &ToolCaller, name: &str, args: Value) ->
                 json!({"agentId":id,"updateCount":count,"currentModeId":mode,"content":content}),
             ));
         }
-        "archive_agent" | "kill_agent" if own => {
+        "archive_agent" | "kill_agent"
+            if scope.resolved_caller()?.is_some_and(|c| id == &c.agent_id) =>
+        {
             return Err(format!("Agent {id} cannot call {name} on itself"));
         }
         "cancel_agent" => {
@@ -389,9 +395,14 @@ async fn run(ctx: &ToolContext, caller: &ToolCaller, name: &str, args: Value) ->
             } else {
                 parse_args(args)?
             };
-            check_labels(&update.labels)?;
+            let caller = scope.resolved_caller()?;
+            if caller.is_some() {
+                check_labels(&update.labels)?;
+            }
             if let Some(settings) = update.settings {
-                if own && let Some(mode) = &settings.mode_id {
+                if caller.is_some_and(|c| id == &c.agent_id)
+                    && let Some(mode) = &settings.mode_id
+                {
                     check_mode(&service.tool_snapshot(record).await, mode)?;
                 }
                 let config = AgentConfigApply {
@@ -411,7 +422,9 @@ async fn run(ctx: &ToolContext, caller: &ToolCaller, name: &str, args: Value) ->
                 .await?;
         }
         "respond_to_permission" => {
-            if !is_child(record) {
+            if let Some(caller) = scope.resolved_caller()?
+                && !is_child(record, &caller.agent_id)
+            {
                 return Err(format!(
                     "Agent {} is not allowed to respond to permissions for agent {id}: target must be a descendant agent",
                     caller.agent_id

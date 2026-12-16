@@ -22,6 +22,7 @@ pub(super) struct AgentPrompt {
     pub(super) text: String,
     queue_id: Option<String>,
     notification: Option<AgentMessageEvent>,
+    change_request_url: Option<String>,
     bundled: bool,
     sender: Option<AgentMessageSender>,
     pub(super) images: Vec<ImageAttachment>,
@@ -35,7 +36,7 @@ pub(super) struct AgentPrompt {
 
 impl AgentPrompt {
     pub(super) fn is_from_user(&self) -> bool {
-        self.sender.is_none()
+        self.sender.is_none() && self.change_request_url.is_none()
     }
 
     pub(super) fn set_caller(&mut self, id: NonEmptyString) {
@@ -59,10 +60,11 @@ impl AgentPrompt {
             .or_else(|| self.client_message_id.clone())
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let marked = envelope(
-            &Self::body(&input),
+            &self.body(&input),
             &id,
             self.sender.as_ref(),
             self.notification,
+            self.change_request_url.as_deref(),
         );
         match input {
             ClaudePromptInput::Text(_) => ClaudePromptInput::Text(marked),
@@ -75,13 +77,13 @@ impl AgentPrompt {
     }
 
     fn marked(&self) -> bool {
-        self.bundled || self.sender.is_some() || reserved(&self.text)
+        self.bundled || !self.is_from_user() || reserved(&self.text)
     }
 
     pub(super) fn comparison_text(&self) -> String {
         let input = build_claude_prompt(&self.text, &[], &self.attachments);
         if self.marked() {
-            return Self::body(&input);
+            return self.body(&input);
         }
         // Unmarked blocks follow wire order (slash commands last) and replay trimming.
         input
@@ -95,7 +97,14 @@ impl AgentPrompt {
             .join("\n\n")
     }
 
-    fn body(input: &ClaudePromptInput) -> String {
+    fn body(&self, input: &ClaudePromptInput) -> String {
+        // Digests are already rendered, and trimStart preserves trailing whitespace.
+        if self.change_request_url.is_some() {
+            return self
+                .text
+                .trim_start_matches(is_javascript_whitespace)
+                .to_owned();
+        }
         let text = match input {
             ClaudePromptInput::Text(text) => text.clone(),
             ClaudePromptInput::Blocks(blocks) => blocks
@@ -271,7 +280,16 @@ pub(super) async fn queued_prompt(
         .is_some()
         .then(|| item.id.lossy().to_owned());
     prompt.queue_id = Some(item.id.lossy().to_owned());
-    if let Some(source) = item.source.as_ref().map(LosslessJson::lossy_value)
+    let source = item.source.as_ref().map(LosslessJson::lossy_value);
+    if let Some(source) = source
+        && source["kind"] == "change-request-update"
+    {
+        let url = source["url"]
+            .as_str()
+            .filter(|url| paseo_core::http_url::parse_http_url(url).is_ok())
+            .ok_or("Invalid change request URL")?;
+        prompt.change_request_url = Some(url.to_owned());
+    } else if let Some(source) = source
         && matches!(
             source["kind"].as_str(),
             Some("agent-message" | "agent-notification")
@@ -316,7 +334,13 @@ pub(super) async fn record_submitted_prompt(
     let event = AgentStreamEvent::Timeline {
         provider: "claude".to_owned(),
         item: Box::new(
-            if let (Some(sender), Some(id)) = (&prompt.sender, &prompt.queue_id) {
+            if let (Some(url), Some(id)) = (&prompt.change_request_url, &prompt.queue_id) {
+                paseo_agent::envelope::change_request_delivery(
+                    id,
+                    url.clone(),
+                    prompt.comparison_text(),
+                )
+            } else if let (Some(sender), Some(id)) = (&prompt.sender, &prompt.queue_id) {
                 paseo_agent::envelope::agent_delivery(
                     id,
                     sender.clone(),
@@ -421,6 +445,7 @@ fn envelope(
     id: &str,
     sender: Option<&AgentMessageSender>,
     notification: Option<AgentMessageEvent>,
+    change_request_url: Option<&str>,
 ) -> String {
     let mut result = format!("{body}\n\n<paseo-message");
     let mut attr = |name: &str, value: &str| {
@@ -434,7 +459,9 @@ fn envelope(
     };
     attr(
         "kind",
-        if notification.is_some() {
+        if change_request_url.is_some() {
+            "change-request-update"
+        } else if notification.is_some() {
             "agent-notification"
         } else if sender.is_some() {
             "agent-message"
@@ -458,6 +485,9 @@ fn envelope(
             serde_json::to_value(event).unwrap().as_str().unwrap(),
         );
     }
+    if let Some(url) = change_request_url {
+        attr("source-url", url);
+    }
     attr("length", &body.encode_utf16().count().to_string());
     result.push_str("/>");
     result
@@ -470,6 +500,29 @@ pub(super) fn is_marked_echo(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn change_request_update_marks_body_and_suppresses_bundled_echo() {
+        let prompt = AgentPrompt {
+            text: "  🌏! ".into(),
+            queue_id: Some("a&b".into()),
+            change_request_url: Some("https://example.org/pull/1?a&b".into()),
+            ..Default::default()
+        };
+        let ClaudePromptInput::Text(text) = prompt.to_claude() else {
+            panic!()
+        };
+        assert_eq!(
+            text,
+            concat!(
+                "🌏! \n\n",
+                r#"<paseo-message kind="change-request-update" message-id="a&amp;b" source-url="https://example.org/pull/1?a&amp;b" length="4"/>"#
+            )
+        );
+        assert!(is_marked_echo(&text));
+        assert!(is_marked_echo(&format!("{text}\n\n{text}")));
+        assert!(!is_marked_echo(&format!("extra{text}")));
+    }
 
     #[test]
     fn bundled_notification_and_human_share_echo_decoder() {
@@ -607,7 +660,7 @@ ask
         assert!(!is_marked_echo(&format!("extra{text}")));
         let sender = serde_json::from_value(json!({"id":"bot"})).unwrap();
         assert_eq!(
-            envelope("x", "id", Some(&sender), None),
+            envelope("x", "id", Some(&sender), None, None),
             "x\n\n<paseo-message kind=\"agent-message\" message-id=\"id\" source-agent-id=\"bot\" length=\"1\"/>"
         );
     }

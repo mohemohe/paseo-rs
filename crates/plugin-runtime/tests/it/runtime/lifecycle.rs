@@ -99,7 +99,7 @@ fn lifecycle_errors() {
             .contains("timed out")
     );
     let unsupported = PluginRuntime::start_bundle(manual_bundle(
-        r#"export default server => { server.addHook("agent.open.before", () => {}); return () => {}; }"#,
+        r#"export default server => { server.addHook("agent.create.before", () => {}); return () => {}; }"#,
     )).unwrap_err();
     assert!(
         unsupported

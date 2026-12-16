@@ -33,7 +33,7 @@ pub(super) fn upgrade_credentials(
     )
 }
 
-pub(super) async fn verify(candidate: String, hash: &str) -> bool {
+pub(crate) async fn verify(candidate: String, hash: &str) -> bool {
     let hash = hash.to_owned();
     tokio::task::spawn_blocking(move || paseo_core::auth::bcrypt_verify(&candidate, &hash))
         .await

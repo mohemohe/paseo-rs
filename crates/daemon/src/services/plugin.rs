@@ -36,6 +36,12 @@ use super::events::EventSources;
 use crate::router::{SessionContext, iso8601_utc_from_unix_ms};
 use paseo_protocol::{OtherStatusPayload, SessionEventSubscription};
 
+#[allow(dead_code)]
+mod agent_tools;
+#[allow(unused_imports)]
+pub(crate) use agent_tools::{
+    AgentOpenRequest, AgentToolDescriptor, AgentToolResult, PluginAgentTools, PluginHookAgent,
+};
 mod notifications;
 mod runtime_controller;
 mod subscriptions;

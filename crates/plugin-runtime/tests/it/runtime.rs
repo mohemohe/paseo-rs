@@ -20,7 +20,7 @@ fn fixture_dir() -> std::path::PathBuf {
     test_paths::manifest_dir().join("../../tests/fixtures/upstream/plugin-examples/local-plugin")
 }
 
-fn compile_source(source: &str) -> paseo_plugin_compiler::CompiledPlugin {
+pub(super) fn compile_source(source: &str) -> paseo_plugin_compiler::CompiledPlugin {
     let directory = tempfile::tempdir().expect("create temporary plugin directory");
     fs::write(
         directory.path().join("paseo-plugin.json"),
@@ -43,7 +43,7 @@ fn nested_json(depth: usize) -> Value {
     value
 }
 
-fn write_host_command(writer: &mut impl Write, command: &PluginHostCommand) {
+pub(super) fn write_host_command(writer: &mut impl Write, command: &PluginHostCommand) {
     let line = serde_json::to_string(command).expect("serialize host command");
     writer
         .write_all(line.as_bytes())
@@ -52,7 +52,7 @@ fn write_host_command(writer: &mut impl Write, command: &PluginHostCommand) {
     writer.flush().expect("flush host command");
 }
 
-fn read_host_event(reader: &mut impl BufRead) -> PluginHostEvent {
+pub(super) fn read_host_event(reader: &mut impl BufRead) -> PluginHostEvent {
     let mut line = String::new();
     let bytes = reader.read_line(&mut line).expect("read host event");
     assert!(bytes > 0, "plugin host closed stdout unexpectedly");
@@ -611,7 +611,7 @@ fn evaluation_exception_and_unsupported_module_are_contained() {
         RuntimeModuleSpecifier::Host("@getpaseo/plugin/server".to_owned()),
     );
     let unsupported_export = PluginRuntime::start_bundle(manual_bundle_with_imports(
-        "import { defineAgentTool } from '@getpaseo/plugin/server'; export default function contribute(server) { defineAgentTool({}); return () => {}; }",
+        "import { spawnProcess } from '@getpaseo/plugin/server'; export default function contribute(server) { spawnProcess({}); return () => {}; }",
         imports,
     ))
     .expect_err("unsupported SDK export fails initialization explicitly");
@@ -2751,7 +2751,7 @@ fn media_intervals_run_while_idle_and_stop_on_release() {
     assert!(rx.try_recv().is_err());
 }
 
-fn plugin_host() -> std::path::PathBuf {
+pub(super) fn plugin_host() -> std::path::PathBuf {
     std::env::var_os("CARGO_BIN_EXE_paseo-plugin-host")
         .expect("CARGO_BIN_EXE_paseo-plugin-host is missing. Run this test through Cargo")
         .into()

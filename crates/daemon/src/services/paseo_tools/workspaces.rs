@@ -1,5 +1,5 @@
 use super::{
-    ToolCaller, ToolContext, ToolDefinition, ToolGroup, ToolOutput, ToolResult, parse_args,
+    ToolContext, ToolDefinition, ToolGroup, ToolOutput, ToolResult, ToolScope, parse_args,
 };
 use serde_json::{Value, json};
 
@@ -23,6 +23,7 @@ fn tool(
         name,
         title: Some(title),
         description,
+        agent_only: false,
         group: ToolGroup::Orchestration,
         input_schema,
     }
@@ -224,12 +225,10 @@ fn nonempty<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
 }
 
 fn create_request(
-    caller: &ToolCaller,
+    scope: &ToolScope,
     args: &Value,
 ) -> Result<WorkspaceCreateRequestPayload, String> {
-    let path = optional::<String>(args, "path")?
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| caller.resolve_path(&s));
+    let path = optional::<String>(args, "path")?.filter(|s| !s.trim().is_empty());
     let project_id = optional::<String>(args, "projectId")?;
     let reject = |keys: &[&str], mode: &str| {
         if let Some(key) = keys.iter().find(|key| args.get(**key).is_some()) {
@@ -252,7 +251,7 @@ fn create_request(
                 "local isolation",
             )?;
             WorkspaceCreateSource::Directory {
-                path: path.unwrap_or_else(|| caller.cwd.clone()),
+                path: scope.resolve_cwd(path.as_deref())?,
                 project_id,
             }
         }
@@ -295,7 +294,11 @@ fn create_request(
                     mode => return Err(format!("Unknown worktree mode: {mode}")),
                 };
             WorkspaceCreateSource::Worktree {
-                cwd: path.or_else(|| project_id.is_none().then(|| caller.cwd.clone())),
+                cwd: if path.is_some() || project_id.is_none() {
+                    Some(scope.resolve_cwd(path.as_deref())?)
+                } else {
+                    None
+                },
                 project_id,
                 action: Some(action),
                 ref_name: reference.map(|s| parse_args(json!(s))).transpose()?,
@@ -312,7 +315,9 @@ fn create_request(
     };
     Ok(WorkspaceCreateRequestPayload {
         request_id: uuid::Uuid::new_v4().to_string(),
-        caller_agent_id: Some(caller.agent_id.clone()),
+        caller_agent_id: scope
+            .resolved_caller()?
+            .map(|caller| caller.agent_id.clone()),
         title: nonempty(args, "title")?.map(str::to_owned),
         metadata: optional(args, "metadata")?,
         background: optional(args, "background")?,
@@ -328,7 +333,7 @@ fn create_request(
 
 pub(super) async fn call(
     ctx: &ToolContext,
-    caller: &ToolCaller,
+    scope: &ToolScope,
     name: &str,
     args: Value,
 ) -> Option<ToolResult> {
@@ -343,7 +348,7 @@ pub(super) async fn call(
         | "list_workspace_scripts"
         | "start_workspace_script"
         | "stop_workspace_script" => Some(
-            execute(ctx, caller, name, args)
+            execute(ctx, scope, name, args)
                 .await
                 .map(ToolOutput::structured),
         ),
@@ -353,7 +358,7 @@ pub(super) async fn call(
 
 async fn execute(
     ctx: &ToolContext,
-    caller: &ToolCaller,
+    scope: &ToolScope,
     name: &str,
     args: Value,
 ) -> Result<Value, String> {
@@ -371,7 +376,7 @@ async fn execute(
     if name == "create_workspace" {
         let row = service
             .update_publisher()
-            .create_schedule_workspace(create_request(caller, &args)?)
+            .create_schedule_workspace(create_request(scope, &args)?)
             .await?;
         return Ok(summary(&row));
     }
@@ -395,9 +400,11 @@ async fn execute(
     }
     let id = nonempty(&args, "workspaceId")?;
     let id = match name {
-        "inspect_workspace" | "rename_workspace" | "update_workspace" => {
-            id.or(caller.workspace_id.as_deref())
-        }
+        "inspect_workspace" | "rename_workspace" | "update_workspace" if id.is_none() => scope
+            .resolved_caller()?
+            .ok_or("workspaceId is required outside an agent-scoped session")?
+            .workspace_id
+            .as_deref(),
         _ => id,
     }
     .ok_or("workspaceId is required")?;
@@ -448,5 +455,36 @@ async fn execute(
             )
         }
         _ => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn top_level_workspace_requires_a_path_or_worktree_project() {
+        let scope = ToolScope::TopLevel;
+        assert_eq!(scope.resolve_cwd(None).unwrap_err(), "cwd is required");
+        assert_eq!(scope.resolve_cwd(Some(" ./repo ")).unwrap(), "./repo");
+        let request = create_request(
+            &scope,
+            &json!({"isolation": "worktree", "projectId": "project"}),
+        )
+        .unwrap();
+        assert!(request.caller_agent_id.is_none());
+        assert!(matches!(
+            request.source,
+            WorkspaceCreateSource::Worktree { cwd: None, .. }
+        ));
+    }
+
+    #[test]
+    fn unknown_caller_cannot_supply_a_scoped_cwd() {
+        let scope = ToolScope::UnknownAgent("missing".into());
+        assert_eq!(
+            scope.resolve_cwd(Some("./repo")).unwrap_err(),
+            "Parent agent missing not found"
+        );
     }
 }

@@ -15,6 +15,7 @@
 
 mod auto_archive;
 mod branch;
+pub(crate) mod change_request;
 // Used by the forthcoming worktree creation integration.
 #[allow(dead_code)]
 pub(crate) mod checkout_target;

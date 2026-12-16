@@ -1,5 +1,5 @@
 use super::{
-    ToolCaller, ToolContext, ToolDefinition, ToolGroup, ToolOutput, ToolResult, parse_args,
+    ToolContext, ToolDefinition, ToolGroup, ToolOutput, ToolResult, ToolScope, parse_args,
 };
 
 use paseo_protocol::{ProviderDraftConfig, ProviderOptions, ProviderSnapshotEntry, ProviderStatus};
@@ -21,6 +21,7 @@ fn tool(
         name,
         title: Some(title),
         description,
+        agent_only: false,
         group: ToolGroup::Orchestration,
         input_schema,
     }
@@ -112,7 +113,7 @@ struct Settings {
     features: Option<ProviderOptions>,
 }
 
-async fn inspect(ctx: &ToolContext, caller: &ToolCaller, args: Inspect) -> Result<Value, String> {
+async fn inspect(ctx: &ToolContext, scope: &ToolScope, args: Inspect) -> Result<Value, String> {
     let (provider, inline) = match args.provider.trim().split_once('/') {
         Some((id, model)) if !model.trim().is_empty() => (id.trim(), Some(model.trim().to_owned())),
         Some(_) => {
@@ -124,11 +125,7 @@ async fn inspect(ctx: &ToolContext, caller: &ToolCaller, args: Inspect) -> Resul
     };
     let draft = ProviderDraftConfig {
         provider: provider.to_owned(),
-        cwd: args
-            .cwd
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| caller.resolve_path(&s))
-            .unwrap_or_else(|| caller.cwd.clone()),
+        cwd: scope.resolve_cwd(args.cwd.as_deref())?,
         model: args.settings.model.or(inline),
         mode_id: args.settings.mode_id,
         thinking_option_id: args.settings.thinking_option_id,
@@ -145,13 +142,13 @@ async fn inspect(ctx: &ToolContext, caller: &ToolCaller, args: Inspect) -> Resul
 
 pub(super) async fn call(
     ctx: &ToolContext,
-    caller: &ToolCaller,
+    scope: &ToolScope,
     name: &str,
     args: Value,
 ) -> Option<ToolResult> {
     match name {
         "list_providers" | "list_profiles" | "list_models" | "inspect_provider" => Some(
-            execute(ctx, caller, name, args)
+            execute(ctx, scope, name, args)
                 .await
                 .map(ToolOutput::structured),
         ),
@@ -161,7 +158,7 @@ pub(super) async fn call(
 
 async fn execute(
     ctx: &ToolContext,
-    caller: &ToolCaller,
+    scope: &ToolScope,
     name: &str,
     args: Value,
 ) -> Result<Value, String> {
@@ -196,7 +193,7 @@ async fn execute(
             models.retain(|model| model.is_selectable != Some(false));
             Ok(json!({"provider":provider,"models":models}))
         }
-        "inspect_provider" => inspect(ctx, caller, parse_args(args)?).await,
+        "inspect_provider" => inspect(ctx, scope, parse_args(args)?).await,
         _ => unreachable!(),
     }
 }

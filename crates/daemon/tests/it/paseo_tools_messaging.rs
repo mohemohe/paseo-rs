@@ -1,4 +1,10 @@
 use crate::paseo_tools::Fixture;
+use paseo_core::Utf16Text;
+use paseo_core::agent_message_queue::{
+    AGENT_MESSAGE_QUEUE_SCHEMA, EnqueueStoreInput, EnqueueStoreResult,
+    SqliteAgentMessageQueueStore, create_sqlite_agent_message_queue_store,
+};
+use paseo_core::database::open_paseo_database;
 use serde_json::{Value, json};
 use tokio::time::{Duration, sleep, timeout};
 
@@ -70,6 +76,279 @@ async fn scripted_target(f: &mut Fixture, script: &str) -> String {
     }), "agent.create.response").await;
     assert!(result["error"].is_null(), "{result}");
     result["agent"]["id"].as_str().unwrap().to_owned()
+}
+
+fn subscriptions(f: &Fixture) -> Vec<Value> {
+    let data = std::fs::read(f.home.path().join("finish-subscriptions.json")).unwrap();
+    serde_json::from_slice(&data).unwrap()
+}
+
+async fn wait_turn_completed(f: &mut Fixture, id: &str) {
+    loop {
+        let stream = f.client.event("agent_stream").await;
+        if stream["agentId"] == id && stream["event"]["type"] == "turn_completed" {
+            return;
+        }
+    }
+}
+
+async fn allow_permission(f: &mut Fixture, id: &str) {
+    let pending = fetch(f, id).await;
+    let request = &pending["pendingPermissions"][0]["id"];
+    assert!(request.is_string(), "{pending}");
+    f.client
+        .send_session(json!({
+            "type":"agent_permission_response","agentId":id,
+            "requestId":request,"response":{"behavior":"allow"}
+        }))
+        .await;
+    // A wait_for_finish sent before the resolution can still see "permission".
+    wait_turn_completed(f, id).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn explicit_report_suppresses_finish_until_more_tool_work() {
+    // The MCP fake parses a single bare JSON argument. Strip the delivery envelope
+    // on its stdin and optionally add a Read to its post-call assistant message.
+    const ADAPTER: &str = r#"
+while IFS= read -r line; do
+    case "$line" in
+        *'<paseo-message '*) printf '%s\n' "$line" | sed 's|<paseo-message .*/>||' ;;
+        *) printf '%s\n' "$line" ;;
+    esac
+done | "$0" "$@" | while IFS= read -r line; do
+    case "$MORE_WORK:$line" in
+        true:*msg-after-toolu_mcp_*) printf '%s\n' "$line" | sed 's|"content":\[|"content":[{"type":"tool_use","id":"after_report","name":"Read","input":{"file_path":"example"}},|' ;;
+        *) printf '%s\n' "$line" ;;
+    esac
+done
+"#;
+    for more_work in [false, true] {
+        let mut f = Fixture::new(None).await;
+        let caller = f.id.clone();
+        f.set_config(json!({"providers":{"claude":{
+            "command":["/bin/sh","-c",ADAPTER,crate::fake_claude::find().unwrap()],
+            "env":{"MORE_WORK":more_work.to_string(),"CLAUDE_CONFIG_DIR":f.home.path()}
+        }}}))
+        .await;
+        let id = scripted_target(&mut f, "mcp").await;
+        let report = json!({"agentId":caller,"prompt":"my report","notifyOnFinish":false});
+        call(
+            &mut f,
+            "send_agent_prompt",
+            json!({"agentId":id,"prompt":format!("mcp:paseo:send_agent_prompt {report}")}),
+        )
+        .await;
+        let messages = reports(&mut f, "agent_message", 1).await;
+        assert_eq!(messages[0]["agentMessage"]["sender"]["id"], id);
+        assert_eq!(messages[0]["agentMessage"]["text"], "my report");
+        wait_idle(&mut f, &id).await;
+        assert_eq!(
+            timeline(&mut f, &id)
+                .await
+                .iter()
+                .any(|item| item["callId"] == "after_report"),
+            more_work
+        );
+        wait_idle(&mut f, &caller).await;
+        reports(&mut f, "agent_finished", usize::from(more_work)).await;
+        assert!(subscriptions(&f).is_empty());
+        f.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn detach_ends_creation_watch_but_allows_prompt_watch() {
+    let mut f = Fixture::new(Some(json!({"agents":{"providers":{"claude":{
+        "env":{"PASEO_FAKE_CLAUDE_SCRIPT":"permission-allow"}
+    }}}})))
+    .await;
+    let caller = f.id.clone();
+    let child = call(
+        &mut f,
+        "create_agent",
+        json!({"title":"Worker","provider":"claude/sonnet","initialPrompt":"ask"}),
+    )
+    .await;
+    let id = child["agentId"].as_str().unwrap();
+    reports(&mut f, "agent_needs_permission", 1).await;
+    // Consume the permission notification turn before the next caller MCP turn.
+    wait_turn_completed(&mut f, &caller).await;
+    assert_eq!(subscriptions(&f)[0]["requireParentOwnership"], true);
+    let detached = f
+        .client
+        .request(
+            json!({"type":"agent.detach.request","agentId":id}),
+            "agent.detach.response",
+        )
+        .await;
+    assert_eq!(detached["accepted"], true, "{detached}");
+    allow_permission(&mut f, id).await;
+    wait_idle(&mut f, &caller).await;
+    reports(&mut f, "agent_finished", 0).await;
+    assert!(subscriptions(&f).is_empty());
+
+    call(
+        &mut f,
+        "send_agent_prompt",
+        json!({"agentId":id,"prompt":"ask again"}),
+    )
+    .await;
+    reports(&mut f, "agent_needs_permission", 2).await;
+    allow_permission(&mut f, id).await;
+    let notices = reports(&mut f, "agent_finished", 1).await;
+    assert!(
+        notices[0]["detail"]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("Agent {id} (Worker) finished."))
+    );
+    f.shutdown().await;
+}
+
+fn fill_queue(queue: &SqliteAgentMessageQueueStore<'_>, caller: &str) {
+    for index in 0..100 {
+        let result = queue
+            .enqueue(&EnqueueStoreInput {
+                id: Utf16Text::from(format!("held-{index}")),
+                recipient_id: caller.to_owned(),
+                enqueued_at: "2026-01-01T00:00:00.000Z".into(),
+                text: Utf16Text::from("held"),
+                attachments: vec![],
+                source: None,
+                session_mode: None,
+                provider_switch: None,
+                unarchive: false,
+                clear_pending_permissions: false,
+                urgency: None,
+                held: true,
+                fingerprint: None,
+                insert_before_id: None,
+            })
+            .unwrap();
+        assert!(matches!(result, EnqueueStoreResult::Inserted { .. }));
+    }
+}
+
+#[tokio::test]
+async fn detach_discards_creation_notice_waiting_for_queue_space() {
+    let mut f = Fixture::new(Some(json!({"agents":{"providers":{"claude":{
+        "env":{"PASEO_FAKE_CLAUDE_SCRIPT":"permission-allow"}
+    }}}})))
+    .await;
+    let child = call(
+        &mut f,
+        "create_agent",
+        json!({"title":"Worker","provider":"claude/sonnet","initialPrompt":"ask"}),
+    )
+    .await;
+    let id = child["agentId"].as_str().unwrap();
+    reports(&mut f, "agent_needs_permission", 1).await;
+    let caller = f.id.clone();
+    wait_idle(&mut f, &caller).await;
+    let db = open_paseo_database(f.home.path(), &[AGENT_MESSAGE_QUEUE_SCHEMA]).unwrap();
+    let queue = create_sqlite_agent_message_queue_store(&db);
+    fill_queue(&queue, &caller);
+    allow_permission(&mut f, id).await;
+    assert_eq!(subscriptions(&f)[0]["requireParentOwnership"], true);
+    let detached = f
+        .client
+        .request(
+            json!({"type":"agent.detach.request","agentId":id}),
+            "agent.detach.response",
+        )
+        .await;
+    assert_eq!(detached["accepted"], true, "{detached}");
+    // Even with admission still blocked the retry must retire the watch.
+    timeout(Duration::from_secs(10), async {
+        while !subscriptions(&f).is_empty() {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("detached creation retry was not discarded");
+    assert_eq!(queue.clear_recipient(&caller).unwrap().len(), 100);
+    reports(&mut f, "agent_finished", 0).await;
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn full_queue_retries_with_the_same_subscription_id() {
+    let mut f = Fixture::new(None).await;
+    let caller = f.id.clone();
+    let id = scripted_target(&mut f, "permission-allow").await;
+    call(
+        &mut f,
+        "send_agent_prompt",
+        json!({"agentId":id,"prompt":"ask"}),
+    )
+    .await;
+    let interim = reports(&mut f, "agent_needs_permission", 1).await;
+    wait_idle(&mut f, &caller).await;
+    let stored = subscriptions(&f);
+    let sub = stored[0]["id"].as_str().unwrap();
+    let request = fetch(&mut f, &id).await["pendingPermissions"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        interim[0]["callId"],
+        format!("paseo-agent-message:{sub}:permission:{request}")
+    );
+    let db = open_paseo_database(f.home.path(), &[AGENT_MESSAGE_QUEUE_SCHEMA]).unwrap();
+    let queue = create_sqlite_agent_message_queue_store(&db);
+    fill_queue(&queue, &caller);
+    // The actor attempts admission before publishing idle.
+    allow_permission(&mut f, &id).await;
+    assert_eq!(subscriptions(&f), stored);
+    assert_eq!(queue.clear_recipient(&caller).unwrap().len(), 100);
+    let notices = reports(&mut f, "agent_finished", 1).await;
+    assert_eq!(
+        notices[0]["callId"],
+        format!("paseo-agent-message:{sub}:final")
+    );
+    wait_idle(&mut f, &caller).await;
+    reports(&mut f, "agent_finished", 1).await;
+    // Projection can merge duplicate call IDs. Check actual provider input too.
+    assert_eq!(f.caller_stdin().matches(&format!("{sub}:final")).count(), 1);
+    assert!(subscriptions(&f).is_empty());
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn restart_closes_interrupted_child_and_removes_subscription() {
+    let mut f = Fixture::new(Some(json!({"agents":{"providers":{"claude":{
+        "env":{"PASEO_FAKE_CLAUDE_SCRIPT":"interrupt"}
+    }}}})))
+    .await;
+    let child = call(
+        &mut f,
+        "create_agent",
+        json!({"title":"Worker","provider":"claude/sonnet","initialPrompt":"hold"}),
+    )
+    .await;
+    let id = child["agentId"].as_str().unwrap();
+    assert_eq!(fetch(&mut f, id).await["status"], "running");
+    let stored = subscriptions(&f);
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0]["callerAgentId"], f.id);
+    assert_eq!(stored[0]["childAgentId"], id);
+    let sub = stored[0]["id"].as_str().unwrap();
+    let mut f = f.restart().await;
+    let notices = reports(&mut f, "agent_closed", 1).await;
+    assert_eq!(
+        notices[0]["callId"],
+        format!("paseo-agent-message:{sub}:final")
+    );
+    assert!(
+        notices[0]["detail"]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("Agent {id} (Worker) was closed."))
+    );
+    assert!(subscriptions(&f).is_empty());
+    f.shutdown().await;
 }
 
 #[tokio::test]
@@ -219,12 +498,8 @@ async fn admission_receipt_survives_failed_resume() {
     reports(&mut f, "agent_finished", 1).await;
     // The report runs a caller turn of its own. Consume its completion so
     // call_tool cannot mistake it for the next MCP call's completion.
-    loop {
-        let stream = f.client.event("agent_stream").await;
-        if stream["agentId"] == f.id && stream["event"]["type"] == "turn_completed" {
-            break;
-        }
-    }
+    let caller = f.id.clone();
+    wait_turn_completed(&mut f, &caller).await;
     call(&mut f, "kill_agent", json!({"agentId":id})).await;
     let sent = call(
         &mut f,

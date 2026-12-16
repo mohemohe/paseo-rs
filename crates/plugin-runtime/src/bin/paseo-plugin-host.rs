@@ -196,6 +196,18 @@ fn run() -> i32 {
                 name,
                 payload,
             } => invoke(request_id, LifecycleTarget::Hook(name), payload),
+            PluginHostCommand::AgentOpen {
+                request_id,
+                payload,
+            } => invoke(request_id, LifecycleTarget::AgentOpen, payload),
+            PluginHostCommand::AgentToolCall {
+                request_id,
+                payload,
+            } => invoke(request_id, LifecycleTarget::AgentToolCall, payload),
+            PluginHostCommand::AgentToolDetach {
+                request_id,
+                payload,
+            } => invoke(request_id, LifecycleTarget::AgentToolDetach, payload),
             PluginHostCommand::WorktreeCreate {
                 request_id,
                 payload,

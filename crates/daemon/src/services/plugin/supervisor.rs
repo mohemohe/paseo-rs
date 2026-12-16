@@ -85,6 +85,12 @@ impl Host {
     }
 }
 
+// Shared across fresh supervisors (reload/enable) and automatic child restarts.
+pub(super) fn next_instance() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 enum Phase {
     Starting,
     Ready {
@@ -119,6 +125,7 @@ struct Request {
 }
 
 enum Cancellation {
+    AgentTool,
     Hook,
     Worktree,
 }
@@ -218,6 +225,86 @@ impl Process {
         match &*self.phase.borrow() {
             Phase::Ready { lifecycle, .. } => lifecycle.clone(),
             _ => LifecycleCapabilities::default(),
+        }
+    }
+
+    pub(super) fn agent_instance(&self, require_hook: bool) -> Option<u64> {
+        match &*self.phase.borrow() {
+            Phase::Ready {
+                generation,
+                lifecycle,
+                ..
+            } if !require_hook
+                || lifecycle
+                    .hooks
+                    .iter()
+                    .any(|hook| hook == "agent.open.before") =>
+            {
+                Some(*generation)
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) async fn invoke_agent(
+        &self,
+        id: &str,
+        instance: u64,
+        call: super::agent_tools::AgentCall,
+        payload: Value,
+        timeout: Duration,
+    ) -> Result<Option<Value>, String> {
+        use super::agent_tools::AgentCall;
+        let unavailable = || format!("Plugin is not available: {id}");
+        if self.agent_instance(false) != Some(instance) {
+            return Err(unavailable());
+        }
+        let request_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (reply, response) = oneshot::channel();
+        let (method, command) = match call {
+            AgentCall::Open => (
+                "agent.open",
+                PluginHostCommand::AgentOpen {
+                    request_id,
+                    payload,
+                },
+            ),
+            AgentCall::Call => (
+                "agent.tool.call",
+                PluginHostCommand::AgentToolCall {
+                    request_id,
+                    payload,
+                },
+            ),
+            AgentCall::Detach => (
+                "agent.tool.detach",
+                PluginHostCommand::AgentToolDetach {
+                    request_id,
+                    payload,
+                },
+            ),
+        };
+        self.calls
+            .send(Call::Request(Request {
+                generation: instance,
+                request_id,
+                method: method.into(),
+                command: Box::new(command),
+                events: None,
+                deadline: Instant::now() + timeout,
+                reply,
+            }))
+            .map_err(|_| unavailable())?;
+        match response.await {
+            Ok(Reply::Rpc(Ok(PluginOutput::Json(value)))) => Ok(value),
+            Ok(Reply::Error(message)) => Err(message),
+            Ok(Reply::Rpc(Err(PluginError::WorkerExited { .. })) | Reply::Stopped) | Err(_) => {
+                Err(unavailable())
+            }
+            Ok(Reply::Rpc(Err(error))) => Err(error.to_string()),
+            Ok(Reply::Rpc(Ok(PluginOutput::Binary(_)))) => {
+                Err("expected JSON lifecycle result".into())
+            }
         }
     }
 
@@ -430,7 +517,7 @@ impl Supervisor {
     async fn run(mut self, backoff: Duration) -> Result<(), String> {
         let mut attempts = VecDeque::<Instant>::new();
         while self.desired() {
-            self.generation += 1;
+            self.generation = next_instance();
             let mut pending = BTreeMap::new();
             let result = self.run_child(&mut pending).await;
             if let Some(ready) = self.ready.take() {
@@ -565,6 +652,12 @@ impl Supervisor {
                         let _ = call.reply.send(Reply::Error(message));
                         if let Some(kind) = call.cancellation {
                             let _ = commands.send(match kind {
+                                Cancellation::AgentTool => {
+                                    // An expired tool must not take down the worker, even
+                                    // if its JS handler cannot acknowledge cancellation.
+                                    let _ = commands.send(PluginHostCommand::HookCancel { request_id: id });
+                                    continue;
+                                }
                                 Cancellation::Hook => PluginHostCommand::HookCancel { request_id: id },
                                 Cancellation::Worktree => PluginHostCommand::WorktreeCancel { request_id: id },
                             });
@@ -721,6 +814,8 @@ impl Supervisor {
                     }
                     let Request { request_id, method, command, events, deadline, reply, .. } = call;
                     let cancellation = match &*command {
+                        PluginHostCommand::AgentToolCall { .. } => Some(Cancellation::AgentTool),
+                        PluginHostCommand::AgentOpen { .. } | PluginHostCommand::AgentToolDetach { .. } |
                         PluginHostCommand::Hook { .. } => Some(Cancellation::Hook),
                         PluginHostCommand::WorktreeCreate { .. }
                         | PluginHostCommand::WorktreeRemove { .. }

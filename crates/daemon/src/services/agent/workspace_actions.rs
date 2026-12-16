@@ -815,6 +815,9 @@ impl AgentService {
 
     async fn retire_session_locked(&self, agent_id: &str) {
         let inner = &self.inner;
+        if let Some(ctx) = inner.paseo_mcp.get() {
+            ctx.plugin_tools.detach(agent_id).await;
+        }
         let session = inner
             .sessions
             .lock()
@@ -865,12 +868,20 @@ impl AgentService {
         let inner = &self.inner;
         if matches!(mutation, Mutation::Archive(_) | Mutation::Delete) {
             let archive = matches!(mutation, Mutation::Archive(_));
-            inner
+            let removed = inner
                 .state
                 .lock()
                 .await
                 .finish_subscriptions
                 .retire(agent_id, archive);
+            inner.forget_subscriptions(removed).await;
+            if let Some(watches) = inner
+                .paseo_mcp
+                .get()
+                .and_then(|ctx| ctx.workspace.change_requests.upgrade())
+            {
+                watches.remove_agent(agent_id).await;
+            }
             if archive {
                 messaging::notify(inner, agent_id, messaging::Notice::Closed).await;
             }

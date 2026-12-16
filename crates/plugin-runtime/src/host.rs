@@ -19,23 +19,9 @@ pub(crate) const HOST_ZOD: &str = "zod";
 
 #[derive(Clone, Trace, Finalize, JsData)]
 struct ZodSchemaData {
-    kind: ZodSchemaKind,
-}
-
-#[derive(Clone, Trace, Finalize)]
-enum ZodSchemaKind {
-    Optional(JsObject),
-    Nullable(JsObject),
-    Number,
-    Integer,
-    String,
-    Boolean,
-    Null,
-    Void,
-    Unknown,
-    Uint8Array,
-    Union(Vec<JsObject>),
-    Object(BTreeMap<String, JsObject>),
+    // Owned serializable data, with no references into Boa's heap.
+    #[unsafe_ignore_trace]
+    shape: PluginSchemaShape,
 }
 
 pub(crate) struct RegisteredRpc {
@@ -200,6 +186,9 @@ fn init_plugin_module(module: &SyntheticModule, context: &mut Context) -> JsResu
 
 const ZOD_EXPORTS: &[(&str, NativeFunctionCallback)] = &[
     ("object", z_object),
+    ("array", z_array),
+    ("enum", z_enum),
+    ("literal", z_literal),
     ("number", z_number),
     ("string", z_string),
     ("boolean", z_boolean),
@@ -213,10 +202,19 @@ const ZOD_EXPORTS: &[(&str, NativeFunctionCallback)] = &[
 
 fn init_zod_module(module: &SyntheticModule, context: &mut Context) -> JsResult<()> {
     let z = JsObject::with_object_proto(context.intrinsics());
+    let factory = context.eval(boa_engine::Source::from_bytes(include_str!(
+        "refinements.js"
+    )))?;
+    let wrap = factory.as_callable().expect("zod refinement factory");
     for &(name, function) in ZOD_EXPORTS {
         let function = NativeFunction::from_copy_closure(function).to_js_function(context.realm());
+        let function = wrap.call(
+            &JsValue::undefined(),
+            &[JsString::from(name).into(), function.into()],
+            context,
+        )?;
         z.create_data_property_or_throw(JsString::from(name), function.clone(), context)?;
-        module.set_export(&JsString::from(name), function.into())?;
+        module.set_export(&JsString::from(name), function)?;
     }
     module.set_export(&js_string!("z"), z.clone().into())?;
     module.set_export(&js_string!("default"), z.into())?;
@@ -226,12 +224,10 @@ fn init_zod_module(module: &SyntheticModule, context: &mut Context) -> JsResult<
 type NativeFunctionCallback = fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>;
 
 fn init_server_module(module: &SyntheticModule, context: &mut Context) -> JsResult<()> {
-    for name in [
-        "spawnProcess",
-        "execCommand",
-        "terminateProcess",
-        "defineAgentTool",
-    ] {
+    let define =
+        NativeFunction::from_copy_closure(define_agent_tool).to_js_function(context.realm());
+    module.set_export(&js_string!("defineAgentTool"), define.into())?;
+    for name in ["spawnProcess", "execCommand", "terminateProcess"] {
         let unsupported = NativeFunction::from_copy_closure(unsupported_server_export)
             .to_js_function(context.realm());
         module.set_export(&JsString::from(name), unsupported.into())?;
@@ -365,9 +361,73 @@ fn copy_jsx_props(
     Ok((props, key))
 }
 
-fn create_zod_schema(kind: ZodSchemaKind, context: &mut Context) -> JsObject {
-    let number = matches!(kind, ZodSchemaKind::Number);
-    let mut schema = ObjectInitializer::with_native_data(ZodSchemaData { kind }, context);
+fn define_agent_tool(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let tool = args
+        .first()
+        .and_then(JsValue::as_object)
+        .ok_or_else(|| type_error("defineAgentTool expects a definition object"))?;
+    let value = tool.get(js_string!("name"), context)?;
+    let name = value.to_string(context)?.to_std_string_escaped();
+    if !value.is_string()
+        || name.len() > 64
+        || !name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return Err(JsNativeError::error()
+            .with_message(format!("Invalid agent tool name: {name}"))
+            .into());
+    }
+    Ok(tool.into())
+}
+
+// Refinements preserve the underlying string/number builder methods.
+fn schema_base(mut base: &mut PluginSchemaShape) -> &mut PluginSchemaShape {
+    while let PluginSchemaShape::Described { inner, .. }
+    | PluginSchemaShape::Bounded { inner, .. } = base
+    {
+        base = inner;
+    }
+    base
+}
+
+fn create_zod_schema(mut shape: PluginSchemaShape, context: &mut Context) -> JsObject {
+    let base = schema_base(&mut shape);
+    let number = matches!(base, PluginSchemaShape::Number | PluginSchemaShape::Integer);
+    let string = matches!(base, PluginSchemaShape::String);
+    let mut schema = ObjectInitializer::with_native_data(ZodSchemaData { shape }, context);
+    schema.function(
+        NativeFunction::from_copy_closure(z_json_schema),
+        js_string!("toJSONSchema"),
+        0,
+    );
+    schema.function(
+        NativeFunction::from_copy_closure(z_describe),
+        js_string!("describe"),
+        1,
+    );
+    // The JS wrapper attaches checks to a fresh schema with the same native shape.
+    schema.function(
+        NativeFunction::from_copy_closure(|this, _, ctx| {
+            let shape = schema_shape_from_value(this).map_err(type_error)?;
+            Ok(create_zod_schema(shape, ctx).into())
+        }),
+        js_string!("refine"),
+        2,
+    );
+    if number || string {
+        schema.function(
+            NativeFunction::from_copy_closure(|this, args, ctx| z_bound(this, args, ctx, true)),
+            js_string!("min"),
+            1,
+        );
+        schema.function(
+            NativeFunction::from_copy_closure(|this, args, ctx| z_bound(this, args, ctx, false)),
+            js_string!("max"),
+            1,
+        );
+    }
     if number {
         schema.function(
             NativeFunction::from_copy_closure(z_int),
@@ -408,18 +468,87 @@ fn create_zod_schema(kind: ZodSchemaKind, context: &mut Context) -> JsObject {
     schema.build()
 }
 
+fn z_json_schema(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let shape = schema_shape_from_value(this).map_err(type_error)?;
+    JsValue::from_json(&shape.input_schema(), context)
+}
+
+fn z_describe(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let description = args
+        .first()
+        .and_then(JsValue::as_string)
+        .ok_or_else(|| type_error("describe expects a string"))?
+        .to_std_string_escaped();
+    let inner = Box::new(schema_shape_from_value(this).map_err(type_error)?);
+    Ok(create_zod_schema(PluginSchemaShape::Described { inner, description }, context).into())
+}
+
+fn z_bound(
+    this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+    minimum: bool,
+) -> JsResult<JsValue> {
+    let bound = args
+        .first()
+        .and_then(JsValue::as_number)
+        .filter(|n| n.is_finite())
+        .ok_or_else(|| type_error("expected a finite bound"))?;
+    let mut inner = Box::new(schema_shape_from_value(this).map_err(type_error)?);
+    let base = schema_base(&mut inner);
+    if matches!(base, PluginSchemaShape::String) && (bound < 0.0 || bound.fract() != 0.0) {
+        return Err(type_error("expected a nonnegative integer length"));
+    }
+    let n = if bound.fract() == 0.0 && bound.abs() <= 9_007_199_254_740_991.0 {
+        serde_json::Number::from(bound as i64)
+    } else {
+        serde_json::Number::from_f64(bound).ok_or_else(|| type_error("invalid bound"))?
+    };
+    let (min, max) = if minimum {
+        (Some(n), None)
+    } else {
+        (None, Some(n))
+    };
+    Ok(create_zod_schema(PluginSchemaShape::Bounded { inner, min, max }, context).into())
+}
+
 fn z_optional(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let inner = this
-        .as_object()
-        .ok_or_else(|| type_error("expected schema"))?;
-    Ok(create_zod_schema(ZodSchemaKind::Optional(inner), context).into())
+    let inner = Box::new(schema_shape_from_value(this).map_err(type_error)?);
+    Ok(create_zod_schema(PluginSchemaShape::Optional { inner }, context).into())
 }
 
 fn z_nullable(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let inner = this
-        .as_object()
-        .ok_or_else(|| type_error("expected schema"))?;
-    Ok(create_zod_schema(ZodSchemaKind::Nullable(inner), context).into())
+    let inner = Box::new(schema_shape_from_value(this).map_err(type_error)?);
+    Ok(create_zod_schema(PluginSchemaShape::Nullable { inner }, context).into())
+}
+
+fn z_array(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let item = args
+        .first()
+        .ok_or_else(|| type_error("z.array expects an item schema"))?;
+    let items = Box::new(schema_shape_from_value(item).map_err(type_error)?);
+    Ok(create_zod_schema(PluginSchemaShape::Array { items }, context).into())
+}
+
+fn z_enum(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let value = args
+        .first()
+        .ok_or_else(|| type_error("z.enum expects an array of strings"))?;
+    let values = value
+        .to_json(context)?
+        .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
+        .ok_or_else(|| type_error("z.enum expects an array of strings"))?;
+    Ok(create_zod_schema(PluginSchemaShape::Enum { values }, context).into())
+}
+
+fn z_literal(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let value = args
+        .first()
+        .filter(|v| !v.is_object())
+        .ok_or_else(|| type_error("z.literal expects a JSON scalar"))?
+        .to_json(context)?
+        .ok_or_else(|| type_error("z.literal expects a JSON scalar"))?;
+    Ok(create_zod_schema(PluginSchemaShape::Literal { value }, context).into())
 }
 
 fn z_nullish(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
@@ -439,42 +568,46 @@ fn z_object(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResul
                 "z.object field {name:?} is not a supported schema object"
             )));
         };
-        if schema_object.downcast_ref::<ZodSchemaData>().is_none() {
-            return Err(type_error(format!(
-                "z.object field {name:?} is not a schema created by this zod subset"
-            )));
-        }
-        fields.insert(name, schema_object);
+        let field = schema_object
+            .downcast_ref::<ZodSchemaData>()
+            .ok_or_else(|| {
+                type_error(format!(
+                    "z.object field {name:?} is not a schema created by this zod subset"
+                ))
+            })?;
+        fields.insert(name, field.shape.clone());
     }
-    Ok(create_zod_schema(ZodSchemaKind::Object(fields), context).into())
+    Ok(create_zod_schema(PluginSchemaShape::Object { fields }, context).into())
 }
 
 fn z_number(_this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    Ok(create_zod_schema(ZodSchemaKind::Number, context).into())
+    Ok(create_zod_schema(PluginSchemaShape::Number, context).into())
 }
 
-fn z_int(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    Ok(create_zod_schema(ZodSchemaKind::Integer, context).into())
+fn z_int(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let mut shape = schema_shape_from_value(this).map_err(type_error)?;
+    *schema_base(&mut shape) = PluginSchemaShape::Integer;
+    Ok(create_zod_schema(shape, context).into())
 }
 
 fn z_string(_this: &JsValue, _args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    Ok(create_zod_schema(ZodSchemaKind::String, context).into())
+    Ok(create_zod_schema(PluginSchemaShape::String, context).into())
 }
 
 fn z_boolean(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    Ok(create_zod_schema(ZodSchemaKind::Boolean, context).into())
+    Ok(create_zod_schema(PluginSchemaShape::Boolean, context).into())
 }
 
 fn z_null(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    Ok(create_zod_schema(ZodSchemaKind::Null, context).into())
+    Ok(create_zod_schema(PluginSchemaShape::Null, context).into())
 }
 
 fn z_void(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    Ok(create_zod_schema(ZodSchemaKind::Void, context).into())
+    Ok(create_zod_schema(PluginSchemaShape::Void, context).into())
 }
 
 fn z_unknown(_: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    Ok(create_zod_schema(ZodSchemaKind::Unknown, context).into())
+    Ok(create_zod_schema(PluginSchemaShape::Unknown, context).into())
 }
 
 fn z_instanceof(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
@@ -486,7 +619,7 @@ fn z_instanceof(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResul
     if args.first().and_then(JsValue::as_object).as_ref() != Some(&uint8) {
         return Err(type_error("only z.instanceof(Uint8Array) is supported"));
     }
-    Ok(create_zod_schema(ZodSchemaKind::Uint8Array, context).into())
+    Ok(create_zod_schema(PluginSchemaShape::Uint8Array, context).into())
 }
 
 fn z_union(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
@@ -497,14 +630,13 @@ fn z_union(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsV
     let array = JsArray::from_object(array)?;
     let mut options = Vec::new();
     for index in 0..array.length(context)? {
-        let option = array
-            .get(index, context)?
-            .as_object()
-            .filter(|object| object.is::<ZodSchemaData>())
-            .ok_or_else(|| type_error("z.union expects an array of schemas"))?;
-        options.push(option);
+        let option = array.get(index, context)?;
+        options.push(
+            schema_shape_from_value(&option)
+                .map_err(|_| type_error("z.union expects an array of schemas"))?,
+        );
     }
-    Ok(create_zod_schema(ZodSchemaKind::Union(options), context).into())
+    Ok(create_zod_schema(PluginSchemaShape::Union { options }, context).into())
 }
 
 fn zod_parse(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
@@ -567,42 +699,10 @@ pub(crate) fn schema_shape_from_value(value: &JsValue) -> Result<PluginSchemaSha
     let Some(object) = value.as_object() else {
         return Err("schema value is not an object".to_owned());
     };
-    schema_shape_from_object(&object)
-}
-
-fn schema_shape_from_object(object: &JsObject) -> Result<PluginSchemaShape, String> {
-    let Some(data) = object.downcast_ref::<ZodSchemaData>() else {
-        return Err("schema object was not created by the supported zod subset".to_owned());
-    };
-    match &data.kind {
-        ZodSchemaKind::Optional(inner) => Ok(PluginSchemaShape::Optional {
-            inner: Box::new(schema_shape_from_object(inner)?),
-        }),
-        ZodSchemaKind::Nullable(inner) => Ok(PluginSchemaShape::Nullable {
-            inner: Box::new(schema_shape_from_object(inner)?),
-        }),
-        ZodSchemaKind::Number => Ok(PluginSchemaShape::Number),
-        ZodSchemaKind::Integer => Ok(PluginSchemaShape::Integer),
-        ZodSchemaKind::String => Ok(PluginSchemaShape::String),
-        ZodSchemaKind::Boolean => Ok(PluginSchemaShape::Boolean),
-        ZodSchemaKind::Null => Ok(PluginSchemaShape::Null),
-        ZodSchemaKind::Void => Ok(PluginSchemaShape::Void),
-        ZodSchemaKind::Unknown => Ok(PluginSchemaShape::Unknown),
-        ZodSchemaKind::Uint8Array => Ok(PluginSchemaShape::Uint8Array),
-        ZodSchemaKind::Union(options) => Ok(PluginSchemaShape::Union {
-            options: options
-                .iter()
-                .map(schema_shape_from_object)
-                .collect::<Result<_, _>>()?,
-        }),
-        ZodSchemaKind::Object(fields) => {
-            let mut shape = BTreeMap::new();
-            for (name, object) in fields {
-                shape.insert(name.clone(), schema_shape_from_object(object)?);
-            }
-            Ok(PluginSchemaShape::Object { fields: shape })
-        }
-    }
+    object
+        .downcast_ref::<ZodSchemaData>()
+        .map(|data| data.shape.clone())
+        .ok_or_else(|| "schema object was not created by the supported zod subset".to_owned())
 }
 
 fn define_rpc(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {

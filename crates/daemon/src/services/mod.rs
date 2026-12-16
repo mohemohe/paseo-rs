@@ -17,6 +17,7 @@ pub(crate) mod browser;
 // Used by the agent transport once browser tool registration is wired up.
 #[allow(dead_code)]
 pub mod browser_tools;
+pub(crate) mod change_requests;
 pub(crate) mod clients;
 mod collation;
 pub(crate) mod connected_hosts;
@@ -28,6 +29,7 @@ pub(crate) mod file_explorer;
 pub(crate) mod fs_entries;
 pub(crate) mod fs_watch;
 pub(crate) mod git;
+mod mcp_http;
 pub(crate) mod network_tunnel;
 pub(crate) mod paseo_tools;
 pub(crate) mod plugin;
@@ -99,10 +101,12 @@ pub(crate) struct DaemonServices {
     listen: String,
     pub(crate) clients: Arc<clients::Registry>,
     pub(crate) browser: browser::BrowserToolsBroker,
+    tool_context: paseo_tools::ToolContext,
     pub(crate) download_tokens: file_download::TokenStore,
     pub(crate) file_observers: fs_watch::Observers,
     pub(crate) workspace: Arc<WorkspaceService>,
     pub(crate) agent: AgentService,
+    pub(crate) change_requests: Arc<change_requests::ChangeRequestWatches>,
     pub(crate) schedule: Arc<schedule::service::ScheduleService>,
     pub(crate) push: Arc<push::PushService>,
     pub(crate) provider_installation: provider_installation::ProviderInstallationService,
@@ -112,7 +116,7 @@ pub(crate) struct DaemonServices {
     /// Plugin mutations share this gate and serialize internally. Skill config writes
     /// take exclusive access so both services read the latest config before saving.
     pub(crate) config_gate: Arc<tokio::sync::RwLock<()>>,
-    pub(crate) plugin: PluginService,
+    pub(crate) plugin: Arc<PluginService>,
     pub(crate) usage: UsageService,
     /// Sessions with `session.events.set_subscription` subscriptions, for the
     /// daemon-wide events (`checkout_status_update`, usage report changes).
@@ -201,14 +205,39 @@ impl DaemonServices {
         agent.set_schedule_service(Arc::downgrade(&schedule));
         let browser = browser::BrowserToolsBroker::default();
         let workspace = Arc::new(workspace);
-        agent.set_paseo_mcp(paseo_tools::ToolContext {
-            workspace: Arc::downgrade(&workspace),
+        let change_requests = change_requests::ChangeRequestWatches::new(
+            paseo_home.clone(),
+            Arc::new(git::change_request::GithubChangeRequests::new(
+                integrations.gh_program,
+            )),
+            agent::change_request_delivery::sink(&agent),
+            launch
+                .options
+                .change_request_watch_timing
+                .clone()
+                .unwrap_or_default(),
+        );
+        let plugin = Arc::new(PluginService::new(
+            paseo_home.clone(),
+            Arc::clone(&events),
+            daemon_config.clone(),
+            agent.clone(),
+        ));
+        let tool_context = paseo_tools::ToolContext {
+            plugin_tools: paseo_tools::plugin_tools::Registry::new(&plugin),
+            workspace: paseo_tools::WorkspaceTools {
+                service: Arc::downgrade(&workspace),
+                change_requests: Arc::downgrade(&change_requests),
+            },
             schedule: Arc::downgrade(&schedule),
             config: daemon_config.clone(),
             browser: browser.clone(),
             info: launch.server_info.clone(),
-        });
+        };
+        agent.set_paseo_mcp(tool_context.clone());
         Self {
+            tool_context,
+            change_requests,
             connected_hosts: connected_hosts::ConnectedHostsService::new(
                 &paseo_home,
                 &launch.server_info,
@@ -238,12 +267,7 @@ impl DaemonServices {
             schedule,
             push: Arc::new(push::PushService::new(&paseo_home, sender)),
             provider_installation,
-            plugin: PluginService::new(
-                paseo_home.clone(),
-                Arc::clone(&events),
-                daemon_config,
-                agent,
-            ),
+            plugin,
             usage,
             events,
             paseo_home,
@@ -252,6 +276,13 @@ impl DaemonServices {
 
     pub(crate) async fn start_configured_plugins(&self) {
         self.plugin.start_configured_plugins().await;
+    }
+
+    pub(crate) async fn restore_change_requests(&self) {
+        let storage = self.workspace.update_publisher().agent_storage();
+        self.change_requests
+            .restore(&|id| matches!(storage.get(id), Ok(Some(record)) if record.archived_at.as_option().is_none()))
+            .await;
     }
 
     pub(crate) async fn shutdown_plugins(&self) {

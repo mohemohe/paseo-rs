@@ -1,16 +1,19 @@
-//! Each family exports pub(super) fn definitions() -> Vec<ToolDefinition> and
-//! pub(super) async fn call(ctx: &ToolContext, caller: &ToolCaller, name: &str,
+//! Each family exports definitions (taking top_level for scope-specific schemas) and
+//! pub(super) async fn call(ctx: &ToolContext, scope: &ToolScope, name: &str,
 //! args: Value) -> Option<ToolResult>. Return None for unowned names, otherwise
 //! Some(handler(...).await). See workspaces for an object schema. Add fields
 //! under properties with types and descriptions, and required names in required.
 //! In handlers use parse_args::<Args>(args)? with camelCase serde fields and
 //! ctx.check_server_id(args.server_id.as_deref())? for host-aware tools.
-//! Trust caller for session identity. Use ctx.agent()?, ctx.workspace()?,
+//! Trust scope for session identity. Use ctx.agent()?, ctx.workspace()?,
 //! ctx.schedule()?, ctx.config(), ctx.browser() and ctx.server_id().
 //! Return Ok(ToolOutput::structured(json!(...))) or Err(message) for a tool error.
 mod agent_messaging;
 mod agents;
 mod browser;
+mod change_requests;
+pub(crate) mod mcp;
+pub(super) mod plugin_tools;
 mod providers;
 mod schedules;
 mod workspaces;
@@ -23,23 +26,25 @@ use serde_json::{Value, json};
 use std::sync::{Arc, Weak};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // Reserved groups without registered tools.
 pub(crate) enum ToolGroup {
     Orchestration,
     Schedules,
     ChangeRequests,
     Browser,
+    Plugin,
 }
 
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct ToolDefinition {
-    pub name: &'static str,
+pub(crate) struct ToolDefinition<T = &'static str> {
+    pub name: T,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub title: Option<&'static str>,
-    pub description: &'static str,
+    pub title: Option<T>,
+    pub description: T,
     #[serde(skip)]
     pub group: ToolGroup,
+    #[serde(skip)]
+    pub agent_only: bool,
     pub input_schema: Value,
 }
 
@@ -50,6 +55,53 @@ pub(crate) struct ToolCaller {
     pub workspace_id: Option<String>,
     #[allow(dead_code)]
     pub provider_id: &'static str,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum ToolScope {
+    /// The caller is a known agent.
+    Agent(ToolCaller),
+    /// callerAgentId was supplied but did not resolve to a known agent.
+    #[allow(dead_code)] // Constructed by external MCP transports.
+    UnknownAgent(String),
+    /// External MCP client with no callerAgentId.
+    #[allow(dead_code)]
+    TopLevel,
+}
+
+impl ToolScope {
+    fn caller(&self) -> Option<&ToolCaller> {
+        match self {
+            Self::Agent(caller) => Some(caller),
+            Self::UnknownAgent(_) | Self::TopLevel => None,
+        }
+    }
+
+    fn resolved_caller(&self) -> Result<Option<&ToolCaller>, String> {
+        match self {
+            Self::UnknownAgent(id) => Err(format!("Parent agent {id} not found")),
+            _ => Ok(self.caller()),
+        }
+    }
+
+    fn require(&self, tool: &str) -> Result<&ToolCaller, String> {
+        self.resolved_caller()?.ok_or_else(|| match tool {
+            "delete_heartbeat" => "Heartbeat operations require an agent-scoped session".into(),
+            _ => format!("{tool} requires an agent-scoped session"),
+        })
+    }
+
+    fn resolve_cwd(&self, input: Option<&str>) -> Result<String, String> {
+        let path = input.map(str::trim).filter(|s| !s.is_empty());
+        let Some(caller) = self.resolved_caller()? else {
+            return Ok(paseo_core::workspace_provisioning::expand_tilde(
+                path.ok_or("cwd is required")?,
+            ));
+        };
+        Ok(path
+            .map(|s| caller.resolve_path(s))
+            .unwrap_or_else(|| caller.cwd.clone()))
+    }
 }
 
 impl ToolCaller {
@@ -63,11 +115,18 @@ impl ToolCaller {
     }
 }
 
+#[derive(Clone, Default)]
+pub(super) struct WorkspaceTools {
+    pub(super) service: Weak<WorkspaceService>,
+    pub(super) change_requests: Weak<super::change_requests::ChangeRequestWatches>,
+}
+
 // Both the workspace handle and schedule runner own the agent service,
 // which in turn owns the sessions holding this context.
 #[derive(Clone)]
 pub(crate) struct ToolContext {
-    pub(super) workspace: Weak<WorkspaceService>,
+    pub(super) plugin_tools: plugin_tools::Registry,
+    pub(super) workspace: WorkspaceTools,
     pub(super) schedule: Weak<ScheduleService>,
     pub(super) config: DaemonConfigStore,
     pub(super) browser: BrowserToolsBroker,
@@ -78,7 +137,10 @@ const SHUTDOWN: &str = "daemon is shutting down";
 
 impl ToolContext {
     pub fn workspace(&self) -> Result<Arc<WorkspaceService>, String> {
-        self.workspace.upgrade().ok_or_else(|| SHUTDOWN.into())
+        self.workspace
+            .service
+            .upgrade()
+            .ok_or_else(|| SHUTDOWN.into())
     }
     #[allow(dead_code)]
     pub fn agent(&self) -> Result<AgentService, String> {
@@ -147,23 +209,28 @@ impl ToolOutput {
     }
 }
 
-pub(crate) fn definitions() -> Vec<ToolDefinition> {
+pub(crate) fn definitions(top_level: bool) -> Vec<ToolDefinition> {
     let mut tools = agents::definitions();
-    tools.extend(agent_messaging::definitions());
+    tools.extend(agent_messaging::definitions(top_level));
     tools.extend(providers::definitions());
     tools.extend(workspaces::definitions());
-    tools.extend(schedules::definitions());
-    tools.extend(browser::definitions());
+    tools.extend(change_requests::definitions());
+    tools.extend(schedules::definitions(top_level));
+    if top_level {
+        tools.retain(|tool| !tool.agent_only);
+    } else {
+        tools.extend(browser::definitions());
+    }
     tools
 }
 
 pub(crate) async fn call(
     ctx: &ToolContext,
-    caller: &ToolCaller,
+    scope: &ToolScope,
     name: &str,
     args: Value,
 ) -> Option<ToolResult> {
-    let mut result = dispatch(ctx, caller, name, args).await?;
+    let mut result = dispatch(ctx, scope, name, args).await?;
     if matches!(
         name,
         "create_agent"
@@ -187,31 +254,80 @@ pub(crate) async fn call(
 
 async fn dispatch(
     ctx: &ToolContext,
-    caller: &ToolCaller,
+    scope: &ToolScope,
     name: &str,
     args: Value,
 ) -> Option<ToolResult> {
+    if matches!(
+        name,
+        "subscribe_change_request" | "unsubscribe_change_request"
+    ) {
+        return Some(change_requests::call(ctx, scope, name, args).await);
+    }
     if name.starts_with("browser_") {
-        return browser::call(ctx, caller, name, args).await;
+        return browser::call(ctx, scope, name, args).await;
     }
-    if let Some(result) = agents::call(ctx, caller, name, args.clone()).await {
+    if let Some(result) = agents::call(ctx, scope, name, args.clone()).await {
         return Some(result);
     }
-    if let Some(result) = agent_messaging::call(ctx, caller, name, args.clone()).await {
+    if let Some(result) = agent_messaging::call(ctx, scope, name, args.clone()).await {
         return Some(result);
     }
-    if let Some(result) = providers::call(ctx, caller, name, args.clone()).await {
+    if let Some(result) = providers::call(ctx, scope, name, args.clone()).await {
         return Some(result);
     }
-    if let Some(result) = workspaces::call(ctx, caller, name, args.clone()).await {
+    if let Some(result) = workspaces::call(ctx, scope, name, args.clone()).await {
         return Some(result);
     }
-    schedules::call(ctx, caller, name, args).await
+    schedules::call(ctx, scope, name, args).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn caller_required_before_using_agent_services() {
+        let ctx = mcp::test_context();
+        for (name, message) in [
+            (
+                "subscribe_change_request",
+                "subscribe_change_request requires an agent-scoped session",
+            ),
+            (
+                "unsubscribe_change_request",
+                "unsubscribe_change_request requires an agent-scoped session",
+            ),
+            (
+                "create_heartbeat",
+                "create_heartbeat requires an agent-scoped session",
+            ),
+            (
+                "delete_heartbeat",
+                "Heartbeat operations require an agent-scoped session",
+            ),
+            (
+                "browser_list_hosts",
+                "browser_list_hosts requires an agent-scoped session",
+            ),
+        ] {
+            for (scope, expected) in [
+                (ToolScope::TopLevel, message),
+                (
+                    ToolScope::UnknownAgent("missing".into()),
+                    "Parent agent missing not found",
+                ),
+            ] {
+                assert_eq!(
+                    call(&ctx, &scope, name, json!({}))
+                        .await
+                        .unwrap()
+                        .unwrap_err(),
+                    expected
+                );
+            }
+        }
+    }
+
     #[test]
     fn structured_content_counts_only_top_level_arrays() {
         for (value, prefix) in [

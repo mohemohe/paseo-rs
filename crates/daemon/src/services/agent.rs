@@ -1,10 +1,12 @@
 mod attention;
 mod background;
 mod catalog;
+pub(crate) mod change_request_delivery;
 mod children;
 mod clear_attention;
 mod config;
 mod directory;
+mod finish_store;
 mod fork_context;
 mod history;
 mod idle_runtime_cleanup;
@@ -241,6 +243,7 @@ struct AgentServiceInner {
     // Serialize publication through outbound enqueue, without holding state during I/O.
     directory_publication: Mutex<()>,
     state: Mutex<AgentServiceState>,
+    finish_store: finish_store::Store,
     sessions: Mutex<HashMap<String, AgentSessionHandle>>,
     resume: AgentResumer,
     next_session_generation: AtomicU64,
@@ -659,6 +662,7 @@ impl AgentService {
                 idle_cleanup: Default::default(),
                 agent_changes: watch::channel(0).0,
                 paseo_mcp: Default::default(),
+                finish_store: Default::default(),
                 schedules: Default::default(),
                 claimed_queues: std::sync::Mutex::default(),
                 queue_sync: Default::default(),
@@ -1026,7 +1030,7 @@ impl AgentService {
                 let result = self
                     .run_creation_task(async move {
                         publisher
-                            .create_standalone_agent(service, request, progress)
+                            .create_standalone_agent(service, request, progress, None)
                             .await
                     })
                     .await;
@@ -1156,19 +1160,20 @@ impl AgentService {
         &self,
         request: AgentCreateRequest,
     ) -> Result<paseo_protocol::CreationSnapshot, String> {
-        self.create_standalone(request).await
+        self.create_standalone(request, None).await
     }
 
     async fn create_standalone(
         &self,
         request: AgentCreateRequest,
+        runtime_cwd: Option<String>,
     ) -> Result<paseo_protocol::CreationSnapshot, String> {
         validate_public_create(&request)?;
         let service = self.clone();
         let publisher = self.inner.workspace_updates.clone();
         self.run_creation_task(async move {
             publisher
-                .create_standalone_agent(service, request, None)
+                .create_standalone_agent(service, request, None, runtime_cwd)
                 .await
         })
         .await
@@ -1239,8 +1244,8 @@ impl AgentService {
         &self,
         mut request: AgentCreateRequest,
         receipt: WorkspaceAgentReceipt,
+        mut runtime_cwd: Option<String>,
     ) -> Result<AgentLaunch, AgentLaunchError> {
-        let mut caller_cwd = None;
         let mut parent_workspace = None;
         if let Some(id) = request
             .fields
@@ -1273,7 +1278,7 @@ impl AgentService {
                     .filter(|id| !id.is_empty())
                     .ok_or_else(|| format!("Caller agent {id} has no workspace"))?;
                 request.workspace_id = Some(workspace);
-                caller_cwd = Some(caller.cwd);
+                runtime_cwd = Some(caller.cwd);
             }
         }
         let mut prompt = prompt::resolve_prompt(
@@ -1300,7 +1305,7 @@ impl AgentService {
         }
         let prepared = workspace_create::WorkspacePrompt { prompt, receipt };
         let agent = self
-            .launch_agent(request, Some(prepared), caller_cwd, parent_workspace)
+            .launch_agent(request, Some(prepared), runtime_cwd, parent_workspace)
             .await?;
         // A failed initial dispatch still leaves a registered agent. The receipt
         // stays at the prompt boundary so it cannot be sent again on retry.
@@ -1314,7 +1319,7 @@ impl AgentService {
         &self,
         request: AgentCreateRequest,
         prepared: Option<workspace_create::WorkspacePrompt>,
-        caller_cwd: Option<String>,
+        runtime_cwd: Option<String>,
         parent_workspace: Option<String>,
     ) -> Result<AgentLaunch, AgentLaunchError> {
         if let Some(target) = request.worktree.clone() {
@@ -1324,7 +1329,7 @@ impl AgentService {
         }
         let (mut resolved, _creation) =
             resolve_workspace_for_create(self.inner.clone(), &request).await?;
-        if let Some(cwd) = caller_cwd {
+        if let Some(cwd) = runtime_cwd {
             resolved.cwd = cwd;
         }
         self.create_agent_in_workspace(request, resolved, prepared)
@@ -1627,17 +1632,6 @@ impl AgentService {
             ),
         };
         initial_prompt.client_message_id = request.fields.client_message_id.clone();
-        let mut session = paseo_mcp::start(
-            &inner,
-            spec,
-            &agent_id,
-            &resolved.cwd,
-            Some(&resolved.workspace_id),
-        )
-        .await
-        .map_err(|error| format!("Failed to start Claude session: {error}"))?;
-        config::apply_post_launch_settings(&inner.paseo_home, &mut session, &settings).await?;
-
         let capabilities = claude_live_capabilities();
         let explicit_title = request
             .fields
@@ -1661,13 +1655,6 @@ impl AgentService {
             now.clone(),
         );
         record.workspace_id = Some(resolved.workspace_id.clone());
-        // The session handshake has completed. Without a first prompt there
-        // is no turn event to settle it for mark-unread (agent-manager.ts:6514).
-        record.last_status = if initial_prompt.is_empty() {
-            paseo_core::agent_storage::AgentStatus::Idle
-        } else {
-            paseo_core::agent_storage::AgentStatus::Initializing
-        };
         record.title = optional_string_to_stored(provisional_title);
         record.labels = request.fields.labels.clone();
         record.metadata =
@@ -1687,6 +1674,18 @@ impl AgentService {
         record.last_error = StoredOptionalNullable::Null;
         record.last_user_message_at = StoredOptionalNullable::Null;
         record.last_mode_id = optional_string_to_stored(request.fields.config.mode_id.clone());
+
+        let mut session = paseo_mcp::start(&inner, spec, &record, "create")
+            .await
+            .map_err(|error| format!("Failed to start Claude session: {error}"))?;
+        config::apply_post_launch_settings(&inner.paseo_home, &mut session, &settings).await?;
+        // The session handshake has completed. Without a first prompt there
+        // is no turn event to settle it for mark-unread (agent-manager.ts:6514).
+        record.last_status = if initial_prompt.is_empty() {
+            paseo_core::agent_storage::AgentStatus::Idle
+        } else {
+            paseo_core::agent_storage::AgentStatus::Initializing
+        };
 
         // Upstream commits agent creation before starting the first turn: the record exists
         // before the prompt is sent or recorded in the agent's timeline, so a creation that
@@ -2693,18 +2692,23 @@ impl AgentServiceState {
             }
         });
     }
+}
 
-    fn dispatch_failed(&mut self, agent_id: &str, message_id: &str, reason: &'static str) {
+impl AgentServiceInner {
+    async fn dispatch_failed(&self, agent_id: &str, message_id: &str, reason: &'static str) {
         let key = direct_message_receipt_key(agent_id, message_id);
-        self.finish_subscriptions.reject(&key);
-        if let Some(handoff) = self.queued_handoffs.get_mut(&key) {
+        let mut state = self.state.lock().await;
+        let removed = state.finish_subscriptions.reject(&key);
+        if let Some(handoff) = state.queued_handoffs.get_mut(&key) {
             handoff.dispatch_failure = Some(reason);
         }
-        if let Some(listeners) = self.queue_listeners.remove(&key) {
+        if let Some(listeners) = state.queue_listeners.remove(&key) {
             for sender in listeners.into_values() {
                 let _ = sender.send(reason);
             }
         }
+        drop(state);
+        self.forget_subscriptions(removed).await;
     }
 }
 
@@ -2757,11 +2761,9 @@ async fn offer_queue(
                 eprintln!("queued message dispatch failed: agent_id={agent_id}");
                 hold_agent_queue(inner.clone(), agent_id).await;
                 if let Some(id) = message_id {
-                    inner.state.lock().await.dispatch_failed(
-                        agent_id,
-                        id,
-                        "Claude could not start the queued turn",
-                    );
+                    inner
+                        .dispatch_failed(agent_id, id, "Claude could not start the queued turn")
+                        .await;
                 }
                 return Ok(());
             }
@@ -2795,8 +2797,9 @@ async fn hand_queue_to_session(
         Err(error) => {
             // No confirmed withdrawal: the next flush can still deliver this row.
             eprintln!("queued message withdrawal failed: agent_id={agent_id} error={error}");
-            let mut state = inner.state.lock().await;
-            state.dispatch_failed(agent_id, message_id, dispatch_failure_reason(&failure));
+            inner
+                .dispatch_failed(agent_id, message_id, dispatch_failure_reason(&failure))
+                .await;
             Ok(())
         }
     }
@@ -2839,11 +2842,7 @@ fn resume_owned_queue(claim: QueueClaim, retry_id: Option<String>) {
             eprintln!("queued message dispatch failed: agent_id={id} reason={reason}");
             hold_agent_queue(inner.clone(), id).await;
             if let Some(message_id) = retry_id {
-                inner
-                    .state
-                    .lock()
-                    .await
-                    .dispatch_failed(id, &message_id, reason);
+                inner.dispatch_failed(id, &message_id, reason).await;
             }
         }
     });
@@ -2940,7 +2939,9 @@ async fn withdraw_queued_message(
         let mut state = inner.state.lock().await;
         let key = direct_message_receipt_key(agent_id, message_id);
         state.queue_listeners.remove(&key);
-        state.finish_subscriptions.reject(&key);
+        let removed = state.finish_subscriptions.reject(&key);
+        drop(state);
+        inner.forget_subscriptions(removed).await;
     }
     note_agent_change(&inner);
     result
@@ -4306,7 +4307,7 @@ async fn resume_agent_session(
             .await
             .map_err(|(reason, error)| AgentResumeError::new(reason, error).resuming(resuming))?;
     let root = claude_root(&spec.env);
-    let mut session = paseo_mcp::start_for_record(&inner, spec, &record)
+    let mut session = paseo_mcp::start(&inner, spec, &record, "resume")
         .await
         .map_err(|error| {
             AgentResumeError::new(
@@ -6703,6 +6704,7 @@ async fn update_live_agent_state(
     timestamp: &str,
 ) -> bool {
     let mut state = inner.state.lock().await;
+    state.finish_subscriptions.observe(agent_id, event);
     if let AgentStreamEvent::TurnCompleted {
         usage: Some(usage), ..
     } = &*event
@@ -7339,13 +7341,14 @@ async fn queue_storage_failure(
     if ids.is_empty() {
         ids.extend(held.into_iter().map(|row| row.id));
     }
-    let mut state = inner.state.lock().await;
     for id in ids {
-        state.dispatch_failed(
-            agent_id,
-            id.lossy(),
-            "Unable to access the agent message queue",
-        );
+        inner
+            .dispatch_failed(
+                agent_id,
+                id.lossy(),
+                "Unable to access the agent message queue",
+            )
+            .await;
     }
     QueueFlushOutcome::Owned
 }
@@ -7587,12 +7590,14 @@ async fn discard_queued_message(
         if let Some(handoff) = state.queued_handoffs.get_mut(&key) {
             handoff.discarded = Some(error.to_owned());
         }
-        state.dispatch_failed(
+    }
+    inner
+        .dispatch_failed(
             agent_id,
             item.id.lossy(),
             "Unable to prepare the queued prompt",
-        );
-    }
+        )
+        .await;
     finish_queue_rows(inner, agent_id, ids, false).await;
     eprintln!("queued message discarded: agent_id={agent_id} error={error}");
 }
@@ -7608,13 +7613,14 @@ async fn settle_unanswered_queue_dispatch_failure(
         eprintln!("queued message hand-back failed: agent_id={agent_id} error={error}");
     }
     hold_agent_queue(inner.clone(), agent_id).await;
-    let mut state = inner.state.lock().await;
     for id in ids {
-        state.dispatch_failed(
-            agent_id,
-            id.lossy(),
-            "Claude could not start the queued turn",
-        );
+        inner
+            .dispatch_failed(
+                agent_id,
+                id.lossy(),
+                "Claude could not start the queued turn",
+            )
+            .await;
     }
 }
 
@@ -7721,13 +7727,15 @@ async fn note_queued_message_delivered(
     if let Some(handoff) = state.queued_handoffs.get_mut(&key) {
         handoff.disposition = Some(disposition);
     }
-    if state.finish_subscriptions.accept(&key, turn_id)
+    let (accepted, removed) = state.finish_subscriptions.accept(&key, turn_id);
+    let permission = accepted
         && state
             .live
             .get(agent_id)
-            .is_some_and(|live| !live.pending_permissions.is_empty())
-    {
-        drop(state);
+            .is_some_and(|live| !live.pending_permissions.is_empty());
+    drop(state);
+    inner.forget_subscriptions(removed).await;
+    if permission {
         messaging::notify(inner, agent_id, messaging::Notice::Permission).await;
     }
 }
@@ -8238,6 +8246,7 @@ mod tests {
             idle_cleanup: Default::default(),
             agent_changes: watch::channel(0).0,
             paseo_mcp: Default::default(),
+            finish_store: Default::default(),
             schedules: Default::default(),
             claimed_queues: std::sync::Mutex::default(),
             queue_sync: Default::default(),

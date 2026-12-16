@@ -4,7 +4,7 @@ use paseo_core::config::{PersistedConfig, ProviderPaseoToolsPolicy, TrueOrString
 use serde_json::{Value, json};
 
 use super::{profiles, speech};
-use crate::services::paseo_tools::{self, ToolDefinition, ToolGroup};
+use crate::services::paseo_tools::{self, ToolDefinition, ToolGroup, ToolScope};
 
 impl super::DaemonConfigStore {
     pub(crate) async fn agent_profiles(&self) -> Vec<Value> {
@@ -15,36 +15,61 @@ impl super::DaemonConfigStore {
     }
 
     /// Use the same resolved settings (including legacy aliases) as config.get.
-    pub(crate) async fn claude_paseo_tools(&self) -> Vec<ToolDefinition> {
+    pub(crate) async fn should_start_claude_paseo_mcp(&self, attached: bool) -> bool {
+        let (builtins, allowed) = self.catalog(false).await;
+        allowed.is_some()
+            && (!builtins.is_empty() || attached || self.state.lock().await.plugins_enabled)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn paseo_tools(&self, scope: &ToolScope) -> Vec<ToolDefinition> {
+        self.paseo_catalog(scope).await.0
+    }
+
+    pub(crate) async fn paseo_catalog(
+        &self,
+        scope: &ToolScope,
+    ) -> (Vec<ToolDefinition>, Option<Vec<String>>) {
+        self.catalog(matches!(scope, ToolScope::TopLevel)).await
+    }
+
+    // None denies all plugin tools. Otherwise only the named tools are disabled.
+    async fn catalog(&self, top_level: bool) -> (Vec<ToolDefinition>, Option<Vec<String>>) {
         let state = self.state.lock().await;
         let tools = &state.view["tools"];
-        if tools["enabled"] != true {
-            return Vec::new();
-        }
         let groups = tools["groups"].clone();
-        let policy = state.view["providers"]["claude"]["paseoTools"].clone();
+        let policy = if top_level {
+            Value::Null
+        } else {
+            if tools["enabled"] != true {
+                return (Vec::new(), None);
+            }
+            state.view["providers"]["claude"]["paseoTools"].clone()
+        };
         drop(state);
         let Ok(policy) = serde_json::from_value::<Option<ProviderPaseoToolsPolicy>>(policy) else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
         let policy = policy.unwrap_or_default();
         if policy.enabled == Some(false) {
-            return Vec::new();
+            return (Vec::new(), None);
         }
         let disabled = policy.disabled_tools.unwrap_or_default();
-        paseo_tools::definitions()
+        let builtins = paseo_tools::definitions(top_level)
             .into_iter()
             .filter(|tool| {
                 let group = match tool.group {
                     ToolGroup::Orchestration => "orchestration",
                     ToolGroup::Schedules => "schedules",
                     ToolGroup::ChangeRequests => "changeRequests",
+                    ToolGroup::Plugin => return true,
                     ToolGroup::Browser => "browser",
                 };
                 groups[group] == true
             })
             .filter(|tool| !disabled.iter().any(|name| name == tool.name))
-            .collect()
+            .collect();
+        (builtins, Some(disabled))
     }
 }
 
@@ -144,4 +169,69 @@ pub(super) fn wire_config(config: &PersistedConfig) -> Value {
         view["agentProfiles"] = profiles::wire_profiles(profiles, &view["providers"]);
     }
     view
+}
+
+#[cfg(test)]
+mod paseo_tools_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn attached_plugins_respect_agent_policy() {
+        let ctx = paseo_tools::mcp::test_context();
+        let config = ctx.config();
+        config.state.lock().await.view["tools"]["groups"] = json!({});
+        assert!(config.should_start_claude_paseo_mcp(true).await);
+        config.state.lock().await.view["providers"]["claude"]["paseoTools"] =
+            json!({"enabled":false});
+        assert!(!config.should_start_claude_paseo_mcp(true).await);
+        config.state.lock().await.view["providers"]["claude"]["paseoTools"] = Value::Null;
+        config.state.lock().await.view["tools"]["enabled"] = json!(false);
+        assert!(!config.should_start_claude_paseo_mcp(true).await);
+    }
+
+    #[tokio::test]
+    async fn top_level_uses_only_groups_and_scope() {
+        let ctx = paseo_tools::mcp::test_context();
+        let config = ctx.config();
+        let top = ToolScope::TopLevel;
+        let unknown = ToolScope::UnknownAgent("missing".into());
+        let tools = config.paseo_tools(&top).await;
+        let schedule = tools
+            .iter()
+            .find(|tool| tool.name == "create_schedule")
+            .unwrap();
+        assert!(
+            schedule.input_schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("provider"))
+        );
+        let names = |tools: Vec<ToolDefinition>| {
+            tools.into_iter().map(|tool| tool.name).collect::<Vec<_>>()
+        };
+        let expected = names(tools);
+        assert!(
+            !expected
+                .iter()
+                .any(|name| name.ends_with("_heartbeat") || name.starts_with("browser_"))
+        );
+        config.state.lock().await.view["tools"]["groups"]["browser"] = json!(true);
+        config.state.lock().await.view["providers"]["claude"]["paseoTools"] =
+            json!({"disabledTools":["create_agent"]});
+        let agent = names(config.paseo_tools(&unknown).await);
+        assert!(agent.contains(&"create_heartbeat") && agent.contains(&"browser_list_hosts"));
+        assert!(!agent.contains(&"create_agent"));
+        assert_eq!(names(config.paseo_tools(&top).await), expected);
+        config.state.lock().await.view["tools"]["enabled"] = json!(false);
+        assert!(config.paseo_tools(&unknown).await.is_empty());
+        assert_eq!(names(config.paseo_tools(&top).await), expected);
+        config.state.lock().await.view["tools"]["groups"]["schedules"] = json!(false);
+        let remaining = config.paseo_tools(&top).await;
+        assert!(
+            remaining
+                .iter()
+                .all(|t| t.group == ToolGroup::Orchestration)
+        );
+        assert!(names(remaining).contains(&"create_agent"));
+    }
 }
