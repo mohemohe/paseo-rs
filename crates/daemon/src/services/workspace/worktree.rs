@@ -232,14 +232,27 @@ struct PreparedWorktree<'a> {
     created: CreatedWorktree,
 }
 
+fn rollback_unclaimed(
+    workspaces: &WorkspaceRegistry,
+    root: &Path,
+    error: WorktreeError,
+    rollback: impl FnOnce() -> io::Result<()>,
+) -> WorktreeError {
+    match workspaces.reserve_checkout_removal(root) {
+        Ok(Some(_reservation)) => with_rollback(error, rollback()),
+        Ok(None) => error,
+        Err(failure) => with_rollback(error, Err(failure)),
+    }
+}
+
 fn rollback_created(
+    workspaces: &WorkspaceRegistry,
     home: &Path,
     repo: &str,
     created: &CreatedWorktree,
     error: WorktreeError,
 ) -> WorktreeError {
-    with_rollback(
-        error,
+    rollback_unclaimed(workspaces, &created.worktree_root, error, || {
         rollback_checkout(
             home,
             Path::new(repo),
@@ -247,8 +260,8 @@ fn rollback_created(
             created.worktree_manager_plugin_id.as_deref(),
             Some(&created.branch_name),
             created.untrusted_source.is_some(),
-        ),
-    )
+        )
+    })
 }
 
 impl PreparedWorktree<'_> {
@@ -351,6 +364,7 @@ pub(super) fn provision_worktree_workspace(
         Err(error) => {
             drop(publication);
             Err(rollback_created(
+                &inner.workspaces,
                 &inner.paseo_home,
                 &staged.repo_root,
                 &staged.created,
@@ -417,6 +431,7 @@ fn prepare_worktree_workspace<'a>(
     let plugins = plugin::worktree_plugins(paseo_home);
     let (created, auto_name) = if let Some(plugins) = &plugins {
         PluginCreation {
+            workspaces,
             git: &git,
             plugins,
             repo: &repo_cwd,
@@ -484,8 +499,8 @@ fn prepare_worktree_workspace<'a>(
             &repo_root,
         )
     })();
-    let project =
-        post_create.map_err(|error| rollback_created(paseo_home, &repo_root, &created, error))?;
+    let project = post_create
+        .map_err(|error| rollback_created(workspaces, paseo_home, &repo_root, &created, error))?;
     Ok(PreparedWorktree {
         _guard: guard,
         project,
@@ -495,6 +510,7 @@ fn prepare_worktree_workspace<'a>(
 }
 
 struct PluginCreation<'a> {
+    workspaces: &'a WorkspaceRegistry,
     git: &'a GitClient<SystemProcessRunner>,
     plugins: &'a plugin::WorktreePlugins,
     repo: &'a Path,
@@ -589,8 +605,7 @@ impl PluginCreation<'_> {
                     && snapshot.can_rollback(self.git, self.repo, &path)
                 {
                     let branch = current_branch(&path).ok().flatten();
-                    return Err(with_rollback(
-                        error,
+                    return Err(rollback_unclaimed(self.workspaces, &path, error, || {
                         rollback_checkout(
                             self.home,
                             self.repo,
@@ -598,8 +613,8 @@ impl PluginCreation<'_> {
                             Some(&id),
                             branch.as_deref(),
                             untrusted,
-                        ),
-                    ));
+                        )
+                    }));
                 }
                 Err(error)
             }
@@ -1520,7 +1535,15 @@ mod tests {
         staged.ensure_unclaimed(&registries.workspaces)?;
         staged
             .register(home, &registries.projects, &registries.workspaces, request)
-            .map_err(|error| rollback_created(home, &staged.repo_root, &staged.created, error))
+            .map_err(|error| {
+                rollback_created(
+                    &registries.workspaces,
+                    home,
+                    &staged.repo_root,
+                    &staged.created,
+                    error,
+                )
+            })
     }
 
     fn registered_worktree_count(repo: &Path) -> usize {

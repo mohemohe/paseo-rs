@@ -323,6 +323,12 @@ async fn snapshot<T>(
                 .list_all()
                 .map_err(|e| e.to_string())?
                 .into_iter()
+                // Archived agents retain queue rows but cannot dispatch them.
+                .filter(|row| {
+                    records
+                        .get(&row.recipient_id)
+                        .is_none_or(|record| record.archived_at.as_option().is_none())
+                })
                 .map(|row| row.recipient_id)
                 .collect::<HashSet<_>>();
             Ok((records, descendants, busy))
@@ -594,6 +600,38 @@ mod tests {
         release_agent_lifecycle_lock(inner.clone(), ID, &lock).await;
         enqueue_test_message(&inner, "queued").await;
         vetoed().await;
+    }
+
+    #[tokio::test]
+    async fn archived_child_queue_does_not_block_idle_parent() {
+        let home = tempfile::tempdir().unwrap();
+        let inner = test_inner(home.path(), default_agent_resumer());
+        let _parent = register(&inner, "parent", None).await;
+        let _child = register(&inner, ID, Some("parent")).await;
+        enqueue_test_message(&inner, "queued").await;
+        inner.sessions.lock().await.remove(ID);
+        inner.state.lock().await.live.remove(ID);
+        let eligible = || snapshot(&inner, None, |s| s.idle_family("parent").is_some());
+        assert!(!eligible().await.unwrap());
+
+        let mut child = inner.storage.get(ID).unwrap().unwrap();
+        child.archived_at = StoredOptionalNullable::Value(iso8601_utc_now());
+        inner.storage.upsert(child).unwrap();
+        assert!(eligible().await.unwrap());
+
+        let _grandchild = register(&inner, "grandchild", Some(ID)).await;
+        inner
+            .state
+            .lock()
+            .await
+            .live
+            .get_mut("grandchild")
+            .unwrap()
+            .active_turn = Some(AgentActiveTurn {
+            turn_id: "busy".into(),
+            started_at: RequiredNullable::value(iso8601_utc_now()),
+        });
+        assert!(!eligible().await.unwrap());
     }
 
     #[tokio::test]

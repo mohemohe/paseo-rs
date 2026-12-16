@@ -37,6 +37,7 @@ export default function contribute(server) {
     });
     server.addHook("worktree.create.after", event => {
         events.after = event;
+        if (event.worktree.branch === "pause-abort") return pause("after").then(() => { throw new Error("blocked after"); });
         if (event.worktree.branch === "pause-after") return pause("after");
         if (event.worktree.branch.endsWith("abort")) throw new Error("blocked after");
     });
@@ -290,10 +291,15 @@ async fn hook_errors_reject_or_roll_back_the_checkout() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn after_hook_directory_adoption_preserves_checkout() {
+    check_adoption("pause-after", "already registered").await;
+    check_adoption("pause-abort", "worktree.create.after failed: blocked after").await;
+}
+
+async fn check_adoption(branch: &'static str, expected_error: &str) {
     let (_home, repo, daemon, mut control) = setup().await;
     let mut client = Client::connect(&daemon, None).await;
     let source = repo.path().to_owned();
-    let creating = tokio::spawn(async move { create(&mut client, &source, "pause-after").await });
+    let creating = tokio::spawn(async move { create(&mut client, &source, branch).await });
     let events = wait_for_plugin(&mut control, "paused", "after").await;
     let path = &events["after"]["worktree"]["path"];
     let opened = control
@@ -302,14 +308,13 @@ async fn after_hook_directory_adoption_preserves_checkout() {
             "workspace.create.response",
         )
         .await;
+    let edit = Path::new(path.as_str().unwrap()).join("local-edit");
+    fs::write(&edit, "keep").unwrap();
     inspect(&mut control, "resume").await;
     assert!(opened["error"].is_null(), "{opened}");
     let reply = creating.await.unwrap();
     assert!(
-        reply["error"]
-            .as_str()
-            .unwrap()
-            .contains("already registered"),
+        reply["error"].as_str().unwrap().contains(expected_error),
         "{reply}"
     );
     assert_eq!(
@@ -317,8 +322,9 @@ async fn after_hook_directory_adoption_preserves_checkout() {
             Path::new(path.as_str().unwrap()),
             &["branch", "--show-current"]
         ),
-        "pause-after"
+        branch
     );
+    assert_eq!(fs::read_to_string(edit).unwrap(), "keep");
     daemon.shutdown().await.unwrap();
 }
 
