@@ -4654,17 +4654,17 @@ fn prune_outbound_unknown_variants(value: &mut Value) -> Vec<WirePath> {
             }
         }
         Some("status") => {
-            // Only server_info is typed; other statuses are passthrough and kept verbatim.
-            if let Some(payload) = message
-                .get_mut("payload")
-                .filter(|payload| type_status(payload) == Some("server_info"))
-            {
-                prune_permissions(
-                    payload,
-                    "permissions",
-                    &wire_child(&base, "payload"),
-                    &mut output,
-                );
+            if let Some(payload) = message.get_mut("payload") {
+                let path = wire_child(&base, "payload");
+                match type_status(payload) {
+                    Some("server_info") => {
+                        prune_permissions(payload, "permissions", &path, &mut output);
+                    }
+                    Some("agent_created" | "agent_resumed") => {
+                        prune_agent_snapshot_field(payload, "agent", &path, &mut output);
+                    }
+                    _ => {}
+                }
             }
         }
         Some("agent.timeline.set_subscription.response") => {
@@ -5238,11 +5238,15 @@ pub fn read_ws_outbound(text: &str) -> WireDecodeResult<WireRead<WSOutboundMessa
                 None => return Err(WireDecodeError::malformed("missing session message type")),
             }
             if let Some(other_status) = decode_other_status(message)? {
+                // The passthrough payload already owns the original fields. Prune
+                // only the input to report what the typed view will skip.
+                let mut input = value;
+                let skipped = prune_outbound_unknown_variants(&mut input);
                 return Ok(WireRead {
                     data: WSOutboundMessage::Session {
                         message: other_status,
                     },
-                    skipped: Vec::new(),
+                    skipped,
                 });
             }
             // An unknown stream event is a variant error outside a list. Known-but-malformed

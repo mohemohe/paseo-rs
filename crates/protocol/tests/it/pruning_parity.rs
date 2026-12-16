@@ -58,16 +58,48 @@ fn normalized_attachments_report_malformed_and_unknown_original_indices() {
     }
 }
 
-#[test]
-fn nested_snapshot_pruning_reports_features_controls_and_permissions() {
-    let mut agent: Value = serde_json::from_str(
+fn snapshot_fixture() -> Value {
+    serde_json::from_str(
         &std::fs::read_to_string(
             crate::test_paths::manifest_dir()
                 .join("../../tests/fixtures/protocol/agent_snapshot.json"),
         )
         .unwrap(),
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn status_snapshot_skips_preserve_the_passthrough_payload() {
+    let mut agent = snapshot_fixture();
+    agent["features"] = json!([
+        {"type":"toggle","id":"fast","label":"Fast","value":true},
+        {"type":"future"}
+    ]);
+    agent["controls"] = json!([{"type":"future"}]);
+    for status in ["agent_resumed", "agent_created", "future_status"] {
+        let frame = json!({"type":"session","message":{"type":"status","payload":{
+            "status":status,"agentId":"agt_1","requestId":"r","agent":agent,"extra":42
+        }}});
+        let read = read_ws_outbound(&frame.to_string()).unwrap();
+        assert_eq!(serde_json::to_value(&read.data).unwrap(), frame);
+        if status == "future_status" {
+            assert!(read.skipped.is_empty());
+        } else {
+            assert_eq!(
+                paths(&read.skipped),
+                [
+                    "message.payload.agent.controls.0",
+                    "message.payload.agent.features.1"
+                ]
+            );
+        }
+    }
+}
+
+#[test]
+fn nested_snapshot_pruning_reports_features_controls_and_permissions() {
+    let mut agent = snapshot_fixture();
     agent["features"] = json!([{"type":"future"}]);
     agent["controls"] = json!([{"type":"future"}]);
     agent["pendingPermissions"] = json!([{"kind":"future"}]);

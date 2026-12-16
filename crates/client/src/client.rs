@@ -4064,7 +4064,7 @@ mod tests {
     async fn enhanced_session_requests_correlate_and_preserve_events_and_errors() {
         use serde_json::json;
         let home = tempfile::tempdir().unwrap();
-        let snapshot: Value = serde_json::from_str(
+        let mut snapshot: Value = serde_json::from_str(
             &fs::read_to_string(
                 crate::test_paths::manifest_dir()
                     .join("../../tests/fixtures/protocol/agent_snapshot.json"),
@@ -4072,6 +4072,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
+        snapshot["features"] = json!([{"type":"future"}]);
         let (listen, server) = scripted_daemon(OWNED_SERVER_INFO_FRAME, move |request| {
             let (kind, id) = request_message(request);
             let msg = &request["message"];
@@ -4119,7 +4120,12 @@ mod tests {
             };
             vec![session_frame(reply)]
         }).await;
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let captured = warnings.clone();
         let mut client = connect_fake(&listen, home.path()).await;
+        client.warning_sink = Some(Arc::new(move |line| {
+            captured.lock().unwrap().push(line.to_owned());
+        }));
         client.register_push_token("t", None).await.unwrap();
         client
             .send_client_heartbeat(ClientHeartbeatPayload {
@@ -4171,7 +4177,15 @@ mod tests {
             provider_handle_id: Some("s".into()),
             ..Default::default()
         };
-        assert_eq!(client.import_agent(options).await.unwrap().id, "agt_1");
+        let imported = client.import_agent(options).await.unwrap();
+        assert_eq!(imported.id, "agt_1");
+        assert!(imported.features.unwrap().is_empty());
+        assert_eq!(
+            warnings.lock().unwrap().as_slice(),
+            [
+                "paseo: Skipped message elements this client does not recognize (msgType=status, skipped=message.payload.agent.features.0)"
+            ]
+        );
         assert!(
             matches!(client.import_agent(Default::default()).await,Err(ClientError::Protocol{message}) if message=="already imported")
         );
