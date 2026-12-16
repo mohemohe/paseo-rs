@@ -82,7 +82,10 @@ impl State {
             return;
         };
         match event {
-            WebviewEvent::PageLoadStarted(_) => browser.load_started(),
+            WebviewEvent::PageLoadStarted(_) => {
+                browser.load_started();
+                self.browser_load_started(id);
+            }
             WebviewEvent::PageLoadFinished(url) => {
                 if browser.load_finished(&url) {
                     self.layout.dirty = true;
@@ -91,12 +94,26 @@ impl State {
             }
             WebviewEvent::TitleChanged(title) => browser.title_changed(title),
             WebviewEvent::Ipc(body) => {
-                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&body)
-                    && value["paseoLocation"] == 1
+                let value = serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default();
+                if value["paseoFocus"] == 1 {
+                    let displayed = WorkspaceTabSlot::Other(WorkspaceTab::Browser {
+                        browser_id: id.into(),
+                    });
+                    if let Some(pane_id) = self.selected_workspace_layout().and_then(|layout| {
+                        layout.panes().find_map(|(pane, _)| {
+                            (pane.selected.as_ref() == Some(&displayed)).then_some(pane.id)
+                        })
+                    }) {
+                        self.focus_pane(pane_id);
+                    }
+                } else if value["paseoLocation"] == 1
                     && let Some(href) = value["href"].as_str()
                     && browser.update_location(href).is_some()
                 {
                     self.layout.dirty = true;
+                    if !self.browser_automation.is_idle() {
+                        enqueue(&mut self.browser_page_loads, id, href.into());
+                    }
                 } else {
                     enqueue(&mut self.browser_ipc_inbox, id, body);
                 }

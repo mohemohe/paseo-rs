@@ -164,6 +164,7 @@ fn navigation_waits_for_load() {
             Reload => assert_eq!(host.navigation, "reload"),
             _ => assert!(host.script.contains("history[command]()")),
         }
+        assert!(runner.on_page_load_started("1", 98).is_empty());
         assert!(runner.on_page_load_finished("2", "", 99).is_empty());
         let mut expected = json!({"command":command,"browserId":"1"});
         if command == Navigate {
@@ -297,6 +298,8 @@ fn page_scripts() {
         let mut runner = AutomationRunner::default();
         assert!(runner.start(request(command, args), 0, &mut host).is_none());
         assert!(host.script.contains("call-42") && host.script.contains(&init_script()));
+        assert!(host.script.contains("DOMContentLoaded"));
+        assert!(host.script.contains("Date.now() > epochDeadline"));
         if !matches!(command, Snapshot | Back | Forward | Wait | Logs) {
             assert!(host.script.contains("@e1") && host.script.contains("resolve("));
         }
@@ -329,7 +332,10 @@ fn history_page_events() {
     node(&format!(
         r#"
 const assert = require("node:assert/strict");
-const handlers = new Map(), replies = [];
+const document = {{}};
+const handlers = new Map(), replies = [], timers = [];
+const setTimeout = (_, ms) => timers.push(ms);
+const clearTimeout = () => {{}};
 const window = {{
   addEventListener(type,fn) {{handlers.set(type,fn)}},
   removeEventListener(type,fn) {{if(handlers.get(type)===fn) handlers.delete(type)}},
@@ -338,12 +344,20 @@ const window = {{
 let event;
 const history = {{forward() {{ handlers.get(event)({{type:event}}); }} }};
 (async () => {{
+  window.navigation = {{canGoForward:false}};
+  await {script};
+  assert.equal(replies.pop().error.code, "browser_denied");
+  window.navigation.canGoForward = true;
   for(event of ["popstate","hashchange","pagehide"]) {{
     await {script};
     assert.equal(handlers.size,1); // Only the runtime error listener remains.
     if(event !== "pagehide") assert.deepEqual(replies.pop().result,{{}});
     assert.equal(replies.length,0);
   }}
+  assert.ok(!timers.includes(3000));
+  delete window.navigation;
+  await {script};
+  assert.ok(timers.includes(3000));
 }})();
 "#
     ));
@@ -359,6 +373,7 @@ const window = {
   ipc: {postMessage(s) {reply = JSON.parse(s)}},
   addEventListener(type, handler) {if (type === "error") onError = handler},
   removeEventListener() {},
+  navigation: {canGoBack:false},
   confirm() {return true}
 };
 const console = {log() {}};
@@ -450,7 +465,7 @@ fn history_first_completion_wins() {
                 host.script
                     .contains(r#"["popstate", "hashchange", "pagehide"]"#)
             );
-            assert!(host.script.contains("finish(), 1500"));
+            assert!(host.script.contains("finish(), 3000"));
             assert!(!host.script.contains("history.length"));
             let mut replies = Vec::new();
             if ipc_first {
@@ -480,9 +495,9 @@ fn wait_restarts_with_original_deadline() {
         &mut host,
     );
     assert!(runner.on_page_load_finished("2", "", 100).is_empty());
-    for now in [210, 610] {
-        assert!(runner.on_page_load_finished("1", "", now).is_empty());
-    }
+    assert!(runner.on_page_load_started("2", 150).is_empty());
+    assert!(runner.on_page_load_started("1", 210).is_empty());
+    assert!(runner.on_page_load_finished("1", "", 610).is_empty());
     {
         let scripts = host.scripts.borrow();
         assert_eq!(scripts.len(), 3);
@@ -533,7 +548,7 @@ fn evaluate_watchdog_is_independent() {
     node(&format!(
         r#"
 const assert = require("node:assert/strict");
-const replies = [];
+const replies = [], document = {{}};
 const window = {{addEventListener() {{}},ipc:{{postMessage(s) {{replies.push(JSON.parse(s))}}}}}};
 (async () => {{
   {expired};
@@ -561,10 +576,16 @@ fn location_and_automation_prefixes() {
         r#"
 const assert = require("node:assert/strict");
 const handlers = {{}}, bodies = [], location = {{href:"initial"}};
-const window = {{addEventListener(type,fn) {{ handlers[type]=fn; }},ipc:{{postMessage(s){{bodies.push(s)}}}}}};
+let now = 0;
+const performance = {{now: () => now}};
+const window = {{addEventListener(type,fn,options) {{
+  if(type==="pointerdown") assert.deepEqual(options,{{capture:true,passive:true}});
+  handlers[type]=fn; }},ipc:{{postMessage(s){{bodies.push(s)}}}}}};
 window.top = window;
 const history = {{pushState(url) {{location.href=url}},replaceState(url) {{location.href=url}}}};
 {init}
+handlers.pointerdown(); now=249; handlers.pointerdown(); now=250; handlers.pointerdown();
+assert.deepEqual(bodies.splice(0),Array(2).fill(JSON.stringify({{paseoFocus:1}})));
 history.pushState("one"); history.replaceState("two"); history.replaceState("two");
 location.href="three"; handlers.popstate(); handlers.hashchange();
 location.href="four"; handlers.hashchange();
@@ -579,4 +600,39 @@ assert.deepEqual(bodies,["one","two","three","four"].map(href=>JSON.stringify({{
             .is_empty()
     );
     assert!(!runner.is_idle());
+}
+
+#[test]
+fn wait_guard_and_dom_deadline() {
+    let script = scripts::build("wait", Wait, &json!({"text":"ready","timeoutMs":100}), 1000);
+    node(&format!(
+        r#"
+const assert = require("node:assert/strict");
+let now = 0;
+Date.now = () => now;
+const replies = [], listeners = [];
+const window = {{addEventListener() {{}}, ipc:{{postMessage(s) {{replies.push(JSON.parse(s))}}}}}};
+const document = {{
+  readyState:"loading", body:{{innerText:"ready"}},
+  addEventListener(type,fn,options) {{
+    assert.equal(type,"DOMContentLoaded");
+    assert.equal(options.once,true);
+    listeners.push(fn);
+  }}
+}};
+(async () => {{
+  const run = () => {script};
+  const pending = run();
+  await run();
+  assert.equal(listeners.length,1);
+  assert.equal(replies.length,0);
+  now = 1001;
+  listeners.pop()();
+  await pending;
+  assert.equal(replies.length,1);
+  assert.equal(replies[0].error.code,"browser_timeout");
+  assert.equal(window.__PASEO_BROWSER_AUTOMATION__.waits.size,0);
+}})();
+"#
+    ));
 }

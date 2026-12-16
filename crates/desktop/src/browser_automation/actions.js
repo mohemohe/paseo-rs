@@ -130,7 +130,17 @@
   const target = ref ? await actionable(ref, command === "type") : null;
   const result = target ? { ref, x: target.x, y: target.y } : {};
   if (command === "hover" || command === "click") {
-    for (const type of ["pointerover", "mouseover", "pointerenter", "mouseenter"]) mouse(target, type);
+    const path = [];
+    for (let hit = target.hit; hit; hit = hit.parentElement) {
+      path.push(hit);
+      if (hit === target.element) break;
+    }
+    mouse(target, "pointerover");
+    mouse(target, "mouseover");
+    for (const hit of path.reverse()) {
+      mouse({ ...target, hit }, "pointerenter");
+      mouse({ ...target, hit }, "mouseenter");
+    }
     move(target);
     if (command === "click") {
       for (let count = 1; count <= (args.doubleClick ? 2 : 1); count++) {
@@ -218,13 +228,11 @@
     const buttons = form.getRootNode().querySelectorAll(
       "button:not([type]),button[type=submit],input[type=submit],input[type=image]"
     );
-    const candidates = Array.from(buttons).filter(el => el.form === form);
-    const submitter = candidates.find(el => !el.matches(":disabled"));
+    const submitter = Array.from(buttons).find(el => el.form === form);
     if (submitter) {
-      submitter.click();
+      if (!submitter.matches(":disabled")) submitter.click();
       return;
     }
-    if (candidates.length) return;
     const fields = Array.from(form.elements).filter(el => el.matches("input") &&
       ["text", "search", "tel", "url", "email", "password", "date", "month", "week",
         "time", "datetime-local", "number"].includes(el.type));

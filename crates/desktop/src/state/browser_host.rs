@@ -57,6 +57,11 @@ impl State {
         }
     }
 
+    pub(super) fn browser_load_started(&mut self, id: &str) {
+        let replies = self.browser_automation.on_page_load_started(id, now_ms());
+        self.reply_browser(replies);
+    }
+
     pub(super) fn browser_tab_closed(&mut self, id: &str) {
         let replies = self.browser_automation.on_tab_closed(id);
         self.reply_browser(replies);
@@ -156,6 +161,13 @@ impl AutomationHost for State {
         }
         let workspace = workspace.to_owned();
         let id = self.insert_browser_tab(workspace.clone(), url.map(str::to_owned));
+        if let Err(error) = self.ensure_browser_view(&id, true) {
+            self.close_tab(&id);
+            return Err(error);
+        }
+        if let Some(browser) = self.browsers.get_mut(&id) {
+            browser.load_started();
+        }
         Ok((id, Some(workspace)))
     }
 
@@ -205,9 +217,19 @@ mod tests {
         }
     }
 
+    fn with_views() -> (State, FakeWebviews) {
+        let state = State::default();
+        let fake = FakeWebviews::new();
+        state
+            .browser_tabs
+            .borrow_mut()
+            .set_factory(Some(fake.factory()));
+        (state, fake)
+    }
+
     #[test]
     fn browser_host_targets_background_workspace_without_changing_focus() -> Result<(), String> {
-        let mut state = State::default();
+        let (mut state, fake) = with_views();
         let selected = state.selected_workspace.clone();
         let other = state
             .workspaces
@@ -220,7 +242,13 @@ mod tests {
         assert!(state.split_pane(crate::state::PaneDirection::Right));
         let (second, _) = state.new_tab(None, None)?;
         let active = state.active_tab.clone();
+        fake.take_calls();
         let (background, owner) = state.new_tab(Some(&other), Some("https://example.org/"))?;
+        assert!(
+            matches!(fake.take_calls().as_slice(), [(target, FakeCall::Create(spec))]
+            if target == &background && spec.url.as_deref() == Some("https://example.org/")
+            && spec.initial_bounds == [0., 0., 1280., 800.])
+        );
         assert_eq!(owner.as_ref(), Some(&other));
         assert_eq!(state.selected_workspace, selected);
         assert_eq!(state.active_tab, active);
@@ -228,15 +256,52 @@ mod tests {
         assert!(tabs.iter().any(|t| t.browser_id == background
             && t.workspace_id == owner
             && t.url == "https://example.org/"
+            && t.is_loading
             && !t.is_active));
+        state.apply_browser_event(
+            &background,
+            WebviewEvent::PageLoadFinished("https://example.org/".into()),
+        );
+        assert!(
+            state
+                .tabs()
+                .iter()
+                .any(|t| t.browser_id == background && !t.is_loading)
+        );
         assert!(tabs.iter().any(|t| t.browser_id == first && !t.is_active));
         assert!(tabs.iter().any(|t| t.browser_id == second && t.is_active));
         Ok(())
     }
 
     #[test]
+    fn browser_focus_ipc_targets_only_displayed_tabs() -> Result<(), String> {
+        let (mut state, _) = with_views();
+        let (hidden, _) = state.new_tab(None, None)?;
+        let (first, _) = state.new_tab(None, None)?;
+        assert!(state.split_pane(crate::state::PaneDirection::Right));
+        let (second, _) = state.new_tab(None, None)?;
+        let focus = || WebviewEvent::Ipc(r#"{"paseoFocus":1}"#.into());
+        state.apply_browser_event(&hidden, focus());
+        assert!(
+            state
+                .tabs()
+                .iter()
+                .any(|t| t.browser_id == second && t.is_active)
+        );
+        state.apply_browser_event(&first, focus());
+        assert!(
+            state
+                .tabs()
+                .iter()
+                .any(|t| t.browser_id == first && t.is_active)
+        );
+        assert!(state.browser_ipc_inbox.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn browser_host_lists_pane_selection_and_committed_addresses() -> Result<(), String> {
-        let mut state = State::default();
+        let (mut state, _) = with_views();
         let ws = state.selected_workspace.clone();
         assert!(state.new_tab(Some("missing"), None).is_err());
         let (first, owner) = state.new_tab(Some(&ws), Some("https://example.org/"))?;
@@ -270,12 +335,7 @@ mod tests {
 
     #[test]
     fn browser_host_dispatches_ipc_and_cancels_on_close() -> Result<(), String> {
-        let mut state = State::default();
-        let fake = FakeWebviews::new();
-        state
-            .browser_tabs
-            .borrow_mut()
-            .set_factory(Some(fake.factory()));
+        let (mut state, fake) = with_views();
         let (id, _) = state.new_tab(None, None)?;
         let (tx, rx) = std::sync::mpsc::channel();
         state.bridge_commands = Some(tx);
@@ -315,12 +375,7 @@ mod tests {
 
     #[test]
     fn browser_host_navigation_waits_for_a_fresh_load() -> Result<(), String> {
-        let mut state = State::default();
-        let fake = FakeWebviews::new();
-        state
-            .browser_tabs
-            .borrow_mut()
-            .set_factory(Some(fake.factory()));
+        let (mut state, fake) = with_views();
         let (id, _) = state.new_tab(None, None)?;
         state.apply_browser_event(
             &id,
@@ -345,14 +400,79 @@ mod tests {
     }
 
     #[test]
+    fn browser_fragment_navigation_completes_without_focusing_visible_view() -> Result<(), String> {
+        let (mut state, fake) = with_views();
+        state.browser_webview_available = true;
+        let url = "https://example.org/";
+        let (id, _) = state.new_tab(None, Some(url))?;
+        state.apply_browser_event(&id, WebviewEvent::PageLoadFinished(url.into()));
+        {
+            let mut views = state.browser_tabs.borrow_mut();
+            let sinks = views.sinks();
+            views.reconcile(
+                &[crate::browser_tabs::TabView {
+                    browser_id: id.clone(),
+                    url: Some(url.into()),
+                    rect: Some([0., 0., 640., 480.]),
+                }],
+                sinks,
+            );
+        }
+        fake.take_calls();
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.bridge_commands = Some(tx);
+        let href = "https://example.org/#next";
+        let mut navigate = request(Navigate, &id, "fragment");
+        navigate.command.args["url"] = json!(href);
+        state.start_browser_automation(navigate);
+        assert!(state.poll_browser_automation().is_some());
+        state.apply_browser_event(
+            &id,
+            WebviewEvent::Ipc(json!({"paseoLocation":1,"href":href}).to_string()),
+        );
+        let BridgeCommand::BrowserAutomationResponse(reply) = rx.try_recv().unwrap() else {
+            panic!("expected navigate response")
+        };
+        assert_eq!(reply.outcome.unwrap()["url"], href);
+        assert_eq!(
+            fake.take_calls(),
+            [(id.clone(), FakeCall::LoadUrl(href.into()))]
+        );
+        state.commit_browser_address(&id);
+        assert_eq!(
+            fake.take_calls(),
+            [
+                (id.clone(), FakeCall::LoadUrl(href.into())),
+                (id, FakeCall::Focus)
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn browser_wait_restarts_on_both_page_events() -> Result<(), String> {
+        let (mut state, fake) = with_views();
+        let (id, _) = state.new_tab(None, None)?;
+        let mut wait = request(Wait, &id, "pending-wait");
+        wait.command.args["text"] = json!("ready");
+        state.start_browser_automation(wait);
+        for event in [
+            WebviewEvent::PageLoadStarted("https://example.org/".into()),
+            WebviewEvent::PageLoadFinished("https://example.org/".into()),
+        ] {
+            fake.take_calls();
+            state.apply_browser_event(&id, event);
+            assert!(
+                matches!(fake.take_calls().as_slice(), [(target, FakeCall::Evaluate(script))] if target == &id && script.contains("pending-wait"))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn browser_workspace_removal_closes_pending_requests_and_drops_the_view() -> Result<(), String>
     {
-        let mut state = State::default();
-        let fake = FakeWebviews::new();
-        state
-            .browser_tabs
-            .borrow_mut()
-            .set_factory(Some(fake.factory()));
+        let (mut state, fake) = with_views();
         let (id, _) = state.new_tab(None, None)?;
         let (tx, rx) = std::sync::mpsc::channel();
         state.bridge_commands = Some(tx);

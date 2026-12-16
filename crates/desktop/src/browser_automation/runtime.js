@@ -1,6 +1,13 @@
 (() => {
   if (window.__PASEO_BROWSER_AUTOMATION__) return;
   if (window === window.top) {
+    let lastFocus = -Infinity;
+    window.addEventListener("pointerdown", () => {
+      const now = performance.now();
+      if (now - lastFocus < 250) return;
+      lastFocus = now;
+      window.ipc.postMessage(JSON.stringify({ paseoFocus: 1 }));
+    }, { capture: true, passive: true });
     let lastHref = location.href;
     function reportLocation() {
       if (location.href === lastHref) return;
@@ -52,6 +59,7 @@
   }
 
   const runtime = {
+    waits: new Set(),
     started: Object.create(null),
     // A synchronous result may arrive before WebKit runs the watchdog.
     awaitingWatchdog: new Set(),

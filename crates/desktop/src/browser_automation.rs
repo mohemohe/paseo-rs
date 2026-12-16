@@ -264,10 +264,23 @@ impl AutomationRunner {
         Some(reply)
     }
 
+    pub(crate) fn on_page_load_started(&mut self, browser_id: &str, now_ms: u64) -> Vec<Response> {
+        self.on_page_load(browser_id, None, now_ms)
+    }
+
     pub(crate) fn on_page_load_finished(
         &mut self,
         browser_id: &str,
         url: &str,
+        now_ms: u64,
+    ) -> Vec<Response> {
+        self.on_page_load(browser_id, Some(url), now_ms)
+    }
+
+    fn on_page_load(
+        &mut self,
+        browser_id: &str,
+        finished_url: Option<&str>,
         now_ms: u64,
     ) -> Vec<Response> {
         self.finish(|id, p| {
@@ -286,6 +299,7 @@ impl AutomationRunner {
                 let script = scripts::build(id, Wait, &args, wait.epoch_deadline);
                 return (wait.evaluate)(&script).err().map(|e| Err(unknown(e)));
             }
+            let url = finished_url?;
             if !p.navigation() {
                 return None;
             }

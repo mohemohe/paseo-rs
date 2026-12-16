@@ -198,9 +198,14 @@ impl BrowserTabs {
         if let Some(live) = self.live.get_mut(id) {
             live.view.load_url(url)?;
             live.url = Some(url.into());
-            if live.visible {
-                self.focus(id)?;
-            }
+        }
+        Ok(())
+    }
+
+    pub fn commit_address(&mut self, id: &str, url: &str) -> Result<(), String> {
+        self.navigate(id, url)?;
+        if self.live.get(id).is_some_and(|live| live.visible) {
+            self.focus(id)?;
         }
         Ok(())
     }

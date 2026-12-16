@@ -5264,7 +5264,7 @@ impl State {
                 browser.webview_error = self
                     .browser_tabs
                     .borrow_mut()
-                    .navigate(id, &browser.url)
+                    .commit_address(id, &browser.url)
                     .err();
             }
             self.layout.dirty = true;

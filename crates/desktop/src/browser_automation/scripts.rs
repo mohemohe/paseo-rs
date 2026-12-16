@@ -42,7 +42,10 @@ const EVALUATE: &str = r#"(async () => {
 
 const HISTORY: &str = r#"new Promise((done, reject) => {
   const events = ["popstate", "hashchange", "pagehide"];
-  const timer = setTimeout(() => finish(), 1500);
+  const available = command === "back" ? window.navigation?.canGoBack : window.navigation?.canGoForward;
+  let timer;
+  if (available === false) return finish();
+  if (available !== true) timer = setTimeout(() => finish(), 3000);
   function finish(event) {
     clearTimeout(timer);
     for (const type of events) window.removeEventListener(type, finish);
@@ -112,8 +115,16 @@ pub(super) fn build(id: &str, command: Command, args: &Value, deadline: u128) ->
       const command = {command}, args = {args};
       const resolve = runtime.resolve;
       function fail(code, message) {{ throw Object.assign(new Error(message), {{code}}); }}
+      if (command === "wait") {{
+        if (runtime.waits.has(callId)) return;
+        runtime.waits.add(callId);
+      }}
       runtime.begin(callId, epochDeadline - Date.now() + 500);
       try {{
+        if (document.readyState === "loading") {{
+          await new Promise(r => document.addEventListener("DOMContentLoaded", r, {{once:true}}));
+        }}
+        if (Date.now() > epochDeadline) fail("browser_timeout", "Browser command timed out.");
         {body}
       }} catch (e) {{
         const code = typeof e?.code === "string" && e.code.startsWith("browser_")
@@ -121,6 +132,7 @@ pub(super) fn build(id: &str, command: Command, args: &Value, deadline: u128) ->
         const message = String(e?.message ?? e).slice(0, 2000) || "Browser command failed.";
         runtime.reply(callId, {{ok:false, error:{{code, message}}}});
       }} finally {{
+        if (command === "wait") runtime.waits.delete(callId);
         runtime.end(callId);
       }}
     }})(() => ({function}
