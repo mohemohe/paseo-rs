@@ -227,6 +227,7 @@ impl WorkspaceView<'_> {
             WorkspaceTab::Setup => {
                 super::setup::panel(state, t).key(pane_key(id, "workspace-setup-panel"))
             }
+            WorkspaceTab::WorkingDiff => super::diff::panel(state, t),
             WorkspaceTab::File { path } => file_tab::panel(state, path, t, kit, id),
             WorkspaceTab::Browser { browser_id } => browser_tab(state, browser_id, t, kit, id),
             WorkspaceTab::PluginPanel {
@@ -1686,6 +1687,7 @@ fn other_tab(
             };
             (title, TabGlyph::Static(&icons::SQUARE_PEN))
         }
+        WorkspaceTab::WorkingDiff => ("変更".into(), TabGlyph::Static(&icons::GIT_BRANCH)),
         WorkspaceTab::Setup => ("セットアップ".into(), TabGlyph::Static(&icons::SETTINGS)),
         WorkspaceTab::File { path } => {
             help = Some(path.clone());

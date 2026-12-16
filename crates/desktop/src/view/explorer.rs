@@ -183,7 +183,7 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El 
                     icon_button("explorer-refresh", &icons::ROTATE_CW, "変更を更新", 28., 16., t.foreground_muted, t)
                         .on_press(State::explorer_refresh),
                 ),
-        ).child(changes(s, t));
+        ).child(changes(s, t, kit, layer));
     }
     for p in s.explorer_plugin_panels() {
         let id = ExplorerTab::Plugin {
@@ -220,22 +220,40 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El 
         .child(col().grow(1.).min_w(0.).h_full().child(tabs).child(body))
 }
 
-fn changes(s: &State, t: &Theme) -> El {
+fn changes(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
     let mut list = col()
         .key("explorer-changes")
         .grow(1.)
         .min_h(0.)
         .w_full()
         .scroll(ScrollSpec::default());
+    let too_large = s.explorer_model().is_some_and(|m| m.diff_too_large);
+    if too_large {
+        list.push_child(text("差分が大きすぎるため、すべての変更を表示できません。")
+            .px(8.).font(type_scale::base()).color(t.foreground_muted).wrap());
+    }
     let message = match s.explorer_model().and_then(|m| m.changes.as_ref()) {
         None => "変更を読み込み中...",
         Some(Err(message)) => message,
-        Some(Ok(files)) if files.is_empty() => "表示する変更はありません",
+        Some(Ok(files)) if files.is_empty() && !too_large => "表示する変更はありません",
         Some(Ok(files)) => {
             for file in files {
                 list.push_child(change_row(file, t));
             }
-            return list;
+            let target = s.explorer_model().and_then(|m| m.menu.as_ref())
+                .filter(|(path, _)| files.iter().any(|file| !file.is_deleted && file.path == *path));
+            let mut menu = context_menu("changes-menu", list, target.map(|v| v.1)).label("ファイル操作");
+            if let Some((path, _)) = target {
+                let path = path.clone();
+                menu = menu.item(MenuItem::new("ファイルを開く".to_owned())
+                    .key("changes-open-file")
+                    .on_select_tx(move |s: &mut State, _| {
+                        s.explorer_model_mut().menu = None;
+                        s.open_file_tab(&path);
+                    }));
+            }
+            return menu.on_close(|s: &mut State| s.explorer_model_mut().menu = None)
+                .build(kit, layer);
         }
     };
     list.child(text(message.to_owned()).px(8.).font(type_scale::base()).color(t.foreground_muted).wrap())
@@ -271,12 +289,19 @@ fn change_row(file: &paseo_protocol::checkout::ParsedDiffFile, t: &Theme) -> El 
         .child(text(status).font(type_scale::sm()).color(color))
         .child(text(format!("+{}", file.additions)).font(type_scale::sm()).color(t.status_success))
         .child(text(format!("−{}", file.deletions)).font(type_scale::sm()).color(t.status_danger));
-    if file.is_deleted {
+    let item = if file.is_deleted {
         item
     } else {
-        item.role("button").hover_fill(t.surface_hover)
-            .on_press(move |s: &mut State| s.open_file_tab(&path))
-    }
+        let target = path.clone();
+        item.on_secondary_press(move |s: &mut State, p, _| {
+            s.explorer_model_mut().menu = Some((target.clone(), p));
+        })
+    };
+    item.role("button").hover_fill(t.surface_hover)
+        .on_press_tx(move |s: &mut State, tx| {
+            s.open_working_diff(&path);
+            tx.scroll_center(format!("working-diff-header-{path}"));
+        })
 }
 
 fn toolbar(s: &State, m: &Model, t: &Theme) -> El {

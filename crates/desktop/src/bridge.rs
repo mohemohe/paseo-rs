@@ -453,6 +453,9 @@ pub enum BridgeCommand {
         cwd: String,
         generation: u64,
     },
+    ExplorerChangesUnsubscribe {
+        workspace: String,
+    },
     ExplorerList {
         workspace: String,
         cwd: String,
@@ -904,6 +907,7 @@ impl std::fmt::Debug for BridgeCommand {
             Self::File(_) => formatter.write_str("File(..)"),
             BridgeCommand::ExplorerList { .. }
             | BridgeCommand::ExplorerChanges { .. }
+            | BridgeCommand::ExplorerChangesUnsubscribe { .. }
             | BridgeCommand::ExplorerSearch { .. }
             | BridgeCommand::ExplorerCreate { .. }
             | BridgeCommand::ExplorerRename { .. }
@@ -1205,7 +1209,11 @@ fn file_tab_never_edits_binary_oversized_or_partial_content() {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExplorerReply {
-    Changes(Vec<paseo_protocol::checkout::ParsedDiffFile>),
+    Changes {
+        files: Vec<paseo_protocol::ParsedDiffFile>,
+        diff_too_large: bool,
+        subscribed: bool,
+    },
     CheckoutUpdated,
     Downloaded,
     Listed(Vec<paseo_protocol::FileExplorerEntry>),
@@ -1548,6 +1556,106 @@ async fn download_over_session(
     Ok(bytes)
 }
 
+fn changes_snapshot(
+    subscribed: bool,
+    files: Vec<paseo_protocol::ParsedDiffFile>,
+    diff_too_large: Option<bool>,
+    error: Option<paseo_protocol::CheckoutError>,
+) -> Result<ExplorerReply, String> {
+    if let Some(error) = error {
+        return Err(match error.code {
+            paseo_protocol::CheckoutErrorCode::NotGitRepo => "Git リポジトリではありません".into(),
+            _ => error.message,
+        });
+    }
+    Ok(ExplorerReply::Changes {
+        files,
+        diff_too_large: diff_too_large.unwrap_or_default(),
+        subscribed,
+    })
+}
+
+struct DiffSubscription {
+    wire_id: String,
+    generation: u64,
+}
+
+// The workspace and generation identify a Changes surface locally. Wire ids
+// are scoped to a single control socket, including across reconnects.
+#[derive(Default)]
+struct DiffSubscriptions(HashMap<String, DiffSubscription>);
+
+impl DiffSubscriptions {
+    async fn unsubscribe(&mut self, client: &mut DaemonClient, workspace: &str) {
+        if let Some(old) = self.0.remove(workspace) {
+            let _ = client.unsubscribe_checkout_diff(&old.wire_id).await;
+        }
+    }
+
+    async fn subscribe(
+        &mut self,
+        client: &mut DaemonClient,
+        workspace: &str,
+        cwd: &str,
+        generation: u64,
+    ) -> Result<ExplorerReply, String> {
+        self.unsubscribe(client, workspace).await;
+        let compare = paseo_protocol::CheckoutDiffCompare {
+            mode: paseo_protocol::CheckoutDiffMode::Uncommitted,
+            base_ref: None,
+            ignore_whitespace: None,
+        };
+        let requested = (!client.owned_subscriptions()).then(new_request_id);
+        if let Ok(payload) = client
+            .subscribe_checkout_diff(cwd, compare.clone(), requested)
+            .await
+        {
+            if payload.error.0.is_none() {
+                self.0.insert(
+                    workspace.to_owned(),
+                    DiffSubscription {
+                        wire_id: payload.subscription_id,
+                        generation,
+                    },
+                );
+                return changes_snapshot(true, payload.files, payload.diff_too_large, None);
+            }
+            // A failed initial snapshot can still leave a watcher installed.
+            let _ = client
+                .unsubscribe_checkout_diff(&payload.subscription_id)
+                .await;
+        }
+
+        // Older daemons may only support a one-shot diff.
+        let id = new_request_id();
+        let request = paseo_client::checkout_diff_get_request(&id, cwd, compare);
+        let SessionOutboundMessage::CheckoutDiffGetResponse { payload } = client
+            .request(request, &id)
+            .await
+            .map_err(|err| err.to_string())?
+        else {
+            return Err("差分を取得できませんでした".into());
+        };
+        changes_snapshot(false, payload.files, payload.diff_too_large, payload.error.0)
+    }
+
+    fn update(
+        &self,
+        payload: paseo_protocol::CheckoutDiffSubscriptionPayload,
+    ) -> Option<BridgeEvent> {
+        let (workspace, subscription) = self
+            .0
+            .iter()
+            .find(|(_, sub)| sub.wire_id == payload.subscription_id)?;
+        Some(BridgeEvent::Explorer {
+            workspace: workspace.clone(),
+            path: crate::explorer::ROOT.into(),
+            generation: subscription.generation,
+            result: changes_snapshot(true, payload.files, payload.diff_too_large, payload.error.0),
+        })
+    }
+}
+
 async fn execute_explorer(
     client: &mut DaemonClient,
     command: &BridgeCommand,
@@ -1562,41 +1670,6 @@ async fn execute_explorer(
         }
     };
     match command {
-        BridgeCommand::ExplorerChanges { cwd, .. } => {
-            use paseo_protocol::checkout::{CheckoutDiffCompare, CheckoutDiffMode};
-            let id = new_request_id();
-            let request = paseo_client::checkout_diff_get_request(
-                &id,
-                cwd,
-                CheckoutDiffCompare {
-                    mode: CheckoutDiffMode::Uncommitted,
-                    base_ref: None,
-                    ignore_whitespace: None,
-                },
-            );
-            let SessionOutboundMessage::CheckoutDiffGetResponse { payload } =
-                client.request(request, &id).await.map_err(failure)?
-            else {
-                return Err("差分を取得できませんでした".into());
-            };
-            if let Some(error) = payload.error.0 {
-                return Err(match error.code {
-                    paseo_protocol::CheckoutErrorCode::NotGitRepo => {
-                        "Git リポジトリではありません".into()
-                    }
-                    _ => error.message,
-                });
-            }
-            if payload.diff_too_large == Some(true) && payload.files.is_empty() {
-                return Err("差分が大きすぎるため表示できません".into());
-            }
-            let mut files = payload.files;
-            // Only summaries are needed for the explorer.
-            for file in &mut files {
-                file.hunks = Vec::new();
-            }
-            Ok(Changes(files))
-        }
         BridgeCommand::ExplorerList { cwd, path, .. } => {
             let r = client
                 .list_directory(cwd, Some(path))
@@ -4054,7 +4127,11 @@ fn drain_disconnected_commands(
 ) -> bool {
     loop {
         match commands.try_recv() {
-            Ok(BridgeCommand::WatchFiles(_) | BridgeCommand::File(_)) => {}
+            Ok(
+                BridgeCommand::WatchFiles(_)
+                | BridgeCommand::File(_)
+                | BridgeCommand::ExplorerChangesUnsubscribe { .. },
+            ) => {}
             Ok(BridgeCommand::Schedule(request)) => {
                 let _ = emit(
                     events,
@@ -5665,6 +5742,7 @@ async fn run_connected(
                         }
                         Ok(command @ (BridgeCommand::ExplorerList { .. }
                             | BridgeCommand::ExplorerChanges { .. }
+                            | BridgeCommand::ExplorerChangesUnsubscribe { .. }
                             | BridgeCommand::ExplorerSearch { .. }
                             | BridgeCommand::ExplorerCreate { .. }
                             | BridgeCommand::ExplorerRename { .. }
@@ -6502,7 +6580,11 @@ fn queue_control_request(
     const FULL: &str = "The daemon command queue is full";
     let event = match error.into_inner() {
         ControlCommand::Schedule(request) => BridgeEvent::Schedule(request, Err(FULL.into())),
-        ControlCommand::Explorer(command) => explorer_event(*command, Err(FULL.into())),
+        ControlCommand::Explorer(command)
+            if !matches!(*command, BridgeCommand::ExplorerChangesUnsubscribe { .. }) =>
+        {
+            explorer_event(*command, Err(FULL.into()))
+        }
         ControlCommand::FetchProviders { generation, .. } => BridgeEvent::ProvidersFailed {
             generation,
             message: FULL.to_owned(),
@@ -6791,6 +6873,7 @@ fn command_activity(
 // next_session_message keeps partial reads on the client across cancellation.
 async fn next_command_activity(
     clients: &mut [DaemonClient],
+    diffs: Option<&DiffSubscriptions>,
 ) -> Result<ControlEvent, paseo_client::ClientError> {
     loop {
         let (index, message) = std::future::poll_fn(|cx| {
@@ -6803,6 +6886,12 @@ async fn next_command_activity(
             std::task::Poll::Pending
         })
         .await;
+        if let Ok(SessionOutboundMessage::CheckoutDiffUpdate { payload }) = message {
+            if let Some(event) = diffs.and_then(|subscriptions| subscriptions.update(*payload)) {
+                return Ok(ControlEvent::Emit(Box::new(event)));
+            }
+            continue;
+        }
         let server = clients[index].server_info().server_id.as_str();
         if let Some(event) = command_activity(server, message)? {
             return Ok(event);
@@ -6848,7 +6937,7 @@ async fn composer_loop(
             ));
         }
         tokio::select! {
-            activity = next_command_activity(&mut idle), if commands_open && !idle.is_empty() => {
+            activity = next_command_activity(&mut idle, None), if commands_open && !idle.is_empty() => {
                 let Ok(event) = activity else {
                     let _ = events.send(ControlEvent::ComposerClosed).await;
                     return;
@@ -7202,13 +7291,14 @@ async fn control_loop(
     // Local ids exist before the subscribe round trip so a tab can close while
     // opening. Only the ids returned by this socket's daemon go on the wire.
     let mut file_subscriptions = HashMap::<String, String>::new();
+    let mut diffs = DiffSubscriptions::default();
     loop {
         let command = tokio::select! {
             command = commands.recv() => {
                 let Some(command) = command else { return };
                 command
             }
-            activity = next_command_activity(std::slice::from_mut(&mut client)) => {
+            activity = next_command_activity(std::slice::from_mut(&mut client), Some(&diffs)) => {
                 let Ok(mut event) = activity else {
                     let _ = events.send(ControlEvent::ControlClosed).await;
                     return;
@@ -7360,8 +7450,24 @@ async fn control_loop(
                 }
             }
             ControlCommand::Explorer(command) => {
-                let result = if let BridgeCommand::ExplorerDownload {
-                    cwd, path, destination, ..
+                if let BridgeCommand::ExplorerChangesUnsubscribe { workspace } = &*command {
+                    diffs.unsubscribe(&mut client, workspace).await;
+                    continue;
+                }
+                let result = if let BridgeCommand::ExplorerChanges {
+                    workspace,
+                    cwd,
+                    generation,
+                } = &*command
+                {
+                    diffs
+                        .subscribe(&mut client, workspace, cwd, *generation)
+                        .await
+                } else if let BridgeCommand::ExplorerDownload {
+                    cwd,
+                    path,
+                    destination,
+                    ..
                 } = &*command
                     && let Some(transport) = download_transport(&connector.endpoint)
                 {

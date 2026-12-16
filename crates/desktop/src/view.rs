@@ -10,6 +10,7 @@ pub(crate) mod add_project;
 mod command_center;
 mod composer;
 mod diagnostics;
+mod diff;
 mod explorer;
 mod header_actions;
 mod history;

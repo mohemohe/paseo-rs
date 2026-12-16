@@ -330,6 +330,7 @@ impl ThemePreference {
 /// A tab of the selected workspace other than one of its agents.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkspaceTab {
+    WorkingDiff,
     File { path: String },
     /// The workspace's setup commands and their live output.
     Setup,
@@ -357,6 +358,7 @@ impl WorkspaceTab {
     pub fn key(&self) -> String {
         match self {
             Self::Browser { browser_id } => format!("tab-browser-{browser_id}"),
+            Self::WorkingDiff => "tab-working-diff".into(),
             Self::Setup => "tab-setup".into(),
             Self::File { path } => format!("tab-file-{path}"),
             Self::NewAgent { id } => format!("tab-new-agent-{id}"),
@@ -2099,6 +2101,7 @@ impl State {
     }
 
     pub(crate) fn sync_settings_screen(&mut self) {
+        self.sync_changes();
         let visible = self.page == Page::Settings
             && self.settings_section == SettingsSection::Plugins
             && self.managed_host.is_none()
@@ -2686,7 +2689,13 @@ impl State {
                         .any(|old| old.id == w.id && old.path == w.path)
             })
         };
-        self.explorers.retain(|id, _| retained(id));
+        self.explorers.retain(|id, model| {
+            if retained(id) {
+                return true;
+            }
+            model.stop_changes(id, self.bridge_commands.as_ref());
+            false
+        });
         self.files.retain(|(id, _), file| {
             if retained(id) {
                 return true;
@@ -3553,6 +3562,7 @@ impl State {
     pub(crate) fn sync_composer_owner(&mut self) {
         self.remember_workspace_tab();
         if self.live_mode {
+            self.sync_changes();
             self.sync_timeline_selection(false);
         }
         let selected = self.selected_composer_key();
@@ -4865,7 +4875,7 @@ pub(crate) fn close_settings(state: &mut State) {
     state.sync_settings_screen();
 }
 
-fn open_workspace_tab(state: &mut State, tab: WorkspaceTab) {
+pub(crate) fn open_workspace_tab(state: &mut State, tab: WorkspaceTab) {
     state.history_controls.reopening = None;
     state.open_menu = None;
     if state.selected_workspace().is_none() {

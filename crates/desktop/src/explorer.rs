@@ -3,7 +3,7 @@
 use crate::{
     State,
     bridge::{BridgeCommand, ExplorerReply},
-    state::ConnectionStatus,
+    state::{ConnectionStatus, Page, WorkspaceTab, WorkspaceTabSlot, open_workspace_tab},
 };
 pub(crate) use paseo_protocol::{FileExplorerEntry as Entry, FileExplorerEntryKind as Kind};
 use std::collections::{BTreeMap, BTreeSet};
@@ -67,6 +67,9 @@ pub(crate) enum Draft {
 pub(crate) struct Model {
     changes_selected: bool,
     changes_request: Option<u64>,
+    changes_fallback: bool,
+    pub(crate) diff_too_large: bool,
+    pub(crate) collapsed_diffs: BTreeSet<String>,
     pub(crate) changes: Option<Result<Vec<paseo_protocol::checkout::ParsedDiffFile>, String>>,
     pub(crate) listings: BTreeMap<String, Listing>,
     pub(crate) expanded: BTreeSet<String>,
@@ -93,6 +96,9 @@ impl Default for Model {
             listings: BTreeMap::new(),
             changes_selected: false,
             changes_request: None,
+            changes_fallback: false,
+            diff_too_large: false,
+            collapsed_diffs: BTreeSet::new(),
             changes: None,
             expanded: BTreeSet::new(),
             selected: None,
@@ -138,6 +144,18 @@ pub(crate) fn under(path: &str, base: &str) -> bool {
 }
 
 impl Model {
+    pub(crate) fn stop_changes(
+        &mut self,
+        workspace: &str,
+        tx: Option<&std::sync::mpsc::Sender<BridgeCommand>>,
+    ) {
+        if self.changes_request.take().is_some() && let Some(tx) = tx {
+            let _ = tx.send(BridgeCommand::ExplorerChangesUnsubscribe {
+                workspace: workspace.into(),
+            });
+        }
+    }
+
     pub(crate) fn filtering(&self) -> bool {
         !self.search.text.trim().is_empty()
     }
@@ -357,6 +375,7 @@ impl State {
     }
 
     pub(crate) fn select_explorer_tab(&mut self, tab: ExplorerTab) {
+        self.explorer_model_mut().menu = None;
         self.explorer_model_mut().changes_selected = tab == ExplorerTab::Changes;
         match tab {
             ExplorerTab::Files | ExplorerTab::Changes => {
@@ -375,10 +394,7 @@ impl State {
     }
 
     pub(crate) fn ensure_explorer_root(&mut self) {
-        if self.explorer_open && self.explorer_tab() == ExplorerTab::Changes {
-            self.refresh_changes();
-            return;
-        }
+        self.sync_changes();
         if self.explorer_open
             && self.explorer_tab() == ExplorerTab::Files
             && self.selected_workspace().is_some()
@@ -389,10 +405,10 @@ impl State {
     }
 
     pub(crate) fn reconnect_explorer(&mut self) {
-        if self.explorer_open && self.explorer_tab() == ExplorerTab::Changes {
-            self.refresh_changes();
-            return;
+        if let Some(m) = self.explorers.get_mut(&self.selected_workspace) {
+            m.changes_request = None;
         }
+        self.sync_changes();
         if self.explorer_open
             && self.explorer_tab() == ExplorerTab::Files
             && self.selected_workspace().is_some()
@@ -523,6 +539,41 @@ impl State {
         }
     }
 
+    pub(crate) fn open_working_diff(&mut self, path: &str) {
+        self.explorer_model_mut().collapsed_diffs.remove(path);
+        open_workspace_tab(self, WorkspaceTab::WorkingDiff);
+    }
+
+    pub(crate) fn toggle_diff_file(&mut self, path: &str) {
+        let collapsed = &mut self.explorer_model_mut().collapsed_diffs;
+        if !collapsed.remove(path) {
+            collapsed.insert(path.into());
+        }
+    }
+
+    // Every visible pane shares the explorer's uncommitted snapshot.
+    pub(crate) fn sync_changes(&mut self) {
+        if !self.live_mode {
+            return;
+        }
+        let needed = self.page == Page::Workspace && self.is_connected()
+            && ((self.explorer_open && self.explorer_tab() == ExplorerTab::Changes)
+                || self.selected_workspace_layout().is_some_and(|layout| {
+                    layout.panes().any(|(pane, _)| matches!(
+                        pane.selected,
+                        Some(WorkspaceTabSlot::Other(WorkspaceTab::WorkingDiff))
+                    ))
+                }));
+        for (id, model) in &mut self.explorers {
+            if !needed || *id != self.selected_workspace {
+                model.stop_changes(id, self.bridge_commands.as_ref());
+            }
+        }
+        if needed && self.explorer_model().is_none_or(|m| m.changes_request.is_none()) {
+            self.refresh_changes();
+        }
+    }
+
     fn refresh_changes(&mut self) {
         if !self.live_mode {
             return;
@@ -533,7 +584,9 @@ impl State {
         self.explorer_generation += 1;
         let generation = self.explorer_generation;
         let workspace = self.selected_workspace.clone();
-        self.explorer_model_mut().changes_request = Some(generation);
+        let m = self.explorer_model_mut();
+        m.changes_request = Some(generation);
+        m.changes_fallback = false;
         let command = BridgeCommand::ExplorerChanges {
             workspace: workspace.clone(),
             cwd,
@@ -946,7 +999,9 @@ impl State {
         result: Result<ExplorerReply, String>,
     ) {
         if matches!(result, Ok(ExplorerReply::CheckoutUpdated)) {
-            if self.explorer_open && id == self.selected_workspace && self.explorer_tab() == ExplorerTab::Changes {
+            if id == self.selected_workspace
+                && self.explorer_model().is_some_and(|m| m.changes_request.is_some() && m.changes_fallback)
+            {
                 self.refresh_changes();
             }
             return;
@@ -955,10 +1010,17 @@ impl State {
             return;
         };
         if m.changes_request == Some(generation) {
-            m.changes_request = None;
             m.changes = Some(match result {
-                Ok(ExplorerReply::Changes(files)) => Ok(files),
-                Err(message) => Err(message),
+                Ok(ExplorerReply::Changes { files, diff_too_large, subscribed }) => {
+                    m.changes_fallback = !subscribed;
+                    m.diff_too_large = diff_too_large;
+                    Ok(files)
+                }
+                Err(message) => {
+                    m.diff_too_large = false;
+                    m.changes_fallback = true;
+                    Err(message)
+                }
                 _ => return,
             });
             return;

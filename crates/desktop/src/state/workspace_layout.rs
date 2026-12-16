@@ -48,6 +48,7 @@ struct Tabs {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 enum TabId {
+    WorkingDiff { working_diff: () },
     File { path: String },
     Setup { setup: () },
     Agent(String),
@@ -61,6 +62,9 @@ impl TabId {
         browsers: &BTreeMap<String, BrowserState>,
     ) -> Option<Self> {
         match slot {
+            WorkspaceTabSlot::Other(WorkspaceTab::WorkingDiff) => {
+                Some(Self::WorkingDiff { working_diff: () })
+            }
             WorkspaceTabSlot::Other(WorkspaceTab::File { path }) => {
                 Some(Self::File { path: path.clone() })
             }
@@ -84,6 +88,7 @@ impl TabId {
     fn slot(&self) -> WorkspaceTabSlot {
         match self {
             Self::File { path } => WorkspaceTabSlot::Other(WorkspaceTab::File { path: path.clone() }),
+            Self::WorkingDiff { .. } => WorkspaceTabSlot::Other(WorkspaceTab::WorkingDiff),
             Self::Setup { .. } => WorkspaceTabSlot::Other(WorkspaceTab::Setup),
             Self::Agent(id) => WorkspaceTabSlot::Agent(id.clone()),
             Self::Browser { browser_id, .. } => WorkspaceTabSlot::Other(WorkspaceTab::Browser {

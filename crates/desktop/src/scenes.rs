@@ -1200,6 +1200,92 @@ pub(crate) fn explorer_files(s: &mut State) {
     m.selected = Some("src/main.rs".into());
 }
 
+pub(crate) fn working_diff_scene(s: &mut State) {
+    use paseo_protocol::checkout::{
+        DiffFileStatus, DiffHunk, DiffLine,
+        DiffLineType::{self, Add, Context, Header, Remove},
+        ParsedDiffFile,
+    };
+
+    let hunk = |old_start, new_start, body: &[(DiffLineType, &str)]| {
+        let old_count = body.iter().filter(|(kind, _)| *kind != Add).count() as f64;
+        let new_count = body.iter().filter(|(kind, _)| *kind != Remove).count() as f64;
+        let mut lines = vec![DiffLine {
+            r#type: Header,
+            content: format!("@@ -{old_start},{old_count} +{new_start},{new_count} @@"),
+            tokens: None,
+        }];
+        lines.extend(body.iter().map(|&(kind, content)| DiffLine {
+            r#type: kind,
+            content: content.into(),
+            tokens: None,
+        }));
+        DiffHunk {
+            old_start,
+            old_count,
+            new_start,
+            new_count,
+            lines,
+        }
+    };
+    let binary = ParsedDiffFile {
+        path: "assets/icon.png".into(),
+        old_path: None,
+        is_new: false,
+        is_deleted: false,
+        additions: 0.,
+        deletions: 0.,
+        hunks: vec![],
+        status: Some(DiffFileStatus::Binary),
+    };
+    explorer_files(s);
+    s.select_explorer_tab(crate::explorer::ExplorerTab::Changes);
+    s.explorer_model_mut().changes = Some(Ok(vec![
+        ParsedDiffFile {
+            path: "src/lib.rs".into(),
+            is_new: true,
+            additions: 1.,
+            hunks: vec![hunk(0., 1., &[(Add, "pub const PORT: u16 = 8080;")])],
+            status: None,
+            ..binary.clone()
+        },
+        ParsedDiffFile {
+            path: "src/main.rs".into(),
+            additions: 2.,
+            deletions: 2.,
+            hunks: vec![
+                hunk(
+                    1.,
+                    1.,
+                    &[(Remove, "const PORT: u16 = 3000;"), (Add, "use paseo::PORT;")],
+                ),
+                hunk(
+                    24.,
+                    24.,
+                    &[
+                        (Context, "fn main() {"),
+                        (Remove, "    serve(3000);"),
+                        (Add, "    serve(PORT);"),
+                        (Context, "}"),
+                    ],
+                ),
+            ],
+            status: None,
+            ..binary.clone()
+        },
+        ParsedDiffFile {
+            path: "config/dev.env".into(),
+            is_deleted: true,
+            deletions: 1.,
+            hunks: vec![hunk(1., 0., &[(Remove, "PORT=3000")])],
+            status: None,
+            ..binary.clone()
+        },
+        binary,
+    ]));
+    s.open_working_diff("src/lib.rs");
+}
+
 pub(crate) static SCENES: SceneTable = &[
     ("default", default_scene),
     ("split-panes", split_panes_scene),
@@ -1242,6 +1328,7 @@ pub(crate) static SCENES: SceneTable = &[
             },
         ]));
     }),
+    ("working-diff", working_diff_scene),
     ("explorer-search", |s| {
         explorer_files(s);
         let m = s.explorer_model_mut();

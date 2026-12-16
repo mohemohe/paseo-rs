@@ -62,8 +62,7 @@ async fn explorer_round_trip() {
             _ => {}
         }
     }
-    let request = |command: Command, expected: u64| {
-        bridge.commands.send(command).unwrap();
+    let receive = |expected: u64| {
         loop {
             match next() {
                 BridgeEvent::Explorer {
@@ -82,6 +81,10 @@ async fn explorer_round_trip() {
                 _ => {}
             }
         }
+    };
+    let request = |command: Command, expected: u64| {
+        bridge.commands.send(command).unwrap();
+        receive(expected)
     };
     let listing = |generation| {
         let ExplorerReply::Listed(entries) = request(
@@ -233,9 +236,13 @@ async fn explorer_round_trip() {
     std::fs::write(&tracked, "before\n").unwrap();
     git(&["add", "tracked.txt"]);
     git(&["commit", "-m", "initial"]);
-    std::fs::write(tracked, "after\n").unwrap();
+    std::fs::write(&tracked, "after\n").unwrap();
     std::fs::write(repo.path().join("new.txt"), "added\n").unwrap();
-    let ExplorerReply::Changes(files) = request(
+    let ExplorerReply::Changes {
+        files,
+        diff_too_large: false,
+        subscribed: true,
+    } = request(
         Command::ExplorerChanges {
             workspace: "test".into(),
             cwd: repo.path().to_string_lossy().into_owned(),
@@ -249,7 +256,34 @@ async fn explorer_round_trip() {
     let modified = files.iter().find(|f| f.path == "tracked.txt").unwrap();
     assert!(!modified.is_new && !modified.is_deleted);
     assert_eq!((modified.additions, modified.deletions), (1., 1.));
+    assert!(modified.hunks[0].lines.iter().any(|line| line.content == "after"));
     assert!(files.iter().any(|f| f.is_new && f.path == "new.txt"));
+
+    // Restore the tracked file without requesting a refresh. The unsolicited snapshot
+    // must still include the unchanged, untracked file and its full diff.
+    std::fs::write(&tracked, "before\n").unwrap();
+    loop {
+        let ExplorerReply::Changes {
+            files,
+            diff_too_large: false,
+            subscribed: true,
+        } = receive(100)
+        else {
+            panic!("expected live changes");
+        };
+        if files.iter().any(|file| file.path == "tracked.txt") {
+            continue;
+        }
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "new.txt");
+        assert!(
+            files[0].hunks[0]
+                .lines
+                .iter()
+                .any(|line| line.content == "added")
+        );
+        break;
+    }
     assert!(bridge.shutdown(Duration::from_secs(4)));
     tokio::time::timeout(TIMEOUT, daemon.shutdown())
         .await
