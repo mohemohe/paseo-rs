@@ -39,7 +39,7 @@ const PNG: &[u8] = &[
 ];
 const PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
 
-async fn connect(listen: &str, client_home: &Path) -> DaemonClient {
+pub(super) async fn connect(listen: &str, client_home: &Path) -> DaemonClient {
     DaemonClient::connect(
         listen,
         client_home,
@@ -94,9 +94,13 @@ async fn wait_until<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
 
 /// Runs the composer scenario against the daemon at `listen`, whose state home is
 /// `daemon_home`. Returns the live config control requests the fake recorded.
-async fn composer_scenario(listen: &str, daemon_home: &Path) -> Vec<Value> {
+async fn composer_scenario(listen: &str, daemon_home: &Path, upstream: bool) -> Vec<Value> {
     let client_home = tempfile::tempdir().expect("client home");
-    let workdir = tempfile::tempdir().expect("agent cwd");
+    let workdir = if upstream {
+        interop::scratch()
+    } else {
+        tempfile::tempdir().expect("agent cwd")
+    };
     let cwd = workdir.path().to_string_lossy().into_owned();
     let record_dir = workdir.path().join("fake-claude-record");
     let mut client = connect(listen, client_home.path()).await;
@@ -123,6 +127,12 @@ async fn composer_scenario(listen: &str, daemon_home: &Path) -> Vec<Value> {
         tokio::time::sleep(Duration::from_millis(200)).await;
     };
     let models = claude.models.as_ref().expect("Claude models");
+    if upstream {
+        assert!(
+            models.iter().any(|model| model.id == "claude-mythos-5-2"),
+            "{models:?}"
+        );
+    }
     let opus = models
         .iter()
         .find(|model| model.id == "claude-opus-5-5")
@@ -225,7 +235,7 @@ async fn composer_scenario(listen: &str, daemon_home: &Path) -> Vec<Value> {
     .unwrap()
     .expect("timeline subscription");
     let create = |request_id: &str| {
-        serde_json::from_value::<SessionInboundMessage>(json!({
+        let mut message = json!({
             "type": "agent.create.request",
             "agentId": source_id,
             "requestId": request_id,
@@ -246,8 +256,14 @@ async fn composer_scenario(listen: &str, daemon_home: &Path) -> Vec<Value> {
             "clientMessageId": format!("{source_id}:initial-message"),
             "initialPrompt": "describe the image",
             "attachments": [image],
-        }))
-        .expect("create request decodes")
+        });
+        if upstream {
+            // The launcher disables daemon-wide tools. Supply an HTTP tool server
+            // per agent so the SDK requires its MCP acknowledgement on this turn.
+            message["config"]["mcpServers"] =
+                json!({"fixture":{"type":"http","url":"http://127.0.0.1:1/mcp"}});
+        }
+        serde_json::from_value::<SessionInboundMessage>(message).expect("create request decodes")
     };
     let created = payload(&request(&mut client, create).await);
     assert!(created["error"].is_null(), "{created}");
@@ -307,8 +323,16 @@ async fn composer_scenario(listen: &str, daemon_home: &Path) -> Vec<Value> {
     })
     .await
     .expect("live turn_completed");
+    if upstream {
+        let frames = read_json_lines(&record_dir.join("stdin.jsonl"));
+        assert_eq!(
+            frames[0]["request"]["mcpServers"]["fixture"]["type"],
+            "http"
+        );
+    }
     observer.close().await;
-    fork_into_workspace(&mut client, &agent_id, &completion, workdir.path()).await;
+    let (fork_id, fork_workspace) =
+        fork_into_workspace(&mut client, &agent_id, &completion, workdir.path()).await;
 
     let launched = read_json_lines(&record_dir.join("controls.jsonl")).len();
 
@@ -351,6 +375,15 @@ async fn composer_scenario(listen: &str, daemon_home: &Path) -> Vec<Value> {
         (controls.len() >= launched + 4).then_some(controls)
     })
     .await;
+    if upstream {
+        let workspace = agent["workspaceId"].as_str().expect("source workspace");
+        if workspace == fork_workspace {
+            interop::cleanup(&mut client, workspace, &[&fork_id, &agent_id]).await;
+        } else {
+            interop::cleanup(&mut client, &fork_workspace, &[&fork_id]).await;
+            interop::cleanup(&mut client, workspace, &[&agent_id]).await;
+        }
+    }
     client.close().await;
     controls[launched..]
         .iter()
@@ -393,7 +426,7 @@ async fn composer_flow_against_the_paseo_rs_daemon() {
     .expect("daemon start timed out")
     .expect("daemon should start");
 
-    let controls = composer_scenario(&handle.local_addr().to_string(), home.path()).await;
+    let controls = composer_scenario(&handle.local_addr().to_string(), home.path(), false).await;
     assert_eq!(controls, expected_live_controls());
 
     timeout(TEST_TIMEOUT, handle.shutdown())
@@ -434,7 +467,7 @@ async fn composer_flow_against_an_upstream_daemon() {
     let Some((home, listen, _)) = interop::upstream() else {
         return;
     };
-    let controls = composer_scenario(&listen, &home).await;
+    let controls = composer_scenario(&listen, &home, true).await;
     assert_eq!(controls, expected_live_controls());
 }
 
@@ -445,7 +478,7 @@ async fn fork_into_workspace(
     source: &str,
     completion: &Value,
     cwd: &Path,
-) {
+) -> (String, String) {
     assert!(client.supports_agent_fork_context() && client.supports_agent_fork_context_cursor());
     assert_eq!(
         completion["metrics"],
@@ -556,4 +589,81 @@ async fn fork_into_workspace(
             {"type":"text","text":text}, {"type":"text","text":"Continue"}
         ])
     );
+    (
+        target,
+        created["workspace"]["id"].as_str().unwrap().to_owned(),
+    )
+}
+
+mod upstream_naming {
+    use super::*;
+
+    #[tokio::test]
+    async fn generated_worktree_name() {
+        let Some((_, listen, _)) = interop::upstream() else {
+            return;
+        };
+        let repo = interop::scratch();
+        let cwd = repo.path().canonicalize().unwrap();
+        for args in [
+            &["init", "-b", "main"][..],
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "initial",
+            ],
+        ] {
+            let result = std::process::Command::new("git")
+                .current_dir(&cwd)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+        }
+        let home = tempfile::tempdir().unwrap();
+        let mut client = connect(&listen, home.path()).await;
+        let created = payload(
+            &request(&mut client, |id| {
+                serde_json::from_value(json!({
+                    "type":"workspace.create.request","requestId":id,
+                    "source":{"kind":"worktree","cwd":cwd},
+                    "firstAgentContext":{"prompt":"Set up a test workspace"}
+                }))
+                .unwrap()
+            })
+            .await,
+        );
+        assert!(created["error"].is_null(), "{created}");
+        let workspace = created["workspace"]["id"].as_str().expect("workspace id");
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        loop {
+            let listed = payload(
+                &request(&mut client, |id| {
+                    serde_json::from_value(json!({
+                        "type":"fetch_workspaces_request","requestId":id
+                    }))
+                    .unwrap()
+                })
+                .await,
+            );
+            let entry = listed["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["id"] == workspace)
+                .unwrap();
+            if entry["title"] == "Test workspace" && entry["branch"] == "test-workspace" {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{entry}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        interop::cleanup(&mut client, workspace, &[]).await;
+        client.close().await;
+    }
 }
