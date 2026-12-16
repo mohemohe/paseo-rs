@@ -27,6 +27,21 @@ pub(crate) fn default_scene(state: &mut State) {
     *state = State::default();
 }
 
+fn provider_toast_scene(state: &mut State) {
+    default_scene(state);
+    let agent = state.selected_agent.clone();
+    crate::composer::finish_config_change(
+        state,
+        &agent,
+        1,
+        None,
+        Some(crate::composer::ProviderNotice {
+            level: crate::timeline::NoticeLevel::Warning,
+            message: "Thinking level applies next turn".to_owned(),
+        }),
+    );
+}
+
 pub(crate) fn split_panes_scene(state: &mut State) {
     use crate::state::PaneDirection;
     default_scene(state);
@@ -1176,6 +1191,7 @@ pub(crate) static SCENES: SceneTable = &[
     ("composer-tracks", composer_tracks_scene),
     ("composer-queue", composer_queue_scene),
     ("composer-cancelling", composer_cancelling_scene),
+    ("provider-toast", provider_toast_scene),
     ("model-menu", model_menu_scene),
     ("mode-menu", mode_menu_scene),
     ("git-menu", |state| {

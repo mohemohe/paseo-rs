@@ -1048,7 +1048,28 @@ async fn composer_queues_and_withdraws_during_a_running_turn() {
             .filter(|agent| agent.id == agent_id && agent.status == AgentStatus::Streaming)
             .map(|_| ())
     });
+    // A mid-turn thinking change returns Claude's next-turn warning via the live bridge.
+    commands
+        .send(BridgeCommand::SetAgentConfig {
+            agent_id: agent_id.clone(),
+            provider: "claude".into(),
+            seq: 1,
+            change: ConfigChange::Thinking(Some("low".into())),
+        })
+        .unwrap();
+    wait_until(|| {
+        rt.update(poll);
+        rt.state.compose.provider_toast.as_ref().map(|_| ())
+    });
+    let toast = rt.state.compose.provider_toast.as_ref().unwrap();
+    assert_eq!(
+        toast.notice.level,
+        paseo_desktop::timeline::NoticeLevel::Warning
+    );
+    assert_eq!(toast.notice.message, "Thinking level applies next turn");
     rt.frame(0.0);
+    assert!(rt.find("provider-toast").is_some());
+    assert!(rt.find("composer-notice").is_none());
     rt.click("composer");
     rt.key(KeyEvent::from(Key::Text("local queue".into())));
     rt.frame(0.016);

@@ -542,8 +542,15 @@ impl ProviderNotice {
     }
 }
 
-/// The notice shown on the composer of the agent whose change returned it, for as long as
-/// upstream's toast shows it.
+/// One per window. Replacing the control response also discards its frame-clock deadline.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProviderToast {
+    pub seq: u64,
+    pub notice: ProviderNotice,
+    shown_until: Option<f64>,
+}
+
+/// Inline feedback for an agent's queue withdrawal.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ComposerNotice {
     pub agent_id: String,
@@ -1146,7 +1153,8 @@ pub struct ComposerStore {
     pub creating: BTreeMap<ComposerDraftKey, Creation>,
     /// The agent id each draft's last creation asked for, with that request's fingerprint.
     creation_ids: BTreeMap<ComposerDraftKey, (u64, String)>,
-    /// Each agent's latest provider notice (e.g. "Thinking level applies next turn").
+    pub provider_toast: Option<ProviderToast>,
+    /// Inline queue feedback by agent.
     pub notices: BTreeMap<String, ComposerNotice>,
     /// A created agent to select once the directory lists it.
     pub pending_selection: Option<(String, String)>,
@@ -1197,6 +1205,7 @@ impl Default for ComposerStore {
             restored: BTreeMap::new(),
             creating: BTreeMap::new(),
             creation_ids: BTreeMap::new(),
+            provider_toast: None,
             notices: BTreeMap::new(),
             pending_selection: None,
             drop_hover: false,
@@ -1302,6 +1311,7 @@ impl ComposerStore {
         self.restored.clear();
         self.creating.clear();
         self.creation_ids.clear();
+        self.provider_toast = None;
         self.notices.clear();
         self.pending_selection = None;
         self.drop_hover = false;
@@ -2188,8 +2198,12 @@ pub(crate) fn finish_config_change(
             }
         }
     }
-    if let Some(notice) = notice {
-        show_notice(state, agent_id, notice);
+    if let Some(notice) = notice.filter(|notice| !notice.message.trim().is_empty()) {
+        state.compose.provider_toast = Some(ProviderToast {
+            seq,
+            notice,
+            shown_until: None,
+        });
     }
 }
 
@@ -2205,11 +2219,22 @@ pub(crate) fn show_notice(state: &mut State, agent_id: &str, notice: ProviderNot
     );
 }
 
-/// Removes the provider notices whose time is up (upstream's toast goes by itself); `true` when
-/// any went.
+/// Wakes only trigger a poll. Always consult the current toast's own deadline.
 pub(crate) fn expire_notice(state: &mut State, now: f64, tx: &mut Tx) -> bool {
+    let mut expired = false;
+    let mut next = None;
+    if let Some(toast) = &mut state.compose.provider_toast {
+        let until = *toast
+            .shown_until
+            .get_or_insert(now + toast.notice.duration());
+        if now >= until {
+            state.compose.provider_toast = None;
+            expired = true;
+        } else {
+            next = Some(until);
+        }
+    }
     let before = state.compose.notices.len();
-    let mut next: Option<f64> = None;
     state.compose.notices.retain(|_, notice| {
         let until = *notice.shown_until.get_or_insert(now + notice.duration);
         if now >= until {
@@ -2221,10 +2246,10 @@ pub(crate) fn expire_notice(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     if let Some(next) = next {
         tx.wake_at(next);
     }
-    state.compose.notices.len() != before
+    expired || state.compose.notices.len() != before
 }
 
-/// The provider notice for the selected composer: only its agent's composer shows it.
+/// Queue feedback belongs only to the selected agent.
 pub(crate) fn selected_notice(state: &State) -> Option<&str> {
     let key = state.selected_composer_key()?;
     if key.is_draft() {

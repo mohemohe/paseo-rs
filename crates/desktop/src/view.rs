@@ -150,6 +150,9 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     add_project::overlay(state, t, &kit, &mut layer);
     crate::import_session_view::overlay(state, t, &kit, &mut layer);
     diagnostics::overlay(state, t, &kit, &mut layer);
+    if let Some(toast) = &state.compose.provider_toast {
+        layer.push(provider_toast(&toast.notice, t));
+    }
     let root = col()
         .key("paseo-root")
         .on_layout_tx(|state: &mut State, [_, _, width, _], tx| {
@@ -187,6 +190,40 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             // would repaint newly autofocused fields during the initial window focus.
             tx.live_only();
         })
+}
+
+/// The archive undo card stays at the bottom, including when the sidebar is hidden.
+fn provider_toast(notice: &crate::composer::ProviderNotice, t: &Theme) -> El {
+    use crate::{icons, timeline::NoticeLevel};
+    let glyph = match notice.level {
+        NoticeLevel::Info => &icons::INFO,
+        NoticeLevel::Warning => &icons::TRIANGLE_ALERT,
+        NoticeLevel::Error => &icons::CIRCLE_X,
+    };
+    let (_, ink) = theme::notice_colors(t, notice.level);
+    col()
+        .pin(Some(12.0), Some(48.0), Some(12.0), None)
+        .items_center()
+        .child(
+            crate::sidebar_archive::toast_card(t)
+                .key("provider-toast")
+                .role("alert")
+                .label(notice.message.clone())
+                .max_w(480.0)
+                .px(14.0)
+                .py(10.0)
+                .gap(8.0)
+                .border(1.0, ink)
+                .child(icon(glyph, metrics::ICON_MD).color(ink))
+                .child(
+                    text(notice.message.clone())
+                        .font(type_scale::base())
+                        .color(t.foreground)
+                        .shrink()
+                        .min_w(0.0)
+                        .wrap(),
+                ),
+        )
 }
 
 /// What the window's own controls take of the titlebar band.
