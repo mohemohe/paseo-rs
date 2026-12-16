@@ -71,7 +71,6 @@ pub(crate) struct Find {
     index: usize,
     occurrence: usize,
     next_cursor: Option<u64>,
-    /// Backward wrap needs the last page, even when only the first is cached.
     backwards: bool,
     restarted: bool,
     selected: Option<String>,
@@ -169,8 +168,7 @@ impl Find {
         self.phase = Phase::Ready;
     }
 
-    /// Return true when the requested position lies beyond the last loaded page.
-    fn step(&mut self, previous: bool) -> bool {
+    fn step(&mut self, previous: bool) {
         self.backwards = previous;
         if previous && self.occurrence > 0 {
             self.occurrence -= 1;
@@ -178,15 +176,6 @@ impl Find {
             self.occurrence += 1;
         } else {
             let len = self.hits.len();
-            if self.next_cursor.is_some()
-                && (if previous {
-                    self.index == 0
-                } else {
-                    self.index + 1 == len
-                })
-            {
-                return true;
-            }
             self.index = if previous {
                 (self.index + len - 1) % len
             } else {
@@ -195,7 +184,6 @@ impl Find {
             // The actual count may differ from the wire estimate.
             self.occurrence = if previous { usize::MAX } else { 0 };
         }
-        false
     }
 }
 
@@ -350,21 +338,20 @@ impl State {
             return;
         }
         find.epoch = Some(page.epoch);
-        let first = find.hits.len();
         find.hits.extend(page.locations.into_iter().map(|loc| Hit {
             target: Target::Remote(loc.seq),
             role: loc.role,
             count: usize::try_from(loc.count.unwrap_or(1)).unwrap_or(1),
         }));
         find.next_cursor = page.next_cursor.0;
-        if find.next_cursor.is_some() && (find.backwards || first == find.hits.len()) {
+        if find.next_cursor.is_some() {
             return self.search_page();
         }
         if !find.hits.is_empty() {
             find.index = if find.backwards {
                 find.hits.len() - 1
             } else {
-                first % find.hits.len()
+                0
             };
             find.occurrence = if find.backwards { usize::MAX } else { 0 };
         }
@@ -372,12 +359,10 @@ impl State {
     }
 
     pub(crate) fn step_find(&mut self, previous: bool, tx: &mut Tx) {
-        if !self.find.can_navigate() {
-            return;
-        }
-        if self.find.step(previous) {
-            self.search_page();
-        } else {
+        if matches!(self.find.phase, Phase::Debouncing(_) | Phase::Searching(_)) {
+            self.find.backwards = previous;
+        } else if self.find.can_navigate() {
+            self.find.step(previous);
             self.navigate_find(tx, true);
         }
     }
@@ -429,15 +414,6 @@ impl State {
                 return self.center_entry(&id, true, tx);
             }
             find.hits.remove(start);
-            if find.next_cursor.is_some()
-                && (if find.backwards {
-                    start == 0
-                } else {
-                    start == find.hits.len()
-                })
-            {
-                return self.search_page();
-            }
             if !find.hits.is_empty() {
                 find.index =
                     (start + find.hits.len() - usize::from(find.backwards)) % find.hits.len();
@@ -569,24 +545,68 @@ mod tests {
     }
 
     #[test]
-    fn daemon_search_pages_only_at_boundaries_and_recounts_rendered_hits() {
-        for backwards in [false, true] {
-            let (mut rt, sent) = setup();
-            let id = request(&sent, None);
-            rt.update(|s, tx| s.finish_search(ID, id, Ok(Some(result(1, Some(1)))), tx));
-            assert_eq!(rt.state.find.status(Lang::Ja), "1 / 2");
-            if !backwards {
-                rt.update(|s, tx| s.step_find(false, tx));
-                assert_eq!(rt.state.find.status(Lang::Ja), "2 / 2");
+    fn daemon_search_drains_before_selection_and_recounts_rendered_hits() {
+        let (mut rt, sent) = setup();
+        let id = request(&sent, None);
+        rt.update(|s, tx| {
+            s.finish_search(ID, id, Ok(Some(result(1, Some(1)))), tx);
+            assert_eq!(s.find.status(Lang::Ja), "検索中…");
+            assert!(s.find.selected.is_none());
+            let next = request(&sent, Some(1));
+            s.finish_search(ID, next, Ok(Some(result(2, None))), tx);
+            assert_eq!(s.find.selected.as_deref(), Some("1"));
+            assert_eq!(s.find.status(Lang::Ja), "1 / 3");
+            for (previous, expected) in [(true, 3), (false, 1), (false, 2), (false, 3)] {
+                s.step_find(previous, tx);
+                assert_eq!(s.find.status(Lang::Ja), format!("{expected} / 3"));
             }
             assert!(sent.try_recv().is_err());
-            rt.update(|s, tx| s.step_find(backwards, tx));
+        });
+    }
+
+    #[test]
+    fn backward_search_selects_last_occurrence_after_draining() {
+        let (mut rt, sent) = setup();
+        let id = request(&sent, None);
+        rt.update(|s, tx| {
+            let mut first = result(1, Some(1));
+            first.locations[0].count = Some(2);
+            s.finish_search(ID, id, Ok(Some(first)), tx);
+            s.step_find(true, tx);
+            assert!(s.find.selected.is_none());
             let next = request(&sent, Some(1));
-            rt.update(|s, tx| s.finish_search(ID, next, Ok(Some(result(2, None))), tx));
-            assert_eq!(rt.state.find.status(Lang::Ja), "3 / 3");
-            rt.update(|s, tx| s.step_find(false, tx));
-            assert_eq!(rt.state.find.status(Lang::Ja), "1 / 3");
-        }
+            s.finish_search(ID, next, Ok(Some(result(2, None))), tx);
+            assert_eq!(s.find.selected.as_deref(), Some("2"));
+            assert_eq!(s.find.status(Lang::Ja), "3 / 3");
+        });
+    }
+
+    #[test]
+    fn changing_query_discards_accumulated_and_in_flight_pages() {
+        let (mut rt, sent) = setup();
+        let id = request(&sent, None);
+        rt.update(|s, tx| {
+            s.finish_search(ID, id, Ok(Some(result(1, Some(1)))), tx);
+            let old = request(&sent, Some(1));
+            s.find.input = TextEdit::new("and");
+            s.find_query_changed(tx);
+            s.search_page();
+            let BridgeCommand::SearchTimeline {
+                request_id,
+                cursor: None,
+                query,
+                ..
+            } = sent.try_recv().unwrap()
+            else {
+                panic!("fresh search")
+            };
+            assert_eq!(query, "and");
+            s.finish_search(ID, old, Ok(Some(result(2, Some(2)))), tx);
+            assert!(s.find.hits.is_empty());
+            assert!(sent.try_recv().is_err());
+            s.finish_search(ID, request_id, Ok(Some(result(1, None))), tx);
+            assert_eq!(s.find.status(Lang::Ja), "1 / 1");
+        });
     }
 
     #[test]
