@@ -182,5 +182,44 @@ async fn lists_tabs_and_executes_snapshot() {
     assert_eq!(result["command"], "snapshot");
     assert_eq!(result["browserId"], id);
     assert_eq!(result["snapshot"], expected);
+
+    let mut created = String::new();
+    for command in [Command::NewTab, Command::ListTabs] {
+        let request = BrowserAutomationCommand {
+            command,
+            args: json!({}),
+        };
+        let (reply, ()) = timeout(TIMEOUT, async {
+            tokio::join!(broker.execute(request, context()), async {
+                while pump(&mut state).is_none() {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+        })
+        .await
+        .unwrap();
+        let result = reply.unwrap().result;
+        if command == Command::NewTab {
+            created = result["browserId"].as_str().unwrap().to_owned();
+            // UUID v4 branch of ID_PATTERN in crates/daemon/src/services/browser_tools/schema.rs:8.
+            assert_eq!(created.len(), 36);
+            for (i, byte) in created.bytes().enumerate() {
+                assert!(match i {
+                    8 | 13 | 18 | 23 => byte == b'-',
+                    14 => byte == b'4',
+                    19 => matches!(byte, b'8' | b'9' | b'a' | b'b' | b'A' | b'B'),
+                    _ => byte.is_ascii_hexdigit(),
+                });
+            }
+        } else {
+            assert!(
+                result["tabs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tab| tab["browserId"] == created)
+            );
+        }
+    }
     shutdown(daemon, bridge).await;
 }

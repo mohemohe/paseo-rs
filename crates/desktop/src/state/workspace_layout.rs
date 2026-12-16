@@ -243,36 +243,55 @@ impl State {
             };
             let mut seen = Vec::new();
             let mut browsers = BTreeMap::new();
+            // Order and selection both refer to the old numeric ID.
+            let mut migrated = BTreeMap::new();
+            let mut restore_slot = |id: &TabId| {
+                let mut slot = id.slot();
+                if let WorkspaceTabSlot::Other(WorkspaceTab::Browser { browser_id }) = &mut slot
+                    && browser_id.parse::<u64>().is_ok()
+                {
+                    *browser_id = migrated
+                        .entry(browser_id.clone())
+                        .or_insert_with(paseo_client::new_request_id)
+                        .clone();
+                }
+                slot
+            };
             let root = saved.root.map_panes(&mut |tabs| {
                 let mut pane = Pane {
                     id: tabs.id,
                     ..Default::default()
                 };
                 for id in &tabs.order {
-                    let slot = id.slot();
+                    let slot = restore_slot(id);
                     if seen.contains(&slot) {
                         continue;
                     }
-                    match id {
-                        TabId::Agent(agent)
+                    match (&slot, id) {
+                        (_, TabId::Agent(agent))
                             if !ws.agents.iter().any(|a| a.id == *agent)
                                 || self.pending_archives.contains_key(agent) =>
                         {
                             continue;
                         }
-                        TabId::Browser { browser_id, url } => {
+                        (
+                            WorkspaceTabSlot::Other(WorkspaceTab::Browser { browser_id }),
+                            TabId::Browser { url, .. },
+                        ) => {
                             if browser_id.is_empty() || self.browsers.contains_key(browser_id) {
                                 continue;
                             }
-                            browsers
-                                .insert(browser_id.clone(), BrowserState::new(Some(url.clone())));
+                            browsers.insert(
+                                browser_id.clone(),
+                                BrowserState::new(&ws.id, Some(url.clone())),
+                            );
                         }
                         _ => (),
                     }
                     seen.push(slot.clone());
                     pane.slots.push(slot);
                 }
-                pane.selected = tabs.selected.as_ref().map(TabId::slot);
+                pane.selected = tabs.selected.as_ref().map(&mut restore_slot);
                 pane.repair_selection();
                 pane
             });
@@ -283,6 +302,7 @@ impl State {
             if !layout.root.validate(&mut BTreeSet::new(), 1) {
                 continue;
             }
+            self.layout.dirty |= !migrated.is_empty();
             self.browsers.extend(browsers);
             if !layout.panes().any(|(_, focused)| focused) {
                 let first = layout.panes().next().unwrap().0.id;
@@ -745,6 +765,39 @@ mod tests {
         assert!(restored.close_active_tab());
         restored.flush_layout();
         assert!(!restart().browsers.contains_key(&browser_id));
+    }
+
+    #[test]
+    fn browser_numeric_id_migrates_once_preserving_selection_order_and_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-layout.json");
+        let restart = || {
+            let mut state = State::default();
+            state.set_layout_store_path(&path);
+            state.connect_layout("srv", "local mock endpoint");
+            state.replace_live_workspaces(state.workspaces.clone());
+            state
+        };
+        let mut state = restart();
+        state.open_browser_tab(Some("https://example.org/".into()));
+        let old_id = state.browsers.keys().next().unwrap().clone();
+        let position = state.selected_workspace_tabs().len() - 1;
+        state.flush_layout();
+        let old_layout = fs::read_to_string(&path).unwrap().replace(&old_id, "1");
+        fs::write(&path, old_layout).unwrap();
+
+        let mut restored = restart();
+        let ActiveTab::Other(WorkspaceTab::Browser { browser_id }) = &restored.active_tab else {
+            panic!("expected selected browser");
+        };
+        assert_eq!(browser_id.len(), 36);
+        assert_eq!(restored.browsers[browser_id].url, "https://example.org/");
+        assert_eq!(
+            restored.selected_workspace_tabs()[position],
+            restored.active_slot().unwrap()
+        );
+        restored.flush_layout();
+        assert_eq!(restart().active_tab, restored.active_tab);
     }
 
     #[test]

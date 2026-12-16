@@ -35,7 +35,7 @@ impl BrowserWebviewFactory for WryWebviewFactory {
             .with_raw_handle(|handle| {
                 WebViewBuilder::new()
                     .with_url(spec.url.as_deref().unwrap_or("about:blank"))
-                    .with_bounds(bounds([0.; 4]))
+                    .with_bounds(bounds(spec.initial_bounds))
                     .with_visible(false)
                     .with_initialization_script(spec.init_script)
                     .with_ipc_handler(move |request| ipc(WebviewEvent::Ipc(request.into_body())))

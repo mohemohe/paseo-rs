@@ -4,7 +4,9 @@
 //! enqueue AppHandle updates, so they never re-enter a borrowed controller.
 use crate::{
     State,
-    browser_webview::{BrowserWebview, BrowserWebviewFactory, WebviewEventSink, WebviewSpec},
+    browser_webview::{
+        BrowserWebview, BrowserWebviewFactory, WebviewEvent, WebviewEventSink, WebviewSpec,
+    },
     view::pane_key,
 };
 use rune::{App, AppHandle, Runtime};
@@ -12,7 +14,10 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use crate::browser_automation::init_script;
@@ -48,12 +53,50 @@ impl Live {
     }
 }
 
+const HIDDEN_BOUNDS: [f32; 4] = [0., 0., 1280., 800.];
+const MAX_IPC_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PENDING_IPC: usize = 256;
+
+// Held by the queued update until it runs or Rune discards it.
+struct IpcSlot(Arc<AtomicUsize>);
+
+impl Drop for IpcSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn queue_event(
+    pending: &Arc<AtomicUsize>,
+    event: WebviewEvent,
+    schedule: impl FnOnce(WebviewEvent, Option<IpcSlot>),
+) {
+    let slot = if let WebviewEvent::Ipc(body) = &event {
+        if body.len() > MAX_IPC_BYTES || !body.starts_with(r#"{"paseo"#) {
+            return;
+        }
+        if pending
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < MAX_PENDING_IPC).then_some(n + 1)
+            })
+            .is_err()
+        {
+            return;
+        }
+        Some(IpcSlot(pending.clone()))
+    } else {
+        None
+    };
+    schedule(event, slot);
+}
+
 #[derive(Default)]
 pub(crate) struct BrowserTabs {
     live: BTreeMap<String, Live>,
     failed: BTreeSet<String>,
     factory: Option<Box<dyn BrowserWebviewFactory>>,
     handle: Option<AppHandle<State>>,
+    pending_ipc: Arc<AtomicUsize>,
 }
 
 impl BrowserTabs {
@@ -64,6 +107,11 @@ impl BrowserTabs {
 
     pub fn has_backend(&self) -> bool {
         self.factory.is_some()
+    }
+
+    pub fn remove(&mut self, id: &str) {
+        self.live.remove(id);
+        self.failed.remove(id);
     }
 
     pub fn clear(&mut self) {
@@ -88,6 +136,7 @@ impl BrowserTabs {
         }
         let factory = self.factory.as_ref().ok_or("No browser backend")?;
         let spec = WebviewSpec {
+            initial_bounds: HIDDEN_BOUNDS,
             browser_id: id.into(),
             url: url.clone(),
             init_script: init_script(),
@@ -100,7 +149,7 @@ impl BrowserTabs {
             id.into(),
             Live {
                 view,
-                bounds: None,
+                bounds: Some(HIDDEN_BOUNDS),
                 visible: false,
                 url,
             },
@@ -181,13 +230,20 @@ impl BrowserTabs {
 
     pub fn sinks(&self) -> impl Fn(&str) -> WebviewEventSink + use<> {
         let handle = self.handle.clone();
+        let pending = self.pending_ipc.clone();
         move |id| {
+            let pending = pending.clone();
             let handle = handle.clone();
             let id = id.to_owned();
             Arc::new(move |event| {
                 if let Some(handle) = &handle {
-                    let id = id.clone();
-                    handle.update(move |state, _| state.apply_browser_event(&id, event));
+                    queue_event(&pending, event, |event, slot| {
+                        let id = id.clone();
+                        handle.update(move |state, _| {
+                            state.apply_browser_event(&id, event);
+                            drop(slot);
+                        });
+                    });
                 }
             })
         }
@@ -310,6 +366,68 @@ mod tests {
     }
 
     #[test]
+    fn browser_ipc_limits_apply_before_scheduling() {
+        let tabs = BrowserTabs::default();
+        let pending = &tabs.pending_ipc;
+        let ipc = || WebviewEvent::Ipc(r#"{"paseoAutomation":1}"#.into());
+        let mut body = r#"{"paseoLocation":1}"#.to_owned();
+        body.push_str(&" ".repeat(MAX_IPC_BYTES - body.len()));
+        let mut slots = Vec::new();
+        queue_event(pending, WebviewEvent::Ipc(body.clone()), |_, slot| {
+            slots.push(slot.unwrap())
+        });
+        body.push(' ');
+        for invalid in [body, "other".to_owned()] {
+            queue_event(pending, WebviewEvent::Ipc(invalid), |_, _| {
+                panic!("unexpected IPC")
+            });
+        }
+        for _ in 1..256 {
+            queue_event(pending, ipc(), |_, slot| slots.push(slot.unwrap()));
+        }
+        assert_eq!(slots.len(), 256);
+        queue_event(pending, ipc(), |_, _| panic!("queue is full"));
+        let mut delivered = false;
+        queue_event(
+            pending,
+            WebviewEvent::TitleChanged("title".into()),
+            |_, slot| {
+                assert!(slot.is_none());
+                delivered = true;
+            },
+        );
+        assert!(delivered);
+        slots.pop();
+        queue_event(pending, ipc(), |_, slot| slots.push(slot.unwrap()));
+        assert_eq!(slots.len(), 256);
+        drop(slots);
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn browser_ensure_starts_hidden_with_a_viewport() -> Result<(), String> {
+        let fake = FakeWebviews::new();
+        let mut tabs = BrowserTabs::default();
+        tabs.set_factory(Some(fake.factory()));
+        let sinks = tabs.sinks();
+        tabs.ensure("a", Some(URL.into()), sinks("a"))?;
+        tabs.reconcile(&[tab(None)], &sinks);
+        assert!(
+            matches!(fake.take_calls().as_slice(), [(_, Create(spec))] if spec.initial_bounds == [0., 0., 1280., 800.])
+        );
+        assert!(!tabs.live["a"].visible);
+        tabs.reconcile(&[tab(Some(RECT))], &sinks);
+        assert_eq!(
+            fake.take_calls(),
+            [
+                ("a".into(), SetBounds(RECT)),
+                ("a".into(), SetVisible(true))
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn browser_lifetime_tracks_display_and_window() -> Result<(), String> {
         let fake = FakeWebviews::new();
         let mut tabs = BrowserTabs::default();
@@ -328,6 +446,7 @@ mod tests {
             calls(),
             [
                 Create(WebviewSpec {
+                    initial_bounds: HIDDEN_BOUNDS,
                     browser_id: "a".into(),
                     url: Some(URL.into()),
                     init_script: init_script()

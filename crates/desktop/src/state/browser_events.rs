@@ -10,7 +10,29 @@ fn enqueue(queue: &mut Vec<(String, String)>, id: &str, value: String) {
 }
 
 impl State {
+    // Sidebar archive takes layouts directly for undo, bypassing directory reconciliation.
+    // Keep only committed URLs for the latest undo batch, never the resident views.
+    pub(crate) fn prune_workspace_browsers(&mut self, archive: bool) {
+        let removed: Vec<_> = self
+            .browsers
+            .iter()
+            .filter(|(_, browser)| !self.workspace_tabs.contains_key(&browser.workspace_id))
+            .map(|(id, _)| id.clone())
+            .collect();
+        if archive && !removed.is_empty() {
+            self.archived_browser_urls.clear();
+        }
+        for id in removed {
+            if archive {
+                self.archived_browser_urls
+                    .insert(id.clone(), self.browsers[&id].url.clone());
+            }
+            self.remove_browser(&id);
+        }
+    }
+
     pub(super) fn clear_browser_tabs(&mut self) {
+        self.archived_browser_urls.clear();
         self.browser_tabs.borrow_mut().clear();
         for id in std::mem::take(&mut self.browsers).into_keys() {
             self.browser_tab_closed(&id);
@@ -68,41 +90,44 @@ impl State {
                 enqueue(&mut self.browser_page_loads, id, url);
             }
             WebviewEvent::TitleChanged(title) => browser.title_changed(title),
-            WebviewEvent::Ipc(body) => enqueue(&mut self.browser_ipc_inbox, id, body),
+            WebviewEvent::Ipc(body) => {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&body)
+                    && value["paseoLocation"] == 1
+                    && let Some(href) = value["href"].as_str()
+                    && browser.update_location(href).is_some()
+                {
+                    self.layout.dirty = true;
+                } else {
+                    enqueue(&mut self.browser_ipc_inbox, id, body);
+                }
+            }
             WebviewEvent::NewWindowRequested(url) => {
                 if let Some(url) = validated_url(&url) {
-                    self.open_browser_child(id, url);
+                    let workspace = browser.workspace_id.clone();
+                    self.insert_browser_tab(workspace, Some(url));
                 }
             }
         }
         self.drain_browser_events();
     }
 
-    fn open_browser_child(&mut self, id: &str, url: String) {
-        let opener = WorkspaceTabSlot::Other(WorkspaceTab::Browser {
-            browser_id: id.to_owned(),
-        });
-        let Some(workspace) = self.workspace_tabs.iter().find_map(|(ws, layout)| {
-            layout
-                .panes()
-                .any(|(pane, _)| pane.slots.contains(&opener))
-                .then(|| ws.clone())
-        }) else {
-            return;
+    pub(super) fn insert_browser_tab(&mut self, workspace: String, url: Option<String>) -> String {
+        let id = self.new_browser_tab(&workspace, url);
+        let tab = WorkspaceTab::Browser {
+            browser_id: id.clone(),
         };
         if workspace == self.selected_workspace {
-            self.open_browser_tab(Some(url));
+            super::open_workspace_tab(self, tab);
         } else {
-            // A hidden webview may request a popup after the user switched workspaces.
-            let child = self.new_browser_tab(Some(url));
-            if let Some(layout) = self.workspace_tabs.get_mut(&workspace) {
-                layout
-                    .focused_mut()
-                    .slots
-                    .push(WorkspaceTabSlot::Other(child));
-                self.layout.dirty = true;
-            }
+            self.workspace_tabs
+                .entry(workspace)
+                .or_default()
+                .focused_mut()
+                .slots
+                .push(WorkspaceTabSlot::Other(tab));
+            self.layout.dirty = true;
         }
+        id
     }
 }
 
@@ -180,6 +205,57 @@ mod tests {
         assert_eq!(state.browsers[&id].address.text, "draft");
         assert_eq!(state.browsers[&id].url, next);
         assert!(state.layout.dirty);
+    }
+
+    #[test]
+    fn browser_location_ipc_preserves_loading_and_draft() {
+        let (mut state, id) = with_browser();
+        let location = |href: &str| {
+            WebviewEvent::Ipc(serde_json::json!({"paseoLocation":1,"href":href}).to_string())
+        };
+        state.apply_browser_event(&id, WebviewEvent::PageLoadStarted(String::new()));
+        state.apply_browser_event(&id, location("https://example.com/#next"));
+        assert_eq!(
+            state.browsers[&id].address.text,
+            "https://example.com/#next"
+        );
+        state.browsers.get_mut(&id).unwrap().address = TextEdit::new("draft");
+        state.layout.dirty = false;
+        state.apply_browser_event(&id, location("http://example.com/path"));
+        assert!(state.layout.dirty);
+        assert!(state.browsers[&id].loading);
+        assert_eq!(state.browsers[&id].address.text, "draft");
+        assert!(state.browser_ipc_inbox.is_empty());
+        assert!(state.browser_page_loads.is_empty());
+        state.apply_browser_event(&id, location("file:///tmp"));
+        assert_eq!(state.browsers[&id].url, "http://example.com/path");
+        assert_eq!(state.browser_ipc_inbox.len(), 1);
+    }
+
+    #[test]
+    fn browser_archive_drops_view_and_undo_restores_url() {
+        let (mut state, id) = with_browser();
+        use crate::browser_webview::fake::{FakeCall, FakeWebviews};
+        let fake = FakeWebviews::new();
+        {
+            let mut tabs = state.browser_tabs.borrow_mut();
+            tabs.set_factory(Some(fake.factory()));
+            tabs.ensure(&id, None, std::sync::Arc::new(|_| {})).unwrap();
+        }
+        let ws = state.selected_workspace.clone();
+        state.row_actions.undo = true;
+        state
+            .workspaces
+            .iter_mut()
+            .find(|w| w.id == ws)
+            .unwrap()
+            .git = None;
+        crate::sidebar_archive::archive(&mut state, &ws);
+        crate::live::poll(&mut state, 0., &mut Default::default());
+        assert!(!state.browsers.contains_key(&id));
+        assert!(fake.calls().contains(&(id.clone(), FakeCall::Drop)));
+        assert!(crate::sidebar_archive::undo(&mut state));
+        assert_eq!(state.browsers[&id].url, "https://example.com/");
     }
 
     #[test]

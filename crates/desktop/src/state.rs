@@ -1476,15 +1476,16 @@ pub struct State {
     /// Workspace, pane (when split), source and drop target during a tab drag.
     pub(crate) tab_drag: Option<(String, Option<u64>, WorkspaceTabSlot, WorkspaceTabSlot)>,
     pub(crate) browsers: BTreeMap<String, crate::browser::BrowserState>,
+    archived_browser_urls: BTreeMap<String, String>,
     pub(crate) browser_tabs: Rc<std::cell::RefCell<crate::browser_tabs::BrowserTabs>>,
     pub(crate) browser_webview_available: bool,
+    pub(crate) browser_host_claim: Option<crate::live::BrowserHostClaim<'static>>,
     pub(crate) browser_window_visible: bool,
     pub(crate) browser_overlay_visible: Cell<bool>,
     browser_automation: crate::browser_automation::AutomationRunner,
     pub(crate) browser_ipc_inbox: Vec<(String, String)>,
     pub(crate) browser_page_loads: Vec<(String, String)>,
     pub(crate) service_url_prompt: Option<crate::sidebar_actions::ServiceUrlPrompt>,
-    next_browser_id: u64,
     /// Split tree and focused pane for each workspace.
     pub workspace_tabs: BTreeMap<String, WorkspaceLayout>,
     /// The selected workspace's active tab.
@@ -1882,15 +1883,16 @@ impl Default for State {
             layout: Default::default(),
             tab_drag: None,
             browsers: BTreeMap::new(),
+            archived_browser_urls: BTreeMap::new(),
             browser_tabs: Default::default(),
             browser_webview_available: false,
+            browser_host_claim: None,
             browser_window_visible: true,
             browser_overlay_visible: Cell::new(false),
             browser_automation: Default::default(),
             browser_ipc_inbox: Vec::new(),
             browser_page_loads: Vec::new(),
             service_url_prompt: None,
-            next_browser_id: 0,
             workspace_tabs: BTreeMap::new(),
             active_tab: ActiveTab::Agent,
             next_draft_id: 1,
@@ -3400,6 +3402,7 @@ impl State {
         self.layout.visits.retain(|id| workspace_ids.contains(id));
         self.workspace_tabs
             .retain(|id, _| workspace_ids.contains(id));
+        self.prune_workspace_browsers(false);
         let mut focus_changed = false;
         for workspace in &self.workspaces {
             let layout = self.workspace_tabs.entry(workspace.id.clone()).or_default();
@@ -3422,6 +3425,15 @@ impl State {
                                 pane.selected = Some(WorkspaceTabSlot::Agent(id.clone()));
                             }
                             *slot = WorkspaceTabSlot::Agent(std::mem::take(id));
+                        }
+                        true
+                    }
+                    WorkspaceTabSlot::Other(WorkspaceTab::Browser { browser_id }) => {
+                        if let Some(url) = self.archived_browser_urls.remove(browser_id) {
+                            self.browsers.insert(
+                                browser_id.clone(),
+                                crate::browser::BrowserState::new(&workspace.id, Some(url)),
+                            );
                         }
                         true
                     }
@@ -5232,22 +5244,16 @@ impl State {
             self.open_menu = None;
             return;
         }
-        let tab = self.new_browser_tab(url);
-        open_workspace_tab(self, tab);
+        self.insert_browser_tab(self.selected_workspace.clone(), url);
     }
 
-    fn new_browser_tab(&mut self, url: Option<String>) -> WorkspaceTab {
-        // Restored tabs may already occupy ids from this sequence.
-        let browser_id = loop {
-            self.next_browser_id += 1;
-            let id = self.next_browser_id.to_string();
-            if !self.browsers.contains_key(&id) {
-                break id;
-            }
-        };
-        self.browsers
-            .insert(browser_id.clone(), crate::browser::BrowserState::new(url));
-        WorkspaceTab::Browser { browser_id }
+    fn new_browser_tab(&mut self, workspace: &str, url: Option<String>) -> String {
+        let browser_id = paseo_client::new_request_id();
+        self.browsers.insert(
+            browser_id.clone(),
+            crate::browser::BrowserState::new(workspace, url),
+        );
+        browser_id
     }
 
     pub(crate) fn commit_browser_address(&mut self, id: &str) {

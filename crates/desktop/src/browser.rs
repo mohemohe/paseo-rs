@@ -4,6 +4,7 @@ use paseo_core::http_url::{HttpUrlError, normalize_address_bar_input, parse_http
 use rune::TextEdit;
 
 pub(crate) struct BrowserState {
+    pub workspace_id: String,
     pub address: TextEdit,
     pub url: String,
     pub error: Option<String>,
@@ -14,14 +15,15 @@ pub(crate) struct BrowserState {
 
 impl Default for BrowserState {
     fn default() -> Self {
-        Self::new(None)
+        Self::new("", None)
     }
 }
 
 impl BrowserState {
-    pub fn new(url: Option<String>) -> Self {
+    pub fn new(workspace_id: &str, url: Option<String>) -> Self {
         let url = url.as_deref().and_then(validated_url).unwrap_or_default();
         Self {
+            workspace_id: workspace_id.to_owned(),
             address: TextEdit::new(&url),
             url,
             error: None,
@@ -50,18 +52,23 @@ impl BrowserState {
         self.webview_error = None;
     }
 
-    /// Returns whether the persisted URL changed. Keep a draft typed during navigation.
     pub(crate) fn load_finished(&mut self, url: &str) -> bool {
         self.loading = false;
-        if url == self.url || parse_http_url(url).is_err() {
-            return false;
+        self.update_location(url).unwrap_or(false)
+    }
+
+    /// Keep drafts intact. None means the URL was rejected.
+    pub(crate) fn update_location(&mut self, url: &str) -> Option<bool> {
+        parse_http_url(url).ok()?;
+        if url == self.url {
+            return Some(false);
         }
         if self.address.text == self.url {
             self.address = TextEdit::new(url);
             self.error = None;
         }
         self.url = url.to_owned();
-        true
+        Some(true)
     }
 
     pub(crate) fn commit_in(&mut self, lang: Lang) -> bool {
@@ -108,7 +115,7 @@ mod tests {
             ("https://%65xample.com/", "example.com"),
             ("https:///a", "a"),
         ] {
-            let browser = BrowserState::new(Some(input.into()));
+            let browser = BrowserState::new("ws", Some(input.into()));
             assert_eq!(browser.url, input);
             assert_eq!(browser.title(), host);
         }

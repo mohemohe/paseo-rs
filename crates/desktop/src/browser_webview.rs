@@ -6,8 +6,10 @@ mod wry_backend;
 pub use wry_backend::WryWebviewFactory;
 
 /// What a webview needs at creation time.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WebviewSpec {
+    /// Initial logical bounds while hidden, before the first pane layout.
+    pub initial_bounds: [f32; 4],
     pub browser_id: String,
     /// Committed http(s) URL, or None for about:blank.
     pub url: Option<String>,
@@ -189,6 +191,7 @@ mod tests {
         let fake = FakeWebviews::new();
         let factory = fake.factory();
         let spec = WebviewSpec {
+            initial_bounds: [0., 0., 1280., 800.],
             browser_id: "a".into(),
             url: None,
             init_script: String::new(),

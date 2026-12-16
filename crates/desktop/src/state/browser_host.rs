@@ -1,4 +1,4 @@
-use super::{ActiveTab, BridgeCommand, State, WorkspaceTab, WorkspaceTabSlot, close_workspace_tab};
+use super::{BridgeCommand, State, WorkspaceTab, WorkspaceTabSlot, close_workspace_tab};
 use crate::browser_automation::{AutomationHost, TabInfo};
 use paseo_protocol::browser::{
     BrowserAutomationCommandName, BrowserAutomationExecuteRequest as Request,
@@ -64,6 +64,7 @@ impl State {
 
     pub(super) fn remove_browser(&mut self, id: &str) {
         self.browsers.remove(id);
+        self.browser_tabs.borrow_mut().remove(id);
         self.browser_tab_closed(id);
     }
 
@@ -93,7 +94,7 @@ impl AutomationHost for State {
         let mut tabs = Vec::new();
         // Layout keys are daemon workspace descriptor ids, shared by all panes.
         for (workspace_id, layout) in &self.workspace_tabs {
-            for (pane, _) in layout.panes() {
+            for (pane, focused) in layout.panes() {
                 for slot in &pane.slots {
                     let WorkspaceTabSlot::Other(WorkspaceTab::Browser { browser_id }) = slot else {
                         continue;
@@ -110,7 +111,8 @@ impl AutomationHost for State {
                             browser.url.clone()
                         },
                         title: browser.title(),
-                        is_active: workspace_id == &self.selected_workspace
+                        is_active: focused
+                            && workspace_id == &self.selected_workspace
                             && pane.selected.as_ref() == Some(slot),
                         is_loading: browser.loading,
                     });
@@ -148,16 +150,13 @@ impl AutomationHost for State {
         workspace_id: Option<&str>,
         url: Option<&str>,
     ) -> Result<(String, Option<String>), String> {
-        if self.selected_workspace().is_none()
-            || workspace_id.is_some_and(|id| id != self.selected_workspace)
-        {
+        let workspace = workspace_id.unwrap_or(&self.selected_workspace);
+        if !self.workspaces.iter().any(|w| w.id == workspace) {
             return Err("workspace is not open in this window".into());
         }
-        self.open_browser_tab(url.map(str::to_owned));
-        let ActiveTab::Other(WorkspaceTab::Browser { browser_id }) = &self.active_tab else {
-            return Err("Could not open browser tab".into());
-        };
-        Ok((browser_id.clone(), Some(self.selected_workspace.clone())))
+        let workspace = workspace.to_owned();
+        let id = self.insert_browser_tab(workspace.clone(), url.map(str::to_owned));
+        Ok((id, Some(workspace)))
     }
 
     fn close_tab(&mut self, id: &str) -> bool {
@@ -204,6 +203,35 @@ mod tests {
                 args: json!({"browserId":id}),
             },
         }
+    }
+
+    #[test]
+    fn browser_host_targets_background_workspace_without_changing_focus() -> Result<(), String> {
+        let mut state = State::default();
+        let selected = state.selected_workspace.clone();
+        let other = state
+            .workspaces
+            .iter()
+            .find(|w| w.id != selected)
+            .unwrap()
+            .id
+            .clone();
+        let (first, _) = state.new_tab(None, None)?;
+        assert!(state.split_pane(crate::state::PaneDirection::Right));
+        let (second, _) = state.new_tab(None, None)?;
+        let active = state.active_tab.clone();
+        let (background, owner) = state.new_tab(Some(&other), Some("https://example.org/"))?;
+        assert_eq!(owner.as_ref(), Some(&other));
+        assert_eq!(state.selected_workspace, selected);
+        assert_eq!(state.active_tab, active);
+        let tabs = state.tabs();
+        assert!(tabs.iter().any(|t| t.browser_id == background
+            && t.workspace_id == owner
+            && t.url == "https://example.org/"
+            && !t.is_active));
+        assert!(tabs.iter().any(|t| t.browser_id == first && !t.is_active));
+        assert!(tabs.iter().any(|t| t.browser_id == second && t.is_active));
+        Ok(())
     }
 
     #[test]
@@ -313,6 +341,39 @@ mod tests {
         assert!(state.poll_browser_automation().is_some());
         state.apply_browser_event(&id, WebviewEvent::PageLoadFinished(url.into()));
         assert!(state.poll_browser_automation().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn browser_workspace_removal_closes_pending_requests_and_drops_the_view() -> Result<(), String>
+    {
+        let mut state = State::default();
+        let fake = FakeWebviews::new();
+        state
+            .browser_tabs
+            .borrow_mut()
+            .set_factory(Some(fake.factory()));
+        let (id, _) = state.new_tab(None, None)?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.bridge_commands = Some(tx);
+        state.start_browser_automation(request(Snapshot, &id, "pending"));
+        assert!(state.poll_browser_automation().is_some());
+
+        state
+            .workspaces
+            .retain(|ws| ws.id != state.selected_workspace);
+        state.reconcile_workspace_tabs();
+        assert!(state.browsers.is_empty());
+        assert!(state.tabs().is_empty());
+        let BridgeCommand::BrowserAutomationResponse(reply) = rx.try_recv().unwrap() else {
+            panic!("expected cancellation")
+        };
+        assert_eq!(reply.request_id, "pending");
+        assert_eq!(
+            reply.outcome.unwrap_err().code,
+            paseo_protocol::browser::BrowserAutomationErrorCode::BrowserTabClosed
+        );
+        assert!(fake.calls().contains(&(id, FakeCall::Drop)));
         Ok(())
     }
 }
