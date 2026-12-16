@@ -308,11 +308,16 @@ pub(super) fn models(
             ModelRow::Fold {
                 provider,
                 count,
+                curated,
                 expanded,
             } => {
                 list.item(
                     format!("composer-legacy-{provider}"),
-                    format!("以前のモデル ({count})"),
+                    if curated {
+                        format!("その他のモデル ({count})")
+                    } else {
+                        format!("以前のモデル ({count})")
+                    },
                     Some(if expanded {
                         &icons::CHEVRON_DOWN
                     } else {
