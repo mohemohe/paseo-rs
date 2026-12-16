@@ -10,6 +10,7 @@ use serde_json::json;
 const CLOSE_TERMINALS: &str = "再起動してターミナルを閉じる";
 
 pub(super) fn daemon_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
+    let lang = state.settings.lang();
     if state.confirm_restart || state.remote_settings.confirm_update {
         restart_dialog(state, t, kit, layer);
     }
@@ -27,34 +28,42 @@ pub(super) fn daemon_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<E
             _ => t.status_danger,
         };
         (
-            host::status_label(status),
-            "エンドポイント",
+            host::status_label(lang, status),
+            tr(lang, "エンドポイント"),
             &host.target_description,
             dot,
         )
     } else {
         match &state.connection {
-            ConnectionStatus::Connected { endpoint } => {
-                ("接続済み", "エンドポイント", endpoint, t.status_success)
+            ConnectionStatus::Connected { endpoint } => (
+                tr(lang, "接続済み"),
+                tr(lang, "エンドポイント"),
+                endpoint,
+                t.status_success,
+            ),
+            ConnectionStatus::Connecting { endpoint } => (
+                tr(lang, "接続中"),
+                tr(lang, "エンドポイント"),
+                endpoint,
+                t.status_warning,
+            ),
+            ConnectionStatus::Disconnected { reason } => {
+                (tr(lang, "切断"), tr(lang, "理由"), reason, t.status_danger)
             }
-            ConnectionStatus::Connecting { endpoint } => {
-                ("接続中", "エンドポイント", endpoint, t.status_warning)
-            }
-            ConnectionStatus::Disconnected { reason } => ("切断", "理由", reason, t.status_danger),
         }
     };
     let source = if state.live_mode {
-        "デーモン"
+        tr(lang, "デーモン")
     } else {
-        "モックデータ"
+        tr(lang, "モックデータ")
     };
-    let page = page("settings-daemon", "デーモン", None, t)
+    let page = page("settings-daemon", tr(lang, "デーモン"), None, t)
         .child(
-            section("settings-connection-section", "接続", t).child(card(
+            section("settings-connection-section", tr(lang, "接続"), t).child(card(
                 "settings-connection-card",
                 vec![
                     setting_row(
-                        "ステータス",
+                        tr(lang, "ステータス"),
                         None,
                         Some(
                             row()
@@ -83,7 +92,7 @@ pub(super) fn daemon_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<E
                         t,
                     ),
                     setting_row(
-                        "データの取得元",
+                        tr(lang, "データの取得元"),
                         None,
                         Some(value_text("settings-data-source", source, t)),
                         t,
@@ -98,7 +107,6 @@ pub(super) fn daemon_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<E
         )
         .child(host_controls(state, t, kit))
         .child(agent_runtime(state, t, kit));
-    let lang = state.settings.lang();
     let (summary, workspaces, agents, plugins) = if remote.is_some() {
         let data = &state.remote_settings.data;
         (
@@ -121,7 +129,11 @@ pub(super) fn daemon_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<E
         )
     };
     let rows = [
-        ("settings-workspace-count", tr(lang, "ワークスペース"), workspaces),
+        (
+            "settings-workspace-count",
+            tr(lang, "ワークスペース"),
+            workspaces,
+        ),
         ("settings-agent-count", tr(lang, "エージェント"), agents),
         ("settings-plugin-count", tr(lang, "プラグイン"), plugins),
     ]
@@ -138,20 +150,27 @@ pub(super) fn daemon_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<E
         setting_row(title, None, Some(value), t)
     })
     .collect();
-    page.child(section("settings-host-content-section", summary, t)
-        .child(card("settings-host-content-card", rows, t)))
+    page.child(
+        section("settings-host-content-section", summary, t).child(card(
+            "settings-host-content-card",
+            rows,
+            t,
+        )),
+    )
 }
 
 fn agent_runtime(state: &State, t: &Theme, kit: &Kit) -> El {
+    let lang = state.settings.lang();
     let settings = &state.remote_settings;
-    let disabled = !state.settings_online() || settings.busy || settings.daemon_config_saving || settings.busy;
+    let disabled =
+        !state.settings_online() || settings.busy || settings.daemon_config_saving || settings.busy;
     let resume = state.host_config_bool("/resumeOnStartup");
     let cleanup = state.host_config_bool("/idleRuntimeCleanup");
-    let resume_label = "再起動後にエージェントを再開";
-    let cleanup_label = "アイドル状態のエージェントを解放";
+    let resume_label = tr(lang, "再起動後にエージェントを再開");
+    let cleanup_label = tr(lang, "アイドル状態のエージェントを解放");
     let mut rows = vec![setting_row(
         resume_label,
-        Some("中断された作業を自動的に続行します。".into()),
+        Some(tr(lang, "中断された作業を自動的に続行します。").into()),
         Some(switch(
             "settings-resume-on-startup",
             resume_label,
@@ -164,7 +183,7 @@ fn agent_runtime(state: &State, t: &Theme, kit: &Kit) -> El {
     )];
     if resume == Some(true) {
         let input = TextInput::new(&settings.resume_prompt)
-            .label("再開メッセージ")
+            .label(tr(lang, "再開メッセージ"))
             .width(Some(280.0))
             .text_style(type_scale::base())
             .read_only(disabled)
@@ -186,19 +205,24 @@ fn agent_runtime(state: &State, t: &Theme, kit: &Kit) -> El {
             .child(input)
             .child(action_button(
                 "settings-resume-prompt-save",
-                "保存",
-                "保存",
+                tr(lang, "保存"),
+                tr(lang, "保存"),
                 !disabled
                     && state.host_config_str("/resumePrompt") != Some(&settings.resume_prompt.text),
                 t.surface3,
                 t.foreground,
                 |s, _| save_resume_prompt(s),
             ));
-        rows.push(setting_row("再開メッセージ", None, Some(controls), t));
+        rows.push(setting_row(
+            tr(lang, "再開メッセージ"),
+            None,
+            Some(controls),
+            t,
+        ));
     }
     rows.push(setting_row(
         cleanup_label,
-        Some("1 時間のアイドル状態の後にメモリを解放します。".into()),
+        Some(tr(lang, "1 時間のアイドル状態の後にメモリを解放します。").into()),
         Some(switch(
             "settings-idle-runtime-cleanup",
             cleanup_label,
@@ -218,11 +242,14 @@ fn agent_runtime(state: &State, t: &Theme, kit: &Kit) -> El {
         ));
     } else if !state.settings_online() || settings.daemon_config.is_none() {
         let message = if !state.settings_online() {
-            "エージェントを管理するにはこのホストに接続してください"
+            tr(
+                lang,
+                "エージェントを管理するにはこのホストに接続してください",
+            )
         } else if settings.busy {
-            "読み込み中..."
+            tr(lang, "読み込み中...")
         } else {
-            "このホストではまだ利用できません"
+            tr(lang, "このホストではまだ利用できません")
         };
         rows.push(message_row(
             "settings-runtime-unavailable".into(),
@@ -231,11 +258,12 @@ fn agent_runtime(state: &State, t: &Theme, kit: &Kit) -> El {
             false,
         ));
     }
-    section("settings-runtime-section", "エージェントランタイム", t).child(card(
-        "settings-runtime-card",
-        rows,
+    section(
+        "settings-runtime-section",
+        tr(lang, "エージェントランタイム"),
         t,
-    ))
+    )
+    .child(card("settings-runtime-card", rows, t))
 }
 
 fn save_resume_prompt(state: &mut State) {
@@ -243,10 +271,11 @@ fn save_resume_prompt(state: &mut State) {
 }
 
 fn host_controls(state: &State, t: &Theme, kit: &Kit) -> El {
+    let lang = state.settings.lang();
     let known = state.settings_target_server_id().is_some();
     let input = TextInput::new(&state.host_name)
-        .label("ホストの名前を変更")
-        .placeholder("マイホスト")
+        .label(tr(lang, "ホストの名前を変更"))
+        .placeholder(tr(lang, "マイホスト"))
         .width(Some(210.0))
         .text_style(type_scale::base())
         .read_only(!known)
@@ -268,24 +297,30 @@ fn host_controls(state: &State, t: &Theme, kit: &Kit) -> El {
         .child(input)
         .child(action_button(
             "settings-host-rename",
-            "名前を変更",
-            "名前を変更",
+            tr(lang, "名前を変更"),
+            tr(lang, "名前を変更"),
             known,
             t.surface3,
             t.foreground,
             |s, _| rename_host(s),
         ));
     let restart_label = if matches!(state.daemon_action, DaemonAction::Restarting(_)) {
-        "再起動中..."
+        tr(lang, "再起動中...")
     } else {
-        "再起動"
+        tr(lang, "再起動")
     };
     let enabled = known && state.settings_online() && !state.daemon_action.busy();
     let mut rows = vec![
-        setting_row("ホストの名前を変更", None, Some(rename), t),
+        setting_row(tr(lang, "ホストの名前を変更"), None, Some(rename), t),
         setting_row(
-            "デーモンを再起動",
-            Some("デーモンプロセスを再起動します。アプリは自動的に再接続します".into()),
+            tr(lang, "デーモンを再起動"),
+            Some(
+                tr(
+                    lang,
+                    "デーモンプロセスを再起動します。アプリは自動的に再接続します",
+                )
+                .into(),
+            ),
             Some(
                 row()
                     .gap(8.0)
@@ -303,8 +338,8 @@ fn host_controls(state: &State, t: &Theme, kit: &Kit) -> El {
                     ))
                     .child(action_button(
                         "settings-daemon-restart-close-terminals",
-                        CLOSE_TERMINALS,
-                        CLOSE_TERMINALS,
+                        tr(lang, CLOSE_TERMINALS),
+                        tr(lang, CLOSE_TERMINALS),
                         enabled,
                         t.surface3,
                         t.destructive,
@@ -327,26 +362,32 @@ fn host_controls(state: &State, t: &Theme, kit: &Kit) -> El {
             state.daemon_action,
             DaemonAction::Updating(_) | DaemonAction::AwaitingUpdateRestart(_)
         ) {
-            "更新中..."
+            tr(lang, "更新中...")
         } else {
-            "更新"
+            match lang {
+                Lang::En => "Update",
+                Lang::Ja => "更新",
+            }
         };
         use paseo_protocol::DaemonUpdatePhase;
         let description = match state.daemon_action {
-            DaemonAction::Updating(DaemonUpdatePhase::Starting) => "更新を準備中...",
+            DaemonAction::Updating(DaemonUpdatePhase::Starting) => tr(lang, "更新を準備中..."),
             DaemonAction::Updating(DaemonUpdatePhase::Downloading) => {
-                "パッケージをダウンロード中..."
+                tr(lang, "パッケージをダウンロード中...")
             }
-            DaemonAction::Updating(DaemonUpdatePhase::Installing) => "インストール中...",
+            DaemonAction::Updating(DaemonUpdatePhase::Installing) => tr(lang, "インストール中..."),
             DaemonAction::Updating(DaemonUpdatePhase::Complete) => {
-                "更新が完了しました。再起動中..."
+                tr(lang, "更新が完了しました。再起動中...")
             }
-            DaemonAction::AwaitingUpdateRestart(_) => "再起動を待っています…",
-            _ if managed_update => "このデーモンは接続先のデスクトップアプリから更新してください",
-            _ => "デーモンを最新バージョンに更新して再起動します",
+            DaemonAction::AwaitingUpdateRestart(_) => tr(lang, "再起動を待っています…"),
+            _ if managed_update => tr(
+                lang,
+                "このデーモンは接続先のデスクトップアプリから更新してください",
+            ),
+            _ => tr(lang, "デーモンを最新バージョンに更新して再起動します"),
         };
         rows.push(setting_row(
-            "デーモンを更新",
+            tr(lang, "デーモンを更新"),
             Some(description.into()),
             Some(action_button(
                 "settings-daemon-update",
@@ -367,13 +408,14 @@ fn host_controls(state: &State, t: &Theme, kit: &Kit) -> El {
         ));
     }
     let result = match &state.daemon_action {
-        DaemonAction::Restarted => Some(("デーモンを再起動しました".into(), false)),
+        DaemonAction::Restarted => Some((tr(lang, "デーモンを再起動しました").into(), false)),
         DaemonAction::Updated(version) if version.is_empty() => {
-            Some(("デーモンを更新しました".into(), false))
+            Some((tr(lang, "デーモンを更新しました").into(), false))
         }
-        DaemonAction::Updated(version) => {
-            Some((format!("デーモンを {version} に更新しました"), false))
-        }
+        DaemonAction::Updated(version) => Some((
+            trf(lang, "デーモンを {0} に更新しました", &[version]),
+            false,
+        )),
         DaemonAction::Error(error) => Some((error.clone(), true)),
         _ => None,
     };
@@ -389,20 +431,25 @@ fn host_controls(state: &State, t: &Theme, kit: &Kit) -> El {
             error,
         ));
     }
-    section("settings-host-actions", "ホスト", t).child(card("settings-host-actions-card", rows, t))
+    section("settings-host-actions", tr(lang, "ホスト"), t).child(card(
+        "settings-host-actions-card",
+        rows,
+        t,
+    ))
 }
 
 fn restart_dialog(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
+    let lang = state.settings.lang();
     let update = state.remote_settings.confirm_update;
     let kill_terminals = !update && state.remote_settings.kill_terminals;
     let action = if update {
-        "更新して再起動"
+        tr(lang, "更新して再起動")
     } else if kill_terminals {
-        CLOSE_TERMINALS
+        tr(lang, CLOSE_TERMINALS)
     } else {
-        "再起動"
+        tr(lang, "再起動")
     };
-    let title = format!("{}を{action}", host::selected_label(state));
+    let title = trf(lang, "{0}を{1}", &[&host::selected_label(state), action]);
     let cancel = |s: &mut State| {
         s.confirm_restart = false;
         s.remote_settings.kill_terminals = false;
@@ -412,8 +459,8 @@ fn restart_dialog(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
         .gap(8.0)
         .child(action_button(
             "settings-daemon-restart-cancel",
-            "キャンセル",
-            "キャンセル",
+            tr(lang, "キャンセル"),
+            tr(lang, "キャンセル"),
             true,
             t.surface3,
             t.foreground,
@@ -451,9 +498,9 @@ fn restart_dialog(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
                 .gap(12.0)
                 .child(text(title).w_full().wrap().font(type_scale::xl()).color(t.foreground))
                 .child(text(if kill_terminals {
-                    "デーモンを再起動し、すべてのターミナルを閉じます。ターミナルで実行中のプログラムは終了します。アプリは自動的に再接続します。"
+                    tr(lang, "デーモンを再起動し、すべてのターミナルを閉じます。ターミナルで実行中のプログラムは終了します。アプリは自動的に再接続します。")
                 } else {
-                    "これによりデーモンが再起動されます。実行中のエージェントのターンは停止します。アプリは自動的に再接続します。"
+                    tr(lang, "これによりデーモンが再起動されます。実行中のエージェントのターンは停止します。アプリは自動的に再接続します。")
                 }).w_full().wrap().font(type_scale::base()).color(t.foreground_muted)),
         )
         .footer(actions)

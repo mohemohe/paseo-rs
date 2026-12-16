@@ -966,7 +966,7 @@ fn notification(state: &State, t: &Theme, notice: &Toast, archive: bool, undoabl
                 true,
             )
             .help(tr(state.settings.lang(), "元に戻す"))
-            .help_keys(["⌘", "Z"])
+            .help_keys(crate::shortcuts::caps(crate::shortcuts::UNDO, state))
             .on_press(|state: &mut State| {
                 undo(state);
             }),

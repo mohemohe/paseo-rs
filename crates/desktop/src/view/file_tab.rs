@@ -1,4 +1,5 @@
 //! The source panel for an open workspace file.
+use crate::i18n::{Lang, tr};
 use crate::{
     icons,
     state::file_tab::{Conflict, Model},
@@ -10,6 +11,7 @@ use rune::{col, icon, row, text, El, ScrollSpec};
 use rune_kit::{Kit, TextArea, TextAreaMetrics};
 
 pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<u64>) -> El {
+    let lang = state.settings.lang();
     let mut body = col().key(pane_key(id, "file-panel")).grow(1.).shrink().min_h(0.).w_full();
     let Some(file) = state.file_tab(path) else {
         return body;
@@ -33,24 +35,24 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
         );
     if file.read_only() {
         toolbar.push_child(
-            text("読み取り専用")
+            text(tr(lang, "読み取り専用"))
                 .font(type_scale::sm())
                 .color(t.foreground_muted),
         );
     } else if file.loaded() {
         if file.saving() {
             toolbar.push_child(
-                text("保存中...")
+                text(tr(lang, "保存中..."))
                     .font(type_scale::sm())
                     .color(t.foreground_muted),
             );
         } else if file.dirty() {
-            toolbar.push_child(text("●").label("未保存の変更").color(t.status_warning));
+            toolbar.push_child(text("●").label(tr(lang, "未保存の変更")).color(t.status_warning));
         }
         toolbar.push_child(action_button(
             pane_key(id, "file-save"),
-            "保存",
-            "保存",
+            tr(lang, "保存"),
+            tr(lang, "保存"),
             state.is_connected() && file.can_save(false),
             t.surface3,
             t.foreground,
@@ -59,7 +61,7 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
     }
     body.push_child(toolbar);
     if let Some(conflict) = &file.conflict {
-        body.push_child(alert(file, conflict, state.is_connected(), t, id));
+        body.push_child(alert(lang, file, conflict, state.is_connected(), t, id));
     }
     if let Some(message) = &file.notice {
         body.push_child(
@@ -73,7 +75,7 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
     if !file.loaded() {
         if file.notice.is_none() && file.conflict.is_none() {
             body.push_child(
-                text("読み込み中...")
+                text(tr(lang, "読み込み中..."))
                     .padding(16.)
                     .font(type_scale::base())
                     .color(t.foreground_muted),
@@ -109,17 +111,17 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<
     )
 }
 
-fn alert(file: &Model, conflict: &Conflict, connected: bool, t: &Theme, id: Option<u64>) -> El {
+fn alert(lang: Lang, file: &Model, conflict: &Conflict, connected: bool, t: &Theme, id: Option<u64>) -> El {
     let (title, description) = match conflict {
         Conflict::Deleted => (
-            "ファイルはディスク上から削除されました",
-            Some("開いているコピーは保持されています。"),
+            tr(lang, "ファイルはディスク上から削除されました"),
+            Some(tr(lang, "開いているコピーは保持されています。")),
         ),
         Conflict::Changed(stamp) => (
-            "ディスク上で変更されました",
+            tr(lang, "ディスク上で変更されました"),
             stamp
                 .as_ref()
-                .map(|_| "ローカルの内容は保持されています。残すバージョンを選択してください。"),
+                .map(|_| tr(lang, "ローカルの内容は保持されています。残すバージョンを選択してください。")),
         ),
     };
     let mut message = col().grow(1.).shrink().min_w(0.).gap(4.).child(
@@ -153,8 +155,8 @@ fn alert(file: &Model, conflict: &Conflict, connected: bool, t: &Theme, id: Opti
         if stamp.is_some() {
             alert.push_child(action_button(
                 pane_key(id, "file-overwrite"),
-                "上書き",
-                "上書き",
+                tr(lang, "上書き"),
+                tr(lang, "上書き"),
                 connected && file.can_save(true),
                 t.surface3,
                 t.foreground,
@@ -163,8 +165,8 @@ fn alert(file: &Model, conflict: &Conflict, connected: bool, t: &Theme, id: Opti
         }
         alert.push_child(action_button(
             pane_key(id, "file-reload"),
-            "再読み込み",
-            "再読み込み",
+            tr(lang, "再読み込み"),
+            tr(lang, "再読み込み"),
             connected && !file.saving() && !file.reloading,
             t.surface3,
             t.foreground,

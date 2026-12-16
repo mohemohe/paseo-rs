@@ -126,9 +126,9 @@ pub(crate) fn restart_complete(
     expected: &str,
     actual: &str,
     evidence: RestartEvidence<'_>,
-) -> Result<bool, String> {
+) -> Result<bool, &'static str> {
     if expected != actual {
-        return Err("再接続先のホストが異なります。".into());
+        return Err("再接続先のホストが異なります。");
     }
     Ok(match evidence {
         RestartEvidence::ManagerHandshake { acknowledged } => acknowledged,

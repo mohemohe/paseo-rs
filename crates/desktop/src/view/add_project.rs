@@ -1,4 +1,5 @@
 //! Host-side project registration. Each new query drops the previous reply channel.
+use crate::i18n::tr;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -55,6 +56,7 @@ fn close(state: &mut State) {
 }
 
 fn request(state: &mut State, action: Action) {
+    let lang = state.settings.lang();
     let Some(form) = &state.add_project_dialog else {
         return;
     };
@@ -82,7 +84,7 @@ fn request(state: &mut State, action: Action) {
         );
     let form = state.add_project_dialog.as_mut().unwrap();
     if !sent {
-        form.error = Some("ホストに接続できません".into());
+        form.error = Some(tr(lang, "ホストに接続できません").into());
         return;
     }
     form.error = None;
@@ -103,6 +105,7 @@ fn set_path(form: &mut Form, path: &str) {
 
 #[cfg(target_os = "macos")]
 fn choose(state: &mut State, tx: &mut Tx) {
+    let lang = state.settings.lang();
     let Some(form) = &mut state.add_project_dialog else {
         return;
     };
@@ -110,7 +113,7 @@ fn choose(state: &mut State, tx: &mut Tx) {
     form.picker = Some(rx);
     std::thread::spawn(move || {
         let path = rfd::FileDialog::new()
-            .set_title("フォルダを選択")
+            .set_title(tr(lang, "フォルダを選択"))
             .pick_folder();
         let _ = sender.send(path.map(|p| p.to_string_lossy().into_owned()));
     });
@@ -118,6 +121,7 @@ fn choose(state: &mut State, tx: &mut Tx) {
 }
 
 pub(crate) fn poll(state: &mut State, tx: &mut Tx) -> bool {
+    let lang = state.settings.lang();
     let Some(form) = &mut state.add_project_dialog else {
         return false;
     };
@@ -148,7 +152,7 @@ pub(crate) fn poll(state: &mut State, tx: &mut Tx) -> bool {
                 waiting = true;
                 continue;
             }
-            Err(TryRecvError::Disconnected) => Err("ホストに接続できません".into()),
+            Err(TryRecvError::Disconnected) => Err(tr(lang, "ホストに接続できません").into()),
             Ok(result) => result,
         };
         *slot = None;
@@ -157,7 +161,7 @@ pub(crate) fn poll(state: &mut State, tx: &mut Tx) -> bool {
             Err(message) => {
                 form.error = Some(message.clone());
                 state.visible_error = Some(VisibleError {
-                    title: "プロジェクトを追加できません".into(),
+                    title: tr(lang, "プロジェクトを追加できません").into(),
                     message,
                 });
             }
@@ -282,22 +286,23 @@ fn choices(
 }
 
 pub(crate) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
+    let lang = state.settings.lang();
     let Some(form) = &state.add_project_dialog else {
         return;
     };
     let busy = form.submission.is_some() || form.picker.is_some();
     let mut body = col().w_full().padding(20.).gap(12.).child(
-        text("プロジェクトを追加")
+        text(tr(lang, "プロジェクトを追加"))
             .font(type_scale::xl())
             .color(t.foreground),
     );
     let mut modes = row().gap(6.);
     for (mode, key, title, available) in [
-        (Mode::Existing, "existing", "既存のフォルダ", true),
+        (Mode::Existing, "existing", tr(lang, "既存のフォルダ"), true),
         (
             Mode::New,
             "new",
-            "新規フォルダ",
+            tr(lang, "新規フォルダ"),
             state.host_supports("projectCreateDirectory"),
         ),
         (
@@ -333,9 +338,9 @@ pub(crate) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
     }
     body.push_child(modes);
     let (label, submit) = match form.mode {
-        Mode::Existing => ("フォルダのパス", "追加"),
-        Mode::New => ("親フォルダ", "作成して追加"),
-        Mode::Github => ("クローン先の親フォルダ", "クローン"),
+        Mode::Existing => (tr(lang, "フォルダのパス"), tr(lang, "追加")),
+        Mode::New => (tr(lang, "親フォルダ"), tr(lang, "作成して追加")),
+        Mode::Github => (tr(lang, "クローン先の親フォルダ"), tr(lang, "クローン")),
     };
     body.push_child(
         text(label)
@@ -365,8 +370,8 @@ pub(crate) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
     #[cfg(target_os = "macos")]
     let location = location.child(action_button(
         "add-project-choose",
-        "フォルダを選択…",
-        "フォルダを選択",
+        tr(lang, "フォルダを選択…"),
+        tr(lang, "フォルダを選択"),
         !busy,
         t.surface3,
         t.foreground,
@@ -385,8 +390,8 @@ pub(crate) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
         Mode::New => {
             body.push_child(
                 TextInput::new(&form.name)
-                    .label("フォルダ名")
-                    .placeholder("新しいフォルダ名")
+                    .label(tr(lang, "フォルダ名"))
+                    .placeholder(tr(lang, "新しいフォルダ名"))
                     .width(None)
                     .read_only(busy)
                     .on_edit(|s: &mut State| &mut s.add_project_dialog.as_mut().unwrap().name)
@@ -398,7 +403,7 @@ pub(crate) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
         Mode::Github => {
             let input = TextInput::new(&form.repo)
                 .width(None)
-                .label("GitHub リポジトリ")
+                .label(tr(lang, "GitHub リポジトリ"))
                 .placeholder("owner/repository")
                 .read_only(busy)
                 .on_edit(|s: &mut State| &mut s.add_project_dialog.as_mut().unwrap().repo)
@@ -417,8 +422,8 @@ pub(crate) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
                 let query = form.repo.text.trim().to_owned();
                 bar.push_child(action_button(
                     "add-project-search",
-                    "検索",
-                    "GitHub を検索",
+                    tr(lang, "検索"),
+                    tr(lang, "GitHub を検索"),
                     !busy && !query.is_empty(),
                     t.surface3,
                     t.foreground,
@@ -441,7 +446,7 @@ pub(crate) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
         }
         Mode::Existing if !busy && !form.recent.is_empty() && form.directories.is_empty() => {
             body.push_child(
-                text("最近のプロジェクト")
+                text(tr(lang, "最近のプロジェクト"))
                     .font(type_scale::base_medium())
                     .color(t.foreground),
             );
@@ -473,8 +478,8 @@ pub(crate) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
         .gap(8.)
         .child(action_button(
             "add-project-cancel",
-            "キャンセル",
-            "キャンセル",
+            tr(lang, "キャンセル"),
+            tr(lang, "キャンセル"),
             !busy,
             t.surface3,
             t.foreground,
@@ -482,7 +487,11 @@ pub(crate) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
         ))
         .child(action_button(
             "add-project-submit",
-            if busy { "処理中…" } else { submit },
+            if busy {
+                tr(lang, "処理中…")
+            } else {
+                submit
+            },
             submit,
             action.is_some(),
             t.accent,
@@ -493,7 +502,7 @@ pub(crate) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
                 }
             },
         ));
-    Dialog::new("add-project-dialog", "プロジェクトを追加")
+    Dialog::new("add-project-dialog", tr(lang, "プロジェクトを追加"))
         .open(true)
         .width(560.)
         .fit()

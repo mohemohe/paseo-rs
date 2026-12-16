@@ -223,7 +223,10 @@ pub(super) fn attach(viewport: El, state: &State, agent: &AgentSession, t: &Them
     let mut rail = col()
         .key("chat-outline-rail")
         .role("tablist")
-        .label("チャットのアウトライン")
+        .label(crate::i18n::tr(
+            state.settings.lang(),
+            "チャットのアウトライン",
+        ))
         .pin(
             Some(RAIL_LEFT - PANE_PADDING),
             Some(inset),

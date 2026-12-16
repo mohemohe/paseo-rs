@@ -29,6 +29,7 @@ use paseo_protocol::{
 use rune::{ClipboardContent, Image, ImageCache, Pixels, Tx, Waker};
 
 use crate::bridge::{BranchQuery, BranchReply, BridgeCommand};
+use crate::i18n::{Lang, tr, trf};
 use crate::provider_catalog_cache::Key as CatalogKey;
 use crate::state::{
     ActiveTab, AgentSession, AgentStatus, ComposerDraftKey, MockOutgoingAction, ShellMenu, State,
@@ -784,7 +785,9 @@ pub(crate) fn query_branches(state: &mut State, key: &ComposerDraftKey, validate
             return;
         }
         if name.ends_with('/') || name.contains("//") {
-            let _ = inputs.validation.set(Err("無効なブランチ名".into()));
+            let _ = inputs
+                .validation
+                .set(Err(tr(state.settings.lang(), "無効なブランチ名").into()));
             return;
         }
         inputs.validation_pending = true;
@@ -807,7 +810,7 @@ pub(crate) fn query_branches(state: &mut State, key: &ComposerDraftKey, validate
         .as_ref()
         .is_some_and(|tx| tx.send(BridgeCommand::Branch(request.clone())).is_ok())
     {
-        request.reject("ホストが接続されていません");
+        request.reject(tr(state.settings.lang(), "ホストが接続されていません"));
     }
 }
 
@@ -1481,6 +1484,10 @@ pub(crate) fn mock_controls(model: Option<&str>) -> Vec<ToggleControl> {
 /// Upstream `formatThinkingOptionLabel`: extra high reads 非常に高い, the rest are sentence
 /// cased.
 pub fn thinking_label(id: &str, label: &str) -> String {
+    localized_thinking_label(Lang::Ja, id, label)
+}
+
+pub(crate) fn localized_thinking_label(lang: Lang, id: &str, label: &str) -> String {
     let raw = if label.trim().is_empty() {
         id.trim()
     } else {
@@ -1492,7 +1499,7 @@ pub fn thinking_label(id: &str, label: &str) -> String {
         .flat_map(char::to_lowercase)
         .collect();
     if matches!(compact.as_str(), "xhigh" | "extrahigh") || matches!(id, "xhigh" | "extrahigh") {
-        return "非常に高い".to_owned();
+        return tr(lang, "非常に高い").to_owned();
     }
     format_control_label(raw, true)
 }
@@ -1556,6 +1563,7 @@ pub(crate) enum ControlTarget {
 /// What the composer toolbar shows: the selected values resolved against the catalogue.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ControlsView {
+    pub lang: Lang,
     pub provider: String,
     pub target: ControlTarget,
     /// The model menu's group header: the provider's label.
@@ -1575,7 +1583,7 @@ pub(crate) struct ControlsView {
 impl ControlsView {
     pub(crate) fn thinking_label(&self) -> Option<String> {
         if self.model_loading {
-            return Some("読み込み中".to_owned());
+            return Some(tr(self.lang, "読み込み中").to_owned());
         }
         let id = self.thinking_id.as_deref()?;
         let label = self
@@ -1583,7 +1591,7 @@ impl ControlsView {
             .iter()
             .find(|choice| choice.id == id)
             .map_or("", |choice| choice.label.as_str());
-        Some(thinking_label(id, label))
+        Some(localized_thinking_label(self.lang, id, label))
     }
 
     pub(crate) fn mode_label(&self) -> Option<String> {
@@ -1673,18 +1681,18 @@ pub(crate) fn provider_label(catalog: Option<&ProviderCatalog>) -> String {
         .unwrap_or_else(|| "Claude".to_owned())
 }
 
-fn model_label(model: Option<&ModelChoice>, id: Option<&str>, loading: bool) -> String {
+fn model_label(lang: Lang, model: Option<&ModelChoice>, id: Option<&str>, loading: bool) -> String {
     if loading {
         // Upstream ja modelSelector.loadingShort.
         return id.map_or_else(
-            || "読み込み中".to_owned(),
-            |id| format!("{id} · 読み込み中"),
+            || tr(lang, "読み込み中").to_owned(),
+            |id| trf(lang, "{0} · 読み込み中", &[id]),
         );
     }
     match (model, id) {
         (Some(model), _) => model.label.clone(),
         (None, Some(id)) => id.to_owned(),
-        (None, None) => "既定のモデル".to_owned(),
+        (None, None) => tr(lang, "既定のモデル").to_owned(),
     }
 }
 
@@ -1727,6 +1735,7 @@ pub(crate) fn forge_cwd(state: &State) -> Option<&str> {
 
 /// The selected composer's controls, or `None` without a composer.
 pub(crate) fn controls_view(state: &State) -> Option<ControlsView> {
+    let lang = state.settings.lang();
     let key = state.selected_composer_key()?;
     let store = &state.compose;
     let loading = |catalog: Option<&ProviderCatalog>| {
@@ -1818,6 +1827,7 @@ pub(crate) fn controls_view(state: &State) -> Option<ControlsView> {
             .collect();
         let model_loading = loading(catalog);
         return Some(ControlsView {
+            lang,
             target: ControlTarget::Draft(key),
             provider: provider.to_owned(),
             provider_label: catalog.map_or_else(
@@ -1833,7 +1843,7 @@ pub(crate) fn controls_view(state: &State) -> Option<ControlsView> {
             models: catalog
                 .map(|catalog| catalog.models.clone())
                 .unwrap_or_default(),
-            model_label: model_label(model, model_id.as_deref(), model_loading),
+            model_label: model_label(lang, model, model_id.as_deref(), model_loading),
             model_loading,
             model_id,
             thinking,
@@ -1847,6 +1857,7 @@ pub(crate) fn controls_view(state: &State) -> Option<ControlsView> {
     let agent = state.selected_agent()?;
     let catalog = store.catalogue(&agent.config.provider);
     Some(agent_controls_view(
+        lang,
         agent,
         catalog,
         store.overlays.get(&agent.id),
@@ -1855,6 +1866,7 @@ pub(crate) fn controls_view(state: &State) -> Option<ControlsView> {
 }
 
 fn agent_controls_view(
+    lang: Lang,
     agent: &AgentSession,
     catalog: Option<&ProviderCatalog>,
     overlay: Option<&ConfigOverlay>,
@@ -1905,6 +1917,7 @@ fn agent_controls_view(
         })
         .collect();
     ControlsView {
+        lang,
         // An agent of a provider without a loaded catalogue (an upstream daemon hosts others
         // than Claude) is labelled by its own provider.
         provider_label: match catalog {
@@ -1922,7 +1935,7 @@ fn agent_controls_view(
         models: catalog
             .map(|catalog| catalog.models.clone())
             .unwrap_or_default(),
-        model_label: model_label(model, model_id.as_deref(), model_loading),
+        model_label: model_label(lang, model, model_id.as_deref(), model_loading),
         model_loading,
         model_id,
         thinking,
@@ -2105,7 +2118,7 @@ fn change_agent_config(state: &mut State, agent_id: &str, provider: &str, change
     }
     if !state.is_connected() {
         state.visible_error = Some(VisibleError {
-            title: "設定を変更できませんでした".to_owned(),
+            title: tr(state.settings.lang(), "設定を変更できませんでした").to_owned(),
             message: "The desktop is not connected to the daemon".to_owned(),
         });
         return;
@@ -2170,7 +2183,7 @@ pub(crate) fn finish_config_change(
     match error {
         Some(message) => {
             state.visible_error = Some(VisibleError {
-                title: "設定を変更できませんでした".to_owned(),
+                title: tr(state.settings.lang(), "設定を変更できませんでした").to_owned(),
                 message,
             });
         }
@@ -2670,12 +2683,12 @@ pub(crate) fn fail_in_flight(state: &mut State, reason: &str) {
     if lost_any {
         state.reconcile_workspace_tabs();
         state.visible_error = Some(VisibleError {
-            title: FAILED_TO_CREATE_AGENT.to_owned(),
+            title: tr(state.settings.lang(), FAILED_TO_CREATE_AGENT).to_owned(),
             message: format!("The daemon connection was lost: {reason}"),
         });
     } else if reverted {
         state.visible_error = Some(VisibleError {
-            title: "設定を変更できませんでした".to_owned(),
+            title: tr(state.settings.lang(), "設定を変更できませんでした").to_owned(),
             message: format!("The daemon connection was lost: {reason}"),
         });
     }
@@ -2791,14 +2804,14 @@ fn add_paths_to(state: &mut State, key: ComposerDraftKey, paths: &[PathBuf], ima
             Ok(metadata) if metadata.is_file() => metadata,
             Ok(_) => {
                 state.visible_error = Some(VisibleError {
-                    title: "ファイルを添付できませんでした".to_owned(),
+                    title: tr(state.settings.lang(), "ファイルを添付できませんでした").to_owned(),
                     message: format!("{} is not a file", path.display()),
                 });
                 continue;
             }
             Err(error) => {
                 state.visible_error = Some(VisibleError {
-                    title: "ファイルを添付できませんでした".to_owned(),
+                    title: tr(state.settings.lang(), "ファイルを添付できませんでした").to_owned(),
                     message: format!("{}: {error}", path.display()),
                 });
                 continue;
@@ -2807,7 +2820,7 @@ fn add_paths_to(state: &mut State, key: ComposerDraftKey, paths: &[PathBuf], ima
         let size = metadata.len();
         if size > MAX_ATTACHMENT_BYTES {
             state.visible_error = Some(VisibleError {
-                title: "ファイルを添付できませんでした".to_owned(),
+                title: tr(state.settings.lang(), "ファイルを添付できませんでした").to_owned(),
                 message: format!("{} is larger than 50 MB", file_name(path)),
             });
             continue;
@@ -2844,7 +2857,7 @@ fn add_paths_to(state: &mut State, key: ComposerDraftKey, paths: &[PathBuf], ima
             );
         } else if images_only {
             state.visible_error = Some(VisibleError {
-                title: "画像を添付できませんでした".to_owned(),
+                title: tr(state.settings.lang(), "画像を添付できませんでした").to_owned(),
                 message: format!(
                     "{} is not a PNG, JPEG, GIF, WebP, BMP or TIFF image",
                     file_name(path)
@@ -2956,7 +2969,7 @@ pub(crate) fn add_image_bytes(state: &mut State, bytes: Arc<[u8]>) {
     };
     if bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
         state.visible_error = Some(VisibleError {
-            title: "画像を添付できませんでした".to_owned(),
+            title: tr(state.settings.lang(), "画像を添付できませんでした").to_owned(),
             message: format!("{name} is larger than 50 MB"),
         });
         return;
@@ -3137,7 +3150,11 @@ pub(crate) fn upload_finished(state: &mut State, id: u64, result: Result<Uploade
                 Ok(file) => UploadStatus::Uploaded(file),
                 Err(message) => {
                     state.visible_error = Some(VisibleError {
-                        title: "ファイルをアップロードできませんでした".to_owned(),
+                        title: tr(
+                            state.settings.lang(),
+                            "ファイルをアップロードできませんでした",
+                        )
+                        .to_owned(),
                         message: format!("{}: {message}", attachment.name),
                     });
                     UploadStatus::Failed(message)
@@ -3151,6 +3168,7 @@ pub(crate) fn upload_finished(state: &mut State, id: u64, result: Result<Uploade
 /// Opens the native Open panel for the selected composer; the pick arrives through
 /// [`drain_picked_files`]. Outside the live app it only records the request.
 pub(crate) fn open_file_picker(state: &mut State, images_only: bool) {
+    let lang = state.settings.lang();
     state.open_menu = None;
     let Some(key) = state.selected_composer_key() else {
         return;
@@ -3164,23 +3182,23 @@ pub(crate) fn open_file_picker(state: &mut State, images_only: bool) {
     let sender = state.compose.picked_sender.clone();
     let waker = state.compose.waker.clone();
     let picker = state.compose.picker_override.clone();
-    if let Err(message) = spawn_picker(key, images_only, sender, waker, picker) {
+    if let Err(message) = spawn_picker(lang, key, images_only, sender, waker, picker) {
         state.visible_error = Some(VisibleError {
-            title: "ファイルを選択できませんでした".to_owned(),
+            title: tr(lang, "ファイルを選択できませんでした").to_owned(),
             message,
         });
     }
 }
 
 #[cfg(target_os = "macos")]
-fn native_picker(images_only: bool) -> Option<Vec<PathBuf>> {
+fn native_picker(lang: Lang, images_only: bool) -> Option<Vec<PathBuf>> {
     let mut dialog = rfd::FileDialog::new().set_title(if images_only {
-        "画像を追加"
+        tr(lang, "画像を追加")
     } else {
-        "ファイルをアップロード"
+        tr(lang, "ファイルをアップロード")
     });
     if images_only {
-        dialog = dialog.add_filter("画像", &IMAGE_EXTENSIONS);
+        dialog = dialog.add_filter(tr(lang, "画像"), &IMAGE_EXTENSIONS);
     }
     dialog.pick_files()
 }
@@ -3188,6 +3206,7 @@ fn native_picker(images_only: bool) -> Option<Vec<PathBuf>> {
 /// The macOS Open panel through rfd, off the UI thread: rfd runs the panel on the main thread
 /// and blocks only this picker thread until it closes.
 fn spawn_picker(
+    lang: Lang,
     key: ComposerDraftKey,
     images_only: bool,
     sender: Sender<PickedFiles>,
@@ -3195,9 +3214,13 @@ fn spawn_picker(
     picker: Option<FilePicker>,
 ) -> Result<(), String> {
     #[cfg(target_os = "macos")]
-    let picker = picker.unwrap_or_else(|| Arc::new(native_picker));
+    let picker =
+        picker.unwrap_or_else(|| Arc::new(move |images_only| native_picker(lang, images_only)));
     #[cfg(not(target_os = "macos"))]
-    let picker = picker.ok_or("The native file picker is only available on macOS")?;
+    let picker = {
+        let _ = lang;
+        picker.ok_or("The native file picker is only available on macOS")?
+    };
     std::thread::Builder::new()
         .name("paseo-file-picker".to_owned())
         .spawn(move || {
@@ -3466,7 +3489,7 @@ fn send_message(
             }
         } else {
             state.visible_error = Some(VisibleError {
-                title: FAILED_TO_SEND.to_owned(),
+                title: tr(state.settings.lang(), FAILED_TO_SEND).to_owned(),
                 message: "The daemon bridge is not available".to_owned(),
             });
         }
@@ -3602,7 +3625,7 @@ fn create_agent(
             );
         } else {
             state.visible_error = Some(VisibleError {
-                title: FAILED_TO_CREATE_AGENT.to_owned(),
+                title: tr(state.settings.lang(), FAILED_TO_CREATE_AGENT).to_owned(),
                 message: "The daemon bridge is not available".to_owned(),
             });
         }
@@ -3687,7 +3710,7 @@ fn create_mock_agent(
         .next()
         .map(|line| line.chars().take(40).collect::<String>())
         .filter(|line| !line.trim().is_empty())
-        .unwrap_or_else(|| "新しいエージェント".to_owned());
+        .unwrap_or_else(|| tr(state.settings.lang(), "新しいエージェント").to_owned());
     state
         .outgoing_actions
         .push(MockOutgoingAction::AgentCreateRequested {
@@ -3865,7 +3888,7 @@ pub(crate) fn agent_create_failed(
         state.reconcile_workspace_tabs();
     }
     state.visible_error = Some(VisibleError {
-        title: FAILED_TO_CREATE_AGENT.to_owned(),
+        title: tr(state.settings.lang(), FAILED_TO_CREATE_AGENT).to_owned(),
         message,
     });
 }

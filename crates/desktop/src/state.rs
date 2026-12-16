@@ -19,6 +19,7 @@ use rune::{PointerPress, TextEdit};
 use crate::bridge::{BridgeCommand, BridgeEvent, PluginGalleryUpdate, ViewedAgents};
 pub use crate::command_center::{ArchiveMetadata, CommandCenter};
 use crate::composer::{self, AgentConfig, ComposerStore, ConfigChange};
+use crate::i18n::{tr, trf};
 use crate::preferences::{AppSettings, HOST_LABELS_KEY, PreferenceStore, ThemeSetting};
 use crate::sidebar_model::{
     CheckSummary, DiffStat, PrState, ProjectInfo, PullRequestHint, StatusBucket, UsageGlyph,
@@ -1402,6 +1403,7 @@ pub struct State {
     pub page: Page,
     /// The section the Settings page shows.
     pub settings_section: SettingsSection,
+    pub(crate) shortcut_capture: Option<&'static str>,
     /// The palette choice from Settings → 外観 (kept for the session only).
     pub prefs: PreferenceStore,
     pub(crate) provider_cache: PreferenceStore,
@@ -1792,6 +1794,7 @@ impl Default for State {
             plugin_events: Vec::new(),
             page: Page::Workspace,
             settings_section: SettingsSection::General,
+            shortcut_capture: None,
             prefs: PreferenceStore::in_memory(),
             provider_cache: PreferenceStore::in_memory(),
             sidebar_layout: Default::default(),
@@ -2012,7 +2015,7 @@ impl State {
         self.pin_pending.clear();
         if self.creating_workspace.take().is_some() {
             self.visible_error = Some(VisibleError {
-                title: "ワークスペースを作成できませんでした".to_owned(),
+                title: tr(self.settings.lang(), "ワークスペースを作成できませんでした").to_owned(),
                 message: format!("The daemon connection was lost: {reason}"),
             });
         }
@@ -2025,7 +2028,7 @@ impl State {
         self.history_controls.archived_workspace = None;
         if self.history_controls.reopening.take().is_some() {
             self.visible_error = Some(VisibleError {
-                title: "エージェントを開けませんでした".into(),
+                title: tr(self.settings.lang(), "エージェントを開けませんでした").into(),
                 message: reason.to_owned(),
             });
         }
@@ -2043,7 +2046,7 @@ impl State {
         });
         if let Some(action) = lost_git_action {
             self.visible_error = Some(VisibleError {
-                title: action.failure_title().to_owned(),
+                title: tr(self.settings.lang(), action.failure_title()).to_owned(),
                 message: format!("The daemon connection was lost: {reason}"),
             });
         }
@@ -4613,7 +4616,7 @@ pub(crate) fn host_display_label(state: &State) -> String {
         .unwrap_or_else(|| match &state.connection {
             ConnectionStatus::Connected { endpoint }
             | ConnectionStatus::Connecting { endpoint } => endpoint,
-            ConnectionStatus::Disconnected { .. } => "ホストオフライン",
+            ConnectionStatus::Disconnected { .. } => tr(state.settings.lang(), "ホストオフライン"),
         })
         .to_owned()
 }
@@ -4688,6 +4691,7 @@ pub(crate) fn apply_server_info(state: &mut State, info: ServerInfoView) {
 }
 
 fn apply_daemon_handshake(state: &mut State, info: &ServerInfoView, changed_host: bool) {
+    let lang = state.settings.lang();
     if let DaemonAction::Restarting(expected) = &state.daemon_action {
         // The bridge orders the acknowledgement before reopening the manager session.
         let evidence = crate::bridge::RestartEvidence::ManagerHandshake {
@@ -4696,20 +4700,26 @@ fn apply_daemon_handshake(state: &mut State, info: &ServerInfoView, changed_host
         match crate::bridge::restart_complete(expected, &info.server_id, evidence) {
             Ok(true) => state.daemon_action = DaemonAction::Restarted,
             Ok(false) => {}
-            Err(error) => state.daemon_action = DaemonAction::Error(error),
+            Err(error) => state.daemon_action = DaemonAction::Error(tr(lang, error).into()),
         }
     } else if changed_host && state.daemon_action.busy() {
         state.restart_deadline = None;
-        state.daemon_action = DaemonAction::Error("再接続先のホストが異なります。".into());
+        state.daemon_action = DaemonAction::Error(tr(lang, "再接続先のホストが異なります。").into());
     } else if let DaemonAction::AwaitingUpdateRestart(expected) = &state.daemon_action {
         state.restart_deadline = None;
         let actual = info.version.clone().unwrap_or_default();
         state.daemon_action = if expected.is_empty() || expected == &actual {
             DaemonAction::Updated(actual)
         } else {
-            let observed = if actual.is_empty() { "不明" } else { &actual };
-            DaemonAction::Error(format!(
-                "更新後のバージョンが一致しません。期待値: {expected}、実際: {observed}"
+            let observed = if actual.is_empty() {
+                tr(lang, "不明")
+            } else {
+                &actual
+            };
+            DaemonAction::Error(trf(
+                lang,
+                "更新後のバージョンが一致しません。期待値: {0}、実際: {1}",
+                &[expected, observed],
             ))
         };
     } else if changed_host {
@@ -4750,7 +4760,7 @@ pub(crate) fn request_daemon_restart(state: &mut State, kill_terminals: bool) {
     ) {
         DaemonAction::Restarting(server_id)
     } else {
-        DaemonAction::Error("再起動リクエストの送信に失敗しました。Paseoは自動的に再接続します。ホストがオンラインになったら再試行してください。".to_owned())
+        DaemonAction::Error(tr(state.settings.lang(), "再起動リクエストの送信に失敗しました。Paseoは自動的に再接続します。ホストがオンラインになったら再試行してください。").to_owned())
     };
 }
 
@@ -4765,7 +4775,7 @@ pub(crate) fn request_daemon_update(state: &mut State) {
     state.daemon_action = if send_host_command(state, BridgeCommand::UpdateDaemon { server_id }) {
         DaemonAction::Updating(paseo_protocol::DaemonUpdatePhase::Starting)
     } else {
-        DaemonAction::Error("更新リクエストの送信に失敗しました。".to_owned())
+        DaemonAction::Error(tr(state.settings.lang(), "更新リクエストの送信に失敗しました。").to_owned())
     };
 }
 
@@ -4810,7 +4820,7 @@ pub(crate) fn request_host_providers(state: &mut State) {
     {
         None
     } else {
-        Some(Err("ホストが利用できません".to_owned()))
+        Some(Err(tr(state.settings.lang(), "ホストが利用できません").to_owned()))
     };
 }
 
@@ -4848,6 +4858,7 @@ pub(crate) fn select_settings_section(state: &mut State, section: SettingsSectio
     {
         let _ = commands.send(BridgeCommand::RefreshPlugins);
     }
+    state.shortcut_capture = None;
     state.settings_section = section;
     state.fetch_host_remote_data();
     state.sync_settings_screen();
@@ -4894,6 +4905,7 @@ pub(crate) fn apply_preference_store(state: &mut State, prefs: PreferenceStore) 
 
 /// Returns from Settings to the workspace that was open.
 pub(crate) fn close_settings(state: &mut State) {
+    state.shortcut_capture = None;
     state.host_management.picker_open = false;
     if !state.host_management.pending {
         state.host_management.close_dialog();

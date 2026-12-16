@@ -162,8 +162,10 @@ pub(crate) fn menu(state: &State, menu: Menu, workspace: &Workspace, t: &Theme, 
             }),
     );
     let mut action = item("archive", tr(lang, "アーカイブ")).icon(&icons::ARCHIVE);
-    if state.selected_workspace == *id {
-        action = action.shortcut("⇧⌘⌫");
+    if state.selected_workspace == *id
+        && let Some(keys) = crate::shortcuts::binding(crate::shortcuts::ARCHIVE).keys(&state.prefs)
+    {
+        action = action.shortcut(keys);
     }
     let target = id.clone();
     menu.item(action.on_select(move |s: &mut State| {
@@ -519,11 +521,11 @@ pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     {
         return false;
     }
-    if event.key == Key::Backspace && event.mods.shift && event.mods.primary() && !event.mods.alt {
+    if crate::shortcuts::matches(crate::shortcuts::ARCHIVE, state, event, tx) {
         if !tx.key_repeat() {
             archive::shortcut(state);
         }
         return true;
     }
-    event.is_command('z') && !event.mods.shift && archive::undo(state)
+    crate::shortcuts::matches(crate::shortcuts::UNDO, state, event, tx) && archive::undo(state)
 }

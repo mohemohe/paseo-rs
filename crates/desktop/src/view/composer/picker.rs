@@ -99,7 +99,7 @@ impl<'a> List<'a> {
                 continue;
             }
             if self.actions.len() == start {
-                self.heading("モード", None);
+                self.heading(tr(view.lang, "モード"), None);
             }
             let id = mode.id.clone();
             self.item(
@@ -114,21 +114,21 @@ impl<'a> List<'a> {
     }
     fn settings(&mut self, view: &ControlsView) {
         if view.model_loading {
-            self.heading("思考", None);
+            self.heading(tr(view.lang, "思考"), None);
             self.body.push_child(
-                text("読み込み中")
+                text(tr(view.lang, "読み込み中"))
                     .key("composer-thinking-loading")
                     .disabled(true)
                     .color(self.theme.foreground_muted)
                     .px(10.),
             );
         } else if !view.models.is_empty() && !view.thinking.is_empty() {
-            self.heading("思考", None);
+            self.heading(tr(view.lang, "思考"), None);
             for choice in &view.thinking {
                 let id = choice.id.clone();
                 self.item(
                     format!("composer-thinking-{id}"),
-                    composer::thinking_label(&id, &choice.label),
+                    composer::localized_thinking_label(view.lang, &id, &choice.label),
                     Some(&icons::BRAIN),
                     view.thinking_id.as_ref() == Some(&id),
                     None,
@@ -140,7 +140,7 @@ impl<'a> List<'a> {
             self.modes(view, "");
         }
         if !view.toggles.is_empty() {
-            self.heading("機能", None);
+            self.heading(tr(view.lang, "機能"), None);
             for toggle in &view.toggles {
                 let key = toggle.key.clone();
                 let glyph = match key.as_str() {
@@ -167,6 +167,7 @@ impl<'a> List<'a> {
         kit: &Kit,
         layer: &mut Vec<El>,
     ) -> El {
+        let lang = state.settings.lang();
         let model = state.open_menu == Some(ShellMenu::ComposerModel);
         let actions = self.actions;
         let input = TextInput::new(&state.compose.picker.query)
@@ -241,13 +242,13 @@ impl<'a> List<'a> {
         })
         .label(if let Some(r) = resources {
             match &r.source {
-                composer::search::Source::Forge(_) => "イシューまたはPRを添付".to_owned(),
+                composer::search::Source::Forge(_) => tr(lang, "イシューまたはPRを添付").to_owned(),
                 composer::search::Source::Plugin(_, source) => source.picker_title.clone(),
             }
         } else if model {
-            "モデルを変更".to_owned()
+            tr(lang, "モデルを変更").to_owned()
         } else {
-            "権限モードを変更".to_owned()
+            tr(lang, "権限モードを変更").to_owned()
         })
         .trigger(trigger)
         .open(true)
@@ -274,12 +275,13 @@ pub(super) fn modes(
     kit: &Kit,
     layer: &mut Vec<El>,
 ) -> El {
+    let lang = state.settings.lang();
     let mut list = List::new(state, t);
     list.modes(view, &state.compose.picker.query.text.trim().to_lowercase());
     if list.actions.is_empty() {
-        list.heading("一致なし", None);
+        list.heading(tr(lang, "一致なし"), None);
     }
-    list.show(state, "モードを検索...", trigger, kit, layer)
+    list.show(state, tr(lang, "モードを検索..."), trigger, kit, layer)
 }
 
 pub(super) fn models(
@@ -291,6 +293,7 @@ pub(super) fn models(
     kit: &Kit,
     layer: &mut Vec<El>,
 ) -> El {
+    let lang = state.settings.lang();
     let mut list = List::new(state, t);
     let p = &state.compose.picker;
     let query = p.query.text.trim();
@@ -299,7 +302,7 @@ pub(super) fn models(
         match entry {
             ModelRow::Favorites => {
                 favorites = true;
-                list.heading("お気に入り", None);
+                list.heading(tr(lang, "お気に入り"), None);
             }
             ModelRow::Provider { provider, label } => {
                 favorites = false;
@@ -314,9 +317,9 @@ pub(super) fn models(
                 list.item(
                     format!("composer-legacy-{provider}"),
                     if curated {
-                        format!("その他のモデル ({count})")
+                        trf(lang, "その他のモデル ({0})", &[&count.to_string()])
                     } else {
-                        format!("以前のモデル ({count})")
+                        trf(lang, "以前のモデル ({0})", &[&count.to_string()])
                     },
                     Some(if expanded {
                         &icons::CHEVRON_DOWN
@@ -346,9 +349,9 @@ pub(super) fn models(
                 };
                 let pair = (provider.clone(), id.clone());
                 let help = if favorite {
-                    "お気に入りから削除"
+                    tr(lang, "お気に入りから削除")
                 } else {
-                    "お気に入りに追加"
+                    tr(lang, "お気に入りに追加")
                 };
                 let star = el()
                     .key(format!("{key}-star"))
@@ -402,9 +405,9 @@ pub(super) fn models(
     if !query.is_empty() && list.actions.is_empty() {
         list.heading(
             if folded {
-                "一致なし"
+                tr(lang, "一致なし")
             } else {
-                "検索に一致するモデルがありません"
+                tr(lang, "検索に一致するモデルがありません")
             },
             None,
         );
@@ -412,9 +415,9 @@ pub(super) fn models(
     list.show(
         state,
         if model_browser::can_switch(state, view) {
-            "すべてのモデルを検索..."
+            tr(lang, "すべてのモデルを検索...")
         } else {
-            "モデルを検索..."
+            tr(lang, "モデルを検索...")
         },
         trigger,
         kit,
@@ -431,9 +434,10 @@ pub(super) fn resources(
     layer: &mut Vec<El>,
 ) -> El {
     use composer::search::{Items, Source, select};
+    let lang = state.settings.lang();
     let mut list = List::new(state, t);
     let placeholder = match &resources.source {
-        Source::Forge(_) => "イシューとPRを検索...",
+        Source::Forge(_) => tr(lang, "イシューとPRを検索..."),
         Source::Plugin(_, source) => source.search_placeholder.as_str(),
     };
     let detail = |s: &str| {
@@ -445,7 +449,7 @@ pub(super) fn resources(
             .px(8.)
     };
     match &resources.results {
-        None => list.heading("検索中...", Some(&icons::LOADER_CIRCLE)),
+        None => list.heading(tr(lang, "検索中..."), Some(&icons::LOADER_CIRCLE)),
         Some(Err(message)) => list.heading(message, Some(&icons::CIRCLE_ALERT)),
         Some(Ok(items)) => {
             match items {
@@ -479,7 +483,7 @@ pub(super) fn resources(
                 }
             }
             if list.actions.is_empty() {
-                list.heading("結果が見つかりません。", None);
+                list.heading(tr(lang, "結果が見つかりません。"), None);
             }
         }
     }

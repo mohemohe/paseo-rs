@@ -6,6 +6,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+const SHORTCUTS_KEY: &str = "@paseo:keyboard-shortcut-overrides";
 const DRAFTS_KEY: &str = "paseo-drafts";
 pub const CREATE_AGENT_PREFERENCES_KEY: &str = "@paseo:create-agent-preferences";
 pub const APP_SETTINGS_KEY: &str = "@paseo:app-settings";
@@ -224,6 +225,28 @@ impl PreferenceStore {
         }
         self.values = next;
         Ok(())
+    }
+
+    // The store already holds the startup snapshot. Read it directly so dispatch,
+    // help and Settings always see the same overrides, including explicit nulls.
+    pub(crate) fn shortcut_overrides(&self) -> Option<&Map<String, Value>> {
+        self.get(SHORTCUTS_KEY)?.as_object()
+    }
+
+    pub(crate) fn set_shortcut(&mut self, id: &str, combo: Option<String>) {
+        let mut entries = self.shortcut_overrides().cloned().unwrap_or_default();
+        entries.insert(id.to_owned(), json!(combo));
+        self.set(SHORTCUTS_KEY, Value::Object(entries));
+    }
+
+    pub(crate) fn reset_shortcut(&mut self, id: Option<&str>) {
+        if let Some(id) = id {
+            let mut entries = self.shortcut_overrides().cloned().unwrap_or_default();
+            entries.remove(id);
+            self.set(SHORTCUTS_KEY, Value::Object(entries));
+        } else {
+            self.remove(SHORTCUTS_KEY);
+        }
     }
 
     pub fn app_settings(&self) -> AppSettings {
@@ -933,6 +956,26 @@ mod tests {
         let raw = store.get(APP_SETTINGS_KEY).unwrap();
         assert_eq!(raw["sidebarRowItems"]["extra"], 42);
         assert_eq!(raw["future"], true);
+    }
+
+    #[test]
+    fn shortcut_overrides_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = PreferenceStore::default_path(dir.path());
+        let mut store = PreferenceStore::load(path.clone());
+        store.set(APP_SETTINGS_KEY, json!({"future": true}));
+        store.set_shortcut("unknown", Some("Cmd+Y".into()));
+        store.set_shortcut("agent-interrupt", None);
+        let mut loaded = PreferenceStore::load(path.clone());
+        assert_eq!(loaded.get("@paseo:keyboard-shortcut-overrides"),
+            Some(&json!({"unknown":"Cmd+Y","agent-interrupt":null})));
+        loaded.reset_shortcut(Some("agent-interrupt"));
+        let mut loaded = PreferenceStore::load(path.clone());
+        assert_eq!(loaded.get(SHORTCUTS_KEY), Some(&json!({"unknown":"Cmd+Y"})));
+        loaded.reset_shortcut(None);
+        let loaded = PreferenceStore::load(path);
+        assert!(loaded.shortcut_overrides().is_none());
+        assert_eq!(loaded.get(APP_SETTINGS_KEY), Some(&json!({"future":true})));
     }
 
     #[test]

@@ -5,6 +5,7 @@ use paseo_protocol::{
 };
 use rune::{El, Icon, ScrollSpec, col, icon, row, text};
 
+use crate::i18n::{tr, trf};
 use crate::icons;
 use crate::state::State;
 use crate::theme::{Theme, type_scale};
@@ -17,6 +18,7 @@ static PAUSE: Icon = Icon {
 };
 
 pub(super) fn track(state: &State, agent_id: &str, t: &Theme) -> Option<El> {
+    let lang = state.settings.lang();
     let items = state.queued_items(agent_id);
     // A timeline commit may beat the queue's removal delta. Only hide dispatching
     // items, since a rejected send can remain queued with the same id.
@@ -38,8 +40,14 @@ pub(super) fn track(state: &State, agent_id: &str, t: &Theme) -> Option<El> {
     }
     let mut track = col().w_full().min_h(0.0).shrink().gap(8.0);
     if visible.len() == items.len() && state.queue_held(agent_id) {
-        track
-            .push_child(meta(&PAUSE, "メッセージを送信するまでキューは一時停止します", t).px(16.0));
+        track.push_child(
+            meta(
+                &PAUSE,
+                tr(lang, "メッセージを送信するまでキューは一時停止します"),
+                t,
+            )
+            .px(16.0),
+        );
     }
     let rows = visible
         .into_iter()
@@ -49,7 +57,7 @@ pub(super) fn track(state: &State, agent_id: &str, t: &Theme) -> Option<El> {
             col()
                 .key("composer-queue")
                 .role("list")
-                .label("キュー内のメッセージ")
+                .label(tr(lang, "キュー内のメッセージ"))
                 .w_full()
                 .min_h(0.0)
                 .shrink()
@@ -90,14 +98,15 @@ fn queue_row(state: &State, agent_id: &str, item: &QueuedItem, t: &Theme) -> El 
     use QueuedMessageSender as Sender;
     use QueuedNotificationEvent as Event;
 
+    let lang = state.settings.lang();
     let mut body = col().grow(1.0).shrink().min_w(0.0).gap(4.0);
     let preview = match &item.sender {
         Sender::User => item.text.clone(),
         Sender::ChangeRequestUpdate { url } => {
             let label = if url.contains("/merge_requests/") {
-                "MR の更新"
+                tr(lang, "MR の更新")
             } else {
-                "PR の更新"
+                tr(lang, "PR の更新")
             };
             body.push_child(meta(&icons::GIT_PULL_REQUEST, label, t));
             url.clone()
@@ -116,17 +125,17 @@ fn queue_row(state: &State, agent_id: &str, item: &QueuedItem, t: &Theme) -> El 
                 .map(|a| a.title.as_str())
                 .or_else(|| title.as_deref().filter(|s| !s.is_empty()))
                 .unwrap_or(agent_id);
-            let suffix = if let Sender::AgentNotification { event, .. } = &item.sender {
+            let template = if let Sender::AgentNotification { event, .. } = &item.sender {
                 match event {
-                    Event::Finished => "が完了",
-                    Event::Errored => "でエラー",
-                    Event::PermissionRequired => "に許可が必要",
-                    Event::Closed => "が終了",
+                    Event::Finished => "{0} が完了",
+                    Event::Errored => "{0} でエラー",
+                    Event::PermissionRequired => "{0} に許可が必要",
+                    Event::Closed => "{0} が終了",
                 }
             } else {
-                "から送信"
+                "{0} から送信"
             };
-            body.push_child(meta(&icons::BOT, format!("{sender} {suffix}"), t));
+            body.push_child(meta(&icons::BOT, trf(lang, template, &[sender]), t));
             item.text.split_whitespace().collect::<Vec<_>>().join(" ")
         }
     };
@@ -144,7 +153,7 @@ fn queue_row(state: &State, agent_id: &str, item: &QueuedItem, t: &Theme) -> El 
     {
         body.push_child(meta(
             &icons::PAPERCLIP,
-            format!("添付 {} 件", attachments.len()),
+            trf(lang, "添付 {0} 件", &[&attachments.len().to_string()]),
             t,
         ));
     }
@@ -152,7 +161,7 @@ fn queue_row(state: &State, agent_id: &str, item: &QueuedItem, t: &Theme) -> El 
         let provider = crate::bridge::provider_label(&switch.provider);
         body.push_child(meta(
             &icons::ARROW_RIGHT_LEFT,
-            format!("{provider} に切り替え"),
+            trf(lang, "{0} に切り替え", &[&provider]),
             t,
         ));
     }
@@ -175,7 +184,7 @@ fn queue_row(state: &State, agent_id: &str, item: &QueuedItem, t: &Theme) -> El 
         actions.push_child(button(
             "edit",
             &icons::PENCIL,
-            "キュー内のメッセージを編集",
+            tr(lang, "キュー内のメッセージを編集"),
             |s, a, id| {
                 s.withdraw_queued(a, id, true);
             },
@@ -184,7 +193,7 @@ fn queue_row(state: &State, agent_id: &str, item: &QueuedItem, t: &Theme) -> El 
     actions.push_child(button(
         "send",
         &icons::ARROW_UP,
-        "キュー内のメッセージを今すぐ送信",
+        tr(lang, "キュー内のメッセージを今すぐ送信"),
         |s, a, id| {
             s.promote_queued(a, id);
         },
@@ -192,7 +201,7 @@ fn queue_row(state: &State, agent_id: &str, item: &QueuedItem, t: &Theme) -> El 
     actions.push_child(button(
         "cancel",
         &icons::X,
-        "キュー内のメッセージを取り消す",
+        tr(lang, "キュー内のメッセージを取り消す"),
         |s, a, id| {
             s.withdraw_queued(a, id, false);
         },

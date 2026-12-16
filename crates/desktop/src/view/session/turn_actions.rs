@@ -5,6 +5,7 @@ use rune::{Align, El, Icon, Tx, col, el, icon, row, text};
 use rune_kit::{HoverCard, Menu, MenuItem, Placement};
 
 use super::{TurnFooter, synced_loader};
+use crate::i18n::tr;
 use crate::icons;
 use crate::state::turn_overlay::{StatsSource, TurnOverlay};
 use crate::state::{ForkTarget, State, fork_turn};
@@ -35,9 +36,11 @@ fn trigger(key: String, label: &str, glyph: &'static Icon, open: bool, t: &Theme
 }
 
 pub(super) fn fork_menu(state: &State, key: &str, t: &Theme, layer: &mut Vec<El>) -> El {
+    let lang = state.settings.lang();
+    let fork = tr(lang, FORK);
     let open = matches!(&state.turn_overlay, TurnOverlay::Fork(active) if active == key);
     let pending = state.pending_fork.as_ref().map(|fork| fork.target);
-    let mut button = trigger(format!("{key}-fork"), FORK, &icons::SPLIT, open, t);
+    let mut button = trigger(format!("{key}-fork"), fork, &icons::SPLIT, open, t);
     if pending.is_some() {
         button = button.disabled(true).opacity(0.5);
     } else {
@@ -50,11 +53,11 @@ pub(super) fn fork_menu(state: &State, key: &str, t: &Theme, layer: &mut Vec<El>
             };
         });
         if !open {
-            button = button.help(FORK).help_above().help_delay(0.25);
+            button = button.help(fork).help_above().help_delay(0.25);
         }
     }
     let mut menu = Menu::new(format!("{key}-fork-menu"))
-        .label(FORK)
+        .label(fork)
         .trigger(button)
         .open(open)
         .min_width(220.0)
@@ -66,11 +69,11 @@ pub(super) fn fork_menu(state: &State, key: &str, t: &Theme, layer: &mut Vec<El>
         });
     if open {
         for (target, suffix, label) in [
-            (ForkTarget::Tab, "new-tab", "新しいタブにフォーク"),
+            (ForkTarget::Tab, "new-tab", tr(lang, "新しいタブにフォーク")),
             (
                 ForkTarget::Workspace,
                 "new-workspace",
-                "新しいワークスペースにフォーク",
+                tr(lang, "新しいワークスペースにフォーク"),
             ),
         ] {
             let footer = key.to_owned();
@@ -102,7 +105,8 @@ pub(super) fn rewind_menu(
     layer: &mut Vec<El>,
 ) -> Option<El> {
     use paseo_protocol::AgentRewindMode;
-    const REWIND: &str = "このメッセージに巻き戻す";
+    let lang = state.settings.lang();
+    let rewind = tr(lang, "このメッセージに巻き戻す");
 
     let modes = state.rewind_modes(entry);
     if modes.is_empty() {
@@ -114,7 +118,7 @@ pub(super) fn rewind_menu(
         .pending_rewinds
         .get(&state.selected_agent)
         .map(|request| request.mode);
-    let mut button = trigger(key.clone(), REWIND, &icons::ROTATE_CCW_CLOCK, open, t);
+    let mut button = trigger(key.clone(), rewind, &icons::ROTATE_CCW_CLOCK, open, t);
     if pending.is_some() {
         button = button.disabled(true).opacity(0.5);
     } else {
@@ -127,11 +131,11 @@ pub(super) fn rewind_menu(
             };
         });
         if !open {
-            button = button.help(REWIND).help_above().help_delay(0.25);
+            button = button.help(rewind).help_above().help_delay(0.25);
         }
     }
     let mut menu = Menu::new(format!("{key}-menu"))
-        .label(REWIND)
+        .label(rewind)
         .trigger(button)
         .open(open)
         .min_width(248.0)
@@ -142,12 +146,12 @@ pub(super) fn rewind_menu(
             }
         });
     if open {
-        menu = menu.item(MenuItem::new("この操作は元に戻せません").disabled(true));
+        menu = menu.item(MenuItem::new(tr(lang, "この操作は元に戻せません")).disabled(true));
         for mode in modes {
             let (suffix, label) = match mode {
-                AgentRewindMode::Conversation => ("conversation", "会話を巻き戻す"),
-                AgentRewindMode::Files => ("files", "ファイルを巻き戻す"),
-                AgentRewindMode::Both => ("both", "会話とファイルを巻き戻す"),
+                AgentRewindMode::Conversation => ("conversation", tr(lang, "会話を巻き戻す")),
+                AgentRewindMode::Files => ("files", tr(lang, "ファイルを巻き戻す")),
+                AgentRewindMode::Both => ("both", tr(lang, "会話とファイルを巻き戻す")),
             };
             let id = entry.id.clone();
             let mut item = MenuItem::new(label)
@@ -169,6 +173,7 @@ pub(super) fn stats_button(
     t: &Theme,
     layer: &mut Vec<El>,
 ) -> El {
+    let stats = tr(state.settings.lang(), STATS);
     let kit = theme::kit(t.dark);
     let open = state.turn_overlay.shows_stats(&footer.key);
     let changed = |source| {
@@ -179,7 +184,7 @@ pub(super) fn stats_button(
     };
     let button = trigger(
         format!("{}-stats", footer.key),
-        STATS,
+        stats,
         &icons::CHART_NO_AXES_COLUMN,
         open,
         t,
@@ -194,7 +199,7 @@ pub(super) fn stats_button(
         .min_width(220.0)
         .surface_fill(kit.c.layer_01)
         .role("dialog")
-        .label(STATS);
+        .label(stats);
     if open {
         card = card.on_hover_tx(changed(StatsSource::Surface)).child(
             col()
@@ -205,7 +210,7 @@ pub(super) fn stats_button(
                 .on_escape(|state: &mut State, _| {
                     state.turn_overlay.dismiss();
                 })
-                .child(text(STATS).font(type_scale::base()).color(t.foreground))
+                .child(text(stats).font(type_scale::base()).color(t.foreground))
                 .child(metric_rows(&footer.metrics, t)),
         );
     }

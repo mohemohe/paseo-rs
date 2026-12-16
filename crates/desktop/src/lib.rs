@@ -130,13 +130,14 @@ pub fn app(spec: AppSpec<State>) -> App<State> {
     let app = App::new(spec)
         .titlebar(titlebar())
         .on_modifiers(|state, mods, tx| {
-            state.sidebar_numbers = mods.cmd && !mods.shift && !mods.alt;
+            state.sidebar_numbers = shortcuts::show_workspace_numbers(state, mods, tx);
             workspace_switcher::modifiers(state, mods, tx);
         })
         .on_focus(|state, focused, _| {
             if !focused {
                 state.switcher = None;
                 state.sidebar_numbers = false;
+                state.shortcut_capture = None;
             }
         });
     #[cfg(target_os = "macos")]
@@ -188,8 +189,7 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if shortcuts::on_key(state, event, tx) || sidebar_rows::on_key(state, event, tx) {
         return true;
     }
-    if event.is_command(shortcuts::COMPOSER)
-        && !event.mods.shift
+    if shortcuts::matches(shortcuts::COMPOSER, state, event, tx)
         && state.page == state::Page::Workspace
         && state.command_center.is_none()
         && state.selected_composer_key().is_some()
@@ -203,7 +203,7 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     {
         return true;
     }
-    if matches!(event.key, Key::Escape)
+    if shortcuts::matches(shortcuts::INTERRUPT, state, event, tx)
         && state.page == state::Page::Workspace
         && matches!(state.active_tab, state::ActiveTab::Agent)
         && (composer::can_withdraw(state)
@@ -214,22 +214,20 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         state::interrupt_selected_agent(state);
         return true;
     }
-    if event.is_command(shortcuts::NEW_WORKSPACE)
-        && !event.mods.shift
+    if shortcuts::matches(shortcuts::NEW_WORKSPACE, state, event, tx)
         && state.page != state::Page::Settings
         && state.command_center.is_none()
     {
         sidebar_actions::new_workspace(state);
         return true;
     }
-    if event.is_command(shortcuts::SIDEBAR)
-        && !event.mods.shift
+    if shortcuts::matches(shortcuts::SIDEBAR, state, event, tx)
         && state.page == state::Page::Workspace
     {
         state::toggle_sidebar(state);
         return true;
     }
-    if event.is_command(shortcuts::COMMAND_CENTER) && !event.mods.shift {
+    if shortcuts::matches(shortcuts::COMMAND_CENTER, state, event, tx) {
         sidebar_actions::toggle_command_center(state);
         return true;
     }

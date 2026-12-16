@@ -115,7 +115,7 @@ pub(super) fn sidebar_toggle(state: &State, t: &Theme) -> El {
         t,
     )
     .help(tr(lang, "サイドバーを切り替え"))
-    .help_keys(["⌘", "B"])
+    .help_keys(crate::shortcuts::caps(crate::shortcuts::SIDEBAR, state))
     .expanded(state.sidebar_open)
     .on_press(toggle_sidebar)
 }
@@ -213,9 +213,9 @@ fn nav_rows(state: &State, t: &Theme) -> El {
     )
     .disabled(creating)
     .help(tr(lang, "新しいワークスペース"))
-    .help_keys(["⌘", "N"])
+    .help_keys(crate::shortcuts::caps(crate::shortcuts::NEW_WORKSPACE, state))
     .children(checkout)
-    .child(shortcut_chord("⌘N", t))
+    .children(crate::shortcuts::binding(crate::shortcuts::NEW_WORKSPACE).keys(&state.prefs).map(|keys| shortcut_chord(&keys, t)))
     .on_press(sidebar_actions::new_workspace);
     let history = nav_row(
         "sidebar-history",
@@ -228,9 +228,9 @@ fn nav_rows(state: &State, t: &Theme) -> El {
     .on_press(open_history);
     let search = nav_row("sidebar-search", &icons::SEARCH, tr(lang, "検索"), false, t)
         .help(tr(lang, "検索"))
-        .help_keys(["⌘", "K"])
+        .help_keys(crate::shortcuts::caps(crate::shortcuts::COMMAND_CENTER, state))
         .expanded(state.command_center.is_some())
-        .child(shortcut_chord("⌘K", t))
+        .children(crate::shortcuts::binding(crate::shortcuts::COMMAND_CENTER).keys(&state.prefs).map(|keys| shortcut_chord(&keys, t)))
         .on_press(toggle_command_center);
     let schedules = nav_row(
         "sidebar-schedules",

@@ -112,7 +112,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                     col()
                         .w_full()
                         .h_full()
-                        .child(workspace::focus_bar(t))
+                        .child(workspace::focus_bar(t, state.settings.lang()))
                         .child(pane)
                 } else {
                     pane
@@ -137,7 +137,13 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         let compact = cx
             .layout_with("paseo-root", |rect| rect[2] < 600.0)
             .unwrap_or(false);
-        layer.push(composer::autocomplete(popup, width, compact, t));
+        layer.push(composer::autocomplete(
+            state.settings.lang(),
+            popup,
+            width,
+            compact,
+            t,
+        ));
     }
     command_center::command_center(state, t, &kit, &mut layer);
     crate::sidebar_archive::overlay(state, t, &kit, &mut layer);
@@ -145,7 +151,13 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     onboarding::overlay(state, t, &kit, &mut layer);
     crate::commit::overlay(state, t, &kit, &mut layer);
     if let Some(lightbox) = &state.compose.lightbox {
-        composer::lightbox(lightbox, cx.window_size(), t, &mut layer);
+        composer::lightbox(
+            state.settings.lang(),
+            lightbox,
+            cx.window_size(),
+            t,
+            &mut layer,
+        );
     }
     add_project::overlay(state, t, &kit, &mut layer);
     crate::import_session_view::overlay(state, t, &kit, &mut layer);

@@ -33,6 +33,7 @@ pub(super) fn frames(
     md: Markdown,
     reply: u64,
     (copied, source): (Option<u64>, Option<usize>),
+    lang: Lang,
     t: Theme,
 ) -> Markdown {
     let ordinal = std::cell::Cell::new(0usize);
@@ -42,9 +43,9 @@ pub(super) fn frames(
         let id = body_digest(&format!("{reply}-{n}"));
         let done = copied == Some(id);
         let label = if done {
-            "コピーしました"
+            tr(lang, "コピーしました")
         } else {
-            "引用をコピー"
+            tr(lang, "引用をコピー")
         };
         let value = frame.text.to_owned();
         let button = el()
@@ -87,9 +88,9 @@ pub(super) fn frames(
         let index = frame.index;
         let showing = source == Some(index);
         let label = if showing {
-            "図を表示"
+            tr(lang, "図を表示")
         } else {
-            "ソースを表示"
+            tr(lang, "ソースを表示")
         };
         let content = if showing {
             text(frame.source.to_owned())
@@ -161,7 +162,7 @@ fn diagram_support_distinguishes_source_fallback() {
             let md = Markdown::new(
                 "```mermaid\nflowchart LR\n A --> B\n```\n\n```mermaid\nunknownDiagram\n```",
             );
-            frames(md, 7, version(state, 7), *t)
+            frames(md, 7, version(state, 7), state.settings.lang(), *t)
                 .render(&theme::markdown_style(t, &theme::kit(false)))
         },
         (680.0, 800.0),
