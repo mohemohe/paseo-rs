@@ -13,6 +13,23 @@ const MAX_PIXELS: u64 = 50_000_000;
 const MAX_SOURCE: usize = 64 * 1024 * 1024;
 pub(super) const MAX_IMAGES: usize = 100;
 
+fn bmp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let header = bytes.get(14..26)?;
+    let (w, h) = if header[..4] == 12u32.to_le_bytes() {
+        // BITMAPCOREHEADER stores unsigned 16-bit dimensions.
+        (
+            u32::from(u16::from_le_bytes([header[4], header[5]])),
+            u32::from(u16::from_le_bytes([header[6], header[7]])),
+        )
+    } else {
+        (
+            i32::from_le_bytes(header[4..8].try_into().unwrap()).unsigned_abs(),
+            i32::from_le_bytes(header[8..12].try_into().unwrap()).unsigned_abs(),
+        )
+    };
+    (w > 0 && h > 0).then_some((w, h))
+}
+
 pub(super) fn process(mut input: ImageAttachment) -> Result<ImageAttachment, String> {
     if input.data.len() > MAX_SOURCE {
         return Err("Image attachment exceeds the 64 MiB encoded source ceiling".into());
@@ -33,9 +50,7 @@ pub(super) fn process(mut input: ImageAttachment) -> Result<ImageAttachment, Str
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
-    let wide = matches!(format, Some(ImageFormat::Bmp | ImageFormat::Tiff))
-        || (format.is_none() && matches!(mime.as_str(), "image/bmp" | "image/tiff"));
-    let passthrough = (!wide && matches!(mime.as_str(), "image/gif" | "image/svg+xml"))
+    let passthrough = matches!(mime.as_str(), "image/gif" | "image/svg+xml")
         || (format == Some(ImageFormat::WebP)
             && bytes.get(12..16) == Some(b"VP8X")
             && bytes.get(20).is_some_and(|flags| flags & 2 != 0));
@@ -50,11 +65,27 @@ pub(super) fn process(mut input: ImageAttachment) -> Result<ImageAttachment, Str
             u32::from(u16::from_le_bytes([bytes[6], bytes[7]])),
             u32::from(u16::from_le_bytes([bytes[8], bytes[9]])),
         )),
+        Some(ImageFormat::Bmp) => bmp_dimensions(&bytes),
         _ => None,
     };
+    // Upstream reads BMP headers but never probes TIFF dimensions.
+    if matches!(format, Some(ImageFormat::Bmp | ImageFormat::Tiff))
+        || (format.is_none() && matches!(mime.as_str(), "image/bmp" | "image/tiff"))
+    {
+        if !over && declared.is_none_or(|(w, h)| w.max(h) <= MAX_SIDE) {
+            return Ok(input);
+        }
+        let Some((w, h)) = declared else {
+            return Err(format!(
+                "Cannot resize over-budget {mime} image with unknown dimensions"
+            ));
+        };
+        if u64::from(w) * u64::from(h) > MAX_PIXELS {
+            return Err(format!("Image {w}x{h} exceeds the 50 MP decode ceiling"));
+        }
+    }
     let mut decoder = match reader.into_decoder() {
         Ok(decoder) => decoder,
-        Err(e) if wide => return Err(format!("Cannot transcode {mime} image attachment: {e}")),
         Err(_) if !over && declared.is_none_or(|(w, h)| w.max(h) <= MAX_SIDE) => return Ok(input),
         Err(e) => return Err(format!("Cannot resize over-budget image: {e}")),
     };
@@ -62,7 +93,7 @@ pub(super) fn process(mut input: ImageAttachment) -> Result<ImageAttachment, Str
     if u64::from(w) * u64::from(h) > MAX_PIXELS {
         return Err(format!("Image {w}x{h} exceeds the 50 MP decode ceiling"));
     }
-    if !wide && !over && w.max(h) <= MAX_SIDE {
+    if !over && w.max(h) <= MAX_SIDE {
         return Ok(input);
     }
     if passthrough {
@@ -164,34 +195,29 @@ mod tests {
     }
 
     #[test]
-    fn truncated_bmp_and_tiff_require_transcoding() {
+    fn small_bmp_and_tiff_are_unchanged() {
         for format in [ImageFormat::Bmp, ImageFormat::Tiff] {
-            let mut input = sample(format, 16);
-            input.data = base64_encode(&base64_decode_lenient(&input.data)[..8]);
-            assert!(process(input).unwrap_err().contains("Cannot transcode"));
-        }
-    }
-    #[test]
-    fn unrecognized_bmp_and_tiff_headers_are_rejected() {
-        for (mime, header) in [("image/tiff", b"I"), ("image/bmp", b"B")] {
-            let input = ImageAttachment {
-                data: base64_encode(header),
-                mime_type: format!(" {} ; name=test", mime.to_ascii_uppercase()),
-            };
-            let error = process(input).unwrap_err();
-            assert!(error.starts_with(&format!("Cannot transcode {mime} image attachment")));
+            let input = sample(format, 32);
+            assert_eq!(process(input.clone()).unwrap(), input);
         }
     }
 
     #[test]
-    fn bmp_and_tiff_become_png() {
+    fn unknown_dimensions_pass_through_within_budget() {
         for format in [ImageFormat::Bmp, ImageFormat::Tiff] {
-            let out = process(sample(format, 32)).unwrap();
-            assert_eq!(out.mime_type, "image/png");
-            assert_eq!(
-                image::guess_format(&base64_decode_lenient(&out.data)).unwrap(),
-                ImageFormat::Png
-            );
+            let mut input = sample(format, 16);
+            input.data = base64_encode(&base64_decode_lenient(&input.data)[..8]);
+            assert_eq!(process(input.clone()).unwrap(), input);
         }
+        let tiff = sample(ImageFormat::Tiff, MAX_SIDE + 1);
+        assert_eq!(process(tiff.clone()).unwrap(), tiff);
+    }
+
+    #[test]
+    fn oversized_bmp_requires_resize() {
+        let mut input = sample(ImageFormat::Bmp, MAX_SIDE + 1);
+        assert_eq!(process(input.clone()).unwrap().mime_type, "image/png");
+        input.data = base64_encode(&base64_decode_lenient(&input.data)[..26]);
+        assert!(process(input).is_err());
     }
 }
