@@ -369,6 +369,41 @@ pub(crate) fn reorder(state: &mut State, source: &SidebarDrag, target: &SidebarD
     state.prefs.set_sidebar_order(order);
 }
 
+// groups_with_background already supplies creation order.
+fn sort_project(group: &mut ProjectGroup<'_>, state: &State) {
+    let sort = state.sidebar_layout.effective_sort();
+    if sort == Sort::Manual
+        && let Some(keys) = state.sidebar_order.workspace_order_by_project.get(&group.avatar_key)
+    {
+        let server = crate::state::host_id(state).unwrap_or_default();
+        rank_by(&mut group.workspaces, keys, true, |w| format!("{server}:{}", w.id));
+    } else if sort == Sort::LastPrompt {
+        group
+            .workspaces
+            .sort_by_cached_key(|w| Reverse(last_prompt(w)));
+    }
+}
+
+/// Resolve the project's first row before collapse and display limits. Pinned
+/// workspaces live in a separate section, even for a project with no other rows.
+pub(crate) fn first_project_workspace(state: &State, project: &str) -> Option<String> {
+    let layout = &state.sidebar_layout;
+    let groups = groups_with_background(&state.workspaces, &state.projects, layout.show_background);
+    let mut group = groups.projects.into_iter().find(|g| g.key == project)?;
+    sort_project(&mut group, state);
+    group
+        .workspaces
+        .first()
+        .copied()
+        .or_else(|| {
+            groups
+                .pinned
+                .into_iter()
+                .find(|w| crate::sidebar_model::project_key(w) == project)
+        })
+        .map(|w| w.id.clone())
+}
+
 pub(crate) enum Header<'a> {
     Pinned,
     Workspaces,
@@ -477,17 +512,7 @@ pub(crate) fn projected_blocks<'a>(state: &'a State, clip: bool) -> Vec<Block<'a
             let rows = if collapsed.projects.contains(&project.avatar_key) {
                 all(vec![])
             } else {
-                if layout.effective_sort() == Sort::Manual
-                    && let Some(keys) = order.workspace_order_by_project.get(&project.avatar_key)
-                {
-                    rank_by(&mut project.workspaces, keys, true, |w| {
-                        format!("{server}:{}", w.id)
-                    });
-                } else if layout.effective_sort() == Sort::LastPrompt {
-                    project
-                        .workspaces
-                        .sort_by_cached_key(|w| Reverse(last_prompt(w)));
-                }
+                sort_project(&mut project, state);
                 limited(&project.workspaces, &project.key, false)
             };
             result.push(Block {

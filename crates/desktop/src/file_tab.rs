@@ -230,7 +230,7 @@ impl State {
             let Some(tabs) = self.workspace_tabs.get(&workspace.id) else {
                 continue;
             };
-            for slot in tabs {
+            for slot in tabs.panes().flat_map(|(pane, _)| &pane.slots) {
                 let WorkspaceTabSlot::Other(WorkspaceTab::File { path }) = slot else {
                     continue;
                 };
@@ -655,6 +655,10 @@ mod tests {
         };
         let mut s = layout();
         s.open_file_tab(PATH);
+        assert!(s.split_pane(super::super::PaneDirection::Right));
+        s.open_file_tab("second.txt");
+        s.open_file_tab(PATH);
+        assert_eq!(s.workspace_tabs[&s.selected_workspace].panes().count(), 2);
         edit(&mut s, "unsaved text");
         s.flush_layout();
         assert!(!std::fs::read_to_string(&path)
@@ -663,5 +667,13 @@ mod tests {
         let restored = layout();
         assert_eq!(s.active_tab, restored.active_tab);
         assert!(restored.file_tab(PATH).is_some());
+        assert!(restored.file_tab("second.txt").is_some());
+        let mut restored = restored;
+        assert!(restored.focus_adjacent_pane(super::super::PaneDirection::Right));
+        assert_eq!(restored.active_tab, ActiveTab::Other(WorkspaceTab::File {
+            path: "second.txt".into(),
+        }));
+        restored.open_file_tab(PATH);
+        assert!(restored.focus_adjacent_pane(super::super::PaneDirection::Right));
     }
 }

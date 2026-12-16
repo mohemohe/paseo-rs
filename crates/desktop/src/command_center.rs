@@ -4,6 +4,7 @@
 //! Query-only actions also appear on the empty Actions tab.
 
 use crate::import_session::{self, ImportSessionSource};
+use crate::shortcuts::{PANE_BINDINGS, PaneAction, panes_available};
 use crate::sidebar_model::iso_millis;
 use crate::state::ThemePreference;
 use crate::state::{HistoryEntry, Page, State, Workspace, select_agent};
@@ -297,6 +298,7 @@ pub(crate) struct CommandAction {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum WorkspaceAction {
     NewAgent,
+    Pane(PaneAction),
     Pin(bool),
     Rename,
     CopyPath,
@@ -380,6 +382,17 @@ fn workspace_actions(state: &State, list: &mut Vec<CommandAction>) {
             Archive,
         );
     }
+    if panes_available(state) {
+        for binding in PANE_BINDINGS.iter() {
+            push(
+                binding.id,
+                binding.label,
+                std::slice::from_ref(&binding.id),
+                false,
+                Pane(binding.action),
+            );
+        }
+    }
     for (key, label, checked) in crate::sidebar_labels::choices(state, workspace) {
         list.push(CommandAction {
             id: format!("workspace-label-{key}"),
@@ -404,6 +417,7 @@ fn run_workspace_action(state: &mut State, kind: &WorkspaceAction, tx: &mut Tx) 
             state.page = Page::Workspace;
             crate::state::open_draft_tab(state, None);
         }
+        Pane(action) => action.run(state),
         Pin(pinned) => sidebar_actions::set_workspace_pinned(state, &id, *pinned),
         Rename => {
             if state.page == Page::Settings {
@@ -1230,6 +1244,7 @@ mod tests {
             }],
             attachment_sources: vec![],
             composer_pills: vec![],
+            timeline: Default::default(),
         });
         toggle_command_center(&mut state);
         let listed = |state: &State| {
@@ -1322,6 +1337,61 @@ mod tests {
             })
             .unwrap_or_else(|| panic!("missing action {id}"));
         run_command(state, &result, &mut Tx::default());
+    }
+
+    #[test]
+    fn pane_commands_are_searchable_and_dispatch_in_the_workspace() {
+        let mut state = State::default();
+        toggle_command_center(&mut state);
+        state.command_center.as_mut().unwrap().tab = CommandTab::Actions;
+        let labels: Vec<_> = command_results(&state)
+            .into_iter()
+            .filter_map(|row| match row {
+                CommandResult::Action(action)
+                    if matches!(action.kind, ActionKind::Workspace(WorkspaceAction::Pane(_))) =>
+                {
+                    Some(action.label)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "右にペインを分割",
+                "下にペインを分割",
+                "左のペインにフォーカス",
+                "右のペインにフォーカス",
+                "上のペインにフォーカス",
+                "下のペインにフォーカス",
+                "タブを左に移動",
+                "タブを右に移動",
+                "タブを上に移動",
+                "タブを下に移動",
+                "ペインを閉じる",
+            ]
+        );
+        choose(&mut state, "split-pane-right");
+        assert!(state.command_center.is_none());
+        assert_eq!(
+            state.selected_workspace_layout().unwrap().panes().count(),
+            2
+        );
+        for (query, id) in [
+            ("focus pane left", "focus-pane-left"),
+            ("タブを右に移動", "move-tab-right"),
+            ("ペインを閉じる", "close-pane"),
+        ] {
+            toggle_command_center(&mut state);
+            state.command_center.as_mut().unwrap().query = TextEdit::new(query);
+            choose(&mut state, id);
+            assert!(state.command_center.is_none());
+        }
+        assert_eq!(
+            state.selected_workspace_layout().unwrap().panes().count(),
+            1
+        );
+        assert_eq!(state.selected_workspace_tabs().len(), 2);
     }
 
     #[test]

@@ -1,8 +1,10 @@
 //! Tab actions keep identities across reordering and directory updates.
+use crate::shortcuts::{PANE_BINDINGS, PaneAction};
 use crate::state::{
     ActiveTab, AgentSession, ComposerDraftKey, State, WorkspaceTab, WorkspaceTabSlot as Slot,
     close_workspace_tab, select_agent, select_workspace_tab,
 };
+use crate::view::pane_key;
 use crate::{bridge::BridgeCommand, sidebar_archive::toast, theme::Theme, view::action_button};
 use rune::{Color, El, Key, PointerPress, TextEdit, Tx, row, text};
 use rune_kit::{Dialog, Kit, MenuItem, TextInput, context_menu};
@@ -200,7 +202,9 @@ fn commit_close(s: &mut State, mut tabs: Vec<Slot>) {
         if let Slot::Agent(id) = slot
             && tabs.contains(slot)
         {
-            s.pending_archives.insert(id.clone(), (ws.clone(), index));
+            let pane_id = s.workspace_tabs[&ws].focused_pane_id;
+            s.pending_archives
+                .insert(id.clone(), (ws.clone(), pane_id, index));
             if !s.live_mode {
                 s.finish_tab_archive(id, None);
             }
@@ -346,12 +350,23 @@ pub(crate) fn dialogs(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
     }
 }
 
-pub(crate) fn wrap(s: &State, rail: El, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
-    dialogs(s, t, kit, layer);
+pub(crate) fn wrap(
+    s: &State,
+    rail: El,
+    t: &Theme,
+    kit: &Kit,
+    layer: &mut Vec<El>,
+    pane: Option<u64>,
+    focused: bool,
+) -> El {
+    if focused {
+        dialogs(s, t, kit, layer);
+    }
     let target = s.tab_actions.menu.as_ref().filter(|(ws, slot, _)| {
-        ws == &s.selected_workspace && s.selected_workspace_tabs().contains(slot)
+        focused && ws == &s.selected_workspace && s.selected_workspace_tabs().contains(slot)
     });
-    let mut menu = context_menu("tab-menu", rail, target.map(|v| v.2)).label("タブアクション");
+    let mut menu =
+        context_menu(pane_key(pane, "tab-menu"), rail, target.map(|v| v.2)).label("タブアクション");
     if let Some((ws, slot, _)) = target {
         if let Slot::Agent(id) = slot {
             for (key, label) in [
@@ -363,7 +378,7 @@ pub(crate) fn wrap(s: &State, rail: El, t: &Theme, kit: &Kit, layer: &mut Vec<El
                 let ws = ws.clone();
                 menu = menu.item(
                     MenuItem::new(label)
-                        .key(format!("tab-menu-{key}"))
+                        .key(pane_key(pane, &format!("tab-menu-{key}")))
                         .on_select_tx(move |s: &mut State, tx| {
                             s.tab_actions.menu = None;
                             if ws != s.selected_workspace {
@@ -399,6 +414,22 @@ pub(crate) fn wrap(s: &State, rail: El, t: &Theme, kit: &Kit, layer: &mut Vec<El
             }
             menu = menu.separator();
         }
+        // Upstream's tab rail splits to an empty pane, leaving the target tab in place.
+        for binding in PANE_BINDINGS.iter().filter(|b| match b.action {
+            PaneAction::Split(_) => true,
+            PaneAction::ClosePane => pane.is_some(),
+            _ => false,
+        }) {
+            menu = menu.item(
+                MenuItem::new(binding.label)
+                    .key(pane_key(pane, &format!("tab-menu-{}", binding.id)))
+                    .on_select(move |s: &mut State| {
+                        s.tab_actions.menu = None;
+                        binding.action.run(s);
+                    }),
+            );
+        }
+        menu = menu.separator();
         for (key, label, scope) in [
             ("left", "左のタブを閉じる", Scope::Left),
             ("right", "右のタブを閉じる", Scope::Right),
@@ -412,7 +443,7 @@ pub(crate) fn wrap(s: &State, rail: El, t: &Theme, kit: &Kit, layer: &mut Vec<El
             let ws = ws.clone();
             menu = menu.item(
                 MenuItem::new(label)
-                    .key(format!("tab-menu-{key}"))
+                    .key(pane_key(pane, &format!("tab-menu-{key}")))
                     .disabled(targets(s.selected_workspace_tabs(), &slot, scope).is_empty())
                     .on_select(move |s: &mut State| {
                         s.tab_actions.menu = None;

@@ -13,6 +13,7 @@ use crate::integrations::DaemonIntegrations;
 
 pub(crate) mod agent;
 pub(crate) mod agent_skills;
+pub(crate) mod browser;
 pub(crate) mod clients;
 mod collation;
 pub(crate) mod daemon_config;
@@ -26,8 +27,8 @@ pub(crate) mod git;
 pub(crate) mod plugin;
 pub(crate) mod process;
 pub(crate) mod provider_installation;
-pub(crate) mod schedule;
 pub(crate) mod push;
+pub(crate) mod schedule;
 pub(crate) mod suggestions;
 pub(crate) mod text_match;
 pub(crate) mod upload;
@@ -90,6 +91,7 @@ pub(crate) struct DaemonServices {
     started: std::time::Instant,
     listen: String,
     pub(crate) clients: Arc<clients::Registry>,
+    pub(crate) browser: browser::BrowserToolsBroker,
     pub(crate) download_tokens: file_download::TokenStore,
     pub(crate) file_observers: fs_watch::Observers,
     pub(crate) workspace: WorkspaceService,
@@ -186,6 +188,7 @@ impl DaemonServices {
             launch,
             started: std::time::Instant::now(),
             listen,
+            browser: Default::default(),
             download_tokens: Default::default(),
             file_observers: Default::default(),
             agent_skills: agent_skills::AgentSkills::new(
@@ -196,11 +199,16 @@ impl DaemonServices {
             daemon_config: daemon_config.clone(),
             config_gate,
             workspace,
-            agent,
+            agent: agent.clone(),
             schedule,
             push: Arc::new(push::PushService::new(&paseo_home, sender)),
             provider_installation,
-            plugin: PluginService::new(paseo_home.clone(), Arc::clone(&events), daemon_config),
+            plugin: PluginService::new(
+                paseo_home.clone(),
+                Arc::clone(&events),
+                daemon_config,
+                agent,
+            ),
             usage,
             events,
             paseo_home,

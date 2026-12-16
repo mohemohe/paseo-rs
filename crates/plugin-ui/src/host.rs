@@ -5,8 +5,8 @@ use crate::types::{
     CommandCenterItemContribution, ComposerPillContribution, ConsoleStream, HostCompletion,
     PanelRenderInput, PluginAgent, PluginAgentSubscriptionEvent, PluginAgentUpdate,
     PluginClientHost, PluginContributions, PluginIcon, PluginUiEvent, RpcEventSink, RpcInvocation,
-    RpcSubscriptionEvent, SettingsScreenContribution, SharedStateHandle,
-    WorkspacePanelContribution, emit_event, replace_contributions,
+    RpcSubscriptionEvent, SettingsScreenContribution, SharedStateHandle, TimelineRenderInput,
+    TimelineRendererRegistration, WorkspacePanelContribution, emit_event, replace_contributions,
 };
 use boa_engine::builtins::map::ordered_map::OrderedMap;
 use boa_engine::builtins::promise::ResolvingFunctions;
@@ -82,6 +82,7 @@ struct AbortSignalData {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RegistrationKind {
+    TimelineRenderer,
     WorkspacePanel,
     SettingsScreen,
     CommandCenterItem,
@@ -163,7 +164,15 @@ pub(crate) enum HookSlot {
     Settings { id: String, state: JsObject },
 }
 
+pub(crate) struct TimelineRenderer {
+    pub registration_id: u64,
+    pub metadata: TimelineRendererRegistration,
+    pub schema: JsObject,
+    pub component: JsFunction,
+}
+
 pub(crate) struct ComponentInstance {
+    pub timeline: Option<(Arc<TimelineRenderInput>, JsObject)>,
     pub id: u64,
     pub registration_id: u64,
     pub panel_id: String,
@@ -194,6 +203,7 @@ pub(crate) struct PluginClientHostState {
     pub cleanup: Option<JsFunction>,
     pub cleanup_invoked: bool,
     pub registrations: BTreeMap<u64, Registration>,
+    pub timeline_renderers: BTreeMap<String, TimelineRenderer>,
     pub workspace_panels: BTreeMap<String, ComponentRegistration<WorkspacePanelContribution>>,
     pub settings_screens: BTreeMap<u64, ComponentRegistration<SettingsScreenContribution>>,
     pub command_center_items: BTreeMap<String, CommandCenterRegistration>,
@@ -226,6 +236,7 @@ impl PluginClientHostState {
             cleanup: None,
             cleanup_invoked: false,
             registrations: BTreeMap::new(),
+            timeline_renderers: BTreeMap::new(),
             workspace_panels: BTreeMap::new(),
             settings_screens: BTreeMap::new(),
             command_center_items: BTreeMap::new(),
@@ -269,6 +280,11 @@ impl PluginClientHostState {
                 .values()
                 .map(|screen| screen.metadata.clone())
                 .collect(),
+            timeline_renderers: self
+                .timeline_renderers
+                .values()
+                .map(|renderer| renderer.metadata.clone())
+                .collect(),
             workspace_panels: self
                 .workspace_panels
                 .values()
@@ -301,6 +317,7 @@ impl PluginClientHostState {
 
     pub fn rollback_contributions(&mut self) {
         self.registrations.clear();
+        self.timeline_renderers.clear();
         self.workspace_panels.clear();
         self.settings_screens.clear();
         self.command_center_items.clear();
@@ -2330,6 +2347,11 @@ pub(crate) fn create_client_context(context: &mut Context) -> JsResult<JsObject>
         1,
     );
     client.function(
+        NativeFunction::from_copy_closure(add_timeline_renderer),
+        js_string!("addTimelineRenderer"),
+        1,
+    );
+    client.function(
         NativeFunction::from_copy_closure(add_workspace_panel),
         js_string!("addWorkspacePanel"),
         1,
@@ -2960,8 +2982,12 @@ fn ensure_unique_contribution(
         RegistrationKind::AttachmentSource => {
             state.attachment_sources.values().any(|item| item.id == id)
         }
+        RegistrationKind::TimelineRenderer => state.timeline_renderers.contains_key(id),
         RegistrationKind::ComposerPill => false,
     };
+    if duplicate && kind == RegistrationKind::TimelineRenderer {
+        return Err(type_error(format!("Duplicate timeline renderer: {id}")));
+    }
     if duplicate && kind == RegistrationKind::SettingsScreen {
         return Err(type_error(format!("Duplicate settings screen: {id}")));
     }
@@ -3013,6 +3039,65 @@ fn add_settings_screen(
     state
         .registrations
         .insert(registration_id, Registration { kind, source });
+    state.publish_contributions();
+    Ok(registration_remover(registration_id, context))
+}
+
+fn add_timeline_renderer(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let source = args
+        .first()
+        .and_then(JsValue::as_object)
+        .ok_or_else(|| type_error("addTimelineRenderer expects a registration object"))?;
+    let value = source.get(js_string!("kind"), context)?;
+    let raw = value
+        .as_string()
+        .ok_or_else(|| type_error("timeline renderer kind must be a string"))?
+        .to_std_string_escaped();
+    let kind = raw.trim().to_owned();
+    if !valid_contribution_id(&kind) {
+        return Err(type_error(format!("Invalid timeline renderer kind: {raw}")));
+    }
+    let version = source
+        .get(js_string!("version"), context)?
+        .as_number()
+        .filter(|n| *n >= 1.0 && n.fract() == 0.0 && *n < u64::MAX as f64)
+        .ok_or_else(|| type_error(format!("Timeline renderer {kind} has invalid version")))?
+        as u64;
+    let key = format!("{kind}/{version}");
+    let state = HostStateHandle::get(context)?;
+    ensure_unique_contribution(&state.0.borrow(), RegistrationKind::TimelineRenderer, &key)?;
+    let no_schema = || type_error(format!("Timeline renderer {key} has no schema"));
+    let schema = source
+        .get(js_string!("schema"), context)?
+        .as_object()
+        .ok_or_else(no_schema)?;
+    if !schema.get(js_string!("safeParse"), context)?.is_callable() {
+        return Err(no_schema());
+    }
+    let component = extract_function(&source, "Component", context)
+        .map_err(|_| type_error(format!("Timeline renderer {key} is not a component")))?;
+    let mut state = state.0.borrow_mut();
+    let registration_id = state.allocate_registration_id();
+    state.timeline_renderers.insert(
+        key,
+        TimelineRenderer {
+            registration_id,
+            metadata: TimelineRendererRegistration { kind, version },
+            schema,
+            component,
+        },
+    );
+    state.registrations.insert(
+        registration_id,
+        Registration {
+            kind: RegistrationKind::TimelineRenderer,
+            source,
+        },
+    );
     state.publish_contributions();
     Ok(registration_remover(registration_id, context))
 }
@@ -3208,7 +3293,12 @@ pub(crate) fn remove_registration(state: &HostStateHandle, id: u64) {
         return;
     };
     match registration.kind {
-        RegistrationKind::WorkspacePanel | RegistrationKind::SettingsScreen => {
+        RegistrationKind::WorkspacePanel
+        | RegistrationKind::TimelineRenderer
+        | RegistrationKind::SettingsScreen => {
+            state
+                .timeline_renderers
+                .retain(|_, renderer| renderer.registration_id != id);
             state
                 .workspace_panels
                 .retain(|_, panel| panel.registration_id != id);
@@ -3342,6 +3432,9 @@ fn registration_update(
         }
         RegistrationKind::SettingsScreen => {
             return Err(type_error("settings screens only support removal"));
+        }
+        RegistrationKind::TimelineRenderer => {
+            return Err(type_error("timeline renderers only support removal"));
         }
         RegistrationKind::WorkspacePanel => {
             let (metadata, component) = validate_panel(&candidate, context)?;

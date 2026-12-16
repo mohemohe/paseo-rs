@@ -291,6 +291,16 @@ pub(crate) fn open_url(url: &str) -> Result<(), String> {
     if !url.starts_with("https://") {
         return Err(format!("Refusing to open a non-https link: {url}"));
     }
+    spawn_url(url)
+}
+
+pub(crate) fn open_browser_url(url: &str) -> Result<(), String> {
+    let url =
+        crate::browser::validated_url(url).ok_or("HTTP または HTTPS の URL を入力してください")?;
+    spawn_url(&url)
+}
+
+fn spawn_url(url: &str) -> Result<(), String> {
     let mut child = Command::new("open")
         .arg(url)
         .spawn()

@@ -166,7 +166,7 @@ pub(crate) fn workspace_statuses(
     Ok(result)
 }
 
-fn next_updated_at(record: &StoredAgentRecord) -> String {
+pub(super) fn next_updated_at(record: &StoredAgentRecord) -> String {
     let previous = iso8601_to_unix_ms(&record.updated_at).unwrap_or_default();
     iso8601_utc_from_unix_ms(unix_time_ms().max(previous + 1))
 }

@@ -27,6 +27,7 @@ mod plugin_panel;
 mod plugin_panel_workspace;
 mod plugin_settings;
 mod project_actions;
+mod project_sync;
 mod schedules_bridge;
 mod timeline_epochs;
 mod timeline_find;

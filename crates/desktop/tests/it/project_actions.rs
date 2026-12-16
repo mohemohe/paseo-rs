@@ -18,7 +18,10 @@ use tokio::time;
 const TIMEOUT: Duration = Duration::from_secs(15);
 
 #[track_caller]
-fn wait_for<T>(bridge: &BridgeHandle, mut select: impl FnMut(BridgeEvent) -> Option<T>) -> T {
+pub(super) fn wait_for<T>(
+    bridge: &BridgeHandle,
+    mut select: impl FnMut(BridgeEvent) -> Option<T>,
+) -> T {
     let deadline = Instant::now() + TIMEOUT;
     loop {
         let event = bridge
@@ -39,7 +42,11 @@ fn wait_for<T>(bridge: &BridgeHandle, mut select: impl FnMut(BridgeEvent) -> Opt
 }
 
 async fn start(home: &std::path::Path) -> (DaemonHandle, BridgeHandle) {
-    let daemon = time::timeout(
+    (start_daemon(home).await, spawn_bridge(home))
+}
+
+pub(super) async fn start_daemon(home: &std::path::Path) -> DaemonHandle {
+    time::timeout(
         TIMEOUT,
         start_daemon_with_integrations(
             DaemonConfig {
@@ -51,8 +58,11 @@ async fn start(home: &std::path::Path) -> (DaemonHandle, BridgeHandle) {
     )
     .await
     .unwrap()
-    .unwrap();
-    let bridge = spawn(
+    .unwrap()
+}
+
+pub(super) fn spawn_bridge(home: &std::path::Path) -> BridgeHandle {
+    spawn(
         BridgeOptions {
             home: home.into(),
             auto_start_daemon: false,
@@ -65,9 +75,7 @@ async fn start(home: &std::path::Path) -> (DaemonHandle, BridgeHandle) {
         },
         Arc::new(|| {}),
     )
-    .unwrap();
-
-    (daemon, bridge)
+    .unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]

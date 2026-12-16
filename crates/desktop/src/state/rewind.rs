@@ -123,7 +123,7 @@ impl State {
         } else if pending.mode != AgentRewindMode::Files && self.composer_is_empty(&pending.key) {
             self.set_composer_text(&pending.key, pending.text);
             if self.selected_composer_key().as_ref() == Some(&pending.key) {
-                tx.scroll_to_bottom("timeline-scroll");
+                tx.scroll_to_bottom(self.timeline_scroll_key());
                 tx.focus(crate::view::COMPOSER_INPUT_KEY, false);
             }
         }

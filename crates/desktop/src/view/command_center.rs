@@ -219,6 +219,7 @@ fn result_row(state: &State, result: &CommandResult, active: bool, t: &Theme) ->
                     WorkspaceAction::CopyPath | WorkspaceAction::CopyBranch => builtin(&icons::COPY),
                     WorkspaceAction::Label(_) => builtin(&icons::TAG),
                     WorkspaceAction::Archive => builtin(&icons::ARCHIVE),
+                    WorkspaceAction::Pane(_) => builtin(&icons::SPLIT),
                 },
                 ActionKind::NewWorkspace => builtin(&icons::PLUS),
                 ActionKind::ImportSession => builtin(&icons::DOWNLOAD),

@@ -18,6 +18,7 @@ use tokio::time;
 
 use crate::services::DaemonServices;
 use crate::services::agent::AgentRequest;
+use crate::services::browser::BROWSER_HOST;
 use crate::services::git::requests::CheckoutMutation;
 use crate::services::plugin::PluginRequest;
 use crate::services::workspace::{ArchiveAction, WorkspaceRequest};
@@ -308,6 +309,7 @@ pub(crate) struct SessionContext {
     outbound: OutboundSender,
     subscriptions: Arc<SubscriptionRegistry>,
     disconnect: watch::Receiver<bool>,
+    pub(crate) plugin_id: Option<paseo_protocol::PluginId>,
     client_id: Arc<OnceLock<String>>,
     auth_method: Arc<OnceLock<crate::services::password::AuthMethod>>,
     effective_permissions: Arc<OnceLock<Vec<DaemonPermission>>>,
@@ -330,6 +332,7 @@ impl SessionContext {
             outbound,
             subscriptions: Arc::new(SubscriptionRegistry::default()),
             disconnect,
+            plugin_id: None,
             client_id: Arc::new(OnceLock::new()),
             auth_method: Arc::new(OnceLock::new()),
             effective_permissions: Arc::new(OnceLock::new()),
@@ -710,6 +713,26 @@ impl SessionContext {
             .take(subscription_id, !self.owned_subscriptions())
     }
 
+    pub(crate) fn browser_host_ids(&self) -> Vec<String> {
+        self.subscriptions
+            .state
+            .lock()
+            .expect("subscription registry mutex poisoned")
+            .releases
+            .iter()
+            .filter(|(_, entry)| entry.family == BROWSER_HOST)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    pub(crate) async fn release_browser_hosts(&self) {
+        for id in self.browser_host_ids() {
+            if let Some(release) = self.take_subscription_release(&id) {
+                release().await;
+            }
+        }
+    }
+
     async fn release_subscription(&self, request_id: String, subscription_id: String) {
         if let Some(release) = self.take_subscription_release(&subscription_id) {
             release().await;
@@ -854,7 +877,10 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::CancelAgent { .. } => {
             InboundPermissionRequirement::Any(WORKSPACE_WRITE_OR_HUB_EXECUTE)
         }
-        SessionInboundMessage::ImportAgent(_)
+        SessionInboundMessage::BrowserHostRegisterRequest(_)
+        | SessionInboundMessage::BrowserAutomationExecuteResponse { .. }
+        | SessionInboundMessage::AgentTimelineAppend(_)
+        | SessionInboundMessage::ImportAgent(_)
         | SessionInboundMessage::AgentRewind { .. }
         | SessionInboundMessage::ClearAgentAttention { .. }
         | SessionInboundMessage::DeleteAgent { .. } => {
@@ -1084,6 +1110,10 @@ fn required_permission_for_inbound(
 fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
     match message {
         SessionInboundMessage::Ping { .. } => "ping",
+        SessionInboundMessage::BrowserHostRegisterRequest(_) => "browser.host.register.request",
+        SessionInboundMessage::BrowserAutomationExecuteResponse { .. } => {
+            "browser.automation.execute.response"
+        }
         SessionInboundMessage::SubscriptionRelease { .. } => "subscription.release.request",
         SessionInboundMessage::LegacyAgentCreate(_) => "create_agent_request",
         SessionInboundMessage::AgentCreate(_) => "agent.create.request",
@@ -1157,6 +1187,7 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::SessionEventsSetSubscription(_) => {
             "session.events.set_subscription.request"
         }
+        SessionInboundMessage::AgentTimelineAppend(_) => "agent.timeline.append.request",
         SessionInboundMessage::AgentTimelineSearch(_) => "agent.timeline.search.request",
         SessionInboundMessage::AgentTimelineListPrompts(_) => "agent.timeline.list_prompts.request",
         SessionInboundMessage::FetchAgentTimeline(_) => "fetch_agent_timeline_request",
@@ -1300,6 +1331,10 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
 
 fn inbound_request_id(message: &SessionInboundMessage) -> Option<&str> {
     match message {
+        SessionInboundMessage::BrowserHostRegisterRequest(payload) => Some(&payload.request_id),
+        SessionInboundMessage::BrowserAutomationExecuteResponse { payload } => {
+            Some(&payload.request_id)
+        }
         SessionInboundMessage::ClearAgentAttention { request_id, .. } => request_id.as_deref(),
         SessionInboundMessage::PushUnregister { request_id, .. } => Some(request_id),
         SessionInboundMessage::Ping { request_id, .. }
@@ -1340,6 +1375,7 @@ fn inbound_request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::SessionEventsSetSubscription(payload) => {
             Some(payload.request_id.as_str())
         }
+        SessionInboundMessage::AgentTimelineAppend(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::AgentTimelineSearch(payload) => Some(payload.request_id.as_str()),
         SessionInboundMessage::AgentTimelineListPrompts(payload) => {
             Some(payload.request_id.as_str())
@@ -1490,6 +1526,12 @@ fn request_handler(
                 }),
             })
             .await;
+        }
+        SessionInboundMessage::BrowserHostRegisterRequest(payload) => {
+            services.browser.register(&ctx, *payload, true).await;
+        }
+        SessionInboundMessage::BrowserAutomationExecuteResponse { payload } => {
+            services.browser.receive(&ctx, *payload);
         }
         SessionInboundMessage::SubscriptionRelease {
             request_id,
@@ -1922,6 +1964,12 @@ fn request_handler(
                     .reset_status_fingerprints(ctx.connection_id());
                 services.workspace.kick_observer();
             }
+        }
+        SessionInboundMessage::AgentTimelineAppend(payload) => {
+            services
+                .agent
+                .handle(&ctx, AgentRequest::AppendTimeline(payload))
+                .await;
         }
         SessionInboundMessage::AgentTimelineSearch(payload) => {
             services

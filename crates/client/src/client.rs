@@ -1135,7 +1135,8 @@ impl DaemonClient {
         current_password: Option<String>,
     ) -> Result<paseo_protocol::DaemonAuthPasswordSetResponsePayload, ClientError> {
         let request_id = new_request_id();
-        let message = Self::daemon_auth_password_set_request(&request_id, password, current_password);
+        let message =
+            Self::daemon_auth_password_set_request(&request_id, password, current_password);
         let SessionOutboundMessage::DaemonAuthPasswordSetResponse { payload } =
             self.request(message, &request_id).await?
         else {
@@ -2150,6 +2151,22 @@ impl DaemonClient {
         }
     }
 
+    /// Requires a plugin session bound by the daemon.
+    pub async fn append_agent_timeline_item(
+        &mut self,
+        agent_id: &str,
+        item: paseo_protocol::AgentTimelineAppendItem,
+    ) -> Result<paseo_protocol::AgentTimelineAppendResponsePayload, ClientError> {
+        let request_id = new_request_id();
+        let message = crate::agent_timeline_append_request(&request_id, agent_id, item);
+        match self.request(message, &request_id).await? {
+            SessionOutboundMessage::AgentTimelineAppendResponse { payload } => Ok(*payload),
+            _ => Err(ClientError::protocol(
+                "expected agent.timeline.append.response",
+            )),
+        }
+    }
+
     pub async fn search_agent_timeline(
         &mut self,
         agent_id: &str,
@@ -2762,6 +2779,16 @@ pub fn events_subscription_request(
             events,
             notifications,
         },
+    ))
+}
+
+/// Register a browser host and receive an id for `subscription.release.request`.
+pub fn browser_host_register_request(
+    request_id: &str,
+    host: paseo_protocol::BrowserHostCapability,
+) -> SessionInboundMessage {
+    SessionInboundMessage::BrowserHostRegisterRequest(Box::new(
+        host.into_request(request_id.to_owned()),
     ))
 }
 
@@ -4790,6 +4817,38 @@ mod tests {
             assert_eq!(window["limit"], 40);
             assert_eq!(window.get("wholeTurns"), supported.then_some(&json!(true)));
         }
+    }
+
+    #[tokio::test]
+    async fn append_agent_timeline_item_correlates_the_commit() {
+        use serde_json::json;
+        let home = tempfile::tempdir().unwrap();
+        let (listen, server) = scripted_daemon(OWNED_SERVER_INFO_FRAME, |request| {
+            let (kind, id) = request_message(request);
+            assert_eq!(kind, "agent.timeline.append.request");
+            assert_eq!(request["message"]["agentId"], "a");
+            assert_eq!(
+                request["message"]["item"],
+                json!({"type":"plugin","id":"1","kind":"test","version":1,"data":null})
+            );
+            vec![session_frame(json!({
+                "type":"agent.timeline.append.response",
+                "payload":{"requestId":id,"seq":5,"epoch":"e"}
+            }))]
+        })
+        .await;
+        let mut client = connect_fake(&listen, home.path()).await;
+        let item = paseo_protocol::AgentTimelineAppendItem::Plugin {
+            id: "1".into(),
+            kind: "test".into(),
+            version: paseo_protocol::PositiveU64(1),
+            data: Value::Null,
+        };
+        let commit = client.append_agent_timeline_item("a", item).await.unwrap();
+        assert_eq!(commit.seq, 5);
+        assert_eq!(commit.epoch, "e");
+        client.close().await;
+        server.await.unwrap();
     }
 
     #[tokio::test]

@@ -1,5 +1,6 @@
 //! Workspace navigation and the durable subset of the desktop tab strip.
 use super::*;
+use crate::browser::BrowserState;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Write};
@@ -7,7 +8,6 @@ use std::path::{Path, PathBuf};
 
 #[derive(Default)]
 pub(super) struct Layout {
-    pub(super) selections: BTreeMap<String, WorkspaceTabSlot>,
     pub(super) visits: Vec<String>,
     pub(super) explicit: bool,
     pub(super) dirty: bool,
@@ -24,9 +24,9 @@ struct Store {
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
-struct Document {
+struct Document<T = WorkspaceLayout<Tabs>> {
     version: u32,
-    workspaces: BTreeMap<String, Tabs>,
+    workspaces: BTreeMap<String, T>,
     last_workspace: Option<Selection>,
     focus_mode: bool,
 }
@@ -39,6 +39,8 @@ struct Selection {
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Tabs {
+    #[serde(default)]
+    id: u64,
     order: Vec<TabId>,
     selected: Option<TabId>,
 }
@@ -50,16 +52,24 @@ enum TabId {
     Setup { setup: () },
     Agent(String),
     Panel { plugin_id: String, panel_id: String },
+    Browser { browser_id: String, url: String },
 }
 
 impl TabId {
-    fn from_slot(slot: &WorkspaceTabSlot) -> Option<Self> {
+    fn from_slot(
+        slot: &WorkspaceTabSlot,
+        browsers: &BTreeMap<String, BrowserState>,
+    ) -> Option<Self> {
         match slot {
             WorkspaceTabSlot::Other(WorkspaceTab::File { path }) => {
                 Some(Self::File { path: path.clone() })
             }
             WorkspaceTabSlot::Other(WorkspaceTab::Setup) => Some(Self::Setup { setup: () }),
             WorkspaceTabSlot::Agent(id) => Some(Self::Agent(id.clone())),
+            WorkspaceTabSlot::Other(WorkspaceTab::Browser { browser_id }) => Some(Self::Browser {
+                browser_id: browser_id.clone(),
+                url: browsers.get(browser_id)?.url.clone(),
+            }),
             WorkspaceTabSlot::Other(WorkspaceTab::PluginPanel {
                 plugin_id,
                 panel_id,
@@ -76,6 +86,9 @@ impl TabId {
             Self::File { path } => WorkspaceTabSlot::Other(WorkspaceTab::File { path: path.clone() }),
             Self::Setup { .. } => WorkspaceTabSlot::Other(WorkspaceTab::Setup),
             Self::Agent(id) => WorkspaceTabSlot::Agent(id.clone()),
+            Self::Browser { browser_id, .. } => WorkspaceTabSlot::Other(WorkspaceTab::Browser {
+                browser_id: browser_id.clone(),
+            }),
             Self::Panel {
                 plugin_id,
                 panel_id,
@@ -91,15 +104,43 @@ impl Document {
     fn load(path: &Path) -> Self {
         match fs::read(path) {
             Ok(bytes) => match serde_json::from_slice::<Self>(&bytes) {
-                Ok(doc) if doc.version == 1 => return doc,
-                Ok(doc) => eprintln!("Ignoring desktop layout version {}", doc.version),
-                Err(err) => eprintln!("Ignoring invalid desktop layout: {err}"),
+                Ok(doc) if doc.version == 2 => return doc,
+                result => {
+                    if let Ok(old) = serde_json::from_slice::<Document<Tabs>>(&bytes)
+                        && old.version == 1
+                    {
+                        // Migrate every server, including workspaces not opened
+                        // this session. Keep v1 dirty until the first flush.
+                        return Self {
+                            version: 1,
+                            workspaces: old
+                                .workspaces
+                                .into_iter()
+                                .map(|(key, tabs)| {
+                                    (
+                                        key,
+                                        WorkspaceLayout {
+                                            focused_pane_id: tabs.id,
+                                            root: SplitNode::Pane(tabs),
+                                        },
+                                    )
+                                })
+                                .collect(),
+                            last_workspace: old.last_workspace,
+                            focus_mode: old.focus_mode,
+                        };
+                    }
+                    match result {
+                        Ok(doc) => eprintln!("Ignoring desktop layout version {}", doc.version),
+                        Err(err) => eprintln!("Ignoring invalid desktop layout: {err}"),
+                    }
+                }
             },
             Err(err) if err.kind() == io::ErrorKind::NotFound => (),
             Err(err) => eprintln!("Cannot read desktop layout: {err}"),
         }
         Self {
-            version: 1,
+            version: 2,
             workspaces: BTreeMap::new(),
             last_workspace: None,
             focus_mode: false,
@@ -154,10 +195,10 @@ impl State {
         {
             store.server = server.to_owned();
             store.restored = false;
-            self.layout.selections.clear();
             self.layout.visits.clear();
             self.workspace_tabs.clear();
             self.files.clear();
+            self.browsers.clear();
         }
     }
 
@@ -171,38 +212,6 @@ impl State {
             return false;
         }
         let server = &store.server;
-        for ws in &self.workspaces {
-            let Some(saved) = store.saved.workspaces.get(&format!("{server}:{}", ws.id)) else {
-                continue;
-            };
-            let tabs = self.workspace_tabs.entry(ws.id.clone()).or_default();
-            let mut ordered = Vec::new();
-            for id in &saved.order {
-                let slot = id.slot();
-                if ordered.contains(&slot) {
-                    continue;
-                }
-                if let Some(index) = tabs.iter().position(|tab| tab == &slot) {
-                    ordered.push(tabs.remove(index));
-                } else if matches!(id, TabId::Panel { .. } | TabId::Setup { .. } | TabId::File { .. })
-                    || ws
-                        .agents
-                        .iter()
-                        .any(|a| Some(a.id.as_str()) == slot.agent_id())
-                {
-                    // Panels render after selection. Explicitly opened background
-                    // agents are also absent from the default strip.
-                    ordered.push(slot);
-                }
-            }
-            ordered.append(tabs);
-            *tabs = ordered;
-            if let Some(tab) = saved.selected.as_ref().map(TabId::slot)
-                && tabs.contains(&tab)
-            {
-                self.layout.selections.insert(ws.id.clone(), tab);
-            }
-        }
         store.restored = true;
         if !self.layout.explicit
             && let Some(last) = &store.saved.last_workspace
@@ -212,6 +221,87 @@ impl State {
             })
         {
             self.selected_workspace = last.workspace_id.clone();
+        }
+        for ws in &self.workspaces {
+            let Some(saved) = store.saved.workspaces.get(&format!("{server}:{}", ws.id)) else {
+                continue;
+            };
+            let mut seen = Vec::new();
+            let mut browsers = BTreeMap::new();
+            let root = saved.root.map_panes(&mut |tabs| {
+                let mut pane = Pane {
+                    id: tabs.id,
+                    ..Default::default()
+                };
+                for id in &tabs.order {
+                    let slot = id.slot();
+                    if seen.contains(&slot) {
+                        continue;
+                    }
+                    match id {
+                        TabId::Agent(agent)
+                            if !ws.agents.iter().any(|a| a.id == *agent)
+                                || self.pending_archives.contains_key(agent) =>
+                        {
+                            continue;
+                        }
+                        TabId::Browser { browser_id, url } => {
+                            if browser_id.is_empty() || self.browsers.contains_key(browser_id) {
+                                continue;
+                            }
+                            browsers
+                                .insert(browser_id.clone(), BrowserState::new(Some(url.clone())));
+                        }
+                        _ => (),
+                    }
+                    seen.push(slot.clone());
+                    pane.slots.push(slot);
+                }
+                pane.selected = tabs.selected.as_ref().map(TabId::slot);
+                pane.repair_selection();
+                pane
+            });
+            let mut layout = WorkspaceLayout {
+                root,
+                focused_pane_id: saved.focused_pane_id,
+            };
+            if !layout.root.validate(&mut BTreeSet::new(), 1) {
+                continue;
+            }
+            self.browsers.extend(browsers);
+            if !layout.panes().any(|(_, focused)| focused) {
+                let first = layout.panes().next().unwrap().0.id;
+                layout.focused_pane_id = first;
+            }
+            layout.prune_empty();
+            let previous = self.workspace_tabs.entry(ws.id.clone()).or_default();
+            // Agents absent from the file retain directory order. Also keep
+            // tabs opened while waiting for the initial directory.
+            let target = if ws.id == self.selected_workspace {
+                layout.focused_pane_id
+            } else {
+                layout.panes().next().unwrap().0.id
+            };
+            let dest = layout.pane_mut(target).unwrap();
+            for (pane, _) in previous.panes() {
+                dest.slots
+                    .extend(pane.slots.iter().filter(|s| !seen.contains(s)).cloned());
+            }
+            dest.repair_selection();
+            if self.layout.explicit
+                && ws.id == self.selected_workspace
+                && let Some(active) = &previous.focused().selected
+            {
+                let owner = layout
+                    .panes()
+                    .find(|(p, _)| p.slots.contains(active))
+                    .map(|(p, _)| p.id);
+                if let Some(id) = owner {
+                    layout.focused_pane_id = id;
+                    layout.focused_mut().select(Some(active.clone()));
+                }
+            }
+            *previous = layout;
         }
         !self.layout.explicit
     }
@@ -226,26 +316,28 @@ impl State {
             return;
         };
         let mut doc = store.saved.clone();
+        doc.version = 2;
         doc.focus_mode = self.layout.focus.unwrap_or_default();
         if store.restored {
             let server = &store.server;
             let prefix = format!("{server}:");
             doc.workspaces.retain(|key, _| !key.starts_with(&prefix));
             for ws in &self.workspaces {
-                let tabs = self
-                    .workspace_tabs
-                    .get(&ws.id)
-                    .map(Vec::as_slice)
-                    .unwrap_or_default();
-                let order = tabs.iter().filter_map(TabId::from_slot).collect();
-                let selected = self
-                    .layout
-                    .selections
-                    .get(&ws.id)
-                    .filter(|slot| tabs.contains(slot))
-                    .and_then(TabId::from_slot);
-                doc.workspaces
-                    .insert(format!("{prefix}{}", ws.id), Tabs { order, selected });
+                let Some(layout) = self.workspace_tabs.get(&ws.id) else {
+                    continue;
+                };
+                let from_slot = |slot: &WorkspaceTabSlot| TabId::from_slot(slot, &self.browsers);
+                doc.workspaces.insert(
+                    format!("{prefix}{}", ws.id),
+                    WorkspaceLayout {
+                        focused_pane_id: layout.focused_pane_id,
+                        root: layout.root.map_panes(&mut |pane| Tabs {
+                            id: pane.id,
+                            order: pane.slots.iter().filter_map(from_slot).collect(),
+                            selected: pane.selected.as_ref().and_then(from_slot),
+                        }),
+                    },
+                );
             }
             doc.last_workspace = (!self.selected_workspace.is_empty()).then(|| Selection {
                 server_key: server.clone(),
@@ -260,33 +352,48 @@ impl State {
         }
     }
 
-    fn active_slot(&self) -> Option<WorkspaceTabSlot> {
+    pub(super) fn active_slot(&self) -> Option<WorkspaceTabSlot> {
         match &self.active_tab {
-            ActiveTab::Agent => self
-                .selected_agent()
-                .map(|a| WorkspaceTabSlot::Agent(a.id.clone())),
+            ActiveTab::Agent => {
+                if let Some((ws, id)) = &self.compose.pending_selection
+                    && ws == &self.selected_workspace
+                {
+                    return Some(WorkspaceTabSlot::PendingAgent(id.clone()));
+                }
+                self.selected_agent()
+                    .map(|a| WorkspaceTabSlot::Agent(a.id.clone()))
+            }
             ActiveTab::Other(tab) => Some(WorkspaceTabSlot::Other(tab.clone())),
         }
     }
 
     pub(super) fn remember_workspace_tab(&mut self) {
-        if let Some(slot) = self.active_slot() {
-            self.layout
-                .selections
-                .insert(self.selected_workspace.clone(), slot);
-        } else {
-            self.layout.selections.remove(&self.selected_workspace);
+        let slot = self.active_slot();
+        if let Some(layout) = self.workspace_tabs.get_mut(&self.selected_workspace) {
+            let pane = layout.focused_mut();
+            if slot.as_ref().is_some_and(|s| pane.slots.contains(s)) {
+                pane.select(slot);
+            } else {
+                pane.repair_selection();
+            }
         }
     }
 
     pub(super) fn restore_workspace_tab(&mut self) {
-        if let Some(slot) = self.layout.selections.get(&self.selected_workspace)
-            && self.selected_workspace_tabs().contains(slot)
+        self.selected_agent = self.first_workspace_agent(&self.selected_workspace);
+        self.active_tab = ActiveTab::Agent;
+        if let Some(slot) = self
+            .workspace_tabs
+            .get(&self.selected_workspace)
+            .and_then(|l| l.focused().selected.as_ref())
         {
             match slot {
-                WorkspaceTabSlot::Agent(id) => self.selected_agent = id.clone(),
+                WorkspaceTabSlot::Agent(id) => self.selected_agent.clone_from(id),
                 WorkspaceTabSlot::Other(tab) => self.active_tab = ActiveTab::Other(tab.clone()),
-                WorkspaceTabSlot::PendingAgent(_) => (),
+                WorkspaceTabSlot::PendingAgent(id) => {
+                    self.compose.pending_selection =
+                        Some((self.selected_workspace.clone(), id.clone()));
+                }
             }
         }
     }
@@ -317,9 +424,10 @@ impl State {
         from: usize,
         to: usize,
     ) -> bool {
-        let Some(tabs) = self.workspace_tabs.get_mut(workspace_id) else {
+        let Some(layout) = self.workspace_tabs.get_mut(workspace_id) else {
             return false;
         };
+        let tabs = &mut layout.focused_mut().slots;
         if from == to || from >= tabs.len() || to >= tabs.len() {
             return false;
         }
@@ -426,6 +534,8 @@ mod tests {
         s.workspace_tabs
             .get_mut(A)
             .unwrap()
+            .focused_mut()
+            .slots
             .insert(1, PendingAgent("new".into()));
         assert!(s.move_workspace_tab(A, 1, 0));
         s.reconcile_workspace_tabs();
@@ -471,6 +581,8 @@ mod tests {
         s.workspace_tabs
             .get_mut(A)
             .unwrap()
+            .focused_mut()
+            .slots
             .insert(1, PendingAgent("pending".into()));
         assert!(s.select_adjacent_workspace_tab(-1));
         assert_eq!(s.selected_agent, "agent-review");
@@ -516,6 +628,8 @@ mod tests {
         s.workspace_tabs
             .get_mut(B)
             .unwrap()
+            .focused_mut()
+            .slots
             .push(PendingAgent("pending".into()));
         s.toggle_focus_mode();
         s.flush_layout();
@@ -523,6 +637,160 @@ mod tests {
         assert!(!json.contains("pending"));
         assert!(!json.contains("NewAgent"));
         assert!(json.contains("local mock endpoint:ws-paseo"));
+    }
+
+    #[test]
+    fn browser_round_trip_preserves_order_selection_and_only_committed_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-layout.json");
+        let restart = || {
+            let mut s = State::default();
+            s.set_layout_store_path(&path);
+            s.connect_layout("srv", "local mock endpoint");
+            s.replace_live_workspaces(s.workspaces.clone());
+            s
+        };
+        let mut s = restart();
+        s.open_browser_tab(None);
+        s.open_browser_tab(Some("https://example.org/".into()));
+        let ActiveTab::Other(WorkspaceTab::Browser { browser_id }) = s.active_tab.clone() else {
+            panic!("expected active browser");
+        };
+        assert!(s.move_workspace_tab(A, s.selected_workspace_tabs().len() - 1, 0));
+        s.flush_layout();
+        s.browsers.get_mut(&browser_id).unwrap().address =
+            TextEdit::new("http://localhost:8080/test");
+        s.commit_browser_address(&browser_id);
+        assert!(s.layout.dirty);
+        s.browsers.get_mut(&browser_id).unwrap().address = TextEdit::new("draft");
+        s.flush_layout();
+
+        let mut restored = restart();
+        assert_eq!(restored.active_tab, s.active_tab);
+        assert_eq!(
+            restored.selected_workspace_tabs(),
+            s.selected_workspace_tabs()
+        );
+        let browser = &restored.browsers[&browser_id];
+        assert_eq!(browser.url, "http://localhost:8080/test");
+        assert_eq!(browser.address.text, browser.url);
+        assert_eq!(restored.browsers.len(), 2);
+        assert!(restored.browsers.values().any(|b| b.url.is_empty()));
+        assert!(restored.select_adjacent_workspace_tab(1));
+        assert_eq!(restored.active_tab, ActiveTab::Agent);
+        assert!(restored.select_workspace_tab_at(0));
+        assert!(restored.close_active_tab());
+        restored.flush_layout();
+        assert!(!restart().browsers.contains_key(&browser_id));
+    }
+
+    #[test]
+    fn version_one_layout_without_browser_tabs_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-layout.json");
+        fs::write(
+            &path,
+            r#"{
+            "version":1, "last_workspace":null, "focus_mode":false,
+            "workspaces":{"srv:ws-paseo":{
+                "order":[{"plugin_id":"p","panel_id":"panel"},"agent-review","agent-claude"],
+                "selected":"agent-review"
+            }}
+        }"#,
+        )
+        .unwrap();
+        let mut s = State::default();
+        s.set_layout_store_path(&path);
+        s.connect_layout("srv", "local mock endpoint");
+        s.replace_live_workspaces(s.workspaces.clone());
+        assert_eq!(s.selected_agent, "agent-review");
+        assert!(matches!(
+            s.selected_workspace_tabs()[0],
+            WorkspaceTabSlot::Other(WorkspaceTab::PluginPanel { .. })
+        ));
+        assert!(s.browsers.is_empty());
+        s.flush_layout();
+        let saved = Document::load(&path);
+        assert_eq!(saved.version, 2);
+        let layout = &saved.workspaces["srv:ws-paseo"];
+        let SplitNode::Pane(pane) = &layout.root else {
+            panic!()
+        };
+        assert_eq!(layout.focused_pane_id, pane.id);
+        assert_eq!(
+            pane.selected.as_ref().unwrap().slot(),
+            Agent("agent-review".into())
+        );
+    }
+
+    #[test]
+    fn version_two_restores_nested_panes_and_prunes_transient_and_stale_leaves() {
+        use PaneDirection::*;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-layout.json");
+        let restart = |stale| {
+            let mut s = State::default();
+            let mut rows = s.workspaces.clone();
+            if stale {
+                rows[0].agents.retain(|a| a.id != "agent-claude");
+            }
+            s.set_layout_store_path(&path);
+            s.connect_layout("srv", "local");
+            s.replace_live_workspaces(rows);
+            s
+        };
+        let mut s = restart(false);
+        s.split_pane(Right);
+        s.focus_adjacent_pane(Left);
+        s.move_active_tab_to_adjacent_pane(Right);
+        s.split_pane(Down);
+        let panel_pane = s.workspace_tabs[A].focused_pane_id;
+        open_plugin_panel_tab(&mut s, "p", "panel");
+        let panel = s.active_tab.clone();
+        s.open_browser_tab(Some("https://example.org/".into()));
+        assert!(s.move_workspace_tab(A, 2, 0));
+        let SplitNode::Group { id, .. } = s.workspace_tabs[A].root else {
+            panic!()
+        };
+        assert!(s.resize_split(id, &[3., 2.]));
+        s.split_pane(Right);
+        s.workspace_tabs
+            .get_mut(A)
+            .unwrap()
+            .focused_mut()
+            .slots
+            .push(PendingAgent("pending".into()));
+        s.flush_layout();
+        let json = fs::read_to_string(&path).unwrap();
+        assert!(!json.contains("pending"));
+        assert!(!json.contains("NewAgent"));
+        let mut restored = restart(false);
+        assert_eq!(restored.workspace_tabs[A].panes().count(), 3);
+        assert_eq!(restored.workspace_tabs[A].focused_pane_id, panel_pane);
+        assert_eq!(restored.browsers.len(), 1);
+        assert!(matches!(
+            restored.active_tab,
+            ActiveTab::Other(WorkspaceTab::Browser { .. })
+        ));
+        assert_eq!(restored.selected_workspace_tabs().len(), 2);
+        assert!(restored.select_workspace_tab_at(1));
+        assert_eq!(restored.active_tab, panel);
+        assert_eq!(
+            restored.visible_agent_ids().collect::<Vec<_>>(),
+            ["agent-review", "agent-claude"]
+        );
+        let SplitNode::Group { sizes, .. } = &restored.workspace_tabs[A].root else {
+            panic!()
+        };
+        assert_eq!(sizes, &[0.6, 0.4]);
+        restored.flush_layout();
+        let stale = restart(true);
+        assert_eq!(stale.workspace_tabs[A].panes().count(), 2);
+        assert_eq!(stale.active_tab, panel);
+        assert_eq!(
+            stale.visible_agent_ids().collect::<Vec<_>>(),
+            ["agent-review"]
+        );
     }
 
     #[test]
@@ -630,7 +898,7 @@ mod tests {
         s.replace_live_workspaces(s.workspaces.clone());
         assert_eq!(s.selected_workspace, A);
         let mut future = Document::load(&path);
-        future.version = 2;
+        future.version = 3;
         future.save(&path).unwrap();
         s.set_layout_store_path(&path);
         s.connect_layout("", "local mock endpoint");

@@ -558,7 +558,8 @@ fn fake_partial_frames_require_launch_flag_and_respect_env_override() {
     use std::process::{Command, Stdio};
 
     for script in ["stream", "stream-tool", "context-usage"] {
-        for (flag, partial, expected) in [(true, "1", true), (false, "1", false), (true, "0", false)]
+        for (flag, partial, expected) in
+            [(true, "1", true), (false, "1", false), (true, "0", false)]
         {
             let (_temp, mut spec) = fake_spec(script);
             if !flag {

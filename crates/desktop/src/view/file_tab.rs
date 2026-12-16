@@ -3,14 +3,14 @@ use crate::{
     icons,
     state::file_tab::{Conflict, Model},
     theme::{type_scale, Theme},
-    view::action_button,
+    view::{action_button, pane_key},
     State,
 };
 use rune::{col, icon, row, text, El, ScrollSpec};
 use rune_kit::{Kit, TextArea, TextAreaMetrics};
 
-pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit) -> El {
-    let mut body = col().key("file-panel").grow(1.).shrink().min_h(0.).w_full();
+pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<u64>) -> El {
+    let mut body = col().key(pane_key(id, "file-panel")).grow(1.).shrink().min_h(0.).w_full();
     let Some(file) = state.file_tab(path) else {
         return body;
     };
@@ -42,7 +42,7 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit) -> El {
             toolbar.push_child(text("●").label("未保存の変更").color(t.status_warning));
         }
         toolbar.push_child(action_button(
-            "file-save",
+            pane_key(id, "file-save"),
             "保存",
             "保存",
             state.is_connected() && file.can_save(false),
@@ -53,7 +53,7 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit) -> El {
     }
     body.push_child(toolbar);
     if let Some(conflict) = &file.conflict {
-        body.push_child(alert(file, conflict, state.is_connected(), t));
+        body.push_child(alert(file, conflict, state.is_connected(), t, id));
     }
     if let Some(message) = &file.notice {
         body.push_child(
@@ -90,7 +90,7 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit) -> El {
         .read_only(file.reloading)
         .on_edit(move |s: &mut State| &mut s.files.get_mut(&key).expect("open file").edit)
         .build(&kit)
-        .key("file-editor");
+        .key(pane_key(id, "file-editor"));
     body.child(
         col()
             .key(format!("file-source-{}-{path}", state.selected_workspace))
@@ -103,7 +103,7 @@ pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit) -> El {
     )
 }
 
-fn alert(file: &Model, conflict: &Conflict, connected: bool, t: &Theme) -> El {
+fn alert(file: &Model, conflict: &Conflict, connected: bool, t: &Theme, id: Option<u64>) -> El {
     let (title, description) = match conflict {
         Conflict::Deleted => (
             "ファイルはディスク上から削除されました",
@@ -131,7 +131,7 @@ fn alert(file: &Model, conflict: &Conflict, connected: bool, t: &Theme) -> El {
         );
     }
     let mut alert = row()
-        .key("file-conflict-alert")
+        .key(pane_key(id, "file-conflict-alert"))
         .role("alert")
         .label(title)
         .w_full()
@@ -146,7 +146,7 @@ fn alert(file: &Model, conflict: &Conflict, connected: bool, t: &Theme) -> El {
     if let Conflict::Changed(stamp) = conflict {
         if stamp.is_some() {
             alert.push_child(action_button(
-                "file-overwrite",
+                pane_key(id, "file-overwrite"),
                 "上書き",
                 "上書き",
                 connected && file.can_save(true),
@@ -156,7 +156,7 @@ fn alert(file: &Model, conflict: &Conflict, connected: bool, t: &Theme) -> El {
             ));
         }
         alert.push_child(action_button(
-            "file-reload",
+            pane_key(id, "file-reload"),
             "再読み込み",
             "再読み込み",
             connected && !file.saving() && !file.reloading,

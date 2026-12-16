@@ -69,11 +69,35 @@ pub struct AttachmentSourceContribution {
     pub output: Option<crate::PluginSchemaShape>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TimelineRendererRegistration {
+    pub kind: String,
+    pub version: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TimelineRenderInput {
+    pub agent_id: String,
+    pub item_id: String,
+    pub kind: String,
+    pub version: u64,
+    pub data: Value,
+    /// Unix milliseconds, passed to the component as a JavaScript Date.
+    pub timestamp_ms: i64,
+    pub theme: PanelTheme,
+    pub host_id: String,
+    pub host_label: String,
+    pub layout: PanelLayout,
+    pub platform: String,
+}
+
 /// Current active contribution snapshot maintained by the worker.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PluginContributions {
     #[serde(default)]
     pub settings_screens: Vec<SettingsScreenContribution>,
+    #[serde(default)]
+    pub timeline_renderers: Vec<TimelineRendererRegistration>,
     pub workspace_panels: Vec<WorkspacePanelContribution>,
     pub command_center_items: Vec<CommandCenterItemContribution>,
     #[serde(default)]
@@ -199,20 +223,41 @@ impl PanelRenderInput {
             workspace_name: workspace_name.into(),
             theme: PanelTheme::default(),
             layout: PanelLayout::default(),
-            browser_available: false,
+            browser_available: true,
         }
     }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
 pub struct PanelTheme {
+    pub font_size: BTreeMap<String, u32>,
     pub colors: BTreeMap<String, String>,
 }
 
 impl Default for PanelTheme {
     fn default() -> Self {
         Self {
+            font_size: [
+                ("sm", 12),
+                ("base", 14),
+                ("lg", 16),
+                ("xl", 18),
+                ("2xl", 20),
+                ("3xl", 22),
+                ("4xl", 26),
+                ("content", 15),
+                ("code", 12),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect(),
             colors: BTreeMap::from([
+                ("surface1".to_owned(), "#192028".to_owned()),
+                ("surface2".to_owned(), "#232c36".to_owned()),
+                ("border".to_owned(), "#36414d".to_owned()),
+                ("statusSuccess".to_owned(), "#66cb9f".to_owned()),
+                ("statusWarning".to_owned(), "#c09664".to_owned()),
                 ("surface0".to_owned(), "#101418".to_owned()),
                 ("foreground".to_owned(), "#f3f6f8".to_owned()),
                 ("foregroundMuted".to_owned(), "#9aa7b2".to_owned()),
@@ -247,7 +292,8 @@ pub enum PluginUiEvent {
     },
     OpenBrowserRequested {
         url: String,
-        workspace_id: Option<String>,
+        workspace_id: String,
+        server_id: Option<String>,
     },
     Diagnostic {
         diagnostic: PluginUiDiagnostic,
@@ -505,6 +551,16 @@ pub struct AgentListInvocation {
 /// called on the Boa worker thread, but implementations must complete through
 /// the supplied owned handles and may use their own threads.
 pub trait PluginClientHost: Send + Sync + 'static {
+    /// Let a host with a workspace directory reject navigation synchronously in JS.
+    fn validate_browser_request(
+        &self,
+        _url: &str,
+        _workspace_id: &str,
+        _server_id: Option<&str>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Device records are shared by plugin ID and definition ID across servers.
     fn read_device_settings(&self, _id: &str) -> Result<Option<Value>, String> {
         Ok(None)

@@ -1014,6 +1014,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
         names,
         [
             "default",
+            "split-panes",
             "explorer-files",
             "explorer-changes",
             "explorer-search",
@@ -1027,6 +1028,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "timeline-find",
             "timeline-outline",
             "timeline-tools",
+            "timeline-cards",
             "timeline-thinking",
             "timeline-collapsed-turn",
             "timeline-long-prompt",
@@ -1035,6 +1037,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "pending-permission",
             "plugin-counter",
             "live-plugin-panel",
+            "browser",
             "disconnected",
             "visible-error",
             "onboarding",
@@ -1106,6 +1109,14 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             rt.find("navigation-pane").is_some(),
             "{name} renders navigation"
         );
+        if name == "split-panes" {
+            assert!(rt.find("pane-0-workspace-tabs").is_some());
+            assert!(rt.find("pane-1-workspace-tabs").is_some());
+            assert!(rt.find("pane-0-timeline-scroll").is_some());
+            assert!(rt.find("plugin-counter-panel").is_some());
+            assert!(rt.find("composer-box").is_some());
+            continue;
+        }
         if name.starts_with("schedules-") {
             assert!(rt.find("schedules-pane").is_some());
             continue;
@@ -1154,7 +1165,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
         assert_eq!(rt.find("workspace-setup-panel").is_some(), setup_tab);
         assert_eq!(
             rt.find("timeline-scroll").is_some(),
-            !plugin_tab && !setup_tab && name != "file-tab",
+            !plugin_tab && !setup_tab && !matches!(name, "file-tab" | "browser"),
             "{name} renders the timeline only on agent tabs"
         );
         assert_eq!(rt.find("file-panel").is_some(), name == "file-tab");
@@ -1216,6 +1227,10 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
                 assert_eq!(rt.state.counter.value, 7);
                 assert!(rt.find("plugin-counter-panel").is_some());
                 assert!(rt.find("tab-plugin-local-example-counter").is_some());
+            }
+            "browser" => {
+                assert!(rt.find("browser-tab").is_some());
+                assert!(rt.find("browser-open").is_some());
             }
             "live-plugin-panel" => {
                 assert!(rt.find("live-plugin-panels").is_some());
@@ -1420,6 +1435,131 @@ fn workspace_menu_toggles_and_copies_the_workspace_path() {
         Some("/workspaces/awayuki-desktop")
     );
     assert!(rt.state.outgoing_actions.is_empty());
+}
+
+#[test]
+fn split_panes_focus_before_click_and_keep_menus_local() {
+    let mut s = State::default();
+    scenes::split_panes_scene(&mut s);
+    let mut rt = runtime(s);
+    rt.frame(0.);
+    let ([left, top, width, height], _) = rt.presented("pane-1").unwrap();
+    let (x, y) = (left + width / 2., top + height * 0.8);
+    rt.pointer_down(x, y);
+    rt.frame(0.016);
+    assert_eq!(
+        rt.state
+            .selected_workspace_layout()
+            .unwrap()
+            .focused_pane_id,
+        1
+    );
+    assert!(rt.find("composer-box").is_none());
+    assert!(rt.find("pane-0-timeline-scroll").is_some());
+    rt.pointer_up(x, y);
+    rt.click("pane-0-new-tab-button");
+    assert!(rt.find("pane-1-new-tab-browser").is_none());
+    rt.click("pane-0-new-tab-browser");
+    assert!(rt.find("pane-0-browser-tab").is_some());
+    assert!(rt.find("plugin-counter-panel").is_some());
+    rt.click("pane-0-tab-agent-claude");
+    assert!(rt.find("composer-box").is_some());
+}
+
+#[test]
+fn split_panes_drag_targets_only_the_pressed_rail() {
+    let mut state = State::default();
+    scenes::split_panes_scene(&mut state);
+    let before = state.selected_workspace_tabs().to_vec();
+    assert!(state.focus_pane(1));
+    let other = state.selected_workspace_tabs().to_vec();
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    let ([x, y, w, h], _) = rt.presented("pane-0-tab-agent-review").unwrap();
+    let ([left, _, width, _], _) = rt.presented("pane-0-tab-agent-claude").unwrap();
+    let end = left + width / 2.;
+    let y = y + h / 2.;
+    rt.pointer_down(x + w / 2., y);
+    rt.frame(0.016);
+    rt.pointer_move(end, y);
+    rt.frame(0.016);
+    assert!(rt.find("pane-0-tab-drop-indicator").is_some());
+    assert!(rt.find("pane-1-tab-drop-indicator").is_none());
+    rt.pointer_up(end, y);
+    rt.frame(0.016);
+    let layout = rt.state.selected_workspace_layout().unwrap();
+    assert_eq!(
+        layout.focused().slots,
+        [before[1].clone(), before[0].clone()]
+    );
+    assert_eq!(layout.panes().nth(1).unwrap().0.slots, other);
+}
+
+#[test]
+fn split_panes_context_splits_empty_and_closes_without_archiving() {
+    let mut rt = tab_menu_runtime(State::default(), "tab-agent-review");
+    assert!(rt.find("tab-menu-close-pane").is_none());
+    rt.click("tab-menu-split-pane-right");
+    let layout = rt.state.selected_workspace_layout().unwrap();
+    assert_eq!(layout.focused().slots.len(), 1);
+    assert!(matches!(
+        rt.state.active_tab,
+        ActiveTab::Other(crate::state::WorkspaceTab::NewAgent { .. })
+    ));
+    let mut rt = tab_menu_runtime(rt.state, "pane-0-tab-agent-review");
+    assert_eq!(
+        rt.state
+            .selected_workspace_layout()
+            .unwrap()
+            .focused_pane_id,
+        0
+    );
+    rt.click("pane-0-tab-menu-close-pane");
+    assert_eq!(
+        rt.state
+            .selected_workspace_layout()
+            .unwrap()
+            .panes()
+            .count(),
+        1
+    );
+    assert!(rt.find("tab-agent-claude").is_some());
+    assert!(rt.find("tab-agent-review").is_some());
+}
+
+#[test]
+fn split_panes_nested_dividers_resize_only_their_neighbours() {
+    use crate::state::PaneDirection::{Down, Right};
+    let mut state = State::default();
+    assert!(state.split_pane(Right));
+    assert!(state.split_pane(Right));
+    assert!(state.split_pane(Down));
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    let rect = |rt: &Runtime<State>, key: &str| rt.presented(key).unwrap().0;
+    let first = rect(&rt, "pane-0");
+    let second = rect(&rt, "pane-1");
+    let third = rect(&rt, "pane-3");
+    let fourth = rect(&rt, "pane-4");
+    assert!((first[2] - 2. * second[2]).abs() <= 2.);
+    assert!((third[3] - fourth[3]).abs() <= 1.);
+    for (key, dx, dy) in [
+        ("split-divider-2-0", -60., 0.),
+        ("split-divider-5-0", 0., 50.),
+    ] {
+        let [left, top, w, h] = rect(&rt, key);
+        let (x, y) = (left + w / 2., top + h / 2.);
+        rt.pointer_down(x, y);
+        rt.pointer_move(x + dx, y + dy);
+        rt.frame(0.016);
+        rt.pointer_up(x + dx, y + dy);
+        rt.frame(0.016);
+    }
+    assert!((rect(&rt, "pane-0")[2] - first[2] + 60.).abs() <= 1.);
+    assert!((rect(&rt, "pane-1")[2] - second[2] - 60.).abs() <= 1.);
+    assert!((rect(&rt, "pane-3")[2] - third[2]).abs() <= 1.);
+    assert!((rect(&rt, "pane-3")[3] - third[3] - 50.).abs() <= 1.);
+    assert!((rect(&rt, "pane-4")[3] - fourth[3] + 50.).abs() <= 1.);
 }
 
 #[test]
@@ -1693,6 +1833,31 @@ fn mock_counter_tab_acts_for_its_own_plugin_whatever_settings_selected() {
     rt.click("new-tab-button");
     assert!(rt.find("new-tab-agent").is_some());
     assert!(rt.find("new-tab-plugin-local-example-counter").is_none());
+}
+
+#[test]
+fn browser_launcher_enter_and_close_use_the_same_tab() {
+    let mut rt = runtime(State::default());
+    rt.frame(0.0);
+    rt.click("new-tab-button");
+    rt.click("new-tab-browser");
+    let ActiveTab::Other(crate::state::WorkspaceTab::Browser { browser_id }) =
+        rt.state.active_tab.clone()
+    else {
+        panic!("expected a browser tab");
+    };
+    rt.click(&format!("browser-address-{browser_id}"));
+    type_text(&mut rt, "example.org/docs");
+    assert!(rt.state.browsers[&browser_id].url.is_empty());
+    rt.key(KeyEvent::from(Key::Enter));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.browsers[&browser_id].url,
+        "https://example.org/docs"
+    );
+    rt.click(&format!("tab-browser-{browser_id}-close"));
+    assert!(rt.find("browser-tab").is_none());
+    assert!(rt.state.browsers.is_empty());
 }
 
 #[test]
@@ -2705,6 +2870,93 @@ fn plugin_open_panel_selects_explorer_and_refocuses_workspace_tab() {
 }
 
 #[test]
+fn timeline_plugin_rows_request_only_visible_items_and_mount_the_cached_tree() {
+    let mut state = State::default();
+    scenes::live_plugin_panel_scene(&mut state);
+    state.connection = crate::state::ConnectionStatus::Connected {
+        endpoint: "test".into(),
+    };
+    let agent = state.agent_by_id_mut("agent-claude").unwrap();
+    agent.timeline = (1..=100)
+        .map(|seq| {
+            daemon_row("plugin", seq).with_plugin(crate::timeline::PluginItem {
+                id: seq.to_string(),
+                plugin_id: "local-example".into(),
+                kind: "build".into(),
+                version: 1.into(),
+                data: seq.into(),
+            })
+        })
+        .collect();
+    let (commands, received) = std::sync::mpsc::channel();
+    state.bridge_commands = Some(commands);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    open_agent(&mut rt, "agent-claude");
+    rt.frame(0.1);
+    crate::view::session::sync_plugin_rows(&mut rt.state);
+    let rows = received
+        .try_iter()
+        .find_map(|command| match command {
+            BridgeCommand::PluginTimelineRows(rows) => Some(rows),
+            _ => None,
+        })
+        .expect("visible rows");
+    let [_, top, _, height] = rt.presented("timeline-scroll").unwrap().0;
+    let visible = (1..=100)
+        .filter(|id| {
+            rt.presented(&format!("timeline-entry-agent-claude-plugin-{id}"))
+                .is_some_and(|(rect, _)| rect[1] < top + height && rect[1] + rect[3] > top)
+        })
+        .map(|id| id.to_string())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert!(!visible.is_empty() && visible.len() < 100);
+    assert_eq!(
+        rows.keys()
+            .map(|key| key.item.clone())
+            .collect::<std::collections::BTreeSet<_>>(),
+        visible
+    );
+    let middle = rows.len() / 2;
+    let (key, input) = rows.into_iter().nth(middle).unwrap();
+    let path = format!(
+        "timeline-entry-agent-claude-plugin-{}-plugin-increment",
+        key.item
+    );
+    let mut tree = scenes::live_counter_tree(7, 0, 42);
+    tree.panel_id = format!("timeline:build/1:{}", key.item);
+    let expected = tree.panel_id.clone();
+    let paseo_plugin_ui::NeutralNode::Element { mut children, .. } = tree.root else {
+        panic!("expected panel children");
+    };
+    tree.root = children.pop().unwrap();
+    rt.state.plugin_runtime_snapshots[0].timeline.insert(
+        key,
+        crate::state::PluginRowSnapshot {
+            input,
+            tree: Some(tree.into()),
+        },
+    );
+    rt.invalidate();
+    rt.frame(0.2);
+    assert!(rt.find(&path).is_some());
+    rt.click(&path);
+    assert!(received.try_iter().any(|command| matches!(command,
+        BridgeCommand::DispatchPluginUiEvent { panel_id, revision: 7, handler_id: 42, .. } if panel_id == expected)));
+    rt.state
+        .agent_by_id_mut("agent-claude")
+        .unwrap()
+        .timeline
+        .clear();
+    rt.invalidate();
+    rt.frame(0.3);
+    crate::view::session::sync_plugin_rows(&mut rt.state);
+    assert!(
+        matches!(received.try_iter().last(), Some(BridgeCommand::PluginTimelineRows(rows)) if rows.is_empty())
+    );
+}
+
+#[test]
 fn live_plugin_panels_from_another_workspace_are_cleared_and_ignored() {
     let mut state = State::default();
     scenes::live_plugin_panel_scene(&mut state);
@@ -3588,6 +3840,7 @@ fn plugin_external_link_press_only_requests_web_urls() {
                     "local-example",
                     "links",
                     PluginPalette::new(crate::theme::theme(true)),
+                    None,
                 )
             },
             (640.0, 480.0),
@@ -3902,6 +4155,8 @@ fn tab_menu_agent_actions_and_boundaries() {
             "tab-menu-resume",
             "tab-menu-id",
             "tab-menu-rename",
+            "tab-menu-split-pane-right",
+            "tab-menu-split-pane-down",
             "tab-menu-left",
             "tab-menu-right",
             "tab-menu-others",
