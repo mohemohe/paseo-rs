@@ -287,6 +287,7 @@ enum Mutation {
     Clear,
     ClearAgent { live: bool },
     Archive(String),
+    Detach,
     Restore(String),
     RestoreBeforeWorkspaceActivation(String),
 }
@@ -330,6 +331,12 @@ impl Mutation {
                 let now = next_updated_at(record);
                 set_attention(record, None, &now);
                 record.updated_at = now;
+            }
+            Self::Detach => {
+                record.labels.retain(|key, _| {
+                    key != "paseo.parent-agent-id" && !key.starts_with("paseo.open-agent-tab.")
+                });
+                record.updated_at = next_updated_at(record);
             }
             Self::Archive(stamp) if record.archived_at.as_option().is_none() => {
                 record.archived_at = StoredOptionalNullable::Value(stamp.clone());
@@ -644,19 +651,15 @@ impl AgentService {
         // Disconnecting drops the join handle but must not interrupt teardown or publication.
         let service = self.clone();
         let id = agent_id.clone();
-        let result = tokio::spawn(async move {
-            service
-                .mutate_agent(None, &id, Mutation::Archive(iso8601_utc_now()))
-                .await
-        })
-        .await
-        .map_err(|error| error.to_string())
-        .and_then(|result| result)
-        .and_then(|outcome| {
-            outcome
-                .archived_at
-                .ok_or_else(|| format!("Unknown agent '{agent_id}'"))
-        });
+        let result = tokio::spawn(async move { service.archive_tree(&id).await })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result)
+            .and_then(|outcome| {
+                outcome
+                    .archived_at
+                    .ok_or_else(|| format!("Unknown agent '{agent_id}'"))
+            });
         match result {
             Ok(archived_at) => {
                 ctx.send_session(SessionOutboundMessage::AgentArchived {
@@ -726,6 +729,105 @@ impl AgentService {
         .await;
     }
 
+    async fn archive_tree(&self, id: &str) -> Result<MutationOutcome, String> {
+        let stamp = iso8601_utc_now();
+        let root = self
+            .mutate_agent(None, id, Mutation::Archive(stamp.clone()))
+            .await?;
+        if !root.changed {
+            return Ok(root);
+        }
+        // Never hold a parent's lifecycle lock while retiring a child.
+        let records = load_agent_records(self.inner.clone()).await?;
+        let mut children = HashMap::<_, Vec<_>>::new();
+        for record in &records {
+            if record.archived_at.as_option().is_none()
+                && let Some(parent) = parent_id(record)
+            {
+                children.entry(parent).or_default().push(record);
+            }
+        }
+        let mut pending: Vec<_> = records.iter().filter(|r| r.id == id).collect();
+        // Removing each adjacency list bounds traversal even for cyclic labels.
+        while let Some(parent) = pending.pop() {
+            for child in children.remove(parent.id.as_str()).unwrap_or_default() {
+                let cross_workspace = matches!((&parent.workspace_id, &child.workspace_id), (Some(a), Some(b)) if a != b);
+                if cross_workspace
+                    || child.labels.iter().any(|(key, value)| {
+                        key.starts_with("paseo.open-agent-tab.") && value == "true"
+                    })
+                {
+                    self.mutate_agent(None, &child.id, Mutation::Detach).await?;
+                } else if self
+                    .mutate_agent(None, &child.id, Mutation::Archive(stamp.clone()))
+                    .await?
+                    .changed
+                {
+                    pending.push(child);
+                }
+            }
+        }
+        Ok(root)
+    }
+
+    pub(crate) async fn archive_for_tool(&self, id: &str) -> Result<(), String> {
+        self.archive_tree(id)
+            .await?
+            .archived_at
+            .ok_or_else(|| format!("Agent {id} not found"))?;
+        Ok(())
+    }
+
+    pub(crate) async fn update_for_tool(
+        &self,
+        id: &str,
+        name: Option<String>,
+        labels: BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        let title = name
+            .as_deref()
+            .map(trim_javascript_whitespace)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if title.is_some() || !labels.is_empty() {
+            let outcome = self
+                .mutate_agent(None, id, Mutation::Update(title, labels))
+                .await?;
+            if !outcome.changed {
+                return Err(format!("Agent {id} not found"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn retire_for_tool(&self, agent_id: &str) -> Result<(), String> {
+        let lifecycle = agent_lifecycle_lock(self.inner.clone(), agent_id).await;
+        let guard = lifecycle.lock().await;
+        self.retire_session_locked(agent_id).await;
+        let closed =
+            publish_terminal_status(self.inner.clone(), agent_id, Status::Closed, None).await;
+        drop(guard);
+        release_agent_lifecycle_lock(self.inner.clone(), agent_id, &lifecycle).await;
+        closed
+            .then_some(())
+            .ok_or_else(|| format!("Failed to close agent {agent_id}"))
+    }
+
+    async fn retire_session_locked(&self, agent_id: &str) {
+        let inner = &self.inner;
+        let session = inner
+            .sessions
+            .lock()
+            .await
+            .get(agent_id)
+            .map(|s| (s.commands.clone(), s.generation, s.torn_down.clone()));
+        if let Some((commands, generation, torn_down)) = session {
+            // Let the actor finish pending writes before stamping the record.
+            let _ = commands.send(SessionCommand::Retire(None)).await;
+            wait_for_session_teardown(inner, agent_id, generation, torn_down).await;
+        }
+    }
+
     async fn mutate_workspace_agent(
         &self,
         workspace_id: &str,
@@ -762,17 +864,17 @@ impl AgentService {
     ) -> Result<MutationOutcome, String> {
         let inner = &self.inner;
         if matches!(mutation, Mutation::Archive(_) | Mutation::Delete) {
-            let session = inner
-                .sessions
+            let archive = matches!(mutation, Mutation::Archive(_));
+            inner
+                .state
                 .lock()
                 .await
-                .get(agent_id)
-                .map(|s| (s.commands.clone(), s.generation, s.torn_down.clone()));
-            if let Some((commands, generation, torn_down)) = session {
-                // Let the actor finish pending writes before stamping the record.
-                let _ = commands.send(SessionCommand::Retire(None)).await;
-                wait_for_session_teardown(inner, agent_id, generation, torn_down).await;
+                .finish_subscriptions
+                .retire(agent_id, archive);
+            if archive {
+                messaging::notify(inner, agent_id, messaging::Notice::Closed).await;
             }
+            self.retire_session_locked(agent_id).await;
             if matches!(mutation, Mutation::Delete) {
                 return self.delete_stopped_agent(agent_id).await;
             }

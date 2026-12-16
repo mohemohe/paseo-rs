@@ -750,9 +750,10 @@ impl ClaudeAgentSession {
 
     async fn ensure_running(&mut self) -> Result<(), ClaudeError> {
         if self.launch.pending {
-            let mut next = Box::pin(Self::start_with_initialize_timeout(
+            let mut next = Box::pin(Self::start_inner(
                 self.launch.spec.clone(),
                 self.launch.initialize_timeout,
+                self.shared.sdk_mcp.clone(),
             ))
             .await?;
             next.control_request_timeout = self.control_request_timeout;

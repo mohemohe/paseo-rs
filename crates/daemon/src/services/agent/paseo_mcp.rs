@@ -1,21 +1,12 @@
 use super::{AgentService, AgentServiceInner, ClaudeAgentSession, StoredAgentRecord};
-use crate::services::{
-    browser::BrowserToolsBroker,
-    browser_tools::{self, BrowserToolCaller},
-    daemon_config::DaemonConfigStore,
-};
+use crate::services::paseo_tools::{self, ToolCaller, ToolContext};
 use paseo_agent::{ClaudeCommandSpec, ClaudeError, SdkMcpHandler};
 use serde_json::{Value, json};
 use std::{pin::Pin, sync::Arc};
 
-pub(super) struct BrowserMcp {
-    broker: BrowserToolsBroker,
-    config: DaemonConfigStore,
-}
-
 impl AgentService {
-    pub(crate) fn set_browser_mcp(&self, broker: BrowserToolsBroker, config: DaemonConfigStore) {
-        let _ = self.inner.browser_mcp.set(BrowserMcp { broker, config });
+    pub(crate) fn set_paseo_mcp(&self, ctx: ToolContext) {
+        let _ = self.inner.paseo_mcp.set(ctx);
     }
 }
 
@@ -41,15 +32,15 @@ pub(super) async fn start(
     cwd: &str,
     workspace_id: Option<&str>,
 ) -> Result<ClaudeAgentSession, ClaudeError> {
-    if let Some(mcp) = inner.browser_mcp.get()
-        && !mcp.config.claude_browser_tools().await.is_empty()
+    if let Some(mcp) = inner.paseo_mcp.get()
+        && !mcp.config().claude_paseo_tools().await.is_empty()
     {
         let handler = Paseo {
-            config: mcp.config.clone(),
-            broker: mcp.broker.clone(),
-            caller: BrowserToolCaller {
+            ctx: mcp.clone(),
+            caller: ToolCaller {
                 agent_id: agent_id.into(),
-                cwd: Some(cwd.into()),
+                cwd: cwd.into(),
+                provider_id: "claude",
                 workspace_id: workspace_id.map(str::to_owned),
             },
         };
@@ -59,9 +50,8 @@ pub(super) async fn start(
 }
 
 struct Paseo {
-    config: DaemonConfigStore,
-    broker: BrowserToolsBroker,
-    caller: BrowserToolCaller,
+    ctx: ToolContext,
+    caller: ToolCaller,
 }
 
 impl SdkMcpHandler for Paseo {
@@ -81,36 +71,38 @@ impl SdkMcpHandler for Paseo {
                 }),
                 "notifications/initialized" => return None,
                 "ping" => json!({}),
-                "tools/list" => {
-                    let tools: Vec<_> = self.config.claude_browser_tools().await.into_iter().map(|tool| json!({
-                        "name":tool.name, "description":tool.description, "inputSchema":tool.input_schema
-                    })).collect();
-                    json!({"tools":tools})
-                }
+                "tools/list" => json!({"tools":self.ctx.config().claude_paseo_tools().await}),
                 "tools/call" => {
                     let name = params["name"].as_str().unwrap_or_default();
-                    let tools = self.config.claude_browser_tools().await;
-                    if !tools.iter().any(|tool| tool.name == name) {
-                        return Some(json!({
-                            "jsonrpc":"2.0", "id":id,
-                            "error":{"code":-32602,"message":format!("Tool {name} not found")}
-                        }));
-                    }
-                    let output = browser_tools::call(
-                        &self.broker,
-                        &self.caller,
-                        name,
-                        params
+                    let tools = self.ctx.config().claude_paseo_tools().await;
+                    let output = if tools.iter().any(|tool| tool.name == name) {
+                        let args = params
                             .get("arguments")
                             .cloned()
-                            .unwrap_or_else(|| json!({})),
-                    )
-                    .await;
-                    let mut result = json!({"content":output.content,"isError":output.is_error});
-                    if !output.structured_content.is_null() {
-                        result["structuredContent"] = output.structured_content;
+                            .unwrap_or_else(|| json!({}));
+                        paseo_tools::call(&self.ctx, &self.caller, name, args).await
+                    } else {
+                        None
+                    };
+                    match output {
+                        None => {
+                            return Some(json!({
+                                "jsonrpc":"2.0", "id":id,
+                                "error":{"code":-32602,"message":format!("Tool {name} not found")}
+                            }));
+                        }
+                        Some(Err(message)) => {
+                            json!({"content":[{"type":"text","text":message}],"isError":true})
+                        }
+                        Some(Ok(output)) => {
+                            let mut result =
+                                json!({"content":output.content,"isError":output.is_error});
+                            if !output.structured_content.is_null() {
+                                result["structuredContent"] = output.structured_content;
+                            }
+                            result
+                        }
                     }
-                    result
                 }
                 _ => {
                     return Some(

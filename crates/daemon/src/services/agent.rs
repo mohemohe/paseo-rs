@@ -9,6 +9,7 @@ mod fork_context;
 mod history;
 mod idle_runtime_cleanup;
 mod import;
+mod messaging;
 mod paseo_mcp;
 mod peer_window;
 mod prompt;
@@ -21,6 +22,7 @@ mod restart_recovery;
 mod resume;
 mod rewind;
 mod timeline_search;
+mod tool_actions;
 mod turn_metrics;
 mod workspace_actions;
 mod workspace_create;
@@ -225,7 +227,7 @@ impl From<String> for AgentLaunchError {
 }
 
 struct AgentServiceInner {
-    browser_mcp: std::sync::OnceLock<paseo_mcp::BrowserMcp>,
+    paseo_mcp: std::sync::OnceLock<super::paseo_tools::ToolContext>,
     daemon_config: Option<super::daemon_config::DaemonConfigStore>,
     usage: Option<super::usage::UsageService>,
     attention: std::sync::OnceLock<attention::Delivery>,
@@ -387,7 +389,7 @@ enum SessionCommand {
         respond: oneshot::Sender<Result<bool, String>>,
     },
     Interrupt {
-        respond: oneshot::Sender<Result<(), String>>,
+        respond: oneshot::Sender<Result<bool, String>>,
     },
     Permission {
         request_id: String,
@@ -418,6 +420,7 @@ struct AgentServiceState {
     last_usage: HashMap<String, paseo_protocol::AgentUsage>,
     // One-shot registrations survive a provider relaunch, but not daemon restart.
     auto_archive: HashMap<String, AutoArchiveTarget>,
+    finish_subscriptions: messaging::FinishSubscriptions,
     subscribers: HashMap<String, AgentSubscriber>,
     observers: HashMap<u64, AgentStreamObserver>,
     agent_event_connections: HashMap<u64, AgentEventConnection>,
@@ -454,7 +457,7 @@ struct QueuedHandoff {
     outcome: Weak<watch::Sender<Option<QueuedHandoffOutcome>>>,
     /// Set by the session actor once it has submitted the message to the provider: a row that
     /// left the queue counts as delivered only with this receipt.
-    delivered: bool,
+    disposition: Option<PromptDisposition>,
     /// Set by the session actor when it discarded the message because its prompt could not be
     /// resolved: the hand-off is rejected with this error.
     discarded: Option<String>,
@@ -536,6 +539,10 @@ struct LiveAgentState {
     // The Claude init frame can omit the prompt id even when the result includes it.
     // Keep submission order when a successor is dispatched before the previous result.
     pending_turn_ids: VecDeque<String>,
+    // Claude can name a steer as the primary ID of a merged result.
+    steer_origins: HashMap<String, String>,
+    // Distinct assistant turn IDs in order of their latest timeline event.
+    reply_turns: Vec<String>,
     pending_permissions: BTreeMap<String, paseo_protocol::AgentPermissionRequest>,
     internal: bool,
     reopen_queue_on_turn_started: bool,
@@ -651,7 +658,7 @@ impl AgentService {
                 next_session_generation: AtomicU64::new(1),
                 idle_cleanup: Default::default(),
                 agent_changes: watch::channel(0).0,
-                browser_mcp: Default::default(),
+                paseo_mcp: Default::default(),
                 schedules: Default::default(),
                 claimed_queues: std::sync::Mutex::default(),
                 queue_sync: Default::default(),
@@ -1146,6 +1153,13 @@ impl AgentService {
     }
 
     pub(super) async fn create_scheduled_agent(
+        &self,
+        request: AgentCreateRequest,
+    ) -> Result<paseo_protocol::CreationSnapshot, String> {
+        self.create_standalone(request).await
+    }
+
+    async fn create_standalone(
         &self,
         request: AgentCreateRequest,
     ) -> Result<paseo_protocol::CreationSnapshot, String> {
@@ -1978,6 +1992,7 @@ impl AgentService {
                     requested,
                     title,
                     requester: Some(ctx.clone()),
+                    immediate_when_idle: false,
                 },
             )
             .await
@@ -2042,19 +2057,24 @@ impl AgentService {
         let resolution = resolve_agent_identifier(&records, identifier);
         let agent_id = resolution.resolved.ok_or(resolution.error)?;
         register_agent_observer(inner.clone(), ctx, agent_id.clone()).await;
-        if let Some(commands) = session_command_sender(inner.clone(), &agent_id).await {
+        self.interrupt_agent(&agent_id).await?;
+        let record = load_agent_record(&inner, &agent_id).await?;
+        Ok(snapshot_from_record_live(inner.clone(), &record).await)
+    }
+
+    pub(crate) async fn interrupt_agent(&self, agent_id: &str) -> Result<bool, String> {
+        if let Some(commands) = session_command_sender(self.inner.clone(), agent_id).await {
             let (respond, response) = oneshot::channel();
             commands
                 .send(SessionCommand::Interrupt { respond })
                 .await
                 .map_err(|_| "Agent session is no longer running".to_owned())?;
-            response
+            return response
                 .await
-                .map_err(|_| "Agent session stopped before the interrupt completed".to_owned())??;
+                .map_err(|_| "Agent session stopped before the interrupt completed".to_owned())?;
         }
 
-        let record = load_agent_record(&inner, &agent_id).await?;
-        Ok(snapshot_from_record_live(inner.clone(), &record).await)
+        Ok(false)
     }
 
     async fn handle_permission_response(
@@ -2367,7 +2387,17 @@ impl AgentService {
         let resolution = resolve_agent_identifier(&records, identifier);
         let agent_id = resolution.resolved.ok_or(resolution.error)?;
         register_agent_observer(inner.clone(), ctx, agent_id.clone()).await;
-        let commands = session_command_sender(inner.clone(), &agent_id)
+        self.answer_agent_permission(&agent_id, request_id, response)
+            .await
+    }
+
+    pub(crate) async fn answer_agent_permission(
+        &self,
+        agent_id: &str,
+        request_id: &str,
+        response: AgentPermissionResponsePayload,
+    ) -> Result<(), String> {
+        let commands = session_command_sender(self.inner.clone(), agent_id)
             .await
             .ok_or_else(|| {
                 ClaudeError::UnknownPermission {
@@ -2529,10 +2559,12 @@ async fn admit_queued_message(
     .await?;
     match admission {
         QueuedMessageAdmission::Inserted { outcome, claim } => {
-            let receipt =
+            let mut receipt =
                 queued_send_receipt(inner.clone(), agent_id, message_id.clone(), behavior).await;
             let result = hand_queue_to_session(inner.clone(), agent_id, &message_id).await;
-            settle_queued_handoff(&inner, agent_id, &message_id, &outcome, result.clone()).await;
+            receipt.disposition =
+                settle_queued_handoff(&inner, agent_id, &message_id, &outcome, result.clone())
+                    .await;
             // Even a failed withdrawal ends this attempt. The durable row still owns delivery.
             drop(claim);
             result.map(|()| Some(receipt))
@@ -2635,7 +2667,7 @@ impl AgentServiceState {
     fn watch_dispatch(&mut self, key: &str, ctx: Option<&SessionContext>) {
         let Some(ctx) = ctx else { return };
         let handoff = self.queued_handoffs.get(key);
-        if handoff.is_some_and(|h| h.delivered) {
+        if handoff.is_some_and(|h| h.disposition.is_some()) {
             return;
         }
         let (send, receive) = oneshot::channel();
@@ -2664,6 +2696,7 @@ impl AgentServiceState {
 
     fn dispatch_failed(&mut self, agent_id: &str, message_id: &str, reason: &'static str) {
         let key = direct_message_receipt_key(agent_id, message_id);
+        self.finish_subscriptions.reject(&key);
         if let Some(handoff) = self.queued_handoffs.get_mut(&key) {
             handoff.dispatch_failure = Some(reason);
         }
@@ -2843,7 +2876,7 @@ async fn queued_message_delivered(
         .await
         .queued_handoffs
         .get(&key)
-        .is_some_and(|handoff| handoff.delivered)
+        .is_some_and(|handoff| handoff.disposition.is_some())
 }
 
 /// Publishes a hand-off's outcome to the sends sharing it, then retires the hand-off. A send
@@ -2854,7 +2887,7 @@ async fn settle_queued_handoff(
     message_id: &str,
     outcome: &Arc<watch::Sender<Option<QueuedHandoffOutcome>>>,
     result: QueuedHandoffOutcome,
-) {
+) -> Option<PromptDisposition> {
     let key = direct_message_receipt_key(agent_id, message_id);
     let mut state = inner.state.lock().await;
     if result.is_err() {
@@ -2866,8 +2899,12 @@ async fn settle_queued_handoff(
         .get(&key)
         .is_some_and(|handoff| Weak::ptr_eq(&handoff.outcome, &Arc::downgrade(outcome)))
     {
-        state.queued_handoffs.remove(&key);
+        return state
+            .queued_handoffs
+            .remove(&key)
+            .and_then(|h| h.disposition);
     }
+    None
 }
 
 async fn withdraw_queued_message(
@@ -2900,22 +2937,28 @@ async fn withdraw_queued_message(
     )
     .await;
     if matches!(result, Ok(WithdrawStoreResult::Withdrawn { .. })) {
-        inner
-            .state
-            .lock()
-            .await
-            .queue_listeners
-            .remove(&direct_message_receipt_key(agent_id, message_id));
+        let mut state = inner.state.lock().await;
+        let key = direct_message_receipt_key(agent_id, message_id);
+        state.queue_listeners.remove(&key);
+        state.finish_subscriptions.reject(&key);
     }
     note_agent_change(&inner);
     result
 }
 
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PromptDisposition {
+    TurnStarted,
+    Steered,
+}
+
 #[derive(Debug)]
-struct QueuedSendReceipt {
-    message_id: String,
-    behavior: AgentActiveTurnBehavior,
-    guidance: String,
+pub(crate) struct QueuedSendReceipt {
+    pub(crate) message_id: String,
+    pub(crate) behavior: AgentActiveTurnBehavior,
+    pub(crate) guidance: String,
+    pub(crate) disposition: Option<PromptDisposition>,
 }
 
 async fn queued_send_receipt(
@@ -2929,6 +2972,7 @@ async fn queued_send_receipt(
         message_id,
         behavior,
         guidance: queued_guidance(behavior, running),
+        disposition: None,
     }
 }
 
@@ -4354,6 +4398,8 @@ async fn invalidate_missing_resumed_conversation(
         if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
             live.queued_successor_turns.clear();
             live.pending_turn_ids.clear();
+            live.steer_origins.clear();
+            live.reply_turns.clear();
         }
         eprintln!(
             "agent resume failed: code={AGENT_RESUME_FAILED_CODE} reason=session_not_found agent_id={agent_id} resume_session=true; invalidated persisted session"
@@ -4386,6 +4432,7 @@ struct QueuedDelivery {
     requested: AgentActiveTurnBehavior,
     title: Option<String>,
     requester: Option<SessionContext>,
+    immediate_when_idle: bool,
 }
 
 async fn enqueue_agent_message(
@@ -4454,6 +4501,15 @@ async fn enqueue_agent_message(
         fingerprint,
         insert_before_id: None,
     };
+    enqueue_row(inner, agent_id, input, delivery.immediate_when_idle).await
+}
+
+async fn enqueue_row(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    input: EnqueueStoreInput,
+    immediate_when_idle: bool,
+) -> Result<(EnqueueStoreResult, QueueClaim), String> {
     // Claimed before the row exists: the send that writes it hands the queue to a session,
     // holding the returned claim until that hand-off ends.
     let claim = claim_agent_queue(&inner, agent_id);
@@ -4463,7 +4519,12 @@ async fn enqueue_agent_message(
         move |store, _| store.enqueue(&input),
         |windows, result| {
             if let EnqueueStoreResult::Inserted { record } = result {
-                windows.admit(record);
+                if immediate_when_idle {
+                    // Skip coalescing without adding urgency to a queue-only send.
+                    windows.cancel(agent_id);
+                } else {
+                    windows.admit(record);
+                }
             }
         },
     )
@@ -4569,7 +4630,7 @@ async fn accept_queued_message_step_locked(
             QueuedHandoff {
                 fingerprint: fingerprint.to_owned(),
                 outcome: Arc::downgrade(&outcome),
-                delivered: false,
+                disposition: None,
                 discarded: None,
                 dispatch_failure: None,
             },
@@ -5883,11 +5944,15 @@ async fn monitor_session(
                     }
                 }
                 if terminal {
+                    // Dispatch can activate a new watch and keep the agent running.
+                    let in_turn =
+                        matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
+                    messaging::settle_turn(&inner, &agent_id, &event, in_turn).await;
                     flush_agent_queue(inner.clone(), &agent_id, &mut session, &mut None).await;
                 }
                 let terminal_provider_in_turn = terminal
                     && matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
-                handle_session_event(inner, &agent_id, event, terminal_provider_in_turn).await;
+                publish_session_event(inner, &agent_id, event, terminal_provider_in_turn).await;
                 None
             }
             SessionIo::Event(None) => break,
@@ -5931,9 +5996,18 @@ async fn monitor_session(
         ),
         _ => (paseo_core::agent_storage::AgentStatus::Closed, None),
     };
+    publish_terminal_status(inner, &agent_id, terminal_status, terminal_error).await;
+}
+
+async fn publish_terminal_status(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    terminal_status: paseo_core::agent_storage::AgentStatus,
+    terminal_error: Option<String>,
+) -> bool {
     if let Some((record, notify)) = update_agent_status(
         inner.clone(),
-        &agent_id,
+        agent_id,
         Some(terminal_status),
         None,
         terminal_error,
@@ -5943,7 +6017,16 @@ async fn monitor_session(
         if notify {
             Box::pin(attention::broadcast(&inner, &record, None)).await;
         }
-        broadcast_agent_status(inner, &agent_id, record).await;
+        let notice = if terminal_status == paseo_core::agent_storage::AgentStatus::Closed {
+            messaging::Notice::Closed
+        } else {
+            messaging::Notice::Failed(None)
+        };
+        messaging::notify(&inner, agent_id, notice).await;
+        broadcast_agent_status(inner, agent_id, record).await;
+        true
+    } else {
+        false
     }
 }
 
@@ -6073,11 +6156,12 @@ async fn handle_session_command(
             None
         }
         SessionCommand::Interrupt { respond } => {
-            if matches!(session.process_state(), ClaudeProcessState::InTurn { .. }) {
+            let running = matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
+            if running {
                 hold_agent_queue(inner.clone(), agent_id).await;
             }
             let result = interrupt_active_turn(session).await;
-            let _ = respond.send(result);
+            let _ = respond.send(result.map(|()| running));
             None
         }
         SessionCommand::Permission {
@@ -6378,6 +6462,16 @@ async fn take_queue_reopen_on_turn_started(inner: Arc<AgentServiceInner>, agent_
 async fn handle_session_event(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
+    event: AgentStreamEvent,
+    terminal_provider_in_turn: bool,
+) {
+    messaging::settle_turn(&inner, agent_id, &event, terminal_provider_in_turn).await;
+    publish_session_event(inner, agent_id, event, terminal_provider_in_turn).await;
+}
+
+async fn publish_session_event(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
     mut event: AgentStreamEvent,
     terminal_provider_in_turn: bool,
 ) {
@@ -6523,6 +6617,9 @@ async fn handle_session_event(
         deliver_agent_stream(inner.clone(), agent_id, footer, count).await;
     }
     let terminal = is_terminal_turn_event(&event);
+    if matches!(event, AgentStreamEvent::PermissionRequested { .. }) {
+        messaging::notify(&inner, agent_id, messaging::Notice::Permission).await;
+    }
     match event {
         AgentStreamEvent::PermissionRequested { request, .. } => {
             let internal = inner
@@ -6646,13 +6743,17 @@ async fn update_live_agent_state(
                 started_at: RequiredNullable::value(timestamp.to_owned()),
             });
         }
-        AgentStreamEvent::TurnCompleted { turn_id, .. }
-        | AgentStreamEvent::TurnFailed { turn_id, .. }
-        | AgentStreamEvent::TurnCanceled { turn_id, .. } => {
-            if let Some(id) = turn_id {
-                live.queued_successor_turns.remove(id);
-                live.pending_turn_ids.retain(|pending| pending != id);
-            }
+        AgentStreamEvent::Timeline {
+            turn_id: Some(id),
+            item,
+            ..
+        } if matches!(item.as_ref(), AgentTimelineItem::AssistantMessage { .. }) => {
+            live.reply_turns.retain(|turn| turn != id);
+            live.reply_turns.push(id.clone());
+        }
+        AgentStreamEvent::TurnCompleted { .. }
+        | AgentStreamEvent::TurnFailed { .. }
+        | AgentStreamEvent::TurnCanceled { .. } => {
             live.first_turn_canceled
                 .get_or_insert(matches!(event, AgentStreamEvent::TurnCanceled { .. }));
             live.active_turn = None;
@@ -6756,6 +6857,12 @@ async fn record_submitted_prompt(
     provider_message_id: &str,
     steered_turn: Option<&str>,
 ) {
+    if let Some(origin) = steered_turn
+        && let Some(live) = inner.state.lock().await.live.get_mut(agent_id)
+    {
+        live.steer_origins
+            .insert(provider_message_id.to_owned(), origin.to_owned());
+    }
     let write =
         prompt::record_submitted_prompt(inner, agent_id, prompt, provider_message_id, steered_turn);
     if !prompt.attachments.is_empty() {
@@ -7086,7 +7193,10 @@ fn implicit_agent_stream_recipients(
                         .or_insert_with(|| TimelineRecipient {
                             outbound: source.outbound.clone(),
                             subscription_id: None,
-                            applies_rewinds: source.implicit.capabilities.timeline_rewind_operations,
+                            applies_rewinds: source
+                                .implicit
+                                .capabilities
+                                .timeline_rewind_operations,
                             capabilities: source.implicit.capabilities,
                         });
                 }
@@ -7099,7 +7209,10 @@ fn implicit_agent_stream_recipients(
                     .or_insert_with(|| TimelineRecipient {
                         outbound: subscriber.outbound.clone(),
                         subscription_id: None,
-                        applies_rewinds: subscriber.implicit.capabilities.timeline_rewind_operations,
+                        applies_rewinds: subscriber
+                            .implicit
+                            .capabilities
+                            .timeline_rewind_operations,
                         capabilities: subscriber.implicit.capabilities,
                     });
             }
@@ -7345,11 +7458,11 @@ async fn flush_agent_queue(
         };
         // Keep history reads behind submission and persistence, but never behind
         // an interrupt or process restart.
+        let mut steered_turn = None;
         let result = if let Err(error) = ready {
             Err(error)
         } else {
             let _publication = queue_publication(&inner, agent_id).await;
-            let mut steered_turn = None;
             let result = if urgency == Some(QueuedMessageUrgency::Steer) {
                 steered_turn = steering_turn(&inner, agent_id).await;
                 session.steer(text).await.map_err(|error| error.to_string())
@@ -7372,10 +7485,22 @@ async fn flush_agent_queue(
         };
         return match result {
             Ok(turn_id) => {
-                note_queued_successor_dispatch(inner.clone(), agent_id, turn_id).await;
+                note_queued_successor_dispatch(inner.clone(), agent_id, turn_id.clone()).await;
                 let mut receipt_failed = false;
+                let disposition = if urgency == Some(QueuedMessageUrgency::Steer) {
+                    PromptDisposition::Steered
+                } else {
+                    PromptDisposition::TurnStarted
+                };
                 for item in &items {
-                    note_queued_message_delivered(&inner, agent_id, item.id.lossy()).await;
+                    note_queued_message_delivered(
+                        &inner,
+                        agent_id,
+                        item.id.lossy(),
+                        disposition,
+                        steered_turn.as_deref().unwrap_or(&turn_id),
+                    )
+                    .await;
                     if let Some(fingerprint) = &item.fingerprint {
                         receipt_failed |= complete_agent_message_receipt(
                             inner.clone(),
@@ -7584,15 +7709,26 @@ async fn hold_agent_queue(
 
 /// The session actor submitted `message_id`: a hand-off still waiting on it is accepted.
 async fn note_queued_message_delivered(
-    inner: &AgentServiceInner,
+    inner: &Arc<AgentServiceInner>,
     agent_id: &str,
     message_id: &str,
+    disposition: PromptDisposition,
+    turn_id: &str,
 ) {
     let key = direct_message_receipt_key(agent_id, message_id);
     let mut state = inner.state.lock().await;
     state.queue_listeners.remove(&key);
     if let Some(handoff) = state.queued_handoffs.get_mut(&key) {
-        handoff.delivered = true;
+        handoff.disposition = Some(disposition);
+    }
+    if state.finish_subscriptions.accept(&key, turn_id)
+        && state
+            .live
+            .get(agent_id)
+            .is_some_and(|live| !live.pending_permissions.is_empty())
+    {
+        drop(state);
+        messaging::notify(inner, agent_id, messaging::Notice::Permission).await;
     }
 }
 
@@ -8101,7 +8237,7 @@ mod tests {
             next_session_generation: AtomicU64::new(1),
             idle_cleanup: Default::default(),
             agent_changes: watch::channel(0).0,
-            browser_mcp: Default::default(),
+            paseo_mcp: Default::default(),
             schedules: Default::default(),
             claimed_queues: std::sync::Mutex::default(),
             queue_sync: Default::default(),
@@ -8459,6 +8595,7 @@ mod tests {
                 requested: AgentActiveTurnBehavior::Queue,
                 title: None,
                 requester: None,
+                immediate_when_idle: false,
             },
         )
         .await
@@ -8543,6 +8680,7 @@ mod tests {
                 requested: AgentActiveTurnBehavior::Interrupt,
                 title: None,
                 requester: None,
+                immediate_when_idle: false,
             },
         )
         .await
@@ -8750,7 +8888,14 @@ mod tests {
             mark_agent_queue_dispatching(owner.clone(), LIFECYCLE_AGENT, ids.clone())
                 .await
                 .unwrap();
-            note_queued_message_delivered(&owner, LIFECYCLE_AGENT, "survives").await;
+            note_queued_message_delivered(
+                &owner,
+                LIFECYCLE_AGENT,
+                "survives",
+                PromptDisposition::TurnStarted,
+                "test-turn",
+            )
+            .await;
             finish_queue_rows(&owner, LIFECYCLE_AGENT, ids, false).await;
             done.send(QueueFlushOutcome::Owned).unwrap();
         });
@@ -8870,6 +9015,7 @@ mod tests {
                 requested: AgentActiveTurnBehavior::Queue,
                 title: None,
                 requester: None,
+                immediate_when_idle: false,
             },
         )
         .await
@@ -9010,7 +9156,14 @@ mod tests {
                 panic!("expected a queue flush");
             };
             if delivered {
-                note_queued_message_delivered(&actor_inner, LIFECYCLE_AGENT, message_id).await;
+                note_queued_message_delivered(
+                    &actor_inner,
+                    LIFECYCLE_AGENT,
+                    message_id,
+                    PromptDisposition::TurnStarted,
+                    "test-turn",
+                )
+                .await;
             }
             remove_agent_queue_items(
                 actor_inner.clone(),
@@ -9897,10 +10050,12 @@ mod tests {
         .unwrap();
         for enabled in [false, true] {
             let client = test_connection(1);
-            client.ctx.set_delivery_capabilities(crate::router::DeliveryCapabilities {
-                timeline_notifications: enabled,
-                ..Default::default()
-            });
+            client
+                .ctx
+                .set_delivery_capabilities(crate::router::DeliveryCapabilities {
+                    timeline_notifications: enabled,
+                    ..Default::default()
+                });
             let implicit = implicit_agent_delivery(&client.ctx);
             assert!(implicit.streams);
             assert_eq!(supports_live_item(implicit.capabilities, &item), enabled);

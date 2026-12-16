@@ -29,6 +29,7 @@ pub(crate) mod fs_entries;
 pub(crate) mod fs_watch;
 pub(crate) mod git;
 pub(crate) mod network_tunnel;
+pub(crate) mod paseo_tools;
 pub(crate) mod plugin;
 pub(crate) mod process;
 pub(crate) mod provider_installation;
@@ -100,7 +101,7 @@ pub(crate) struct DaemonServices {
     pub(crate) browser: browser::BrowserToolsBroker,
     pub(crate) download_tokens: file_download::TokenStore,
     pub(crate) file_observers: fs_watch::Observers,
-    pub(crate) workspace: WorkspaceService,
+    pub(crate) workspace: Arc<WorkspaceService>,
     pub(crate) agent: AgentService,
     pub(crate) schedule: Arc<schedule::service::ScheduleService>,
     pub(crate) push: Arc<push::PushService>,
@@ -199,7 +200,14 @@ impl DaemonServices {
         ));
         agent.set_schedule_service(Arc::downgrade(&schedule));
         let browser = browser::BrowserToolsBroker::default();
-        agent.set_browser_mcp(browser.clone(), daemon_config.clone());
+        let workspace = Arc::new(workspace);
+        agent.set_paseo_mcp(paseo_tools::ToolContext {
+            workspace: Arc::downgrade(&workspace),
+            schedule: Arc::downgrade(&schedule),
+            config: daemon_config.clone(),
+            browser: browser.clone(),
+            info: launch.server_info.clone(),
+        });
         Self {
             connected_hosts: connected_hosts::ConnectedHostsService::new(
                 &paseo_home,

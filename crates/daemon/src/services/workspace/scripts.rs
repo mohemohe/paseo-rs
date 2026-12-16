@@ -822,6 +822,31 @@ impl WorkspaceService {
     }
 }
 
+impl WorkspaceService {
+    pub(in crate::services) async fn tool_scripts(
+        &self,
+        id: &str,
+    ) -> Result<Vec<WorkspaceScript>, String> {
+        Ok(self
+            .inner
+            .scripts
+            .snapshot(&self.script_workspace(id).await?))
+    }
+
+    pub(in crate::services) async fn tool_change_script(
+        &self,
+        id: &str,
+        name: &str,
+        start: bool,
+    ) -> Result<WorkspaceScript, String> {
+        if start {
+            self.start_script(id, name).await
+        } else {
+            self.stop_script(id, name).await
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

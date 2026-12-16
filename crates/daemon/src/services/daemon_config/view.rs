@@ -4,16 +4,24 @@ use paseo_core::config::{PersistedConfig, ProviderPaseoToolsPolicy, TrueOrString
 use serde_json::{Value, json};
 
 use super::{profiles, speech};
-use crate::services::browser_tools::{self, BrowserToolDefinition};
+use crate::services::paseo_tools::{self, ToolDefinition, ToolGroup};
 
 impl super::DaemonConfigStore {
+    pub(crate) async fn agent_profiles(&self) -> Vec<Value> {
+        self.state.lock().await.view["agentProfiles"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// Use the same resolved settings (including legacy aliases) as config.get.
-    pub(crate) async fn claude_browser_tools(&self) -> Vec<BrowserToolDefinition> {
+    pub(crate) async fn claude_paseo_tools(&self) -> Vec<ToolDefinition> {
         let state = self.state.lock().await;
         let tools = &state.view["tools"];
-        if tools["enabled"] != true || tools["groups"]["browser"] != true {
+        if tools["enabled"] != true {
             return Vec::new();
         }
+        let groups = tools["groups"].clone();
         let policy = state.view["providers"]["claude"]["paseoTools"].clone();
         drop(state);
         let Ok(policy) = serde_json::from_value::<Option<ProviderPaseoToolsPolicy>>(policy) else {
@@ -24,8 +32,17 @@ impl super::DaemonConfigStore {
             return Vec::new();
         }
         let disabled = policy.disabled_tools.unwrap_or_default();
-        browser_tools::definitions()
+        paseo_tools::definitions()
             .into_iter()
+            .filter(|tool| {
+                let group = match tool.group {
+                    ToolGroup::Orchestration => "orchestration",
+                    ToolGroup::Schedules => "schedules",
+                    ToolGroup::ChangeRequests => "changeRequests",
+                    ToolGroup::Browser => "browser",
+                };
+                groups[group] == true
+            })
             .filter(|tool| !disabled.iter().any(|name| name == tool.name))
             .collect()
     }

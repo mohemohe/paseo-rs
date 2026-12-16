@@ -395,9 +395,9 @@ fn timeline_entry(
 }
 
 /// What a wait settled as, before its response is built.
-struct SettledWait {
-    status: WaitForFinishStatus,
-    snapshot: AgentSnapshot,
+pub(super) struct SettledWait {
+    pub(super) status: WaitForFinishStatus,
+    pub(super) snapshot: AgentSnapshot,
 }
 
 pub(super) async fn wait_for_finish(
@@ -451,7 +451,7 @@ pub(super) async fn wait_for_finish(
         }
         match settled {
             Ok(Some(settled)) => {
-                let last_message = last_assistant_message(inner.clone(), &agent_id).await;
+                let last_message = last_assistant_message(inner.clone(), &agent_id, None).await;
                 let error = (settled.status == WaitForFinishStatus::Error).then(|| {
                     settled
                         .snapshot
@@ -512,7 +512,7 @@ pub(super) async fn wait_for_finish(
 /// permission or a held queue stops it first (upstream `waitForDispatch` checkpoints). It is
 /// emptied once that settles, and the agent's state is read only after it, as upstream reads
 /// it after `waitForDispatch`: a dispatch records the agent running before its row leaves.
-async fn settled_wait(
+pub(super) async fn settled_wait(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
     undispatched: &mut HashSet<String>,
@@ -618,7 +618,11 @@ async fn current_snapshot(inner: Arc<AgentServiceInner>, agent_id: &str) -> Opti
 }
 
 /// Upstream `getLastAssistantMessage`: the latest assistant message text in the timeline.
-async fn last_assistant_message(inner: Arc<AgentServiceInner>, agent_id: &str) -> Option<String> {
+pub(super) async fn last_assistant_message(
+    inner: Arc<AgentServiceInner>,
+    agent_id: &str,
+    turn_id: Option<String>,
+) -> Option<String> {
     let scope = TimelineScope::root(agent_id.to_owned());
     with_agent_database(inner.paseo_home.clone(), move |database| {
         let backend = create_sqlite_timeline_backend(database);
@@ -630,7 +634,7 @@ async fn last_assistant_message(inner: Arc<AgentServiceInner>, agent_id: &str) -
             return Ok(None);
         }
         backend
-            .last_assistant_message(&scope, None)
+            .last_assistant_message(&scope, turn_id.as_deref())
             .map_err(|error| error.to_string())
     })
     .await

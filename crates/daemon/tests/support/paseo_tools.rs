@@ -1,0 +1,172 @@
+//! Fixture::new(Some(config)) accepts config.json contents (None for defaults)
+//! and starts a temp daemon with a fake Claude agent. The primary agent's id,
+//! client, server info, home and cwd are public. initialize(), tools_list()
+//! and tools_list_names() read its launch discovery. create_agent() returns
+//! another id in the same cwd with its own recording. call_tool(&id, name,
+//! args) returns the inner MCP result or JSON-RPC error. set_config(patch)
+//! takes the wire config patch. Finish each test with shutdown().await.
+
+use crate::{
+    fake_claude,
+    workspace_rpc::{Client, start},
+};
+use paseo_daemon::DaemonHandle;
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+};
+use tempfile::TempDir;
+
+pub struct Fixture {
+    pub id: String,
+    pub client: Client,
+    pub info: Value,
+    pub home: TempDir,
+    pub cwd: TempDir,
+    daemon: DaemonHandle,
+    records: HashMap<String, PathBuf>,
+}
+
+pub fn recorded_tools(record: &Path) -> Option<Vec<Value>> {
+    fs::read_to_string(record.join("stdin.jsonl"))
+        .unwrap()
+        .lines()
+        .find_map(|line| {
+            let frame: Value = serde_json::from_str(line).unwrap();
+            frame
+                .pointer("/response/response/mcp_response/result/tools")?
+                .as_array()
+                .cloned()
+        })
+}
+
+impl Fixture {
+    pub async fn new(config: Option<Value>) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let mut config = config.unwrap_or_else(|| json!({}));
+        config["agents"]["providers"]["claude"]["command"] = json!([fake_claude::find().unwrap()]);
+        fs::write(home.path().join("config.json"), config.to_string()).unwrap();
+        let daemon = start(home.path()).await;
+        let (client, info) = Client::connect_with_options(&daemon, None, false).await;
+        let mut fixture = Self {
+            id: String::new(),
+            client,
+            info,
+            home,
+            cwd: tempfile::tempdir().unwrap(),
+            daemon,
+            records: HashMap::new(),
+        };
+        fixture.id = fixture.create_agent().await;
+        fixture
+    }
+
+    pub async fn create_agent(&mut self) -> String {
+        let record = self
+            .home
+            .path()
+            .join(format!("record-{}", self.records.len()));
+        let created = self.client.request(json!({
+            "type":"agent.create.request","config":{"provider":"claude","cwd":self.cwd.path()},
+            "env":{"PASEO_FAKE_CLAUDE_SCRIPT":"mcp","PASEO_FAKE_CLAUDE_RECORD_DIR":record}
+        }), "agent.create.response").await;
+        assert!(created["error"].is_null(), "{created}");
+        let id = created["agent"]["id"].as_str().unwrap().to_owned();
+        self.records.insert(id.clone(), record);
+        // The fake holds prompts until MCP discovery has completed.
+        self.prompt(&id, "ready").await;
+        id
+    }
+
+    pub fn initialize(&self) -> Value {
+        let input = fs::read_to_string(self.records[&self.id].join("stdin.jsonl")).unwrap();
+        let init: Value = serde_json::from_str(input.lines().next().unwrap()).unwrap();
+        assert_eq!(init["request"]["subtype"], "initialize");
+        init["request"].clone()
+    }
+
+    pub fn tools_list(&self) -> Vec<Value> {
+        recorded_tools(&self.records[&self.id]).expect("tools/list response")
+    }
+
+    pub fn tools_list_names(&self) -> Vec<String> {
+        self.tools_list()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    pub async fn relist_tools(&mut self, agent_id: &str) -> Vec<String> {
+        let input = self.records[agent_id].join("stdin.jsonl");
+        let before = fs::read_to_string(&input).unwrap().len();
+        self.prompt(agent_id, "mcp-list:paseo").await;
+        let frames = fs::read_to_string(input).unwrap();
+        frames[before..]
+            .lines()
+            .find_map(|line| {
+                let frame: Value = serde_json::from_str(line).unwrap();
+                let tools = frame
+                    .pointer("/response/response/mcp_response/result/tools")?
+                    .as_array()?;
+                Some(
+                    tools
+                        .iter()
+                        .map(|t| t["name"].as_str().unwrap().to_owned())
+                        .collect(),
+                )
+            })
+            .expect("fresh tools/list response")
+    }
+
+    async fn prompt(&mut self, agent_id: &str, text: &str) {
+        let sent = self
+            .client
+            .request(
+                json!({
+                    "type":"send_agent_message_request","agentId":agent_id,"text":text
+                }),
+                "send_agent_message_response",
+            )
+            .await;
+        assert_eq!(sent["accepted"], true, "{sent}");
+        loop {
+            let stream = self.client.event("agent_stream").await;
+            if stream["agentId"] == agent_id && stream["event"]["type"] == "turn_completed" {
+                break;
+            }
+        }
+    }
+
+    pub async fn call_tool(&mut self, agent_id: &str, name: &str, args: Value) -> Value {
+        let input = self.records[agent_id].join("stdin.jsonl");
+        let before = fs::read_to_string(&input).unwrap().len();
+        self.prompt(agent_id, &format!("mcp:paseo:{name} {args}"))
+            .await;
+        let frames = fs::read_to_string(input).unwrap();
+        frames[before..]
+            .lines()
+            .find_map(|line| {
+                let frame: Value = serde_json::from_str(line).unwrap();
+                let rpc = frame.pointer("/response/response/mcp_response")?;
+                rpc.get("error").or_else(|| rpc.get("result")).cloned()
+            })
+            .unwrap_or_else(|| panic!("missing MCP response for {name}"))
+    }
+
+    pub async fn set_config(&mut self, patch: Value) {
+        let updated = self
+            .client
+            .request(
+                json!({"type":"set_daemon_config_request","config":patch}),
+                "set_daemon_config_response",
+            )
+            .await;
+        assert!(updated["config"].is_object(), "{updated}");
+    }
+
+    pub async fn shutdown(self) {
+        self.daemon.shutdown().await.unwrap();
+    }
+}

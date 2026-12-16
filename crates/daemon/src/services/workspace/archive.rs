@@ -1075,3 +1075,57 @@ fn teardown_at(
     }
     Ok(Teardown::Completed)
 }
+
+impl WorkspaceService {
+    pub(in crate::services) async fn tool_archive_workspace(
+        &self,
+        agents: AgentService,
+        id: &str,
+        force: bool,
+    ) -> Result<
+        (
+            Vec<String>,
+            bool,
+            Option<ArchiveWorkspaceDirectoryLeftBehind>,
+        ),
+        String,
+    > {
+        let record = self.record(id, false).await?;
+        let storage = self.inner.agents.clone();
+        let active = tokio::task::spawn_blocking(move || storage.list_active())
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        let ids = active
+            .into_iter()
+            .filter(|a| a.workspace_id.as_deref() == Some(id))
+            .map(|a| a.id)
+            .collect();
+        // As in archive_paseo, defer the cleanliness check until removal so a
+        // dirty checkout stays on disk while the workspace itself is archived.
+        let options = ArchiveOptions {
+            teardown_cwds: vec![normalize_path_for_identity(&record.cwd)],
+            ..Default::default()
+        };
+        let service = WorkspaceService {
+            inner: self.inner.clone(),
+            agents: None,
+        };
+        match self
+            .inner
+            .archives
+            .enqueue(
+                service,
+                agents,
+                0,
+                id.to_owned(),
+                ArchiveAction::Archive { force },
+                options,
+            )
+            .await?
+        {
+            Outcome::Archived { removed, left, .. } => Ok((ids, removed, left)),
+            _ => Err("Workspace archive was undone".into()),
+        }
+    }
+}
