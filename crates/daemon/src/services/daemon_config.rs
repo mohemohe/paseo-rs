@@ -154,6 +154,12 @@ impl DaemonConfigStore {
         }
     }
 
+    pub(super) async fn append_system_prompt(&self) -> Option<String> {
+        self.state.lock().await.last["daemon"]["appendSystemPrompt"]
+            .as_str()
+            .map(str::to_owned)
+    }
+
     pub(super) async fn update_listen(
         &self,
         update: impl FnOnce(Option<&str>) -> Result<String, String> + Send + 'static,
@@ -540,7 +546,8 @@ impl Snapshots {
 
 fn live_owner(path: &str) -> Option<&str> {
     match path {
-        "daemon.hostnames"
+        "daemon.appendSystemPrompt"
+        | "daemon.hostnames"
         | "daemon.cors.allowedOrigins"
         | "daemon.usage.enabled"
         | "worktrees.root" => Some(path),

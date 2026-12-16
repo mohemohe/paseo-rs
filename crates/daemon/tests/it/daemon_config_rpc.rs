@@ -108,6 +108,24 @@ async fn empty_home_returns_upstream_defaults_without_writing() {
 }
 
 #[tokio::test]
+async fn terminal_agent_hooks_persist_explicit_values_across_reload() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    for enabled in [true, false] {
+        let config = set(&mut client, json!({"enableTerminalAgentHooks":enabled})).await;
+        assert_eq!(config["enableTerminalAgentHooks"], enabled);
+        let saved: Value =
+            serde_json::from_slice(&fs::read(home.path().join("config.json")).unwrap()).unwrap();
+        assert_eq!(saved["daemon"]["enableTerminalAgentHooks"], enabled);
+        // Both explicit values differ from the absent startup key.
+        reload(&mut client, &[], &["daemon.enableTerminalAgentHooks"], &[]).await;
+        assert_eq!(get(&mut client).await["enableTerminalAgentHooks"], enabled);
+    }
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn first_save_only_applies_the_edited_path() {
     let home = tempfile::tempdir().unwrap();
     let daemon = start(home.path()).await;
@@ -300,7 +318,6 @@ async fn unrelated_set_preserves_pending_reload_and_compacts_changed_paths() {
     set(&mut client, json!({"appendSystemPrompt":"new"})).await;
     let pending = &[
         "agents.metadataGeneration",
-        "daemon.appendSystemPrompt",
         "daemon.enableTerminalAgentHooks",
     ];
     reload(
@@ -316,6 +333,7 @@ async fn unrelated_set_preserves_pending_reload_and_compacts_changed_paths() {
         &mut client,
         &[
             "agents.skills.selection",
+            "daemon.appendSystemPrompt",
             "pluginsEnabled",
             "worktrees.root",
         ],

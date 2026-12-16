@@ -222,6 +222,7 @@ impl From<String> for AgentLaunchError {
 }
 
 struct AgentServiceInner {
+    daemon_config: Option<super::daemon_config::DaemonConfigStore>,
     usage: Option<super::usage::UsageService>,
     attention: std::sync::OnceLock<attention::Delivery>,
     paseo_home: PathBuf,
@@ -296,6 +297,15 @@ impl SubscriptionTestHooks {
         let hook = slot.lock().expect("test hook mutex poisoned").clone();
         if let Some(hook) = hook {
             hook().await;
+        }
+    }
+}
+
+impl AgentServiceInner {
+    async fn append_system_prompt(&self) -> Option<String> {
+        match &self.daemon_config {
+            Some(store) => store.append_system_prompt().await,
+            None => None,
         }
     }
 }
@@ -586,8 +596,16 @@ impl AgentService {
         registries: &SharedRegistries,
         workspace_updates: WorkspaceUpdatePublisher,
         usage: super::usage::UsageService,
+        daemon_config: super::daemon_config::DaemonConfigStore,
     ) -> Self {
-        Self::with_claude_executable(paseo_home, registries, workspace_updates, None, usage)
+        Self::with_claude_executable(
+            paseo_home,
+            registries,
+            workspace_updates,
+            None,
+            usage,
+            daemon_config,
+        )
     }
 
     /// Test/daemon-internal override used when a caller must select a deterministic
@@ -599,11 +617,13 @@ impl AgentService {
         workspace_updates: WorkspaceUpdatePublisher,
         claude_executable: Option<PathBuf>,
         usage: super::usage::UsageService,
+        daemon_config: super::daemon_config::DaemonConfigStore,
     ) -> Self {
         let storage = workspace_updates.agent_storage();
         workspace_actions::reconcile_startup_status(&storage);
         let service = Self {
             inner: Arc::new(AgentServiceInner {
+                daemon_config: Some(daemon_config),
                 usage: Some(usage),
                 attention: Default::default(),
                 storage,
@@ -1514,7 +1534,13 @@ impl AgentService {
             include_partial_messages: CLAUDE_INCLUDE_PARTIAL_MESSAGES,
             session: ClaudeSessionSelection::New,
             env: launch.env,
-            ..config::launch_defaults(&provider, effective, Some(&stored_config), false)?
+            ..config::launch_defaults(
+                &provider,
+                effective,
+                Some(&stored_config),
+                inner.append_system_prompt().await,
+                false,
+            )?
         };
         settings
             .apply_to_launch(&mut launch_options)
@@ -7949,6 +7975,7 @@ mod tests {
             crate::services::workspace::WorkspaceService::new(home.to_path_buf(), &registries, git)
                 .update_publisher();
         Arc::new(AgentServiceInner {
+            daemon_config: None,
             usage: None,
             attention: Default::default(),
             storage: workspace_updates.agent_storage(),
