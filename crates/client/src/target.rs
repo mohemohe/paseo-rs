@@ -254,3 +254,575 @@ pub fn resolve_connection_target_with_env(
         }
     }
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DaemonTransport {
+    /// Plain WebSocket authority and request path (including any remaining query).
+    Tcp { authority: String, path: String },
+    /// WebSocket over a Unix socket at request path /ws.
+    Unix { socket_path: PathBuf },
+    /// WebSocket over an SSH stdio tunnel.
+    Ssh {
+        user: Option<String>,
+        host: String,
+        ssh_port: Option<u16>,
+        daemon_port: u16,
+    },
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct DaemonEndpoint {
+    pub transport: DaemonTransport,
+    pub password: Option<String>,
+    pub local: bool,
+}
+
+impl fmt::Debug for DaemonEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Other query parameters and SSH usernames may also contain secrets.
+        let kind = match self.transport {
+            DaemonTransport::Tcp { .. } => "Tcp",
+            DaemonTransport::Unix { .. } => "Unix",
+            DaemonTransport::Ssh { .. } => "Ssh",
+        };
+        f.debug_struct("DaemonEndpoint")
+            .field("transport", &kind)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("local", &self.local)
+            .finish()
+    }
+}
+
+fn invalid_endpoint() -> TargetError {
+    TargetError::new("TARGET_INVALID", "Invalid daemon endpoint")
+}
+
+fn unsupported_tls() -> TargetError {
+    TargetError::new(
+        "TARGET_INVALID",
+        "TLS (wss) endpoints are not supported by paseo-rs",
+    )
+}
+
+fn port_number(raw: &str) -> Result<u16, TargetError> {
+    if raw.len() > 5 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid_endpoint());
+    }
+    raw.parse()
+        .ok()
+        .filter(|p| *p != 0)
+        .ok_or_else(invalid_endpoint)
+}
+
+fn decode_component(raw: &str, query: bool) -> Result<String, TargetError> {
+    let mut bytes = raw.bytes();
+    let mut result = Vec::with_capacity(raw.len());
+    while let Some(b) = bytes.next() {
+        match b {
+            b'+' if query => result.push(b' '),
+            b'%' => {
+                let mut digit = || {
+                    bytes
+                        .next()
+                        .and_then(|c| char::from(c).to_digit(16))
+                        .ok_or_else(invalid_endpoint)
+                };
+                result.push((digit()? * 16 + digit()?) as u8);
+            }
+            _ => result.push(b),
+        }
+    }
+    String::from_utf8(result).map_err(|_| invalid_endpoint())
+}
+
+fn parse_authority(raw: &str) -> Result<(String, Option<u16>), TargetError> {
+    if let Some(rest) = raw.strip_prefix('[') {
+        let (ip, suffix) = rest.split_once(']').ok_or_else(invalid_endpoint)?;
+        let ip = ip
+            .parse::<std::net::Ipv6Addr>()
+            .map_err(|_| invalid_endpoint())?;
+        let port = if suffix.is_empty() {
+            None
+        } else {
+            Some(port_number(
+                suffix.strip_prefix(':').ok_or_else(invalid_endpoint)?,
+            )?)
+        };
+        return Ok((format!("[{ip}]"), port));
+    }
+    let (host, port) = match raw.split_once(':') {
+        Some((host, port)) => (host, Some(port_number(port)?)),
+        None => (raw, None),
+    };
+    if host.is_empty()
+        || host.starts_with(['-', '.'])
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    {
+        return Err(invalid_endpoint());
+    }
+    if host.contains('.')
+        && host.bytes().all(|b| b == b'.' || b.is_ascii_digit())
+        && host.parse::<std::net::Ipv4Addr>().is_err()
+    {
+        return Err(invalid_endpoint());
+    }
+    Ok((host.to_owned(), port))
+}
+
+/// Parse a direct daemon target without resolving DNS or opening a connection.
+#[allow(
+    dead_code,
+    reason = "Awaiting client transport wiring and crate re-export"
+)]
+pub fn parse_daemon_endpoint(input: &str) -> Result<DaemonEndpoint, TargetError> {
+    parse_endpoint_with_home(input, user_home)
+}
+
+fn parse_endpoint_with_home(
+    input: &str,
+    home: impl FnOnce() -> PathBuf,
+) -> Result<DaemonEndpoint, TargetError> {
+    let input = input.trim();
+    if input.starts_with("wss://") {
+        return Err(unsupported_tls());
+    }
+    if input.contains(['#', '\0', '\r', '\n']) {
+        return Err(invalid_endpoint());
+    }
+    if input.starts_with('/') || input.starts_with("~/") || input.starts_with("unix://") {
+        let path = input.strip_prefix("unix://").unwrap_or(input);
+        if path.is_empty() || path == "~" {
+            return Err(invalid_endpoint());
+        }
+        return Ok(DaemonEndpoint {
+            transport: DaemonTransport::Unix {
+                socket_path: match path.strip_prefix("~/") {
+                    Some(rest) => home().join(rest.trim_start_matches('/')),
+                    None => PathBuf::from(path),
+                },
+            },
+            password: None,
+            local: true,
+        });
+    }
+    let (scheme, rest) = input.split_once("://").unwrap_or(("", input));
+    if !matches!(scheme, "" | "tcp" | "ws" | "ssh") || input.starts_with("://") {
+        return Err(invalid_endpoint());
+    }
+    let (address, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let (authority, path) = address.split_at(address.find('/').unwrap_or(address.len()));
+    if (scheme.is_empty() && (rest.contains('?') || !path.is_empty()))
+        || (scheme != "ws" && !matches!(path, "" | "/"))
+    {
+        return Err(invalid_endpoint());
+    }
+
+    let mut password = None;
+    let mut daemon_port = None;
+    let mut retained = Vec::new();
+    for pair in query.split('&').filter(|s| !s.is_empty()) {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        match decode_component(key, true)?.as_str() {
+            "password" if password.is_none() => password = Some(decode_component(value, true)?),
+            "daemonPort" if scheme == "ssh" && daemon_port.is_none() => {
+                daemon_port = Some(port_number(&decode_component(value, true)?)?)
+            }
+            _ if scheme == "ssh" => return Err(invalid_endpoint()),
+            "password" => {}
+            "ssl" if scheme == "tcp" && decode_component(value, true)? == "true" => {
+                return Err(unsupported_tls());
+            }
+            _ if scheme == "ws" => retained.push(pair),
+            _ => {}
+        }
+    }
+    if scheme != "ws" {
+        password = password.filter(|s| !s.is_empty())
+    }
+    if scheme == "ssh" {
+        let (user, server) = if let Some((name, server)) = authority.split_once('@') {
+            if name.contains(':') {
+                return Err(invalid_endpoint());
+            }
+            let user = decode_component(name, false)?;
+            if user.is_empty()
+                || user.starts_with('-')
+                || user.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
+                return Err(invalid_endpoint());
+            }
+            (Some(user), server)
+        } else {
+            (None, authority)
+        };
+        let (host, ssh_port) = parse_authority(server)?;
+        return Ok(DaemonEndpoint {
+            transport: DaemonTransport::Ssh {
+                user,
+                host: host.trim_matches(['[', ']']).to_owned(),
+                ssh_port,
+                daemon_port: daemon_port.unwrap_or(6767),
+            },
+            password,
+            local: false,
+        });
+    }
+
+    let (host, port) = if authority.bytes().all(|b| b.is_ascii_digit()) {
+        ("127.0.0.1".to_owned(), Some(port_number(authority)?))
+    } else {
+        parse_authority(authority)?
+    };
+    let host = host.to_ascii_lowercase();
+    let local = host == "localhost"
+        || host.ends_with(".localhost")
+        || host == "[::1]"
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    let authority = match port {
+        Some(port) => format!("{host}:{port}"),
+        None if scheme == "ws" => host,
+        None => return Err(invalid_endpoint()),
+    };
+    let mut path = if matches!(path, "" | "/") {
+        "/ws".to_owned()
+    } else {
+        path.to_owned()
+    };
+    if !retained.is_empty() {
+        path.push('?');
+        path.push_str(&retained.join("&"))
+    }
+    Ok(DaemonEndpoint {
+        transport: DaemonTransport::Tcp { authority, path },
+        password,
+        local,
+    })
+}
+
+/// Arguments following the ssh executable for a parsed SSH target.
+#[allow(
+    dead_code,
+    reason = "Awaiting client transport wiring and crate re-export"
+)]
+pub fn ssh_tunnel_args(
+    user: Option<&str>,
+    host: &str,
+    ssh_port: Option<u16>,
+    daemon_port: u16,
+) -> Vec<String> {
+    let mut args = [
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=10",
+        "-o",
+        "ClearAllForwardings=yes",
+        "-o",
+        "ExitOnForwardFailure=yes",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect::<Vec<_>>();
+    if let Some(port) = ssh_port {
+        args.extend(["-p".into(), port.to_string()])
+    }
+    args.extend([
+        "-W".into(),
+        format!("127.0.0.1:{daemon_port}"),
+        match user {
+            Some(user) => format!("{user}@{host}"),
+            None => host.to_owned(),
+        },
+    ]);
+    args
+}
+
+// Listener equivalence is narrower than locality, but includes wildcard binds.
+fn listener_key(authority: &str) -> Option<(String, u16)> {
+    let (host, port) = parse_authority(authority).ok()?;
+    let host = match host.as_str() {
+        "127.0.0.1" | "0.0.0.0" | "[::1]" | "[::]" => "localhost".to_owned(),
+        _ => host,
+    };
+    Some((host, port.unwrap_or(80)))
+}
+
+/// Compare with the daemon's published paseo.pid listen value.
+#[allow(
+    dead_code,
+    reason = "Awaiting client transport wiring and crate re-export"
+)]
+pub fn endpoint_matches_published_listen(
+    endpoint: &DaemonEndpoint,
+    published_listen: &str,
+) -> bool {
+    let listen = published_listen.trim();
+    if listen.starts_with("ws://") {
+        return false;
+    }
+    let Ok(published) = parse_daemon_endpoint(listen) else {
+        return false;
+    };
+    match (&endpoint.transport, &published.transport) {
+        (DaemonTransport::Unix { socket_path: a }, DaemonTransport::Unix { socket_path: b }) => {
+            a == b
+        }
+        (DaemonTransport::Tcp { authority: a, .. }, DaemonTransport::Tcp { authority: b, .. }) => {
+            listener_key(a) == listener_key(b)
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tcp_and_ws_forms() {
+        for (raw, authority, path, local) in [
+            (" 4321 ", "127.0.0.1:4321", "/ws", true),
+            (
+                "build-box.example.:6767",
+                "build-box.example.:6767",
+                "/ws",
+                false,
+            ),
+            ("[::1]:4321", "[::1]:4321", "/ws", true),
+            (
+                "tcp://[2001:db8::1]:443/?ssl=false",
+                "[2001:db8::1]:443",
+                "/ws",
+                false,
+            ),
+            ("tcp://localhost:6767", "localhost:6767", "/ws", true),
+            ("ws://Host", "host", "/ws", false),
+            ("ws://[::1]/", "[::1]", "/ws", true),
+            (
+                "ws://x.LOCALHOST:22/custom?a=1&password=test&b=2",
+                "x.localhost:22",
+                "/custom?a=1&b=2",
+                true,
+            ),
+            ("127.0.1.2:42", "127.0.1.2:42", "/ws", true),
+            ("192.168.1.12:6767", "192.168.1.12:6767", "/ws", false),
+            ("notlocalhost:22", "notlocalhost:22", "/ws", false),
+        ] {
+            let endpoint = parse_daemon_endpoint(raw).unwrap();
+            assert_eq!(endpoint.local, local, "{raw}");
+            assert_eq!(
+                endpoint.transport,
+                DaemonTransport::Tcp {
+                    authority: authority.into(),
+                    path: path.into()
+                },
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn credentials_are_decoded_and_redacted() {
+        for base in ["tcp://host:42", "ws://host/custom", "ssh://deploy@host"] {
+            let endpoint =
+                parse_daemon_endpoint(&format!("{base}?pass%77ord=secret+%2B%26%3D%C3%A9"))
+                    .unwrap();
+            assert_eq!(endpoint.password.as_deref(), Some("secret +&=é"));
+            assert!(!format!("{endpoint:?}").contains("secret"));
+            assert!(!format!("{:?}", endpoint.transport).contains("secret"));
+        }
+    }
+
+    #[test]
+    fn ssh_target_and_argv() {
+        let endpoint = parse_daemon_endpoint(
+            "ssh://first.last%2Bci@[2001:db8::1]:2222/?daemonPort=7777&password=test",
+        )
+        .unwrap();
+        assert!(!endpoint.local);
+        assert_eq!(
+            endpoint.transport,
+            DaemonTransport::Ssh {
+                user: Some("first.last+ci".into()),
+                host: "2001:db8::1".into(),
+                ssh_port: Some(2222),
+                daemon_port: 7777
+            }
+        );
+        let endpoint = parse_daemon_endpoint("ssh://localhost").unwrap();
+        assert!(!endpoint.local);
+        assert_eq!(
+            endpoint.transport,
+            DaemonTransport::Ssh {
+                user: None,
+                host: "localhost".into(),
+                ssh_port: None,
+                daemon_port: 6767
+            }
+        );
+        let prefix = "-T -o BatchMode=yes -o ConnectTimeout=10 -o ClearAllForwardings=yes -o ExitOnForwardFailure=yes";
+        assert_eq!(
+            ssh_tunnel_args(Some("deploy"), "build-box", Some(2222), 7777),
+            format!("{prefix} -p 2222 -W 127.0.0.1:7777 deploy@build-box")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            ssh_tunnel_args(None, "my_ssh-alias", None, 6767),
+            format!("{prefix} -W 127.0.0.1:6767 my_ssh-alias")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_targets_without_echoing_input() {
+        for raw in [
+            "",
+            "host",
+            "0",
+            "host:65536",
+            "host:+1",
+            "-host:1",
+            "host:000001",
+            "[xyz]:1",
+            "::1:42",
+            "999.0.0.1:1",
+            "host/path:42",
+            "host?password=secret:42",
+            "host#secret:42",
+            "alice:secret@localhost:6767",
+            "unix://",
+            "~",
+            "pipe://test",
+            r"\\.\pipe\paseo",
+            r"C:\Users\socket",
+            "relay://host:42/server?key=secret",
+            "https://app.paseo.sh/#offer=secret",
+            "ws://host#connect=secret",
+            "http://host:42",
+            "tcp://host",
+            "tcp://host:0",
+            "tcp://host:1/path",
+            "tcp://host:1#secret",
+            "tcp://user@host:1",
+            "ws://user:secret@host",
+            "ws:///ws",
+            "ws://host:65536",
+            "ws://host#secret",
+            "ssh://",
+            "ssh://-bad",
+            "ssh://user:secret@host",
+            "ssh://user@-bad",
+            "ssh://%2Dbad@host",
+            "ssh://bad%20user@host",
+            "ssh://bad host",
+            "ssh://host/path",
+            "ssh://host#secret",
+            "ssh://host?unknown=secret",
+            "ssh://host:0",
+            "ssh://host:65536",
+            "ssh://host?daemonPort=0",
+            "ssh://host?daemonPort=65536",
+            "ssh://host?daemonPort=1&daemonPort=2",
+            "ssh://host?password=&password=secret",
+        ] {
+            let err = parse_daemon_endpoint(raw).expect_err(raw);
+            assert!(!format!("{err:?}").contains("secret"));
+        }
+        for raw in ["wss://host", "tcp://host:443?password=secret&ssl=true"] {
+            assert!(
+                parse_daemon_endpoint(raw)
+                    .unwrap_err()
+                    .message
+                    .contains("TLS (wss) endpoints are not supported by paseo-rs")
+            );
+        }
+    }
+
+    #[test]
+    fn published_tcp_listener() {
+        for raw in [
+            "127.0.0.1:6767",
+            "localhost:6767",
+            "tcp://127.0.0.1:6767",
+            "ws://[::1]:6767/custom?password=secret",
+        ] {
+            let endpoint = parse_daemon_endpoint(raw).unwrap();
+            for listen in [
+                "6767",
+                "127.0.0.1:6767",
+                "localhost:6767",
+                "tcp://127.0.0.1:6767",
+                "[::1]:6767",
+                "0.0.0.0:6767",
+                "[::]:6767",
+            ] {
+                assert!(endpoint_matches_published_listen(&endpoint, listen));
+            }
+            for listen in [
+                "6768",
+                "example.com:6767",
+                "127.0.0.2:6767",
+                "a.localhost:6767",
+                "unix://foo",
+                "invalid",
+            ] {
+                assert!(!endpoint_matches_published_listen(&endpoint, listen));
+            }
+        }
+        assert!(endpoint_matches_published_listen(
+            &parse_daemon_endpoint("ws://localhost").unwrap(),
+            "80"
+        ));
+        assert!(!endpoint_matches_published_listen(
+            &parse_daemon_endpoint("ssh://localhost").unwrap(),
+            "6767"
+        ));
+    }
+
+    #[test]
+    fn unix_spellings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.sock");
+        let raw = path.to_str().unwrap();
+        let uri = format!("unix://{raw}");
+        for input in [raw, &uri] {
+            let endpoint = parse_daemon_endpoint(input).unwrap();
+            assert!(endpoint.local);
+            assert_eq!(
+                endpoint.transport,
+                DaemonTransport::Unix {
+                    socket_path: path.clone()
+                }
+            );
+            assert!(endpoint_matches_published_listen(&endpoint, raw));
+            assert!(endpoint_matches_published_listen(&endpoint, &uri));
+            assert!(!endpoint_matches_published_listen(
+                &endpoint,
+                "unix://other"
+            ));
+        }
+        for input in ["~/p.sock", "unix://~/p.sock"] {
+            assert_eq!(
+                parse_endpoint_with_home(input, || dir.path().to_owned())
+                    .unwrap()
+                    .transport,
+                DaemonTransport::Unix {
+                    socket_path: path.clone()
+                }
+            );
+        }
+        assert_eq!(
+            parse_daemon_endpoint("unix://relative").unwrap().transport,
+            DaemonTransport::Unix {
+                socket_path: "relative".into()
+            }
+        );
+    }
+}
