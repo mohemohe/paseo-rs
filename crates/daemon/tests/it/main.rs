@@ -31,6 +31,7 @@ mod agent_turns;
 mod branch_queries;
 mod browser_host;
 mod browser_tools;
+mod browser_tools_agent;
 mod checkout_actions;
 mod checkout_diff_subscription;
 mod checkout_watch;

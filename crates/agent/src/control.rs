@@ -869,15 +869,24 @@ impl ClaudeControlClient {
     }
 
     pub async fn initialize(&self) -> Result<ClaudeInitializeResponse, ClaudeError> {
+        self.initialize_with_sdk(None).await
+    }
+
+    pub(crate) async fn initialize_with_sdk(
+        &self,
+        server: Option<&str>,
+    ) -> Result<ClaudeInitializeResponse, ClaudeError> {
+        let mut extra = Map::from_iter([
+            ("forwardSubagentText".into(), Value::Bool(true)),
+            ("perTaskStopAffordance".into(), Value::Bool(true)),
+        ]);
+        if let Some(name) = server {
+            extra.insert("sdkMcpServers".into(), serde_json::json!([name]));
+        }
         let success = self
             .send_request(
                 PendingControlKind::Initialize,
-                ClaudeControlRequestInner::Initialize(ClaudeInitializeRequest {
-                    extra: Map::from_iter([
-                        ("forwardSubagentText".into(), Value::Bool(true)),
-                        ("perTaskStopAffordance".into(), Value::Bool(true)),
-                    ]),
-                }),
+                ClaudeControlRequestInner::Initialize(ClaudeInitializeRequest { extra }),
             )
             .await?;
         let response = success.response.unwrap_or_default();

@@ -75,7 +75,17 @@ impl std::fmt::Display for ClaudeProcessState {
     }
 }
 
+/// Session-local JSON-RPC endpoint. Notifications return None.
+pub trait SdkMcpHandler: Send + Sync {
+    fn server_name(&self) -> &str;
+    fn handle(
+        &self,
+        message: Value,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Option<Value>> + Send + '_>>;
+}
+
 struct SharedSession {
+    sdk_mcp: Option<Arc<dyn SdkMcpHandler>>,
     control: Arc<Mutex<ControlState>>,
     process_state: Mutex<ClaudeProcessState>,
     stdin: SharedStdin,
@@ -419,9 +429,30 @@ impl ClaudeAgentSession {
         spec: ClaudeCommandSpec,
         initialize_timeout: Duration,
     ) -> Result<Self, ClaudeError> {
+        Self::start_inner(spec, initialize_timeout, None).await
+    }
+
+    pub async fn start_with_sdk_mcp(
+        spec: ClaudeCommandSpec,
+        handler: Option<Arc<dyn SdkMcpHandler>>,
+    ) -> Result<Self, ClaudeError> {
+        Self::start_inner(spec, DEFAULT_INITIALIZE_HANDSHAKE_TIMEOUT, handler).await
+    }
+
+    async fn start_inner(
+        spec: ClaudeCommandSpec,
+        initialize_timeout: Duration,
+        handler: Option<Arc<dyn SdkMcpHandler>>,
+    ) -> Result<Self, ClaudeError> {
         let program = spec.program.display().to_string();
-        let mut session = Self::spawn_uninitialized(spec, initialize_timeout).await?;
-        match timeout(initialize_timeout, session.control.initialize()).await {
+        let mut session = Self::spawn_uninitialized(handler, spec, initialize_timeout).await?;
+        let server = session.shared.sdk_mcp.as_ref().map(|h| h.server_name());
+        match timeout(
+            initialize_timeout,
+            session.control.initialize_with_sdk(server),
+        )
+        .await
+        {
             Ok(Ok(response)) => {
                 *session
                     .shared
@@ -446,6 +477,7 @@ impl ClaudeAgentSession {
     }
 
     async fn spawn_uninitialized(
+        sdk_mcp: Option<Arc<dyn SdkMcpHandler>>,
         spec: ClaudeCommandSpec,
         initialize_timeout: Duration,
     ) -> Result<Self, ClaudeError> {
@@ -494,6 +526,7 @@ impl ClaudeAgentSession {
         let stdin_writer: Box<dyn tokio::io::AsyncWrite + Send + Unpin> = Box::new(stdin);
         let stdin: SharedStdin = Arc::new(StdinState::new(stdin_writer));
         let shared = Arc::new(SharedSession {
+            sdk_mcp,
             control: control_state.clone(),
             process_state: Mutex::new(ClaudeProcessState::Starting),
             stdin: stdin.clone(),
@@ -2026,7 +2059,7 @@ fn handle_frame(
                     }
                 }
             }
-            _ => respond_to_non_tool_request(control, request),
+            _ => respond_to_non_tool_request(shared, control, request),
         },
         ClaudeInboundFrame::ControlCancelRequest { request_id } => {
             let (cancelled_host_kind, permission) = {
@@ -2109,8 +2142,11 @@ fn late_initialize_reason(shared: &Arc<SharedSession>) -> String {
     }
 }
 
-// Match SDK Query with no registered hooks, SDK MCP servers or UI callbacks.
-fn respond_to_non_tool_request(control: &ClaudeControlClient, request: &ClaudeControlRequest) {
+fn respond_to_non_tool_request(
+    shared: &SharedSession,
+    control: &ClaudeControlClient,
+    request: &ClaudeControlRequest,
+) {
     let id = &request.request_id;
     let field = |key: &str| match &request.request {
         ClaudeControlRequestInner::Unknown { raw, .. } => {
@@ -2118,6 +2154,29 @@ fn respond_to_non_tool_request(control: &ClaudeControlClient, request: &ClaudeCo
         }
         _ => "undefined",
     };
+    if let ClaudeControlRequestInner::Unknown { subtype, raw } = &request.request
+        && subtype == "mcp_message"
+        && let Some(handler) = &shared.sdk_mcp
+        && handler.server_name() == field("server_name")
+    {
+        let handler = handler.clone();
+        let control = control.clone();
+        let id = id.clone();
+        let message = raw.get("message").cloned().unwrap_or_default();
+        tokio::spawn(async move {
+            // The SDK acknowledges notifications on the outer control channel.
+            let rpc = handler
+                .handle(message)
+                .await
+                .unwrap_or_else(|| serde_json::json!({"jsonrpc":"2.0","id":0,"result":{}}));
+            let response = ClaudeControlResponse::success(
+                id,
+                [("mcp_response".into(), rpc)].into_iter().collect(),
+            );
+            spawn_control_response_write(&control, ClaudeOutboundFrame::ControlResponse(response));
+        });
+        return;
+    }
     let response = match request.request.subtype() {
         "request_user_dialog" => return,
         "elicitation" => ClaudeControlResponse::success(
@@ -2170,7 +2229,7 @@ fn redeliver_pending_requests(
         .chain(&success.pending_elicitation_requests)
     {
         let ClaudeControlRequestInner::CanUseTool(can_use_tool) = &request.request else {
-            respond_to_non_tool_request(control, request);
+            respond_to_non_tool_request(shared, control, request);
             continue;
         };
         let request_control_id = &request.request_id;
@@ -2371,6 +2430,7 @@ mod tests {
             Box::new(tokio::io::sink());
         let stdin: SharedStdin = Arc::new(StdinState::new(stdin_writer));
         Arc::new(SharedSession {
+            sdk_mcp: None,
             control: Arc::new(Mutex::new(ControlState::default())),
             process_state: Mutex::new(ClaudeProcessState::Starting),
             stdin,

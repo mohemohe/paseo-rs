@@ -197,6 +197,8 @@ impl DaemonServices {
             events.clone(),
             &launch,
         );
+        let browser = browser::BrowserToolsBroker::default();
+        agent.set_browser_mcp(browser.clone(), daemon_config.clone());
         Self {
             connected_hosts: connected_hosts::ConnectedHostsService::new(
                 &paseo_home,
@@ -211,7 +213,7 @@ impl DaemonServices {
             launch,
             started: std::time::Instant::now(),
             listen,
-            browser: Default::default(),
+            browser,
             download_tokens: Default::default(),
             file_observers: Default::default(),
             agent_skills: agent_skills::AgentSkills::new(
