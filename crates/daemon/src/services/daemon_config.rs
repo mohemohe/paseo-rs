@@ -218,7 +218,7 @@ impl DaemonConfigStore {
         let result = tokio::task::spawn_blocking(move || {
             let doc = Document::read(&home)?;
             let mut toggle = false;
-            let mut password_changed = false;
+            let mut password_update = None;
             let (response, changed) = match op {
                 Operation::Get => (
                     Response::GetDaemonConfigResponse {
@@ -266,13 +266,15 @@ impl DaemonConfigStore {
                             .as_ref()
                             .and_then(|daemon| daemon.auth.as_ref())
                             .and_then(|auth| auth.password.clone());
-                        password_changed = config_store.install_password(hash, None).is_some();
+                        if hash != config_store.password.hash() {
+                            password_update = Some(hash);
+                        }
                     }
                     let payload = state.reload(
                         request_id,
                         doc,
                         listen_override,
-                        password_changed,
+                        password_update.is_some(),
                         config_store.password.managed_by_env(),
                     );
                     (
@@ -283,13 +285,13 @@ impl DaemonConfigStore {
                     )
                 }
             };
-            Ok((state, response, changed, toggle, gate))
+            Ok((state, response, changed, toggle, gate, password_update))
         })
         .await
         .map_err(|e| e.to_string())
         .and_then(|result| result);
         match result {
-            Ok((mut state, response, changed, toggle, _gate)) => {
+            Ok((mut state, response, changed, toggle, _gate, password_update)) => {
                 // Retain mutation order through response and notification delivery.
                 if let Some(plugin) = plugin.filter(|_| toggle) {
                     if let Err(error) = plugin.reconcile_plugins(&state.view).await {
@@ -297,6 +299,10 @@ impl DaemonConfigStore {
                         return;
                     }
                     state.plugins_enabled = !state.plugins_enabled;
+                }
+                if let Some(hash) = password_update {
+                    self.password.install(hash, None);
+                    self.broadcast_server_info().await;
                 }
                 ctx.send_session(response).await;
                 if changed || toggle {
@@ -311,8 +317,7 @@ impl DaemonConfigStore {
         }
     }
 
-    // Called on the blocking pool under the config gate. Revocation can cancel
-    // the reload request itself, so finish publication on this worker too.
+    // Password.set runs on the blocking pool under the config gate.
     pub(super) fn install_password(
         &self,
         hash: Option<String>,

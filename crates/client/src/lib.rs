@@ -68,19 +68,19 @@ pub use target::{
 #[path = "../../../tests/support/paths.rs"]
 mod test_paths;
 
-/// Match the daemon's trimming of PASEO_PASSWORD. URI passwords are independent.
+/// Match the upstream CLI, which sends every non-empty PASEO_PASSWORD verbatim.
 pub fn normalize_env_password(value: Option<String>) -> Option<String> {
-    let password = value.as_deref()?.trim();
-    (!password.is_empty()).then(|| password.to_owned())
+    value.filter(|password| !password.is_empty())
 }
 
 #[test]
-fn client_env_password_matches_daemon_trimming() {
-    for value in [None, Some(String::new()), Some(" \t\n".into())] {
-        assert_eq!(normalize_env_password(value), None);
+fn client_env_password_preserves_whitespace() {
+    assert_eq!(normalize_env_password(None), None);
+    assert_eq!(normalize_env_password(Some(String::new())), None);
+    for value in [" \t\n", "  two words\n"] {
+        assert_eq!(
+            normalize_env_password(Some(value.into())).as_deref(),
+            Some(value)
+        );
     }
-    assert_eq!(
-        normalize_env_password(Some("  two words\n".into())).as_deref(),
-        Some("two words")
-    );
 }

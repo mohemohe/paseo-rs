@@ -77,6 +77,23 @@ impl Drop for SocketFile {
     }
 }
 
+#[cfg(unix)]
+fn unix_socket_paths(socket: String) -> io::Result<(std::path::PathBuf, String)> {
+    if let Some(rest) = socket.strip_prefix("~/") {
+        let path = std::env::home_dir()
+            .ok_or_else(|| io::Error::other("cannot resolve home directory"))?
+            .join(rest.trim_start_matches('/'));
+        return Ok((path, socket));
+    }
+
+    // Keep the bind and cleanup path short enough for sockaddr_un even in a deep cwd.
+    let published = std::path::absolute(&socket)?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| io::Error::other("socket path is not UTF-8"))?;
+    Ok((socket.into(), published))
+}
+
 impl Listener {
     pub(super) async fn bind(target: Target) -> io::Result<Self> {
         match target {
@@ -86,21 +103,9 @@ impl Listener {
                 Ok(Self::Tcp(listener, addr))
             }
             #[cfg(unix)]
-            Target::Unix(mut published) => {
+            Target::Unix(socket) => {
                 use std::os::unix::fs::MetadataExt;
-                let path = match published.strip_prefix("~/") {
-                    Some(rest) => std::env::home_dir()
-                        .ok_or_else(|| io::Error::other("cannot resolve home directory"))?
-                        .join(rest.trim_start_matches('/')),
-                    None => {
-                        let path = std::path::absolute(&published)?;
-                        published = path
-                            .to_str()
-                            .ok_or_else(|| io::Error::other("socket path is not UTF-8"))?
-                            .to_owned();
-                        path
-                    }
-                };
+                let (path, published) = unix_socket_paths(socket)?;
                 if let Err(error) = std::fs::remove_file(&path)
                     && error.kind() != io::ErrorKind::NotFound
                 {
@@ -162,4 +167,18 @@ impl Incoming {
             )),
         }
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn relative_unix_target_binds_as_given_and_publishes_absolute_path() {
+    let (Target::Unix(socket), _) = parse("unix://p.sock").unwrap() else {
+        panic!("expected Unix target");
+    };
+    let (path, published) = unix_socket_paths(socket).unwrap();
+    assert_eq!(path, std::path::Path::new("p.sock"));
+    assert_eq!(
+        std::path::Path::new(&published),
+        std::env::current_dir().unwrap().join("p.sock")
+    );
 }

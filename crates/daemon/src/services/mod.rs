@@ -180,11 +180,11 @@ impl DaemonServices {
             &launch,
         );
         Self {
+            clients: Arc::clone(&launch.password.clients),
             password: Arc::clone(&launch.password),
             launch,
             started: std::time::Instant::now(),
             listen,
-            clients: Default::default(),
             download_tokens: Default::default(),
             file_observers: Default::default(),
             agent_skills: agent_skills::AgentSkills::new(

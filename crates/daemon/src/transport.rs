@@ -1851,7 +1851,7 @@ async fn handle_text_message(
                 &negotiated_permissions,
                 services.password.configured(),
             );
-            connection.client = Some(services.clients.attach(
+            let Some(attachment) = services.password.attach(
                 ctx,
                 crate::services::clients::Identity {
                     client_id: client_id.as_str().to_owned(),
@@ -1862,7 +1862,10 @@ async fn handle_text_message(
                     user_agent: connection.user_agent.take(),
                     permissions: negotiated_permissions.clone(),
                 },
-            ));
+            ) else {
+                return false;
+            };
+            connection.client = Some(attachment);
             ctx.set_effective_permissions(negotiated_permissions);
             // Queue server_info before a concurrent observer can send this
             // connection its initial checkout snapshot.

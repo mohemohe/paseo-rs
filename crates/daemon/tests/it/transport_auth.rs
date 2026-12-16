@@ -270,6 +270,18 @@ async fn assert_alive(client: &mut ClientWebSocket) {
     request(client, json!({"type":"ping","requestId":"alive"}), "pong").await;
 }
 
+async fn sessions(client: &mut ClientWebSocket) -> Vec<Value> {
+    request(
+        client,
+        json!({"type":"daemon.clients.list.request","requestId":"sessions","includeInternal":true}),
+        "daemon.clients.list.response",
+    )
+    .await["sessions"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
 #[tokio::test]
 async fn reload_revokes_sessions_only_when_the_saved_hash_changes() {
     let home = protected_home();
@@ -281,6 +293,24 @@ async fn reload_revokes_sessions_only_when_the_saved_hash_changes() {
     check_info(&receive_text(&mut remote).await, true, false);
     reload(&mut local).await;
     assert_alive(&mut remote).await;
+    let active_id = sessions(&mut remote).await[0]["sessionId"].clone();
+    let mut idle = connect_with_hello_message(addr, password_hello("idle", PASSWORD)).await;
+    check_info(&receive_text(&mut idle).await, true, false);
+    let idle_id = sessions(&mut idle).await[0]["sessionId"].clone();
+    drop(idle);
+    bounded(async {
+        loop {
+            if sessions(&mut local)
+                .await
+                .iter()
+                .any(|s| s["sessionId"] == idle_id && s["socketCount"] == 0)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
 
     let mut config = persisted(&home);
     config["daemon"]["auth"]["password"] = json!(bcrypt_hash("replacement", 4).unwrap());
@@ -295,14 +325,57 @@ async fn reload_revokes_sessions_only_when_the_saved_hash_changes() {
         receive_close(&mut old).await,
         (4401, "Incorrect password".into())
     );
-    let mut new = connect_with_hello_message(addr, password_hello("new", "replacement")).await;
+    let remaining = sessions(&mut local).await;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0]["authMethod"], "local_credential");
+    let mut reconnected =
+        connect_with_hello_message(addr, password_hello("idle", "replacement")).await;
+    check_info(&receive_text(&mut reconnected).await, true, false);
+    assert_ne!(sessions(&mut reconnected).await[0]["sessionId"], idle_id);
+    let mut new = connect_with_hello_message(addr, password_hello("remote", "replacement")).await;
     check_info(&receive_text(&mut new).await, true, false);
+    assert_ne!(sessions(&mut new).await[0]["sessionId"], active_id);
 
     fs::write(home.path().join("config.json"), "{}").unwrap();
     reload(&mut local).await;
     assert_alive(&mut new).await;
     let mut fresh = connect_with_hello(addr).await;
     check_info(&receive_text(&mut fresh).await, false, false);
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test]
+async fn reload_applies_plugin_toggle_before_evicting_caller() {
+    let home = protected_home();
+    let handle = start_test_daemon(&home).await;
+    let addr = handle.local_addr();
+    let mut remote = connect_with_hello_message(addr, password_hello("caller", PASSWORD)).await;
+    check_info(&receive_text(&mut remote).await, true, false);
+
+    let mut config = persisted(&home);
+    config["pluginsEnabled"] = json!(true);
+    config["daemon"]["auth"]["password"] = json!(bcrypt_hash("replacement", 4).unwrap());
+    fs::write(home.path().join("config.json"), config.to_string()).unwrap();
+    send_json(
+        &mut remote,
+        json!({"type":"session","message":{"type":"daemon.config.reload.request","requestId":"rotate"}}),
+    )
+    .await;
+    assert_eq!(
+        receive_close(&mut remote).await,
+        (4401, "Incorrect password".into())
+    );
+
+    // Reload reports pluginsEnabled again if reconciliation never finished.
+    let mut local = connect_with_hello_message(addr, local_hello(&home)).await;
+    check_info(&receive_text(&mut local).await, true, false);
+    let second = request(
+        &mut local,
+        json!({"type":"daemon.config.reload.request","requestId":"verify"}),
+        "daemon.config.reload.response",
+    )
+    .await;
+    assert_eq!(second["appliedPaths"], json!([]));
     shutdown_cleanly(handle).await;
 }
 
@@ -358,6 +431,40 @@ async fn check_info_update(client: &mut ClientWebSocket, subscription: &Value, c
         &update["message"]["payload"]["subscriptionId"],
         subscription
     );
+}
+
+#[tokio::test]
+async fn password_removal_updates_unsubscribed_legacy_sources_only() {
+    let home = protected_home();
+    let handle = start_test_daemon(&home).await;
+    let addr = handle.local_addr();
+    let mut local = connect_with_hello_message(addr, local_hello(&home)).await;
+    let mut legacy = connect_with_hello_message(addr, password_hello("legacy", PASSWORD)).await;
+    let mut modern_hello = password_hello("modern", PASSWORD);
+    modern_hello["capabilities"] = json!({"owned_subscriptions":true});
+    let mut modern = connect_with_hello_message(addr, modern_hello).await;
+    for client in [&mut local, &mut legacy, &mut modern] {
+        check_info(&receive_text(client).await, true, false);
+    }
+
+    assert_eq!(
+        set_password(&mut local, None, None).await["passwordConfigured"],
+        false
+    );
+    let update = receive_text(&mut legacy).await;
+    check_info(&update, false, false);
+    let frame: Value = serde_json::from_str(&update).unwrap();
+    assert!(frame.pointer("/message/payload/subscriptionId").is_none());
+
+    // The broadcast completes before the password RPC returns. No update should precede pong.
+    send_json(
+        &mut modern,
+        json!({"type":"session","message":{"type":"ping","requestId":"after"}}),
+    )
+    .await;
+    let reply: Value = serde_json::from_str(&receive_text(&mut modern).await).unwrap();
+    assert_eq!(reply["message"]["type"], "pong");
+    shutdown_cleanly(handle).await;
 }
 
 #[tokio::test]

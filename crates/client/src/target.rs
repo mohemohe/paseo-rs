@@ -570,7 +570,10 @@ pub fn endpoint_matches_published_listen(
     };
     match (&endpoint.transport, &published.transport) {
         (DaemonTransport::Unix { socket_path: a }, DaemonTransport::Unix { socket_path: b }) => {
-            a == b
+            matches!(
+                (std::path::absolute(a), std::path::absolute(b)),
+                (Ok(a), Ok(b)) if a == b
+            )
         }
         (DaemonTransport::Tcp { authority: a, .. }, DaemonTransport::Tcp { authority: b, .. }) => {
             listener_key(a) == listener_key(b)
@@ -837,6 +840,17 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_unix_endpoint_matches_absolute_published_path() {
+        let endpoint = parse_daemon_endpoint("unix://p.sock").unwrap();
+        let published = env::current_dir().unwrap().join("p.sock");
+        assert!(endpoint_matches_published_listen(
+            &endpoint,
+            published.to_str().unwrap()
+        ));
     }
 
     #[test]

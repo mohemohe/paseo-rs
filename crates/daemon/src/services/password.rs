@@ -12,7 +12,7 @@ use tokio::sync::oneshot;
 use tokio::task::spawn_blocking;
 
 use super::DaemonServices;
-use super::clients::Key;
+use super::clients::{Attachment, Identity, Key, Registry};
 use crate::router::SessionContext;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,6 +34,7 @@ struct State {
 }
 
 pub(crate) struct PasswordStore {
+    pub(super) clients: Arc<Registry>,
     managed_by_env: bool,
     state: Mutex<State>,
     pub(super) mutations: Arc<tokio::sync::Mutex<()>>,
@@ -57,6 +58,7 @@ impl PasswordStore {
                 .and_then(|auth| auth.password),
         };
         Ok(Self {
+            clients: Arc::default(),
             managed_by_env: password.is_some(),
             state: Mutex::new(State {
                 hash,
@@ -101,6 +103,14 @@ impl PasswordStore {
         true
     }
 
+    // Hold the admission lock through attachment so a racing rotation cannot
+    // recreate a revoked session between hello verification and registration.
+    pub(crate) fn attach(&self, ctx: &SessionContext, identity: Identity) -> Option<Attachment> {
+        let state = self.state.lock().expect("password state poisoned");
+        state.connections.get(&ctx.connection_id())?;
+        Some(self.clients.attach(ctx, identity))
+    }
+
     pub(crate) fn unregister(&self, id: u64) {
         self.state
             .lock()
@@ -134,6 +144,7 @@ impl PasswordStore {
         let exempt = requester
             .and_then(|id| state.connections.get(&id))
             .map(|c| c.session.clone());
+        self.clients.revoke_except(exempt.as_ref());
         let mut evicted = HashSet::new();
         for (_, connection) in state
             .connections

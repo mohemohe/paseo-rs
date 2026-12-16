@@ -79,8 +79,13 @@ pub(crate) struct Attachment {
 impl Drop for Attachment {
     fn drop(&mut self) {
         let mut sessions = self.registry.sessions.lock().expect("client registry");
-        let session = sessions.get_mut(&self.key).expect("attached session");
-        session.sockets.remove(&self.id);
+        // Eviction can remove the session or let a replacement reuse its key.
+        let Some(session) = sessions.get_mut(&self.key) else {
+            return;
+        };
+        if !session.sockets.remove(&self.id) {
+            return;
+        }
         self.registry.changes.send_replace(());
         if !session.sockets.is_empty() {
             return;
@@ -108,6 +113,15 @@ impl Drop for Attachment {
 }
 
 impl Registry {
+    pub(super) fn revoke_except(&self, exempt: Option<&Key>) {
+        let mut sessions = self.sessions.lock().expect("client registry");
+        let before = sessions.len();
+        sessions.retain(|key, _| key.is_local() || Some(key) == exempt);
+        if sessions.len() != before {
+            self.changes.send_replace(());
+        }
+    }
+
     pub(crate) fn set_retention(&self, duration: Duration) {
         *self.retention.lock().expect("retention") = duration;
     }

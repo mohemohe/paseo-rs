@@ -2371,15 +2371,21 @@ fn request_handler(
                 .await;
         }
         SessionInboundMessage::DaemonConfigReload(payload) => {
-            services
-                .daemon_config
-                .reload(
-                    &ctx,
-                    payload.request_id,
-                    services.launch_options().listen_override,
-                    &services.plugin,
-                )
-                .await;
+            // Revocation may tear down the request task. Keep the whole reload
+            // alive through reconciliation and publication.
+            tokio::spawn(async move {
+                services
+                    .daemon_config
+                    .reload(
+                        &ctx,
+                        payload.request_id,
+                        services.launch_options().listen_override,
+                        &services.plugin,
+                    )
+                    .await;
+            })
+            .await
+            .expect("reload task panicked");
         }
         SessionInboundMessage::DaemonGetStatus(payload) => {
             use paseo_protocol::{DaemonGetStatusResponsePayload, OptionalNullable};
