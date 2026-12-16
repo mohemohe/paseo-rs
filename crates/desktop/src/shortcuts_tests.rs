@@ -696,30 +696,71 @@ fn capture_consumes_global_shortcuts_and_normalizes_digits() {
     let combo = rt.state.shortcut_capture.take().unwrap().combo();
     assert_eq!(combo, Some(format!("{prefix}+Digit")));
     rt.state.prefs.set_shortcut(id, combo);
-    rt.update(|s, tx| {
-        assert!(crate::shortcuts::show_workspace_numbers(
-            s,
-            cmd('1').mods,
-            tx
-        ));
-        s.prefs.set_shortcut(id, Some("Mod+Shift+Digit".into()));
-        assert!(!crate::shortcuts::show_workspace_numbers(
-            s,
-            cmd('1').mods,
-            tx
-        ));
-        assert!(crate::shortcuts::show_workspace_numbers(
-            s,
-            cmd('A').mods,
-            tx
-        ));
-        s.prefs.set_shortcut(id, None);
-        assert!(!crate::shortcuts::show_workspace_numbers(
-            s,
-            cmd('A').mods,
-            tx
-        ));
-    });
+    rt.update(|s, tx| crate::shortcuts::badge_modifiers(s, cmd('1').mods, tx));
+    rt.frame(0.150);
+    assert!(rt.state.sidebar_numbers);
+}
+
+#[test]
+fn workspace_badges_require_a_fresh_hold() {
+    use crate::shortcuts::{WORKSPACE_INDEX, badge_modifiers};
+    let mut rt = runtime(State::default());
+    rt.update(|s, tx| badge_modifiers(s, cmd('1').mods, tx));
+    rt.frame(0.149);
+    assert!(!rt.state.sidebar_numbers);
+    rt.frame(0.001);
+    assert!(rt.state.sidebar_numbers);
+    rt.update(|s, tx| badge_modifiers(s, cmd('A').mods, tx));
+    assert!(!rt.state.sidebar_numbers);
+    rt.update(|s, tx| badge_modifiers(s, cmd('1').mods, tx));
+    rt.frame(0.5);
+    assert!(!rt.state.sidebar_numbers);
+    rt.update(|s, tx| badge_modifiers(s, Mods::default(), tx));
+    rt.state
+        .prefs
+        .set_shortcut(WORKSPACE_INDEX, Some("Alt+Digit".into()));
+    let alt = Mods {
+        alt: true,
+        ..Default::default()
+    };
+    rt.update(|s, tx| badge_modifiers(s, alt, tx));
+    rt.frame(0.7);
+    assert!(rt.state.sidebar_numbers);
+    rt.update(|s, tx| badge_modifiers(s, Mods::default(), tx));
+    assert!(!rt.state.sidebar_numbers);
+    rt.update(|s, tx| badge_modifiers(s, alt, tx));
+    rt.frame(1.);
+    assert!(rt.state.sidebar_numbers);
+    rt.state.prefs.set_shortcut(WORKSPACE_INDEX, None);
+    rt.frame(1.1);
+    assert!(!rt.state.sidebar_numbers);
+}
+
+#[test]
+fn workspace_badges_ignore_sequences_and_invalid_bindings() {
+    use crate::shortcuts::{WORKSPACE_INDEX, badge_modifiers};
+    for combo in [
+        "Mod+K Mod+Digit",
+        "Mod+Shift+Digit",
+        "Mod+1",
+        "Digit",
+        "Mod+Alt+Digit",
+    ] {
+        let mut rt = runtime(State::default());
+        rt.state
+            .prefs
+            .set_shortcut(WORKSPACE_INDEX, Some(combo.into()));
+        if combo.starts_with("Mod+K") {
+            press(&mut rt, cmd('k'));
+            assert!(rt.state.shortcut_pending.is_some());
+        }
+        rt.update(|s, tx| badge_modifiers(s, cmd('1').mods, tx));
+        rt.frame(0.2);
+        assert!(!rt.state.sidebar_numbers, "{combo}");
+        rt.frame(2.);
+        assert!(rt.state.shortcut_pending.is_none());
+        assert!(!rt.state.sidebar_numbers);
+    }
 }
 
 fn letter(c: char) -> KeyEvent {
