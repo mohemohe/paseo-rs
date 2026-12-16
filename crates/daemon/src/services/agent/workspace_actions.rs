@@ -9,21 +9,29 @@ use paseo_protocol::WorkspaceStatus;
 
 /// Only run before the first session can start. Approval handles belong to the
 /// previous provider process and cannot be answered after a daemon restart.
-pub(super) fn reconcile_startup_status(storage: &AgentStorage) {
+pub(super) fn reconcile_startup_status(inner: &AgentServiceInner, enabled: bool) -> Vec<String> {
+    let storage = &inner.storage;
+    let mut candidates = Vec::new();
     let records = match storage.list_all() {
         Ok(records) => records,
         Err(error) => {
             eprintln!("failed to load agents for startup recovery: {error}");
-            return;
+            return candidates;
         }
     };
     for record in records {
-        if record.attention_reason.as_option() != Some(&Reason::Permission)
+        let pending = enabled
+            && (record.resume_on_startup == Some(true) || record.last_status == Status::Running)
+            && restart_eligible(inner, &record);
+        if !pending
+            && record.resume_on_startup == Some(false)
+            && record.attention_reason.as_option() != Some(&Reason::Permission)
             && !matches!(record.last_status, Status::Running | Status::Initializing)
         {
             continue;
         }
         if let Err(error) = storage.update_with(&record.id, |record| {
+            record.resume_on_startup = Some(pending);
             if record.attention_reason.as_option() == Some(&Reason::Permission) {
                 set_attention(record, None, "");
             }
@@ -37,6 +45,25 @@ pub(super) fn reconcile_startup_status(storage: &AgentStorage) {
                 "failed to reconcile agent {} at startup: {error}",
                 record.id
             );
+        } else if pending {
+            candidates.push(record.id);
+        }
+    }
+    candidates
+}
+
+pub(super) fn restart_eligible(inner: &AgentServiceInner, record: &StoredAgentRecord) -> bool {
+    if !visible(record) || record.owner.is_some() || parent_id(record).is_some() {
+        return false;
+    }
+    let Some(id) = &record.workspace_id else {
+        return true;
+    };
+    match inner.workspaces.get(id) {
+        Ok(workspace) => workspace.is_none_or(|ws| ws.archived_at.as_option().is_none()),
+        Err(error) => {
+            eprintln!("failed to check workspace {id} for restart: {error}");
+            false
         }
     }
 }

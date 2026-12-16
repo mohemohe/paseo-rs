@@ -15,6 +15,7 @@ mod provider_work;
 mod queue_recovery;
 mod queue_sync;
 mod recent;
+mod restart_recovery;
 mod resume;
 mod rewind;
 mod timeline_search;
@@ -347,7 +348,7 @@ struct DispatchBoundary {
 #[derive(Clone, Copy)]
 enum DirectDelivery {
     Client(AgentActiveTurnBehavior),
-    Schedule,
+    Background,
 }
 
 enum SessionCommand {
@@ -403,6 +404,7 @@ enum AutoArchiveTarget {
 
 #[derive(Default)]
 struct AgentServiceState {
+    restarting: HashSet<String>,
     peer_windows: peer_window::PeerWindows,
     children: children::Children,
     // Managed-agent usage survives provider teardown, but is not written to disk.
@@ -620,7 +622,6 @@ impl AgentService {
         daemon_config: super::daemon_config::DaemonConfigStore,
     ) -> Self {
         let storage = workspace_updates.agent_storage();
-        workspace_actions::reconcile_startup_status(&storage);
         let service = Self {
             inner: Arc::new(AgentServiceInner {
                 daemon_config: Some(daemon_config),
@@ -1133,6 +1134,10 @@ impl AgentService {
     }
 
     pub(super) async fn send_schedule_prompt(&self, id: &str, text: String) -> Result<(), String> {
+        self.send_background_prompt(id, text).await
+    }
+
+    async fn send_background_prompt(&self, id: &str, text: String) -> Result<(), String> {
         let commands = ensure_agent_session(self.inner.clone(), id)
             .await
             .map_err(|error| error.client_message())?;
@@ -1144,7 +1149,7 @@ impl AgentService {
         send_direct_prompt(
             &commands,
             prompt,
-            DirectDelivery::Schedule,
+            DirectDelivery::Background,
             None,
             current_queue_stop_generation(self.inner.clone(), id).await,
         )
@@ -1322,6 +1327,7 @@ impl AgentService {
             tasks.abort_all();
             while tasks.join_next().await.is_some() {}
         }
+        self.capture_running_agents().await;
     }
 
     /// Upstream `createSessionAgent` (session.ts:5300-5380): create the worktree workspace
@@ -2649,6 +2655,12 @@ async fn offer_queue(
     agent_id: &str,
     message_id: Option<&str>,
 ) -> Result<(), SendAgentError> {
+    let mut changes = inner.agent_changes.subscribe();
+    while inner.state.lock().await.restarting.contains(agent_id) {
+        if changes.changed().await.is_err() {
+            return Err(SendAgentError::Rejected(agent_session_stopped_message()));
+        }
+    }
     for _ in 0..QUEUE_HANDOFF_ATTEMPTS {
         let commands = ensure_agent_session(inner.clone(), agent_id)
             .await
@@ -4802,16 +4814,13 @@ async fn provision_agent_worktree(
                 .ok_or_else(|| format!("Caller workspace {parent} not found"))?;
             worktree_request.background = background.unwrap_or(workspace.background);
         }
-        workspace_worktree::provision_worktree_workspace(
-            &inner.paseo_home,
-            &inner.projects,
-            &inner.workspaces,
-            &worktree_request,
-        )
-        .map_err(|error| AgentLaunchError {
-            message: error.message,
-            code: error.code,
-        })
+        inner
+            .workspace_updates
+            .provision_agent_worktree(&worktree_request)
+            .map_err(|error| AgentLaunchError {
+                message: error.message,
+                code: error.code,
+            })
     })
     .await
     .map_err(|error| format!("worktree creation task failed: {error}"))?
@@ -5902,7 +5911,7 @@ async fn handle_session_command(
             let opens_turn = match delivery {
                 DirectDelivery::Client(AgentActiveTurnBehavior::Steer) => !in_turn,
                 DirectDelivery::Client(AgentActiveTurnBehavior::Interrupt)
-                | DirectDelivery::Schedule => true,
+                | DirectDelivery::Background => true,
                 DirectDelivery::Client(AgentActiveTurnBehavior::Queue) => false,
             };
             let reopens_held_queue = !is_command_prompt(&prompt.text);
@@ -9527,6 +9536,35 @@ mod tests {
             Some("admitted reply")
         );
         assert!(inner.claimed_queues.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn recovery_keeps_pending_closed_agents_and_repairs_initializing_without_resuming() {
+        use paseo_core::agent_storage::AgentStatus as Status;
+
+        let home = tempfile::tempdir().unwrap();
+        let inner = test_inner(home.path(), default_agent_resumer());
+        store_idle_agent_with_a_previous_reply(&inner).await;
+        for (status, flag, enabled, expected) in [
+            (Status::Running, false, true, true),
+            (Status::Closed, true, true, true),
+            (Status::Initializing, false, true, false),
+            (Status::Running, true, false, false),
+        ] {
+            inner
+                .storage
+                .update_with(LIFECYCLE_AGENT, |record| {
+                    record.workspace_id = Some("missing".to_owned());
+                    record.last_status = status;
+                    record.resume_on_startup = Some(flag);
+                })
+                .unwrap();
+            let ids = workspace_actions::reconcile_startup_status(&inner, enabled);
+            assert_eq!(ids.iter().any(|id| id == LIFECYCLE_AGENT), expected);
+            let record = inner.storage.get(LIFECYCLE_AGENT).unwrap().unwrap();
+            assert_eq!(record.last_status, Status::Closed);
+            assert_eq!(record.resume_on_startup, Some(expected));
+        }
     }
 
     #[tokio::test]

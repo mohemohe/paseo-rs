@@ -2,11 +2,17 @@
 use super::*;
 use crate::services::workspace::iso8601_to_unix_ms;
 
-pub(crate) struct QueueRecovery(Vec<QueueClaim>);
+pub(crate) struct QueueRecovery {
+    claims: Vec<QueueClaim>,
+    resumes: Vec<restart_recovery::PendingResume>,
+}
 
 impl QueueRecovery {
     pub(crate) fn start(self) {
-        for claim in self.0 {
+        for resume in self.resumes {
+            resume.start();
+        }
+        for claim in self.claims {
             resume_owned_queue(claim, None);
         }
     }
@@ -14,6 +20,7 @@ impl QueueRecovery {
 
 impl AgentService {
     pub(crate) async fn prepare_queue_recovery(&self) -> Result<QueueRecovery, String> {
+        let resumes = self.prepare_restarts().await?;
         let inner = &self.inner;
         let rows = with_agent_database(inner.paseo_home.clone(), |database| {
             create_sqlite_agent_message_queue_store(database)
@@ -77,7 +84,7 @@ impl AgentService {
             }
             claims.push(claim_agent_queue(inner, &id));
         }
-        Ok(QueueRecovery(claims))
+        Ok(QueueRecovery { claims, resumes })
     }
 }
 

@@ -154,6 +154,14 @@ impl DaemonConfigStore {
         }
     }
 
+    pub(super) async fn restart_prompt(&self) -> Option<String> {
+        let state = self.state.lock().await;
+        if state.view["resumeOnStartup"] != true {
+            return None;
+        }
+        state.view["resumePrompt"].as_str().map(str::to_owned)
+    }
+
     pub(super) async fn append_system_prompt(&self) -> Option<String> {
         self.state.lock().await.last["daemon"]["appendSystemPrompt"]
             .as_str()
