@@ -3,6 +3,7 @@ use super::*;
 use paseo_protocol::{ProviderSubagentState, ProviderSubagentStatus as Status};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+mod envelope;
 mod facts;
 use facts::{Facts, Notification};
 
@@ -56,10 +57,12 @@ impl Translator {
         };
         for event in events {
             if let AgentStreamEvent::Timeline { item, .. } = event {
-                self.entries.push(SessionHistoryEntry {
-                    timestamp: timestamp.clone(),
-                    item: *item,
-                });
+                for item in envelope::project(*item) {
+                    self.entries.push(SessionHistoryEntry {
+                        timestamp: timestamp.clone(),
+                        item,
+                    });
+                }
             }
         }
     }

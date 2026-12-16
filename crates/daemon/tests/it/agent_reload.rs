@@ -869,17 +869,25 @@ async fn check_attachment_refresh(text: &str, mut body: Value, rendered: Option<
 
 #[tokio::test]
 async fn refresh_matches_bundled_queue_and_appends_external_turn() {
+    check_bundled_refresh(json!({"text":"third"})).await;
+}
+
+#[tokio::test]
+async fn refresh_matches_mixed_image_text_queue_and_appends_external_turn() {
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+    check_bundled_refresh(json!({"text":"","images":[{"data":png,"mimeType":"image/png"}]})).await;
+}
+
+async fn check_bundled_refresh(mut third: Value) {
     let (mut f, session) =
         queued_behind_running_turn(&fake_claude::find().expect("fake Claude")).await;
-    let (sent, _) = request(
-        &mut f.client,
-        json!({
-            "type":"send_agent_message_request","requestId":"third","agentId":f.id,
-            "messageId":"third","text":"third","activeTurnBehavior":"queue"
-        }),
-        "send_agent_message_response",
-    )
-    .await;
+    third["type"] = json!("send_agent_message_request");
+    third["requestId"] = json!("third");
+    third["agentId"] = json!(f.id);
+    third["messageId"] = json!("third");
+    third["activeTurnBehavior"] = json!("queue");
+    let mixed = third.get("images").is_some();
+    let (sent, _) = request(&mut f.client, third, "send_agent_message_response").await;
     assert_eq!(sent["deliveryStatus"], "queued");
     f.transcript(&session, "first", false);
     let (reply, events) = request(&mut f.client, refresh(&f.id), "status").await;
@@ -895,8 +903,19 @@ async fn refresh_matches_bundled_queue_and_appends_external_turn() {
             "turn_started",
         ) {}
     }
-    let prompts = recorded_user_prompts(&f.record_dir);
-    assert_eq!(prompts, ["second\n\nthird"]);
+    let input = std::fs::read_to_string(f.record_dir.join("stdin.jsonl")).unwrap();
+    let frame = input
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|v| v["type"] == "user")
+        .unwrap();
+    let content = &frame["message"]["content"];
+    if mixed {
+        assert_eq!(content[0]["text"], "second");
+        assert_eq!(content[1]["type"], "image");
+    } else {
+        assert_eq!(content[0]["text"], "second\n\nthird");
+    }
     let rows = f.rows();
     let users: Vec<_> = rows
         .iter()
@@ -908,8 +927,8 @@ async fn refresh_matches_bundled_queue_and_appends_external_turn() {
     let path = dir.join(format!("{session}.jsonl"));
     let mut transcript = std::fs::read_to_string(&path).unwrap();
     for (uuid, content) in [
-        (&users[1]["providerMessageId"], prompts[0].as_str()),
-        (&json!("external"), "later"),
+        (&users[1]["providerMessageId"], content),
+        (&json!("external"), &json!("later")),
     ] {
         transcript.push_str(
             &json!({"type":"user","uuid":uuid,"message":{"role":"user","content":content}})

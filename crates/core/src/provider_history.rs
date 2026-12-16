@@ -81,13 +81,15 @@ pub fn plan_provider_history(
                 let batch = &owned[matched..];
                 let count = batch.iter().take_while(|p| p.0 == id).count();
                 if count > 1 {
-                    let Some(parts) = batch[..count]
+                    let Some(mut parts) = batch[..count]
                         .iter()
                         .map(|p| p.1)
                         .collect::<Option<Vec<_>>>()
                     else {
                         return Diverged;
                     };
+                    // Image-only rows contribute no text block to Claude.
+                    parts.retain(|part| !part.is_empty());
                     if text != Some(parts.join("\n\n").as_str()) {
                         return Diverged;
                     }

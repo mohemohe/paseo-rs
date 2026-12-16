@@ -522,3 +522,25 @@ fn replay_preserves_completed_compaction_and_skips_summary() {
         );
     }
 }
+
+#[test]
+fn agent_delivery_is_a_completed_tool_between_human_prompts() {
+    let dir = tempfile::tempdir().unwrap();
+    let marked = "🌏&\n\n<paseo-message kind=\"agent-message\" message-id=\"a&amp;b\" source-agent-id=\"bot\" source-server-id=\"remote\" source-agent-title=\"A &lt;B&gt;\" length=\"3\"/>";
+    let literal = format!("example {marked}");
+    let rows = [
+        json!({"type":"user","uuid":"first","message":{"content":literal}}),
+        json!({"type":"user","uuid":"peer","message":{"content":marked}}),
+        json!({"type":"user","uuid":"last","message":{"content":"later"}}),
+    ];
+    assert!(replay(dir.path(), &rows).is_empty());
+    let root = read_session_history(dir.path(), "replay-session", None).unwrap();
+    assert_eq!(root.len(), 3);
+    assert!(matches!(&root[0].item, Item::UserMessage { text, .. } if text == &literal));
+    assert!(matches!(&root[1].item, Item::ToolCall {
+        name, call_id, status: ToolCallStatus::Completed, agent_message: Some(msg), ..
+    } if name == "agent_message" && call_id == "paseo-agent-message:a&b"
+        && msg.sender.id.as_str() == "bot" && msg.sender.server_id.as_deref() == Some("remote")
+        && msg.sender.title.as_deref() == Some("A <B>") && msg.text == "🌏&"));
+    assert!(matches!(&root[2].item, Item::UserMessage { text, .. } if text == "later"));
+}

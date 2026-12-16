@@ -134,7 +134,14 @@ fn one_provider_message_matches_ordered_queue_rows() {
         plan_provider_history(&rows, &entries, 0),
         Append { from: 2 }
     );
-    rows.swap(0, 1);
+    rows[1].row.provider_prompt_text = Some(String::new());
+    entries[0].item["text"] = json!("a\n\nc");
+    assert_eq!(plan_provider_history(&rows, &entries[..2], 0), Unchanged);
+    assert_eq!(
+        plan_provider_history(&rows, &entries, 0),
+        Append { from: 2 }
+    );
+    rows.swap(0, 2);
     assert_eq!(plan_provider_history(&rows, &entries, 0), Diverged);
 }
 
@@ -155,4 +162,26 @@ fn matches_full_rendered_attachment_and_empty_image_prompt() {
     );
     entries[0].item["text"] = json!(format!("{rendered}!"));
     assert_eq!(plan_provider_history(&rows, &entries, 0), Diverged);
+}
+
+#[test]
+fn peer_delivery_does_not_start_an_external_turn() {
+    let mut peer = row(2, "peer");
+    peer.row.item = json!({"type":"tool_call","name":"agent_message"});
+    let entries = [
+        prompt("first"),
+        TimelineEntry::new(peer.row.item.clone()),
+        reply(),
+        prompt("later"),
+    ];
+    let rows = [row(1, "first"), peer, row(3, "later")];
+    assert_eq!(
+        plan_provider_history(&rows[..2], &entries[..3], 0),
+        Unchanged
+    );
+    assert_eq!(
+        plan_provider_history(&rows[..2], &entries, 0),
+        Append { from: 3 }
+    );
+    assert_eq!(plan_provider_history(&rows, &entries, 0), Unchanged);
 }
