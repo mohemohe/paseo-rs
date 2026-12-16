@@ -21,10 +21,62 @@ pub fn overlay() -> Option<&'static Env> {
 }
 
 pub fn var(name: &str) -> Option<OsString> {
-    overlay()
+    var_with_overlay(name, overlay())
+}
+
+fn var_with_overlay(name: &str, shell: Option<&Env>) -> Option<OsString> {
+    shell
         .and_then(|map| map.get(name))
         .map(OsString::from)
         .or_else(|| std::env::var_os(name))
+}
+
+/// Launch overrides are already merged over provider overrides by the caller.
+pub fn claude_config_dir(
+    env: &std::collections::BTreeMap<String, String>,
+) -> std::io::Result<PathBuf> {
+    resolve_config_dir(env, overlay())
+}
+
+fn resolve_config_dir(
+    env: &std::collections::BTreeMap<String, String>,
+    shell: Option<&Env>,
+) -> std::io::Result<PathBuf> {
+    let lookup = |key: &str| {
+        env.get(key)
+            .map(OsString::from)
+            .or_else(|| var_with_overlay(key, shell))
+            .map(PathBuf::from)
+    };
+    lookup("CLAUDE_CONFIG_DIR")
+        .or_else(|| {
+            lookup("HOME")
+                .filter(|home| !home.as_os_str().is_empty())
+                .or_else(std::env::home_dir)
+                .map(|home| home.join(".claude"))
+        })
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "Cannot resolve Claude config directory",
+            )
+        })
+}
+
+#[test]
+fn config_dir_uses_shell_before_inherited_and_after_overrides() {
+    let key = "CLAUDE_CONFIG_DIR".to_owned();
+    let shell = Env::from([(key.clone(), "/shell".into())]);
+    let mut env = std::collections::BTreeMap::from([("HOME".into(), "/home".into())]);
+    assert_eq!(
+        resolve_config_dir(&env, Some(&shell)).unwrap(),
+        PathBuf::from("/shell")
+    );
+    env.insert(key, "/override".into());
+    assert_eq!(
+        resolve_config_dir(&env, Some(&shell)).unwrap(),
+        PathBuf::from("/override")
+    );
 }
 
 /// Apply before provider and per-launch overrides.

@@ -105,3 +105,35 @@ fn uses_only_active_segment_after_rewind_or_switch() {
         Append { from: 2 }
     );
 }
+
+#[test]
+fn attachment_matches_rendered_blocks_and_detects_edits() {
+    let mut local = row(1, "typed");
+    local.row.provider_prompt_text = Some("typed\n\npasted".into());
+    let rows = [local];
+    let mut entry = prompt("typed");
+    entry.item["text"] = json!("typed\n\npasted");
+    assert_eq!(plan_provider_history(&rows, &[entry], 0), Unchanged);
+    assert_eq!(
+        plan_provider_history(&rows, &[prompt("typed")], 0),
+        Diverged
+    );
+}
+
+#[test]
+fn one_provider_message_matches_ordered_queue_rows() {
+    let mut rows = [row(1, "a"), row(2, "b"), row(3, "c")];
+    for r in &mut rows {
+        r.row.provider_message_id = Some("batch".into());
+        r.row.item["clientMessageId"] = r.row.item["messageId"].clone();
+    }
+    let mut entries = [prompt("batch"), reply(), prompt("external")];
+    entries[0].item["text"] = json!("a\n\nb\n\nc");
+    assert_eq!(plan_provider_history(&rows, &entries[..2], 0), Unchanged);
+    assert_eq!(
+        plan_provider_history(&rows, &entries, 0),
+        Append { from: 2 }
+    );
+    rows.swap(0, 1);
+    assert_eq!(plan_provider_history(&rows, &entries, 0), Diverged);
+}

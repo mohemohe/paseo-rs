@@ -155,7 +155,7 @@ async fn import_serialized(
     if archived.is_none() {
         tokio::task::spawn_blocking(move || {
             ClaudeCliLocator::with_executable(launch.executable)
-                .locate()
+                .locate_with_env(&launch.env)
                 .map_err(|error| error.to_string())
         })
         .await

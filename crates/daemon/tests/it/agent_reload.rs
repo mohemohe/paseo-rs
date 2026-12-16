@@ -329,7 +329,7 @@ impl Fixture {
             .collect()
     }
 
-    fn transcript(&self, session: &str, first: &str, extra: bool) {
+    fn transcript(&self, session: &str, first: impl serde::Serialize, extra: bool) {
         let cwd = self._workdir.path();
         let dir = paseo_agent::claude_project_dir(&self.home.path().join("claude"), cwd);
         std::fs::create_dir_all(&dir).unwrap();
@@ -579,8 +579,10 @@ async fn running_refresh_settles_then_dispatches_queued_prompt_on_replacement() 
         return;
     };
     let (mut f, session) = queued_behind_running_turn(&fake).await;
+    f.transcript(&session, "first", false);
     let (reply, events) = request(&mut f.client, refresh(&f.id), "status").await;
     assert_eq!(reply["status"], "agent_refreshed");
+    assert!(reply.get("historyDiverged").is_none(), "{reply}");
     assert_eq!(reply["agentId"], f.id);
     assert!(
         events
@@ -792,5 +794,116 @@ async fn refresh_reports_edited_prompt_without_appending() {
     assert_eq!(reply["timelineSize"], before.len());
     assert_eq!(f.rows(), before);
     assert!(!events.iter().any(|e| is_stream_event(e, &f.id, "timeline")));
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn refresh_matches_pasted_attachment_without_changing_display_text() {
+    let mut f = Fixture::new(&fake_claude::find().expect("fake Claude"), "stream").await;
+    let (sent, events) = request(
+        &mut f.client,
+        json!({
+            "type":"send_agent_message_request","requestId":"paste","agentId":f.id,
+            "text":"typed","attachments":[{"type":"text","mimeType":"text/plain","text":" pasted "}]
+        }),
+        "send_agent_message_response",
+    )
+    .await;
+    assert_eq!(sent["accepted"], true, "{sent}");
+    if !events
+        .iter()
+        .any(|e| is_stream_event(e, &f.id, "turn_completed"))
+    {
+        while !is_stream_event(
+            &receive_session_message(&mut f.client).await,
+            &f.id,
+            "turn_completed",
+        ) {}
+    }
+    let agent = fetch(&mut f.client, &f.id).await;
+    let input = std::fs::read_to_string(f.record_dir.join("stdin.jsonl")).unwrap();
+    let frame = input
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|v| v["type"] == "user")
+        .unwrap();
+    f.transcript(
+        agent["persistence"]["sessionId"].as_str().unwrap(),
+        &frame["message"]["content"],
+        false,
+    );
+    let before = f.rows();
+    let row = before
+        .iter()
+        .find(|r| r["item"]["type"] == "user_message")
+        .unwrap();
+    assert_eq!(row["item"]["text"], "typed");
+    assert_eq!(row["providerPromptText"], "typed\n\npasted");
+    let (reply, _) = request(&mut f.client, refresh(&f.id), "status").await;
+    assert_eq!(reply["status"], "agent_refreshed");
+    assert!(reply.get("historyDiverged").is_none(), "{reply}");
+    assert_eq!(f.rows(), before);
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn refresh_matches_bundled_queue_and_appends_external_turn() {
+    let (mut f, session) =
+        queued_behind_running_turn(&fake_claude::find().expect("fake Claude")).await;
+    let (sent, _) = request(
+        &mut f.client,
+        json!({
+            "type":"send_agent_message_request","requestId":"third","agentId":f.id,
+            "messageId":"third","text":"third","activeTurnBehavior":"queue"
+        }),
+        "send_agent_message_response",
+    )
+    .await;
+    assert_eq!(sent["deliveryStatus"], "queued");
+    f.transcript(&session, "first", false);
+    let (reply, events) = request(&mut f.client, refresh(&f.id), "status").await;
+    assert_eq!(reply["status"], "agent_refreshed");
+    assert!(reply.get("historyDiverged").is_none(), "{reply}");
+    if !events
+        .iter()
+        .any(|e| is_stream_event(e, &f.id, "turn_started"))
+    {
+        while !is_stream_event(
+            &receive_session_message(&mut f.client).await,
+            &f.id,
+            "turn_started",
+        ) {}
+    }
+    let prompts = recorded_user_prompts(&f.record_dir);
+    assert_eq!(prompts, ["second\n\nthird"]);
+    let rows = f.rows();
+    let users: Vec<_> = rows
+        .iter()
+        .filter(|r| r["item"]["type"] == "user_message")
+        .collect();
+    assert_eq!(users.len(), 3);
+    assert_eq!(users[1]["providerMessageId"], users[2]["providerMessageId"]);
+    let dir = paseo_agent::claude_project_dir(&f.home.path().join("claude"), f._workdir.path());
+    let path = dir.join(format!("{session}.jsonl"));
+    let mut transcript = std::fs::read_to_string(&path).unwrap();
+    for (uuid, content) in [
+        (&users[1]["providerMessageId"], prompts[0].as_str()),
+        (&json!("external"), "later"),
+    ] {
+        transcript.push_str(
+            &json!({"type":"user","uuid":uuid,"message":{"role":"user","content":content}})
+                .to_string(),
+        );
+        transcript.push('\n');
+    }
+    std::fs::write(path, transcript).unwrap();
+    let (reply, _) = request(&mut f.client, refresh(&f.id), "status").await;
+    assert_eq!(reply["status"], "agent_refreshed");
+    assert!(reply.get("historyDiverged").is_none(), "{reply}");
+    assert!(
+        f.rows()
+            .iter()
+            .any(|r| r["providerMessageId"] == "external")
+    );
     f.shutdown().await;
 }

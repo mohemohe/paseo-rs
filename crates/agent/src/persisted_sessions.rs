@@ -34,15 +34,7 @@ pub struct SessionHistoryEntry {
 }
 
 pub fn claude_config_dir() -> io::Result<PathBuf> {
-    std::env::var_os("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .or_else(|| std::env::home_dir().map(|home| home.join(".claude")))
-        .ok_or_else(|| {
-            io::Error::new(
-                ErrorKind::NotFound,
-                "Cannot resolve Claude config directory",
-            )
-        })
+    crate::login_shell::claude_config_dir(&Default::default())
 }
 
 pub fn claude_project_dir(root: &Path, cwd: &Path) -> PathBuf {

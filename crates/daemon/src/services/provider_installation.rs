@@ -659,13 +659,8 @@ impl ProviderInstallationService {
             return Ok(Some(entry.value.clone()));
         }
         let fetch = self.fetch.clone();
-        let dir = key
-            .0
-            .env
-            .get("CLAUDE_CONFIG_DIR")
-            .map(PathBuf::from)
-            .or_else(|| paseo_agent::login_shell::var("CLAUDE_CONFIG_DIR").map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from(expand_tilde("~/.claude")));
+        let dir = paseo_agent::login_shell::claude_config_dir(&key.0.env)
+            .unwrap_or_else(|_| PathBuf::from(expand_tilde("~/.claude")));
         let executable = path.unwrap_or_else(|| key.0.executable.clone());
         let release =
             tokio::task::spawn_blocking(move || latest_release(&executable, &dir, &*fetch))

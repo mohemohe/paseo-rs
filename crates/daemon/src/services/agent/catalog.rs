@@ -286,13 +286,10 @@ async fn resolved_models(
     {
         return merge_models(provider, vec![]);
     }
-    let dir = provider
-        .env
-        .as_ref()
-        .and_then(|env| env.get("CLAUDE_CONFIG_DIR"))
-        .map(PathBuf::from)
-        .or_else(|| paseo_agent::login_shell::var("CLAUDE_CONFIG_DIR").map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from(expand_tilde("~/.claude")));
+    let dir = paseo_agent::login_shell::claude_config_dir(
+        provider.env.as_ref().unwrap_or(&BTreeMap::new()),
+    )
+    .unwrap_or_else(|_| PathBuf::from(expand_tilde("~/.claude")));
     let settings = tokio::task::spawn_blocking(move || {
         std::fs::read(dir.join("settings.json"))
             .ok()

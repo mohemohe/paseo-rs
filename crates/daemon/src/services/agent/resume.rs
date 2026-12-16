@@ -126,39 +126,48 @@ impl AgentService {
         let agent_id = resolution.resolved.ok_or(resolution.error)?;
         register_agent_observer(inner.clone(), ctx, agent_id.clone()).await;
         let existed = timeline_head(&inner, &agent_id).await?.is_some();
-        if let LiveSession::Open(commands) = live_session(&inner, &agent_id).await {
-            let outcome =
-                join_agent_load(inner.clone(), &agent_id, LoadIntent::Refresh(commands)).await;
-            wait_for_agent_load(outcome)
-                .await
-                .map_err(|error| error.message)?;
-        } else {
-            let record = records.iter().find(|record| record.id == agent_id);
-            if record.and_then(stored_resume_session_id).is_none() {
-                if let Some(stamp) = record.and_then(|r| r.archived_at.as_option()) {
-                    self.restore_for_refresh(&agent_id, stamp.clone()).await?;
+        let pending_flush =
+            if let LiveSession::Open(commands) = live_session(&inner, &agent_id).await {
+                let outcome =
+                    join_agent_load(inner.clone(), &agent_id, LoadIntent::Refresh(commands)).await;
+                let completed = completed_load(outcome).await;
+                completed.session.map_err(|error| error.message)?;
+                if let Some(diverged) = completed.history_diverged {
                     let size = timeline_size(&inner, &agent_id).await?;
-                    return Ok((agent_id, size, false));
+                    return Ok((agent_id, size, diverged));
                 }
-                return Err(format!(
-                    "Agent {agent_id} cannot be refreshed because it lacks persistence"
-                ));
-            }
-            let commands = explicit_load(inner.clone(), &agent_id, LoadIntent::RefreshStored)
-                .await
-                .map_err(|error| error.message)?;
-            let _ = commands.send(SessionCommand::FlushPersistedQueue).await;
-        }
+                None
+            } else {
+                let record = records.iter().find(|record| record.id == agent_id);
+                if record.and_then(stored_resume_session_id).is_none() {
+                    if let Some(stamp) = record.and_then(|r| r.archived_at.as_option()) {
+                        self.restore_for_refresh(&agent_id, stamp.clone()).await?;
+                        let size = timeline_size(&inner, &agent_id).await?;
+                        return Ok((agent_id, size, false));
+                    }
+                    return Err(format!(
+                        "Agent {agent_id} cannot be refreshed because it lacks persistence"
+                    ));
+                }
+                let commands = explicit_load(inner.clone(), &agent_id, LoadIntent::RefreshStored)
+                    .await
+                    .map_err(|error| error.message)?;
+                Some(commands)
+            };
         let diverged = if existed {
             let lock = agent_lifecycle_lock(inner.clone(), &agent_id).await;
             let guard = lock.lock().await;
             let result = reconcile_history(&inner, &agent_id).await;
             drop(guard);
             release_agent_lifecycle_lock(inner.clone(), &agent_id, &lock).await;
-            result?
+            result
         } else {
-            false
+            Ok(false)
         };
+        if let Some(commands) = pending_flush {
+            let _ = commands.send(SessionCommand::FlushPersistedQueue).await;
+        }
+        let diverged = diverged?;
         let size = timeline_size(&inner, &agent_id).await?;
         Ok((agent_id, size, diverged))
     }
@@ -499,7 +508,7 @@ pub(super) async fn refresh_live_session(
     inner: &AgentServiceInner,
     agent_id: &str,
     commands: mpsc::Sender<SessionCommand>,
-) -> AgentLoadOutcome {
+) -> Result<(mpsc::Sender<SessionCommand>, bool), AgentResumeError> {
     let (respond, response) = oneshot::channel();
     let result = if commands
         .send(SessionCommand::Refresh { respond })
@@ -512,27 +521,30 @@ pub(super) async fn refresh_live_session(
     } else {
         Err("Agent session is no longer running".into())
     };
-    if let Err(error) = result {
-        if let LiveSession::Closing {
-            generation,
-            torn_down,
-        } = live_session(inner, agent_id).await
-        {
-            wait_for_session_teardown(inner, agent_id, generation, torn_down).await;
+    let diverged = match result {
+        Ok(diverged) => diverged,
+        Err(error) => {
+            if let LiveSession::Closing {
+                generation,
+                torn_down,
+            } = live_session(inner, agent_id).await
+            {
+                wait_for_session_teardown(inner, agent_id, generation, torn_down).await;
+            }
+            return Err(AgentResumeError::new(
+                AgentResumeFailureReason::ClaudeLaunchFailed,
+                error,
+            ));
         }
-        return Err(AgentResumeError::new(
-            AgentResumeFailureReason::ClaudeLaunchFailed,
-            error,
-        ));
-    }
-    Ok(commands)
+    };
+    Ok((commands, diverged))
 }
 
 pub(super) async fn refresh_provider(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
     session: &mut ClaudeAgentSession,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     interrupt_active_turn(session).await?;
     if let Err(error) = settle_and_relaunch(inner.clone(), agent_id, session).await {
         // Launch preparation can fail before relaunch closes the retiring process.
@@ -542,8 +554,15 @@ pub(super) async fn refresh_provider(
         return Err(error);
     }
     publish_idle_session(inner.clone(), agent_id).await;
+    // The load task holds the lifecycle lock and this actor still owns dispatch.
+    // A newly submitted queue row may not yet be in Claude's journal.
+    let history = match timeline_head(&inner, agent_id).await {
+        Ok(Some(_)) => reconcile_history(&inner, agent_id).await,
+        Ok(None) => Ok(false),
+        Err(error) => Err(error),
+    };
     flush_agent_queue(inner, agent_id, session, &mut None).await;
-    Ok(())
+    history
 }
 
 pub(super) async fn publish_idle_session(inner: Arc<AgentServiceInner>, agent_id: &str) {

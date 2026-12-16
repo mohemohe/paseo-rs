@@ -75,6 +75,26 @@ pub fn plan_provider_history(
         }
         previous = Some((id, client, text));
         if let Some(prompt) = owned.get(matched) {
+            // Claude journals a queue batch as one message without client IDs.
+            // A replay that preserves client IDs still matches row by row.
+            if client.is_none() && prompt.0 == id {
+                let batch = &owned[matched..];
+                let count = batch.iter().take_while(|p| p.0 == id).count();
+                if count > 1 {
+                    let Some(parts) = batch[..count]
+                        .iter()
+                        .map(|p| p.1)
+                        .collect::<Option<Vec<_>>>()
+                    else {
+                        return Diverged;
+                    };
+                    if text != Some(parts.join("\n\n").as_str()) {
+                        return Diverged;
+                    }
+                    matched += count;
+                    continue;
+                }
+            }
             if *prompt != (id, text) {
                 return Diverged;
             }
