@@ -12,34 +12,82 @@ use crate::state::{HistoryEntry, HistoryState, State};
 use crate::theme::{Theme, metrics, type_scale};
 use rune_kit::TextInput;
 
-fn section(lang: Lang, updated: &str, now_ms: i64, offset_minutes: i64) -> &'static str {
+const DAY_MS: i64 = 86_400_000;
+
+fn midnight(ms: i64, offset: impl Fn(i64) -> i32) -> i64 {
+    let shift = i64::from(offset(ms)) * 1000;
+    let wall = (ms + shift).div_euclid(DAY_MS) * DAY_MS;
+    // Midnight may precede a daylight-saving transition on the same date.
+    wall - i64::from(offset(wall - shift)) * 1000
+}
+
+fn section(lang: Lang, updated: &str, today: i64, offset: impl Fn(i64) -> i32) -> &'static str {
     let Some(ms) = crate::sidebar_model::iso_millis(updated) else {
-        return tr(lang, "それ以前");
+        return tr(lang, "以前");
     };
-    let day = |time: i64| (time + offset_minutes * 60_000).div_euclid(86_400_000);
-    match day(now_ms) - day(ms) {
-        ..=0 => tr(lang, "今日"),
-        1 => tr(lang, "昨日"),
-        2..=7 => tr(lang, "今週"),
-        8..=30 => tr(lang, "今月"),
-        _ => tr(lang, "それ以前"),
+    // agent-list compares elapsed hours for yesterday, then floors elapsed days.
+    let elapsed = today - midnight(ms, offset);
+    if elapsed <= 0 {
+        tr(lang, "今日")
+    } else if elapsed <= DAY_MS {
+        tr(lang, "昨日")
+    } else {
+        match elapsed / DAY_MS {
+            ..=7 => tr(lang, "今週"),
+            8..=30 => tr(lang, "今月"),
+            _ => tr(lang, "以前"),
+        }
     }
+}
+
+#[test]
+fn history_local_dst_sections() {
+    use crate::sidebar_model::iso_millis;
+    let spring = iso_millis("2026-03-08T07:00:00Z").unwrap();
+    let fall = iso_millis("2026-11-01T06:00:00Z").unwrap();
+    let offset = |ms| {
+        if (spring..fall).contains(&ms) {
+            -4 * 3600
+        } else {
+            -5 * 3600
+        }
+    };
+    let today = |at| midnight(iso_millis(at).unwrap(), offset);
+    // Eight calendar days span 191 hours. A fixed summer offset also shifts
+    // the late evening activity below into the next calendar day.
+    let march = today("2026-03-10T12:00:00Z");
+    assert_eq!(
+        section(Lang::En, "2026-03-02T05:00:00Z", march, offset),
+        "This week"
+    );
+    assert_eq!(
+        section(Lang::En, "2026-03-02T04:30:00Z", march, offset),
+        "This month"
+    );
+    // The previous midnight is 25 hours back, outside upstream's yesterday window.
+    let november = today("2026-11-02T12:00:00Z");
+    assert_eq!(
+        section(Lang::En, "2026-11-01T18:00:00Z", november, offset),
+        "This week"
+    );
 }
 
 #[test]
 fn history_local_date_sections() {
     let now = crate::sidebar_model::iso_millis("2026-12-15T15:01:00Z").unwrap();
     let at = "2026-12-15T14:59:00Z";
-    assert_eq!(section(Lang::Ja, at, now, 540), "昨日");
-    assert_eq!(section(Lang::Ja, at, now, 0), "今日");
+    let jst = |_| 9 * 3600;
+    let today = midnight(now, jst);
+    assert_eq!(section(Lang::Ja, at, today, jst), "昨日");
+    assert_eq!(section(Lang::Ja, at, midnight(now, |_| 0), |_| 0), "今日");
     for (date, label) in [
         ("12-09", "今週"),
         ("12-08", "今月"),
         ("11-16", "今月"),
-        ("11-15", "それ以前"),
+        ("11-15", "以前"),
     ] {
         assert_eq!(
-            section(Lang::Ja, &format!("2026-{date}T00:00:00+09:00"), now, 540),
+            section(Lang::Ja, &format!("2026-{date}T00:00:00+09:00"), today, jst),
             label
         );
     }
@@ -115,14 +163,14 @@ pub(super) fn history_pane(state: &State, t: &Theme, chrome: Chrome) -> El {
                     .unwrap_or_default()
                     .as_millis() as i64
             });
+            let offset = |ms| match state.history_controls.scene_now_ms {
+                Some(_) => (state.history_controls.offset_minutes * 60) as i32,
+                None => rune::LocalTime::at(ms).offset,
+            };
+            let today = midnight(now, offset);
             let mut previous = None;
             for entry in entries {
-                let label = section(
-                    lang,
-                    &entry.updated,
-                    now,
-                    state.history_controls.offset_minutes,
-                );
+                let label = section(lang, &entry.updated, today, offset);
                 if previous != Some(label) {
                     list.push_child(
                         text(label)
@@ -421,5 +469,5 @@ fn english_history() {
     assert!(tree.nodes.iter().any(
         |(_, node)| node.author_id() == Some("history-pane") && node.label() == Some("History")
     ));
-    assert_eq!(section(Lang::En, "", 0, 0), "Older");
+    assert_eq!(section(Lang::En, "", 0, |_| 0), "Older");
 }

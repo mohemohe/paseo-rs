@@ -367,26 +367,11 @@ pub(crate) fn workspace_create_failed(state: &mut State, message: String) {
     });
 }
 
-/// Read the local UTC offset once per visit, outside the render loop.
-fn local_offset_minutes() -> Option<i64> {
-    let output = std::process::Command::new("/bin/date")
-        .arg("+%z")
-        .output()
-        .ok()?;
-    let hhmm = std::str::from_utf8(&output.stdout)
-        .ok()?
-        .trim()
-        .parse::<i64>()
-        .ok()?;
-    Some(hhmm / 100 * 60 + hhmm % 100)
-}
-
 pub(crate) fn open_history(state: &mut State) {
     state.row_menu = None;
     state.open_menu = None;
     state.history_controls.reopening = None;
     state.page = Page::History;
-    state.history_controls.offset_minutes = local_offset_minutes().unwrap_or_default();
     state.history_controls.due = None;
     state.history_controls.next = None;
     state.history = HistoryState::Loading;

@@ -589,21 +589,29 @@ pub fn compact_count(value: u64) -> String {
     value.to_string()
 }
 
-/// Upstream compact age. For older entries retain the calendar date in the supplied offset.
+/// Upstream compact age. The absolute date uses English month names in every locale.
 pub(crate) fn compact_age(at: &str, now_ms: i64) -> Option<String> {
-    let minutes = now_ms.saturating_sub(iso_millis(at)?) / 60_000;
+    compact_age_local(at, now_ms, rune::LocalTime::at)
+}
+
+fn compact_age_local(
+    at: &str,
+    now_ms: i64,
+    local: impl Fn(i64) -> rune::LocalTime,
+) -> Option<String> {
+    let ms = iso_millis(at)?;
+    let minutes = now_ms.saturating_sub(ms) / 60_000;
     Some(match minutes {
         ..=0 => "now".to_owned(),
         1..=59 => format!("{minutes}m"),
         60..=1439 => format!("{}h", minutes / 60),
         1440..=10079 => format!("{}d", minutes / 1440),
         _ => {
-            let mut date = at.trim().split_once(['T', ' '])?.0.split('-');
-            let month = date.nth(1)?.parse::<usize>().ok()?;
-            let day = date.next()?.parse::<u8>().ok()?;
-            let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
-                          "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-            format!("{} {day}", months.get(month.checked_sub(1)?)?)
+            let date = local(ms);
+            let months = [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ];
+            format!("{} {}", months[date.month as usize - 1], date.day)
         }
     })
 }
@@ -613,12 +621,34 @@ fn compact_age_boundaries() {
     let at = "2026-01-05T00:00:00Z";
     let start = iso_millis(at).unwrap();
     for (delta, label) in [
-        (-1, "now"), (59_999, "now"), (60_000, "1m"), (3_599_999, "59m"),
-        (3_600_000, "1h"), (86_400_000, "1d"), (604_799_999, "6d"), (604_800_000, "Jan 5"),
+        (-1, "now"),
+        (59_999, "now"),
+        (60_000, "1m"),
+        (3_599_999, "59m"),
+        (3_600_000, "1h"),
+        (86_400_000, "1d"),
+        (604_799_999, "6d"),
+        (604_800_000, "Jan 5"),
     ] {
-        assert_eq!(compact_age(at, start + delta).as_deref(), Some(label));
+        let age = compact_age_local(at, start + delta, |ms| rune::LocalTime::at_offset(ms, 0));
+        assert_eq!(age.as_deref(), Some(label));
     }
     assert_eq!(compact_age("bad", start), None);
+}
+
+#[test]
+fn compact_age_local_day_rollover() {
+    let at = "2025-12-31T15:00:00Z";
+    let start = iso_millis(at).unwrap();
+    let local = |ms| rune::LocalTime::at_offset(ms, 9 * 3600);
+    assert_eq!(
+        compact_age_local(at, start + 604_799_999, local).as_deref(),
+        Some("6d")
+    );
+    assert_eq!(
+        compact_age_local(at, start + 604_800_000, local).as_deref(),
+        Some("Jan 1")
+    );
 }
 
 /// Milliseconds since the Unix epoch of an ISO-8601 UTC/offset timestamp such as
