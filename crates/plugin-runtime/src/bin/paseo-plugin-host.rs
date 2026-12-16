@@ -118,13 +118,6 @@ fn run() -> i32 {
             return 1;
         }
     };
-    let timeline_writer = Arc::clone(&writer);
-    if let Err(error) = runtime.set_timeline_sink(Arc::new(move |event| {
-        write_event(&timeline_writer, event);
-    })) {
-        write_protocol_error(&writer, &error.to_string());
-        return 1;
-    }
     write_event(
         &writer,
         &PluginHostEvent::Ready {
@@ -132,6 +125,14 @@ fn run() -> i32 {
             methods: runtime.methods(),
         },
     );
+
+    let daemon_writer = Arc::clone(&writer);
+    if let Err(error) = runtime.set_daemon_sink(Arc::new(move |event| {
+        write_event(&daemon_writer, event);
+    })) {
+        write_protocol_error(&writer, &error.to_string());
+        return 1;
+    }
 
     let mut shutdown_request = None;
     for line in lines {
@@ -189,6 +190,12 @@ fn run() -> i32 {
                 method,
                 input,
             } => subscribe(&runtime, &writer, request_id, &method, input),
+            PluginHostCommand::NotificationSendResult { request_id, result } => {
+                if let Err(error) = runtime.notification_send_result(request_id, result) {
+                    write_protocol_error(&writer, &error.to_string());
+                    break;
+                }
+            }
             PluginHostCommand::TimelineAppendResult { request_id, result } => {
                 if let Err(error) = runtime.timeline_append_result(request_id, result) {
                     write_protocol_error(&writer, &error.to_string());

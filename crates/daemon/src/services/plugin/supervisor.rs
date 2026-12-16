@@ -148,6 +148,7 @@ impl Process {
         let (ready, started) = oneshot::channel();
         let supervisor = Supervisor {
             agent,
+            notifications: Default::default(),
             path,
             bundle,
             log,
@@ -305,6 +306,7 @@ impl Process {
 }
 
 struct Supervisor {
+    notifications: super::notifications::Dispatcher,
     agent: Option<AgentService>,
     path: PathBuf,
     bundle: RuntimePluginBundle,
@@ -315,6 +317,20 @@ struct Supervisor {
     calls: mpsc::UnboundedReceiver<Call>,
     ready: Option<oneshot::Sender<Result<(), String>>>,
     generation: u64,
+}
+
+pub(super) async fn append_timeline(
+    agent: Option<AgentService>,
+    plugin_id: String,
+    agent_id: String,
+    item: paseo_protocol::AgentTimelineAppendItem,
+) -> Result<paseo_protocol::AgentTimelineCursor, String> {
+    let plugin_id = paseo_protocol::PluginId::new(plugin_id)?;
+    let agent = agent.ok_or("Plugin has no daemon connection")?;
+    let (seq, epoch) = agent
+        .append_timeline(Some(&plugin_id), &agent_id, item, true)
+        .await?;
+    Ok(paseo_protocol::AgentTimelineCursor { seq, epoch })
 }
 
 impl Supervisor {
@@ -420,7 +436,7 @@ impl Supervisor {
         // the session when the child dies without a subscription.closed.
         // A slow database or subscriber must not stall the child watchdog.
         // Dropping the set cancels outstanding work on a worker restart.
-        let mut appends = tokio::task::JoinSet::new();
+        let mut host_calls = tokio::task::JoinSet::new();
         let mut subscriptions = BTreeMap::<u64, Events>::new();
         let init_deadline = Instant::now() + INITIALIZE_TIMEOUT;
         let mut reason = None;
@@ -457,11 +473,11 @@ impl Supervisor {
                     }
                     break;
                 }
-                Some(reply) = appends.join_next(), if !appends.is_empty() => {
+                Some(reply) = host_calls.join_next(), if !host_calls.is_empty() => {
                     match reply {
                         Ok(command) => { let _ = commands.send(command); }
                         Err(error) => {
-                            reason = Some(format!("plugin append task failed: {error}"));
+                            reason = Some(format!("plugin host call failed: {error}"));
                             break;
                         }
                     }
@@ -495,21 +511,23 @@ impl Supervisor {
                                 self.log.emit(PluginLogStream::Stdout, "[paseo] Plugin restarted");
                             }
                         }
+                        Some(PluginHostEvent::NotificationSend { request_id, input })
+                            if initialized && stopping.is_none() => {
+                            let send = self.notifications.dispatch(
+                                self.agent.clone(), self.bundle.plugin_id.clone(), input,
+                            );
+                            host_calls.spawn(async move {
+                                let result = send.await;
+                                PluginHostCommand::NotificationSendResult { request_id, result }
+                            });
+                        }
                         Some(PluginHostEvent::TimelineAppend { request_id, agent_id, item })
                             if initialized && stopping.is_none() => {
                             // As with upstream's private plugin socket, the supervised bundle
                             // owns the session and the worker cannot choose its identity.
-                            let plugin_id = paseo_protocol::PluginId::new(self.bundle.plugin_id.clone());
-                            let agent = self.agent.clone();
-                            appends.spawn(async move {
-                                let result = async {
-                                    let plugin_id = plugin_id?;
-                                    let agent = agent.ok_or("Plugin has no daemon connection")?;
-                                    let (seq, epoch) = agent.append_timeline(
-                                        Some(&plugin_id), &agent_id, item, true
-                                    ).await?;
-                                    Ok(paseo_protocol::AgentTimelineCursor { seq, epoch })
-                                }.await;
+                            let append = append_timeline(self.agent.clone(), self.bundle.plugin_id.clone(), agent_id, item);
+                            host_calls.spawn(async move {
+                                let result = append.await;
                                 PluginHostCommand::TimelineAppendResult { request_id, result }
                             });
                         }

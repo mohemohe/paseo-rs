@@ -2133,6 +2133,11 @@ pub enum SessionOutboundMessage {
         #[serde(deserialize_with = "crate::json::deserialize_object")]
         payload: Box<WaitForFinishResponsePayload>,
     },
+    #[serde(rename = "plugin.notification")]
+    PluginNotification {
+        #[serde(deserialize_with = "crate::json::deserialize_object")]
+        payload: Box<PluginNotificationPayload>,
+    },
     #[serde(rename = "plugin.catalog.get.response")]
     PluginCatalogGetResponse {
         payload: Box<PluginCatalogGetResponsePayload>,
@@ -5279,6 +5284,7 @@ pub fn read_ws_outbound(text: &str) -> WireDecodeResult<WireRead<WSOutboundMessa
                     | "agent.timeline.rewind"
                     | "agent_attention_required"
                     | "wait_for_finish_response"
+                    | "plugin.notification"
                     | "plugin.catalog.get.response"
                     | "plugin.registry.list.response"
                     | "plugin.registry.get.response"

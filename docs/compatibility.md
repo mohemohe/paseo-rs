@@ -249,6 +249,7 @@ The daemon produces these `session.events.set_subscription.request` kinds:
 - `agent_attention_required`, `agent_permission_request`, `agent_permission_resolved`, `agent.provider_subagents.update`, `agent.background_work.update` and `activity_log`;
 - `project.update`, `checkout_status_update`, `script_status_update` and `workspace_setup_progress`;
 - `status.daemon_config_changed`, `status.plugin_catalog_changed`, `status.plugin_settings_changed` and `status.usage_report_changed`.
+- `plugin.notification` from `server.notifications.send` reaches explicit non-plugin subscribers with `workspace.read`. At most one active subscription with `notifications: true` receives `shouldNotify: true`. Visible focus on the target agent suppresses notification. Plugin push fallback is unsupported.
 
 With `workspace.read`, owned subscribers receive `agent_attention_required` for completion, error and permission attention. Set `notifications: true` to participate in notification selection. Legacy stream delivery uses `agent_stream` with `attention_required`. A suppressed notification still delivers the event with `shouldNotify: false`.
 

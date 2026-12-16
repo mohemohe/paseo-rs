@@ -688,6 +688,39 @@ fn session_events_response_roundtrips_with_optional_subscription_id() {
 }
 
 #[test]
+fn plugin_notification_roundtrips_with_optional_navigation() {
+    let mut message = json!({
+        "type": "plugin.notification",
+        "payload": {
+            "pluginId": "example",
+            "notificationId": "notification-1",
+            "title": "Finished",
+            "body": "",
+            "shouldNotify": false,
+        },
+    });
+    assert!(matches!(
+        assert_outbound_roundtrip(message.clone()),
+        SessionOutboundMessage::PluginNotification { payload } if payload.open.is_none()
+    ));
+    message["payload"]["serverId"] = json!("server-1");
+    message["payload"]["subscriptionId"] = json!("sub-1");
+    message["payload"]["shouldNotify"] = json!(true);
+    message["payload"]["data"] = json!({ "values": [true, null, 42] });
+    for open in [
+        json!({ "type": "agent", "agentId": "agent-1" }),
+        json!({ "type": "workspace", "workspaceId": "workspace-1" }),
+        json!({ "type": "screen", "screenId": "logs" }),
+        json!({ "type": "screen", "screenId": "logs", "params": { "tab": "errors" } }),
+    ] {
+        message["payload"]["open"] = open;
+        assert_outbound_roundtrip(message.clone());
+    }
+    message["payload"]["open"]["params"]["tab"] = json!(1);
+    assert!(decode_ws_outbound(&session(message).to_string()).is_err());
+}
+
+#[test]
 fn agent_attention_required_roundtrips_with_notification() {
     // ws-outbound.test.ts "dedicated attention message".
     let message = assert_outbound_roundtrip(json!({

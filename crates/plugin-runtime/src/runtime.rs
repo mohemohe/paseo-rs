@@ -92,10 +92,10 @@ struct PendingRpc {
 }
 
 enum ControlMessage {
-    TimelineSink(Arc<PluginHostEventSink>),
-    TimelineAppendResult {
+    DaemonSink(Arc<PluginHostEventSink>),
+    DaemonResult {
         request_id: u64,
-        result: Result<paseo_protocol::AgentTimelineCursor, String>,
+        result: Result<Value, String>,
     },
     Invoke {
         method: String,
@@ -275,9 +275,14 @@ impl PluginRuntime {
         })
     }
 
-    /// A process host relays append requests to its supervising daemon.
+    /// Relay worker-originated requests to the owning daemon.
     pub fn set_timeline_sink(&self, sink: Arc<PluginHostEventSink>) -> Result<(), PluginError> {
-        self.enqueue(ControlMessage::TimelineSink(sink))
+        self.set_daemon_sink(sink)
+    }
+
+    /// Connect the worker to its daemon after successful initialization.
+    pub fn set_daemon_sink(&self, sink: Arc<PluginHostEventSink>) -> Result<(), PluginError> {
+        self.enqueue(ControlMessage::DaemonSink(sink))
     }
 
     pub fn timeline_append_result(
@@ -285,7 +290,17 @@ impl PluginRuntime {
         request_id: u64,
         result: Result<paseo_protocol::AgentTimelineCursor, String>,
     ) -> Result<(), PluginError> {
-        self.enqueue(ControlMessage::TimelineAppendResult { request_id, result })
+        let result =
+            result.map(|cursor| serde_json::json!({"seq": cursor.seq, "epoch": cursor.epoch}));
+        self.enqueue(ControlMessage::DaemonResult { request_id, result })
+    }
+
+    pub fn notification_send_result(
+        &self,
+        request_id: u64,
+        result: Result<Value, String>,
+    ) -> Result<(), PluginError> {
+        self.enqueue(ControlMessage::DaemonResult { request_id, result })
     }
 
     /// Queue in wire order. The reply runs on the worker and must not wait on it.
@@ -499,34 +514,30 @@ fn worker_main(
             },
         };
         match command {
-            ControlMessage::TimelineSink(sink) => {
-                worker.state.0.borrow_mut().timeline_sink = Some(sink);
+            ControlMessage::DaemonSink(sink) => {
+                let queued = {
+                    let mut state = worker.state.0.borrow_mut();
+                    state.daemon_sink = Some(sink.clone());
+                    std::mem::take(&mut state.startup_notifications)
+                };
+                for event in queued {
+                    sink(&event);
+                }
             }
-            ControlMessage::TimelineAppendResult { request_id, result } => {
+            ControlMessage::DaemonResult { request_id, result } => {
                 let pending = worker
                     .state
                     .0
                     .borrow_mut()
-                    .timeline_pending
+                    .daemon_pending
                     .remove(&request_id);
                 if let Some(resolvers) = pending {
+                    let result = result.and_then(|value| {
+                        JsValue::from_json(&value, &mut worker.context)
+                            .map_err(|error| error.to_string())
+                    });
                     let (callback, value) = match result {
-                        Ok(cursor) => {
-                            let value =
-                                boa_engine::object::ObjectInitializer::new(&mut worker.context)
-                                    .property(
-                                        js_string!("seq"),
-                                        cursor.seq as f64,
-                                        boa_engine::property::Attribute::all(),
-                                    )
-                                    .property(
-                                        js_string!("epoch"),
-                                        JsString::from(cursor.epoch),
-                                        boa_engine::property::Attribute::all(),
-                                    )
-                                    .build();
-                            (resolvers.resolve, JsValue::from(value))
-                        }
+                        Ok(value) => (resolvers.resolve, value),
                         Err(message) => {
                             let error = JsNativeError::error().with_message(message);
                             let value = error.into_opaque(&mut worker.context);
@@ -534,7 +545,7 @@ fn worker_main(
                         }
                     };
                     let _ = callback.call(&JsValue::undefined(), &[value], &mut worker.context);
-                    let _ = pump_jobs(&mut worker.context, &worker.executor, "timeline append");
+                    let _ = pump_jobs(&mut worker.context, &worker.executor, "daemon response");
                 }
             }
             ControlMessage::Invoke {
@@ -1575,6 +1586,20 @@ fn add_json_size(used: &mut usize, bytes: usize) -> Result<(), JsonSerialization
     }
     *used = next;
     Ok(())
+}
+
+pub(crate) fn notification_input(value: JsValue, context: &mut Context) -> Result<Value, JsError> {
+    // Like plugin-process.ts, transport the JSON snapshot before daemon validation.
+    match serialize_transport(value, "plugin notification", context) {
+        Ok(PluginOutput::Json(Some(input))) => Ok(input),
+        Ok(_) => Err(JsNativeError::error()
+            .with_message("Provider value is not JSON-serializable")
+            .into()),
+        Err(JsonSerializationError::Js(error)) => Err(error),
+        Err(error) => Err(JsNativeError::error()
+            .with_message(serialization_error_as_plugin("notifications.send", error).to_string())
+            .into()),
+    }
 }
 
 pub(crate) fn timeline_item(

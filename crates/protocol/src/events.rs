@@ -3,11 +3,13 @@
 //! Upstream: `packages/protocol/src/messages.ts` (v0.20.3)
 //! `SessionEventSubscriptionSchema`, `SessionEventsSetSubscriptionRequestSchema`,
 //! `SessionEventsSetSubscriptionResponseSchema`, `AgentAttentionRequiredMessageSchema`,
-//! `WaitForFinishRequestSchema` and `WaitForFinishResponseMessageSchema`.
+//! `PluginNotificationMessageSchema`, `WaitForFinishRequestSchema` and `WaitForFinishResponseMessageSchema`.
 
 use crate::agent::{AgentSnapshot, AttentionNotification, AttentionReason};
 use crate::json::RequiredNullable;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
 
 /// Upstream `SessionEventSubscriptionSchema`: connection event streams a client
 /// can own through `session.events.set_subscription.request`.
@@ -184,6 +186,66 @@ pub struct AgentAttentionRequiredPayload {
         skip_serializing_if = "Option::is_none"
     )]
     pub notification: Option<AttentionNotification>,
+}
+
+/// Navigation requested when a plugin notification is opened.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum PluginNotificationOpen {
+    Agent {
+        agent_id: String,
+    },
+    Workspace {
+        workspace_id: String,
+    },
+    Screen {
+        screen_id: String,
+        #[serde(
+            default,
+            deserialize_with = "crate::json::deserialize_optional_nonnull",
+            skip_serializing_if = "Option::is_none"
+        )]
+        params: Option<BTreeMap<String, String>>,
+    },
+}
+
+/// `plugin.notification` payload for one session event subscription.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginNotificationPayload {
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub subscription_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub server_id: Option<String>,
+    pub plugin_id: String,
+    pub notification_id: String,
+    pub title: String,
+    pub body: String,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_object",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub open: Option<PluginNotificationOpen>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub data: Option<BTreeMap<String, Value>>,
+    pub should_notify: bool,
 }
 
 /// `wait_for_finish_request` (without the `type` tag).

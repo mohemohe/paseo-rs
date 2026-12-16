@@ -48,6 +48,10 @@ pub enum PluginHostCommand {
         )]
         input: Option<Value>,
     },
+    NotificationSendResult {
+        request_id: u64,
+        result: Result<Value, String>,
+    },
     TimelineAppendResult {
         request_id: u64,
         result: Result<paseo_protocol::AgentTimelineCursor, String>,
@@ -155,6 +159,10 @@ pub enum PluginHostEvent {
         output: Vec<u8>,
     },
     /// Worker-originated request. Only the supervisor knows the plugin identity.
+    NotificationSend {
+        request_id: u64,
+        input: Value,
+    },
     TimelineAppend {
         request_id: u64,
         agent_id: String,
