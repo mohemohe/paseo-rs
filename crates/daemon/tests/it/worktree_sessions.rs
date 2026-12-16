@@ -64,7 +64,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
-fn init_git_repo(dir: &Path) {
+pub(super) fn init_git_repo(dir: &Path) {
     git(dir, &["init", "-b", "main"]);
     git(dir, &["config", "user.email", "test@example.com"]);
     git(dir, &["config", "user.name", "Test"]);
@@ -578,11 +578,12 @@ async fn failed_agent_launch_removes_created_worktree() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn change_request_sources_stay_unsupported() {
+async fn change_request_sources_report_missing_github_cli() {
     let home = tempfile::tempdir().expect("temp PASEO_HOME");
     let repo = tempfile::tempdir().expect("temp git repository");
     init_git_repo(repo.path());
-    let handle = start_test_daemon(home.path()).await;
+    let handle = crate::workspace_rpc::start(home.path()).await;
+    let expected = "GitHub CLI (gh) is not installed or not in PATH";
     let mut client = connect(handle.local_addr()).await;
 
     let response = create_worktree_workspace(
@@ -596,11 +597,8 @@ async fn change_request_sources_stay_unsupported() {
         }),
     )
     .await;
-    assert_eq!(
-        response.pointer("/payload/code").and_then(Value::as_str),
-        Some("mvp_unsupported"),
-        "change-request sources should be rejected: {response}"
-    );
+    assert_eq!(response["payload"]["error"], expected, "{response}");
+    assert!(response["payload"]["workspace"].is_null());
 
     send_session_message(
         &mut client,
@@ -613,13 +611,7 @@ async fn change_request_sources_stay_unsupported() {
     )
     .await;
     let created = receive_response(&mut client, "agent.create.response", "create-pr-agent").await;
-    assert!(
-        created
-            .pointer("/payload/error")
-            .and_then(Value::as_str)
-            .is_some_and(|error| error.contains("not supported by paseo-rs MVP")),
-        "pull-request agent worktrees should be rejected: {created}"
-    );
+    assert_eq!(created["payload"]["error"], expected, "{created}");
     assert!(worktrees_under(home.path()).is_empty());
     assert!(read_registry(home.path(), "workspaces.json").is_empty());
 

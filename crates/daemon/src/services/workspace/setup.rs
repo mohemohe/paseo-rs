@@ -2,7 +2,7 @@ use super::{SessionContext, WorkspaceService, WorkspaceUpdatePublisher};
 use paseo_core::{
     atomic_file::write_json_file_atomic,
     paseo_config::load_paseo_config,
-    registry::{WorkspaceKind, WorkspaceRecord},
+    registry::{UntrustedWorkspaceSource, WorkspaceKind, WorkspaceRecord, WorkspaceRegistry},
     workspace_provisioning::has_paseo_worktree_metadata_in_git_dir,
 };
 use paseo_protocol::{
@@ -66,7 +66,11 @@ impl Setups {
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().expect("setup state poisoned")
     }
-    pub(super) fn status(&self, id: &str) -> Option<String> {
+    pub(super) fn status(&self, workspace: &WorkspaceRecord) -> Option<String> {
+        if workspace.untrusted_source.is_some() {
+            return Some("blocked".into());
+        }
+        let id = &workspace.workspace_id;
         self.state()
             .snapshots
             .get(id)
@@ -109,7 +113,54 @@ fn progress(update: &Update, subscription_id: Option<String>) -> SessionOutbound
     SessionOutboundMessage::WorkspaceSetupProgress { payload }
 }
 
+fn checkout(workspace: &WorkspaceRecord) -> &str {
+    workspace.worktree_root.as_deref().unwrap_or(&workspace.cwd)
+}
+
+fn initial_snapshot(workspace: &WorkspaceRecord) -> WorkspaceSetupSnapshot {
+    let blocked_source = workspace.untrusted_source.as_ref().map(|source| {
+        paseo_protocol::WorkspaceSetupBlockedSource {
+            kind: paseo_protocol::ChangeRequestKindLiteral,
+            forge: source.forge.clone(),
+            number: paseo_protocol::PositiveU64(source.number),
+            head_repository: source.head_repository.clone(),
+        }
+    });
+    WorkspaceSetupSnapshot {
+        status: if blocked_source.is_some() {
+            Status::Blocked
+        } else {
+            Status::Running
+        },
+        error: None.into(),
+        blocked_source,
+        detail: WorktreeSetupDetail {
+            kind: WorktreeSetupKind,
+            worktree_path: checkout(workspace).to_owned(),
+            branch_name: workspace.branch.clone().unwrap_or_default(),
+            log: String::new(),
+            commands: vec![],
+            truncated: None,
+        },
+    }
+}
+
 impl WorkspaceService {
+    // After restart only the registry retains the approval requirement.
+    async fn blocked_fallback(&self, id: &str) -> Option<WorkspaceSetupSnapshot> {
+        if self.inner.setups.state().snapshots.contains_key(id) {
+            return None;
+        }
+        let registry = self.inner.workspaces.clone();
+        let id = id.to_owned();
+        let record = tokio::task::spawn_blocking(move || registry.get(&id))
+            .await
+            .ok()?
+            .ok()??;
+        record.untrusted_source.as_ref()?;
+        Some(initial_snapshot(&record))
+    }
+
     pub(crate) fn register_setup_source(&self, ctx: &SessionContext, observation: bool) {
         let mut disconnect = ctx.disconnect_watch();
         if observation {
@@ -172,13 +223,15 @@ impl WorkspaceService {
         ctx: &SessionContext,
         request: WorkspaceSetupStatusRequestPayload,
     ) {
+        let fallback = self.blocked_fallback(&request.workspace_id).await;
         let snapshot = self
             .inner
             .setups
             .state()
             .snapshots
             .get(&request.workspace_id)
-            .map(|v| v.snapshot.clone());
+            .map(|v| v.snapshot.clone())
+            .or(fallback);
         ctx.send_session(SessionOutboundMessage::WorkspaceSetupStatusResponse {
             payload: Box::new(WorkspaceSetupStatusResponsePayload {
                 request_id: request.request_id,
@@ -220,10 +273,15 @@ impl WorkspaceService {
             }
         };
         let id = request.workspace_id.clone();
+        let fallback = self.blocked_fallback(&id).await;
         let (snapshot, mut updates) = {
             let state = self.inner.setups.state();
             (
-                state.snapshots.get(&id).map(|v| v.snapshot.clone()),
+                state
+                    .snapshots
+                    .get(&id)
+                    .map(|v| v.snapshot.clone())
+                    .or(fallback),
                 self.inner.setups.updates.subscribe(),
             )
         };
@@ -293,7 +351,7 @@ impl WorkspaceService {
         ctx: &SessionContext,
         request: WorkspaceSetupRunRequestPayload,
     ) {
-        let error = self.start_setup(&request.workspace_id).await.err();
+        let error = self.start_setup(&request.workspace_id, true).await.err();
         ctx.send_session(SessionOutboundMessage::WorkspaceSetupRunResponse {
             payload: Box::new(WorkspaceSetupRunResponsePayload {
                 request_id: request.request_id,
@@ -305,19 +363,47 @@ impl WorkspaceService {
         .await;
     }
 
-    pub(super) async fn start_setup(&self, id: &str) -> Result<(), String> {
+    pub(super) async fn start_setup(&self, id: &str, explicit: bool) -> Result<(), String> {
         let inner = self.inner.clone();
         let key = id.to_owned();
-        let workspace = tokio::task::spawn_blocking(move || inner.workspaces.get(&key))
+        let mut workspace = tokio::task::spawn_blocking(move || inner.workspaces.get(&key))
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?
-            .filter(|w| {
-                w.archived_at.as_option().is_none()
-                    && w.kind == WorkspaceKind::Worktree
-                    && w.is_paseo_owned_worktree
+            .filter(|w| w.archived_at.as_option().is_none())
+            .ok_or_else(|| format!("Workspace not found: {id}"))?;
+        if workspace.kind != WorkspaceKind::Worktree || !workspace.is_paseo_owned_worktree {
+            return Err(format!("Active Paseo worktree not found: {id}"));
+        }
+        if workspace.untrusted_source.is_some() {
+            if !explicit {
+                self.inner
+                    .setups
+                    .publish(&self.update_publisher(), id, &initial_snapshot(&workspace))
+                    .await;
+                return Ok(());
+            }
+            if self.inner.archives.archiving_at(id).is_some() || self.inner.setups.state().shutdown
+            {
+                return Err("Workspace is closing".into());
+            }
+            let root = checkout(&workspace).to_owned();
+            let guard = self.inner.base_branch_locks.lock(root.clone()).await;
+            let registry = self.inner.workspaces.clone();
+            let key = id.to_owned();
+            let cleared = tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                approve_checkout(&registry, &key, Path::new(&root))
             })
-            .ok_or_else(|| format!("Active Paseo worktree not found: {id}"))?;
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+            let mut state = self.inner.setups.state();
+            for key in cleared {
+                state.snapshots.remove(&key);
+            }
+            workspace.untrusted_source = None;
+        }
         let (cancel, mut stop) = watch::channel(false);
         let mut state = self.inner.setups.state();
         if state.shutdown || self.inner.archives.archiving_at(id).is_some() {
@@ -331,22 +417,7 @@ impl WorkspaceService {
         tokio::spawn(async move {
             let id = &workspace.workspace_id;
             let setups = &publisher.inner.setups;
-            let mut snapshot = WorkspaceSetupSnapshot {
-                status: Status::Running,
-                error: None.into(),
-                blocked_source: None,
-                detail: WorktreeSetupDetail {
-                    kind: WorktreeSetupKind,
-                    worktree_path: workspace
-                        .worktree_root
-                        .clone()
-                        .unwrap_or_else(|| workspace.cwd.clone()),
-                    branch_name: workspace.branch.clone().unwrap_or_default(),
-                    log: String::new(),
-                    commands: vec![],
-                    truncated: None,
-                },
-            };
+            let mut snapshot = initial_snapshot(&workspace);
             setups.publish(&publisher, id, &snapshot).await;
             let result = execute(&publisher, &workspace, &mut snapshot, &mut stop).await;
             snapshot.status = if result.is_ok() {
@@ -362,8 +433,59 @@ impl WorkspaceService {
     }
 }
 
-// Keep the port with the Git worktree, including across daemon restarts.
-fn runtime_port(root: &Path) -> io::Result<u16> {
+fn approve_checkout(
+    registry: &WorkspaceRegistry,
+    id: &str,
+    root: &Path,
+) -> io::Result<Vec<String>> {
+    let records = registry.list_all()?;
+    if !records.iter().any(|w| {
+        w.workspace_id == id
+            && w.archived_at.as_option().is_none()
+            && Path::new(checkout(w)) == root
+    }) {
+        return Err(io::Error::other(format!("Workspace not found: {id}")));
+    }
+    let root = root.canonicalize()?;
+    // Leave all registry gates intact if the durable metadata write fails.
+    set_untrusted_source(&root, None)?;
+    let mut cleared = Vec::new();
+    let now = super::iso8601_utc_now();
+    for record in records {
+        if record.untrusted_source.is_some()
+            && (record.workspace_id == id
+                || Path::new(checkout(&record))
+                    .canonicalize()
+                    .is_ok_and(|p| p == root))
+        {
+            registry.update_with(&record.workspace_id, |w| {
+                w.untrusted_source = None;
+                w.updated_at = now.clone();
+            })?;
+            cleared.push(record.workspace_id);
+        }
+    }
+    Ok(cleared)
+}
+
+pub(super) fn set_untrusted_source(
+    root: &Path,
+    source: Option<&UntrustedWorkspaceSource>,
+) -> io::Result<()> {
+    let path = git_admin_dir(root)?.join("paseo/worktree.json");
+    let mut metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    let object = metadata
+        .as_object_mut()
+        .ok_or_else(|| io::Error::other("Invalid worktree metadata"))?;
+    if let Some(source) = source {
+        object.insert("untrustedSource".into(), serde_json::to_value(source)?);
+    } else if object.remove("untrustedSource").is_none() {
+        return Ok(());
+    }
+    write_json_file_atomic(&path, &metadata)
+}
+
+fn git_admin_dir(root: &Path) -> io::Result<std::path::PathBuf> {
     let git = std::fs::read_to_string(root.join(".git"))?;
     let dir = root.join(
         git.trim()
@@ -371,6 +493,12 @@ fn runtime_port(root: &Path) -> io::Result<u16> {
             .ok_or_else(|| io::Error::other("Invalid worktree gitdir"))?
             .trim(),
     );
+    Ok(dir)
+}
+
+// Keep the port with the Git worktree, including across daemon restarts.
+fn runtime_port(root: &Path) -> io::Result<u16> {
+    let dir = git_admin_dir(root)?;
     let path = dir.join("paseo/worktree.json");
     let mut metadata = if has_paseo_worktree_metadata_in_git_dir(&dir) {
         Some(serde_json::from_slice::<serde_json::Value>(

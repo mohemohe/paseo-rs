@@ -151,3 +151,40 @@ async fn desktop_setup_progress_and_script_lifecycle() {
     handle.done.recv_timeout(TIMEOUT).unwrap();
     daemon.shutdown().await.unwrap();
 }
+
+#[test]
+fn blocked_setup_shows_warning_and_run_failure_inline() {
+    let mut state = State::default();
+    let scene = paseo_desktop::spec()
+        .scenes
+        .iter()
+        .find(|scene| scene.0 == "setup-completed")
+        .unwrap()
+        .1;
+    scene(&mut state);
+    let id = state.selected_workspace.clone();
+    state.setup.snapshots.insert(id.clone(), serde_json::from_value(json!({
+        "status":"blocked", "error":null,
+        "blockedSource":{"kind":"change_request","forge":"github","number":91,"headRepository":"fork/project"},
+        "detail":{"type":"worktree_setup","worktreePath":"/repo","branchName":"topic","commands":[],"log":""}
+    })).unwrap());
+    let mut rt = Runtime::new(
+        state,
+        paseo_desktop::view,
+        (1280.0, 800.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.find("workspace-setup-blocked").is_some());
+    assert!(rt.find("setup-run").is_some());
+    assert!(rt.find("setup-run-error").is_none());
+    // No bridge is attached to the headless scene. The failed send must allow retry.
+    rt.click("setup-run");
+    rt.frame(0.0);
+    assert!(rt.find("setup-run-error").is_some());
+    assert!(rt.find("workspace-setup-blocked").is_some());
+    assert_eq!(
+        rt.state.setup.snapshots[&id].status,
+        WorkspaceSetupStatus::Blocked
+    );
+}

@@ -14,6 +14,7 @@ pub enum SetupCommand {
 pub enum SetupUpdate {
     Descriptor(String, bool, Vec<WorkspaceScript>),
     Snapshot(String, Option<WorkspaceSetupSnapshot>),
+    RunResult(String, Option<String>),
     Scripts(String, Vec<WorkspaceScript>),
     Script(String, WorkspaceScript),
 }
@@ -85,10 +86,7 @@ impl DirectoryState {
                 SetupUpdate::Snapshot(p.workspace_id.clone(), Some(p.snapshot.clone()))
             }
             WorkspaceSetupRunResponse { payload: p } => {
-                if let Some(error) = p.error.as_option() {
-                    emit(events, waker, tab_error(error.clone()));
-                }
-                return true;
+                SetupUpdate::RunResult(p.workspace_id.clone(), p.error.as_option().cloned())
             }
             ScriptStatusUpdate { payload: p } => {
                 SetupUpdate::Scripts(p.workspace_id.clone(), p.scripts.clone())

@@ -34,9 +34,16 @@ pub(super) fn panel(state: &State, t: &Theme) -> El {
     let id = &state.selected_workspace;
     let snapshot = state.setup.snapshots.get(id);
     let status = snapshot.map(|s| &s.status);
+    let blocked = snapshot
+        .filter(|s| s.status == Status::Blocked)
+        .and_then(|s| s.blocked_source.as_ref());
+    let pending = state.setup.pending_runs.contains(id);
     let (label, ink) = match status {
         Some(Status::Completed) => ("完了", t.status_success),
         Some(Status::Failed) => ("失敗", t.status_danger),
+        Some(Status::Blocked) if blocked.is_some() => {
+            ("セットアップはブロックされました", t.status_warning)
+        }
         Some(Status::Blocked) => ("ブロック中", t.status_warning),
         Some(Status::Running) => ("実行中", t.accent),
         None => ("待機中", t.foreground_muted),
@@ -52,21 +59,27 @@ pub(super) fn panel(state: &State, t: &Theme) -> El {
         )
         .child(text(label).font(type_scale::base_medium()).color(ink))
         .child(spacer());
-    if state.host_supports("workspaceSetupRun") {
-        let title = if snapshot.is_some() {
+    let run_button = || {
+        let title = if pending {
+            "セットアップを開始中…"
+        } else if snapshot.is_some() && blocked.is_none() {
             "セットアップを再実行"
         } else {
             "セットアップを実行"
         };
-        header.push_child(super::action_button(
+        super::action_button(
             "setup-run",
             title,
             title,
-            !matches!(status, Some(Status::Running)),
+            !pending && !matches!(status, Some(Status::Running)),
             t.surface3,
             t.foreground,
             |s, _| s.setup_action(SetupCommand::Run(s.selected_workspace.clone())),
-        ));
+        )
+    };
+    let can_run = state.host_supports("workspaceSetupRun");
+    if can_run && blocked.is_none() {
+        header.push_child(run_button());
     }
     let mut panel = col()
         .key("workspace-setup-panel")
@@ -76,6 +89,35 @@ pub(super) fn panel(state: &State, t: &Theme) -> El {
         .padding(24.0)
         .gap(14.0)
         .child(header);
+    if let Some(source) = blocked {
+        let mut notice = col()
+            .key("workspace-setup-blocked")
+            .w_full()
+            .padding(12.0)
+            .gap(10.0)
+            .border(1.0, t.status_warning)
+            .radius(8.0)
+            .fill(t.surface2)
+            .child(text("セットアップは実行されませんでした").font(type_scale::base_medium()).color(t.status_warning).w_full().wrap())
+            .child(text(format!("このPRは別のリポジトリ {} からのものです。セットアップとスクリプトは未確認のコードを実行する可能性があります。", source.head_repository)).color(t.foreground).w_full().wrap());
+        if can_run {
+            notice.push_child(run_button());
+        }
+        panel.push_child(notice);
+    }
+    if let Some(error) = state.setup.run_errors.get(id) {
+        panel.push_child(
+            text(error.clone())
+                .key("setup-run-error")
+                .color(t.destructive)
+                .w_full()
+                .wrap()
+                .selectable(true),
+        );
+    }
+    if blocked.is_some() {
+        return panel;
+    }
     let Some(snapshot) = snapshot else {
         return panel.child(text("セットアップの記録はありません").color(t.foreground_muted));
     };

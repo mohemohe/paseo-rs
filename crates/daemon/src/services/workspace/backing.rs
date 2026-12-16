@@ -250,7 +250,11 @@ fn restore_checkout(
         if !workspace.is_paseo_owned_worktree {
             return Ok(());
         }
-        write_paseo_worktree_metadata(root, &name, base.as_deref())
+        write_paseo_worktree_metadata(root, &name, base.as_deref())?;
+        if let Some(source) = &workspace.untrusted_source {
+            super::setup::set_untrusted_source(root, Some(source))?;
+        }
+        Ok(())
     };
     if let Err(error) = validate() {
         // Only roll back a clean checkout this invocation created.
@@ -468,7 +472,8 @@ fn remove(
         .into_iter()
         .filter_map(|agent| agent.workspace_id)
         .collect();
-    if workspaces.list_all()?.iter().any(|record| {
+    let records = workspaces.list_all()?;
+    if records.iter().any(|record| {
         active_ids.contains(&record.workspace_id) && record.references_checkout(&root)
     }) {
         return Err(io::Error::other("The checkout still has active agents."));
@@ -484,7 +489,20 @@ fn remove(
     if canceled.load(Ordering::Acquire) {
         return Ok(None);
     }
-    match run_teardown(&root, repo, workspace, &expected.teardown_cwds)? {
+    // The final archive can include teardown targets from sibling workspaces.
+    let blocked = workspace.untrusted_source.is_some()
+        || records.iter().any(|record| {
+            record.untrusted_source.is_some()
+                && Path::new(&normalize_path_for_identity(
+                    record.worktree_root.as_deref().unwrap_or(&record.cwd),
+                )) == root
+        });
+    let teardown = if blocked {
+        Teardown::Skipped
+    } else {
+        run_teardown(&root, repo, workspace, &expected.teardown_cwds)?
+    };
+    match teardown {
         Teardown::Failed => return Ok(Some(false)),
         Teardown::Completed => {
             // Lifecycle scripts can modify the checkout or create a nested worktree.

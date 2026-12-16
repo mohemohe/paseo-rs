@@ -388,6 +388,13 @@ impl WorkspaceService {
         // after waiting for another start and before committing the plan.
         let _gate = scripts.gates.lock(id.to_owned()).await;
         let w = self.script_workspace(id).await?;
+        if let Some(source) = &w.untrusted_source {
+            let noun = if source.forge == "gitlab" { "MR" } else { "PR" };
+            return Err(format!(
+                "Scripts are blocked for {noun} #{} from {}. Run setup to allow them.",
+                source.number, source.head_repository
+            ));
+        }
         let config = load_paseo_config(Path::new(&w.cwd))
             .map_err(|e| e.to_string())?
             .unwrap_or_default();

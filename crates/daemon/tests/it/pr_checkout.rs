@@ -45,7 +45,7 @@ impl Fixture {
         git(&seed, &["config", "user.email", "test@example.invalid"]);
         fs::write(
             seed.join("paseo.json"),
-            r#"{"worktree":{"setup":"echo ready > setup-marker"}}"#,
+            r#"{"worktree":{"setup":"echo ready > setup-marker"},"scripts":{"check":{"command":"touch script-marker"}}}"#,
         )
         .unwrap();
         git(&seed, &["add", "paseo.json"]);
@@ -97,7 +97,7 @@ esac
         let daemon = start_daemon_with_integrations(config, integrations)
             .await
             .unwrap();
-        let client = Client::connect(&daemon, None).await;
+        let client = setup_client(&daemon, false).await;
         Self {
             root,
             repo,
@@ -158,19 +158,38 @@ esac
             git(&path, &["config", "remote.paseo-pr-7.push"]),
             "HEAD:refs/heads/feature"
         );
-        // The creation response can precede automatic setup. A started setup
-        // retains a snapshot even after its command finishes.
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        let status = self
-            .client
-            .request(
-                json!({"type":"workspace_setup_status_request","workspaceId":id}),
-                "workspace_setup_status_response",
-            )
-            .await;
-        assert_eq!(status["snapshot"], Value::Null, "{status}");
+        let snapshot = setup_status(&mut self.client, id).await;
+        assert_eq!(snapshot["status"], "blocked", "{snapshot}");
+        assert_eq!(snapshot["blockedSource"], expected);
+        assert_eq!(snapshot["detail"]["commands"], json!([]));
+        assert_eq!(snapshot["detail"]["log"], "");
+        assert_eq!(snapshot["error"], Value::Null);
         assert!(!path.join("setup-marker").exists());
     }
+}
+
+async fn setup_client(daemon: &DaemonHandle, observe: bool) -> Client {
+    Client::connect_with_capabilities(
+        daemon,
+        None,
+        Some(json!({
+            "owned_subscriptions": true,
+            "workspace_setup_blocked": true,
+            "workspace_setup_observation": observe,
+        })),
+    )
+    .await
+    .0
+}
+
+async fn setup_status(client: &mut Client, id: &Value) -> Value {
+    client
+        .request(
+            json!({"type":"workspace_setup_status_request","workspaceId":id}),
+            "workspace_setup_status_response",
+        )
+        .await["snapshot"]
+        .clone()
 }
 
 fn metadata(path: &Path) -> Value {
@@ -226,11 +245,83 @@ async fn legacy_number_implies_checkout() {
 }
 
 #[tokio::test]
-async fn fork_checkout_skips_setup() {
+async fn fork_checkout_blocks_automation_until_approved_after_restart() {
     let mut f = Fixture::new(true).await;
     let reply = f.create(json!({"checkoutSource":source()})).await;
     f.check_fork(&reply, "dev/feature").await;
+    let id = &reply["workspace"]["id"];
+    let path = Path::new(reply["workspace"]["workspaceDirectory"].as_str().unwrap());
+    drop(f.client);
     f.daemon.shutdown().await.unwrap();
+
+    let home = f.root.path().join("home");
+    let daemon = crate::workspace_rpc::start(&home).await;
+    let mut client = setup_client(&daemon, true).await;
+    let blocked = setup_status(&mut client, id).await;
+    assert_eq!(blocked["status"], "blocked", "{blocked}");
+    assert_eq!(blocked["blockedSource"], metadata(path)["untrustedSource"]);
+    let subscription = client
+        .request(
+            json!({"type":"workspace.setup.subscribe.request","workspaceId":id}),
+            "workspace.setup.subscribe.response",
+        )
+        .await;
+    assert_eq!(subscription["snapshot"], blocked);
+    let script = client
+        .request(
+            json!({"type":"workspace.script.start.request","workspaceId":id,"scriptName":"check"}),
+            "workspace.script.start.response",
+        )
+        .await;
+    assert_eq!(
+        script["error"],
+        "Scripts are blocked for PR #7 from Dev/widgets. Run setup to allow them."
+    );
+    assert!(!path.join("script-marker").exists());
+    assert!(!path.join("setup-marker").exists());
+
+    // A metadata failure must leave the registry blocked and approval retryable.
+    let admin = git(path, &["rev-parse", "--absolute-git-dir"]);
+    let file = Path::new(&admin).join("paseo/worktree.json");
+    let original = fs::read(&file).unwrap();
+    fs::write(&file, b"{").unwrap();
+    let rejected = client
+        .request(
+            json!({"type":"workspace.setup.run.request","workspaceId":id}),
+            "workspace.setup.run.response",
+        )
+        .await;
+    assert_eq!(rejected["started"], false, "{rejected}");
+    assert!(rejected["error"].is_string());
+    assert_eq!(setup_status(&mut client, id).await, blocked);
+    assert!(!path.join("setup-marker").exists());
+    fs::write(&file, original).unwrap();
+
+    let run = client
+        .request(
+            json!({"type":"workspace.setup.run.request","workspaceId":id}),
+            "workspace.setup.run.response",
+        )
+        .await;
+    assert_eq!(run["started"], true, "{run}");
+    assert_eq!(run["error"], Value::Null);
+    loop {
+        let event = client.event("workspace_setup_progress").await;
+        if event["status"] != "running" {
+            assert_eq!(event["status"], "completed", "{event}");
+            break;
+        }
+    }
+    let completed = setup_status(&mut client, id).await;
+    assert_eq!(completed["status"], "completed");
+    assert!(completed.get("blockedSource").is_none());
+    assert!(path.join("setup-marker").exists());
+    assert!(metadata(path).get("untrustedSource").is_none());
+    let records: Vec<Value> =
+        serde_json::from_slice(&fs::read(home.join("projects/workspaces.json")).unwrap()).unwrap();
+    let record = records.iter().find(|r| r["workspaceId"] == *id).unwrap();
+    assert!(record.get("untrustedSource").is_none());
+    daemon.shutdown().await.unwrap();
 }
 
 #[tokio::test]

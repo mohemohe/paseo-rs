@@ -964,6 +964,9 @@ fn teardown_at(
     let metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(
         Path::new(admin.trim_end()).join("paseo/worktree.json"),
     )?)?;
+    if !metadata["untrustedSource"].is_null() {
+        return Ok(Teardown::Skipped);
+    }
     let port = metadata["runtime"]["worktreePort"]
         .as_u64()
         .and_then(|n| u16::try_from(n).ok())

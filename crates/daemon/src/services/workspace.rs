@@ -949,23 +949,12 @@ impl WorkspaceUpdatePublisher {
         &self.inner.git
     }
 
-    async fn workspace_is_untrusted(&self, workspace_id: &str) -> bool {
-        let registry = self.inner.workspaces.clone();
-        let id = workspace_id.to_owned();
-        // Only start setup automatically when the registry confirms the source is trusted.
-        !matches!(tokio::task::spawn_blocking(move || registry.get(&id)).await,
-            Ok(Ok(Some(record))) if record.untrusted_source.is_none())
-    }
-
     pub(crate) async fn schedule_worktree_setup(&self, workspace_id: &str) {
-        if self.workspace_is_untrusted(workspace_id).await {
-            return;
-        }
         let service = WorkspaceService {
             agents: None,
             inner: self.inner.clone(),
         };
-        if let Err(error) = service.start_setup(workspace_id).await {
+        if let Err(error) = service.start_setup(workspace_id, false).await {
             eprintln!("Failed to start workspace setup: {error}");
         }
     }
@@ -1630,7 +1619,7 @@ fn run_create_flow(
     let descriptor = describe_workspace_record(
         &workspace_record,
         project_ref,
-        inner.setups.status(&workspace_record.workspace_id),
+        inner.setups.status(&workspace_record),
         &inner.scripts,
     );
     creation::publish(
@@ -1981,7 +1970,7 @@ impl WorkspaceServiceInner {
         let mut descriptor = describe_workspace_record(
             workspace,
             project,
-            self.setups.status(&workspace.workspace_id),
+            self.setups.status(workspace),
             &self.scripts,
         );
         descriptor.archiving_at = self.archives.archiving_at(&workspace.workspace_id);

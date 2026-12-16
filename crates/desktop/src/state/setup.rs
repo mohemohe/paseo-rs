@@ -7,6 +7,8 @@ pub struct SetupState {
     pub snapshots: BTreeMap<String, WorkspaceSetupSnapshot>,
     pub scripts: BTreeMap<String, Vec<WorkspaceScript>>,
     pub(crate) expanded: BTreeMap<(String, u64), bool>,
+    pub(crate) pending_runs: BTreeSet<String>,
+    pub(crate) run_errors: BTreeMap<String, String>,
     status: BTreeSet<String>,
     observed: BTreeSet<String>,
     updates: Option<Receiver<SetupUpdate>>,
@@ -28,6 +30,14 @@ impl SetupState {
             }
             SetupUpdate::Snapshot(id, None) => {
                 self.snapshots.remove(&id);
+            }
+            SetupUpdate::RunResult(id, error) => {
+                self.pending_runs.remove(&id);
+                if let Some(error) = error {
+                    self.run_errors.insert(id, error);
+                } else {
+                    self.run_errors.remove(&id);
+                }
             }
             SetupUpdate::Scripts(id, scripts) => {
                 self.scripts.insert(id, scripts);
@@ -116,7 +126,18 @@ impl State {
     }
 
     pub(crate) fn setup_action(&mut self, command: SetupCommand) {
-        if !send_host_command(self, BridgeCommand::Setup(command)) && self.live_mode {
+        if let SetupCommand::Run(id) = command {
+            if !self.setup.pending_runs.insert(id.clone()) {
+                return;
+            }
+            self.setup.run_errors.remove(&id);
+            if !send_host_command(self, BridgeCommand::Setup(SetupCommand::Run(id.clone()))) {
+                self.setup.apply(SetupUpdate::RunResult(
+                    id,
+                    Some("ホストが接続されていません".into()),
+                ));
+            }
+        } else if !send_host_command(self, BridgeCommand::Setup(command)) && self.live_mode {
             crate::sidebar_archive::toast(self, "ホストが接続されていません");
         }
     }
@@ -153,6 +174,32 @@ mod desktop_setup {
         );
         state.setup.apply(SetupUpdate::Snapshot(id.clone(), None));
         assert!(!state.setup.snapshots.contains_key(&id));
+    }
+
+    #[test]
+    fn run_waits_for_response_and_allows_retry() {
+        let mut state = State::default();
+        let id = state.selected_workspace.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.bridge_commands = Some(tx);
+        state.connection = ConnectionStatus::Connected {
+            endpoint: "test".into(),
+        };
+        state.setup_action(SetupCommand::Run(id.clone()));
+        state.setup_action(SetupCommand::Run(id.clone()));
+        assert!(matches!(rx.try_recv(), Ok(BridgeCommand::Setup(SetupCommand::Run(w))) if w == id));
+        assert!(rx.try_recv().is_err());
+        assert!(state.setup.pending_runs.contains(&id));
+        state.setup.apply(SetupUpdate::RunResult(
+            id.clone(),
+            Some("cannot write metadata".into()),
+        ));
+        assert!(!state.setup.pending_runs.contains(&id));
+        assert_eq!(state.setup.run_errors[&id], "cannot write metadata");
+        state.setup_action(SetupCommand::Run(id.clone()));
+        assert!(!state.setup.run_errors.contains_key(&id));
+        state.setup.apply(SetupUpdate::RunResult(id.clone(), None));
+        assert!(!state.setup.pending_runs.contains(&id));
     }
 
     #[test]

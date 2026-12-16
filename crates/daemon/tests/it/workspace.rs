@@ -806,10 +806,11 @@ async fn nonexistent_directory_receives_rpc_error() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn change_request_worktree_source_receives_mvp_unsupported_rpc_error() {
+async fn legacy_pr_number_reports_missing_github_cli() {
     let home = tempfile::tempdir().expect("temp PASEO_HOME");
     let workspace_dir = tempfile::tempdir().expect("temp workspace directory");
-    let handle = start_test_daemon(&home).await;
+    crate::worktree_sessions::init_git_repo(workspace_dir.path());
+    let handle = crate::workspace_rpc::start(home.path()).await;
     let mut client = connect_with_hello(&handle).await;
 
     send_json(
@@ -829,16 +830,12 @@ async fn change_request_worktree_source_receives_mvp_unsupported_rpc_error() {
     )
     .await;
 
-    match receive_outbound(&mut client).await {
-        WSOutboundMessage::Session {
-            message: SessionOutboundMessage::RpcError { payload },
-        } => {
-            assert_eq!(payload.request_id, "create-worktree");
-            assert_eq!(payload.code.as_deref(), Some("mvp_unsupported"));
-            assert!(payload.error.contains("not supported by paseo-rs MVP"));
-        }
-        other => panic!("expected rpc_error, received {other:?}"),
-    }
+    let result = receive_rpc_error(&mut client).await;
+    assert_eq!(result.request_id, "create-worktree");
+    assert_eq!(
+        result.error,
+        "GitHub CLI (gh) is not installed or not in PATH"
+    );
 
     shutdown_cleanly(handle).await;
 }
