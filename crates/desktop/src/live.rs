@@ -256,6 +256,12 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     state.host_providers = Some(entries);
                 }
             }
+            BridgeEvent::ConnectedHosts { server_id, result } => {
+                crate::state::apply_connected_hosts(state, server_id, result);
+            }
+            BridgeEvent::ConnectedHostChange { server_id, result } => {
+                crate::state::apply_connected_host_change(state, server_id, result);
+            }
             BridgeEvent::HostProviderChange { server_id, result, removed } => {
                 if crate::state::host_id(state) == Some(&server_id) {
                     let settings = &mut state.provider_settings;

@@ -69,6 +69,10 @@ pub(super) fn daemon_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<E
                 t,
             )),
         )
+        .children(
+            (state.host_supports("connectedHosts") && state.managed_host.is_none())
+                .then(|| connected_hosts::host_card(state, t)),
+        )
         .child(host_controls(state, t, kit))
         .child(
             section("settings-host-content-section", "このホスト", t).child(card(
@@ -299,6 +303,100 @@ mod tests {
         );
         rt.frame(0.0);
         (rt, rx)
+    }
+
+    fn connected_hosts_settings() -> (rune::Runtime<State>, mpsc::Receiver<BridgeCommand>) {
+        let (mut rt, rx) = daemon_settings(false);
+        assert!(rt.find("settings-connected-hosts-card").is_none());
+        rt.update(|s, _| {
+            s.server_info
+                .as_mut()
+                .unwrap()
+                .features
+                .insert("connectedHosts".into());
+            s.connected_hosts = crate::state::sample_connected_hosts();
+        });
+        rt.frame(0.0);
+        (rt, rx)
+    }
+
+    #[test]
+    fn connected_hosts_add_trims_and_keeps_dialog_on_error() {
+        let (mut rt, rx) = connected_hosts_settings();
+        rt.click("connected-host-add");
+        rt.click("connected-host-add-confirm");
+        assert!(rx.try_recv().is_err());
+        rt.click("connected-host-connection");
+        rt.paste(" build.local:6767 ");
+        rt.click("connected-host-label");
+        rt.paste(" Build ");
+        rt.click("connected-host-add-confirm");
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BridgeCommand::AddConnectedHost {
+                server_id: "test-host".into(),
+                connection: "build.local:6767".into(),
+                label: Some("Build".into())
+            }
+        );
+        rt.update(|s, _| crate::state::apply_connected_host_change(s, "other".into(), Ok(())));
+        assert!(rt.state.host_management.pending && rt.state.host_management.adding);
+        let error = "duplicate_host: Already registered";
+        rt.update(|s, _| {
+            crate::state::apply_connected_host_change(s, "test-host".into(), Err(error.into()))
+        });
+        rt.frame(0.0);
+        assert!(
+            rt.accessibility_tree()
+                .nodes
+                .iter()
+                .any(
+                    |(_, node)| node.author_id() == Some("connected-host-dialog-error")
+                        && node.label() == Some(error)
+                )
+        );
+        rt.update(|s, _| s.host_management.label = rune::TextEdit::new("  "));
+        rt.frame(0.0);
+        rt.click("connected-host-add-confirm");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(BridgeCommand::AddConnectedHost { label: None, .. })
+        ));
+        rt.update(|s, _| crate::state::apply_connected_host_change(s, "test-host".into(), Ok(())));
+        rt.frame(0.0);
+        assert!(rt.find("connected-host-connection").is_none());
+    }
+
+    #[test]
+    fn connected_hosts_toggle_sends_patch_to_manager() {
+        let (mut rt, rx) = connected_hosts_settings();
+        rt.click("connected-host-enabled-reg-online");
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BridgeCommand::UpdateConnectedHost {
+                server_id: "test-host".into(),
+                registration_id: "reg-online".into(),
+                enabled: Some(false),
+                label: None
+            }
+        );
+    }
+
+    #[test]
+    fn connected_hosts_remove_requires_confirmation() {
+        let (mut rt, rx) = connected_hosts_settings();
+        rt.click("connected-host-remove-reg-online");
+        rt.click("connected-host-cancel");
+        rt.click("connected-host-remove-reg-online");
+        assert!(rx.try_recv().is_err());
+        rt.click("connected-host-remove-confirm");
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BridgeCommand::RemoveConnectedHost {
+                server_id: "test-host".into(),
+                registration_id: "reg-online".into()
+            }
+        );
     }
 
     #[test]

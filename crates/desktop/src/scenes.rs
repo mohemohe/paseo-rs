@@ -250,6 +250,26 @@ pub(crate) fn settings_scene(state: &mut State) {
     open_settings(state);
 }
 
+fn connected_hosts_scene(state: &mut State) {
+    settings_scene(state);
+    crate::state::apply_server_info(
+        state,
+        crate::state::ServerInfoView {
+            server_id: "demo".into(),
+            hostname: Some("MacBook Pro".into()),
+            version: Some("0.20.3".into()),
+            features: ["connectedHosts".into()].into(),
+        },
+    );
+    state.connected_hosts = crate::state::sample_connected_hosts();
+    select_settings_section(state, SettingsSection::Daemon);
+}
+
+fn host_picker_scene(state: &mut State) {
+    connected_hosts_scene(state);
+    state.host_management.picker_open = true;
+}
+
 pub(crate) fn provider_detail_scene(state: &mut State) {
     settings_scene(state);
     state.server_info = Some(crate::state::ServerInfoView {
@@ -1072,6 +1092,8 @@ pub(crate) static SCENES: SceneTable = &[
         state.onboarding = crate::state::Onboarding::Appearance;
     }),
     ("settings", settings_scene),
+    ("settings-host-picker", host_picker_scene),
+    ("settings-connected-hosts", connected_hosts_scene),
     ("provider-detail", provider_detail_scene),
     ("settings-plugins", settings_plugins_scene),
     ("history", history_scene),

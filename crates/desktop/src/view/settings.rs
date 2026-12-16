@@ -6,6 +6,7 @@
 mod about;
 mod appearance;
 mod chat;
+mod connected_hosts;
 mod daemon;
 mod gallery;
 mod general;
@@ -57,6 +58,7 @@ pub(super) fn settings_page(
         SettingsSection::Daemon => daemon::daemon_page(state, t, kit, layer),
         SettingsSection::Plugins => plugins_page(state, t, kit, layer),
     };
+    connected_hosts::dialogs(state, t, kit, layer);
     let mut detail = col()
         .key("settings-detail")
         .grow(1.0)
@@ -91,11 +93,17 @@ pub(super) fn settings_page(
         .label("Settings")
         .w_full()
         .h_full()
-        .child(settings_sidebar(state, t, chrome))
+        .child(settings_sidebar(state, t, chrome, kit, layer))
         .child(detail)
 }
 
-fn settings_sidebar(state: &State, t: &Theme, chrome: Chrome) -> El {
+fn settings_sidebar(
+    state: &State,
+    t: &Theme,
+    chrome: Chrome,
+    kit: &rune_kit::Kit,
+    layer: &mut Vec<El>,
+) -> El {
     col()
         .key("settings-sidebar")
         .role("navigation")
@@ -180,7 +188,7 @@ fn settings_sidebar(state: &State, t: &Theme, chrome: Chrome) -> El {
                 .child(nav_group(
                     "settings-group-host",
                     "ホスト",
-                    Some(host::header(state, t)),
+                    Some(host::header(state, t, kit, layer)),
                     &[
                         (SettingsSection::Providers, "プロバイダー", &icons::BOT),
                         (

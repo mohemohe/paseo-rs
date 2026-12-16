@@ -26,6 +26,8 @@ use crate::sidebar_model::{
 };
 use crate::timeline;
 
+mod connected_hosts;
+pub(crate) use connected_hosts::*;
 mod fork;
 mod navigation;
 mod rewind;
@@ -1379,6 +1381,9 @@ pub struct State {
     pub server_info: Option<ServerInfoView>,
     pub(crate) support: crate::diagnostics::Support,
     pub(crate) host_name: TextEdit,
+    pub connected_hosts: Vec<paseo_protocol::ConnectedHost>,
+    pub managed_host: Option<String>,
+    pub(crate) host_management: HostManagement,
     pub(crate) confirm_restart: bool,
     pub(crate) daemon_action: DaemonAction,
     /// Set by the restart acknowledgement while waiting for a fresh handshake.
@@ -1748,6 +1753,9 @@ impl Default for State {
             server_info: None,
             support: Default::default(),
             host_name: TextEdit::new(""),
+            connected_hosts: Vec::new(),
+            managed_host: None,
+            host_management: HostManagement::default(),
             confirm_restart: false,
             daemon_action: DaemonAction::Idle,
             restart_deadline: None,
@@ -4396,6 +4404,11 @@ pub(crate) fn apply_server_info(state: &mut State, info: ServerInfoView) {
         state.daemon_action = DaemonAction::Idle;
     }
     state.server_info = Some(info);
+    if changed_host || !state.host_supports("connectedHosts") {
+        state.connected_hosts.clear();
+        state.managed_host = None;
+        state.host_management = HostManagement::default();
+    }
     state.sync_plugin_approvals();
     if changed_host {
         state.plugin_runtime_snapshots.clear();
@@ -4576,6 +4589,10 @@ pub(crate) fn apply_preference_store(state: &mut State, prefs: PreferenceStore) 
 
 /// Returns from Settings to the workspace that was open.
 pub(crate) fn close_settings(state: &mut State) {
+    state.host_management.picker_open = false;
+    if !state.host_management.pending {
+        state.host_management.close_dialog();
+    }
     state.pending_plugin_removal = None;
     state.confirm_restart = false;
     state.history_controls.reopening = None;

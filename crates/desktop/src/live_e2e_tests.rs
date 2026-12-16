@@ -930,6 +930,71 @@ fn run_scenario(backend: &Backend) -> String {
 }
 
 #[test]
+fn connected_hosts_observes_a_second_offline_test_daemon_going_online() {
+    let tokio = test_tokio();
+    let remote_home = tempfile::tempdir().unwrap();
+    let remote = tokio.block_on(async {
+        tokio::time::timeout(
+            WAIT,
+            paseo_daemon::start_daemon_with_integrations(
+                DaemonConfig {
+                    paseo_home: remote_home.path().to_owned(),
+                    listen: "0".to_owned(),
+                },
+                offline_daemon::integrations(),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    });
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("config.json"),
+        r#"{"daemon":{"listen":"0"}}"#,
+    )
+    .unwrap();
+    let handle = bridge::spawn(
+        BridgeOptions {
+            daemon_integrations: offline_daemon::integrations(),
+            usage_reports: false,
+            ..BridgeOptions::for_home(home.path(), true)
+        },
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let mut state = State::default();
+    state.enter_live_mode();
+    state.bridge_commands = Some(handle.commands.clone());
+    state.bridge_events = Some(handle.events);
+    let mut rt = Runtime::new(state, view, (1280.0, 800.0), Env::new(true, 1.0));
+    let started = Instant::now();
+    pump_until(&mut rt, started, "connected hosts support", |rt| {
+        rt.state.is_connected() && rt.state.host_supports("connectedHosts")
+    });
+    rt.update(|state, _| {
+        crate::state::open_add_host(state);
+        state.host_management.connection = rune::TextEdit::new(remote.local_addr().to_string());
+        state.host_management.label = rune::TextEdit::new("Second daemon");
+        crate::state::submit_connected_host(state);
+    });
+    pump_until(&mut rt, started, "second daemon online", |rt| {
+        assert_eq!(rt.state.host_management.error, None);
+        !rt.state.host_management.adding
+            && rt.state.connected_hosts.iter().any(|host| {
+                host.label.0.as_deref() == Some("Second daemon")
+                    && host.server_id.0.is_some()
+                    && host.status == paseo_protocol::HostStatus::Online
+            })
+    });
+    handle.commands.send(bridge::BridgeCommand::Shutdown).unwrap();
+    handle.done.recv_timeout(WAIT).unwrap();
+    tokio.block_on(async {
+        tokio::time::timeout(WAIT, remote.shutdown()).await.unwrap().unwrap();
+    });
+}
+
+#[test]
 fn live_desktop_drives_our_daemon_from_sidebar_to_markdown_reply() {
     let Some(fake_claude) = interop::fake_claude_path() else {
         eprintln!("skipping live e2e test: paseo-agent-fake-claude is not built");

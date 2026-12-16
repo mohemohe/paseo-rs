@@ -1,47 +1,287 @@
 use super::*;
-use crate::state::host_display_label;
+use crate::state::{host_display_label, open_add_host};
+use paseo_protocol::{ConnectedHost, HostStatus};
+use rune_kit::{Kit, Placement, Popover};
 
-pub(super) fn header(state: &State, t: &Theme) -> El {
-    let dot = match state.connection {
-        ConnectionStatus::Connected { .. } => t.status_dot_success,
-        ConnectionStatus::Connecting { .. } => t.status_dot_warning,
-        ConnectionStatus::Disconnected { .. } => t.status_dot_danger,
+pub(super) fn display_label(host: &ConnectedHost) -> &str {
+    host.label
+        .0
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&host.target_description)
+}
+
+pub(super) fn status_label(status: HostStatus) -> &'static str {
+    match status {
+        HostStatus::Online => "オンライン",
+        HostStatus::Offline => "オフライン",
+        HostStatus::Error => "エラー",
+        HostStatus::Connecting => "接続中",
+        HostStatus::Disabled => "無効",
+    }
+}
+
+fn dot(status: HostStatus, t: &Theme) -> El {
+    let color = match status {
+        HostStatus::Online => t.status_dot_success,
+        HostStatus::Connecting => t.status_dot_warning,
+        HostStatus::Error | HostStatus::Offline => t.status_dot_danger,
+        HostStatus::Disabled => t.foreground_muted,
     };
-    let version = state
-        .server_info
-        .as_ref()
-        .and_then(|info| info.version.as_deref())
-        .filter(|v| !v.is_empty());
+    el().role("status")
+        .label(status_label(status))
+        .size(7., 7.)
+        .radius(3.5)
+        .fill(color)
+}
+
+fn picker_row(t: &Theme) -> El {
     row()
+        .w_full()
+        .px(8.)
+        .py(8.)
+        .center_y()
+        .gap(8.)
+        .radius(6.)
+        .role("button")
+        .focusable(true)
+        .hover_fill(t.interaction_highlight)
+}
+
+fn option(state: &State, host: Option<&ConnectedHost>, local_status: HostStatus, t: &Theme) -> El {
+    let id = host.and_then(|h| h.server_id.0.clone());
+    let status = host.map_or(local_status, |h| h.status);
+    let selectable = host.is_none_or(|h| h.enabled && status == HostStatus::Online);
+    let label = host.map_or_else(
+        || host_display_label(state),
+        |h| display_label(h).to_owned(),
+    );
+    let key = host.map_or("self", |h| h.registration_id.as_str());
+    let mut item = picker_row(t)
+        .key(format!("settings-host-option-{key}"))
+        .label(format!("{label} · {}", status_label(status)))
+        .child(dot(status, t))
+        .child(
+            text(label)
+                .font(type_scale::base_medium())
+                .color(if selectable {
+                    t.foreground
+                } else {
+                    t.foreground_muted
+                })
+                .grow(1.)
+                .shrink()
+                .min_w(0.)
+                .truncate(),
+        );
+    if state.managed_host == id {
+        item = item.fill(t.interaction_highlight);
+    }
+    if !selectable {
+        return item.disabled(true).focusable(false).child(
+            text(status_label(status))
+                .font(type_scale::sm())
+                .color(t.foreground_muted),
+        );
+    }
+    item.on_press(move |s: &mut State| {
+        s.managed_host = id.clone();
+        s.host_management.picker_open = false;
+        s.provider_settings.select(None);
+    })
+}
+
+pub(super) fn header(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
+    let local_status = match state.connection {
+        ConnectionStatus::Connected { .. } => HostStatus::Online,
+        ConnectionStatus::Connecting { .. } => HostStatus::Connecting,
+        ConnectionStatus::Disconnected { .. } => HostStatus::Offline,
+    };
+    let remote = state.managed_host.as_ref().and_then(|id| {
+        state
+            .connected_hosts
+            .iter()
+            .filter(|h| h.enabled && h.server_id.as_option() == Some(id))
+            .max_by_key(|h| h.status == HostStatus::Online)
+    });
+    let (label, status, version) = match remote {
+        Some(h) => (
+            display_label(h).to_owned(),
+            dot(h.status, t),
+            h.version.as_value(),
+        ),
+        None => (
+            host_display_label(state),
+            dot(local_status, t).label(state.connection.label()),
+            state
+                .server_info
+                .as_ref()
+                .and_then(|info| info.version.as_ref()),
+        ),
+    };
+    let trigger = row()
         .key("settings-host-header")
         .w_full()
-        .px(8.0)
-        .py(6.0)
-        .gap(8.0)
+        .px(8.)
+        .py(6.)
+        .gap(8.)
         .center_y()
+        .child(status)
         .child(
-            el().role("status")
-                .label(state.connection.label())
-                .size(7.0, 7.0)
-                .radius(3.5)
-                .fill(dot),
-        )
-        .child(
-            text(host_display_label(state))
+            text(label.clone())
                 .key("settings-host-label")
                 .font(type_scale::base_medium())
                 .color(t.foreground)
-                .grow(1.0)
+                .grow(1.)
                 .shrink()
-                .min_w(0.0)
+                .min_w(0.)
                 .truncate(),
         )
-        .children(version.map(|version| {
-            text(version.to_owned())
+        .children(version.filter(|v| !v.is_empty()).map(|v| {
+            text(v.clone())
                 .key("settings-host-version")
                 .font(type_scale::sm())
                 .color(t.foreground_muted)
                 .shrink()
                 .truncate()
-        }))
+        }));
+    if !state.host_supports("connectedHosts") {
+        return trigger;
+    }
+    let open = state.host_management.picker_open;
+    let trigger = trigger
+        .role("button")
+        .label(format!("ホストを切り替え · {label}"))
+        .expanded(open)
+        .focusable(true)
+        .radius(6.)
+        .hover_fill(t.interaction_highlight)
+        .child(icon(&icons::CHEVRON_DOWN, 14.).color(t.foreground_muted))
+        .on_press(move |s: &mut State| s.host_management.picker_open = !open);
+    let mut picker = Popover::new("settings-host-picker")
+        .label("ホストを切り替え")
+        .trigger(trigger)
+        .open(open)
+        .placement(Placement::BottomStart)
+        .width(328.)
+        .padding(6.);
+    if open {
+        let hosts = col()
+            .w_full()
+            .max_h(288.)
+            .scroll(ScrollSpec::default())
+            .child(option(state, None, local_status, t))
+            .children(
+                state
+                    .connected_hosts
+                    .iter()
+                    .filter(|h| !h.server_id.is_null())
+                    .map(|h| option(state, Some(h), local_status, t)),
+            );
+        picker = picker.child(hosts).child(
+            picker_row(t)
+                .key("settings-add-host")
+                .label("ホストを追加")
+                .disabled(state.host_management.pending)
+                .child(icon(&icons::PLUS, 14.).color(t.foreground_muted))
+                .child(
+                    text("ホストを追加")
+                        .font(type_scale::base())
+                        .color(t.foreground),
+                )
+                .on_press(open_add_host),
+        );
+    }
+    picker
+        .on_close(|s: &mut State| s.host_management.picker_open = false)
+        .build(kit, layer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::BridgeEvent;
+    use crate::state::{ServerInfoView, open_settings, sample_connected_hosts};
+    use paseo_protocol::{HostDirectory, HostDirectorySelf};
+    use rune::{Env, Runtime};
+
+    #[test]
+    fn connected_hosts_picker_observes_directory_and_resets_selection() {
+        let mut state = State::default();
+        open_settings(&mut state);
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.bridge_events = Some(rx);
+        state.live_mode = true;
+        let mut rt = Runtime::new(state, crate::view, (1280., 800.), Env::new(true, 1.));
+        let deliver = |rt: &mut Runtime<State>, event| {
+            tx.send(event).unwrap();
+            rt.update(|s, tx| {
+                crate::live::poll(s, 0., tx);
+            });
+            rt.frame(0.);
+        };
+        let info = |id: &str| {
+            BridgeEvent::ServerInfo(ServerInfoView {
+                server_id: id.into(),
+                features: ["connectedHosts".into()].into(),
+                ..Default::default()
+            })
+        };
+        let directory = |id: &str, hosts| BridgeEvent::ConnectedHosts {
+            server_id: id.into(),
+            result: Ok(HostDirectory {
+                self_host: HostDirectorySelf {
+                    server_id: id.into(),
+                    label: "Manager".into(),
+                },
+                hosts,
+            }),
+        };
+        deliver(&mut rt, info("manager"));
+        let mut hosts = sample_connected_hosts();
+        let online_id = hosts[0].server_id.0.clone().unwrap();
+        hosts[1].label = paseo_protocol::RequiredNullable::null();
+        assert_eq!(display_label(&hosts[1]), "studio.local:6767");
+        let mut unknown = hosts[1].clone();
+        unknown.registration_id = "unknown".into();
+        unknown.server_id = paseo_protocol::RequiredNullable::null();
+        hosts.push(unknown);
+        deliver(&mut rt, directory("manager", hosts));
+        rt.click("settings-host-header");
+        assert!(rt.find("settings-host-option-unknown").is_none());
+        assert!(rt.find("settings-host-option-self").is_some());
+        rt.click("settings-host-option-reg-offline");
+        assert_eq!(rt.state.settings_target_server_id(), Some("manager"));
+        rt.click("settings-host-option-reg-online");
+        assert_eq!(rt.state.managed_host.as_deref(), Some(online_id.as_str()));
+        assert_eq!(
+            rt.state.settings_target_server_id(),
+            Some(online_id.as_str())
+        );
+        deliver(&mut rt, directory("other", vec![]));
+        assert_eq!(
+            rt.state.settings_target_server_id(),
+            Some(online_id.as_str())
+        );
+        deliver(&mut rt, directory("manager", vec![]));
+        assert_eq!(rt.state.managed_host, None);
+        let mut disabled = sample_connected_hosts();
+        disabled[0].enabled = false;
+        for event in [directory("manager", disabled), info("other")] {
+            deliver(&mut rt, directory("manager", sample_connected_hosts()));
+            rt.click("settings-host-header");
+            rt.click("settings-host-option-reg-online");
+            assert_eq!(
+                rt.state.settings_target_server_id(),
+                Some(online_id.as_str())
+            );
+            deliver(&mut rt, event);
+            assert_eq!(rt.state.managed_host, None);
+        }
+        assert!(rt.state.connected_hosts.is_empty());
+        rt.click("settings-host-header");
+        rt.click("settings-add-host");
+        assert!(rt.find("connected-host-connection").is_some());
+    }
 }
