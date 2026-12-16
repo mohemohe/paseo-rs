@@ -804,6 +804,7 @@ pub(super) async fn relaunch(
     apply_post_launch_settings(&mut relaunched, &settings).await?;
     *session = relaunched;
     if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
+        live.runtime_opened_at = crate::router::unix_time_ms();
         live.slash_commands = session.list_commands();
         live.restart_needed = false;
         // Queued successors dispatched to the retired process died with it: no terminal event

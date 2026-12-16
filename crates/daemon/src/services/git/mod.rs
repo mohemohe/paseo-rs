@@ -13,6 +13,7 @@
 //! A missing `git`/`gh`, a non-git directory or a failing command degrades to
 //! null fields. Watch failures are debug-only and polling continues.
 
+mod auto_archive;
 mod branch;
 // Used by the forthcoming worktree creation integration.
 #[allow(dead_code)]
@@ -490,6 +491,12 @@ pub(crate) struct CheckoutObservation {
     disconnected: tokio::sync::watch::Receiver<bool>,
 }
 
+enum PollMode {
+    Due,
+    Missing,
+    Force,
+}
+
 /// Receives the cwd of every snapshot that changed.
 pub(crate) type GitChangeSink = Arc<dyn Fn(String) + Send + Sync>;
 
@@ -510,6 +517,7 @@ struct GitInner {
     git_permits: Semaphore,
     /// The last `checkout_status_update` each (connection, cwd) received.
     status_fingerprints: Mutex<HashMap<(u64, String), String>>,
+    merge_sink: OnceLock<auto_archive::MergeSink>,
     change_sink: OnceLock<GitChangeSink>,
 }
 
@@ -564,6 +572,7 @@ impl GitRuntimeService {
                 forge_permits: Semaphore::new(FORGE_CONCURRENCY),
                 git_permits: Semaphore::new(GIT_READ_CONCURRENCY),
                 status_fingerprints: Mutex::new(HashMap::new()),
+                merge_sink: OnceLock::new(),
                 change_sink: OnceLock::new(),
             }),
         }
@@ -614,6 +623,9 @@ impl GitRuntimeService {
     }
 
     fn announce(&self, cwd: &str) {
+        if let Some(sink) = self.inner.merge_sink.get() {
+            sink(self, cwd);
+        }
         if let Some(sink) = self.inner.change_sink.get() {
             sink(cwd.to_owned());
         }
@@ -847,6 +859,20 @@ impl GitRuntimeService {
     /// with `only_if_missing` when the forge half is loaded, otherwise when
     /// the next poll is no longer due.
     async fn poll_forge(&self, claim: ForgePollClaim, only_if_missing: bool) {
+        let mode = if only_if_missing {
+            PollMode::Missing
+        } else {
+            PollMode::Due
+        };
+        self.run_poll(claim, mode).await;
+    }
+
+    // Force requests a new result after queued polls, even with a warm cache.
+    async fn run_poll(
+        &self,
+        claim: ForgePollClaim,
+        mode: PollMode,
+    ) -> Option<Arc<WorkspaceGitSnapshot>> {
         let cwd = claim.cwd.clone();
         let cwd = cwd.as_str();
         let lock = self
@@ -858,25 +884,23 @@ impl GitRuntimeService {
             .or_default()
             .clone();
         let _guard = lock.lock().await;
+        if matches!(mode, PollMode::Force) {
+            let fresh = self.read_git(cwd, None, false).await;
+            fresh.git.as_ref()?.is_dirty?;
+        }
         let (facts, mut key, mut target, previous_due) = {
             let states = self.states();
-            let Some(state) = states.get(cwd) else {
-                return;
-            };
-            let Some(snapshot) = state.snapshot.clone() else {
-                return;
-            };
-            let answered = if only_if_missing {
-                snapshot.forge.is_some()
-            } else {
-                state.forge_due_at.is_some_and(|due| Instant::now() < due)
+            let state = states.get(cwd)?;
+            let snapshot = state.snapshot.clone()?;
+            let answered = match mode {
+                PollMode::Missing => snapshot.forge.is_some(),
+                PollMode::Due => state.forge_due_at.is_some_and(|due| Instant::now() < due),
+                PollMode::Force => false,
             };
             if snapshot.target == ForgeTarget::None || answered {
-                return;
+                return None;
             }
-            let Some(facts) = snapshot.git.clone() else {
-                return;
-            };
+            let facts = snapshot.git.clone()?;
             (
                 facts,
                 state.forge_key.clone(),
@@ -886,7 +910,7 @@ impl GitRuntimeService {
         };
         if matches!(target, ForgeTarget::Unresolved { .. }) {
             let Ok(_permit) = self.inner.forge_permits.acquire().await else {
-                return;
+                return None;
             };
             let inner = self.inner.clone();
             let path = PathBuf::from(cwd);
@@ -903,22 +927,18 @@ impl GitRuntimeService {
             })
             .await
             else {
-                return;
+                return None;
             };
             target = resolved;
             if !matches!(target, ForgeTarget::Unresolved { .. }) {
                 // Publish the host before requesting PR details or the fork parent.
                 {
                     let mut states = self.states();
-                    let Some(state) = states.get_mut(cwd) else {
-                        return;
-                    };
+                    let state = states.get_mut(cwd)?;
                     if state.forge_key != key {
-                        return;
+                        return None;
                     }
-                    let Some(current) = state.snapshot.as_mut() else {
-                        return;
-                    };
+                    let current = state.snapshot.as_mut()?;
                     let next = Arc::make_mut(current);
                     next.target = target.clone();
                     next.forge = None;
@@ -943,29 +963,25 @@ impl GitRuntimeService {
                     {
                         state.forge_due_at = Some(until);
                     }
-                    return;
+                    return None;
                 }
                 None => None,
             }
         } else {
             self.poll_single(cwd, target, facts).await
         };
-        let changed = {
+        let (changed, result) = {
             let mut states = self.states();
-            let Some(state) = states.get_mut(cwd) else {
-                return;
-            };
+            let state = states.get_mut(cwd)?;
             if state.forge_key != key {
                 // The checkout moved on while gh ran; the next poll is already due.
-                return;
+                return None;
             }
             let Some((loaded, parent)) = loaded else {
                 state.forge_due_at = Some(Instant::now() + FORGE_POLL_FAST);
-                return;
+                return None;
             };
-            let Some(current) = state.snapshot.clone() else {
-                return;
-            };
+            let current = state.snapshot.clone()?;
             let failed = loaded.error.is_some();
             let mut next = (*current).clone();
             if let Some(Some(reference)) = &parent {
@@ -998,13 +1014,14 @@ impl GitRuntimeService {
             if changed {
                 state.snapshot = Some(Arc::new(next));
             }
-            changed
+            (changed, state.snapshot.clone().filter(|_| !failed))
         };
         // The claim lasts until the result is stored and announced.
         if changed {
             self.announce(cwd);
         }
         drop(claim);
+        result
     }
 
     async fn poll_single(
@@ -1166,7 +1183,7 @@ mod tests {
         }
     }
 
-    fn with_pull_request(snapshot: &mut WorkspaceGitSnapshot, checks: Value) {
+    pub(super) fn with_pull_request(snapshot: &mut WorkspaceGitSnapshot, checks: Value) {
         let pull_request = serde_json::from_value(serde_json::json!({
             "number": 7,
             "url": "https://github.com/acme/widgets/pull/7",

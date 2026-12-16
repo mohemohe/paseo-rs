@@ -108,6 +108,22 @@ async fn empty_home_returns_upstream_defaults_without_writing() {
 }
 
 #[tokio::test]
+async fn idle_runtime_cleanup_defaults_on_and_reloads_without_restart() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    assert_eq!(get(&mut client).await["idleRuntimeCleanup"], true);
+    let config = set(&mut client, json!({"idleRuntimeCleanup":false})).await;
+    assert_eq!(config["idleRuntimeCleanup"], false);
+    reload(&mut client, &[], &[], &[]).await;
+    let path = "agents.idleRuntimeCleanup";
+    set_persisted_config_value(home.path(), path, json!(true)).unwrap();
+    reload(&mut client, &[path], &[], &[]).await;
+    assert_eq!(get(&mut client).await["idleRuntimeCleanup"], true);
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn terminal_agent_hooks_persist_explicit_values_across_reload() {
     let home = tempfile::tempdir().unwrap();
     let daemon = start(home.path()).await;

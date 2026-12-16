@@ -29,6 +29,8 @@ use view::wire_config;
 #[derive(Clone)]
 pub(crate) struct DaemonConfigStore {
     pub(crate) policy: tokio::sync::watch::Receiver<RequestPolicy>,
+    pub(super) archive_after_merge: tokio::sync::watch::Receiver<bool>,
+    pub(super) idle_runtime_cleanup: tokio::sync::watch::Receiver<bool>,
     home: PathBuf,
     state: Arc<Mutex<Snapshots>>,
     config_gate: Arc<RwLock<()>>,
@@ -39,6 +41,8 @@ pub(crate) struct DaemonConfigStore {
 
 struct Snapshots {
     policy: tokio::sync::watch::Sender<RequestPolicy>,
+    archive_after_merge: tokio::sync::watch::Sender<bool>,
+    idle_runtime_cleanup: tokio::sync::watch::Sender<bool>,
     main_tcp: Option<(String, u16)>,
     request_policy_env: RequestPolicyEnv,
     plugins_enabled: bool,
@@ -135,11 +139,19 @@ impl DaemonConfigStore {
             launch.main_tcp.as_ref().map(|(h, p)| (h.as_str(), *p)),
             &launch.options.request_policy_env,
         ));
+        let (merge, archive_after_merge) =
+            tokio::sync::watch::channel(initial.view["autoArchiveAfterMerge"] == true);
+        let (cleanup, idle_runtime_cleanup) =
+            tokio::sync::watch::channel(initial.view["idleRuntimeCleanup"] == true);
         Self {
             policy,
+            archive_after_merge,
+            idle_runtime_cleanup,
             home,
             state: Arc::new(Mutex::new(Snapshots {
                 policy: sender,
+                archive_after_merge: merge,
+                idle_runtime_cleanup: cleanup,
                 main_tcp: launch.main_tcp.clone(),
                 request_policy_env: launch.options.request_policy_env.clone(),
                 plugins_enabled: initial.persisted.plugins_enabled.unwrap_or(false),
@@ -437,6 +449,20 @@ impl DaemonConfigStore {
 
 impl Snapshots {
     fn update_policy(&self, config: &PersistedConfig) {
+        let merge = config
+            .daemon
+            .as_ref()
+            .and_then(|d| d.auto_archive_after_merge)
+            .unwrap_or(false);
+        self.archive_after_merge
+            .send_if_modified(|current| std::mem::replace(current, merge) != merge);
+        let enabled = config
+            .agents
+            .as_ref()
+            .and_then(|agents| agents.idle_runtime_cleanup)
+            .unwrap_or(true);
+        self.idle_runtime_cleanup
+            .send_if_modified(|current| std::mem::replace(current, enabled) != enabled);
         self.policy.send_replace(RequestPolicy::resolve(
             config,
             self.main_tcp.as_ref().map(|(h, p)| (h.as_str(), *p)),
@@ -555,9 +581,11 @@ impl Snapshots {
 fn live_owner(path: &str) -> Option<&str> {
     match path {
         "daemon.appendSystemPrompt"
+        | "daemon.autoArchiveAfterMerge"
         | "daemon.hostnames"
         | "daemon.cors.allowedOrigins"
         | "daemon.usage.enabled"
+        | "agents.idleRuntimeCleanup"
         | "worktrees.root" => Some(path),
         _ if belongs(path, "agents.skills.selection") => Some("agents.skills.selection"),
         _ if live_provider_field(path) => Some("agents.providers"),

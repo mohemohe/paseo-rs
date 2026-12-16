@@ -72,7 +72,7 @@ fn visible(record: &StoredAgentRecord) -> bool {
     record.internal != Some(true) && record.archived_at.as_option().is_none()
 }
 
-fn parent_id(record: &StoredAgentRecord) -> Option<&str> {
+pub(super) fn parent_id(record: &StoredAgentRecord) -> Option<&str> {
     record
         .labels
         .get("paseo.parent-agent-id")
@@ -770,7 +770,7 @@ impl AgentService {
                 .map(|s| (s.commands.clone(), s.generation, s.torn_down.clone()));
             if let Some((commands, generation, torn_down)) = session {
                 // Let the actor finish pending writes before stamping the record.
-                let _ = commands.send(SessionCommand::Archive).await;
+                let _ = commands.send(SessionCommand::Retire(None)).await;
                 wait_for_session_teardown(inner, agent_id, generation, torn_down).await;
             }
             if matches!(mutation, Mutation::Delete) {

@@ -7,6 +7,7 @@ mod config;
 mod directory;
 mod fork_context;
 mod history;
+mod idle_runtime_cleanup;
 mod import;
 mod peer_window;
 mod prompt;
@@ -239,6 +240,7 @@ struct AgentServiceInner {
     sessions: Mutex<HashMap<String, AgentSessionHandle>>,
     resume: AgentResumer,
     next_session_generation: AtomicU64,
+    idle_cleanup: idle_runtime_cleanup::Worker,
     /// Bumped whenever an agent's record changes (every agent upsert) or a row leaves or is
     /// held in its message queue, so waits on an agent's state (`wait_for_finish_request`)
     /// re-check it.
@@ -320,6 +322,8 @@ impl Drop for AgentServiceInner {
 }
 
 struct AgentSessionHandle {
+    /// Set only while the actor is waiting for input with an idle provider.
+    idle: Arc<std::sync::atomic::AtomicBool>,
     uses_daemon_login: bool,
     commands: mpsc::Sender<SessionCommand>,
     join: JoinHandle<()>,
@@ -362,7 +366,7 @@ enum SessionCommand {
         stop_token: String,
         respond: oneshot::Sender<Result<(), String>>,
     },
-    Archive,
+    Retire(Option<Box<idle_runtime_cleanup::Request>>),
     SendPrompt {
         prompt: prompt::AgentPrompt,
         delivery: DirectDelivery,
@@ -534,6 +538,7 @@ struct LiveAgentState {
     queued_successor_turns: BTreeSet<String>,
     /// The session generation this state belongs to.
     session_generation: u64,
+    runtime_opened_at: i64,
     /// A config change needs the Claude process relaunched before the next prompt (upstream
     /// `queryRestartNeeded`).
     restart_needed: bool,
@@ -622,6 +627,8 @@ impl AgentService {
         daemon_config: super::daemon_config::DaemonConfigStore,
     ) -> Self {
         let storage = workspace_updates.agent_storage();
+        let merge_enabled = daemon_config.archive_after_merge.clone();
+        let cleanup_enabled = daemon_config.idle_runtime_cleanup.clone();
         let service = Self {
             inner: Arc::new(AgentServiceInner {
                 daemon_config: Some(daemon_config),
@@ -638,6 +645,7 @@ impl AgentService {
                 sessions: Mutex::new(HashMap::new()),
                 resume: default_agent_resumer(),
                 next_session_generation: AtomicU64::new(1),
+                idle_cleanup: Default::default(),
                 agent_changes: watch::channel(0).0,
                 schedules: Default::default(),
                 claimed_queues: std::sync::Mutex::default(),
@@ -651,8 +659,21 @@ impl AgentService {
                 subscription_hooks: SubscriptionTestHooks::default(),
             }),
         };
+        let weak = Arc::downgrade(&service.inner);
+        service
+            .inner
+            .workspace_updates
+            .git_runtime()
+            .install_merge_archive(merge_enabled, registries.workspaces.clone(), move || {
+                let inner = weak.upgrade()?;
+                Some((inner.workspace_updates.clone(), Self { inner }))
+            });
         // Scheduled creation has only the publisher. Avoid a strong cycle back to agents.
         let weak = Arc::downgrade(&service.inner);
+        service
+            .inner
+            .idle_cleanup
+            .start(weak.clone(), cleanup_enabled);
         service
             .inner
             .workspace_updates
@@ -1312,6 +1333,7 @@ impl AgentService {
 
     /// Daemon teardown gives creations and background queue resumes `grace` to finish.
     pub(crate) async fn finish_creations(&self, grace: std::time::Duration) {
+        self.inner.idle_cleanup.stop().await;
         let mut tasks = {
             let mut creations = self
                 .inner
@@ -5642,6 +5664,7 @@ async fn spawn_held_session_monitor(
                 internal: record.internal == Some(true),
                 pending_turn_ids: initial_turn.into_iter().collect(),
                 session_generation: generation,
+                runtime_opened_at: crate::router::unix_time_ms(),
                 ..LiveAgentState::default()
             },
         );
@@ -5654,6 +5677,8 @@ async fn spawn_held_session_monitor(
     let monitor_inner = Arc::downgrade(&inner);
     let uses_daemon_login = session.uses_daemon_login();
     let monitor_agent_id = agent_id.clone();
+    let idle = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let monitor_idle = idle.clone();
     let join = tokio::spawn(async move {
         // The handle is registered before the actor is released, so its teardown always
         // finds it.
@@ -5664,6 +5689,7 @@ async fn spawn_held_session_monitor(
             session,
             receiver,
             policy,
+            monitor_idle,
         )
         .await;
         if let Some(inner) = monitor_inner.upgrade() {
@@ -5674,6 +5700,7 @@ async fn spawn_held_session_monitor(
     inner.sessions.lock().await.insert(
         agent_id,
         AgentSessionHandle {
+            idle,
             uses_daemon_login,
             commands: commands.clone(),
             join,
@@ -5738,6 +5765,7 @@ async fn monitor_session(
     mut session: ClaudeAgentSession,
     mut commands: mpsc::Receiver<SessionCommand>,
     policy: Option<paseo_core::agent_storage::SerializableToolPolicy>,
+    idle: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let mut observations = None;
     let mut accepting_commands = true;
@@ -5746,6 +5774,7 @@ async fn monitor_session(
         if let Some(receiver) = session.take_usage_observations() {
             observations = session.uses_daemon_login().then_some(receiver);
         }
+        idle.store(session.can_stop_runtime(), Ordering::Release);
         let io = {
             let next_event = session.next_event();
             tokio::select! {
@@ -5760,21 +5789,22 @@ async fn monitor_session(
                 }
             }
         };
+        idle.store(false, Ordering::Release);
         let flush_queue = match io {
             SessionIo::Command(Some(command)) => {
                 let Some(inner) = inner.upgrade() else {
                     return;
                 };
-                let archive = matches!(command, SessionCommand::Archive);
+                let retiring = matches!(command, SessionCommand::Retire(_));
                 let flush =
                     handle_session_command(inner, &agent_id, &mut session, command, &mut commands)
                         .await;
                 if commands.is_closed() {
+                    if retiring {
+                        // Both archive and idle cleanup own their final status.
+                        return;
+                    }
                     break;
-                }
-                if archive {
-                    // The caller owns the final archive status and timestamp.
-                    return;
                 }
                 flush
             }
@@ -5895,8 +5925,19 @@ async fn handle_session_command(
             let _ = respond.send(result);
             None
         }
-        SessionCommand::Archive => {
-            config::retire_provider(inner, agent_id, session).await;
+        SessionCommand::Retire(request) => {
+            if let Some(request) = request {
+                if request
+                    .try_close(&inner, agent_id, commands, || session.can_stop_runtime())
+                    .await
+                {
+                    config::retire_provider(inner.clone(), agent_id, session).await;
+                    idle_runtime_cleanup::publish_closed(inner, agent_id).await;
+                }
+            } else {
+                config::retire_provider(inner, agent_id, session).await;
+                commands.close();
+            }
             None
         }
         SessionCommand::SendPrompt {
@@ -7953,10 +7994,10 @@ mod tests {
         assert_eq!(error.client_message(), "Failed to resume agent: boom");
     }
 
-    const LIFECYCLE_AGENT: &str = "agent-lifecycle-test";
+    pub(super) const LIFECYCLE_AGENT: &str = "agent-lifecycle-test";
     const TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-    async fn bounded<T>(future: impl std::future::Future<Output = T>) -> T {
+    pub(super) async fn bounded<T>(future: impl std::future::Future<Output = T>) -> T {
         tokio::time::timeout(TEST_TIMEOUT, future)
             .await
             .expect("test operation timed out")
@@ -7988,6 +8029,7 @@ mod tests {
             sessions: Mutex::new(HashMap::new()),
             resume,
             next_session_generation: AtomicU64::new(1),
+            idle_cleanup: Default::default(),
             agent_changes: watch::channel(0).0,
             schedules: Default::default(),
             claimed_queues: std::sync::Mutex::default(),
@@ -8075,22 +8117,22 @@ mod tests {
 
     /// A session registered the way `spawn_session_monitor` registers one, whose actor the
     /// test drives by hand.
-    struct FakeSession {
-        commands: mpsc::Receiver<SessionCommand>,
+    pub(super) struct FakeSession {
+        pub(super) commands: mpsc::Receiver<SessionCommand>,
         generation: u64,
         torn_down: watch::Sender<bool>,
     }
 
     impl FakeSession {
         /// The actor stops taking commands, then finishes its teardown.
-        async fn stop(self, inner: &AgentServiceInner, agent_id: &str) {
+        pub(super) async fn stop(self, inner: &AgentServiceInner, agent_id: &str) {
             drop(self.commands);
             remove_session_handle(inner, agent_id, self.generation).await;
             let _ = self.torn_down.send(true);
         }
     }
 
-    async fn register_fake_session(
+    pub(super) async fn register_fake_session(
         inner: &AgentServiceInner,
         agent_id: &str,
     ) -> (mpsc::Sender<SessionCommand>, FakeSession) {
@@ -8109,6 +8151,7 @@ mod tests {
         inner.sessions.lock().await.insert(
             agent_id.to_owned(),
             AgentSessionHandle {
+                idle: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 uses_daemon_login: false,
                 commands: commands.clone(),
                 join: tokio::spawn(async {}),
@@ -8334,7 +8377,7 @@ mod tests {
         .expect("queued send request")
     }
 
-    async fn enqueue_test_message(inner: &Arc<AgentServiceInner>, message_id: &str) {
+    pub(super) async fn enqueue_test_message(inner: &Arc<AgentServiceInner>, message_id: &str) {
         let result = enqueue_agent_message(
             inner.clone(),
             LIFECYCLE_AGENT,

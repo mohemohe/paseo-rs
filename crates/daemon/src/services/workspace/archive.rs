@@ -38,6 +38,12 @@ pub(crate) enum ArchiveAction {
     Recover,
 }
 
+#[derive(Default)]
+struct ArchiveOptions {
+    teardown_cwds: Vec<String>,
+    merged_url: Option<String>,
+}
+
 #[derive(Clone)]
 enum Outcome {
     Archived {
@@ -128,7 +134,7 @@ impl ArchiveOperations {
         connection: u64,
         id: String,
         action: ArchiveAction,
-        teardown_cwds: Vec<String>,
+        options: ArchiveOptions,
     ) -> Completion {
         let mut pending = self.pending.lock().expect("archive queue poisoned");
         let previous = pending.get(&id);
@@ -177,14 +183,7 @@ impl ArchiveOperations {
                 match action {
                     ArchiveAction::Archive { .. } | ArchiveAction::Auto => {
                         workspace
-                            .archive(
-                                &agents,
-                                &key,
-                                connection,
-                                action,
-                                token.clone(),
-                                teardown_cwds,
-                            )
+                            .archive(&agents, &key, connection, action, token.clone(), options)
                             .await
                     }
                     ArchiveAction::Undo | ArchiveAction::Recover => {
@@ -225,6 +224,20 @@ impl ArchiveOperations {
 
 impl super::WorkspaceUpdatePublisher {
     pub(crate) async fn auto_archive_workspace(&self, agents: AgentService, id: String) {
+        self.enqueue_automatic(agents, id, None).await;
+    }
+
+    pub(crate) async fn enqueue_automatic(
+        &self,
+        agents: AgentService,
+        id: String,
+        merged_url: Option<String>,
+    ) {
+        let action = if merged_url.is_some() {
+            ArchiveAction::Archive { force: false }
+        } else {
+            ArchiveAction::Auto
+        };
         let workspace = WorkspaceService {
             agents: None,
             inner: self.inner.clone(),
@@ -237,8 +250,11 @@ impl super::WorkspaceUpdatePublisher {
                 agents,
                 0,
                 id.clone(),
-                ArchiveAction::Auto,
-                Vec::new(),
+                action,
+                ArchiveOptions {
+                    merged_url,
+                    ..Default::default()
+                },
             )
             .await
         {
@@ -325,7 +341,10 @@ impl WorkspaceService {
                         ctx.connection_id(),
                         id,
                         action,
-                        teardown_cwds,
+                        ArchiveOptions {
+                            teardown_cwds,
+                            ..Default::default()
+                        },
                     )
                     .await
                     .map_err(archive_error)?;
@@ -365,7 +384,7 @@ impl WorkspaceService {
                 connection,
                 id,
                 ArchiveAction::Recover,
-                Vec::new(),
+                ArchiveOptions::default(),
             )
             .await
             .map(|_| ())
@@ -388,7 +407,7 @@ impl WorkspaceService {
             ctx.connection_id(),
             workspace_id.clone(),
             action,
-            Vec::new(),
+            ArchiveOptions::default(),
         );
         tokio::spawn(async move {
             let outcome = done.await;
@@ -457,9 +476,13 @@ impl WorkspaceService {
         connection: u64,
         action: ArchiveAction,
         canceled: Arc<AtomicBool>,
-        teardown_cwds: Vec<String>,
+        options: ArchiveOptions,
     ) -> Result<Outcome, String> {
         let record = self.record(id, true).await?;
+        let ArchiveOptions {
+            teardown_cwds,
+            merged_url,
+        } = options;
         let force = matches!(action, ArchiveAction::Archive { force: true });
         let inner = Arc::clone(&self.inner);
         let (record, expected) = tokio::task::spawn_blocking(move || {
@@ -511,7 +534,7 @@ impl WorkspaceService {
             }
             let checked_head = expected.as_ref().map(|checkout| checkout.head.clone());
             let archived = self
-                .archive_contents(agents, record, &at, checked_head)
+                .archive_contents(agents, record, &at, checked_head, merged_url)
                 .await?;
             self.remove_backing(archived, at.clone(), force, expected, canceled)
                 .await
@@ -545,16 +568,21 @@ impl WorkspaceService {
         record: WorkspaceRecord,
         at: &str,
         checked_head: Option<String>,
+        merged_url: Option<String>,
     ) -> Result<WorkspaceRecord, String> {
         let id = record.workspace_id.clone();
         let registry = self.inner.workspaces.clone();
         let stamp = at.to_owned();
+        let previous = record.auto_archived_change_request_url.clone();
         let archived = tokio::task::spawn_blocking(move || {
             let head = checked_head.or_else(|| backing::head(&record));
             registry.update_with(&record.workspace_id, |current| {
                 current.updated_at = stamp.clone();
                 current.archived_at = Some(stamp).into();
                 current.head = head;
+                if merged_url.is_some() {
+                    current.auto_archived_change_request_url = merged_url;
+                }
             })
         })
         .await
@@ -564,10 +592,16 @@ impl WorkspaceService {
         if let Err(error) = self.finish_agent_archive(agents, &id, at).await {
             let registry = self.inner.workspaces.clone();
             let key = id;
-            tokio::task::spawn_blocking(move || registry.unarchive(&key))
-                .await
-                .map_err(|e| e.to_string())?
-                .map_err(|e| e.to_string())?;
+
+            tokio::task::spawn_blocking(move || {
+                registry.update_with(&key, |current| {
+                    current.archived_at = None.into();
+                    current.auto_archived_change_request_url = previous;
+                })
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
             return Err(error);
         }
         Ok(archived)
@@ -609,7 +643,9 @@ impl WorkspaceService {
         let result = async {
             for record in records {
                 let _checkout = self.inner.archives.lock_checkout(&record).await?;
-                let record = self.archive_contents(agents, record, &at, None).await?;
+                let record = self
+                    .archive_contents(agents, record, &at, None, None)
+                    .await?;
                 archived.push(record.workspace_id);
             }
             let projects = self.inner.projects.clone();
