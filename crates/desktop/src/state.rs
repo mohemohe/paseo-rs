@@ -1396,6 +1396,7 @@ pub struct State {
     pub(crate) files: file_tab::Files,
     pub(crate) file_discard: Option<file_tab::Discard>,
     file_events: Option<Receiver<crate::bridge::FileBridgeEvent>>,
+    pub(crate) explorer_agent_tabs: BTreeMap<String, BTreeSet<(String, PluginPanelTarget)>>,
     pub(crate) explorer_panels: BTreeMap<String, (String, PluginPanelTarget)>,
     pub(crate) plugin_rows: std::cell::RefCell<Vec<crate::view::session::PluginRow>>,
     pub(crate) plugin_theme: std::cell::Cell<crate::theme::PluginTheme>,
@@ -1783,6 +1784,7 @@ impl Default for State {
             files: Default::default(),
             file_discard: None,
             file_events: None,
+            explorer_agent_tabs: BTreeMap::new(),
             explorer_panels: BTreeMap::new(),
             plugin_rows: Default::default(),
             plugin_theme: Default::default(),
@@ -1940,6 +1942,7 @@ impl State {
         self.explorer_open = false;
         self.explorers.clear();
         self.files.clear();
+        self.explorer_agent_tabs.clear();
         self.explorer_panels.clear();
         self.connection = ConnectionStatus::Connecting {
             endpoint: "local daemon".to_owned(),
@@ -2184,16 +2187,18 @@ impl State {
                     open_panels.insert((plugin_id.clone(), target, "workspace".into()));
                 }
             }
-            if self.page == Page::Workspace
-                && self.explorer_open
-                && let crate::explorer::ExplorerTab::Plugin {
-                    plugin_id: plugin,
+            if self.page == Page::Workspace && self.explorer_open {
+                for (plugin, target) in self.open_explorer_agent_tabs() {
+                    open_panels.insert((plugin.clone(), target.clone(), "explorer".into()));
+                }
+                if let crate::explorer::ExplorerTab::Plugin {
+                    plugin_id,
                     panel_id,
-                    agent_id,
+                    agent_id: None,
                 } = self.explorer_tab()
-            {
-                let target = PluginPanelTarget { panel_id, agent_id };
-                open_panels.insert((plugin, target, "explorer".into()));
+                {
+                    open_panels.insert((plugin_id, panel_id.as_str().into(), "explorer".into()));
+                }
             }
         }
         if let Some((plugin, screen)) = &self.mounted_settings_screen {
@@ -2278,6 +2283,9 @@ impl State {
         self.plugin_runtime_snapshots
             .retain(|plugin| allowed.contains(&plugin.plugin_id));
         self.sync_settings_screen();
+        for tabs in self.explorer_agent_tabs.values_mut() {
+            tabs.retain(|(id, _)| allowed.contains(id));
+        }
         let had_plugin = self.explorer_panels.contains_key(&self.selected_workspace);
         self.explorer_panels
             .retain(|_, (id, _)| allowed.contains(id));
@@ -2725,6 +2733,7 @@ impl State {
             file.close(self.bridge_commands.as_ref());
             false
         });
+        self.explorer_agent_tabs.retain(|id, _| retained(id));
         self.explorer_panels.retain(|id, _| retained(id));
         self.compose.cancelling.retain(|id| {
             workspaces

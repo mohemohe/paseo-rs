@@ -2841,6 +2841,7 @@ fn plugin_agent_tabs_validate_membership_focus_and_render_only_the_selected_targ
 
     let mut state = State::default();
     scenes::live_plugin_panel_scene(&mut state);
+    state.workspaces[0].background = true;
     let panels = &mut state.plugin_runtime_snapshots[0].panels;
     for agent in ["agent-claude", "agent-review"] {
         let mut details = panels[0].clone();
@@ -2939,6 +2940,38 @@ fn plugin_agent_tabs_validate_membership_focus_and_render_only_the_selected_targ
         rt.find("root-agent-agent-review-panel-2-increment")
             .is_none()
     );
+}
+
+#[test]
+fn explorer_plugin_agent_chips_select_and_close_independently() {
+    let mut state = State::default();
+    scenes::live_plugin_panel_scene(&mut state);
+    for id in ["agent-claude", "agent-review", "agent-claude"] {
+        crate::state::open_requested_panel(
+            &mut state,
+            "local-example",
+            "details",
+            Some("ws-paseo"),
+            Some(id),
+            true,
+            "explorer",
+        );
+    }
+    let mut rt = runtime(state);
+    rt.frame(0.016);
+    let first = "explorer-tab-local-example:details:agent:agent-claude";
+    let second = "explorer-tab-local-example:details:agent:agent-review";
+    assert!(rt.find(first).is_some());
+    assert!(rt.find(second).is_some());
+    rt.click(second);
+    rt.frame(0.016);
+    assert!(matches!(rt.state.explorer_tab(),
+        crate::explorer::ExplorerTab::Plugin { agent_id: Some(id), .. } if id == "agent-review"
+    ));
+    rt.click("explorer-close-local-example:details:agent:agent-claude");
+    rt.frame(0.016);
+    assert!(rt.find(first).is_none());
+    assert!(rt.find(second).is_some());
 }
 
 #[test]

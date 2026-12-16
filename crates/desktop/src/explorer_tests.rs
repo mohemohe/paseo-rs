@@ -517,6 +517,39 @@ fn explorer_agent_plugin_requests_its_target_before_the_first_snapshot() {
 }
 
 #[test]
+fn explorer_plugin_agent_tabs_stay_mounted_until_closed() {
+    let (mut s, rx) = plugin_fixture();
+    s.toggle_explorer();
+    let tab = |agent: &str| ExplorerTab::Plugin {
+        plugin_id: "p".into(),
+        panel_id: "details".into(),
+        agent_id: Some(agent.into()),
+    };
+    let mounted = || {
+        rx.try_iter().filter_map(|cmd| match cmd {
+            BridgeCommand::PluginWorkspaceInput { open_panels, .. } => Some(open_panels.len()),
+            _ => None,
+        }).last().unwrap()
+    };
+    for agent in ["a", "b", "a"] {
+        s.select_explorer_tab(tab(agent));
+    }
+    assert_eq!(s.explorer_tab(), tab("a"));
+    assert_eq!(mounted(), 2);
+    let tabs: Vec<_> = s.open_explorer_agent_tabs().cloned().collect();
+    assert_eq!(tabs.len(), 2);
+    s.select_explorer_tab(ExplorerTab::Files);
+    assert_eq!(mounted(), 2);
+    s.select_explorer_tab(tab("b"));
+    s.close_explorer_agent_tab(&tabs[0]);
+    assert_eq!(s.explorer_tab(), tab("b"));
+    assert_eq!(mounted(), 1);
+    s.close_explorer_agent_tab(&tabs[1]);
+    assert_eq!(s.explorer_tab(), ExplorerTab::Files);
+    assert_eq!(mounted(), 0);
+}
+
+#[test]
 fn removed_plugin_initializes_files() {
     let (mut s, rx) = plugin_fixture();
     s.select_explorer_tab(ExplorerTab::Plugin {

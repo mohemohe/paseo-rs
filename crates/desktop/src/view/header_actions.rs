@@ -332,10 +332,13 @@ fn direct_host(endpoint: &str) -> Option<String> {
         return None;
     };
     // The client parser validates the authority and preserves IPv6 brackets.
-    if target.local || authority.ends_with(']') {
+    if target.local {
         return None;
     }
-    authority.rsplit_once(':').map(|(host, _)| host.to_owned())
+    if !authority.ends_with(']') && let Some((host, _)) = authority.rsplit_once(':') {
+        return Some(host.to_owned());
+    }
+    Some(authority)
 }
 
 fn script_link(script: &WorkspaceScript, endpoint: Option<&str>) -> Option<String> {
@@ -472,6 +475,11 @@ mod workspace_scripts {
             (Some("[::1]:6767"), "localhost"),
             (Some("[2001:db8::1]:6767"), "[2001:db8::1]"),
             (Some("ws://dev.example:6767/ws"), "dev.example"),
+            (Some("ws://dev.example/ws"), "dev.example"),
+            (Some("ws://dev.example:6767"), "dev.example"),
+            (Some("ws://[fe80::1]:6767"), "[fe80::1]"),
+            (Some("ws://[fe80::1]/ws"), "[fe80::1]"),
+            (Some("ws://[::1]/ws"), "localhost"),
             (Some("ssh://dev.example"), "localhost"),
             (Some("bad endpoint"), "localhost"),
         ] {

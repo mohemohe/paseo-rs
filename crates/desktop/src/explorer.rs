@@ -364,6 +364,26 @@ impl State {
         self.notify_plugin_workspace();
     }
 
+    pub(crate) fn open_explorer_agent_tabs(
+        &self,
+    ) -> impl Iterator<Item = &(String, crate::state::PluginPanelTarget)> {
+        self.explorer_agent_tabs.get(&self.selected_workspace).into_iter().flatten()
+    }
+
+    pub(crate) fn close_explorer_agent_tab(
+        &mut self,
+        tab: &(String, crate::state::PluginPanelTarget),
+    ) {
+        if let Some(tabs) = self.explorer_agent_tabs.get_mut(&self.selected_workspace) {
+            tabs.remove(tab);
+        }
+        if self.explorer_panels.get(&self.selected_workspace) == Some(tab) {
+            self.select_explorer_tab(ExplorerTab::Files);
+        } else {
+            self.notify_plugin_workspace();
+        }
+    }
+
     pub(crate) fn select_explorer_tab(&mut self, tab: ExplorerTab) {
         self.explorer_model_mut().changes_selected = tab == ExplorerTab::Changes;
         match tab {
@@ -376,6 +396,12 @@ impl State {
                 agent_id,
             } => {
                 let target = crate::state::PluginPanelTarget { panel_id, agent_id };
+                if target.agent_id.is_some() {
+                    self.explorer_agent_tabs
+                        .entry(self.selected_workspace.clone())
+                        .or_default()
+                        .insert((plugin_id.clone(), target.clone()));
+                }
                 self.explorer_panels
                     .insert(self.selected_workspace.clone(), (plugin_id, target));
             }

@@ -5155,6 +5155,9 @@ async fn run_connected(
                         {
                             supervisor.send(PluginPanelCommand::DirectoryChanged {
                                 agents: plugin_agents(&directory),
+                                panel_workspaces: directory_members(&directory)
+                                    .map(|(workspace, agent)| (agent.id.clone(), workspace))
+                                    .collect(),
                                 workspace_ids: directory.workspaces.keys().cloned().collect(),
                             });
                         }
@@ -9631,19 +9634,22 @@ fn projected_git(
     git
 }
 
+fn directory_members(
+    directory: &DirectoryState,
+) -> impl Iterator<Item = (String, &AgentSnapshot)> {
+    directory.agents.values().filter_map(|record| {
+        if record.snapshot.archived_at.as_value().is_some() {
+            return None;
+        }
+        let workspace = agent_workspace_id(record, &directory.workspaces)?;
+        Some((workspace, &record.snapshot))
+    })
+}
+
 fn directory_snapshot(directory: &DirectoryState) -> Vec<Workspace> {
     let mut grouped: BTreeMap<String, Vec<&AgentSnapshot>> = BTreeMap::new();
-    for record in directory.agents.values() {
-        if record.snapshot.archived_at.as_value().is_some() {
-            continue;
-        }
-        let Some(workspace_id) = agent_workspace_id(record, &directory.workspaces) else {
-            continue;
-        };
-        grouped
-            .entry(workspace_id)
-            .or_default()
-            .push(&record.snapshot);
+    for (workspace, agent) in directory_members(directory) {
+        grouped.entry(workspace).or_default().push(agent);
     }
 
     directory
@@ -12632,6 +12638,17 @@ mod sidebar_projection_tests {
             directory.workspaces.insert(id.to_owned(), descriptor);
         }
         directory
+    }
+
+    #[test]
+    fn plugin_panel_membership_includes_background_workspace_without_enumerating_it() {
+        let mut directory = shared_checkout_directory();
+        directory.workspaces.get_mut("wks_b").unwrap().background = Some(true);
+        let mut agent = projection_agent();
+        agent.workspace_id = Some("wks_b".into());
+        upsert_agent(&mut directory, agent, None);
+        assert_eq!(directory_members(&directory).next().unwrap().0, "wks_b");
+        assert!(plugin_agents(&directory).is_empty());
     }
 
     #[test]

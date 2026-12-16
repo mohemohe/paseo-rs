@@ -51,7 +51,12 @@ enum TabId {
     File { path: String },
     Setup { setup: () },
     Agent(String),
-    Panel { plugin_id: String, panel_id: String },
+    Panel {
+        plugin_id: String,
+        panel_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_id: Option<String>,
+    },
     Browser { browser_id: String, url: String },
 }
 
@@ -73,8 +78,9 @@ impl TabId {
             WorkspaceTabSlot::Other(WorkspaceTab::PluginPanel {
                 plugin_id,
                 panel_id,
-                agent_id: None,
+                agent_id,
             }) => Some(Self::Panel {
+                agent_id: agent_id.clone(),
                 plugin_id: plugin_id.clone(),
                 panel_id: panel_id.clone(),
             }),
@@ -93,8 +99,9 @@ impl TabId {
             Self::Panel {
                 plugin_id,
                 panel_id,
+                agent_id,
             } => WorkspaceTabSlot::Other(WorkspaceTab::PluginPanel {
-                agent_id: None,
+                agent_id: agent_id.clone(),
                 plugin_id: plugin_id.clone(),
                 panel_id: panel_id.clone(),
             }),
@@ -523,6 +530,23 @@ mod tests {
     use super::*;
     use WorkspaceTabSlot::{Agent, PendingAgent};
 
+    #[test]
+    fn plugin_panel_target_round_trip_preserves_legacy_json() {
+        for agent_id in [None, Some("missing".to_owned())] {
+            let slot = WorkspaceTabSlot::Other(WorkspaceTab::PluginPanel {
+                plugin_id: "p".into(),
+                panel_id: "details".into(),
+                agent_id: agent_id.clone(),
+            });
+            let saved = TabId::from_slot(&slot, &BTreeMap::new()).unwrap();
+            let json = serde_json::to_string(&saved).unwrap();
+            if agent_id.is_none() {
+                assert_eq!(json, r#"{"plugin_id":"p","panel_id":"details"}"#);
+            }
+            assert_eq!(serde_json::from_str::<TabId>(&json).unwrap().slot(), slot);
+        }
+    }
+
     const A: &str = "ws-paseo";
     const B: &str = "ws-plugins";
 
@@ -639,6 +663,37 @@ mod tests {
         assert!(!json.contains("pending"));
         assert!(!json.contains("NewAgent"));
         assert!(json.contains("local mock endpoint:ws-paseo"));
+    }
+
+    #[test]
+    fn plugin_agent_tabs_survive_restart_even_when_an_agent_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-layout.json");
+        let restart = |remove_review: bool| {
+            let mut s = State::default();
+            s.set_layout_store_path(&path);
+            s.connect_layout("srv", "local mock endpoint");
+            let mut rows = s.workspaces.clone();
+            if remove_review {
+                rows[0].agents.retain(|agent| agent.id != "agent-review");
+            }
+            s.replace_live_workspaces(rows);
+            s
+        };
+        let mut s = restart(false);
+        for id in ["agent-claude", "agent-review"] {
+            open_targeted_panel_tab(&mut s, "p", "details", Some(id.into()));
+        }
+        s.flush_layout();
+        let restored = restart(true);
+        assert_eq!(restored.active_tab, s.active_tab);
+        assert!(!restored.plugin_agent_available("agent-review"));
+        assert_eq!(
+            restored.selected_workspace_tabs().iter().filter(|slot| {
+                matches!(slot, WorkspaceTabSlot::Other(WorkspaceTab::PluginPanel { .. }))
+            }).count(),
+            2
+        );
     }
 
     #[test]

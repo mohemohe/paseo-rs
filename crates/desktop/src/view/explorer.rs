@@ -197,6 +197,35 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El 
             },
         ));
     }
+    for opened @ (plugin, target) in s.open_explorer_agent_tabs() {
+        let Some(agent) = &target.agent_id else { continue };
+        let panel_id = &target.panel_id;
+        let panel = s.plugin_panel(plugin, panel_id, Some(agent), "explorer");
+        let key = format!("{plugin}:{panel_id}:agent:{agent}");
+        tabs.push_child(tab(
+            format!("explorer-tab-{key}"),
+            panel.map_or_else(|| panel_id.clone(), |p| p.title.clone()),
+            crate::plugin_icons::glyph(s, panel.and_then(|p| p.icon.as_ref()), 16., t.foreground),
+            ExplorerTab::Plugin {
+                plugin_id: plugin.clone(),
+                panel_id: panel_id.clone(),
+                agent_id: Some(agent.clone()),
+            },
+        ));
+        let opened = opened.clone();
+        tabs.push_child(
+            icon_button(
+                format!("explorer-close-{key}"),
+                &icons::X,
+                "閉じる",
+                22.,
+                14.,
+                t.foreground_muted,
+                t,
+            )
+            .on_press(move |s: &mut State| s.close_explorer_agent_tab(&opened)),
+        );
+    }
     if let ExplorerTab::Plugin {
         plugin_id,
         panel_id,
@@ -204,17 +233,6 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El 
     } = &current
     {
         let panel = s.plugin_panel(plugin_id, panel_id, agent_id.as_deref(), "explorer");
-        // Only the selected agent target gets a chip. It is never a parameterless launcher.
-        if let Some(agent) = agent_id
-            && let Some(p) = panel
-        {
-            tabs.push_child(tab(
-                format!("explorer-tab-{plugin_id}:{panel_id}:agent:{agent}"),
-                p.title.clone(),
-                crate::plugin_icons::glyph(s, p.icon.as_ref(), 16., t.foreground),
-                current.clone(),
-            ));
-        }
         body = body.scroll(ScrollSpec::default());
         if let Some(p) = panel
             && agent_id
