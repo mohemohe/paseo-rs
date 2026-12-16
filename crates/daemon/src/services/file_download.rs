@@ -13,10 +13,7 @@ use std::{
     sync::Mutex,
     time::{Duration, Instant},
 };
-use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::TcpStream,
-};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use uuid::Uuid;
 
 struct Download {
@@ -120,63 +117,76 @@ pub(crate) async fn token(
     .await;
 }
 
-// Leave every other request untouched for tungstenite, including fragmented handshakes.
-pub(crate) async fn route(
-    mut stream: TcpStream,
+// Read only enough to classify the route, then replay the bytes for either
+// parser. Unlike TCP peek, this also works on fragmented Unix socket requests.
+pub(crate) async fn route<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    (mut reader, mut writer): (R, W),
     tokens: &TokenStore,
-) -> io::Result<Option<TcpStream>> {
+    policy: Option<&tokio::sync::watch::Receiver<paseo_core::config::RequestPolicy>>,
+) -> io::Result<Option<impl AsyncRead + AsyncWrite + Unpin + use<R, W>>> {
     const PREFIX: &[u8] = b"GET /api/files/download";
     let mut buf = [0; PREFIX.len() + 1];
-    let mut n = stream.peek(&mut buf).await?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while n > 0 && PREFIX.starts_with(&buf[..n]) {
-        // peek remains readable while waiting for the rest of the prefix.
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        if tokio::time::Instant::now() >= deadline {
+    let mut n = 0;
+    while PREFIX.starts_with(&buf[..n]) {
+        let count = tokio::time::timeout_at(deadline, reader.read(&mut buf[n..])).await??;
+        if count == 0 {
             return Ok(None);
         }
-        n = stream.peek(&mut buf).await?;
+        n += count;
     }
-    if n != buf.len() || !buf.starts_with(PREFIX) || !matches!(buf[PREFIX.len()], b'?' | b' ') {
-        return Ok(Some(stream));
+    let download =
+        n == buf.len() && buf.starts_with(PREFIX) && matches!(buf[PREFIX.len()], b'?' | b' ');
+    let reader = io::Cursor::new(buf).take(n as u64).chain(reader);
+    if !download {
+        return Ok(Some(tokio::io::join(reader, writer)));
     }
-    let Some(token) = tokio::time::timeout_at(deadline, read_token(&mut stream)).await?? else {
-        reject(&mut stream, "400 Bad Request", "Missing download token").await?;
+    let head = tokio::time::timeout_at(deadline, read_head(reader)).await??;
+    if let Some(policy) = policy {
+        let host = head.split(|b| *b == b'\n').skip(1).find_map(|line| {
+            let (key, value) = std::str::from_utf8(line).ok()?.split_once(':')?;
+            key.eq_ignore_ascii_case("host").then_some(value.trim())
+        });
+        if !host.is_some_and(|h| policy.borrow().allows_host(h)) {
+            reject(&mut writer, "403 Forbidden", "Invalid Host header").await?;
+            return Ok(None);
+        }
+    }
+    let Some(token) = read_token(&head) else {
+        reject(&mut writer, "400 Bad Request", "Missing download token").await?;
         return Ok(None);
     };
-    serve(stream, tokens, &token).await?;
+    serve(writer, tokens, &token).await?;
     Ok(None)
 }
 
-async fn read_token(stream: &mut TcpStream) -> io::Result<Option<String>> {
+async fn read_head(stream: impl AsyncRead + Unpin) -> io::Result<Vec<u8>> {
     let mut reader = BufReader::new(stream.take(16384));
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
         if reader.read_until(b'\n', &mut head).await? == 0 {
-            return Ok(None);
+            return Ok(Vec::new());
         }
     }
-    let Some(line) = head
+    Ok(head)
+}
+
+fn read_token(head: &[u8]) -> Option<String> {
+    let line = head
         .split(|b| *b == b'\r')
         .next()
-        .and_then(|line| std::str::from_utf8(line).ok())
-    else {
-        return Ok(None);
-    };
-    let Some((_, query)) = line
+        .and_then(|line| std::str::from_utf8(line).ok())?;
+    let (_, query) = line
         .split_whitespace()
         .nth(1)
-        .and_then(|uri| uri.split_once('?'))
-    else {
-        return Ok(None);
-    };
+        .and_then(|uri| uri.split_once('?'))?;
     let mut tokens = query
         .split('&')
         .filter_map(|pair| pair.strip_prefix("token="));
-    Ok(tokens
+    tokens
         .next()
         .filter(|v| !v.is_empty() && tokens.next().is_none())
-        .map(str::to_owned))
+        .map(str::to_owned)
 }
 
 fn disposition(name: &str) -> String {
@@ -212,7 +222,11 @@ fn disposition(name: &str) -> String {
     value
 }
 
-async fn reject(stream: &mut TcpStream, status: &str, message: &str) -> io::Result<()> {
+async fn reject(
+    stream: &mut (impl AsyncWrite + Unpin),
+    status: &str,
+    message: &str,
+) -> io::Result<()> {
     let body = serde_json::json!({"error":message}).to_string();
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -221,7 +235,11 @@ async fn reject(stream: &mut TcpStream, status: &str, message: &str) -> io::Resu
     stream.write_all(response.as_bytes()).await
 }
 
-async fn serve(mut stream: TcpStream, tokens: &TokenStore, token: &str) -> io::Result<()> {
+async fn serve(
+    mut stream: impl AsyncWrite + Unpin,
+    tokens: &TokenStore,
+    token: &str,
+) -> io::Result<()> {
     let Some(entry) = tokens.consume(token) else {
         return reject(&mut stream, "403 Forbidden", "Invalid or expired token").await;
     };

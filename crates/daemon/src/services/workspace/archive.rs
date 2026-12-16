@@ -983,6 +983,7 @@ fn teardown_at(
             .args(["-c", &command])
             .current_dir(&cwd)
             .env_remove("BASH_ENV")
+            .env_remove("PASEO_PASSWORD")
             .env("PASEO_SOURCE_CHECKOUT_PATH", repo)
             .env("PASEO_ROOT_PATH", repo)
             .env("PASEO_WORKTREE_PATH", root)

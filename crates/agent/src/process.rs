@@ -7,5 +7,5 @@ pub(crate) fn spawn_child_serialized(command: &mut Command) -> std::io::Result<C
     let _guard = SPAWN_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    command.spawn()
+    command.env_remove("PASEO_PASSWORD").spawn()
 }

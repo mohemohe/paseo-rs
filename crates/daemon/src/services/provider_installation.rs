@@ -387,9 +387,10 @@ impl ProviderInstallationService {
         let line = format!("{} {}", executable.display(), command.args.join(" "));
         self.report(provider, OutputType::Message, format!("Running {line}\n"))
             .await;
-        let mut child = tokio::process::Command::new(executable)
-            .args(command.args)
-            .envs(command.env)
+        let mut updater = tokio::process::Command::new(executable);
+        updater.args(command.args).envs(command.env);
+        super::process::strip_daemon_password(updater.as_std_mut());
+        let mut child = updater
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

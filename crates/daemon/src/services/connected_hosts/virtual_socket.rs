@@ -132,6 +132,7 @@ fn spawn_socket(endpoint: Endpoint, services: Arc<DaemonServices>) {
             services,
             signals,
             CHANNEL_TIMEOUT,
+            transport::SessionAdmission::inherited(&ctx),
         )
         .await;
         let reason = failure

@@ -1,76 +1,68 @@
-use paseo_protocol::{ExtraListener, ExtraListenerState};
-use std::{io, net::SocketAddr, time::Duration};
+use super::super::ExtraListener;
+use crate::transport::{
+    bind_extra,
+    listener::{Incoming, Listener},
+};
+use paseo_protocol::ExtraListenerState;
+use std::{
+    net::SocketAddr,
+    sync::{Arc, RwLock},
+    time::Duration,
+};
 use tokio::{
-    net::{TcpListener, TcpStream},
     sync::{mpsc, watch},
     task::JoinHandle,
 };
 
-type Accepted = (TcpStream, watch::Receiver<()>);
-pub(crate) struct Receiver {
-    queue: mpsc::Receiver<Accepted>,
-    main: watch::Receiver<()>,
-}
-impl Receiver {
-    pub(crate) async fn accept(&mut self, main: &TcpListener) -> io::Result<Accepted> {
-        tokio::select! {
-            result = main.accept() => result.map(|(stream, _)| (stream, self.main.clone())),
-            Some(accepted) = self.queue.recv() => Ok(accepted),
-        }
-    }
-}
-pub(super) struct Listener {
-    address: String,
-    bound_addr: watch::Receiver<Option<SocketAddr>>,
+pub(crate) type Accepted = (Incoming, watch::Receiver<()>);
+
+struct Active {
+    extra: Arc<ExtraListener>,
     task: JoinHandle<()>,
     removed: watch::Sender<()>,
 }
-impl Listener {
-    pub fn status(&self) -> ExtraListener {
-        ExtraListener {
-            address: self.address.clone(),
-            state: if self.bound_addr.borrow().is_some() {
-                ExtraListenerState::Listening
-            } else {
-                ExtraListenerState::Waiting
-            },
-        }
-    }
-    pub async fn stop(self) -> watch::Sender<()> {
-        self.task.abort();
-        let _ = self.task.await;
-        self.removed
-    }
-}
+
+#[derive(Default)]
 pub(super) struct Manager {
-    _main: watch::Sender<()>,
     pub main: Option<SocketAddr>,
-    pub startup: String,
-    pub active: Vec<Listener>,
-    pub receiver: Option<Receiver>,
-    sender: mpsc::Sender<Accepted>,
-    pub stopped: bool,
+    active: RwLock<Vec<Active>>,
+    pub sender: std::sync::OnceLock<mpsc::Sender<Accepted>>,
 }
-impl Default for Manager {
-    fn default() -> Self {
-        let (sender, queue) = mpsc::channel(32);
-        let (keep_main, main) = watch::channel(());
+
+impl Manager {
+    pub fn new(main: Option<SocketAddr>) -> Self {
         Self {
-            main: None,
-            startup: String::new(),
-            active: vec![],
-            receiver: Some(Receiver { queue, main }),
-            sender,
-            _main: keep_main,
-            stopped: false,
+            main,
+            ..Default::default()
         }
     }
-}
-impl Manager {
-    fn bound_addresses(&self) -> impl Iterator<Item = SocketAddr> + '_ {
-        self.main
-            .into_iter()
-            .chain(self.active.iter().filter_map(|l| *l.bound_addr.borrow()))
+    pub fn status(&self) -> Vec<paseo_protocol::ExtraListener> {
+        self.active
+            .read()
+            .unwrap()
+            .iter()
+            .map(|l| paseo_protocol::ExtraListener {
+                address: l.extra.address.clone(),
+                state: if l.extra.bound.get().is_some() {
+                    ExtraListenerState::Listening
+                } else {
+                    ExtraListenerState::Waiting
+                },
+            })
+            .collect()
+    }
+
+    pub fn extras(&self) -> Vec<SocketAddr> {
+        self.active
+            .read()
+            .unwrap()
+            .iter()
+            .filter_map(|l| l.extra.bound.get().copied())
+            .collect()
+    }
+
+    fn bound_addresses(&self) -> impl Iterator<Item = SocketAddr> {
+        self.main.into_iter().chain(self.extras())
     }
 
     pub fn has_port(&self, port: u16) -> bool {
@@ -90,54 +82,65 @@ impl Manager {
         })
     }
 
-    pub async fn add(&mut self, address: String) {
-        let initial = TcpListener::bind(&address).await.ok();
-        let (listening, bound_addr) =
-            watch::channel(initial.as_ref().and_then(|l| l.local_addr().ok()));
+    pub async fn add(&self, address: String) {
+        let extra = Arc::new(ExtraListener {
+            address,
+            bound: Default::default(),
+        });
+        let bound = bind_extra(&extra).await;
         let removed = watch::channel(()).0;
         let task = tokio::spawn(serve(
-            address.clone(),
-            initial,
-            listening,
-            self.sender.clone(),
+            extra.clone(),
+            bound,
+            self.sender.get().expect("accept queue initialized").clone(),
             removed.subscribe(),
         ));
-        self.active.push(Listener {
-            address,
-            bound_addr,
+        self.active.write().unwrap().push(Active {
+            extra,
             task,
             removed,
         });
     }
+
+    pub async fn remove(&self, matches: impl Fn(&str) -> bool) -> Vec<watch::Sender<()>> {
+        let stopped: Vec<_> = self
+            .active
+            .write()
+            .unwrap()
+            .extract_if(.., |l| matches(&l.extra.address))
+            .collect();
+        let mut removed = Vec::new();
+        for listener in stopped {
+            listener.task.abort();
+            let _ = listener.task.await;
+            removed.push(listener.removed);
+        }
+        removed
+    }
 }
+
+// Both configured and live listeners use the transport's binding and admission paths.
 async fn serve(
-    address: String,
-    mut bound: Option<TcpListener>,
-    listening: watch::Sender<Option<SocketAddr>>,
+    extra: Arc<ExtraListener>,
+    mut bound: Option<Listener>,
     sender: mpsc::Sender<Accepted>,
-    mut removed: watch::Receiver<()>,
+    removed: watch::Receiver<()>,
 ) {
+    let listener = loop {
+        if let Some(listener) = bound {
+            break listener;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        bound = bind_extra(&extra).await;
+    };
     loop {
-        if let Some(listener) = bound.take() {
-            listening.send_replace(listener.local_addr().ok());
-            loop {
-                tokio::select! {
-                    _ = removed.changed() => return,
-                    accepted = listener.accept() => {
-                        let Ok((stream, _)) = accepted else { break };
-                        if sender.send((stream, removed.clone())).await.is_err() {
-                            return;
-                        }
-                    }
+        match listener.accept().await {
+            Ok(stream) => {
+                if sender.send((stream, removed.clone())).await.is_err() {
+                    return;
                 }
             }
-            listening.send_replace(None);
-        }
-        tokio::select! {
-            _ = removed.changed() => return,
-            _ = tokio::time::sleep(Duration::from_secs(2)) => {
-                bound = TcpListener::bind(&address).await.ok();
-            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
         }
     }
 }
@@ -145,20 +148,20 @@ async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::TcpListener;
 
     #[tokio::test]
     async fn occupied_address_retries_then_stops() {
         let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = occupied.local_addr().unwrap();
-        let mut manager = Manager::default();
+        let manager = Manager::default();
+        let (tx, _rx) = mpsc::channel(32);
+        manager.sender.set(tx).unwrap();
         manager.add(address.to_string()).await;
-        assert_eq!(
-            manager.active[0].status().state,
-            ExtraListenerState::Waiting
-        );
+        assert_eq!(manager.status()[0].state, ExtraListenerState::Waiting);
         drop(occupied);
         tokio::time::timeout(Duration::from_secs(6), async {
-            while manager.active[0].status().state != ExtraListenerState::Listening {
+            while manager.status()[0].state != ExtraListenerState::Listening {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         })
@@ -167,7 +170,7 @@ mod tests {
         assert!(manager.owns_destination(&[address]));
         let alias = SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), address.port());
         assert!(manager.owns_destination(&[alias]));
-        manager.active.pop().unwrap().stop().await;
+        manager.remove(|_| true).await;
         assert!(!manager.owns_destination(&[address]));
         TcpListener::bind(address).await.unwrap();
     }

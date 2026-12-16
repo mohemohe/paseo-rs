@@ -43,19 +43,21 @@ impl Tailnet {
     }
     pub fn status(
         &self,
-        main: SocketAddr,
+        main: Option<SocketAddr>,
         overridden: bool,
         local: Option<SocketAddr>,
         extras: &[ExtraListener],
     ) -> TailscaleStatus {
         let ip = self.addresses.first().copied();
-        let main_endpoint = if self.addresses.contains(&main.ip()) {
-            Some(main)
-        } else if main.ip().is_unspecified() {
-            ip.map(|ip| SocketAddr::new(ip, main.port()))
-        } else {
-            None
-        };
+        let main_endpoint = main.and_then(|main| {
+            if self.addresses.contains(&main.ip()) {
+                Some(main)
+            } else if main.ip().is_unspecified() {
+                ip.map(|ip| SocketAddr::new(ip, main.port()))
+            } else {
+                None
+            }
+        });
         let configured = extras.iter().filter(|e| self.matches(&e.address));
         let current = configured.clone().find(|e| {
             e.state == ExtraListenerState::Listening
@@ -87,7 +89,7 @@ impl Tailnet {
             ),
             state,
             locked_by,
-            main_is_socket: None,
+            main_is_socket: main.is_none().then_some(true),
             disconnects_current_connection: Some(
                 locked_by.is_none()
                     && local.is_some_and(|addr| {
@@ -142,32 +144,32 @@ mod tests {
             state: ExtraListenerState::Listening,
         }];
         assert_eq!(
-            net.status(main, false, None, &[]).state,
+            net.status(Some(main), false, None, &[]).state,
             TailscaleState::Unavailable
         );
         assert_eq!(
-            net.status(main, false, None, &extras).state,
+            net.status(Some(main), false, None, &extras).state,
             TailscaleState::Waiting
         );
         net.addresses.push(local.ip());
         assert_eq!(
-            net.status(main, false, None, &[]).state,
+            net.status(Some(main), false, None, &[]).state,
             TailscaleState::Off
         );
-        let status = net.status(main, false, Some(local), &extras);
+        let status = net.status(Some(main), false, Some(local), &extras);
         assert_eq!(status.state, TailscaleState::On);
         assert_eq!(status.disconnects_current_connection, Some(true));
         assert_eq!(
-            net.status(local, false, None, &[]).locked_by,
+            net.status(Some(local), false, None, &[]).locked_by,
             Some(TailscaleLockedBy::Main)
         );
         assert_eq!(
-            net.status(main, true, None, &[]).locked_by,
+            net.status(Some(main), true, None, &[]).locked_by,
             Some(TailscaleLockedBy::Launch)
         );
         extras[0].state = ExtraListenerState::Waiting;
         assert_eq!(
-            net.status(main, false, None, &extras).state,
+            net.status(Some(main), false, None, &extras).state,
             TailscaleState::Waiting
         );
     }

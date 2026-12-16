@@ -220,7 +220,7 @@ impl Route {
         let source = ctx.hosts.source();
         hello["clientId"] = json!(session::identity(
             "route",
-            &[&self.manager, source, &ctx.hosts.session_id(), &self.scope]
+            &[&self.manager, source, ctx.hosts.session_id(), &self.scope]
         ));
         hello["routed"] = json!(true);
         hello["producer"] = json!({"serverId":self.manager,"sourceId":source});

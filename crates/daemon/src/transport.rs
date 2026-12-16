@@ -3,7 +3,7 @@ use std::error::Error;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -11,19 +11,23 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use paseo_core::{
-    ListenTarget, NativePidLockSystem, PidLockError, PidLockHeartbeat, PidLockSystem,
-    PidLockUpdate, acquire_pid_lock_with, ensure_private_directory, ensure_private_file,
-    format_listen_target, get_pid_lock_info, parse_listen_string, release_pid_lock, split_listen,
-    start_pid_lock_heartbeat, update_pid_lock, write_new_private_file_atomic,
+    NativePidLockSystem, PidLockError, PidLockHeartbeat, PidLockSystem, PidLockUpdate,
+    acquire_pid_lock_with, ensure_private_directory, ensure_private_file, get_pid_lock_info,
+    release_pid_lock, start_pid_lock_heartbeat, update_pid_lock, write_new_private_file_atomic,
+};
+use paseo_protocol::frame_transport::{
+    DAEMON_OUTBOUND_FRAME_BYTES, FrameDecoder, FrameEncoder, FrameTransportConfig, LogicalMessage,
+    WireFrame, select_frame_codec, supported_frame_codecs,
 };
 use paseo_protocol::{
     DaemonPermission, NonEmptyString, OptionalNullable, RpcErrorPayload, ServerInfoStatusLiteral,
     ServerInfoStatusPayload, SessionInboundMessage, SessionOutboundMessage, TrimmedNonEmptyString,
-    WS_PROTOCOL_VERSION, WSInboundMessage, WSOutboundMessage, decode_file_transfer_frame,
-    decode_ws_inbound, encode_ws_outbound,
+    WS_PROTOCOL_VERSION, WSInboundMessage, WSOutboundMessage, WirePathSegment,
+    decode_file_transfer_frame, encode_ws_outbound, read_ws_inbound,
 };
 use serde_json::Value;
-use tokio::net::{TcpListener, TcpStream};
+pub(crate) mod listener;
+use listener::Listener;
 use tokio::sync::{Mutex as AsyncMutex, OnceCell, mpsc, watch};
 
 use crate::integrations::{DaemonIntegrations, PushSender};
@@ -31,10 +35,12 @@ use crate::router::{
     DeliveryCapabilities, OUTBOUND_QUEUE_CAPACITY, OutboundFrame, OutboundSender, SessionContext,
     outbound_channel,
 };
-use crate::services::DaemonServices;
 use crate::services::file_download;
+use crate::services::password::{AuthMethod, PasswordStore};
 use crate::services::provider_installation::ProviderInstallationService;
 use crate::services::upload::ConnectionUploads;
+use crate::services::{DaemonServices, ExtraListener};
+use paseo_protocol::HelloAuth;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{self, Instant};
 use tokio_tungstenite::accept_hdr_async_with_config;
@@ -93,12 +99,24 @@ pub struct DaemonConfig {
     pub listen: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct DaemonLaunchOptions {
+    /// Deployment override from the launcher. Ignored for managed launches.
+    pub password_env: Option<String>,
+    pub request_policy_env: paseo_core::config::RequestPolicyEnv,
     /// Listen came from --listen or PASEO_LISTEN.
     pub listen_override: bool,
     /// The daemon runs inside the desktop process.
     pub desktop_managed: bool,
+}
+
+impl fmt::Debug for DaemonLaunchOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DaemonLaunchOptions")
+            .field("listen_override", &self.listen_override)
+            .field("desktop_managed", &self.desktop_managed)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug)]
@@ -121,9 +139,7 @@ pub enum DaemonError {
         listen: String,
         reason: String,
     },
-    /// The listen string is valid upstream syntax but names a transport that
-    /// paseo-rs deliberately does not implement (Unix
-    /// sockets, Windows pipes, or a non-loopback host).
+    /// The listen string names an unsupported transport, such as a Windows pipe.
     UnsupportedListen {
         listen: String,
         reason: String,
@@ -174,7 +190,7 @@ impl Error for DaemonError {
 
 struct DaemonTasks {
     scheduler: JoinHandle<()>,
-    accept_task: Option<JoinHandle<()>>,
+    accept_tasks: JoinSet<()>,
     heartbeat: Option<PidLockHeartbeat>,
 }
 
@@ -208,7 +224,8 @@ pub(crate) struct DaemonSignals {
 pub struct DaemonHandle {
     restart: watch::Sender<Option<RestartRequest>>,
     shutdown_request: watch::Sender<bool>,
-    local_addr: SocketAddr,
+    local_addr: Option<SocketAddr>,
+    restart_listen: String,
     runtime: Arc<DaemonRuntime>,
 }
 
@@ -216,13 +233,18 @@ impl fmt::Debug for DaemonHandle {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("DaemonHandle")
-            .field("local_addr", &self.local_addr)
+            .field("listen", &self.listen_address())
             .field("paseo_home", &self.runtime.paseo_home)
             .finish()
     }
 }
 
 impl DaemonHandle {
+    #[doc(hidden)]
+    pub fn set_client_session_retention_for_tests(&self, retention: Duration) {
+        self.runtime.services.clients.set_retention(retention);
+    }
+
     /// Per-daemon timing override for integration tests, before sending any peers.
     #[doc(hidden)]
     pub async fn set_peer_window_for_tests(&self, quiet: Duration, maximum: Duration) {
@@ -233,8 +255,29 @@ impl DaemonHandle {
             .await;
     }
 
+    /// The main TCP listener. Panics for a Unix listener, where callers should
+    /// use [Self::listen_address] instead.
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+            .expect("local_addr requires a TCP main listener")
+    }
+
+    /// The primary endpoint advertised in paseo.pid.
+    pub fn listen_address(&self) -> String {
+        self.runtime.services.bound_listen().to_owned()
+    }
+
+    /// The main endpoint with its allocated port, plus all configured extras,
+    /// including those still waiting to bind.
+    pub fn restart_listen(&self) -> String {
+        self.runtime
+            .services
+            .network
+            .restart_listen(&self.restart_listen)
+    }
+
+    pub fn extra_local_addrs(&self) -> Vec<SocketAddr> {
+        self.runtime.services.network.extra_local_addrs()
     }
 
     /// Wait until a shutdown acknowledgement has been flushed to a client.
@@ -284,16 +327,16 @@ async fn perform_daemon_teardown(runtime: Arc<DaemonRuntime>) {
     runtime.services.agent.close_peer_windows().await;
     runtime.services.provider_installation.shutdown().await;
 
-    let (accept_task, heartbeat) = {
+    let (mut accept_tasks, heartbeat) = {
         let mut tasks = runtime.tasks.lock().await;
         let _ = (&mut tasks.scheduler).await;
-        (tasks.accept_task.take(), tasks.heartbeat.take())
+        (
+            std::mem::take(&mut tasks.accept_tasks),
+            tasks.heartbeat.take(),
+        )
     };
 
-    if let Some(accept_task) = accept_task {
-        accept_task.abort();
-        let _ = accept_task.await;
-    }
+    accept_tasks.shutdown().await;
 
     let connections = Arc::clone(&runtime.connections);
     let close_wait = time::timeout(SHUTDOWN_SOCKET_CLOSE_GRACE, async {
@@ -381,7 +424,13 @@ pub async fn start_daemon_with_integrations_and_options(
     options: DaemonLaunchOptions,
     integrations: DaemonIntegrations,
 ) -> Result<DaemonHandle, DaemonError> {
-    start_with_sender_and_options(config, options, integrations, DaemonIntegrations::default_push_sender()).await
+    start_with_sender_and_options(
+        config,
+        options,
+        integrations,
+        DaemonIntegrations::default_push_sender(),
+    )
+    .await
 }
 
 /// Inject a push transport alongside the daemon's existing external integrations.
@@ -390,7 +439,8 @@ pub async fn start_daemon_with_push_sender(
     integrations: DaemonIntegrations,
     sender: Arc<dyn PushSender>,
 ) -> Result<DaemonHandle, DaemonError> {
-    start_with_sender_and_options(config, DaemonLaunchOptions::default(), integrations, sender).await
+    start_with_sender_and_options(config, DaemonLaunchOptions::default(), integrations, sender)
+        .await
 }
 
 async fn start_with_sender_and_options(
@@ -505,7 +555,7 @@ impl Default for StartupIntegrations {
 #[allow(clippy::too_many_arguments)]
 async fn start_daemon_internal(
     config: DaemonConfig,
-    options: DaemonLaunchOptions,
+    mut options: DaemonLaunchOptions,
     hello_timeout: Duration,
     pid_lock_heartbeat_interval: Option<Duration>,
     max_websocket_bytes: Option<usize>,
@@ -516,17 +566,36 @@ async fn start_daemon_internal(
     skills_home: Option<PathBuf>,
     provider_installation: ProviderInstallationService,
 ) -> Result<DaemonHandle, DaemonError> {
-    let bind_addr = parse_loopback_tcp_listen(&config.listen)?;
+    let (main, extras) = listener::parse(&config.listen)?;
     let home = config.paseo_home.clone();
 
+    if options.desktop_managed {
+        options.request_policy_env = Default::default();
+    }
+    let password_env = options
+        .password_env
+        .take()
+        .filter(|_| !options.desktop_managed);
     let acquisition_home = home.clone();
-    let acquisition = tokio::task::spawn_blocking(move || {
-        acquire_daemon_lock(&acquisition_home, options.desktop_managed)
+    let (mut acquisition, password) = tokio::task::spawn_blocking(move || {
+        let acquisition = acquire_daemon_lock(&acquisition_home, options.desktop_managed)?;
+        match PasswordStore::load(&acquisition_home, password_env) {
+            Ok(store) => Ok((acquisition, Arc::new(store))),
+            Err(message) => {
+                cleanup_daemon_lock(&acquisition_home, Some(&acquisition.lock_started_at));
+                Err(DaemonError::Internal { message })
+            }
+        }
     })
     .await
     .map_err(join_error)??;
 
-    let listener = match TcpListener::bind(bind_addr).await {
+    let main_tcp = match &main {
+        listener::Target::Tcp(host, port) => Some((host.clone(), *port)),
+        #[cfg(unix)]
+        listener::Target::Unix(_) => None,
+    };
+    let listener = match Listener::bind(main).await {
         Ok(listener) => listener,
         Err(source) => {
             cleanup_daemon_lock_async(home, Some(acquisition.lock_started_at)).await;
@@ -537,19 +606,22 @@ async fn start_daemon_internal(
         }
     };
 
-    let local_addr = match listener.local_addr() {
-        Ok(local_addr) => local_addr,
-        Err(source) => {
-            cleanup_daemon_lock_async(home, Some(acquisition.lock_started_at)).await;
-            return Err(DaemonError::Internal {
-                message: format!("bound TCP listener did not expose a local address: {source}"),
-            });
-        }
+    let (published, local_addr) = listener.address();
+    let restart_listen = if local_addr.is_some() {
+        published.clone()
+    } else {
+        config.listen.clone()
     };
     // Recover the two label files before advertising readiness or accepting clients.
     let gh_program = Arc::new(integrations.gh_program.clone());
-    let server_info = Arc::new(build_server_info(&acquisition));
+    let mut info = build_server_info(&acquisition);
+    info.password_configured = Some(password.configured());
+    info.password_managed_by_env = Some(password.managed_by_env());
+    let server_info = Arc::new(info);
     let launch = crate::services::LaunchState {
+        main_tcp,
+        password,
+        local_credential: std::mem::take(&mut acquisition.local_credential),
         options,
         started_at: acquisition.lock_started_at.clone(),
         server_info: server_info.clone(),
@@ -558,7 +630,7 @@ async fn start_daemon_internal(
     let startup = tokio::task::spawn_blocking(move || {
         let services = DaemonServices::new(
             launch,
-            local_addr,
+            published,
             service_home,
             integrations,
             sender,
@@ -600,7 +672,11 @@ async fn start_daemon_internal(
         return Err(DaemonError::Internal { message });
     }
     let update_home = home.clone();
-    let update_listen = format_actual_listen(local_addr);
+    let update_listen = services.bound_listen().to_owned();
+    let incoming = services
+        .network
+        .start(&config.listen, extras, &services)
+        .await;
     let update_server_id = acquisition.server_id.clone();
     let update_result = tokio::task::spawn_blocking(move || {
         update_pid_lock(
@@ -617,6 +693,7 @@ async fn start_daemon_internal(
     .and_then(|result| result.map_err(map_pid_lock_error));
 
     if let Err(error) = update_result {
+        services.network.shutdown().await;
         cleanup_daemon_lock_async(home, Some(acquisition.lock_started_at)).await;
         return Err(error);
     }
@@ -635,7 +712,7 @@ async fn start_daemon_internal(
         teardown_once: OnceCell::new(),
         tasks: AsyncMutex::new(DaemonTasks {
             scheduler: services.schedule.start(shutdown_rx.clone()),
-            accept_task: None,
+            accept_tasks: JoinSet::new(),
             heartbeat: None,
         }),
         connections: Arc::clone(&connections),
@@ -644,7 +721,6 @@ async fn start_daemon_internal(
         lock_started_at: acquisition.lock_started_at.clone(),
     });
 
-    services.network.start(&config.listen, &services).await;
     let plugin_startup_services = Arc::clone(&services);
     drop(tokio::spawn(async move {
         plugin_startup_services.start_configured_plugins().await;
@@ -653,24 +729,22 @@ async fn start_daemon_internal(
     let websocket_config =
         max_websocket_bytes.map_or_else(websocket_config, websocket_config_with_max_size);
     let mut tasks = runtime.tasks.lock().await;
-    let accept_connections = Arc::clone(&connections);
-    let accept_server_info = Arc::clone(&server_info);
-    let accept_services = Arc::clone(&services);
-    tasks.accept_task = Some(tokio::spawn(accept_loop(
+    let signals = DaemonSignals {
+        endpoint: None,
+        gh_program,
+        shutdown: shutdown_rx,
+        restart: restart.clone(),
+        shutdown_request: shutdown_request.clone(),
+    };
+    tasks.accept_tasks.spawn(accept_loop(
         listener,
-        accept_server_info,
-        accept_services,
+        incoming,
+        services.clone(),
         hello_timeout,
-        DaemonSignals {
-            endpoint: None,
-            gh_program,
-            shutdown: shutdown_rx,
-            restart: restart.clone(),
-            shutdown_request: shutdown_request.clone(),
-        },
-        accept_connections,
+        signals,
+        connections,
         websocket_config,
-    )));
+    ));
 
     let heartbeat_runtime = Arc::downgrade(&runtime);
     let runtime_handle = tokio::runtime::Handle::current();
@@ -689,6 +763,7 @@ async fn start_daemon_internal(
         restart,
         shutdown_request,
         local_addr,
+        restart_listen,
         runtime,
     })
 }
@@ -733,60 +808,28 @@ fn map_pid_lock_error(error: PidLockError) -> DaemonError {
     }
 }
 
-fn parse_loopback_tcp_listen(listen: &str) -> Result<SocketAddr, DaemonError> {
-    let invalid = |reason: String| DaemonError::InvalidListen {
-        listen: listen.to_owned(),
-        reason,
-    };
-    let unsupported = |reason: &str| DaemonError::UnsupportedListen {
-        listen: listen.to_owned(),
-        reason: reason.to_owned(),
-    };
-    let entries = split_listen(listen).map_err(|error| invalid(error.to_string()))?;
-    let target = parse_listen_string(&entries[0]).map_err(|error| invalid(error.to_string()))?;
-    let (host, port) = match target {
-        ListenTarget::Tcp { host, port } => (host, port),
-        ListenTarget::Socket { .. } => {
-            return Err(unsupported(
-                "Unix socket listen targets are not supported by paseo-rs; \
-                 use a loopback TCP host:port such as 127.0.0.1:6767",
-            ));
+pub(crate) async fn bind_extra(extra: &ExtraListener) -> Option<Listener> {
+    let (target, _) =
+        listener::parse(&extra.address).expect("split_listen validated the extra TCP target");
+    match Listener::bind(target).await {
+        Ok(listener) => {
+            let addr = listener.address().1.expect("extras are TCP");
+            extra.bound.set(addr).expect("extra listener bound twice");
+            Some(listener)
         }
-        ListenTarget::Pipe { .. } => {
-            return Err(unsupported(
-                "Windows named pipe listen targets are not supported by paseo-rs; \
-                 use a loopback TCP host:port such as 127.0.0.1:6767",
-            ));
+        Err(error) => {
+            eprintln!(
+                "Warning: failed to bind extra daemon listener {}: {error}, retrying in 2s",
+                extra.address
+            );
+            None
         }
-    };
-    if port.fract() != 0.0 || !(0.0..=65_535.0).contains(&port) {
-        return Err(invalid(format!("invalid TCP port {port}")));
     }
-    let ip = if host.eq_ignore_ascii_case("localhost") {
-        IpAddr::V4(Ipv4Addr::LOCALHOST)
-    } else {
-        host.parse::<IpAddr>()
-            .ok()
-            .filter(|ip| ip.is_loopback())
-            .ok_or_else(|| DaemonError::UnsupportedListen {
-                listen: listen.to_owned(),
-                reason: format!(
-                    "host `{host}` is not a loopback address; paseo-rs only listens on loopback"
-                ),
-            })?
-    };
-    Ok(SocketAddr::new(ip, port as u16))
-}
-
-fn format_actual_listen(addr: SocketAddr) -> String {
-    format_listen_target(Some(&ListenTarget::Tcp {
-        host: addr.ip().to_string(),
-        port: f64::from(addr.port()),
-    }))
-    .expect("TCP listen targets always format")
 }
 
 struct StartupLock {
+    local_credential: String,
+    machine_kind: Option<&'static str>,
     lock_started_at: String,
     server_id: String,
     hostname: String,
@@ -839,6 +882,9 @@ fn acquire_daemon_lock(home: &Path, managed: bool) -> Result<StartupLock, Daemon
                 message: "pid lock disappeared immediately after acquisition".to_owned(),
             })?;
         Ok::<_, DaemonError>(StartupLock {
+            machine_kind: paseo_core::machine_kind::host_machine_kind(),
+            local_credential: paseo_core::auth::write_local_credential(home)
+                .map_err(|source| DaemonError::PidLockIo { source })?,
             lock_started_at: lock.started_at,
             server_id: get_or_create_server_id(home),
             hostname,
@@ -856,6 +902,11 @@ fn acquire_daemon_lock(home: &Path, managed: bool) -> Result<StartupLock, Daemon
 }
 
 fn cleanup_daemon_lock(home: &Path, started_at: Option<&str>) {
+    if let Ok(Some(lock)) = get_pid_lock_info(home)
+        && Some(lock.started_at.as_str()) == started_at
+    {
+        paseo_core::auth::remove_local_credential(home);
+    }
     release_pid_lock(home, None, started_at);
 }
 
@@ -1042,7 +1093,11 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
             .expect("generated or persisted server ids are non-empty"),
         hostname: Some(startup.hostname.clone()),
         version: Some(env!("CARGO_PKG_VERSION").to_owned()),
-        machine_kind: OptionalNullable::Missing,
+        machine_kind: startup
+            .machine_kind
+            .map_or(OptionalNullable::Missing, |kind| {
+                OptionalNullable::Value(kind.to_owned())
+            }),
         source_id: Some("owner".to_owned()),
         permissions: Some(vec![
             DaemonPermission::DaemonRead,
@@ -1058,114 +1113,126 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
         desktop_managed: Some(startup.desktop_managed),
         password_configured: Some(false),
         password_managed_by_env: Some(false),
-        local_credential_auth: Some(false),
+        local_credential_auth: Some(true),
         capabilities: None,
-        features: Some(BTreeMap::from([
-            ("providerShownModels".into(), Value::Bool(true)),
-            ("connectedHosts".into(), Value::Bool(true)),
-            ("hostMultiplexing".into(), Value::Bool(true)),
-            ("networkTunnel".into(), Value::Bool(true)),
-            ("routedNetworkTunnel".into(), Value::Bool(true)),
-            ("importSessionWorkspaceTarget".into(), Value::Bool(true)),
-            ("importSessionSearch".into(), Value::Bool(true)),
-            ("pushTokenRevocation".into(), Value::Bool(true)),
-            ("pushNotificationPreferences".into(), Value::Bool(true)),
-            ("forgeSearch".to_owned(), Value::Bool(true)),
-            ("daemonDiagnostics".to_owned(), Value::Bool(true)),
-            ("agentDetach".to_owned(), Value::Bool(true)),
-            ("providerSubagents".to_owned(), Value::Bool(true)),
-            ("providerSubagentNesting".to_owned(), Value::Bool(true)),
-            ("agentBackgroundWork".to_owned(), Value::Bool(true)),
-            ("agentBackgroundWorkStop".to_owned(), Value::Bool(true)),
-            ("projectedSubagentTimeline".to_owned(), Value::Bool(true)),
-            ("agentTimelinePromptIndex".to_owned(), Value::Bool(true)),
-            ("timelineFreshnessCheck".to_owned(), Value::Bool(true)),
-            ("wholeTurnTimeline".to_owned(), Value::Bool(true)),
-            (OWNED_SUBSCRIPTIONS_FEATURE.to_owned(), Value::Bool(true)),
-            ("workspaceFileEditing".to_owned(), Value::Bool(true)),
-            ("fileByteWrites".to_owned(), Value::Bool(true)),
-            ("fsEntryOps".to_owned(), Value::Bool(true)),
-            ("fsEntryDuplicate".to_owned(), Value::Bool(true)),
-            ("workspaceSetupObservation".to_owned(), Value::Bool(true)),
-            ("workspaceSetupRun".to_owned(), Value::Bool(true)),
-            ("workspaceScriptManagement".to_owned(), Value::Bool(true)),
-            ("tunnelProviders".to_owned(), Value::Bool(true)),
-            ("workspaceScriptTunnels".to_owned(), Value::Bool(true)),
-            (
-                SELECTIVE_AGENT_TIMELINE_FEATURE.to_owned(),
-                Value::Bool(true),
+        features: Some(paseo_protocol::ServerFeatures {
+            binary_chunking_v1: Some(true),
+            frame_codecs: Some(
+                supported_frame_codecs()
+                    .iter()
+                    .map(|id| (*id).to_owned())
+                    .collect(),
             ),
-            (
-                EXPLICIT_EVENT_SUBSCRIPTIONS_FEATURE.to_owned(),
-                Value::Bool(true),
-            ),
-            (USAGE_SOURCES_FEATURE.to_owned(), Value::Bool(true)),
-            (USAGE_REPORT_UPDATES_FEATURE.to_owned(), Value::Bool(true)),
-            (PROJECT_LIST_FEATURE.to_owned(), Value::Bool(true)),
-            ("tailscale".to_owned(), Value::Bool(true)),
-            ("daemonStatusRpc".to_owned(), Value::Bool(true)),
-            ("daemonConfigReload".to_owned(), Value::Bool(true)),
-            ("plugins".to_owned(), Value::Bool(true)),
-            ("pluginSubscriptions".to_owned(), Value::Bool(true)),
-            ("projectSuggestions".to_owned(), Value::Bool(true)),
-            ("projectAdd".to_owned(), Value::Bool(true)),
-            ("stableProjectIdentity".to_owned(), Value::Bool(true)),
-            ("projectCreateDirectory".to_owned(), Value::Bool(true)),
-            (
-                "workspaceGithubRepositorySearch".to_owned(),
-                Value::Bool(true),
-            ),
-            ("projectGithubClone".to_owned(), Value::Bool(true)),
-            ("projectCustomIcon".to_owned(), Value::Bool(true)),
-            ("projectRemove".to_owned(), Value::Bool(true)),
-            (WORKSPACE_PINNING_FEATURE.to_owned(), Value::Bool(true)),
-            ("workspaceBaseBranch".to_owned(), Value::Bool(true)),
-            ("checkoutRefresh".to_owned(), Value::Bool(true)),
-            ("checkoutCommitPaths".to_owned(), Value::Bool(true)),
-            ("backgroundWorkspaces".to_owned(), Value::Bool(true)),
-            ("workspaceRequestReceipts".to_owned(), Value::Bool(true)),
-            ("workspaceLabels".to_owned(), Value::Bool(true)),
-            ("workspaceArchiveUndo".to_owned(), Value::Bool(true)),
-            (
-                paseo_protocol::WORKSPACE_ARCHIVE_LIST_FEATURE.to_owned(),
-                Value::Bool(true),
-            ),
-            ("workspaceRecovery".to_owned(), Value::Bool(true)),
-            ("workspaceMarkUnread".to_owned(), Value::Bool(true)),
-            ("creationLifecycle".to_owned(), Value::Bool(true)),
-            ("entityMetadata".to_owned(), Value::Bool(true)),
-            ("directorySync".to_owned(), Value::Bool(true)),
-            ("agentHistorySearch".to_owned(), Value::Bool(true)),
-            ("archivedAgentsFilter".to_owned(), Value::Bool(true)),
-            ("agentMessageProvenance".to_owned(), Value::Bool(true)),
-            ("agentActiveTurnBehaviors".to_owned(), Value::Bool(true)),
-            (paseo_protocol::REWIND_FEATURE.to_owned(), Value::Bool(true)),
-            (
-                paseo_protocol::TIMELINE_REWIND_OPERATIONS_FEATURE.to_owned(),
-                Value::Bool(true),
-            ),
-            ("nonAgentMessageQueue".to_owned(), Value::Bool(true)),
-            (
-                paseo_protocol::AGENT_MESSAGE_QUEUE_FEATURE.to_owned(),
-                Value::Bool(true),
-            ),
-            ("agentForkContext".to_owned(), Value::Bool(true)),
-            ("agentForkContextCursor".to_owned(), Value::Bool(true)),
-            // Upstream's agent composer: the provider catalogue, per-agent config changes,
-            // option controls and uploaded image attachments (websocket-server.ts features).
-            ("providerInstallation".to_owned(), Value::Bool(true)),
-            (PROVIDERS_SNAPSHOT_FEATURE.to_owned(), Value::Bool(true)),
-            (AGENT_THINKING_UPDATE_FEATURE.to_owned(), Value::Bool(true)),
-            (AGENT_CONFIG_APPLY_FEATURE.to_owned(), Value::Bool(true)),
-            (
-                PROVIDER_OPTION_CONTROLS_FEATURE.to_owned(),
-                Value::Bool(true),
-            ),
-            (
-                UPLOADED_IMAGE_ATTACHMENTS_FEATURE.to_owned(),
-                Value::Bool(true),
-            ),
-        ])),
+            daemon_password_management: Some(true),
+            flags: BTreeMap::from([
+                ("providerShownModels".into(), Value::Bool(true)),
+                ("connectedHosts".into(), Value::Bool(true)),
+                ("hostMultiplexing".into(), Value::Bool(true)),
+                ("networkTunnel".into(), Value::Bool(true)),
+                ("routedNetworkTunnel".into(), Value::Bool(true)),
+                ("tunnelProviders".into(), Value::Bool(true)),
+                ("workspaceScriptTunnels".into(), Value::Bool(true)),
+                ("tailscale".into(), Value::Bool(true)),
+                ("importSessionWorkspaceTarget".into(), Value::Bool(true)),
+                ("importSessionSearch".into(), Value::Bool(true)),
+                ("pushTokenRevocation".into(), Value::Bool(true)),
+                ("pushNotificationPreferences".into(), Value::Bool(true)),
+                ("forgeSearch".to_owned(), Value::Bool(true)),
+                ("daemonDiagnostics".to_owned(), Value::Bool(true)),
+                ("agentDetach".to_owned(), Value::Bool(true)),
+                ("providerSubagents".to_owned(), Value::Bool(true)),
+                ("providerSubagentNesting".to_owned(), Value::Bool(true)),
+                ("agentBackgroundWork".to_owned(), Value::Bool(true)),
+                ("agentBackgroundWorkStop".to_owned(), Value::Bool(true)),
+                ("projectedSubagentTimeline".to_owned(), Value::Bool(true)),
+                ("agentTimelinePromptIndex".to_owned(), Value::Bool(true)),
+                ("timelineFreshnessCheck".to_owned(), Value::Bool(true)),
+                ("wholeTurnTimeline".to_owned(), Value::Bool(true)),
+                (OWNED_SUBSCRIPTIONS_FEATURE.to_owned(), Value::Bool(true)),
+                ("workspaceFileEditing".to_owned(), Value::Bool(true)),
+                ("fileByteWrites".to_owned(), Value::Bool(true)),
+                ("fsEntryOps".to_owned(), Value::Bool(true)),
+                ("fsEntryDuplicate".to_owned(), Value::Bool(true)),
+                ("workspaceSetupObservation".to_owned(), Value::Bool(true)),
+                ("workspaceSetupRun".to_owned(), Value::Bool(true)),
+                ("workspaceScriptManagement".to_owned(), Value::Bool(true)),
+                (
+                    SELECTIVE_AGENT_TIMELINE_FEATURE.to_owned(),
+                    Value::Bool(true),
+                ),
+                (
+                    EXPLICIT_EVENT_SUBSCRIPTIONS_FEATURE.to_owned(),
+                    Value::Bool(true),
+                ),
+                (USAGE_SOURCES_FEATURE.to_owned(), Value::Bool(true)),
+                (USAGE_REPORT_UPDATES_FEATURE.to_owned(), Value::Bool(true)),
+                (PROJECT_LIST_FEATURE.to_owned(), Value::Bool(true)),
+                ("daemonStatusRpc".to_owned(), Value::Bool(true)),
+                ("daemonConfigReload".to_owned(), Value::Bool(true)),
+                ("plugins".to_owned(), Value::Bool(true)),
+                ("pluginSubscriptions".to_owned(), Value::Bool(true)),
+                ("projectSuggestions".to_owned(), Value::Bool(true)),
+                ("projectAdd".to_owned(), Value::Bool(true)),
+                ("stableProjectIdentity".to_owned(), Value::Bool(true)),
+                ("projectCreateDirectory".to_owned(), Value::Bool(true)),
+                (
+                    "workspaceGithubRepositorySearch".to_owned(),
+                    Value::Bool(true),
+                ),
+                ("projectGithubClone".to_owned(), Value::Bool(true)),
+                ("projectCustomIcon".to_owned(), Value::Bool(true)),
+                ("projectRemove".to_owned(), Value::Bool(true)),
+                (WORKSPACE_PINNING_FEATURE.to_owned(), Value::Bool(true)),
+                ("workspaceBaseBranch".to_owned(), Value::Bool(true)),
+                ("checkoutRefresh".to_owned(), Value::Bool(true)),
+                ("checkoutCommitPaths".to_owned(), Value::Bool(true)),
+                ("backgroundWorkspaces".to_owned(), Value::Bool(true)),
+                ("workspaceRequestReceipts".to_owned(), Value::Bool(true)),
+                ("workspaceLabels".to_owned(), Value::Bool(true)),
+                ("workspaceArchiveUndo".to_owned(), Value::Bool(true)),
+                (
+                    paseo_protocol::WORKSPACE_ARCHIVE_LIST_FEATURE.to_owned(),
+                    Value::Bool(true),
+                ),
+                ("workspaceRecovery".to_owned(), Value::Bool(true)),
+                ("connectedClients".to_owned(), Value::Bool(true)),
+                ("workspaceMarkUnread".to_owned(), Value::Bool(true)),
+                ("creationLifecycle".to_owned(), Value::Bool(true)),
+                ("entityMetadata".to_owned(), Value::Bool(true)),
+                ("directorySync".to_owned(), Value::Bool(true)),
+                ("agentHistorySearch".to_owned(), Value::Bool(true)),
+                ("archivedAgentsFilter".to_owned(), Value::Bool(true)),
+                ("agentMessageProvenance".to_owned(), Value::Bool(true)),
+                ("agentActiveTurnBehaviors".to_owned(), Value::Bool(true)),
+                (paseo_protocol::REWIND_FEATURE.to_owned(), Value::Bool(true)),
+                (
+                    paseo_protocol::TIMELINE_REWIND_OPERATIONS_FEATURE.to_owned(),
+                    Value::Bool(true),
+                ),
+                ("nonAgentMessageQueue".to_owned(), Value::Bool(true)),
+                (
+                    paseo_protocol::AGENT_MESSAGE_QUEUE_FEATURE.to_owned(),
+                    Value::Bool(true),
+                ),
+                ("agentForkContext".to_owned(), Value::Bool(true)),
+                ("agentForkContextCursor".to_owned(), Value::Bool(true)),
+                // Upstream's agent composer: the provider catalogue, per-agent config changes,
+                // option controls and uploaded image attachments (websocket-server.ts features).
+                ("providerInstallation".to_owned(), Value::Bool(true)),
+                (PROVIDERS_SNAPSHOT_FEATURE.to_owned(), Value::Bool(true)),
+                (AGENT_THINKING_UPDATE_FEATURE.to_owned(), Value::Bool(true)),
+                (AGENT_CONFIG_APPLY_FEATURE.to_owned(), Value::Bool(true)),
+                (
+                    PROVIDER_OPTION_CONTROLS_FEATURE.to_owned(),
+                    Value::Bool(true),
+                ),
+                (
+                    UPLOADED_IMAGE_ATTACHMENTS_FEATURE.to_owned(),
+                    Value::Bool(true),
+                ),
+            ]),
+            ..Default::default()
+        }),
         extra: BTreeMap::new(),
     }
 }
@@ -1187,10 +1254,12 @@ fn effective_permissions(
 fn encode_server_info(
     base: &ServerInfoStatusPayload,
     effective_permissions: &[DaemonPermission],
-    source_id: Option<String>,
+    configured: bool,
+    source: Option<String>,
 ) -> String {
     let mut payload = base.clone();
-    payload.source_id = source_id;
+    payload.password_configured = Some(configured);
+    payload.source_id = source;
     payload.permissions = Some(effective_permissions.to_vec());
     let message = WSOutboundMessage::Session {
         message: SessionOutboundMessage::Status {
@@ -1210,63 +1279,46 @@ fn websocket_config_with_max_size(max_websocket_bytes: usize) -> WebSocketConfig
         .max_frame_size(Some(max_websocket_bytes))
 }
 
-fn first_offered_subprotocol(request: &HandshakeRequest) -> Option<HeaderValue> {
-    request
-        .headers()
-        .get_all("Sec-WebSocket-Protocol")
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .map(str::trim)
-        .find(|protocol| !protocol.is_empty())
-        .and_then(|protocol| HeaderValue::from_str(protocol).ok())
-}
+mod admission;
 
 async fn accept_loop(
-    listener: TcpListener,
-    server_info: Arc<ServerInfoStatusPayload>,
+    listener: Listener,
+    mut extras: mpsc::Receiver<crate::services::network_tunnel::listeners::Accepted>,
     services: Arc<DaemonServices>,
     hello_timeout: Duration,
     mut signals: DaemonSignals,
     connections: Arc<AsyncMutex<JoinSet<()>>>,
     websocket_config: WebSocketConfig,
 ) {
-    let mut extras = services.network.receiver().await;
     loop {
-        tokio::select! {
-            _ = signals.shutdown.changed() => {
-                break;
-            }
-            accepted = extras.accept(&listener) => {
-                match accepted {
-                    Ok((stream, removed)) => {
-                        let _ = stream.set_nodelay(true);
-                        let connection_info = Arc::clone(&server_info);
-                        let connection_services = Arc::clone(&services);
-                        let mut tasks = connections.lock().await;
-                        while tasks.try_join_next().is_some() {}
-                        tasks.spawn(run_connection(
-                            stream,
-                            removed,
-                            connection_info,
-                            connection_services,
-                            signals.clone(),
-                            hello_timeout,
-                            websocket_config,
-                        ));
-                    }
-                    Err(_) => {
-                        time::sleep(Duration::from_millis(10)).await;
-                    }
+        let (stream, removed) = tokio::select! {
+            _ = signals.shutdown.changed() => break,
+            Some((stream, removed)) = extras.recv() => (stream, Some(removed)),
+            result = listener.accept() => match result {
+                Ok(stream) => (stream, None),
+                Err(_) => {
+                    time::sleep(Duration::from_millis(10)).await;
+                    continue;
                 }
-            }
-        }
+            },
+        };
+        let mut tasks = connections.lock().await;
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn(run_connection(
+            stream,
+            removed,
+            services.shared_server_info(),
+            services.clone(),
+            signals.clone(),
+            hello_timeout,
+            websocket_config,
+        ));
     }
 }
 
 async fn run_connection(
-    stream: TcpStream,
-    mut removed: watch::Receiver<()>,
+    stream: listener::Incoming,
+    removed: Option<watch::Receiver<()>>,
     server_info: Arc<ServerInfoStatusPayload>,
     services: Arc<DaemonServices>,
     signals: DaemonSignals,
@@ -1274,11 +1326,26 @@ async fn run_connection(
     websocket_config: WebSocketConfig,
 ) {
     let mut signals = signals;
-    signals.endpoint = stream.local_addr().ok();
-    let Ok(Some(stream)) = file_download::route(stream, &services.download_tokens).await else {
+    let peer_ip = match &stream {
+        listener::Incoming::Tcp(socket) => match socket.peer_addr() {
+            Ok(addr) => {
+                signals.endpoint = socket.local_addr().ok();
+                Some(addr.ip().to_canonical())
+            }
+            Err(_) => return,
+        },
+        #[cfg(unix)]
+        listener::Incoming::Unix(_) => None,
+    };
+    let mut user_agent = None;
+    let Some(stream) = stream
+        .websocket(&services.download_tokens, &services.daemon_config.policy)
+        .await
+    else {
         return;
     };
-    let websocket = match accept_hdr_async_with_config(
+    let mut bearer = None;
+    let mut websocket = match accept_hdr_async_with_config(
         stream,
         |request: &HandshakeRequest, response: HandshakeResponse| {
             if request.uri().path() != "/ws" {
@@ -1288,8 +1355,32 @@ async fn run_connection(
                     .expect("static handshake rejection response is valid"));
             }
 
+            let policy = services.daemon_config.policy.borrow();
+            let forbidden = |reason: &str| {
+                tungstenite::http::Response::builder()
+                    .status(StatusCode::FORBIDDEN)
+                    .body(Some(reason.to_owned()))
+                    .expect("valid forbidden response")
+            };
+            let header = |name: &str| request.headers().get(name).map_or(Ok(""), |v| v.to_str());
+            let host = header("host").map_err(|_| forbidden("Host not allowed"))?;
+            if !host.is_empty() && !policy.allows_host(host) {
+                return Err(forbidden("Host not allowed"));
+            }
+            let origin = header("origin").map_err(|_| forbidden("Origin not allowed"))?;
+            if !origin.is_empty() && !policy.allows_origin(origin, host) {
+                return Err(forbidden("Origin not allowed"));
+            }
             let mut response = response;
-            if let Some(protocol) = first_offered_subprotocol(request) {
+            let (protocol, token) =
+                admission::upgrade_credentials(request, services.password.configured());
+            user_agent = request
+                .headers()
+                .get("user-agent")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            bearer = token;
+            if let Some(protocol) = protocol {
                 response
                     .headers_mut()
                     .insert("Sec-WebSocket-Protocol", protocol);
@@ -1304,9 +1395,64 @@ async fn run_connection(
         Err(_) => return,
     };
 
+    let pre_admitted = if let (Some(token), Some(hash)) = (bearer, services.password.hash()) {
+        if !admission::verify(token, &hash).await {
+            let _ = websocket
+                .close(Some(CloseFrame {
+                    code: CloseCode::from(admission::AUTH_FAILED),
+                    reason: "Incorrect password".into(),
+                }))
+                .await;
+            return;
+        }
+        Some(hash)
+    } else {
+        None
+    };
     let (writer, reader) = websocket.split();
-    let reader = Box::pin(reader.take_until(async move { removed.changed().await.ok() }));
-    run_session(reader, writer, server_info, services, signals, hello_timeout).await;
+    // Only runtime removal ends the reader. Daemon shutdown must send the 1001 close.
+    let reader = Box::pin(reader.take_until(async move {
+        match removed {
+            Some(mut removal) => {
+                let _ = removal.changed().await;
+            }
+            None => std::future::pending().await,
+        }
+    }));
+    run_session(
+        reader,
+        writer,
+        server_info,
+        services,
+        signals,
+        hello_timeout,
+        SessionAdmission {
+            pre_admitted,
+            peer_ip,
+            user_agent,
+            ..Default::default()
+        },
+    )
+    .await;
+}
+
+#[derive(Default)]
+pub(crate) struct SessionAdmission {
+    pre_admitted: Option<String>,
+    peer_ip: Option<std::net::IpAddr>,
+    user_agent: Option<String>,
+    parent: Option<(u64, AuthMethod)>,
+    via_session_id: Option<String>,
+}
+
+impl SessionAdmission {
+    pub(crate) fn inherited(ctx: &SessionContext) -> Self {
+        Self {
+            via_session_id: Some(ctx.hosts.session_id().to_owned()),
+            parent: Some((ctx.connection_id(), ctx.auth_method())),
+            ..Self::default()
+        }
+    }
 }
 
 pub(crate) async fn run_session(
@@ -1316,7 +1462,10 @@ pub(crate) async fn run_session(
     services: Arc<DaemonServices>,
     signals: DaemonSignals,
     hello_timeout: Duration,
+    admission: SessionAdmission,
 ) {
+    let (evict, mut eviction) = tokio::sync::oneshot::channel();
+    let mut eviction_open = true;
     let host_signals = signals.clone();
     let mut shutdown_rx = signals.shutdown;
     let (disconnect_tx, disconnect_rx) = watch::channel(false);
@@ -1335,6 +1484,9 @@ pub(crate) async fn run_session(
     ctx.hosts.attach(host_signals);
     let mut disconnect_watch = disconnect_rx;
     let mut connection = ConnectionState {
+        decoder: FrameDecoder::new(FrameTransportConfig::plain()),
+        admission,
+        evict: Some(evict),
         gh_program: signals.gh_program,
         receipt: 0,
         client: None,
@@ -1361,6 +1513,13 @@ pub(crate) async fn run_session(
                 .await;
                 break;
             }
+            result = &mut eviction, if eviction_open => {
+                if let Ok(reason) = result {
+                    send_close(&outbound, admission::AUTH_FAILED, reason).await;
+                    break;
+                }
+                eviction_open = false;
+            }
             _ = disconnect_watch.changed() => {
                 break;
             }
@@ -1376,43 +1535,11 @@ pub(crate) async fn run_session(
                 break;
             }
             incoming = reader.next() => {
-                match incoming {
-                    Some(Ok(Message::Text(text))) => {
-                        if std::mem::take(&mut first_message)
-                            && let Ok(paseo_protocol::TunnelMessage::Hello { ticket }) =
-                                serde_json::from_str(text.as_str())
-                        {
-                            services.network.run_tunnel(
-                                &ticket, server_info.permissions.as_deref(), &mut reader,
-                                &outbound, shutdown_rx, disconnect_watch,
-                            ).await;
-                            break;
-                        }
-                        if !handle_text_message(
-                            text.as_str(),
-                            &mut connection,
-                            server_info.as_ref(),
-                            &outbound,
-                            &services,
-                            &ctx,
-                        )
-                        .await
-                        {
-                            break;
-                        }
-                    }
+                let frame = match incoming {
                     Some(Ok(Message::Close(_))) | None => break,
-                    Some(Ok(Message::Ping(_))) => {}
-                    Some(Ok(Message::Pong(_))) => {}
-                    Some(Ok(Message::Binary(bytes))) => {
-                        first_message = false;
-                        if connection.client.is_some()
-                            && !handle_binary_message(&bytes, &ctx, &mut connection.uploads).await
-                        {
-                            break;
-                        }
-                    }
-                    Some(Ok(Message::Frame(_))) => {}
+                    Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => continue,
+                    Some(Ok(Message::Text(text))) => WireFrame::Text(text.to_string()),
+                    Some(Ok(Message::Binary(bytes))) => WireFrame::Binary(bytes.to_vec()),
                     Some(Err(error)) => {
                         if is_message_too_long(&error) {
                             // Tungstenite reports capacity errors without closing the
@@ -1427,11 +1554,40 @@ pub(crate) async fn run_session(
                         }
                         break;
                     }
+                };
+                // Tunnel connections authenticate with a single-use ticket and never
+                // negotiate session codecs. Their data plane consumes raw binary frames.
+                if std::mem::take(&mut first_message)
+                    && let WireFrame::Text(text) = &frame
+                    && let Ok(paseo_protocol::TunnelMessage::Hello { ticket }) = serde_json::from_str(text)
+                {
+                    services.network.run_tunnel(&ticket, server_info.permissions.as_deref(),
+                        &mut reader, &outbound, shutdown_rx, disconnect_watch).await;
+                    break;
+                }
+                let keep_open = match connection.decoder.push(frame) {
+                    Ok(None) => continue,
+                    Ok(Some(LogicalMessage::Text(text))) => handle_text_message(
+                        &text, &mut connection, server_info.as_ref(), &outbound, &services, &ctx,
+                    ).await,
+                    Ok(Some(LogicalMessage::Binary(bytes))) => {
+                        connection.client.is_none()
+                            || handle_binary_message(&bytes, &ctx, &mut connection.uploads).await
+                    }
+                    Err(_) => {
+                        send_close(&outbound, 1002, "Invalid frame transport").await;
+                        break;
+                    }
+                };
+                if !keep_open {
+                    break;
                 }
             }
         }
     }
 
+    drop(connection.client.take());
+    services.password.unregister(connection_id);
     connection.uploads.cancel_all().await;
     finish_connection(
         ctx,
@@ -1443,7 +1599,7 @@ pub(crate) async fn run_session(
     .await;
 }
 
-/// Host frames go to the owning channel. File transfers need `workspace.write`, like the
+/// File-transfer frames (upstream `handleBinaryFrame`): they need `workspace.write`, like the
 /// `file.upload.request` they belong to, and are applied in arrival order. Other binary frames
 /// are ignored. Returns `false` when the connection is gone.
 async fn handle_binary_message(
@@ -1471,6 +1627,26 @@ async fn handle_binary_message(
     }
 }
 
+async fn write_message(
+    writer: &mut (impl Sink<Message> + Unpin),
+    encoder: &FrameEncoder,
+    message: LogicalMessage,
+) -> bool {
+    let Ok(frames) = encoder.encode(message) else {
+        return false;
+    };
+    for frame in frames {
+        let message = match frame {
+            WireFrame::Text(text) => Message::text(text),
+            WireFrame::Binary(bytes) => Message::binary(bytes),
+        };
+        if writer.send(message).await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
 async fn outbound_writer(
     mut writer: impl Sink<Message> + Unpin,
     mut frames: mpsc::Receiver<OutboundFrame>,
@@ -1478,21 +1654,48 @@ async fn outbound_writer(
     shutdown_request: watch::Sender<bool>,
     disconnect_tx: watch::Sender<bool>,
 ) {
+    let mut encoder = FrameEncoder::new(FrameTransportConfig::plain());
     while let Some(frame) = frames.recv().await {
         match frame {
+            // One queue item makes the plain hello response and encoder switch atomic.
+            OutboundFrame::ServerInfo(text, config) => {
+                if writer.send(Message::text(text)).await.is_err() {
+                    break;
+                }
+                encoder = FrameEncoder::new(config);
+            }
             OutboundFrame::Host { message, written } => {
-                if writer.send(message).await.is_err() {
+                let sent = match message {
+                    Message::Text(text) => {
+                        write_message(
+                            &mut writer,
+                            &encoder,
+                            LogicalMessage::Text(text.to_string()),
+                        )
+                        .await
+                    }
+                    Message::Binary(bytes) => {
+                        write_message(
+                            &mut writer,
+                            &encoder,
+                            LogicalMessage::Binary(bytes.to_vec()),
+                        )
+                        .await
+                    }
+                    control => writer.send(control).await.is_ok(),
+                };
+                if !sent {
                     break;
                 }
                 let _ = written.send(());
             }
             OutboundFrame::Binary(bytes) => {
-                if writer.send(Message::binary(bytes)).await.is_err() {
+                if !write_message(&mut writer, &encoder, LogicalMessage::Binary(bytes)).await {
                     break;
                 }
             }
             OutboundFrame::Text(text) => {
-                if writer.send(Message::text(text)).await.is_err() {
+                if !write_message(&mut writer, &encoder, LogicalMessage::Text(text)).await {
                     break;
                 }
             }
@@ -1504,7 +1707,7 @@ async fn outbound_writer(
                 };
                 let text =
                     encode_ws_outbound(&message).expect("shutdown acknowledgement serializes");
-                if writer.send(Message::text(text)).await.is_err() {
+                if !write_message(&mut writer, &encoder, LogicalMessage::Text(text)).await {
                     break;
                 }
                 shutdown_request.send_replace(true);
@@ -1520,7 +1723,7 @@ async fn outbound_writer(
                 };
                 let text =
                     encode_ws_outbound(&message).expect("restart acknowledgement serializes");
-                if writer.send(Message::text(text)).await.is_err() {
+                if !write_message(&mut writer, &encoder, LogicalMessage::Text(text)).await {
                     break;
                 }
                 // An owner can tear down every connection immediately upon notification.
@@ -1585,9 +1788,12 @@ tokio::task_local! {
 
 /// The per-connection state the reader loop owns.
 struct ConnectionState {
+    decoder: FrameDecoder,
+    admission: SessionAdmission,
+    evict: Option<tokio::sync::oneshot::Sender<&'static str>>,
     gh_program: Arc<PathBuf>,
     receipt: u64,
-    client: Option<Arc<()>>,
+    client: Option<crate::services::clients::Attachment>,
     request_tasks: JoinSet<()>,
     uploads: ConnectionUploads,
 }
@@ -1600,31 +1806,63 @@ async fn handle_text_message(
     services: &Arc<DaemonServices>,
     ctx: &SessionContext,
 ) -> bool {
-    match decode_ws_inbound(text) {
+    let inbound = read_ws_inbound(text).map(|read| {
+        if !read.skipped.is_empty() {
+            let value = serde_json::from_str::<Value>(text).ok();
+            let kind = value
+                .as_ref()
+                .and_then(|v| v.pointer("/message/type").or_else(|| v.get("type")))
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let skipped = read
+                .skipped
+                .iter()
+                .map(|path| {
+                    path.iter()
+                        .map(|segment| match segment {
+                            WirePathSegment::Key(key) => key.clone(),
+                            WirePathSegment::Index(index) => index.to_string(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(".")
+                })
+                .collect::<Vec<_>>();
+            tracing::warn!(
+                msgType = kind,
+                ?skipped,
+                "Skipped message elements this daemon does not recognize"
+            );
+        }
+        read.data
+    });
+    match inbound {
         Ok(WSInboundMessage::Hello {
             client_id,
+            client_type,
+            client_info,
+            app_version,
             protocol_version,
             capabilities,
             auth,
             session_permissions,
             routed,
             producer,
-            ..
+            host_link,
         }) => {
             if connection.client.is_some() {
                 send_close(outbound, WS_CLOSE_INVALID_HELLO, "Unexpected hello").await;
                 return false;
             }
-            if protocol_version < WS_PROTOCOL_VERSION {
-                let hello_rejection = capabilities
+            let hello_rejection = capabilities
+                .as_ref()
+                .and_then(|caps| caps.hello_rejection)
+                .unwrap_or(false)
+                || capabilities
                     .as_ref()
-                    .and_then(|caps| caps.hello_rejection)
+                    .and_then(|caps| caps.evolvable_hello_rejection)
                     .unwrap_or(false)
-                    || capabilities
-                        .as_ref()
-                        .and_then(|caps| caps.evolvable_hello_rejection)
-                        .unwrap_or(false)
-                    || auth.is_some();
+                || auth.is_some();
+            if protocol_version < WS_PROTOCOL_VERSION {
                 if hello_rejection {
                     let rejection = WSOutboundMessage::HelloRejected {
                         reason: NonEmptyString::new("incompatible_protocol")
@@ -1648,7 +1886,48 @@ async fn handle_text_message(
                 send_close(outbound, WS_CLOSE_INVALID_HELLO, "Invalid hello").await;
                 return false;
             }
-            connection.client = Some(Arc::clone(&services.clients));
+            let supplied = auth.is_some() || connection.admission.pre_admitted.is_some();
+            let evict = connection
+                .evict
+                .take()
+                .expect("only the first hello registers");
+            let id = ctx.connection_id();
+            let key = |method| crate::services::clients::Key::new(method, client_id.as_str());
+            let admitted = if let Some((parent, method)) = connection.admission.parent {
+                services
+                    .password
+                    .register_child(parent, id, key(method), evict)
+                    .then_some(method)
+            } else {
+                admission::resolve(services, connection.admission.pre_admitted.take(), auth)
+                    .await
+                    .and_then(|(method, hash)| {
+                        services
+                            .password
+                            .register(id, key(method), hash.as_deref(), evict)
+                            .then_some(method)
+                    })
+            };
+            let Some(method) = admitted else {
+                let (reason, close) = if supplied {
+                    ("incorrect_password", "Incorrect password")
+                } else {
+                    ("password_required", "Password required")
+                };
+                if hello_rejection {
+                    let rejection = WSOutboundMessage::HelloRejected {
+                        reason: NonEmptyString::new(reason).expect("static reason"),
+                        accepts: Some(vec![
+                            NonEmptyString::new("password").expect("static method"),
+                        ]),
+                        message: None,
+                    };
+                    send_outbound(outbound, &rejection).await;
+                }
+                send_close(outbound, admission::AUTH_FAILED, close).await;
+                return false;
+            };
+            ctx.set_auth_method(method);
             ctx.set_client_id(client_id.as_str().to_owned());
             ctx.set_owned_subscriptions(
                 capabilities
@@ -1659,14 +1938,55 @@ async fn handle_text_message(
             set_delivery_capabilities(ctx, capabilities.as_deref());
             let negotiated_permissions =
                 effective_permissions(server_info, session_permissions.as_deref());
-            let source = ctx.hosts.hello(server_info, routed, producer);
-            let server_info = encode_server_info(server_info, &negotiated_permissions, source);
+            let config = FrameTransportConfig {
+                chunking: capabilities
+                    .as_ref()
+                    .and_then(|caps| caps.binary_chunking_v1)
+                    == Some(true),
+                codec: select_frame_codec(
+                    server_info
+                        .features
+                        .as_ref()
+                        .and_then(|features| features.frame_codecs.as_deref())
+                        .unwrap_or_default(),
+                    capabilities
+                        .as_ref()
+                        .and_then(|caps| caps.frame_codecs.as_deref())
+                        .unwrap_or_default(),
+                ),
+                max_frame_bytes: DAEMON_OUTBOUND_FRAME_BYTES,
+                ..FrameTransportConfig::plain()
+            };
+            let server_info = encode_server_info(
+                server_info,
+                &negotiated_permissions,
+                services.password.configured(),
+                ctx.hosts.hello(server_info, routed, producer),
+            );
+            let Some(attachment) = services.password.attach(
+                ctx,
+                crate::services::clients::Identity {
+                    client_id: client_id.as_str().to_owned(),
+                    via_session_id: connection.admission.via_session_id.take(),
+                    host_link: connection.admission.parent.is_none() && host_link == Some(true),
+                    client_type,
+                    client_info,
+                    app_version,
+                    peer_ip: connection.admission.peer_ip,
+                    user_agent: connection.admission.user_agent.take(),
+                    permissions: negotiated_permissions.clone(),
+                },
+            ) else {
+                return false;
+            };
+            connection.client = Some(attachment);
             ctx.set_effective_permissions(negotiated_permissions);
             // Queue server_info before a concurrent observer can send this
             // connection its initial checkout snapshot.
-            if !outbound.send_text(server_info).await {
+            if !outbound.send_server_info(server_info, config.clone()).await {
                 return false;
             }
+            connection.decoder = FrameDecoder::new(config);
             services.workspace.register_script_source(ctx);
             services.workspace.register_setup_source(
                 ctx,
@@ -1864,6 +2184,8 @@ mod tests {
     #[test]
     fn server_advertises_nested_provider_subagents() {
         let info = build_server_info(&StartupLock {
+            local_credential: String::new(),
+            machine_kind: None,
             lock_started_at: String::new(),
             server_id: "test".into(),
             hostname: "localhost".into(),
@@ -1877,6 +2199,8 @@ mod tests {
     #[test]
     fn agent_send_negotiates_provenance_and_active_turn_behaviors() {
         let info = build_server_info(&StartupLock {
+            local_credential: String::new(),
+            machine_kind: None,
             lock_started_at: String::new(),
             server_id: "test".into(),
             hostname: "localhost".into(),
@@ -1906,7 +2230,7 @@ mod tests {
     }
 
     fn listen_error(listen: &str) -> DaemonError {
-        parse_loopback_tcp_listen(listen).expect_err("listen target must be rejected")
+        listener::parse(listen).expect_err("listen target must be rejected")
     }
 
     fn assert_unsupported(listen: &str, needle: &str) {
@@ -1942,33 +2266,28 @@ mod tests {
     }
 
     #[test]
-    fn loopback_tcp_listen_targets_are_accepted() {
-        assert_eq!(parse_loopback_tcp_listen("0,127.0.0.1:6768").unwrap().port(), 0);
-        assert_eq!(
-            parse_loopback_tcp_listen("127.0.0.1:6767").expect("ipv4 loopback"),
-            "127.0.0.1:6767".parse::<SocketAddr>().expect("addr")
-        );
-        assert_eq!(
-            parse_loopback_tcp_listen("[::1]:0").expect("ipv6 loopback"),
-            "[::1]:0".parse::<SocketAddr>().expect("addr")
-        );
-        assert_eq!(
-            parse_loopback_tcp_listen("localhost:7000").expect("localhost"),
-            "127.0.0.1:7000".parse::<SocketAddr>().expect("addr")
-        );
-        assert_eq!(
-            parse_loopback_tcp_listen("0").expect("bare port"),
-            "127.0.0.1:0".parse::<SocketAddr>().expect("addr")
-        );
+    fn tcp_listen_targets_are_accepted_and_extras_deduplicated() {
+        for target in [
+            "127.0.0.1:6767",
+            "[::1]:0",
+            "localhost:7000",
+            "0",
+            "0.0.0.0:0",
+            "example:0",
+        ] {
+            assert!(listener::parse(target).is_ok(), "{target}");
+        }
+        let (_, extras) = listener::parse("0, example:1234, example:1234").unwrap();
+        assert_eq!(extras, ["example:1234"]);
+        assert_unsupported("pipe://paseo", "Windows named pipe listen targets");
     }
 
+    #[cfg(unix)]
     #[test]
-    fn valid_upstream_listen_values_outside_mvp_scope_are_unsupported_with_distinct_reasons() {
-        assert_unsupported("unix:///tmp/paseo.sock", "Unix socket listen targets");
-        assert_unsupported("/tmp/paseo.sock", "Unix socket listen targets");
-        assert_unsupported("~/paseo.sock", "Unix socket listen targets");
-        assert_unsupported("pipe://paseo", "Windows named pipe listen targets");
-        assert_unsupported("0.0.0.0:6767", "is not a loopback address");
+    fn unix_listen_targets_are_accepted() {
+        for target in ["unix:///tmp/paseo.sock", "/tmp/paseo.sock", "~/paseo.sock"] {
+            assert!(listener::parse(target).is_ok(), "{target}");
+        }
     }
 
     #[test]
@@ -1989,9 +2308,9 @@ mod tests {
                 .starts_with("invalid daemon listen target `127.0.0.1:`")
         );
         assert!(
-            listen_error("/tmp/paseo.sock")
+            listen_error("pipe://paseo")
                 .to_string()
-                .starts_with("unsupported daemon listen target `/tmp/paseo.sock`")
+                .starts_with("unsupported daemon listen target `pipe://paseo`")
         );
     }
 

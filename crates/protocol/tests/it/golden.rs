@@ -35,6 +35,24 @@ fn assert_outbound_roundtrip(name: &str) {
 }
 
 #[test]
+fn daemon_status_preserves_extra_listener_states_and_unknown_fields() {
+    let frame = json!({"type":"session","message":{
+        "type":"daemon.get_status.response","payload":{
+            "requestId":"r","serverId":"s","pid":42,"nodePath":"node","listen":null,
+            "providers":[],"extraListeners":[
+                {"address":"localhost:1234","state":"waiting","future":1},
+                {"address":"127.0.0.1:4321","state":"listening"}
+            ]
+        }
+    }});
+    let decoded = decode_ws_outbound(&frame.to_string()).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&encode_ws_outbound(&decoded).unwrap()).unwrap(),
+        frame
+    );
+}
+
+#[test]
 fn golden_websocket_and_session_frames_roundtrip() {
     assert_inbound_roundtrip("ws_ping.json");
     assert_outbound_roundtrip("ws_pong.json");

@@ -188,7 +188,7 @@ pub(super) async fn stop(args: &ArgMatches, global: &GlobalOptions) -> Result<()
                 return Err(CliError::unknown("Unexpected daemon shutdown response"));
             }
             return print_output(
-                &json!({"action":"shutdown_requested","host":host}),
+                &json!({"action":"shutdown_requested","host":crate::home::display_host(&host)}),
                 QuietId::Field("action"),
                 || println!("Shutdown requested; remote process exit was not verified."),
             );

@@ -20,12 +20,12 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpStream,
-    sync::{Mutex, watch},
+    sync::watch,
     time::{self, Instant},
 };
 use tokio_tungstenite::tungstenite::{Message, protocol::CloseFrame};
 
-type Listeners = Arc<Mutex<Manager>>;
+type Listeners = Arc<Manager>;
 
 struct Timeouts {
     connect: Duration,
@@ -135,7 +135,7 @@ async fn dial(
     listeners: Listeners,
 ) -> Result<TcpStream, Failure> {
     let addresses = destination_policy::resolve(&host, port).await?;
-    if listeners.lock().await.owns_destination(&addresses) {
+    if listeners.owns_destination(&addresses) {
         return Err((
             Reason::PolicyDenied,
             "Daemon listener is blocked by tunnel policy".into(),

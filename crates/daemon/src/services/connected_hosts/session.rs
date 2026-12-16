@@ -19,7 +19,7 @@ struct Channel {
 #[derive(Default)]
 pub(crate) struct HostSession {
     signals: OnceLock<DaemonSignals>,
-    session_id: OnceLock<Uuid>,
+    session_id: OnceLock<String>,
     source: OnceLock<String>,
     routed: OnceLock<bool>,
     // Insertion order determines which caller route a scope-only close releases.
@@ -83,7 +83,7 @@ impl HostSession {
         Some(source)
     }
 
-    pub(super) fn source(&self) -> &str {
+    pub(crate) fn source(&self) -> &str {
         self.source.get().map_or("", String::as_str)
     }
 
@@ -91,8 +91,14 @@ impl HostSession {
         self.routed.get() == Some(&true)
     }
 
-    pub(super) fn session_id(&self) -> String {
-        self.session_id.get_or_init(Uuid::new_v4).to_string()
+    pub(crate) fn set_session_id(&self, id: String) {
+        let _ = self.session_id.set(id);
+    }
+
+    pub(crate) fn session_id(&self) -> &str {
+        self.session_id
+            .get()
+            .expect("client attached before dispatch")
     }
 
     pub(super) fn check_limit(&self, route: bool) -> Result<(), Error> {

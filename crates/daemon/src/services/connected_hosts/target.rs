@@ -5,7 +5,6 @@ pub(super) struct Target {
     pub url: String,
     pub origin: String,
     pub password: Option<String>,
-    pub tcp: bool,
 }
 
 fn invalid() -> Error {
@@ -115,7 +114,6 @@ pub(super) fn parse(connection: &str) -> Result<Target, Error> {
         origin
     };
     Ok(Target {
-        tcp,
         url,
         origin,
         password: password.filter(|s| !tcp || !s.is_empty()),

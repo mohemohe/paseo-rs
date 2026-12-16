@@ -93,18 +93,15 @@ fn paseo_listen_env_overrides_config_listen() {
     let output = daemon_run(
         home.path(),
         &[],
-        &[
-            ("PASEO_LISTEN", "unix:///tmp/paseo-from-env.sock"),
-            ("PORT", "7002"),
-        ],
+        &[("PASEO_LISTEN", "pipe://from-env"), ("PORT", "7002")],
     );
     let (code, message) = json_error(&output);
     assert_eq!(code, "LISTEN_UNSUPPORTED", "message: {message}");
+    assert!(message.contains("`pipe://from-env`"), "{message}");
     assert!(
-        message.contains("`unix:///tmp/paseo-from-env.sock`"),
+        message.contains("Windows named pipe listen targets"),
         "{message}"
     );
-    assert!(message.contains("Unix socket listen targets"), "{message}");
     assert_no_pid_lock(&home);
 }
 
@@ -114,7 +111,7 @@ fn listen_flag_overrides_paseo_listen_env() {
     let output = daemon_run(
         home.path(),
         &["--listen", "127.0.0.1:"],
-        &[("PASEO_LISTEN", "unix:///tmp/paseo-from-env.sock")],
+        &[("PASEO_LISTEN", "pipe://from-env")],
     );
     let (code, message) = json_error(&output);
     assert_eq!(code, "LISTEN_INVALID", "message: {message}");
@@ -127,17 +124,17 @@ fn listen_flag_overrides_paseo_listen_env() {
 }
 
 #[test]
-fn multiple_listen_addresses_are_rejected_distinctly() {
+fn invalid_extra_listen_addresses_are_rejected_distinctly() {
     let home = home_with_config(CONFIG_WITH_PIPE_LISTEN);
     let output = daemon_run(
         home.path(),
         &[],
-        &[("PASEO_LISTEN", "127.0.0.1:0,127.0.0.1:6768")],
+        &[("PASEO_LISTEN", "127.0.0.1:0,127.0.0.1:0")],
     );
     let (code, message) = json_error(&output);
-    assert_eq!(code, "LISTEN_UNSUPPORTED", "message: {message}");
+    assert_eq!(code, "LISTEN_INVALID", "message: {message}");
     assert!(
-        message.contains("multiple listen addresses are not supported"),
+        message.contains("Invalid extra TCP listen address"),
         "{message}"
     );
     assert_no_pid_lock(&home);

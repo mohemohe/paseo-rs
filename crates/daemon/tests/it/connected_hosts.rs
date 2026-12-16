@@ -178,7 +178,13 @@ async fn source_key_and_validation() {
 #[tokio::test]
 async fn tcp_password_and_authentication_close() {
     use futures_util::StreamExt;
-    use tokio_tungstenite::{accept_async, tungstenite::protocol::CloseFrame};
+    use tokio_tungstenite::{
+        accept_hdr_async,
+        tungstenite::{
+            handshake::server::{Request, Response},
+            protocol::CloseFrame,
+        },
+    };
 
     let home = tempfile::tempdir().unwrap();
     let a = start(home.path()).await;
@@ -189,7 +195,17 @@ async fn tcp_password_and_authentication_close() {
     let id = add(&mut client, format!("tcp://{address}?password=private")).await;
     timeout(Duration::from_secs(10), async {
         let (stream, _) = listener.accept().await.unwrap();
-        let mut socket = accept_async(stream).await.unwrap();
+        let mut socket = accept_hdr_async(stream, |request: &Request, mut response: Response| {
+            assert_eq!(request.headers()["Authorization"], "Bearer private");
+            let protocol = &request.headers()["Sec-WebSocket-Protocol"];
+            assert_eq!(protocol, "paseo.bearer.private");
+            response
+                .headers_mut()
+                .insert("Sec-WebSocket-Protocol", protocol.clone());
+            Ok(response)
+        })
+        .await
+        .unwrap();
         let frame = socket.next().await.unwrap().unwrap();
         let hello: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
         assert_eq!(
@@ -870,6 +886,145 @@ async fn route_limits_are_per_socket_and_per_daemon() {
     assert_eq!(error["code"], "resource_limit");
     assert_eq!(error["error"], "Too many routed sessions");
     drop(callers);
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn protected_host_inherits_link_auth_on_routed_sessions() {
+    use paseo_client::{ClientIdentity, DaemonClient};
+    use paseo_protocol::{ClientType, DaemonSessionTransport, OptionalNullable};
+    let ah = tempfile::tempdir().unwrap();
+    let bh = tempfile::tempdir().unwrap();
+    let hash = paseo_core::auth::bcrypt_hash("destination-password", 4).unwrap();
+    std::fs::write(
+        bh.path().join("config.json"),
+        json!({"daemon":{"auth":{"password":hash}},"pluginsEnabled":false}).to_string(),
+    )
+    .unwrap();
+    let a = start(ah.path()).await;
+    let b = start(bh.path()).await;
+    let mut admin = Client::connect(&a, None).await;
+    let sid = observe(&mut admin).await;
+    let address = b.local_addr();
+    let bad = add(&mut admin, format!("tcp://{address}?password=wrong")).await;
+    let rejected = wait(&mut admin, &sid, &bad, "error").await;
+    assert_eq!(rejected["error"]["code"], "authentication_failed");
+    let good = add(
+        &mut admin,
+        format!("tcp://{address}?password=destination-password"),
+    )
+    .await;
+    let host = wait(&mut admin, &sid, &good, "online").await;
+    assert!(!host.to_string().contains("destination-password"));
+
+    let mut identity = ClientIdentity::new(ClientType::Cli, "cli", "1", "route-id");
+    identity.frame_codecs = Some(vec!["deflate-raw".into()]);
+    let mut routed = DaemonClient::connect_routed(
+        &format!("tcp://{}", a.local_addr()),
+        ah.path(),
+        Duration::from_secs(10),
+        &identity,
+        host["serverId"].as_str().unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(routed.server_info().password_configured, Some(true));
+    let sessions = routed.list_daemon_clients(true).await.unwrap().sessions;
+    let current = sessions.iter().find(|s| s.is_current_session).unwrap();
+    let parent = sessions
+        .iter()
+        .find(|s| s.serves_host_link == Some(true))
+        .unwrap();
+    assert_eq!(current.transport, DaemonSessionTransport::Via);
+    assert_eq!(current.via_session_id.as_ref(), Some(&parent.session_id));
+    assert_ne!(current.session_id, parent.session_id);
+    assert_eq!(
+        current.auth_method,
+        OptionalNullable::Value("header_bearer".into())
+    );
+    assert_eq!(current.auth_method, parent.auth_method);
+    assert_eq!(current.principal_id, parent.principal_id);
+    assert_eq!(current.permissions, parent.permissions);
+    routed
+        .upload_file("test.txt", "text/plain", &vec![b'x'; 256 * 1024], None)
+        .await
+        .unwrap();
+    routed.close().await;
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn routed_chunked_reply_over_protected_unix_carrier() {
+    use paseo_client::{ClientIdentity, DaemonClient};
+    use paseo_protocol::{
+        ClientType, HostStatus, HostsAddInput, SessionInboundMessage, SessionOutboundMessage,
+    };
+    let ah = tempfile::tempdir_in("/tmp").unwrap();
+    let bh = tempfile::tempdir().unwrap();
+    let hash = paseo_core::auth::bcrypt_hash("manager-password", 4).unwrap();
+    std::fs::write(
+        ah.path().join("config.json"),
+        json!({"daemon":{"auth":{"password":hash}},"pluginsEnabled":false}).to_string(),
+    )
+    .unwrap();
+    let (mut config, integrations) = crate::workspace_rpc::offline(ah.path());
+    let endpoint = format!("unix://{}", ah.path().join("a.sock").display());
+    config.listen = endpoint.clone();
+    let a = paseo_daemon::start_daemon_with_integrations(config, integrations)
+        .await
+        .unwrap();
+    let b = start(bh.path()).await;
+    let mut identity = ClientIdentity::new(ClientType::Cli, "cli", "1", "unix-id");
+    // Force the daemon to chunk the reply even though the repeated bytes compress well.
+    identity.frame_codecs = Some(vec![]);
+    let deadline = Duration::from_secs(10);
+    let mut admin = DaemonClient::connect(&endpoint, ah.path(), deadline, &identity)
+        .await
+        .unwrap();
+    admin.hosts_list(true).await.unwrap();
+    admin
+        .hosts_add(HostsAddInput {
+            connection: b.listen_address(),
+            label: None,
+            metadata: None,
+            source_key: None,
+        })
+        .await
+        .unwrap();
+    let server = timeout(deadline, async {
+        loop {
+            if let SessionOutboundMessage::HostsChanged { payload } =
+                admin.next_session_message().await.unwrap()
+                && let Some(host) = payload
+                    .directory
+                    .hosts
+                    .into_iter()
+                    .find(|host| host.status == HostStatus::Online)
+            {
+                return host.server_id.0.unwrap();
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let mut routed =
+        DaemonClient::connect_routed(&endpoint, ah.path(), deadline, &identity, &server)
+            .await
+            .unwrap();
+    let id = "x".repeat(paseo_protocol::frame_transport::DAEMON_OUTBOUND_FRAME_BYTES + 1);
+    let ping = SessionInboundMessage::Ping {
+        request_id: id.clone(),
+        client_sent_at: None,
+    };
+    let SessionOutboundMessage::Pong { payload } = routed.request(ping, &id).await.unwrap() else {
+        panic!("expected routed pong");
+    };
+    assert_eq!(payload.request_id, id);
+    routed.close().await;
+    admin.close().await;
     a.shutdown().await.unwrap();
     b.shutdown().await.unwrap();
 }

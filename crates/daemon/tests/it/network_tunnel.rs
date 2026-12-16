@@ -562,3 +562,114 @@ async fn routed_ticket_and_echo() {
     a.shutdown().await.unwrap();
     b.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn live_tailnet_listener_requires_daemon_password() {
+    use paseo_client::{ClientIdentity, DaemonClient};
+    let home = tempfile::tempdir().unwrap();
+    let hash = paseo_core::auth::bcrypt_hash("tailnet-password", 4).unwrap();
+    std::fs::write(
+        home.path().join("config.json"),
+        json!({"daemon":{"listen":"0","auth":{"password":hash}},"pluginsEnabled":false})
+            .to_string(),
+    )
+    .unwrap();
+    let (config, mut integrations) = offline(home.path());
+    integrations.network_interfaces = Arc::new(OfflineNetworkInterfaces {
+        detected_ip: Some("::1".parse().unwrap()),
+        ..Default::default()
+    });
+    let daemon = start_daemon_with_integrations(config, integrations)
+        .await
+        .unwrap();
+    let identity = ClientIdentity::new(paseo_protocol::ClientType::Cli, "cli", "1", "tailnet-id");
+    let mut admin = DaemonClient::connect(
+        &daemon.listen_address(),
+        home.path(),
+        Duration::from_secs(10),
+        &identity,
+    )
+    .await
+    .unwrap();
+    admin.daemon_tailscale_set(true, None).await.unwrap();
+    let address = format!("[::1]:{}", daemon.local_addr().port());
+    assert_eq!(
+        daemon.restart_listen(),
+        format!("{},{address}", daemon.listen_address())
+    );
+    let (mut socket, _) = connect_async(format!("ws://{address}/ws")).await.unwrap();
+    socket.send(Message::text(json!({"type":"hello","clientType":"cli","protocolVersion":1,"clientId":"unauthenticated","capabilities":{"hello_rejection":true}}).to_string())).await.unwrap();
+    let rejection: Value =
+        serde_json::from_str(next(&mut socket).await.to_text().unwrap()).unwrap();
+    assert_eq!(rejection["type"], "hello.rejected");
+    assert_eq!(rejection["reason"], "password_required");
+    expect_close(&mut socket, 4401, Some("Password required")).await;
+    let authenticated = DaemonClient::connect(
+        &format!("tcp://{address}?password=tailnet-password"),
+        home.path(),
+        Duration::from_secs(10),
+        &identity,
+    )
+    .await
+    .unwrap();
+    authenticated.close().await;
+    admin.daemon_tailscale_set(false, Some(true)).await.unwrap();
+    assert_eq!(daemon.restart_listen(), daemon.listen_address());
+    admin.close().await;
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn both_tunnel_paths_block_configured_extra_listener() {
+    use paseo_daemon::integrations::FakeTunnelProvider;
+    use paseo_protocol::TunnelAvailability;
+
+    let home = tempfile::tempdir().unwrap();
+    let (mut config, mut integrations) = offline(home.path());
+    let extra = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    config.listen = format!("0,{extra},{extra}");
+    let fake = Arc::new(FakeTunnelProvider::new(
+        "demo",
+        TunnelAvailability::Available { detail: None },
+        vec![],
+    ));
+    integrations.tunnels.push(fake.clone());
+    let daemon = start_daemon_with_integrations(config, integrations)
+        .await
+        .unwrap();
+    assert_eq!(daemon.extra_local_addrs(), vec![extra]);
+    let mut client = Client::connect(&daemon, None).await;
+    let error = client
+        .request(
+            json!({"type":"tunnel.exposure.open.request","providerId":"demo",
+        "host":"127.0.0.1","port":extra.port()}),
+            "rpc_error",
+        )
+        .await;
+    assert_eq!(error["code"], "invalid_target");
+    assert!(fake.opens().is_empty());
+
+    let (mut socket, response) = handshake(&daemon, &ticket(&mut client).await).await;
+    assert_eq!(response, ready());
+    send(
+        &mut socket,
+        1,
+        Payload::Open {
+            host: "127.0.0.1".into(),
+            port: extra.port(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        receive(&mut socket, 1).await,
+        Payload::Close {
+            reason: CloseReason::PolicyDenied,
+            ..
+        }
+    ));
+    daemon.shutdown().await.unwrap();
+}

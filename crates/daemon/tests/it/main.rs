@@ -30,12 +30,10 @@ mod agent_turns;
 mod branch_queries;
 mod checkout_actions;
 mod checkout_watch;
+mod client_transport;
+mod clients_frames;
 mod commit_message;
 mod connected_hosts;
-mod hosts_interop;
-#[allow(dead_code)]
-#[path = "../../../desktop/tests/support/upstream.rs"]
-mod interop;
 mod daemon_config_rpc;
 mod daemon_ops;
 mod directory_sync;
@@ -46,6 +44,11 @@ mod fs_entries;
 mod fs_watch;
 mod github_batch;
 mod gitlab_status;
+mod hosts_interop;
+#[allow(dead_code)]
+#[path = "../../../desktop/tests/support/upstream.rs"]
+mod interop;
+mod network_tunnel;
 mod owned_delivery;
 mod palette;
 mod paseo_worktree;
@@ -55,7 +58,6 @@ mod plugin_rpc_timeout;
 mod plugin_runtime;
 mod project_add;
 mod project_config;
-mod network_tunnel;
 mod project_manage;
 mod provider_installation;
 mod provider_snapshot;
@@ -66,6 +68,7 @@ mod schedules;
 mod shared_registries;
 mod sidebar_git;
 mod transport;
+mod transport_auth;
 mod tunnels;
 mod usage_observations;
 mod workspace;

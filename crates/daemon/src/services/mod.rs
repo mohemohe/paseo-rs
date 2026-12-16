@@ -13,6 +13,7 @@ use crate::integrations::DaemonIntegrations;
 
 pub(crate) mod agent;
 pub(crate) mod agent_skills;
+pub(crate) mod clients;
 mod collation;
 pub(crate) mod connected_hosts;
 pub(crate) mod daemon_config;
@@ -23,16 +24,16 @@ pub(crate) mod file_explorer;
 pub(crate) mod fs_entries;
 pub(crate) mod fs_watch;
 pub(crate) mod git;
+pub(crate) mod network_tunnel;
 pub(crate) mod plugin;
 pub(crate) mod process;
 pub(crate) mod provider_installation;
-pub(crate) mod schedule;
 pub(crate) mod push;
+pub(crate) mod schedule;
 pub(crate) mod suggestions;
 pub(crate) mod text_match;
-pub(crate) mod upload;
-pub(crate) mod network_tunnel;
 pub(crate) mod tunnels;
+pub(crate) mod upload;
 pub(crate) mod usage;
 pub(crate) mod workspace;
 
@@ -68,19 +69,30 @@ impl SharedRegistries {
     }
 }
 
+pub(crate) mod password;
+
+/// Extra listeners retry until the first successful bind, then serve until shutdown.
+pub(crate) struct ExtraListener {
+    pub(crate) address: String,
+    pub(crate) bound: std::sync::OnceLock<std::net::SocketAddr>,
+}
+
 pub(crate) struct LaunchState {
+    pub(crate) main_tcp: Option<(String, u16)>,
+    pub(crate) password: Arc<password::PasswordStore>,
+    pub(crate) local_credential: String,
     pub(crate) options: crate::DaemonLaunchOptions,
     pub(crate) started_at: String,
     pub(crate) server_info: Arc<paseo_protocol::ServerInfoStatusPayload>,
 }
 
 pub(crate) struct DaemonServices {
+    pub(crate) password: Arc<password::PasswordStore>,
     launch: LaunchState,
     started: std::time::Instant,
-    listen: std::net::SocketAddr,
-    /// One strong reference per completed hello, plus the service's own.
-    pub(crate) clients: Arc<()>,
     pub(crate) network: network_tunnel::Network,
+    listen: String,
+    pub(crate) clients: Arc<clients::Registry>,
     pub(crate) download_tokens: file_download::TokenStore,
     pub(crate) file_observers: fs_watch::Observers,
     pub(crate) workspace: WorkspaceService,
@@ -104,14 +116,21 @@ pub(crate) struct DaemonServices {
 }
 
 impl DaemonServices {
+    pub(crate) fn matches_local_credential(&self, token: &str) -> bool {
+        paseo_core::auth::tokens_equal(&self.launch.local_credential, token)
+    }
+
     pub(crate) fn launch_options(&self) -> &crate::DaemonLaunchOptions {
         &self.launch.options
     }
-    pub(crate) fn bound_listen(&self) -> std::net::SocketAddr {
-        self.listen
+    pub(crate) fn bound_listen(&self) -> &str {
+        &self.listen
     }
     pub(crate) fn started_at(&self) -> &str {
         &self.launch.started_at
+    }
+    pub(crate) fn shared_server_info(&self) -> Arc<paseo_protocol::ServerInfoStatusPayload> {
+        self.launch.server_info.clone()
     }
     pub(crate) fn server_info(&self) -> &paseo_protocol::ServerInfoStatusPayload {
         &self.launch.server_info
@@ -119,7 +138,7 @@ impl DaemonServices {
 
     pub(crate) fn new(
         launch: LaunchState,
-        listen: std::net::SocketAddr,
+        listen: String,
         paseo_home: PathBuf,
         integrations: DaemonIntegrations,
         sender: Arc<dyn crate::integrations::PushSender>,
@@ -164,17 +183,22 @@ impl DaemonServices {
             paseo_home.clone(),
             config_gate.clone(),
             events.clone(),
+            &launch,
         );
         Self {
             connected_hosts: connected_hosts::ConnectedHostsService::new(
                 &paseo_home,
                 &launch.server_info,
             ),
+            network: network_tunnel::Network::new(
+                integrations.network_interfaces,
+                listen.parse().ok(),
+            ),
+            clients: Arc::clone(&launch.password.clients),
+            password: Arc::clone(&launch.password),
             launch,
             started: std::time::Instant::now(),
             listen,
-            clients: Arc::new(()),
-            network: network_tunnel::Network::new(integrations.network_interfaces),
             download_tokens: Default::default(),
             file_observers: Default::default(),
             agent_skills: agent_skills::AgentSkills::new(
@@ -217,7 +241,7 @@ impl DaemonServices {
             std::env::consts::OS,
             std::env::consts::ARCH,
             self.listen,
-            Arc::strong_count(&self.clients) - 1,
+            self.clients.live_count(),
             self.agent.diagnostic_summary().await
         )
     }

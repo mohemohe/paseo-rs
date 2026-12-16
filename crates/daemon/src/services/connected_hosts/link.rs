@@ -200,25 +200,14 @@ impl ConnectedHostsService {
     ) -> Result<(Socket, ServerInfoStatusPayload), Error> {
         let target = target::parse(connection)?;
         let mut request = target.url.into_client_request().map_err(|_| offline())?;
-        if !target.tcp
-            && let Some(password) = &target.password
-            && !password.is_empty()
-            && password
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
-        {
-            request.headers_mut().insert(
-                "Authorization",
-                format!("Bearer {password}")
-                    .parse()
-                    .map_err(|_| offline())?,
-            );
-            request.headers_mut().insert(
-                "Sec-WebSocket-Protocol",
-                format!("paseo.bearer.{password}")
-                    .parse()
-                    .map_err(|_| offline())?,
-            );
+        if let Some(headers) = paseo_core::auth::bearer_headers(target.password.as_deref()) {
+            for (name, value) in headers {
+                let mut header =
+                    tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&value)
+                        .map_err(|_| offline())?;
+                header.set_sensitive(true);
+                request.headers_mut().insert(name, header);
+            }
         }
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES))
@@ -323,6 +312,7 @@ impl ConnectedHostsService {
         loop {
             tokio::select! {
                 incoming=socket.next()=>match incoming{
+                    Some(Ok(Message::Close(Some(close)))) if u16::from(close.code) == 4401 => return Err(authentication_failed()),
                     Some(Ok(Message::Close(_)))|None|Some(Err(_))=>return Ok(()),
                     Some(Ok(message))=>link.receive(message),
                 },

@@ -3,7 +3,9 @@ use std::time::Duration;
 
 use clap::{Arg, ArgAction, Command};
 use paseo_core::PidLockInfo;
-use paseo_core::config::{resolve_listen_address, resolve_managed_listen_address};
+use paseo_core::config::{
+    RequestPolicyEnv, resolve_listen_address, resolve_managed_listen_address,
+};
 use paseo_core::read_persisted_config;
 use paseo_daemon::{
     DaemonConfig as RuntimeDaemonConfig, DaemonError, DaemonLaunchOptions,
@@ -49,7 +51,7 @@ pub fn command() -> Command {
                         .long("listen")
                         .value_name("listen")
                         .help(
-                            "Loopback TCP listen target; overrides PASEO_LISTEN, \
+                            "TCP listener list or Unix socket path; overrides PASEO_LISTEN, \
                              config.json daemon.listen, and 127.0.0.1:${PORT:-6767}",
                         )
                         .num_args(1)
@@ -60,6 +62,16 @@ pub fn command() -> Command {
         .subcommand(super::daemon_lifecycle::stop_command())
         .subcommand(Command::new("status").about("Observe the selected daemon"))
         .subcommand(super::daemon_config::command())
+        .subcommand(
+            Command::new("set-password")
+                .about("Set, change, or remove the daemon password")
+                .arg(
+                    Arg::new("remove")
+                        .long("remove")
+                        .action(ArgAction::SetTrue)
+                        .help("Remove the daemon password"),
+                ),
+        )
         .subcommand(Command::new("reload").about("Reload config.json without restarting"))
 }
 
@@ -70,8 +82,30 @@ pub async fn run(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(
         Some(("stop", args)) => super::daemon_lifecycle::stop(args, global).await,
         Some(("status", _)) => status(global).await,
         Some(("config", args)) => super::daemon_config::run(args, global).await,
+        Some(("set-password", args)) => {
+            super::daemon_password::run(args.get_flag("remove"), global).await
+        }
         Some(("reload", _)) => super::daemon_config::reload(global).await,
         _ => Err(CliError::unknown("unknown daemon subcommand")),
+    }
+}
+
+fn launch_options(
+    managed: bool,
+    cli_listen: Option<&str>,
+    env: impl Fn(&str) -> Option<String>,
+) -> DaemonLaunchOptions {
+    if managed {
+        return DaemonLaunchOptions::default();
+    }
+    DaemonLaunchOptions {
+        listen_override: cli_listen.is_some() || env("PASEO_LISTEN").is_some(),
+        password_env: env("PASEO_PASSWORD"),
+        request_policy_env: RequestPolicyEnv {
+            hostnames: env("PASEO_HOSTNAMES").or_else(|| env("PASEO_ALLOWED_HOSTS")),
+            cors_origins: env("PASEO_CORS_ORIGINS"),
+        },
+        ..Default::default()
     }
 }
 
@@ -93,11 +127,7 @@ async fn run_foreground(
     } else {
         resolve_run_listen(&home, cli_listen, env_var_raw)?
     };
-    let options = DaemonLaunchOptions {
-        listen_override: !managed
-            && (cli_listen.is_some() || env_var_raw("PASEO_LISTEN").is_some()),
-        desktop_managed: false,
-    };
+    let options = launch_options(managed, cli_listen, env_var_raw);
     let shutdown = wait_for_shutdown_signal();
     tokio::pin!(shutdown);
     loop {
@@ -110,9 +140,7 @@ async fn run_foreground(
         )
         .await
         .map_err(map_daemon_start_error)?;
-        // Keep the bound port even if the initial listen target requested port zero.
-        listen = handle.local_addr().to_string();
-        println!("listening on {listen}");
+        println!("listening on {}", handle.listen_address());
         let restart = tokio::select! {
             biased;
             result = &mut shutdown => {
@@ -125,6 +153,8 @@ async fn run_foreground(
                 true
             }
         };
+        // Preserve the allocated port and any live Tailscale changes made since startup.
+        listen = handle.restart_listen();
         handle.shutdown().await.map_err(|error| {
             CliError::unknown(format!("failed to stop daemon cleanly: {error}"))
         })?;
@@ -251,7 +281,8 @@ async fn status(global: &GlobalOptions) -> Result<(), CliError> {
         }
         DaemonTarget::Endpoint { host } => {
             let connection = resolve_connection_target(&target)?;
-            let mut data = json!({"host":host,"running":true,"status":"reachable"});
+            let mut data =
+                json!({"host":crate::home::display_host(host),"running":true,"status":"reachable"});
             probe(&connection.listen, &connection.client_home, &mut data).await?;
             data
         }
@@ -370,6 +401,30 @@ mod tests {
     const CONFIG_WITH_LISTEN: &str = r#"{"version":1,"daemon":{"listen":"127.0.0.1:7003"}}"#;
     const CONFIG_WITHOUT_LISTEN: &str = r#"{"version":1,"daemon":{}}"#;
     const ALL_ENV: &[(&str, &str)] = &[("PASEO_LISTEN", "127.0.0.1:7001"), ("PORT", "7002")];
+
+    #[test]
+    fn config_allowlist_overrides_are_deployment_only() {
+        let vars = env(&[
+            ("PASEO_HOSTNAMES", "primary.example"),
+            ("PASEO_ALLOWED_HOSTS", "fallback.example"),
+            ("PASEO_CORS_ORIGINS", "*"),
+        ]);
+        let managed = launch_options(true, None, &vars).request_policy_env;
+        assert!(managed.hostnames.is_none());
+        assert!(managed.cors_origins.is_none());
+        let run = launch_options(false, None, vars).request_policy_env;
+        assert_eq!(run.hostnames.as_deref(), Some("primary.example"));
+        assert_eq!(run.cors_origins.as_deref(), Some("*"));
+        let fallback = launch_options(
+            false,
+            None,
+            env(&[("PASEO_ALLOWED_HOSTS", "fallback.example")]),
+        );
+        assert_eq!(
+            fallback.request_policy_env.hostnames.as_deref(),
+            Some("fallback.example")
+        );
+    }
 
     #[test]
     fn listen_flag_has_highest_precedence() {

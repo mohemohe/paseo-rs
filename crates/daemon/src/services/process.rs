@@ -16,6 +16,11 @@ use std::time::Duration;
 use paseo_core::bounded_command::run_bounded_capturing_output;
 use paseo_core::workspace_provisioning::ProcessRunner;
 
+/// Apply after command-specific environment overrides so they cannot restore the password.
+pub(crate) fn strip_daemon_password(command: &mut Command) {
+    command.env_remove("PASEO_PASSWORD");
+}
+
 /// The captured result of one finished command.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CommandOutput {
@@ -42,6 +47,8 @@ pub(crate) fn run_bounded<S: AsRef<OsStr>>(
     for (key, value) in envs {
         command.env(key, value);
     }
+    // This runner also launches Claude for one-shot commit messages.
+    strip_daemon_password(&mut command);
     let output = run_bounded_capturing_output(&mut command, stdin, timeout).map_err(|error| {
         if error.kind() == io::ErrorKind::TimedOut {
             io::Error::new(
