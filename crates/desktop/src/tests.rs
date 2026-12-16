@@ -2832,6 +2832,41 @@ fn pending_permission_scene_constructor_is_deterministic() {
 }
 
 #[test]
+fn plugin_sidebar_navigation_only_sends_relevant_changes() {
+    let mut state = State::default();
+    let (commands, inputs) = std::sync::mpsc::channel();
+    state.bridge_commands = Some(commands);
+    let sync = |state: &State| {
+        let visible = state.sidebar_visible_at(1280.0);
+        state.sync_plugin_navigation(visible);
+        state.sync_plugin_navigation(visible);
+    };
+    for open in [false, true] {
+        state.sidebar_open = open;
+        sync(&state);
+    }
+    state.page = Page::Settings;
+    sync(&state);
+    assert!(inputs.try_recv().is_err());
+
+    let mut greeting = State::default();
+    scenes::plugin_greeting_screen_scene(&mut greeting);
+    state.plugin_runtime_snapshots = greeting.plugin_runtime_snapshots;
+    for (page, expected) in [(Page::Settings, false), (Page::Workspace, true)] {
+        state.page = page;
+        sync(&state);
+        assert!(matches!(
+            inputs.try_recv(),
+            Ok(BridgeCommand::PluginNavigation {
+                sidebar_visible,
+                current_screen: None,
+            }) if sidebar_visible == expected
+        ));
+        assert!(inputs.try_recv().is_err());
+    }
+}
+
+#[test]
 fn plugin_sidebar_navigation_tracks_page_and_handles_removal() {
     let mut state = State::default();
     scenes::plugin_greeting_screen_scene(&mut state);
@@ -4706,13 +4741,7 @@ fn plugin_gallery_requires_confirmation_and_sends_device_decisions_to_the_right_
     rt.frame(0.0);
     assert!(rt.find("plugin-global-toggle").is_none());
     assert!(rt.find("plugin-deny-local-example").is_some());
-    assert!(matches!(
-        received.try_recv(),
-        Ok(BridgeCommand::PluginNavigation {
-            sidebar_visible: false,
-            current_screen: None,
-        })
-    ));
+    assert!(received.try_recv().is_err());
     rt.click("plugin-allow-local-example");
     assert!(matches!(
         received.try_recv(),

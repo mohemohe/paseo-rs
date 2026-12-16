@@ -2175,6 +2175,16 @@ impl State {
         if previous.0 == sidebar_visible && previous.1.as_ref() == current {
             return;
         }
+        if current.is_none()
+            && previous.1.is_none()
+            && !self
+                .plugin_runtime_snapshots
+                .iter()
+                .flat_map(|plugin| &plugin.panels)
+                .any(|panel| panel.location == "sidebar")
+        {
+            return;
+        }
         if commands
             .send(BridgeCommand::PluginNavigation {
                 sidebar_visible,

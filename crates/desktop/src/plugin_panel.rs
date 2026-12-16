@@ -942,14 +942,13 @@ impl SupervisorState {
                 .unwrap_or_else(|| screen.id.clone());
             surface(&screen.id, title, "screen")
         }));
-        if self.sidebar_visible {
-            contributions.extend(
-                registered
-                    .sidebar_header_items
-                    .into_iter()
-                    .map(|item| surface(&item.id, item.title, "sidebar")),
-            );
-        }
+        // Keep registrations in snapshots while hidden so the view can request a remount.
+        contributions.extend(
+            registered
+                .sidebar_header_items
+                .into_iter()
+                .map(|item| surface(&item.id, item.title, "sidebar")),
+        );
         contributions.extend(registered.settings_screens.into_iter().map(|screen| {
             paseo_plugin_ui::WorkspacePanelContribution {
                 id: screen.id,
@@ -983,7 +982,7 @@ impl SupervisorState {
             }
         }
         let requested = |(target, location): &(PluginPanelTarget, String)| match location.as_str() {
-            "sidebar" => true,
+            "sidebar" => self.sidebar_visible,
             "screen" => route.is_some_and(|r| r.screen_id == target.panel_id),
             _ => {
                 self.open_panels
@@ -2025,6 +2024,9 @@ mod tests {
         assert!(state.entries[ID].panels[&key("screen")].tree.is_none());
         state.process_command(nav(None, false));
         assert!(state.entries[ID].active_panel_instances.is_empty());
+        assert!(state.entries[ID].panels[&key("sidebar")].tree.is_none());
+        state.process_command(nav(None, true));
+        assert!(state.entries[ID].panels[&key("sidebar")].tree.is_some());
         state.shutdown_all_runtimes();
     }
 
