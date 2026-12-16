@@ -14,6 +14,9 @@
 //! null fields. Watch failures are debug-only and polling continues.
 
 mod branch;
+// Used by the forthcoming worktree creation integration.
+#[allow(dead_code)]
+pub(crate) mod checkout_target;
 mod commit_message;
 mod diff;
 pub(crate) mod forge;
