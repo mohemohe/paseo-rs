@@ -68,7 +68,9 @@ impl ClaudeUsageBackend for NoClaudeLogin {
 /// External integrations that never reach the real `gh`, Keychain or network.
 fn offline_integrations(home: &TempDir) -> DaemonIntegrations {
     DaemonIntegrations {
-        network_interfaces: std::sync::Arc::new(paseo_daemon::integrations::OfflineNetworkInterfaces::default()),
+        network_interfaces: std::sync::Arc::new(
+            paseo_daemon::integrations::OfflineNetworkInterfaces::default(),
+        ),
         tunnels: Vec::new(),
         gh_program: home.path().join("missing-gh"),
         ssh_program: home.path().join("missing-ssh"),
@@ -169,6 +171,19 @@ impl Fixture {
             .get("payload")
             .cloned()
             .expect("payload")
+    }
+
+    async fn settled_snapshot(&mut self, id: &str) -> Value {
+        let mut payload = self.response("get_providers_snapshot_response", id).await;
+        while payload["entries"][0]["status"] == "loading" {
+            let message = next_session_message(&mut self.client).await;
+            if message["type"] == "providers_snapshot_update"
+                && message["payload"]["cwd"] == payload["cwd"]
+            {
+                payload = message["payload"].clone();
+            }
+        }
+        payload
     }
 
     async fn create_agent(&mut self, mut message: Value) -> Value {
@@ -418,12 +433,81 @@ async fn create_applies_model_mode_thinking_and_options_and_sends_images() {
 }
 
 #[tokio::test]
+async fn queued_first_user_message_titles_busy_agent_before_dispatch() {
+    let fake = fake_claude::find().expect("build fake Claude");
+    let mut fixture = Fixture::start(&fake).await;
+    let agent = fixture
+        .create_agent(json!({
+            "type":"agent.create.request","requestId":"create-busy",
+            "config":{"provider":"claude","cwd":fixture.cwd()},
+            "env":{"PASEO_FAKE_CLAUDE_SCRIPT":"interrupt"}
+        }))
+        .await;
+    let id = agent["id"].as_str().unwrap();
+    fixture
+        .send(json!({
+            "type":"send_agent_message_request","requestId":"peer","agentId":id,
+            "sourceAgentId":"other","text":"hold open","activeTurnBehavior":"queue"
+        }))
+        .await;
+    assert_accepted(
+        &fixture
+            .response("send_agent_message_response", "peer")
+            .await,
+    );
+    wait_for_user_frames(&fixture.record_dir(), 1).await;
+    fixture.wait_for_status(id, "running").await;
+    fixture
+        .send(json!({
+            "type":"send_agent_message_request","requestId":"user","agentId":id,
+            "text":"First   prompt\nmore","activeTurnBehavior":"queue"
+        }))
+        .await;
+    let response = fixture
+        .response("send_agent_message_response", "user")
+        .await;
+    assert_eq!(response["deliveryStatus"], "queued", "{response}");
+    fixture
+        .send(json!({"type":"fetch_agent_request","requestId":"busy","agentId":id}))
+        .await;
+    let fetched = fixture.response("fetch_agent_response", "busy").await;
+    assert_eq!(fetched["agent"]["title"], "First prompt", "{fetched}");
+    assert_eq!(fetched["agent"]["lastUserMessageAt"], Value::Null);
+    assert_eq!(recorded_user_frames(&fixture.record_dir()).len(), 1);
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn creation_stores_normalized_legacy_ultracode() {
+    let fake = fake_claude::find().expect("build fake Claude");
+    let mut fixture = Fixture::start(&fake).await;
+    let cwd = fixture.cwd();
+    let agent = fixture.create_agent(json!({
+        "type":"agent.create.request","requestId":"legacy",
+        "config":{"provider":"claude","cwd":cwd,"model":"claude-opus-5-5","thinkingOptionId":"ultracode"}
+    })).await;
+    assert_eq!(agent["thinkingOptionId"], "xhigh");
+    assert_eq!(agent["options"]["ultracode"], true);
+    let path = fixture
+        .home
+        .path()
+        .join("agents")
+        .join(paseo_core::agent_storage::project_dir_name_from_cwd(&cwd))
+        .join(format!("{}.json", agent["id"].as_str().unwrap()));
+    let stored: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(stored["config"]["thinkingOptionId"], "xhigh");
+    assert_eq!(stored["config"]["providerOptions"]["ultracode"], true);
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
 async fn live_config_changes_reach_the_running_claude_session() {
     let Some(fake) = require_fake_claude("live_config_changes_reach_the_running_claude_session")
     else {
         return;
     };
     let mut fixture = Fixture::start(&fake).await;
+    fixture.configure(json!({"command":[fake],"options":{"fast_mode":false}}));
     let cwd = fixture.cwd();
     let agent = fixture
         .create_agent(json!({
@@ -468,6 +552,12 @@ async fn live_config_changes_reach_the_running_claude_session() {
     fixture.configure(json!({"command":[fake],"options":{"fast_mode":true}}));
 
     fixture
+        .send(json!({"type":"fetch_agent_request","requestId":"before","agentId":agent_id}))
+        .await;
+    let fetched = fixture.response("fetch_agent_response", "before").await;
+    assert_eq!(fetched["agent"]["options"]["fast_mode"], false, "{fetched}");
+
+    fixture
         .send(json!({
             "type": "agent.config.apply.request",
             "requestId": "apply",
@@ -481,6 +571,12 @@ async fn live_config_changes_reach_the_running_claude_session() {
             .response("agent.config.apply.response", "apply")
             .await,
     );
+
+    fixture
+        .send(json!({"type":"fetch_agent_request","requestId":"after","agentId":agent_id}))
+        .await;
+    let fetched = fixture.response("fetch_agent_response", "after").await;
+    assert_eq!(fetched["agent"]["options"]["fast_mode"], true, "{fetched}");
 
     fixture
         .send(json!({"type": "set_agent_feature_request", "requestId": "feature", "agentId": agent_id, "featureId": "fast_mode", "value": false}))
@@ -658,6 +754,12 @@ async fn thinking_default_relaunches_claude_before_the_next_prompt() {
     // The agent follows the relaunched process's turn to its end.
     fixture.wait_for_status(&agent_id, "idle").await;
 
+    fixture
+        .send(json!({"type":"fetch_agent_request","requestId":"relaunched","agentId":agent_id}))
+        .await;
+    let fetched = fixture.response("fetch_agent_response", "relaunched").await;
+    assert_eq!(fetched["agent"]["options"]["fast_mode"], false, "{fetched}");
+
     fixture.shutdown().await;
 }
 
@@ -673,9 +775,7 @@ async fn provider_catalogue_lists_claude_models_modes_and_controls() {
     fixture
         .send(json!({"type": "get_providers_snapshot_request", "requestId": "snapshot"}))
         .await;
-    let snapshot = fixture
-        .response("get_providers_snapshot_response", "snapshot")
-        .await;
+    let snapshot = fixture.settled_snapshot("snapshot").await;
     let entries = snapshot["entries"].as_array().expect("entries");
     assert_eq!(entries.len(), 1, "{snapshot}");
     let claude = &entries[0];
@@ -1633,9 +1733,7 @@ exit 1
     fixture
         .send(json!({"type":"get_providers_snapshot_request","requestId":"blank","cwd":"  "}))
         .await;
-    let snapshot = fixture
-        .response("get_providers_snapshot_response", "blank")
-        .await;
+    let snapshot = fixture.settled_snapshot("blank").await;
     assert!(snapshot.get("cwd").is_none());
     assert_eq!(snapshot["entries"][0]["enabled"], false);
     assert_eq!(snapshot["entries"][0]["label"], "Offline");
@@ -1664,9 +1762,7 @@ exit 1
     assert!(!marker.exists());
     fixture.configure(json!({"command":[probe]}));
     fixture.send(json!({"type":"get_providers_snapshot_request","requestId":"relative","cwd":" ./missing/../absent "})).await;
-    let snapshot = fixture
-        .response("get_providers_snapshot_response", "relative")
-        .await;
+    let snapshot = fixture.settled_snapshot("relative").await;
     assert_eq!(
         snapshot["cwd"],
         json!(std::env::current_dir().unwrap().join("absent"))
@@ -1744,7 +1840,9 @@ async fn set_daemon_prompt(fixture: &mut Fixture, prompt: &str) {
             "config":{"appendSystemPrompt":prompt}
         }))
         .await;
-    let response = fixture.response("set_daemon_config_response", "prompt").await;
+    let response = fixture
+        .response("set_daemon_config_response", "prompt")
+        .await;
     assert_eq!(response["config"]["appendSystemPrompt"], prompt);
 }
 
@@ -1998,9 +2096,7 @@ async fn configured_catalog_and_create_share_models() {
     fixture
         .send(json!({"type":"get_providers_snapshot_request","requestId":"catalog"}))
         .await;
-    let snapshot = fixture
-        .response("get_providers_snapshot_response", "catalog")
-        .await;
+    let snapshot = fixture.settled_snapshot("catalog").await;
     let entry = &snapshot["entries"][0];
     assert_eq!(entry["label"], "Company");
     assert_eq!(entry["description"], "Company Claude");
@@ -2089,9 +2185,7 @@ async fn mythos_requires_successful_discovery_and_snapshots_share_the_probe() {
         fixture
             .send(json!({"type":"get_providers_snapshot_request","requestId":id}))
             .await;
-        let snapshot = fixture
-            .response("get_providers_snapshot_response", id)
-            .await;
+        let snapshot = fixture.settled_snapshot(id).await;
         let entry = &snapshot["entries"][0];
         assert_eq!(entry["status"], "ready");
         assert!(has_mythos(&entry["models"]));
@@ -2112,9 +2206,7 @@ async fn mythos_requires_successful_discovery_and_snapshots_share_the_probe() {
         fixture
             .send(json!({"type":"get_providers_snapshot_request","requestId":id}))
             .await;
-        let snapshot = fixture
-            .response("get_providers_snapshot_response", id)
-            .await;
+        let snapshot = fixture.settled_snapshot(id).await;
         let entry = &snapshot["entries"][0];
         assert_eq!(entry["status"], "ready");
         assert!(!has_mythos(&entry["models"]));
@@ -2168,8 +2260,7 @@ exec "$@"
     f.configure(json!({"command":[wrapper,fake],"env":{"HOME":f.home.path(),"PASEO_TEST_RUNTIME":"configured"}}));
     f.send(json!({"type":"get_providers_snapshot_request","requestId":"wrapper"}))
         .await;
-    f.response("get_providers_snapshot_response", "wrapper")
-        .await;
+    f.settled_snapshot("wrapper").await;
     let log = wrapper.with_extension("log");
     assert_eq!(std::fs::read_to_string(&log).unwrap(), "probe\n");
     f.create_agent(json!({"type":"agent.create.request","requestId":"prefix","config":{"provider":"claude","cwd":f.cwd()},"initialPrompt":"hello"})).await;

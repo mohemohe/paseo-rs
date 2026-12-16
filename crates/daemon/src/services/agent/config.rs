@@ -663,6 +663,11 @@ pub(super) async fn configure_live_session(
     change: RecordChange,
 ) -> Result<(), String> {
     let restart_needed = apply_live_config(agent_id, session, actions).await?;
+    if let Some(patch) = &change.accepted_options
+        && let Some(live) = inner.state.lock().await.live.get_mut(agent_id)
+    {
+        live.effective_options = apply_options_patch(&live.effective_options, patch);
+    }
     persist_record_change(inner.clone(), agent_id, change).await?;
     if restart_needed {
         mark_restart_needed(&inner, agent_id).await;
@@ -1041,6 +1046,7 @@ impl WorkingConfig {
 /// What one step changes in the stored record.
 #[derive(Clone, Default)]
 pub(super) struct RecordChange {
+    accepted_options: Option<ProviderOptions>,
     model: Option<Option<String>>,
     mode: Option<String>,
     thinking: Option<Option<String>>,
@@ -1516,6 +1522,15 @@ async fn set_options(
         .apply(
             actions,
             RecordChange {
+                accepted_options: running.then(|| {
+                    patch
+                        .into_keys()
+                        .map(|key| {
+                            let value = effective.get(&key).cloned().unwrap_or(Value::Null);
+                            (key, value)
+                        })
+                        .collect()
+                }),
                 options: Some(working.options.clone()),
                 ..RecordChange::default()
             },
