@@ -271,5 +271,8 @@ async fn register(
     }
     persist_agent_record(inner.clone(), record.clone()).await?;
     provider_work::apply_history(&inner, &record, history.children).await;
+    if let Some(commit) = history.append {
+        resume::publish_append(&inner, id, commit).await?;
+    }
     Ok((record, history.size))
 }

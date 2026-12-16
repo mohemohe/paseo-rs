@@ -88,20 +88,24 @@ impl Sweep {
         if !self.current() || inner.sessions.lock().await.is_empty() {
             return Ok(());
         }
-        let runtimes = snapshot(inner, None, std::convert::identity).await?;
-        protection.retain(|key, _| runtimes.values().any(|runtime| runtime.identity == *key));
-        for (id, runtime) in &runtimes {
+        let snapshot = snapshot(inner, None, std::convert::identity).await?;
+        protection.retain(|key, _| {
+            snapshot
+                .runtimes
+                .values()
+                .any(|runtime| runtime.identity == *key)
+        });
+        for (id, runtime) in &snapshot.runtimes {
             if !self.current() {
                 break;
             }
             if runtime.session_id.is_none() {
                 continue;
             }
-            let family = family_of(&runtimes, id);
-            if !family.values().all(|member| member.eligible) {
+            let Some(family) = snapshot.idle_family(id) else {
                 protection.insert(runtime.identity, None);
                 continue;
-            }
+            };
             // A veto protects the runtime until one full idle period after the
             // first sweep that finds the entire family eligible again.
             let since = protection
@@ -198,7 +202,6 @@ type Protection = HashMap<Identity, Option<i64>>;
 #[derive(Clone, PartialEq, Eq)]
 struct Candidate {
     identity: Identity,
-    parent: Option<String>,
     session_id: Option<String>,
     updated_at: i64,
     eligible: bool,
@@ -206,23 +209,38 @@ struct Candidate {
 
 type Family = BTreeMap<String, Candidate>;
 
-fn family_of(runtimes: &Family, root: &str) -> Family {
-    let mut family = Family::new();
-    let mut pending = vec![root];
-    while let Some(id) = pending.pop() {
-        if family.contains_key(id) {
-            continue;
-        }
-        if let Some(runtime) = runtimes.get(id) {
-            family.insert(id.to_owned(), runtime.clone());
-            for (child, candidate) in runtimes {
-                if candidate.parent.as_deref() == Some(id) {
-                    pending.push(child);
+struct Snapshot {
+    runtimes: Family,
+    descendants: HashMap<String, Vec<String>>,
+    busy: HashSet<String>,
+}
+
+impl Snapshot {
+    // A collected runtime still connects its parent to its children.
+    fn idle_family(&self, root: &str) -> Option<Family> {
+        self.runtimes.get(root)?;
+        let mut family = Family::new();
+        let mut seen = HashSet::new();
+        let mut pending = vec![root];
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if self.busy.contains(id) {
+                return None;
+            }
+            if let Some(runtime) = self.runtimes.get(id) {
+                if !runtime.eligible {
+                    return None;
                 }
+                family.insert(id.to_owned(), runtime.clone());
+            }
+            if let Some(children) = self.descendants.get(id) {
+                pending.extend(children.iter().map(String::as_str));
             }
         }
+        Some(family)
     }
-    family
 }
 
 pub(super) struct Request {
@@ -246,8 +264,8 @@ impl Request {
         if !self.sweep.current() {
             return false;
         }
-        snapshot(inner, Some(id), |runtimes| {
-            if family_of(&runtimes, id) != self.family || !can_stop() {
+        snapshot(inner, Some(id), |snapshot| {
+            if snapshot.idle_family(id).as_ref() != Some(&self.family) || !can_stop() {
                 return false;
             }
             let enabled = self.sweep.enabled.borrow();
@@ -285,24 +303,31 @@ pub(super) async fn publish_closed(inner: Arc<AgentServiceInner>, id: &str) {
 async fn snapshot<T>(
     inner: &AgentServiceInner,
     closing: Option<&str>,
-    decide: impl FnOnce(Family) -> T,
+    decide: impl FnOnce(Snapshot) -> T,
 ) -> Result<T, String> {
-    let ids: Vec<_> = inner.sessions.lock().await.keys().cloned().collect();
     let storage = inner.storage.clone();
-    let records = with_agent_database(inner.paseo_home.clone(), move |db| {
-        let queue = create_sqlite_agent_message_queue_store(db);
-        let mut records = HashMap::new();
-        for id in ids {
-            let record = storage.get(&id).map_err(io_error_message)?;
-            let queued = !queue
-                .list_by_recipient(&id)
+    let (records, descendants, mut busy) =
+        with_agent_database(inner.paseo_home.clone(), move |db| {
+            let mut descendants = HashMap::<String, Vec<String>>::new();
+            let mut records = HashMap::new();
+            for record in storage.list_all().map_err(io_error_message)? {
+                if let Some(parent) = workspace_actions::parent_id(&record) {
+                    descendants
+                        .entry(parent.to_owned())
+                        .or_default()
+                        .push(record.id.clone());
+                }
+                records.insert(record.id.clone(), record);
+            }
+            let busy = create_sqlite_agent_message_queue_store(db)
+                .list_all()
                 .map_err(|e| e.to_string())?
-                .is_empty();
-            records.insert(id, (record, queued));
-        }
-        Ok(records)
-    })
-    .await?;
+                .into_iter()
+                .map(|row| row.recipient_id)
+                .collect::<HashSet<_>>();
+            Ok((records, descendants, busy))
+        })
+        .await?;
     let children = inner.state.lock().await.children.clone();
     let children = children.lock().await;
     let sessions = inner.sessions.lock().await;
@@ -312,13 +337,7 @@ async fn snapshot<T>(
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     let mut runtimes = Family::new();
-    for (id, handle) in sessions.iter() {
-        let Some((record, queued)) = records.get(id) else {
-            return Err("New runtime registered during snapshot".into());
-        };
-        let (Some(record), Some(live)) = (record, state.live.get(id)) else {
-            continue;
-        };
+    for (id, record) in &records {
         let root = closing == Some(id);
         // The lock map holds one reference, plus this sweep's own lifecycle
         // guard for the root. Other owners include mutations waiting to enter.
@@ -326,6 +345,25 @@ async fn snapshot<T>(
             .message_receipt_locks
             .get(&agent_lifecycle_key(id))
             .is_some_and(|lock| Arc::strong_count(lock) > if root { 2 } else { 1 });
+        if children.has_running(id)
+            || state.restarting.contains(id)
+            || state.pending_loads.contains_key(id)
+            || state
+                .direct_message_claims
+                .values()
+                .any(|claim| claim.agent_id == *id)
+            || claims.contains_key(id)
+            || lifecycle_busy
+        {
+            busy.insert(id.clone());
+        }
+        let Some(handle) = sessions.get(id) else {
+            continue;
+        };
+        let Some(live) = state.live.get(id) else {
+            busy.insert(id.clone());
+            continue;
+        };
         let eligible = record.provider == "claude"
             && record.last_status == paseo_core::agent_storage::AgentStatus::Idle
             && record.archived_at.as_option().is_none()
@@ -336,18 +374,7 @@ async fn snapshot<T>(
             && live.pending_turn_ids.is_empty()
             && live.pending_permissions.is_empty()
             && live.queued_successor_turns.is_empty()
-            && !live.restart_needed
             && live.background.summary().is_none_or(|work| work.count == 0)
-            && !children.has_running(id)
-            && !state.restarting.contains(id)
-            && !state.pending_loads.contains_key(id)
-            && !state
-                .direct_message_claims
-                .values()
-                .any(|claim| claim.agent_id == *id)
-            && !claims.contains_key(id)
-            && !queued
-            && !lifecycle_busy
             && (root || handle.idle.load(Ordering::Acquire))
             && !handle.commands.is_closed()
             && handle.commands.strong_count() == 1
@@ -359,14 +386,20 @@ async fn snapshot<T>(
                     generation: handle.generation,
                     opened_at: live.runtime_opened_at,
                 },
-                parent: workspace_actions::parent_id(record).map(str::to_owned),
                 session_id: stored_resume_session_id(record),
                 updated_at: iso8601_to_unix_ms(&record.updated_at).unwrap_or(i64::MAX),
                 eligible,
             },
         );
     }
-    Ok(decide(runtimes))
+    if sessions.keys().any(|id| !records.contains_key(id)) {
+        return Err("New runtime registered during snapshot".into());
+    }
+    Ok(decide(Snapshot {
+        runtimes,
+        descendants,
+        busy,
+    }))
 }
 
 #[cfg(test)]
@@ -450,6 +483,14 @@ mod tests {
             }),
         );
         let mut actor = register(&inner, ID, None).await;
+        inner
+            .state
+            .lock()
+            .await
+            .live
+            .get_mut(ID)
+            .unwrap()
+            .restart_needed = true;
         let enabled = watch::Sender::new(true);
         let sweep = sweep(&inner, &enabled);
         let mut protection = Protection::new();
@@ -520,6 +561,10 @@ mod tests {
                 started_at: RequiredNullable::value(iso8601_utc_now()),
             });
         }
+        vetoed().await;
+        inner.sessions.lock().await.remove("child");
+        inner.state.lock().await.live.remove("child");
+        publish_closed(inner.clone(), "child").await;
         vetoed().await;
         {
             let mut state = inner.state.lock().await;

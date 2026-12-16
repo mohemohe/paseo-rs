@@ -929,8 +929,27 @@ async fn check_restart(fake: &Path, enabled: bool, archived: bool) {
         }
         started |= is_stream_event(&message, &agent_id, "turn_started");
     }
+    if enabled && !archived {
+        send_message(
+            &mut client,
+            "hold",
+            &agent_id,
+            "stay queued",
+            Some("held"),
+            Some("queue"),
+        )
+        .await;
+        assert_accepted(&receive_send_outcome(&mut client, "hold").await.0);
+    }
     drop(client);
     shutdown_cleanly(handle).await;
+    if enabled && !archived {
+        let database = open_paseo_database(home.path(), &[AGENT_MESSAGE_QUEUE_SCHEMA]).unwrap();
+        create_sqlite_agent_message_queue_store(&database)
+            .mark_held(&agent_id)
+            .unwrap();
+        database.close().unwrap();
+    }
     let path = find_agent_record(&home.path().join("agents"), &agent_id).unwrap();
     let read = || serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap();
     let mut record = read();
@@ -961,6 +980,10 @@ async fn check_restart(fake: &Path, enabled: bool, archived: bool) {
     shutdown_cleanly(handle).await;
     assert_eq!(read()["resumeOnStartup"], false);
     if enabled && !archived {
+        assert_eq!(
+            stored_queue(home.path(), &agent_id),
+            vec![("held".into(), QueuedMessageState::Queued, true)]
+        );
         assert_eq!(
             recorded_user_prompts(&record_dir),
             ["Continue the interrupted turn."]

@@ -92,7 +92,7 @@ impl PendingResume {
         .map_err(io_error_message)?;
         if eligible && let Some(prompt) = self.service.restart_prompt().await {
             self.service
-                .send_background_prompt(&self.id, prompt)
+                .send_background_prompt(&self.id, prompt, DirectDelivery::RestartRecovery)
                 .await?;
         }
         Ok(())

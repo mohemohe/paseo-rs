@@ -353,6 +353,7 @@ struct DispatchBoundary {
 enum DirectDelivery {
     Client(AgentActiveTurnBehavior),
     Background,
+    RestartRecovery,
 }
 
 enum SessionCommand {
@@ -1155,10 +1156,16 @@ impl AgentService {
     }
 
     pub(super) async fn send_schedule_prompt(&self, id: &str, text: String) -> Result<(), String> {
-        self.send_background_prompt(id, text).await
+        self.send_background_prompt(id, text, DirectDelivery::Background)
+            .await
     }
 
-    async fn send_background_prompt(&self, id: &str, text: String) -> Result<(), String> {
+    async fn send_background_prompt(
+        &self,
+        id: &str,
+        text: String,
+        delivery: DirectDelivery,
+    ) -> Result<(), String> {
         let commands = ensure_agent_session(self.inner.clone(), id)
             .await
             .map_err(|error| error.client_message())?;
@@ -1170,7 +1177,7 @@ impl AgentService {
         send_direct_prompt(
             &commands,
             prompt,
-            DirectDelivery::Background,
+            delivery,
             None,
             current_queue_stop_generation(self.inner.clone(), id).await,
         )
@@ -5952,10 +5959,12 @@ async fn handle_session_command(
             let opens_turn = match delivery {
                 DirectDelivery::Client(AgentActiveTurnBehavior::Steer) => !in_turn,
                 DirectDelivery::Client(AgentActiveTurnBehavior::Interrupt)
-                | DirectDelivery::Background => true,
+                | DirectDelivery::Background
+                | DirectDelivery::RestartRecovery => true,
                 DirectDelivery::Client(AgentActiveTurnBehavior::Queue) => false,
             };
-            let reopens_held_queue = !is_command_prompt(&prompt.text);
+            let reopens_held_queue = !matches!(delivery, DirectDelivery::RestartRecovery)
+                && !is_command_prompt(&prompt.text);
             let result = dispatch_direct_prompt(
                 inner.clone(),
                 agent_id,

@@ -480,6 +480,13 @@ async fn archived_session_reimports_into_sibling_without_duplicating_history() {
     let contents = fs::read_to_string(&transcript).unwrap();
     let extended = format!("{contents}{extra}\n");
     fs::write(&transcript, &extended).unwrap();
+    let mut observer = Client::connect(&f.daemon, None).await;
+    observer
+        .request(
+            json!({"type":"agent.timeline.set_subscription.request","agentIds":[id]}),
+            "agent.timeline.set_subscription.response",
+        )
+        .await;
     let restored = f
         .client
         .request(
@@ -489,6 +496,10 @@ async fn archived_session_reimports_into_sibling_without_duplicating_history() {
         )
         .await;
     f.check_history(&restored, 4).await;
+    let row = observer.event("agent_stream").await;
+    assert_eq!(row["agentId"], *id);
+    assert_eq!(row["event"]["item"]["text"], "External turn", "{row}");
+    assert!(row["seq"].is_number() && row["epoch"].is_string());
     assert_eq!(restored["agentId"], *id);
     assert!(restored["agent"]["archivedAt"].is_null());
     assert_eq!(restored["agent"]["labels"]["source"], "restored");

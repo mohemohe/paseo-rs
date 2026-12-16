@@ -118,7 +118,18 @@ async fn idle_runtime_cleanup_defaults_on_and_reloads_without_restart() {
     reload(&mut client, &[], &[], &[]).await;
     let path = "agents.idleRuntimeCleanup";
     set_persisted_config_value(home.path(), path, json!(true)).unwrap();
-    reload(&mut client, &[path], &[], &[]).await;
+    set_persisted_config_value(home.path(), "agents.resumeOnStartup", json!(true)).unwrap();
+    set_persisted_config_value(home.path(), "agents.resumePrompt", json!("Continue now")).unwrap();
+    reload(
+        &mut client,
+        &[path, "agents.resumeOnStartup", "agents.resumePrompt"],
+        &[],
+        &[],
+    )
+    .await;
+    let view = get(&mut client).await;
+    assert_eq!(view["resumeOnStartup"], true);
+    assert_eq!(view["resumePrompt"], "Continue now");
     assert_eq!(get(&mut client).await["idleRuntimeCleanup"], true);
     daemon.shutdown().await.unwrap();
 }

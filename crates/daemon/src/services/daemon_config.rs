@@ -586,6 +586,8 @@ fn live_owner(path: &str) -> Option<&str> {
         | "daemon.cors.allowedOrigins"
         | "daemon.usage.enabled"
         | "agents.idleRuntimeCleanup"
+        | "agents.resumeOnStartup"
+        | "agents.resumePrompt"
         | "worktrees.root" => Some(path),
         _ if belongs(path, "agents.skills.selection") => Some("agents.skills.selection"),
         _ if live_provider_field(path) => Some("agents.providers"),

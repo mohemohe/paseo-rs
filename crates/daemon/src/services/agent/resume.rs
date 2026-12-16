@@ -304,6 +304,7 @@ pub(super) async fn hydrate_from_root(
 #[derive(Default)]
 pub(super) struct History {
     pub size: u64,
+    pub append: Option<paseo_core::timeline::TimelineAppendResult>,
     pub title: Option<String>,
     pub children: children::ChildHistory,
 }
@@ -364,6 +365,7 @@ pub(super) async fn stage_history(
             let (_, commit) = reconcile_entries(&backend, &scope, head, replay_entries(rows)?)?;
             if let Some(commit) = commit {
                 history.size = u64::try_from(commit.head.size).map_err(|e| e.to_string())?;
+                history.append = Some(commit);
             }
             return Ok(history);
         }
@@ -454,6 +456,35 @@ fn reconcile_entries(
     }
 }
 
+pub(super) async fn publish_append(
+    inner: &Arc<AgentServiceInner>,
+    agent_id: &str,
+    commit: paseo_core::timeline::TimelineAppendResult,
+) -> Result<(), String> {
+    for row in commit.rows {
+        deliver_agent_stream(
+            inner.clone(),
+            agent_id,
+            AgentStreamPayload {
+                subscription_id: None,
+                agent_id: agent_id.to_owned(),
+                event: AgentStreamEvent::Timeline {
+                    provider: "claude".into(),
+                    item: serde_json::from_value(row.item.clone()).map_err(|e| e.to_string())?,
+                    turn_id: None,
+                    turn_metrics: None,
+                },
+                timestamp: row.timestamp.clone(),
+                seq: Some(u64::try_from(row.seq).map_err(|e| e.to_string())?),
+                epoch: Some(commit.head.epoch.clone()),
+            },
+            commit.head.retirement_count,
+        )
+        .await;
+    }
+    Ok(())
+}
+
 async fn reconcile_history(inner: &Arc<AgentServiceInner>, agent_id: &str) -> Result<bool, String> {
     let record = load_agent_record(inner, agent_id).await?;
     let Some(session_id) = stored_resume_session_id(&record) else {
@@ -482,27 +513,7 @@ async fn reconcile_history(inner: &Arc<AgentServiceInner>, agent_id: &str) -> Re
     let Some((commit, children)) = commit else {
         return Ok(diverged);
     };
-    for row in commit.rows {
-        deliver_agent_stream(
-            inner.clone(),
-            agent_id,
-            AgentStreamPayload {
-                subscription_id: None,
-                agent_id: agent_id.to_owned(),
-                event: AgentStreamEvent::Timeline {
-                    provider: "claude".into(),
-                    item: serde_json::from_value(row.item.clone()).map_err(|e| e.to_string())?,
-                    turn_id: None,
-                    turn_metrics: None,
-                },
-                timestamp: row.timestamp.clone(),
-                seq: Some(u64::try_from(row.seq).map_err(|e| e.to_string())?),
-                epoch: Some(commit.head.epoch.clone()),
-            },
-            commit.head.retirement_count,
-        )
-        .await;
-    }
+    publish_append(inner, agent_id, commit).await?;
     provider_work::apply_history(inner, &record, children).await;
     if let Some((record, ())) = update_activity(inner, agent_id, |record| {
         record.updated_at = workspace_actions::next_updated_at(record);
