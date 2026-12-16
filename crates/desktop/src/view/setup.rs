@@ -185,7 +185,7 @@ pub(super) fn panel(state: &State, t: &Theme) -> El {
             .child(text(status).font(type_scale::sm_medium()).color(ink));
         if let Some(code) = c.exit_code.as_option() {
             line.push_child(
-                text(format!("exit {code}"))
+                text(trf(lang, "終了コード: {0}", &[&code.to_string()]))
                     .font(type_scale::code())
                     .color(t.foreground_muted),
             );

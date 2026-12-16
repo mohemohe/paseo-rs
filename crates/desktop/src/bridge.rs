@@ -5185,6 +5185,7 @@ async fn run_connected(
         &home,
         events_client.server_info().server_id.as_str(),
         cache.role,
+        lang.clone(),
     ) {
         Ok(supervisor) => Some(supervisor),
         Err(error) => {
@@ -11915,7 +11916,7 @@ mod directory_subscription_tests {
         assert_eq!(row.kind, TimelineKind::Plugin);
         assert!(row.tool.is_none());
         assert_eq!(row.title, "review · note/2");
-        assert_eq!(row.body, "Plugin timeline item unavailable.");
+        assert_eq!(row.body, "プラグインのタイムライン項目を表示できません。");
         let plugin = row.plugin.unwrap();
         assert_eq!(plugin.version.as_f64(), Some(2.0));
         assert_eq!(plugin.data, serde_json::json!({"a":[1]}));

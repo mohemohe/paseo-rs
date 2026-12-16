@@ -176,7 +176,7 @@ pub(super) fn session_content(
         .pb(16.0)
         .gap(12.0)
         .items_center()
-        .children(child.map(|child| child_header(child, t)));
+        .children(child.map(|child| child_header(lang, child, t)));
     if child.is_some() {
         return pane
             .child(scroll)
@@ -337,11 +337,11 @@ fn timeline_entries(
             entries.push_child(row().w_full().center().mb(16.0).child(super::action_button(
                 "subagent-load-older",
                 if child.loading {
-                    "Loading…"
+                    tr(lang, "読み込み中…")
                 } else {
-                    "Load older"
+                    tr(lang, "以前の項目を読み込む")
                 },
-                "Load older",
+                tr(lang, "以前の項目を読み込む"),
                 !child.loading,
                 t.surface3,
                 t.foreground,
@@ -350,9 +350,9 @@ fn timeline_entries(
         } else if items.is_empty() && child.error.is_none() {
             entries.push_child(
                 text(if child.loading {
-                    "Loading…"
+                    tr(lang, "読み込み中…")
                 } else {
-                    "No timeline entries"
+                    tr(lang, "タイムラインに項目がありません")
                 })
                 .font(type_scale::BASE)
                 .color(t.foreground_muted),
@@ -467,7 +467,7 @@ fn timeline_entries(
     (entries, prompts)
 }
 
-fn child_header(child: &ChildTimeline, t: &Theme) -> El {
+fn child_header(lang: Lang, child: &ChildTimeline, t: &Theme) -> El {
     let mut header = super::content_width(col()).pt(12.0).gap(8.0).child(
         row()
             .w_full()
@@ -477,7 +477,7 @@ fn child_header(child: &ChildTimeline, t: &Theme) -> El {
                 super::icon_button(
                     "subagent-back",
                     &icons::ARROW_LEFT,
-                    "Back to parent agent",
+                    tr(lang, "親エージェントに戻る"),
                     28.0,
                     metrics::ICON_MD,
                     t.foreground,
@@ -498,7 +498,7 @@ fn child_header(child: &ChildTimeline, t: &Theme) -> El {
                             .help(child.title.clone()),
                     )
                     .child(
-                        text(child.status)
+                        text(crate::tracks::status_label(lang, child.status))
                             .key("subagent-status")
                             .font(type_scale::META)
                             .color(t.foreground_muted),
@@ -671,9 +671,10 @@ fn stream_item(
                 key,
                 None,
                 &icons::WRENCH,
-                timeline::turn_summary(folded),
+                timeline::turn_summary(state.settings.lang(), folded),
                 None,
                 WorkState {
+                    lang: state.settings.lang(),
                     expanded: *expanded,
                     reasoning: false,
                     failed: false,
@@ -688,7 +689,7 @@ fn stream_item(
         StreamItem::Todo(entry) => todo_row(state, entry, t),
         StreamItem::Plugin(entry) => plugin_row(state, session, entry, t),
         StreamItem::Notice(entry) => notice_row(entry, t),
-        StreamItem::Marker(entry) => marker_row(entry, t),
+        StreamItem::Marker(entry) => marker_row(state.settings.lang(), entry, t),
         StreamItem::Footer(footer) => turn_footer(state, footer, t, layer, session),
         StreamItem::Running { key, started_ms } => {
             running_indicator(state, key, *started_ms, t, layer, session)
@@ -1121,7 +1122,7 @@ fn work_run(
     let [entry] = run else {
         let key = format!("work-{}", run.first().map_or("", |entry| &entry.id));
         let expanded = state.timeline_expanded.contains(&key);
-        let summary = timeline::work_summary(run);
+        let summary = timeline::work_summary(state.settings.lang(), run);
         // Upstream `buildOverviewGroup`'s `isLoading`: a call still runs, or a thought is
         // still being written.
         let running = thinking
@@ -1142,6 +1143,7 @@ fn work_run(
                 summary,
                 None,
                 WorkState {
+                    lang: state.settings.lang(),
                     expanded,
                     reasoning: false,
                     failed: false,
@@ -1199,6 +1201,7 @@ fn work_run(
 
 #[derive(Clone, Copy)]
 struct WorkState {
+    lang: Lang,
     expanded: bool,
     reasoning: bool,
     failed: bool,
@@ -1211,10 +1214,10 @@ struct WorkState {
 /// Upstream's chevron is `chevron-right` at 12 scaled by 1.3.
 const WORK_CHEVRON: f32 = metrics::ICON_XS * 1.3;
 
-/// Upstream's `LabelShimmer` over the literal "Thinking": a stepped white highlight
+/// Upstream's `LabelShimmer` over the displayed thought label: a stepped white highlight
 /// crosses the label in 32 frames. Shape it as one run to retain the base text's kerning.
-fn thinking_label(base: El) -> El {
-    let run = rune::text::Run::new(THINKING);
+fn thinking_label(base: El, label: &'static str) -> El {
+    let run = rune::text::Run::new(label);
     let mut highlight = row().absolute(0.0, 0.0).a11y_hidden();
     for (index, letter) in run.as_str().char_indices() {
         highlight.push_child(
@@ -1274,6 +1277,18 @@ fn work_header(
         (1.0, 0.0)
     };
     let chevron_inset = (22.0 - WORK_CHEVRON) / 2.0;
+    // Match the original label before localizing the header and its shimmer.
+    let thinking = work.running && label == THINKING;
+    let thought_label = if work.reasoning {
+        tr(work.lang, "思考")
+    } else {
+        THINKING
+    };
+    let label = if work.reasoning {
+        thought_label.to_owned()
+    } else {
+        label
+    };
     let a11y = match &secondary {
         Some(secondary) => format!("{label} {secondary}"),
         None => label.clone(),
@@ -1281,7 +1296,6 @@ fn work_header(
     let toggle = key.to_owned();
     let header_key = format!("{key}-toggle");
     let hold = header_key.clone();
-    let thinking = work.running && label == THINKING;
     let label = text(label)
         .font(type_scale::base())
         .color(label_ink)
@@ -1344,7 +1358,7 @@ fn work_header(
                 ),
         )
         .child(if thinking {
-            thinking_label(label)
+            thinking_label(label, thought_label)
         } else {
             label
         });
@@ -1411,14 +1425,13 @@ fn tool_row(
                 .timeline_expanded
                 .contains(&format!("collapsed-thought-{key}")));
     let (label, secondary) = work_labels(entry);
-    let original = entry.tool.as_ref().map(|tool| tool.status);
-    let status = original.map(|status| displayed_tool_status(child_status, status));
-    let canceled;
-    let body = if status != original {
-        canceled = timeline::tool_body(ToolStatus::Canceled);
-        &canceled
-    } else {
-        &entry.body
+    let status = entry
+        .tool
+        .as_ref()
+        .map(|tool| displayed_tool_status(child_status, tool.status));
+    let body = match status {
+        Some(status) => status.display_body(state.settings.lang()),
+        None => &entry.body,
     };
     let mut header = work_header(
         &key,
@@ -1428,6 +1441,7 @@ fn tool_row(
         label,
         secondary,
         WorkState {
+            lang: state.settings.lang(),
             expanded,
             reasoning,
             failed: status == Some(ToolStatus::Failed),
@@ -1560,11 +1574,16 @@ fn work_detail(entry: &TimelineEntry, display_body: &str, max_height: f32, t: &T
             card.push_child(mono(detail.clone(), t.foreground_muted));
         }
     }
-    if let Some(error) = &tool.error {
-        card.push_child(mono(error.clone(), t.destructive));
+    let error = tool
+        .error
+        .as_deref()
+        .or((tool.status == ToolStatus::Failed).then_some(display_body));
+    if let Some(error) = error {
+        card.push_child(mono(error.to_owned(), t.destructive));
+        return card;
     }
     let summary_shown = tool.summary.is_some() && !path_in_header;
-    if !summary_shown && tool.detail.is_none() && tool.error.is_none() {
+    if !summary_shown && tool.detail.is_none() {
         // Nothing else to show: the path the header names, or the call's status.
         let fallback = tool.summary.as_deref().unwrap_or(display_body).to_owned();
         card.push_child(mono(fallback, t.foreground_muted));
@@ -1603,6 +1622,7 @@ fn todo_row(state: &State, entry: &TimelineEntry, t: &Theme) -> El {
         title,
         (!entry.body.is_empty()).then(|| entry.body.clone()),
         WorkState {
+            lang: state.settings.lang(),
             expanded,
             reasoning: false,
             failed: false,
@@ -1698,14 +1718,14 @@ pub(crate) fn sync_plugin_rows(state: &mut State) {
 
 fn plugin_row(state: &State, session: SessionPane<'_>, entry: &TimelineEntry, t: &Theme) -> El {
     let Some((item, server)) = entry.plugin.as_ref().zip(crate::state::host_id(state)) else {
-        return unavailable_plugin_row(entry, t);
+        return unavailable_plugin_row(state.settings.lang(), entry, t);
     };
     let Some(plugin) = state
         .plugin_runtime_snapshots
         .iter()
         .find(|p| p.plugin_id == item.plugin_id)
     else {
-        return unavailable_plugin_row(entry, t);
+        return unavailable_plugin_row(state.settings.lang(), entry, t);
     };
     let key = crate::state::PluginRowKey {
         server: server.into(),
@@ -1724,7 +1744,7 @@ fn plugin_row(state: &State, session: SessionPane<'_>, entry: &TimelineEntry, t:
         host_label: crate::state::host_display_label(state),
     };
     if input.version().is_none() {
-        return unavailable_plugin_row(entry, t);
+        return unavailable_plugin_row(state.settings.lang(), entry, t);
     }
     let content = match plugin
         .timeline
@@ -1744,7 +1764,7 @@ fn plugin_row(state: &State, session: SessionPane<'_>, entry: &TimelineEntry, t:
                     &format!("{path}-plugin"),
                 ))
         }
-        None => unavailable_plugin_row(entry, t),
+        None => unavailable_plugin_row(state.settings.lang(), entry, t),
     };
     let rect = rune::Live::new([0.0; 4]);
     state.plugin_rows.borrow_mut().push(PluginRow {
@@ -1756,18 +1776,19 @@ fn plugin_row(state: &State, session: SessionPane<'_>, entry: &TimelineEntry, t:
     content.drawn_rect_into(&rect)
 }
 
-fn unavailable_plugin_row(entry: &TimelineEntry, t: &Theme) -> El {
+fn unavailable_plugin_row(lang: Lang, entry: &TimelineEntry, t: &Theme) -> El {
+    let body = tr(lang, &entry.body);
     col()
         .key(format!("timeline-entry-{}", entry.id))
         .role("note")
-        .label(format!("{} {}", entry.body, entry.title))
+        .label(format!("{} {}", body, entry.title))
         .w_full()
         .radius(8.0)
         .border(1.0, t.border)
         .padding(10.0)
         .gap(4.0)
         .child(
-            text(entry.body.clone())
+            text(body.to_owned())
                 .font(type_scale::base())
                 .color(t.foreground)
                 .wrap(),
@@ -1818,17 +1839,17 @@ fn notice_row(entry: &TimelineEntry, t: &Theme) -> El {
 }
 
 /// A divider row such as upstream's compaction marker: rules either side of a muted label.
-fn marker_row(entry: &TimelineEntry, t: &Theme) -> El {
-    let glyph = match entry.marker {
-        Some(TimelineMarker::Compaction(_)) => &icons::SCISSORS,
-        Some(TimelineMarker::ProviderSwitch) => &icons::ARROW_RIGHT_LEFT,
-        None => &icons::INFO,
+fn marker_row(lang: Lang, entry: &TimelineEntry, t: &Theme) -> El {
+    let (glyph, body) = match entry.marker {
+        Some(TimelineMarker::Compaction(marker)) => (&icons::SCISSORS, marker.display_label(lang)),
+        Some(TimelineMarker::ProviderSwitch) => (&icons::ARROW_RIGHT_LEFT, entry.body.clone()),
+        None => (&icons::INFO, entry.body.clone()),
     };
     let rule = || el().h(1.0).grow(1.0).fill(t.border);
     row()
         .key(format!("timeline-entry-{}", entry.id))
         .role("note")
-        .label(format!("{}: {}", entry.title, entry.body))
+        .label(format!("{}: {}", entry.title, body))
         .w_full()
         .px(16.0)
         .py(12.0)
@@ -1837,7 +1858,7 @@ fn marker_row(entry: &TimelineEntry, t: &Theme) -> El {
         .child(rule())
         .child(icon(glyph, metrics::ICON_XS).color(t.foreground_muted))
         .child(
-            text(entry.body.clone())
+            text(body)
                 .font(type_scale::meta())
                 .color(t.foreground_muted),
         )
@@ -2008,14 +2029,14 @@ static LOADER_STOPS: LazyLock<[Vec<(f32, f32)>; 6]> = LazyLock::new(|| {
 
 /// Upstream `SyncedLoader`: six dots in a 2 × 3 grid filling `size` on its long axis, blinking
 /// through their steps together.
-fn synced_loader(size: f32, ink: Color) -> El {
+fn synced_loader(lang: Lang, size: f32, ink: Color) -> El {
     let gap = (size * 0.12).round().max(1.0);
     let dot = ((size - gap * 2.0) / 3.0).max(2.0);
     let left = (size - (dot * 2.0 + gap)) / 2.0;
     let top = (size - (dot * 3.0 + gap * 2.0)) / 2.0;
     let mut loader = el()
         .role("progressbar")
-        .label("Working")
+        .label(tr(lang, "作業中"))
         .size(size, size)
         .pixel_snap(false);
     for index in 0..LOADER_STEPS.len() {
@@ -2052,10 +2073,11 @@ fn running_indicator(
     layer: &mut Vec<El>,
     session: SessionPane<'_>,
 ) -> El {
+    let lang = state.settings.lang();
     let label = if state.live_mode {
-        "Streaming live agent output"
+        tr(lang, "エージェントの出力をリアルタイムで受信中")
     } else {
-        "Streaming deterministic mock response"
+        tr(lang, "固定のモック応答を受信中")
     };
     let mut content = row()
         .key(session.key(key))
@@ -2064,7 +2086,7 @@ fn running_indicator(
         .h(24.0_f32.max(type_scale::meta().line_height))
         .gap(12.0)
         .center_y()
-        .child(synced_loader(metrics::ICON_SM, t.foreground).ml(-2.0));
+        .child(synced_loader(lang, metrics::ICON_SM, t.foreground).ml(-2.0));
     if session.focused && session.child.is_none() {
         content.push_child(turn_actions::fork_menu(state, key, t, layer));
     }
@@ -2217,7 +2239,7 @@ mod tests {
             .into_iter()
             .find(|el| el.key.as_deref() == Some("streaming-thought-toggle"))
             .expect("thought");
-        assert_eq!(header.label.as_deref(), Some("Thinking"));
+        assert_eq!(header.label.as_deref(), Some("思考"));
         assert_eq!(header.expanded, Some(false));
         assert!(header.busy);
         assert!(rt.find("streaming-thought-detail").is_none());
@@ -2260,7 +2282,7 @@ mod tests {
         assert_eq!(
             rt.elements()
                 .iter()
-                .filter(|el| el.role == "button" && el.label.as_deref() == Some("Thinking"))
+                .filter(|el| el.role == "button" && el.label.as_deref() == Some("思考"))
                 .count(),
             2
         );

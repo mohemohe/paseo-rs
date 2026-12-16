@@ -106,15 +106,15 @@ pub(crate) fn schedules_pane(s: &State, t: &Theme, chrome: Chrome) -> El {
             let empty = center.child(icon(&icons::CALENDAR_CLOCK, 36.).color(t.foreground_muted));
             if active {
                 empty
-                    .child(heading("No active schedules"))
+                    .child(heading(tr(lang, "アクティブなスケジュールはありません")))
                     .child(
-                        text("Schedules run agents on a cadence.")
+                        text(tr(lang, "スケジュールを設定すると、エージェントを定期的に実行できます。"))
                             .font(type_scale::base())
                             .color(t.foreground_muted),
                     )
-                    .child(new_button("schedules-empty-new", "New schedule", t))
+                    .child(new_button("schedules-empty-new", tr(lang, "新しいスケジュール"), t))
             } else {
-                empty.child(heading("No ended schedules"))
+                empty.child(heading(tr(lang, "終了したスケジュールはありません")))
             }
         } else {
             col()
@@ -306,10 +306,10 @@ fn schedule_row(
         r.id.clone()
     };
     let (status, ink, fill) = match badge {
-        Badge::Active => ("Active", t.status_success, t.status_success_tint),
-        Badge::Paused => ("Paused", t.status_warning, t.status_warning_tint),
-        Badge::Finished => ("Finished", t.foreground_muted, t.surface3),
-        Badge::Expired => ("Expired", t.status_danger, t.status_danger_tint),
+        Badge::Active => (tr(lang, "アクティブ"), t.status_success, t.status_success_tint),
+        Badge::Paused => (tr(lang, "一時停止"), t.status_warning, t.status_warning_tint),
+        Badge::Finished => (tr(lang, "完了しました"), t.foreground_muted, t.surface3),
+        Badge::Expired => (tr(lang, "期限切れ"), t.status_danger, t.status_danger_tint),
         Badge::TargetGone => (tr(lang, "対象なし"), t.status_danger, t.status_danger_tint),
     };
     let mut details = vec![
@@ -319,16 +319,16 @@ fn schedule_row(
             target.clone()
         },
         cadence_label(&r.cadence),
-        format!("Created {}", relative_time(&r.created_at, now)),
+        trf(lang, "作成: {0}", &[&relative_time(lang, &r.created_at, now)]),
         r.last_run_at.0.as_deref().map_or_else(
-            || "Never run".into(),
-            |at| format!("Last run {}", relative_time(at, now)),
+            || tr(lang, "未実行").into(),
+            |at| trf(lang, "前回の実行: {0}", &[&relative_time(lang, at, now)]),
         ),
     ];
     if badge == Badge::Active
         && let Some(at) = &r.next_run_at.0
     {
-        details.push(format!("Next run {}", relative_time(at, now)));
+        details.push(trf(lang, "次回の実行: {0}", &[&relative_time(lang, at, now)]));
     }
     let id = hosted.key.clone();
     let open = s.schedules.open_row_menu.as_ref() == Some(&id);
@@ -565,14 +565,16 @@ fn details_dialog(lang: Lang, details: &Details, now: i64, t: &Theme, layer: &mu
             .color(t.foreground_muted)
     };
     let body = match &details.record {
-        None => body.child(message("Loading…")),
+        None => body.child(message(tr(lang, "読み込み中…"))),
         Some(Err(reason)) => body.child(error(lang, reason, t)),
-        Some(Ok(record)) if !logs => body.child(fields(inspect_fields(record, now))),
-        Some(Ok(record)) if record.runs.is_empty() => body.child(message("No runs yet")),
+        Some(Ok(record)) if !logs => body.child(fields(inspect_fields(lang, record, now))),
+        Some(Ok(record)) if record.runs.is_empty() => {
+            body.child(message(tr(lang, "まだ実行されていません")))
+        }
         Some(Ok(record)) => {
             let mut table = body.gap(0.);
             for (index, run) in record.runs.iter().enumerate() {
-                let cells = log_fields(run, now);
+                let cells = log_fields(lang, run, now);
                 if index == 0 {
                     table.push_child(log_row(&cells, true, t));
                 }

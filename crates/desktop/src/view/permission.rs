@@ -7,6 +7,7 @@ use rune_kit::{Markdown, TextArea};
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::i18n::{Lang, tr, trf};
 use crate::state::{
     PendingPermission, PermissionDraft, PermissionKey, QuestionAnswer, State, ToolKind,
     respond_to_permission,
@@ -26,6 +27,7 @@ pub(super) fn cards(state: &State, t: &Theme) -> Option<El> {
         let key = (request.agent_id.clone(), request.id.clone());
         let empty = PermissionDraft::default();
         let card = Card {
+            lang: state.settings.lang(),
             draft: state.permission_drafts.get(&key).unwrap_or(&empty),
             busy: state.permission_responses.contains(&key),
             key,
@@ -38,6 +40,7 @@ pub(super) fn cards(state: &State, t: &Theme) -> Option<El> {
 }
 
 struct Card<'a> {
+    lang: Lang,
     request: &'a PendingPermission,
     draft: &'a PermissionDraft,
     key: PermissionKey,
@@ -82,7 +85,7 @@ impl Card<'_> {
         let mut card = col()
             .key(self.id("card"))
             .role("group")
-            .label(format!("Pending permission request for {}", r.tool_name))
+            .label(trf(self.lang, "{0} の許可リクエストが保留中です", &[&r.tool_name]))
             .w_full()
             .padding(12.)
             .gap(10.)
@@ -222,11 +225,14 @@ impl Card<'_> {
             }
         }
         if !self.busy
-            && let Some(error) = self.draft.error.as_deref().or(self
-                .draft
-                .submitted
-                .as_ref()
-                .map(|_| "Permission response could not be confirmed. Please retry."))
+            && let Some(error) = self.draft.error.as_deref().or_else(|| {
+                self.draft.submitted.as_ref().map(|_| {
+                    tr(
+                        self.lang,
+                        "許可リクエストへの応答を確認できませんでした。もう一度お試しください。",
+                    )
+                })
+            })
         {
             card.push_child(
                 text(error.to_owned())

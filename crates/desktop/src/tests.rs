@@ -2038,7 +2038,7 @@ fn plugin_client_console_and_cleanup_error_are_scoped_to_selection() {
     assert!(
         lines
             .iter()
-            .any(|s| s == "Previous runtime cleanup: failed: callback threw")
+            .any(|s| s == "前回のランタイムのクリーンアップに失敗しました: callback threw")
     );
     assert!(
         lines
@@ -2113,25 +2113,25 @@ fn live_settings_plugins_show_runtime_errors_diagnostics_contributions_and_offli
     assert_eq!(error.role, "alert");
     assert_eq!(
         error.text.as_deref(),
-        Some("Plugin client error: client entry threw")
+        Some("プラグインクライアントのエラー: client entry threw")
     );
     let diagnostic = info(&rt, "plugin-runtime-diagnostic-local-example-0");
     assert_eq!(diagnostic.role, "alert");
     assert_eq!(
         diagnostic.text.as_deref(),
-        Some("Plugin diagnostic in render: unknown host component")
+        Some("プラグインの診断（render）: unknown host component")
     );
     assert_eq!(
         info(&rt, "plugin-runtime-contribution-local-example-0")
             .text
             .as_deref(),
-        Some("Command-center items: Open counter")
+        Some("コマンドセンターの項目: Open counter")
     );
     assert_eq!(
         info(&rt, "plugin-runtime-contribution-local-example-1")
             .text
             .as_deref(),
-        Some("Composer pills: Counter pill")
+        Some("入力欄のピル: Counter pill")
     );
     assert_eq!(
         info(&rt, "plugin-runtime-panels-local-example")
@@ -4011,7 +4011,7 @@ mod script_replay {
         let reloaded = &replay.trees_at[3];
         assert_eq!(
             text(reloaded, "plugin-cleanup-status-local-example"),
-            Some("Previous runtime cleanup: completed")
+            Some("前回のランタイムのクリーンアップが完了しました")
         );
         assert_eq!(
             text(reloaded, "plugin-operation-local-example"),

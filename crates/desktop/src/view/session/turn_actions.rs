@@ -78,7 +78,7 @@ pub(super) fn fork_menu(state: &State, key: &str, t: &Theme, layer: &mut Vec<El>
         ] {
             let footer = key.to_owned();
             let leading = if pending == Some(target) {
-                synced_loader(metrics::ICON_SM, t.foreground)
+                synced_loader(lang, metrics::ICON_SM, t.foreground)
             } else {
                 icon(&icons::SPLIT, metrics::ICON_SM).color(t.foreground)
             };
@@ -159,7 +159,7 @@ pub(super) fn rewind_menu(
                 .disabled(pending.is_some())
                 .on_select(move |state: &mut State| state.rewind_prompt(&id, mode));
             if pending == Some(mode) {
-                item = item.lead(synced_loader(metrics::ICON_SM, t.foreground));
+                item = item.lead(synced_loader(lang, metrics::ICON_SM, t.foreground));
             }
             menu = menu.item(item);
         }
