@@ -2290,7 +2290,7 @@ pub(crate) fn ensure_catalog(state: &mut State) {
     }
 }
 
-fn request_catalog(state: &mut State) {
+pub(crate) fn request_catalog(state: &mut State) {
     let Some(key) = &state.compose.catalog_key else {
         return;
     };

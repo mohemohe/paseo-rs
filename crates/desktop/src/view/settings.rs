@@ -48,7 +48,7 @@ pub(super) fn settings_page(
         SettingsSection::Notifications => notifications::notifications_page(state, t),
         SettingsSection::Shortcuts => shortcuts::shortcuts_page(state, t),
         SettingsSection::About => about::about_page(t),
-        SettingsSection::Providers => providers::providers_page(state, t),
+        SettingsSection::Providers => providers::providers_page(state, t, kit, layer),
         SettingsSection::Projects => projects::projects_page(state, t),
         SettingsSection::Usage => usage::usage_page(state, t),
         SettingsSection::Appearance => {

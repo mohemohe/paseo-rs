@@ -246,7 +246,46 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     };
                 }
             }
-            BridgeEvent::HostProviders(result) => state.host_providers = Some(result),
+            BridgeEvent::HostProviders { server_id, entries, config } => {
+                if crate::state::host_id(state) == Some(&server_id) {
+                    state.provider_settings.busy = false;
+                    match config {
+                        Ok(config) => state.provider_settings.config = Some(config),
+                        Err(error) => state.provider_settings.error = Some(error),
+                    }
+                    state.host_providers = Some(entries);
+                }
+            }
+            BridgeEvent::HostProviderChange { server_id, result, removed } => {
+                if crate::state::host_id(state) == Some(&server_id) {
+                    let settings = &mut state.provider_settings;
+                    settings.busy = false;
+                    match result {
+                        Err(error) => settings.error = Some(error),
+                        Ok(config) => {
+                            if let Some(config) = config {
+                                if let Some(id) = &settings.selected
+                                    && config[id]["additionalModels"].as_array().is_some_and(|models|
+                                        models.iter().any(|m| m["id"] == settings.model_id.text.trim()))
+                                {
+                                    settings.model_id = rune::TextEdit::default();
+                                    settings.model_label = rune::TextEdit::default();
+                                }
+                                settings.config = Some(config);
+                            }
+                            if removed {
+                                settings.select(None);
+                            }
+                            if crate::state::send_host_command(state, BridgeCommand::FetchHostProviders { server_id }) {
+                                state.provider_settings.busy = true;
+                            } else {
+                                state.provider_settings.error = Some("ホストが利用できません".into());
+                            }
+                            composer::request_catalog(state);
+                        }
+                    }
+                }
+            }
             BridgeEvent::ConnectionChanged(status) => {
                 let connected = matches!(status, ConnectionStatus::Connected { .. });
                 let disconnected_reason = match &status {
@@ -950,7 +989,21 @@ mod host_tests {
             ..Default::default()
         };
         deliver(&mut rt, BridgeEvent::ServerInfo(info.clone()));
-        deliver(&mut rt, BridgeEvent::HostProviders(snapshot.clone()));
+        let response = |id: &str| BridgeEvent::HostProviders {
+            server_id: id.into(),
+            entries: snapshot.clone(),
+            config: Ok(serde_json::json!({})),
+        };
+        deliver(&mut rt, response("other"));
+        assert!(rt.state.host_providers.is_none());
+        assert!(rt.state.provider_settings.config.is_none());
+        deliver(&mut rt, BridgeEvent::HostProviderChange {
+            server_id: "other".into(),
+            result: Ok(Some(serde_json::json!({"other":{}}))),
+            removed: true,
+        });
+        assert!(rt.state.provider_settings.config.is_none());
+        deliver(&mut rt, response("server"));
         assert_eq!(rt.state.host_providers, Some(snapshot));
         rt.update(|state, _| request_daemon_restart(state));
         deliver(&mut rt, BridgeEvent::ServerInfo(info.clone()));

@@ -557,6 +557,8 @@ pub struct HostProviderView {
     pub enabled: Option<bool>,
     pub error: Option<String>,
     pub model_count: usize,
+    pub source: Option<String>,
+    pub models: Vec<(String, String)>,
     pub description: Option<String>,
 }
 
@@ -1381,6 +1383,7 @@ pub struct State {
     pub(crate) daemon_action: DaemonAction,
     /// Set by the restart acknowledgement while waiting for a fresh handshake.
     pub(crate) restart_deadline: Option<std::time::Instant>,
+    pub(crate) provider_settings: ProviderSettings,
     pub host_providers: Option<Result<Vec<HostProviderView>, String>>,
     pub(crate) editor_icons: BTreeMap<String, rune::Image>,
     pub(crate) editor_detection: Option<Receiver<Vec<EditorTarget>>>,
@@ -1748,6 +1751,7 @@ impl Default for State {
             confirm_restart: false,
             daemon_action: DaemonAction::Idle,
             restart_deadline: None,
+            provider_settings: ProviderSettings::default(),
             host_providers: None,
             editor_icons: BTreeMap::new(),
             editor_detection: None,
@@ -4407,6 +4411,7 @@ pub(crate) fn apply_server_info(state: &mut State, info: ServerInfoView) {
         state.confirm_restart = false;
         state.host_name = TextEdit::new(custom_host_label(state).unwrap_or_default());
         state.host_providers = None;
+        state.provider_settings = ProviderSettings::default();
     }
 }
 
@@ -4460,9 +4465,30 @@ pub(crate) fn request_daemon_update(state: &mut State) {
     };
 }
 
-#[allow(dead_code)] // Called by the upcoming providers settings page.
+#[derive(Default)]
+pub(crate) struct ProviderSettings {
+    pub selected: Option<String>,
+    pub config: Option<serde_json::Value>,
+    pub error: Option<String>,
+    pub busy: bool,
+    pub confirm_remove: bool,
+    pub model_id: TextEdit,
+    pub model_label: TextEdit,
+}
+
+impl ProviderSettings {
+    pub fn select(&mut self, id: Option<String>) {
+        self.selected = id;
+        self.confirm_remove = false;
+        self.model_id = TextEdit::new("");
+        self.model_label = TextEdit::new("");
+    }
+}
+
 pub(crate) fn request_host_providers(state: &mut State) {
+    state.provider_settings = ProviderSettings::default();
     state.host_providers = if !state.live_mode {
+        state.provider_settings.config = Some(serde_json::json!({}));
         Some(Ok(vec![HostProviderView {
             id: "claude".to_owned(),
             label: "Claude".to_owned(),
@@ -4470,9 +4496,13 @@ pub(crate) fn request_host_providers(state: &mut State) {
             enabled: Some(true),
             error: None,
             model_count: 1,
+            models: vec![("sonnet".into(), "Sonnet".into())],
+            source: None,
             description: None,
         }]))
-    } else if send_host_command(state, BridgeCommand::FetchHostProviders) {
+    } else if let Some(server_id) = host_id(state).map(str::to_owned)
+        && send_host_command(state, BridgeCommand::FetchHostProviders { server_id })
+    {
         None
     } else {
         Some(Err("ホストが利用できません".to_owned()))
@@ -4766,11 +4796,15 @@ mod host_tests {
         let (commands, received) = std::sync::mpsc::channel();
         state.bridge_commands = Some(commands);
         state.live_mode = true;
+        state.server_info = Some(ServerInfoView {
+            server_id: "test".into(),
+            ..Default::default()
+        });
         request_host_providers(&mut state);
         assert!(state.host_providers.is_none());
         assert_eq!(
             received.try_recv().unwrap(),
-            BridgeCommand::FetchHostProviders
+            BridgeCommand::FetchHostProviders { server_id: "test".into() }
         );
     }
 }

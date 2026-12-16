@@ -250,6 +250,29 @@ pub(crate) fn settings_scene(state: &mut State) {
     open_settings(state);
 }
 
+pub(crate) fn provider_detail_scene(state: &mut State) {
+    settings_scene(state);
+    state.server_info = Some(crate::state::ServerInfoView {
+        server_id: "demo".into(),
+        features: ["providerRemoval".into(), "providerShownModels".into()].into(),
+        ..Default::default()
+    });
+    select_settings_section(state, SettingsSection::Providers);
+    crate::state::request_host_providers(state);
+    let provider = &mut state.host_providers.as_mut().unwrap().as_mut().unwrap()[0];
+    provider.id = "studio".into();
+    provider.label = "Studio".into();
+    provider.source = Some("custom".into());
+    provider.description = Some("Studio development assistant".into());
+    provider.models = vec![("fast".into(), "Fast".into()), ("pro".into(), "Pro".into())];
+    provider.model_count = provider.models.len();
+    state.provider_settings.config = Some(serde_json::json!({"studio":{
+        "extends":"acp", "shownModels":["fast"],
+        "additionalModels":[{"id":"studio/preview","label":"Preview"}]
+    }}));
+    state.provider_settings.select(Some("studio".into()));
+}
+
 fn setup_counter_approval(state: &mut State) {
     state.server_info = Some(crate::state::ServerInfoView {
         server_id: "headless-plugin-server".to_owned(),
@@ -1049,6 +1072,7 @@ pub(crate) static SCENES: SceneTable = &[
         state.onboarding = crate::state::Onboarding::Appearance;
     }),
     ("settings", settings_scene),
+    ("provider-detail", provider_detail_scene),
     ("settings-plugins", settings_plugins_scene),
     ("history", history_scene),
     ("schedules-empty", schedules_empty),

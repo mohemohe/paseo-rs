@@ -490,7 +490,12 @@ pub enum BridgeCommand {
     UpdateDaemon {
         server_id: String,
     },
-    FetchHostProviders,
+    FetchHostProviders { server_id: String },
+    RefreshHostProvider { server_id: String, provider: String },
+    PatchHostProviders {
+        server_id: String,
+        patch: paseo_protocol::MutableDaemonConfigPatch,
+    },
     /// Make the selected agent current on the daemon connection and refresh its snapshot.
     SelectAgent {
         agent_id: String,
@@ -842,7 +847,9 @@ impl std::fmt::Debug for BridgeCommand {
                 .field("server_id", server_id)
                 .finish(),
             Self::UpdateDaemon { .. } => formatter.write_str("UpdateDaemon"),
-            Self::FetchHostProviders => formatter.write_str("FetchHostProviders"),
+            Self::FetchHostProviders { .. } => formatter.write_str("FetchHostProviders"),
+            Self::RefreshHostProvider { .. } => formatter.write_str("RefreshHostProvider"),
+            Self::PatchHostProviders { .. } => formatter.write_str("PatchHostProviders"),
             Self::RefreshHistoryAgent { .. } => formatter.write_str("RefreshHistoryAgent"),
             Self::CollectDiagnostics { .. } => formatter.write_str("CollectDiagnostics(..)"),
             Self::SearchFiles { .. } => formatter.write_str("SearchFiles(..)"),
@@ -1186,7 +1193,16 @@ pub enum BridgeEvent {
     DaemonRestart(Result<(), String>),
     DaemonUpdateProgress(paseo_protocol::DaemonUpdatePhase),
     DaemonUpdate(Result<String, String>),
-    HostProviders(Result<Vec<crate::state::HostProviderView>, String>),
+    HostProviders {
+        server_id: String,
+        entries: Result<Vec<crate::state::HostProviderView>, String>,
+        config: Result<serde_json::Value, String>,
+    },
+    HostProviderChange {
+        server_id: String,
+        result: Result<Option<serde_json::Value>, String>,
+        removed: bool,
+    },
     ServerInfo(crate::state::ServerInfoView),
     ActivityLog {
         server_id: String,
@@ -3520,13 +3536,21 @@ fn drain_disconnected_commands(
             Ok(
                 command @ (BridgeCommand::RestartDaemon { .. }
                 | BridgeCommand::UpdateDaemon { .. }
-                | BridgeCommand::FetchHostProviders),
+                | BridgeCommand::FetchHostProviders { .. }
+                | BridgeCommand::RefreshHostProvider { .. }
+                | BridgeCommand::PatchHostProviders { .. }),
             ) => {
                 let message = "デーモンに接続されていません".to_owned();
                 let event = match command {
                     BridgeCommand::RestartDaemon { .. } => BridgeEvent::DaemonRestart(Err(message)),
                     BridgeCommand::UpdateDaemon { .. } => BridgeEvent::DaemonUpdate(Err(message)),
-                    _ => BridgeEvent::HostProviders(Err(message)),
+                    BridgeCommand::FetchHostProviders { server_id } => BridgeEvent::HostProviders {
+                        server_id, entries: Err(message.clone()), config: Err(message),
+                    },
+                    BridgeCommand::RefreshHostProvider { server_id, .. }
+                    | BridgeCommand::PatchHostProviders { server_id, .. } =>
+                        BridgeEvent::HostProviderChange { server_id, result: Err(message), removed: false },
+                    _ => unreachable!(),
                 };
                 emit(events, waker, event);
             }
@@ -3916,12 +3940,53 @@ async fn update_host(
     }
 }
 
+fn provider_config(mut config: paseo_protocol::MutableDaemonConfig) -> serde_json::Value {
+    config.extra.remove("providers").unwrap_or_default()
+}
+
+async fn provider_command(connector: &ComposerConnector, command: BridgeCommand) -> BridgeEvent {
+    match command {
+        BridgeCommand::FetchHostProviders { server_id } => {
+            let (entries, config) = match host_client(connector, &server_id).await {
+                Ok(mut client) => {
+                    let entries = host_providers(&mut client).await;
+                    let config = client.get_daemon_config().await.map(provider_config)
+                        .map_err(|error| error.to_string());
+                    (entries, config)
+                }
+                Err(error) => (Err(error.clone()), Err(error)),
+            };
+            BridgeEvent::HostProviders { server_id, entries, config }
+        }
+        BridgeCommand::PatchHostProviders { server_id, patch } => {
+            let removed = patch.extra.contains_key("removeProviders");
+            let result = async {
+                host_client(connector, &server_id).await?.set_daemon_config(patch).await
+                    .map(|config| Some(provider_config(config))).map_err(|error| error.to_string())
+            }.await;
+            BridgeEvent::HostProviderChange { server_id, result, removed }
+        }
+        BridgeCommand::RefreshHostProvider { server_id, provider } => {
+            let result = async {
+                let id = new_request_id();
+                let request = paseo_client::refresh_providers_snapshot_request(&id, None, Some(vec![provider]));
+                match host_client(connector, &server_id).await?.request(request, &id).await
+                    .map_err(|error| error.to_string())? {
+                    SessionOutboundMessage::RefreshProvidersSnapshotResponse { payload }
+                        if payload.acknowledged => Ok(None),
+                    _ => Err("プロバイダーを更新できませんでした".to_owned()),
+                }
+            }.await;
+            BridgeEvent::HostProviderChange { server_id, result, removed: false }
+        }
+        _ => unreachable!(),
+    }
+}
+
 async fn host_providers(
-    connector: &ComposerConnector,
-    server_id: &str,
+    client: &mut DaemonClient,
 ) -> Result<Vec<crate::state::HostProviderView>, String> {
-    let mut client = host_client(connector, server_id).await?;
-    bridge_composer::fetch_provider_entries(&mut client, None)
+    bridge_composer::fetch_provider_entries(client, None)
         .await
         .map(|entries| {
             entries
@@ -3933,6 +3998,9 @@ async fn host_providers(
                     enabled: entry.enabled,
                     error: entry.error,
                     model_count: entry.models.as_ref().map_or(0, Vec::len),
+                    source: entry.source,
+                    models: entry.models.unwrap_or_default().into_iter()
+                        .map(|model| (model.id, model.label)).collect(),
                     description: entry.description,
                 })
                 .collect()
@@ -4872,12 +4940,12 @@ async fn run_connected(
                             let result = restart_host(&checkout_connector, &server_id).await;
                             emit(events, waker, BridgeEvent::DaemonRestart(result));
                         }
-                        Ok(command @ (BridgeCommand::UpdateDaemon { .. } | BridgeCommand::FetchHostProviders)) => {
+                        Ok(command @ (BridgeCommand::UpdateDaemon { .. } | BridgeCommand::FetchHostProviders { .. }
+                            | BridgeCommand::RefreshHostProvider { .. } | BridgeCommand::PatchHostProviders { .. })) => {
                             // A long update must not block the event stream or control socket.
                             let connector = checkout_connector.clone();
                             let events = events.clone();
                             let waker = waker.clone();
-                            let server_id = directory.server_id.clone();
                             cache.host_tasks.spawn(async move {
                                 let event = if let BridgeCommand::UpdateDaemon { server_id } = command {
                                     let result = update_host(&connector, &server_id, |phase| {
@@ -4885,7 +4953,7 @@ async fn run_connected(
                                     }).await;
                                     BridgeEvent::DaemonUpdate(result)
                                 } else {
-                                    BridgeEvent::HostProviders(host_providers(&connector, &server_id).await)
+                                    provider_command(&connector, command).await
                                 };
                                 emit(&events, &waker, event);
                             });
