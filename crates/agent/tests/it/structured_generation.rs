@@ -39,8 +39,10 @@ async fn default_reply_and_internal_flags() {
         generate_structured(req).await.unwrap(),
         json!({"title":"Test workspace","branch":"test-workspace"})
     );
+    assert!(!dir.path().join("argv.json").exists());
+    assert!(!dir.path().join("stdin.jsonl").exists());
     let args: Vec<String> =
-        serde_json::from_slice(&fs::read(dir.path().join("argv.json")).unwrap()).unwrap();
+        serde_json::from_slice(&fs::read(dir.path().join("internal/argv.json")).unwrap()).unwrap();
     for flag in [
         "--no-session-persistence",
         "--tools=",
@@ -76,7 +78,7 @@ async fn exhausts_retries() {
     assert!(
         matches!(generate_structured(req).await,Err(StructuredGenerationError::InvalidResponse{last_response,validation_errors}) if last_response=="bad json" && validation_errors[0].starts_with("Invalid JSON:"))
     );
-    let frames = fs::read_to_string(dir.path().join("stdin.jsonl")).unwrap();
+    let frames = fs::read_to_string(dir.path().join("internal/stdin.jsonl")).unwrap();
     assert_eq!(frames.matches("You must respond with JSON only").count(), 3);
     assert_eq!(
         frames

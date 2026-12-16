@@ -140,7 +140,7 @@ async fn concurrent_reads_share_a_probe_and_conditionals_follow_hello() {
         assert!(full.get(field).is_none(), "{field}");
     }
     assert_eq!(count(dir.path(), "versions.log"), 1);
-    assert_eq!(count(dir.path(), "discoveries.log"), 1);
+    assert_eq!(count(dir.path(), "internal/discoveries.log"), 1);
     daemon.shutdown().await.unwrap();
 }
 
@@ -272,7 +272,7 @@ fi
             .await;
         assert_eq!(ack["acknowledged"], true);
         assert_eq!(count(home, "versions.log"), expected);
-        assert_eq!(count(home, "discoveries.log"), expected);
+        assert_eq!(count(home, "internal/discoveries.log"), expected);
     }
     let full = owned.event(UPDATE).await;
     assert_eq!(full["subscriptionId"], sub["subscriptionId"]);
@@ -393,6 +393,6 @@ async fn scoped_refresh_and_config_changes_rebuild_both_targets() {
     let result = client.request(local, response).await;
     assert_eq!(result["entries"][0]["label"], "Local Claude");
     assert_eq!(count(home, "versions.log"), 3);
-    assert_eq!(count(home, "discoveries.log"), 3);
+    assert_eq!(count(home, "internal/discoveries.log"), 3);
     daemon.shutdown().await.unwrap();
 }

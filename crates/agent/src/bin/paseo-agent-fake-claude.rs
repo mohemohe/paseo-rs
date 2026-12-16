@@ -61,6 +61,17 @@ fn main() {
 }
 
 fn run() -> Result<(), String> {
+    let args = env::args().skip(1).collect::<Vec<_>>();
+    // Naming and discovery share the interactive agent's environment.
+    let internal = args.iter().any(|arg| arg == "--no-session-persistence");
+    let record_dir = env::var_os("PASEO_FAKE_CLAUDE_RECORD_DIR").map(|root| {
+        let root = PathBuf::from(root);
+        if internal {
+            root.join("internal")
+        } else {
+            root
+        }
+    });
     let initial_script = env::var("PASEO_FAKE_CLAUDE_SCRIPT").unwrap_or_default();
     if initial_script == "hold-open" {
         std::thread::sleep(Duration::from_millis(hold_open_ms()));
@@ -109,9 +120,8 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
     if initial_script == "stdin-eof-helper" {
-        let record_dir = env::var_os("PASEO_FAKE_CLAUDE_RECORD_DIR")
-            .map(PathBuf::from)
-            .ok_or_else(|| "missing stdin EOF record directory".to_string())?;
+        let record_dir =
+            record_dir.ok_or_else(|| "missing stdin EOF record directory".to_string())?;
         let mut input = io::stdin().lock();
         let mut discarded = Vec::new();
         input
@@ -120,9 +130,8 @@ fn run() -> Result<(), String> {
         write_file_atomically(&record_dir.join("stdin-eof.txt"), "eof")?;
         return Ok(());
     }
-    let args = env::args().skip(1).collect::<Vec<_>>();
     if args.iter().any(|arg| arg == "--version") {
-        if let Some(directory) = env::var_os("PASEO_FAKE_CLAUDE_RECORD_DIR").map(PathBuf::from) {
+        if let Some(directory) = record_dir {
             fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
             let mut log = OpenOptions::new()
                 .create(true)
@@ -181,16 +190,14 @@ fn run() -> Result<(), String> {
     });
 
     let script = env::var("PASEO_FAKE_CLAUDE_SCRIPT").unwrap_or_else(|_| "stream".to_string());
-    let metadata_stream = matches!(script.as_str(), "stream" | "interrupt")
-        && args.iter().any(|arg| arg == "--no-session-persistence");
+    let metadata_stream = internal && matches!(script.as_str(), "stream" | "interrupt");
     let mut transcript = (script == "rewind")
         .then(|| RewindTranscript::open(&args))
         .transpose()?;
     let preinit_script = script == "interrupt-rate-limit-queue-started-preinit";
-    let record_dir = env::var_os("PASEO_FAKE_CLAUDE_RECORD_DIR").map(PathBuf::from);
     if let Some(directory) = &record_dir {
         fs::create_dir_all(directory).map_err(|error| error.to_string())?;
-        if args.iter().any(|arg| arg == "--no-session-persistence") {
+        if internal {
             let mut log = OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -199,8 +206,7 @@ fn run() -> Result<(), String> {
             writeln!(log, "{}", std::process::id()).map_err(|e| e.to_string())?;
         }
     }
-    // Rust discovery has its own argv assertions. Only the upstream probe
-    // shares a recording directory with concurrent interactive sessions.
+    // Keep the upstream discovery probe from overwriting other internal records.
     let record_dir = record_dir.filter(|_| !upstream_discovery);
     if let Some(directory) = &record_dir {
         write_json(

@@ -24,9 +24,12 @@ async fn discovery_only_initializes_and_normalizes_advertised_models() {
         models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
         ["claude-mythos-5-2", "claude-sonnet-4-6"]
     );
-    assert_eq!(fs::read_to_string(home.join("cwd.txt")).unwrap(), path);
+    assert_eq!(
+        fs::read_to_string(home.join("internal/cwd.txt")).unwrap(),
+        path
+    );
     let args: Vec<String> =
-        serde_json::from_slice(&fs::read(home.join("argv.json")).unwrap()).unwrap();
+        serde_json::from_slice(&fs::read(home.join("internal/argv.json")).unwrap()).unwrap();
     assert_eq!(args[0], "--fake-wrapper");
     for flag in [
         "--tools=",
@@ -40,7 +43,7 @@ async fn discovery_only_initializes_and_normalizes_advertised_models() {
         args.windows(2)
             .any(|pair| pair == ["--settings", r#"{"disableAllHooks":true}"#])
     );
-    let input = fs::read_to_string(home.join("stdin.jsonl")).unwrap();
+    let input = fs::read_to_string(home.join("internal/stdin.jsonl")).unwrap();
     let frame: Value = serde_json::from_str(&input).unwrap();
     assert_eq!(frame["request"]["subtype"], "initialize");
 }

@@ -117,7 +117,7 @@ impl Fixture {
     }
 
     fn stdin(&self) -> String {
-        fs::read_to_string(self.home.path().join("record/stdin.jsonl")).unwrap_or_default()
+        fs::read_to_string(self.home.path().join("record/internal/stdin.jsonl")).unwrap_or_default()
     }
 
     async fn assert_named(&mut self, workspace: &Value, branch: &str) {
