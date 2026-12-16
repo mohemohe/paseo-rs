@@ -15,6 +15,7 @@ mod test_paths;
 
 mod bridge;
 mod bridge_daemon;
+mod browser_host;
 mod composer_bridge;
 mod desktop_import_session;
 mod desktop_setup;

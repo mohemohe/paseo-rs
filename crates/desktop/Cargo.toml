@@ -35,6 +35,7 @@ tokio-rustls = { workspace = true }
 # The composer's "+" menu opens the native macOS Open panel through rfd (the `rfd` that Rune's
 # own `native-file-dialog` feature wraps; that feature does not build at the pinned Rune rev).
 [target.'cfg(target_os = "macos")'.dependencies]
+wry = { workspace = true }
 objc2-foundation = { workspace = true }
 rfd = { version = "0.17", default-features = false }
 

@@ -1,0 +1,519 @@
+//! Each live window shares one UI-thread controller between its hooks and State.
+//! State can issue commands synchronously, even when Rune skips an unchanged frame.
+//! Only geometry and tab lifetime depend on the presented frame. Native callbacks
+//! enqueue AppHandle updates, so they never re-enter a borrowed controller.
+use crate::{
+    State,
+    browser_webview::{
+        BrowserWebview, BrowserWebviewFactory, WebviewEvent, WebviewEventSink, WebviewSpec,
+    },
+    view::pane_key,
+};
+use rune::{App, AppHandle, Runtime};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+use crate::browser_automation::init_script;
+
+pub(crate) struct TabView {
+    pub browser_id: String,
+    pub url: Option<String>,
+    pub rect: Option<[f32; 4]>,
+}
+
+struct Live {
+    view: Box<dyn BrowserWebview>,
+    bounds: Option<[f32; 4]>,
+    visible: bool,
+    url: Option<String>,
+}
+
+impl Live {
+    fn display(&mut self, rect: Option<[f32; 4]>) -> Result<(), String> {
+        if let Some(next) = rect
+            && self
+                .bounds
+                .is_none_or(|old| old.into_iter().zip(next).any(|(a, b)| (a - b).abs() > 0.5))
+        {
+            self.view.set_bounds(next)?;
+            self.bounds = rect;
+        }
+        if self.visible != rect.is_some() {
+            self.view.set_visible(rect.is_some())?;
+            self.visible = rect.is_some();
+        }
+        Ok(())
+    }
+}
+
+const HIDDEN_BOUNDS: [f32; 4] = [0., 0., 1280., 800.];
+const MAX_IPC_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PENDING_IPC: usize = 256;
+
+// Held by the queued update until it runs or Rune discards it.
+struct IpcSlot(Arc<AtomicUsize>);
+
+impl Drop for IpcSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn queue_event(
+    pending: &Arc<AtomicUsize>,
+    event: WebviewEvent,
+    schedule: impl FnOnce(WebviewEvent, Option<IpcSlot>),
+) {
+    let slot = if let WebviewEvent::Ipc(body) = &event {
+        if body.len() > MAX_IPC_BYTES || !body.starts_with(r#"{"paseo"#) {
+            return;
+        }
+        if pending
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < MAX_PENDING_IPC).then_some(n + 1)
+            })
+            .is_err()
+        {
+            return;
+        }
+        Some(IpcSlot(pending.clone()))
+    } else {
+        None
+    };
+    schedule(event, slot);
+}
+
+#[derive(Default)]
+pub(crate) struct BrowserTabs {
+    live: BTreeMap<String, Live>,
+    failed: BTreeSet<String>,
+    factory: Option<Box<dyn BrowserWebviewFactory>>,
+    handle: Option<AppHandle<State>>,
+    pending_ipc: Arc<AtomicUsize>,
+}
+
+impl BrowserTabs {
+    pub fn set_factory(&mut self, factory: Option<Box<dyn BrowserWebviewFactory>>) {
+        self.clear();
+        self.factory = factory;
+    }
+
+    pub fn has_backend(&self) -> bool {
+        self.factory.is_some()
+    }
+
+    pub fn remove(&mut self, id: &str) {
+        self.live.remove(id);
+        self.failed.remove(id);
+    }
+
+    pub fn clear(&mut self) {
+        self.live.clear();
+        self.failed.clear();
+    }
+
+    pub fn hide_all(&mut self) {
+        for live in self.live.values_mut() {
+            let _ = live.display(None);
+        }
+    }
+
+    pub fn ensure(
+        &mut self,
+        id: &str,
+        url: Option<String>,
+        sink: WebviewEventSink,
+    ) -> Result<(), String> {
+        if self.live.contains_key(id) {
+            return Ok(());
+        }
+        let factory = self.factory.as_ref().ok_or("No browser backend")?;
+        let spec = WebviewSpec {
+            initial_bounds: HIDDEN_BOUNDS,
+            browser_id: id.into(),
+            url: url.clone(),
+            init_script: init_script(),
+        };
+        let view = factory.create(spec, sink).inspect_err(|_| {
+            self.failed.insert(id.into());
+        })?;
+        self.failed.remove(id);
+        self.live.insert(
+            id.into(),
+            Live {
+                view,
+                bounds: Some(HIDDEN_BOUNDS),
+                visible: false,
+                url,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn reconcile(
+        &mut self,
+        tabs: &[TabView],
+        sink_for: impl Fn(&str) -> WebviewEventSink,
+    ) -> Vec<(String, String)> {
+        let ids: BTreeSet<_> = tabs.iter().map(|t| t.browser_id.as_str()).collect();
+        self.live.retain(|id, _| ids.contains(id.as_str()));
+        self.failed.retain(|id| ids.contains(id.as_str()));
+        let mut errors = Vec::new();
+        if !self.has_backend() {
+            return errors;
+        }
+        for tab in tabs {
+            let id = &tab.browser_id;
+            if tab.rect.is_some()
+                && !self.live.contains_key(id)
+                && !self.failed.contains(id)
+                && let Err(error) = self.ensure(id, tab.url.clone(), sink_for(id))
+            {
+                errors.push((id.clone(), error));
+            }
+            if let Some(live) = self.live.get_mut(id) {
+                // Redirects and history navigation also update the committed URL.
+                // Only explicit commits should send load_url back to the page.
+                if live.url != tab.url {
+                    live.url.clone_from(&tab.url);
+                }
+                if let Err(error) = live.display(tab.rect) {
+                    errors.push((id.clone(), error));
+                }
+            }
+        }
+        errors
+    }
+
+    pub fn navigate(&mut self, id: &str, url: &str) -> Result<(), String> {
+        self.failed.remove(id);
+        // A not-yet-displayed tab will pick up its committed URL at creation.
+        if let Some(live) = self.live.get_mut(id) {
+            live.view.load_url(url)?;
+            live.url = Some(url.into());
+        }
+        Ok(())
+    }
+
+    pub fn commit_address(&mut self, id: &str, url: &str) -> Result<(), String> {
+        self.navigate(id, url)?;
+        if self.live.get(id).is_some_and(|live| live.visible) {
+            self.focus(id)?;
+        }
+        Ok(())
+    }
+
+    fn view(&self, id: &str) -> Result<&dyn BrowserWebview, String> {
+        self.live
+            .get(id)
+            .map(|live| live.view.as_ref())
+            .ok_or_else(|| "Browser view unavailable".into())
+    }
+
+    pub fn can_go_back(&self, id: &str) -> Option<bool> {
+        self.view(id).ok()?.can_go_back().ok()
+    }
+    pub fn can_go_forward(&self, id: &str) -> Option<bool> {
+        self.view(id).ok()?.can_go_forward().ok()
+    }
+    pub fn reload(&self, id: &str) -> Result<(), String> {
+        self.view(id)?.reload()
+    }
+    pub fn evaluate(&self, id: &str, script: &str) -> Result<(), String> {
+        self.view(id)?.evaluate(script)
+    }
+    pub fn back(&self, id: &str) -> Result<(), String> {
+        self.evaluate(id, "history.back()")
+    }
+    pub fn forward(&self, id: &str) -> Result<(), String> {
+        self.evaluate(id, "history.forward()")
+    }
+    pub fn focus(&self, id: &str) -> Result<(), String> {
+        self.view(id)?.focus()
+    }
+
+    pub fn sinks(&self) -> impl Fn(&str) -> WebviewEventSink + use<> {
+        let handle = self.handle.clone();
+        let pending = self.pending_ipc.clone();
+        move |id| {
+            let pending = pending.clone();
+            let handle = handle.clone();
+            let id = id.to_owned();
+            Arc::new(move |event| {
+                if let Some(handle) = &handle {
+                    queue_event(&pending, event, |event, slot| {
+                        let id = id.clone();
+                        handle.update(move |state, _| {
+                            state.apply_browser_event(&id, event);
+                            drop(slot);
+                        });
+                    });
+                }
+            })
+        }
+    }
+}
+
+pub(crate) fn tab_views(rt: &Runtime<State>) -> Vec<TabView> {
+    let state = &rt.state;
+    let mut rects = BTreeMap::new();
+    if !state.browsers.is_empty() && !state.browser_webviews_obscured() {
+        for el in rt.elements() {
+            let [_, _, w, h] = el.visible;
+            if !el.exiting
+                && w > 0.
+                && h > 0.
+                && let Some(key) = el.key
+                && key.contains("browser-viewport-")
+            {
+                rects.insert(key, el.visible);
+            }
+        }
+    }
+    state
+        .browsers
+        .iter()
+        .map(|(id, b)| {
+            let key = format!("browser-viewport-{id}");
+            let rect = rects
+                .get(&key)
+                .or_else(|| {
+                    state
+                        .selected_workspace_layout()?
+                        .panes()
+                        .find_map(|(pane, _)| rects.get(&pane_key(Some(pane.id), &key)))
+                })
+                .copied();
+            TabView {
+                browser_id: id.clone(),
+                url: (!b.url.is_empty()).then(|| b.url.clone()),
+                rect,
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn install(app: App<State>, init: impl FnOnce() -> State + 'static) -> App<State> {
+    let handle = app.handle();
+    let controller = Rc::new(RefCell::new(BrowserTabs {
+        handle: Some(handle.clone()),
+        ..Default::default()
+    }));
+    let shared = controller.clone();
+    let app = app.init(move || {
+        let mut state = init();
+        state.browser_tabs = shared;
+        state
+    });
+    #[cfg(target_os = "macos")]
+    let app = {
+        let shared = controller.clone();
+        let handle = handle.clone();
+        app.on_window(move |window| {
+            shared.borrow_mut().set_factory(Some(Box::new(
+                crate::browser_webview::WryWebviewFactory::new(window.clone()),
+            )));
+            handle.update(|state, _| {
+                state.browser_webview_available = true;
+                crate::live::sync_browser_host(state);
+            });
+        })
+    };
+    let released = controller.clone();
+    let closing = handle.clone();
+    app.on_window_released(move |_| {
+        released.borrow_mut().set_factory(None);
+        closing.update(|state, _| {
+            state.browser_webview_available = false;
+            crate::live::sync_browser_host(state);
+        });
+    })
+    .on_visibility(|state, visible, _| {
+        state.browser_window_visible = visible;
+        if !visible {
+            state.browser_tabs.borrow_mut().hide_all();
+        }
+    })
+    .on_frame_drawn(move |rt| {
+        if !controller.borrow().has_backend() {
+            return;
+        }
+        let tabs = tab_views(rt);
+        let sinks = controller.borrow().sinks();
+        let errors = controller.borrow_mut().reconcile(&tabs, sinks);
+        if !errors.is_empty() {
+            handle.update(move |s, _| {
+                for (id, error) in errors {
+                    if let Some(b) = s.browsers.get_mut(&id) {
+                        b.webview_error = Some(error);
+                    }
+                }
+            });
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browser_webview::fake::{FakeCall::*, FakeWebviews};
+
+    const URL: &str = "https://example.org/";
+    const RECT: [f32; 4] = [1., 2., 300., 200.];
+
+    fn tab(rect: Option<[f32; 4]>) -> TabView {
+        TabView {
+            browser_id: "a".into(),
+            url: Some(URL.into()),
+            rect,
+        }
+    }
+
+    #[test]
+    fn browser_ipc_limits_apply_before_scheduling() {
+        let tabs = BrowserTabs::default();
+        let pending = &tabs.pending_ipc;
+        let ipc = || WebviewEvent::Ipc(r#"{"paseoAutomation":1}"#.into());
+        let mut body = r#"{"paseoLocation":1}"#.to_owned();
+        body.push_str(&" ".repeat(MAX_IPC_BYTES - body.len()));
+        let mut slots = Vec::new();
+        queue_event(pending, WebviewEvent::Ipc(body.clone()), |_, slot| {
+            slots.push(slot.unwrap())
+        });
+        body.push(' ');
+        for invalid in [body, "other".to_owned()] {
+            queue_event(pending, WebviewEvent::Ipc(invalid), |_, _| {
+                panic!("unexpected IPC")
+            });
+        }
+        for _ in 1..256 {
+            queue_event(pending, ipc(), |_, slot| slots.push(slot.unwrap()));
+        }
+        assert_eq!(slots.len(), 256);
+        queue_event(pending, ipc(), |_, _| panic!("queue is full"));
+        let mut delivered = false;
+        queue_event(
+            pending,
+            WebviewEvent::TitleChanged("title".into()),
+            |_, slot| {
+                assert!(slot.is_none());
+                delivered = true;
+            },
+        );
+        assert!(delivered);
+        slots.pop();
+        queue_event(pending, ipc(), |_, slot| slots.push(slot.unwrap()));
+        assert_eq!(slots.len(), 256);
+        drop(slots);
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn browser_ensure_starts_hidden_with_a_viewport() -> Result<(), String> {
+        let fake = FakeWebviews::new();
+        let mut tabs = BrowserTabs::default();
+        tabs.set_factory(Some(fake.factory()));
+        let sinks = tabs.sinks();
+        tabs.ensure("a", Some(URL.into()), sinks("a"))?;
+        tabs.reconcile(&[tab(None)], &sinks);
+        assert!(
+            matches!(fake.take_calls().as_slice(), [(_, Create(spec))] if spec.initial_bounds == [0., 0., 1280., 800.])
+        );
+        assert!(!tabs.live["a"].visible);
+        tabs.reconcile(&[tab(Some(RECT))], &sinks);
+        assert_eq!(
+            fake.take_calls(),
+            [
+                ("a".into(), SetBounds(RECT)),
+                ("a".into(), SetVisible(true))
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn browser_lifetime_tracks_display_and_window() -> Result<(), String> {
+        let fake = FakeWebviews::new();
+        let mut tabs = BrowserTabs::default();
+        tabs.set_factory(Some(fake.factory()));
+        let sinks = tabs.sinks();
+        let calls = || {
+            fake.take_calls()
+                .into_iter()
+                .map(|(_, call)| call)
+                .collect::<Vec<_>>()
+        };
+        tabs.reconcile(&[tab(None)], &sinks);
+        assert!(calls().is_empty());
+        tabs.reconcile(&[tab(Some(RECT))], &sinks);
+        assert_eq!(
+            calls(),
+            [
+                Create(WebviewSpec {
+                    initial_bounds: HIDDEN_BOUNDS,
+                    browser_id: "a".into(),
+                    url: Some(URL.into()),
+                    init_script: init_script()
+                }),
+                SetBounds(RECT),
+                SetVisible(true)
+            ]
+        );
+        tabs.reconcile(&[tab(Some(RECT))], &sinks);
+        let mut moved = RECT;
+        moved[1] += 0.5;
+        tabs.reconcile(&[tab(Some(moved))], &sinks);
+        assert!(calls().is_empty());
+        moved[1] += 0.1;
+        tabs.reconcile(&[tab(Some(moved))], &sinks);
+        tabs.reconcile(&[tab(None)], &sinks);
+        tabs.reconcile(&[tab(None)], &sinks);
+        tabs.reconcile(&[tab(Some(moved))], &sinks);
+        assert_eq!(
+            calls(),
+            [SetBounds(moved), SetVisible(false), SetVisible(true)]
+        );
+        tabs.evaluate("a", "1+1")?;
+        tabs.focus("a")?;
+        tabs.hide_all();
+        tabs.reconcile(&[], &sinks);
+        assert_eq!(
+            calls(),
+            [Evaluate("1+1".into()), Focus, SetVisible(false), Drop]
+        );
+        tabs.ensure("a", None, sinks("a"))?;
+        tabs.ensure("b", None, sinks("b"))?;
+        assert_eq!(fake.live_ids(), ["a", "b"]);
+        tabs.set_factory(None);
+        assert!(!tabs.has_backend());
+        assert!(fake.live_ids().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn browser_creation_retries_only_after_commit() -> Result<(), String> {
+        let fake = FakeWebviews::new();
+        let mut tabs = BrowserTabs::default();
+        tabs.set_factory(Some(fake.factory()));
+        let sinks = tabs.sinks();
+        fake.fail_next_create("failed");
+        let displayed = [tab(Some(RECT))];
+        assert_eq!(
+            tabs.reconcile(&displayed, &sinks),
+            [("a".into(), "failed".into())]
+        );
+        assert!(tabs.reconcile(&displayed, &sinks).is_empty());
+        assert_eq!(fake.calls().len(), 1);
+        tabs.navigate("a", URL)?;
+        assert!(tabs.reconcile(&displayed, &sinks).is_empty());
+        assert_eq!(fake.live_ids(), ["a"]);
+        Ok(())
+    }
+}

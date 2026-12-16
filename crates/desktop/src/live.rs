@@ -4,6 +4,7 @@
 //! app startup path, drains already-produced bridge events in `AppSpec::poll`, and hands bounded
 //! quit cleanup to a waiter thread.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rune::{QuitCleanup, Tx, Waker};
@@ -77,6 +78,10 @@ pub(crate) fn setup(state: &mut State, waker: Waker) {
             state.bridge_commands = Some(handle.commands);
             state.bridge_events = Some(handle.events);
             state.bridge_done = Some(handle.done);
+            // Window creation and bridge setup may happen in either order.
+            if state.browser_webview_available {
+                sync_browser_host(state);
+            }
         }
         Err(error) => {
             let lang = state.settings.lang();
@@ -99,10 +104,60 @@ pub(crate) fn setup(state: &mut State, waker: Waker) {
     }
 }
 
+// The claim also drops if a window is torn down before its release update runs.
+pub(crate) struct BrowserHostClaim<'a>(&'a AtomicBool);
+
+impl<'a> BrowserHostClaim<'a> {
+    fn acquire(flag: &'a AtomicBool) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| Self(flag))
+    }
+}
+
+impl Drop for BrowserHostClaim<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+pub(crate) fn sync_browser_host(state: &mut State) {
+    static CLAIMED: AtomicBool = AtomicBool::new(false);
+    if !state.browser_webview_available {
+        state.browser_host_claim = None;
+    }
+    if cfg!(target_os = "macos")
+        && state.live_mode
+        && let Some(commands) = &state.bridge_commands
+    {
+        if state.browser_webview_available && state.browser_host_claim.is_none() {
+            state.browser_host_claim = BrowserHostClaim::acquire(&CLAIMED);
+        }
+        let _ = commands.send(BridgeCommand::SetBrowserHost(
+            state.browser_host_claim.is_some(),
+        ));
+    }
+}
+
+#[test]
+fn browser_host_claim_is_exclusive_until_release() {
+    let flag = AtomicBool::new(false);
+    let first = BrowserHostClaim::acquire(&flag).unwrap();
+    assert!(BrowserHostClaim::acquire(&flag).is_none());
+    drop(first);
+    assert!(BrowserHostClaim::acquire(&flag).is_some());
+}
+
 /// `AppSpec::poll` hook. It only drains nonblocking in-memory channels and therefore never
 /// blocks rendering on network, agent, daemon, or plugin work.
 pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
+    state.prune_workspace_browsers(true);
     let mut changed = composer::poll_lightbox(&mut state.compose);
+    let (expired, next_load) = state.poll_browser_loads();
+    changed |= expired;
+    if let Some(remaining) = next_load {
+        tx.wake_after(remaining);
+    }
     if !state.live_mode {
         return changed | sidebar_actions::poll_history(state, tx);
     }
@@ -165,6 +220,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         };
         changed = true;
         match event {
+            BridgeEvent::BrowserAutomationRequest(request) => {
+                state.start_browser_automation(*request)
+            }
             BridgeEvent::Explorer {
                 workspace,
                 path,
@@ -628,7 +686,10 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::AgentArchiveFinished { agent_id, error } => {
                 state.finish_tab_archive(&agent_id, error);
             }
-            BridgeEvent::WorkspaceAction(event) => crate::sidebar_rows::handle(state, event, tx),
+            BridgeEvent::WorkspaceAction(event) => {
+                crate::sidebar_rows::handle(state, event, tx);
+                state.prune_workspace_browsers(true);
+            }
             BridgeEvent::Directory { mut workspaces } => {
                 crate::sidebar_archive::filter_directory(state, &mut workspaces);
                 if state.replace_live_workspaces(workspaces) {
@@ -1047,6 +1108,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 );
             }
         }
+    }
+    if let Some(remaining) = state.poll_browser_automation() {
+        tx.wake_after(remaining);
     }
     if let Some(deadline) = state.restart_deadline {
         if let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {

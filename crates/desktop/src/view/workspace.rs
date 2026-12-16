@@ -350,6 +350,53 @@ fn browser_tab(state: &State, browser_id: &str, t: &Theme, kit: &Kit, id: Option
         .grow(1.0)
         .shrink()
         .min_w(0.0);
+    let enabled = !browser.url.is_empty();
+    let control = |key: &str, glyph: &'static Icon, label: &str, action: fn(&mut State, &str)| {
+        let button = icon_button(
+            pane_key(id, key),
+            glyph,
+            label,
+            metrics::HEADER_BUTTON,
+            metrics::ICON_MD,
+            t.foreground,
+            t,
+        );
+        if enabled {
+            let target = browser_id.to_owned();
+            button.on_press(move |s: &mut State| action(s, &target))
+        } else {
+            button.disabled(true).focusable(false).opacity(0.45)
+        }
+    };
+    let back = control(
+        "browser-back",
+        &icons::ARROW_LEFT,
+        tr(lang, "戻る"),
+        State::browser_back,
+    );
+    let forward = control(
+        "browser-forward",
+        &icons::ARROW_LEFT,
+        tr(lang, "進む"),
+        State::browser_forward,
+    )
+    .rotate(std::f32::consts::PI);
+    let reload = if browser.loading {
+        control(
+            "browser-reload",
+            &icons::LOADER_CIRCLE,
+            tr(lang, "再読み込み中…"),
+            State::browser_reload,
+        )
+        .sequence(rune::Sequence::new(RING_TURN).repeating().fps(30.0))
+    } else {
+        control(
+            "browser-reload",
+            &icons::ROTATE_CW,
+            tr(lang, "再読み込み"),
+            State::browser_reload,
+        )
+    };
     let open = tr(lang, "システムブラウザで開く");
     let mut pane = col()
         .key(pane_key(id, "browser-tab"))
@@ -364,12 +411,15 @@ fn browser_tab(state: &State, browser_id: &str, t: &Theme, kit: &Kit, id: Option
                 .w_full()
                 .center_y()
                 .gap(8.0)
+                .child(back)
+                .child(forward)
+                .child(reload)
                 .child(input)
                 .child(super::action_button(
                     pane_key(id, "browser-open"),
                     open,
                     open,
-                    !browser.url.is_empty(),
+                    enabled,
                     t.accent,
                     t.accent_foreground,
                     move |s, _| s.launch_browser(&launch),
@@ -382,6 +432,24 @@ fn browser_tab(state: &State, browser_id: &str, t: &Theme, kit: &Kit, id: Option
                 .role("alert")
                 .font(type_scale::sm())
                 .color(t.destructive),
+        );
+    }
+    if let Some(error) = &browser.webview_error {
+        pane.push_child(
+            text(trf(lang, "ページを表示できませんでした: {0}", &[error]))
+                .key(pane_key(id, "browser-webview-error"))
+                .role("alert")
+                .font(type_scale::sm())
+                .color(t.destructive),
+        );
+    }
+    if state.browser_webview_available {
+        return pane.child(
+            el().key(pane_key(id, &format!("browser-viewport-{browser_id}")))
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .fill(t.surface0),
         );
     }
     // While editing, keep the button's actual destination visible.
@@ -1746,7 +1814,10 @@ fn other_tab(
             };
             (title, TabGlyph::Static(&icons::SQUARE_PEN))
         }
-        WorkspaceTab::WorkingDiff => (tr(lang, "変更").into(), TabGlyph::Static(&icons::GIT_BRANCH)),
+        WorkspaceTab::WorkingDiff => (
+            tr(lang, "変更").into(),
+            TabGlyph::Static(&icons::GIT_BRANCH),
+        ),
         WorkspaceTab::Setup => (
             tr(lang, "セットアップ").into(),
             TabGlyph::Static(&icons::SETTINGS),

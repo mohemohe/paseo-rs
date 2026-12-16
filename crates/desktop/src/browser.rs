@@ -4,32 +4,86 @@ use paseo_core::http_url::{HttpUrlError, normalize_address_bar_input, parse_http
 use rune::TextEdit;
 
 pub(crate) struct BrowserState {
+    pub workspace_id: String,
     pub address: TextEdit,
     pub url: String,
     pub error: Option<String>,
+    pub page_title: Option<String>,
+    pub loading: bool,
+    loading_since_ms: u64,
+    pub webview_error: Option<String>,
 }
 
 impl Default for BrowserState {
     fn default() -> Self {
-        Self::new(None)
+        Self::new("", None)
     }
 }
 
 impl BrowserState {
-    pub fn new(url: Option<String>) -> Self {
+    pub fn new(workspace_id: &str, url: Option<String>) -> Self {
         let url = url.as_deref().and_then(validated_url).unwrap_or_default();
         Self {
+            workspace_id: workspace_id.to_owned(),
             address: TextEdit::new(&url),
             url,
             error: None,
+            page_title: None,
+            loading: false,
+            loading_since_ms: 0,
+            webview_error: None,
         }
     }
 
     pub fn title(&self) -> String {
+        if let Some(title) = &self.page_title {
+            return title.clone();
+        }
         parse_http_url(&self.url)
             .ok()
             .and_then(|url| url.host_str().map(str::to_owned))
             .unwrap_or_else(|| "ブラウザ".to_owned())
+    }
+
+    pub(crate) fn title_changed(&mut self, title: String) {
+        self.page_title = (!title.trim().is_empty()).then_some(title);
+    }
+
+    pub(crate) fn load_started(&mut self, now_ms: u64) {
+        self.loading_since_ms = now_ms;
+        self.loading = true;
+        self.webview_error = None;
+    }
+
+    pub(crate) fn poll_loading(&mut self, now_ms: u64) -> Option<u64> {
+        if !self.loading {
+            return None;
+        }
+        let elapsed = now_ms.saturating_sub(self.loading_since_ms);
+        if elapsed > 30_000 {
+            self.loading = false;
+            return None;
+        }
+        Some(30_001 - elapsed)
+    }
+
+    pub(crate) fn load_finished(&mut self, url: &str) -> bool {
+        self.loading = false;
+        self.update_location(url).unwrap_or(false)
+    }
+
+    /// Keep drafts intact. None means the URL was rejected.
+    pub(crate) fn update_location(&mut self, url: &str) -> Option<bool> {
+        parse_http_url(url).ok()?;
+        if url == self.url {
+            return Some(false);
+        }
+        if self.address.text == self.url {
+            self.address = TextEdit::new(url);
+            self.error = None;
+        }
+        self.url = url.to_owned();
+        Some(true)
     }
 
     pub(crate) fn commit_in(&mut self, lang: Lang) -> bool {
@@ -50,6 +104,8 @@ impl BrowserState {
         }
         self.address = TextEdit::new(&url);
         self.url = url;
+        self.page_title = None;
+        self.webview_error = None;
         self.error = None;
         true
     }
@@ -74,7 +130,7 @@ mod tests {
             ("https://%65xample.com/", "example.com"),
             ("https:///a", "a"),
         ] {
-            let browser = BrowserState::new(Some(input.into()));
+            let browser = BrowserState::new("ws", Some(input.into()));
             assert_eq!(browser.url, input);
             assert_eq!(browser.title(), host);
         }
