@@ -21,6 +21,7 @@ use paseo_protocol::{PluginCatalogEntry, PluginRequirements};
 use serde_json::Value;
 use tokio::sync::mpsc as tokio_mpsc;
 
+use crate::i18n::{Lang, LangHandle, tr, trf};
 use crate::plugin_bundle_cache::BundleCache;
 use crate::preferences::PreferenceStore;
 use crate::state::{
@@ -42,17 +43,23 @@ pub(crate) fn is_app_requirement_error(message: &str) -> bool {
     message.starts_with("Invalid requirements.")
         || message.starts_with("Cannot check plugin \"")
         || (message.starts_with("Plugin \"") && message.contains("\" requires Paseo "))
+        || (message.starts_with("requirements.") && message.contains(" が無効です: "))
+        || (message.starts_with("プラグイン「")
+            && (message.contains("」の要件を確認できません。")
+                || message.contains("」には Paseo ")))
 }
 
 fn check_app_requirements(
+    lang: Lang,
     plugin_id: &str,
     requirements: Option<&PluginRequirements>,
 ) -> Result<(), String> {
     let parse = |key: &str, range: &str| {
         SemverRequirement::parse_npm(range).map_err(|_| {
-            format!(
-                r#"Invalid requirements.{key}: {}. Use an npm semver range such as ">=0.8.0"."#,
-                Value::from(range)
+            trf(
+                lang,
+                "requirements.{0} が無効です: {1}。\">=0.8.0\" などの npm semver の範囲を指定してください。",
+                &[key, &Value::from(range).to_string()],
             )
         })
     };
@@ -65,20 +72,36 @@ fn check_app_requirements(
         Some(req) => req,
         None => SemverRequirement::parse_npm(range)?,
     };
-    let version = semver::Version::parse(PLUGIN_APP_COMPATIBILITY_VERSION).map_err(|_| format!(
-        r#"Cannot check plugin "{plugin_id}" requirements: Paseo app version is unknown. Update the app."#
-    ))?;
+    let version = semver::Version::parse(PLUGIN_APP_COMPATIBILITY_VERSION).map_err(|_| {
+        trf(
+            lang,
+            "プラグイン「{0}」の要件を確認できません。Paseo アプリのバージョンが不明です。アプリを更新してください。",
+            &[plugin_id],
+        )
+    })?;
     if requirement.matches_app_version(&version) {
         return Ok(());
     }
-    let subject = if app.is_some() { "Paseo app" } else { "Paseo" };
-    let action = if app.is_none() && paseo.is_none() {
-        "This plugin has no requirements.paseo and targets Paseo before 0.8. Ask its author to migrate it: https://paseo.sh/docs/plugins/migration"
+    let subject = if app.is_some() {
+        tr(lang, "Paseo アプリ")
     } else {
-        "Use a compatible plugin version or update the app."
+        "Paseo"
     };
-    Err(format!(
-        r#"Plugin "{plugin_id}" requires {subject} {range}. Your app is {version}. {action}"#
+    let action = if app.is_none() && paseo.is_none() {
+        "このプラグインには requirements.paseo がなく、0.8 より前の Paseo が対象です。作者に移行を依頼してください: https://paseo.sh/docs/plugins/migration"
+    } else {
+        "互換性のあるバージョンのプラグインを使うか、アプリを更新してください。"
+    };
+    Err(trf(
+        lang,
+        "プラグイン「{0}」には {1} {2} が必要です。現在のアプリのバージョンは {3} です。{4}",
+        &[
+            plugin_id,
+            subject,
+            range,
+            &version.to_string(),
+            tr(lang, action),
+        ],
     ))
 }
 
@@ -167,6 +190,7 @@ impl PluginPanelSupervisor {
         home: &std::path::Path,
         server_id: &str,
         role: crate::live::WindowRole,
+        lang: LangHandle,
     ) -> io::Result<Self> {
         let home = home.to_owned();
         let server_id = server_id.to_owned();
@@ -179,6 +203,7 @@ impl PluginPanelSupervisor {
                 if role == crate::live::WindowRole::Primary {
                     supervisor.catalog_cache = BundleCache::load(&home, &server_id);
                 }
+                supervisor.lang = lang;
                 supervisor.server_id = server_id;
                 supervisor.settings = Arc::new(Mutex::new(PreferenceStore::load_for_window(
                     home.join("desktop/plugin-settings.json"),
@@ -372,6 +397,7 @@ enum RenderScope {
 }
 
 struct SupervisorState {
+    lang: LangHandle,
     workspace_ids: Arc<Mutex<BTreeSet<String>>>,
     server_id: String,
     settings: Arc<Mutex<PreferenceStore>>,
@@ -405,6 +431,7 @@ impl SupervisorState {
         waker: BridgeWaker,
     ) -> Self {
         Self {
+            lang: LangHandle::default(),
             control_commands,
             events,
             waker,
@@ -494,7 +521,11 @@ impl SupervisorState {
                     self.catalog_stale = false;
                     self.request_catalog();
                 } else {
-                    self.mark_desired_error(format!("Plugin catalog request failed: {message}"));
+                    self.mark_desired_error(trf(
+                        self.lang.get(),
+                        "プラグインカタログの取得に失敗しました: {0}",
+                        &[&message],
+                    ));
                     self.emit_snapshot();
                 }
             }
@@ -548,7 +579,11 @@ impl SupervisorState {
                     && let Some(runtime) = &entry.runtime
                     && let Err(error) = runtime.select_command_center_item(&item_id)
                 {
-                    entry.error = Some(format!("Plugin command failed: {error}"));
+                    entry.error = Some(trf(
+                        self.lang.get(),
+                        "プラグインのコマンド実行に失敗しました: {0}",
+                        &[&error.to_string()],
+                    ));
                     self.emit_snapshot();
                 }
             }
@@ -635,12 +670,17 @@ impl SupervisorState {
             self.catalog_in_flight = true;
         } else {
             self.mark_desired_error(
-                "Plugin catalog request could not be queued for the daemon".to_owned(),
+                tr(
+                    self.lang.get(),
+                    "デーモンのキューにプラグインカタログの取得要求を追加できませんでした",
+                )
+                .to_owned(),
             );
         }
     }
 
     fn catalog_loaded(&mut self, mut catalog: Vec<PluginCatalogEntry>) {
+        let lang = self.lang.get();
         self.catalog_in_flight = false;
         if self.catalog_stale {
             self.catalog_stale = false;
@@ -675,8 +715,9 @@ impl SupervisorState {
         for plugin_id in self.desired_plugin_ids() {
             let Some(catalog_entry) = catalog.get(&plugin_id) else {
                 if let Some(entry) = self.stop_runtime(&plugin_id) {
-                    entry.error =
-                        Some("The running plugin is absent from the daemon catalog".to_owned());
+                    entry.error = Some(
+                        tr(lang, "実行中のプラグインがデーモンのカタログにありません").to_owned(),
+                    );
                 }
                 continue;
             };
@@ -686,6 +727,7 @@ impl SupervisorState {
     }
 
     fn reconcile_catalog_entry(&mut self, plugin_id: &str, catalog_entry: &PluginCatalogEntry) {
+        let lang = self.lang.get();
         let hash = catalog_entry.client_bundle_hash.clone();
         let force_restart = self.restart_pending.remove(plugin_id);
         if let (Some(expected), Some(raw)) = (&hash, &catalog_entry.client_bundle)
@@ -693,7 +735,13 @@ impl SupervisorState {
         {
             if let Some(entry) = self.stop_runtime(plugin_id) {
                 entry.bundle_hash = None;
-                entry.error = Some("Plugin client bundle SHA-256 mismatch".into());
+                entry.error = Some(
+                    tr(
+                        lang,
+                        "プラグインのクライアントバンドルの SHA-256 が一致しません",
+                    )
+                    .into(),
+                );
             }
             return;
         }
@@ -706,7 +754,8 @@ impl SupervisorState {
             }
             return;
         }
-        if let Err(message) = check_app_requirements(plugin_id, catalog_entry.requirements.as_ref())
+        if let Err(message) =
+            check_app_requirements(lang, plugin_id, catalog_entry.requirements.as_ref())
         {
             if let Some(entry) = self.stop_runtime(plugin_id) {
                 entry.bundle_hash = hash;
@@ -725,7 +774,7 @@ impl SupervisorState {
             .client_bundle
             .as_deref()
             .ok_or_else(|| {
-                "The daemon omitted the plugin client bundle after a full catalog request"
+                tr(lang, "カタログ全体を要求しましたが、デーモンの応答にプラグインのクライアントバンドルが含まれていません")
                     .to_owned()
             })
             .and_then(ClientPluginBundle::from_catalog_source)
@@ -797,11 +846,13 @@ impl SupervisorState {
                 }
                 if entry.error.is_none() {
                     entry.error = outcome.error.map(|error| {
-                        if outcome.cleanup_invoked {
-                            previous_cleanup_issue(format!("plugin cleanup failed: {error}"))
+                        let lang = self.lang.get();
+                        let reason = if outcome.cleanup_invoked {
+                            "プラグインのクリーンアップに失敗しました: {0}"
                         } else {
-                            previous_cleanup_issue(error)
-                        }
+                            "プラグインランタイムの終了に失敗しました: {0}"
+                        };
+                        previous_cleanup_issue(lang, &trf(lang, reason, &[&error]))
                     });
                 }
                 self.start_pending_runtime(&plugin_id);
@@ -834,7 +885,11 @@ impl SupervisorState {
         let runtime = match PluginUiRuntime::start_bundle_with_host(bundle, host.clone()) {
             Ok(runtime) => runtime,
             Err(error) => {
-                entry.error = Some(format!("Plugin client runtime failed to start: {error}"));
+                entry.error = Some(trf(
+                    self.lang.get(),
+                    "プラグインのクライアントランタイムの起動に失敗しました: {0}",
+                    &[&error.to_string()],
+                ));
                 return;
             }
         };
@@ -1050,7 +1105,7 @@ impl SupervisorState {
             }
             if !requested(&key) {
                 if target.agent_id.is_some() {
-                    panel.error = Some("Plugin unavailable".into());
+                    panel.error = Some(tr(self.lang.get(), "プラグインを利用できません").into());
                 }
                 continue;
             }
@@ -1090,7 +1145,11 @@ impl SupervisorState {
                             };
                         }
                     }
-                    panel.error = Some(format!("Plugin panel render failed: {error}"));
+                    panel.error = Some(trf(
+                        self.lang.get(),
+                        "プラグインパネルの描画に失敗しました: {0}",
+                        &[&error.to_string()],
+                    ));
                 }
             }
         }
@@ -1153,7 +1212,11 @@ impl SupervisorState {
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    panel.error = Some(format!("Plugin UI event failed: {error}"));
+                    panel.error = Some(trf(
+                        self.lang.get(),
+                        "プラグインの UI イベント処理に失敗しました: {0}",
+                        &[&error.to_string()],
+                    ));
                 }
             }
         }
@@ -1169,7 +1232,11 @@ impl SupervisorState {
             return;
         };
         if let Err(error) = runtime.press_composer_pill(pill_key) {
-            entry.error = Some(format!("Plugin composer pill failed: {error}"));
+            entry.error = Some(trf(
+                self.lang.get(),
+                "プラグインの入力欄ボタンの処理に失敗しました: {0}",
+                &[&error.to_string()],
+            ));
             self.emit_snapshot();
         }
     }
@@ -1357,10 +1424,10 @@ impl SupervisorState {
                 PluginRuntimeSnapshot {
                     plugin_id: plugin_id.clone(),
                     error: entry.error.clone().or_else(|| {
-                        self.pending_shutdowns
-                            .get(plugin_id)?
-                            .issue
-                            .map(previous_cleanup_issue)
+                        self.pending_shutdowns.get(plugin_id)?.issue.map(|issue| {
+                            let lang = self.lang.get();
+                            previous_cleanup_issue(lang, tr(lang, issue))
+                        })
                     }),
                     last_shutdown_cleanup_invoked: entry.last_shutdown_cleanup_invoked,
                     timeline: entry.timeline.clone(),
@@ -1448,8 +1515,12 @@ fn node_has_handler(node: &NeutralNode, handler_id: u64) -> bool {
     }
 }
 
-fn previous_cleanup_issue(error: impl std::fmt::Display) -> String {
-    format!("Previous plugin client cleanup issue: {error}")
+fn previous_cleanup_issue(lang: Lang, error: &str) -> String {
+    trf(
+        lang,
+        "前回のプラグインクライアントのクリーンアップ時の問題: {0}",
+        &[error],
+    )
 }
 
 struct RuntimeShutdownOutcome {
@@ -1482,7 +1553,7 @@ impl PendingShutdown {
                     },
                     Err(error) => RuntimeShutdownOutcome {
                         cleanup_invoked: false,
-                        error: Some(format!("plugin runtime shutdown failed: {error}")),
+                        error: Some(error.to_string()),
                     },
                 };
                 let _ = done.send(outcome);
@@ -1491,7 +1562,7 @@ impl PendingShutdown {
             done: receiver,
             issue: helper
                 .is_err()
-                .then_some("plugin runtime shutdown thread could not start"),
+                .then_some("プラグインランタイムの終了処理用スレッドを起動できませんでした"),
             helper: helper.ok(),
             started_at,
         }
@@ -1500,7 +1571,7 @@ impl PendingShutdown {
     fn poll(&mut self) -> Option<RuntimeShutdownOutcome> {
         if !self.helper.as_ref()?.is_finished() {
             if self.started_at.elapsed() >= RUNTIME_SHUTDOWN_TIMEOUT {
-                self.issue = Some("plugin runtime shutdown timed out");
+                self.issue = Some("プラグインランタイムの終了処理がタイムアウトしました");
             }
             return None;
         }
@@ -1509,7 +1580,7 @@ impl PendingShutdown {
             Ok(outcome) => Some(outcome),
             Err(_) => {
                 // A disconnected sender alone is not confirmation. Keep the id blocked.
-                self.issue = Some("plugin runtime shutdown ended without confirmation");
+                self.issue = Some("プラグインランタイムの終了を確認できないまま処理が完了しました");
                 None
             }
         }
@@ -1745,6 +1816,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn app_requirement_errors_stay_recognizable_in_both_languages() {
+        let requirements = PluginRequirements {
+            app: Some(">=99.0.0".into()),
+            paseo: None,
+        };
+        for lang in [Lang::En, Lang::Ja] {
+            let message = check_app_requirements(lang, ID, Some(&requirements)).unwrap_err();
+            assert!(is_app_requirement_error(&message));
+            assert!(message.contains(match lang {
+                Lang::En => "requires Paseo app >=99.0.0",
+                Lang::Ja => "には Paseo アプリ >=99.0.0 が必要です",
+            }));
+        }
+    }
+
+    #[test]
     fn console_batches_queue_one_notification_until_drained() {
         let (events, updates) = channel();
         let waker: BridgeWaker = Arc::new(|| {});
@@ -1881,7 +1968,13 @@ mod tests {
         let entry = &state.entries[ID];
         assert!(entry.runtime.is_none());
         assert!(entry.pending_start.is_none());
-        assert!(entry.error.as_deref().unwrap().contains("SHA-256 mismatch"));
+        assert!(
+            entry
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("SHA-256 が一致しません")
+        );
         assert!(state.catalog_cache.is_empty());
         assert!(BundleCache::load(temp.path(), "server").is_empty());
     }
@@ -2169,7 +2262,7 @@ mod tests {
         assert!(entry.panels[&key("a")].tree.is_none());
         assert_eq!(
             entry.panels[&key("a")].error.as_deref(),
-            Some("Plugin unavailable")
+            Some("プラグインを利用できません")
         );
         state.replace_agents(vec![], membership("ws"));
         assert_ne!(tree(&state, "a").instance_id, a.instance_id);
@@ -2313,7 +2406,7 @@ mod tests {
                 .error
                 .as_ref()
                 .unwrap()
-                .contains("omitted")
+                .contains("含まれていません")
         );
     }
 
@@ -2380,7 +2473,7 @@ mod tests {
             if snapshot
                 .error
                 .as_deref()
-                .is_some_and(|message| message.contains("shutdown timed out"))
+                .is_some_and(|message| message.contains("終了処理がタイムアウトしました"))
             {
                 break;
             }

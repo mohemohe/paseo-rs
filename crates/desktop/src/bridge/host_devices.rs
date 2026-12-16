@@ -49,12 +49,13 @@ fn listeners(
 }
 
 async fn pairing(
+    lang: &LangHandle,
     client: &mut DaemonClient,
 ) -> Result<Option<DaemonGetPairingOfferResponsePayload>, String> {
     match client.daemon_pairing_offer().await {
         Ok(offer) => Ok(Some(offer)),
         Err(ClientError::Rpc { code: Some(code), .. }) if code == "mvp_unsupported" => Ok(None),
-        Err(error) => Err(connected_host_error(error)),
+        Err(error) => Err(connected_host_error(lang.get(), error)),
     }
 }
 
@@ -68,7 +69,7 @@ pub(super) async fn fetch(
         Ok(client) => client,
         Err(message) => return failed(events, waker, server_id, message),
     };
-    let status = host_settings::status(&mut client).await;
+    let status = host_settings::status(&connector.lang, &mut client).await;
     emit(
         events,
         waker,
@@ -79,7 +80,7 @@ pub(super) async fn fetch(
         .list_daemon_clients(false)
         .await
         .map(|response| response.sessions)
-        .map_err(connected_host_error);
+        .map_err(|e| connected_host_error(connector.lang.get(), e));
     emit(
         events,
         waker,
@@ -88,7 +89,7 @@ pub(super) async fn fetch(
 
     event(
         &server_id,
-        DevicePart::Pairing(pairing(&mut client).await),
+        DevicePart::Pairing(pairing(&connector.lang, &mut client).await),
     )
 }
 
@@ -103,7 +104,7 @@ pub(super) async fn set_tailscale(
             .await?
             .daemon_tailscale_set(enabled, confirmed)
             .await
-            .map_err(connected_host_error)
+            .map_err(|e| connected_host_error(connector.lang.get(), e))
     }
     .await;
     event(&server_id, DevicePart::Changed(enabled, result))

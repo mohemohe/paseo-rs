@@ -3,7 +3,7 @@ use crate::{
     State,
     bridge::BridgeCommand,
     composer,
-    i18n::{Lang, tr},
+    i18n::{Lang, tr, trf},
     sidebar_model::iso_millis,
     state::{Page, custom_host_label, host_display_label, host_id, send_host_command},
 };
@@ -237,20 +237,20 @@ pub fn cadence_label(cadence: &ScheduleCadence) -> String {
     }
 }
 
-pub fn relative_time(timestamp: &str, now: i64) -> String {
+pub fn relative_time(lang: Lang, timestamp: &str, now: i64) -> String {
     let Some(at) = iso_millis(timestamp) else {
         return timestamp.to_owned();
     };
     let ms = at.abs_diff(now);
     let duration = match ms {
-        0..1000 => return "now".to_owned(),
-        86_400_000.. => format!("{}d", ms / 86_400_000),
+        0..1000 => return tr(lang, "今").to_owned(),
+        86_400_000.. => trf(lang, "{0}日", &[&(ms / 86_400_000).to_string()]),
         _ => crate::timeline::format_duration(ms as i64),
     };
     if at > now {
-        format!("in {duration}")
+        trf(lang, "{0}後", &[&duration])
     } else {
-        format!("{duration} ago")
+        trf(lang, "{0}前", &[&duration])
     }
 }
 
@@ -260,10 +260,10 @@ fn short_agent(id: &str) -> String {
     id.chars().take(7).collect()
 }
 
-pub(crate) fn inspect_fields(record: &StoredSchedule, now: i64) -> Fields {
+pub(crate) fn inspect_fields(lang: Lang, record: &StoredSchedule, now: i64) -> Fields {
     let date = |at: &Option<String>| {
         at.as_deref()
-            .map_or_else(|| "—".into(), |v| relative_time(v, now))
+            .map_or_else(|| "—".into(), |v| relative_time(lang, v, now))
     };
     let cadence = match &record.cadence {
         ScheduleCadence::Cron {
@@ -299,14 +299,14 @@ pub(crate) fn inspect_fields(record: &StoredSchedule, now: i64) -> Fields {
         }
     }
     let status = match record.status {
-        ScheduleStatus::Active => "active",
-        ScheduleStatus::Paused => "paused",
-        ScheduleStatus::Completed => "completed",
+        ScheduleStatus::Active => tr(lang, "有効化済み"),
+        ScheduleStatus::Paused => tr(lang, "一時停止中"),
+        ScheduleStatus::Completed => tr(lang, "完了済み"),
     };
     fields.extend([
         ("Status", status.into()),
-        ("CreatedAt", relative_time(&record.created_at, now)),
-        ("UpdatedAt", relative_time(&record.updated_at, now)),
+        ("CreatedAt", relative_time(lang, &record.created_at, now)),
+        ("UpdatedAt", relative_time(lang, &record.updated_at, now)),
         ("NextRunAt", date(&record.next_run_at.0)),
         ("LastRunAt", date(&record.last_run_at.0)),
         ("PausedAt", date(&record.paused_at.0)),
@@ -323,16 +323,16 @@ pub(crate) fn inspect_fields(record: &StoredSchedule, now: i64) -> Fields {
     fields
 }
 
-pub(crate) fn log_fields(run: &paseo_protocol::ScheduleRun, now: i64) -> Fields {
+pub(crate) fn log_fields(lang: Lang, run: &paseo_protocol::ScheduleRun, now: i64) -> Fields {
     let status = match run.status {
-        ScheduleRunStatus::Running => "running",
-        ScheduleRunStatus::Succeeded => "succeeded",
-        ScheduleRunStatus::Failed => "failed",
+        ScheduleRunStatus::Running => tr(lang, "実行中"),
+        ScheduleRunStatus::Succeeded => tr(lang, "実行成功"),
+        ScheduleRunStatus::Failed => tr(lang, "失敗"),
     };
     vec![
         ("Run ID", run.id.clone()),
         ("Status", status.into()),
-        ("Started", relative_time(&run.started_at, now)),
+        ("Started", relative_time(lang, &run.started_at, now)),
         (
             "Agent",
             run.agent_id
@@ -848,7 +848,7 @@ impl State {
             form.error = Some(tr(self.settings.lang(), "ホストを選択してください").into());
             return;
         }
-        match form.request() {
+        match form.request(self.settings.lang()) {
             Ok(request) => {
                 if request.id().is_some_and(|id| {
                     self.schedules
@@ -998,7 +998,11 @@ impl State {
                         });
                         Ok(record)
                     }
-                    _ => Err(format!("Schedule not found: {id}")),
+                    _ => Err(trf(
+                        self.settings.lang(),
+                        "スケジュールが見つかりません: {0}",
+                        &[&id],
+                    )),
                 }));
             }
             return;
@@ -1333,11 +1337,11 @@ impl ScheduleForm {
         self.cron_expression = expression;
     }
 
-    pub(crate) fn request(&self) -> Result<Request, String> {
+    pub(crate) fn request(&self, lang: Lang) -> Result<Request, String> {
         let expression = self.cron_expression.trim();
         let changed = matches!(self.mode, FormMode::Create) || self.cadence_touched;
         if changed {
-            validate_cron(expression)?;
+            validate_cron(lang, expression)?;
         }
         let cadence = || ScheduleCadence::Cron {
             expression: expression.into(),
@@ -1347,7 +1351,7 @@ impl ScheduleForm {
             && self.existing_agent
         {
             if !changed {
-                return Err("Choose a new cadence".into());
+                return Err(tr(lang, "新しい実行間隔を選択してください").into());
             }
             return Ok(Request::Update(Box::new(ScheduleUpdateRequestPayload {
                 request_id: String::new(),
@@ -1364,10 +1368,10 @@ impl ScheduleForm {
         let prompt = self.prompt.trim();
         let cwd = self.cwd.trim();
         if prompt.is_empty() {
-            return Err("Enter a prompt".into());
+            return Err(tr(lang, "プロンプトを入力してください").into());
         }
         if cwd.is_empty() {
-            return Err("Choose a project".into());
+            return Err(tr(lang, "プロジェクトを選択してください").into());
         }
         let max_runs = match self.max_runs.trim() {
             "" => None,
@@ -1375,7 +1379,7 @@ impl ScheduleForm {
                 s.parse::<u64>()
                     .ok()
                     .filter(|n| *n > 0 && s.bytes().all(|c| c.is_ascii_digit()))
-                    .ok_or("Max runs must be a positive integer")?,
+                    .ok_or(tr(lang, "最大実行回数には正の整数を入力してください"))?,
             ),
         };
         let clean = |s: &str| (!s.trim().is_empty()).then(|| s.trim().to_owned());
@@ -1445,19 +1449,20 @@ impl ScheduleForm {
     }
 }
 
-pub fn validate_cron(expression: &str) -> Result<(), String> {
+pub fn validate_cron(lang: Lang, expression: &str) -> Result<(), String> {
     let bounds = [
-        ("minute", 0, 59),
-        ("hour", 0, 23),
-        ("day-of-month", 1, 31),
-        ("month", 1, 12),
-        ("day-of-week", 0, 6),
+        ("分", 0, 59),
+        ("時", 0, 23),
+        ("日", 1, 31),
+        ("月", 1, 12),
+        ("曜日", 0, 6),
     ];
     let fields: Vec<_> = expression.split_whitespace().collect();
     if fields.len() != bounds.len() {
-        return Err("Cron expressions must have 5 fields".into());
+        return Err(tr(lang, "cron 式には5つのフィールドが必要です").into());
     }
     for (field, (name, min, max)) in fields.into_iter().zip(bounds) {
+        let name = tr(lang, name);
         let number = |s: &str| {
             s.parse::<u8>()
                 .ok()
@@ -1465,14 +1470,14 @@ pub fn validate_cron(expression: &str) -> Result<(), String> {
         };
         for part in field.split(',') {
             if part.is_empty() {
-                return Err(format!("Invalid cron {name} field"));
+                return Err(trf(lang, "cron 式の「{0}」フィールドが無効です", &[name]));
             }
             let base = if let Some((base, step)) = part.split_once('/') {
                 if !step
                     .parse::<usize>()
                     .is_ok_and(|n| n > 0 && n.to_string() == step)
                 {
-                    return Err(format!("Invalid cron {name} step"));
+                    return Err(trf(lang, "cron 式の「{0}」のステップが無効です", &[name]));
                 }
                 base
             } else {
@@ -1483,13 +1488,15 @@ pub fn validate_cron(expression: &str) -> Result<(), String> {
             }
             if let Some((a, b)) = base.split_once('-') {
                 if !matches!((number(a), number(b)), (Some(start), Some(end)) if start <= end) {
-                    return Err(format!("Invalid cron {name} range"));
+                    return Err(trf(lang, "cron 式の「{0}」の範囲が無効です", &[name]));
                 }
             } else if number(base).is_none() {
-                return Err(format!("Invalid cron {name} value"));
+                return Err(trf(lang, "cron 式の「{0}」の値が無効です", &[name]));
             } else if part.contains('/') {
-                return Err(format!(
-                    "Invalid cron {name} step: use * or a range before /"
+                return Err(trf(
+                    lang,
+                    "cron 式の「{0}」のステップが無効です: / の前に * または範囲を指定してください",
+                    &[name],
                 ));
             }
         }
@@ -1694,14 +1701,22 @@ mod tests {
         let mut form = valid_form();
         for preset in CadencePreset::ALL {
             form.set_preset(preset);
-            assert!(form.request().is_ok());
+            assert!(form.request(Lang::Ja).is_ok());
             if let Some(expression) = preset.expression() {
                 assert_eq!(CadencePreset::from_expression(expression), preset);
             }
         }
         form.set_expression("*/5,59 00-23/2 1,31 1-12 0,6".into());
         assert_eq!(form.cadence_preset, CadencePreset::Custom);
-        assert!(form.request().is_ok());
+        assert!(form.request(Lang::Ja).is_ok());
+        assert_eq!(
+            validate_cron(Lang::En, "* * * * 7").unwrap_err(),
+            "Invalid cron day-of-week value"
+        );
+        assert_eq!(
+            validate_cron(Lang::Ja, "* * * * 7").unwrap_err(),
+            "cron 式の「曜日」の値が無効です"
+        );
         for expr in [
             "",
             "* * * *",
@@ -1720,7 +1735,7 @@ mod tests {
             "* * * * mon",
         ] {
             form.set_expression(expr.into());
-            assert!(form.request().is_err(), "{expr}");
+            assert!(form.request(Lang::Ja).is_err(), "{expr}");
         }
     }
 
@@ -1729,20 +1744,20 @@ mod tests {
         let mut form = valid_form();
         for limit in ["0", "-2", "1.5", "2x", "18446744073709551616"] {
             form.max_runs = limit.into();
-            assert!(form.request().is_err(), "{limit}");
+            assert!(form.request(Lang::Ja).is_err(), "{limit}");
         }
         form.max_runs.clear();
         form.prompt = "  ".into();
-        assert!(form.request().is_err());
+        assert!(form.request(Lang::Ja).is_err());
         form.prompt = "Run".into();
         form.cwd.clear();
-        assert!(form.request().is_err());
+        assert!(form.request(Lang::Ja).is_err());
     }
 
     #[test]
     fn create_sets_claude_defaults_and_optional_title() {
         let mut form = valid_form();
-        let Request::Create(defaults) = form.request().unwrap() else {
+        let Request::Create(defaults) = form.request(Lang::Ja).unwrap() else {
             panic!()
         };
         assert_eq!(
@@ -1764,7 +1779,7 @@ mod tests {
         form.model = Some("sonnet".into());
         form.mode_id = Some("plan".into());
         form.max_runs = "2".into();
-        let Request::Create(create) = form.request().unwrap() else {
+        let Request::Create(create) = form.request(Lang::Ja).unwrap() else {
             panic!()
         };
         assert_eq!(create.prompt, "Check logs");
@@ -1791,7 +1806,7 @@ mod tests {
         let before = form.cron_expression.clone();
         form.set_preset(CadencePreset::EveryHour);
         assert_eq!(before, form.cron_expression);
-        let Request::Update(update) = form.request().unwrap() else {
+        let Request::Update(update) = form.request(Lang::Ja).unwrap() else {
             panic!()
         };
         assert_eq!(json!(update)["cadence"]["expression"], "0 * * * *");
@@ -1840,7 +1855,7 @@ mod tests {
         form.max_runs.clear();
         form.model = None;
         form.mode_id = None;
-        let Request::Update(update) = form.request().unwrap() else {
+        let Request::Update(update) = form.request(Lang::Ja).unwrap() else {
             panic!()
         };
         assert_eq!(
@@ -1858,7 +1873,7 @@ mod tests {
         let row = summary(json!({"type":"agent","agentId":"a1"}));
         let mut form = ScheduleForm::edit(&row);
         form.set_preset(CadencePreset::Mondays9);
-        let Request::Update(update) = form.request().unwrap() else {
+        let Request::Update(update) = form.request(Lang::Ja).unwrap() else {
             panic!()
         };
         assert_eq!(
@@ -1903,7 +1918,7 @@ mod tests {
             }),
             "Every 1 hour"
         );
-        assert_eq!(relative_time("1970-01-01T00:01:00Z", 0), "in 1m");
+        assert_eq!(relative_time(Lang::En, "1970-01-01T00:01:00Z", 0), "in 1m");
     }
 
     #[test]
@@ -1976,14 +1991,14 @@ mod tests {
             "endedAt":null,"status":"failed","agentId":"abcdefghi","output":"partial","error":"failed"
         })));
         let mut record: StoredSchedule = serde_json::from_value(data).unwrap();
-        let fields = inspect_fields(&record, 0);
+        let fields = inspect_fields(Lang::Ja, &record, 0);
         assert!(fields.contains(&("ArchiveOnFinish", "true".into())));
         assert!(fields.contains(&("RunCount", "2".into())));
         record.target = ScheduleTarget::Agent {
             agent_id: "abc".into(),
         };
         assert!(
-            !inspect_fields(&record, 0)
+            !inspect_fields(Lang::Ja, &record, 0)
                 .iter()
                 .any(|(key, _)| *key == "ArchiveOnFinish")
         );
@@ -2008,8 +2023,11 @@ mod tests {
         assert_eq!(details.tab, DetailsTab::Logs);
         let record = details.record.unwrap().unwrap();
         assert_eq!(record.runs[0].id, "02");
+        let japanese = log_fields(Lang::Ja, &record.runs[0], 180_000);
+        assert!(japanese.contains(&("Status", "失敗".into())));
+        assert!(japanese.contains(&("Error", "failed".into())));
         assert_eq!(
-            log_fields(&record.runs[0], 180_000),
+            log_fields(Lang::En, &record.runs[0], 180_000),
             [
                 ("Run ID", "02".into()),
                 ("Status", "failed".into()),

@@ -40,7 +40,7 @@ use crate::bridge::{
     AddProjectAction, AddProjectResult, BridgeEvent, HistoryQuery, LabelSubscription, ProjectReply,
     WorkspaceAction,
 };
-
+use crate::i18n::{Lang, LangHandle, tr, trf};
 use crate::sidebar_model::{
     CheckStatus, ChecksStatus, DiffStat, PrState, ProjectInfo, PullRequestHint, StatusBucket,
     UsageBalanceView, UsageDetailView, UsageGlyph, UsageReportView, UsageTone, UsageWindowView,
@@ -254,6 +254,7 @@ impl CheckoutFacts {
 /// The sidebar requests in flight on one connection and the usage reports read on it.
 #[derive(Debug, Default)]
 pub(crate) struct SidebarRequests {
+    lang: LangHandle,
     pub(crate) labels: Option<LabelSubscription>,
     pending: BTreeMap<String, Pending>,
     project_actions: BTreeMap<String, PendingProjectAction>,
@@ -283,6 +284,13 @@ struct PendingProjectAction {
 }
 
 impl SidebarRequests {
+    pub(crate) fn new(lang: LangHandle) -> Self {
+        Self {
+            lang,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn add_project_request(
         &mut self,
         action: AddProjectAction,
@@ -295,7 +303,8 @@ impl SidebarRequests {
                 Some(request)
             }
             Err(error) => {
-                reply.send(Err(error));
+                // Only locally built validation errors reach this branch.
+                reply.send(Err(tr(self.lang.get(), &error).to_owned()));
                 None
             }
         }
@@ -310,7 +319,11 @@ impl SidebarRequests {
             return false;
         };
         if let Some(reply) = self.add_projects.remove(id) {
-            reply.send(AddProjectResult::response(message, register));
+            reply.send(AddProjectResult::response(
+                message,
+                register,
+                self.lang.get(),
+            ));
         }
         true
     }
@@ -363,7 +376,7 @@ impl SidebarRequests {
             target.reply.send(if let Some(error) = error {
                 Err(error.clone())
             } else if !accepted || project != &target.project_id {
-                Err("Project action failed".into())
+                Err(tr(self.lang.get(), "プロジェクトの操作に失敗しました").into())
             } else {
                 Ok(data)
             });
@@ -421,7 +434,7 @@ impl SidebarRequests {
         let result = if let Some(error) = response.error.as_option() {
             Err(error.clone())
         } else if !response.accepted || response.project_id != target.project_id {
-            Err("プロジェクトの削除に失敗しました".into())
+            Err(tr(self.lang.get(), "プロジェクトの削除に失敗しました").into())
         } else {
             Ok(())
         };
@@ -544,7 +557,7 @@ impl SidebarRequests {
         self.pending.remove(id);
         Some(BridgeEvent::History {
             request_id: id.to_owned(),
-            entries: history_entries(entries),
+            entries: history_entries(entries, self.lang.get()),
             next: page
                 .next_cursor
                 .as_option()
@@ -685,7 +698,9 @@ impl SidebarRequests {
             let Some(Pending::Action(action)) = self.pending.remove(id) else {
                 return None;
             };
-            observed.events.push(action.finish(Ok(message)));
+            observed
+                .events
+                .push(action.finish(Ok(message), self.lang.get()));
             return Some(observed);
         }
         match message {
@@ -714,7 +729,11 @@ impl SidebarRequests {
                         });
                     }
                     (None, None) => observed.events.push(BridgeEvent::WorkspaceCreateFailed {
-                        message: "The daemon created no workspace".to_owned(),
+                        message: tr(
+                            self.lang.get(),
+                            "デーモンがワークスペースを作成しませんでした",
+                        )
+                        .to_owned(),
                     }),
                 }
             }
@@ -801,7 +820,11 @@ impl SidebarRequests {
                 let result = if let Some(error) = payload.error.as_option() {
                     Err(error.message.clone())
                 } else if payload.diff_too_large == Some(true) && payload.files.is_empty() {
-                    Err("差分が大きすぎるためファイルを取得できません".into())
+                    Err(tr(
+                        self.lang.get(),
+                        "差分が大きすぎるためファイルを取得できません",
+                    )
+                    .into())
                 } else {
                     Ok(payload
                         .files
@@ -848,7 +871,10 @@ impl SidebarRequests {
                         .error
                         .as_option()
                         .map(|error| error.message.clone())
-                        .unwrap_or_else(|| format!("{} failed", action.label()))
+                        .unwrap_or_else(|| {
+                            let lang = self.lang.get();
+                            trf(lang, "{0}に失敗しました", &[tr(lang, action.label())])
+                        })
                 });
                 self.refresh_checkout = Some(cwd);
                 observed.events.push(BridgeEvent::GitActionFinished {
@@ -878,7 +904,7 @@ impl SidebarRequests {
                 {
                     labels.refresh();
                 }
-                action.reject(message)
+                action.reject(message, self.lang.get())
             }
             Pending::Pin { workspace_id } => BridgeEvent::WorkspacePinFinished {
                 workspace_id,
@@ -959,8 +985,13 @@ impl SidebarRequests {
     }
 
     fn usage_event(&self) -> BridgeEvent {
+        let lang = self.lang.get();
         BridgeEvent::UsageReports {
-            reports: self.usage.iter().map(usage_report_view).collect(),
+            reports: self
+                .usage
+                .iter()
+                .map(|entry| usage_report_view(entry, lang))
+                .collect(),
         }
     }
 }
@@ -1051,10 +1082,14 @@ fn wire_tone(tone: &WireTone) -> Option<UsageTone> {
     }
 }
 
-fn problem_text(problem: &UsageProblem) -> String {
+fn problem_text(problem: &UsageProblem, lang: Lang) -> String {
     match problem {
-        UsageProblem::Expired { .. } => "ログインの有効期限が切れています".to_owned(),
-        UsageProblem::Rejected { status, .. } => format!("ログインが拒否されました ({status})"),
+        UsageProblem::Expired { .. } => tr(lang, "ログインの有効期限が切れています").to_owned(),
+        UsageProblem::Rejected { status, .. } => trf(
+            lang,
+            "ログインが拒否されました ({0})",
+            &[&status.to_string()],
+        ),
         UsageProblem::NoQuota { detail } => detail.clone(),
     }
 }
@@ -1100,7 +1135,7 @@ fn legacy_usage_report(provider: &ProviderUsage, fetched_at: &str) -> UsageRepor
 
 /// The UI's view of one usage report: the latest available windows, or those of the last
 /// successful read when the latest failed (upstream `resolveUsageSnapshot`).
-pub(crate) fn usage_report_view(entry: &UsageReportEntry) -> UsageReportView {
+pub(crate) fn usage_report_view(entry: &UsageReportEntry, lang: Lang) -> UsageReportView {
     let (report, problem, has_error) = match &entry.report {
         UsageEntryReport::Available(report) => (Some(report), None, false),
         UsageEntryReport::Error(error) => (
@@ -1116,7 +1151,7 @@ pub(crate) fn usage_report_view(entry: &UsageReportEntry) -> UsageReportView {
                 .last_successful
                 .as_ref()
                 .map(|last| &last.report.report),
-            Some(problem_text(problem)),
+            Some(problem_text(problem, lang)),
             false,
         ),
         UsageEntryReport::NotFetched => (None, None, false),
@@ -1477,7 +1512,10 @@ fn agent_status_label(snapshot: &AgentSnapshot) -> &'static str {
 }
 
 /// The 履歴 rows in the requested sort order.
-pub(crate) fn history_entries(entries: &[AgentDirectoryResponseEntry]) -> Vec<HistoryEntry> {
+pub(crate) fn history_entries(
+    entries: &[AgentDirectoryResponseEntry],
+    lang: Lang,
+) -> Vec<HistoryEntry> {
     entries
         .iter()
         .map(|entry| {
@@ -1499,7 +1537,7 @@ pub(crate) fn history_entries(entries: &[AgentDirectoryResponseEntry]) -> Vec<Hi
                     .as_option()
                     .filter(|title| !title.trim().is_empty())
                     .cloned()
-                    .unwrap_or_else(|| "新しいセッション".to_owned()),
+                    .unwrap_or_else(|| tr(lang, "新しいセッション").to_owned()),
                 provider: crate::bridge::provider_label(&agent.provider),
                 status_label: agent_status_label(agent).to_owned(),
                 archived: agent.archived_at.as_value().is_some(),
@@ -2078,7 +2116,7 @@ mod tests {
             "details":[{"id":"d","label":"Plan","value":"Max","tone":"danger"}]
         });
         entry.report = UsageEntryReport::Available(serde_json::from_value(available).unwrap());
-        let report = usage_report_view(&entry);
+        let report = usage_report_view(&entry, Lang::Ja);
         let w = &report.windows[0];
         assert_eq!(w.source_id, entry.source_id);
         assert_eq!(w.used_pct, Some(25.));
@@ -2241,7 +2279,7 @@ mod tests {
                 Some(false),
             ))
             .expect("streamed");
-        let report = usage_report_view(&sidebar.usage[0]);
+        let report = usage_report_view(&sidebar.usage[0], Lang::Ja);
         let mut prefs = crate::preferences::UsagePrefs::default();
         assert!(!report.is_visible(&prefs));
         prefs.card_visibility.insert(report.id.clone(), true);

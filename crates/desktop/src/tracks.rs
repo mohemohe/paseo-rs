@@ -2,6 +2,7 @@
 use crate::{
     State,
     bridge::{BridgeCommand, TrackCommand, TrackEvent},
+    i18n::{Lang, tr},
     state::{AgentStatus, ShellMenu, TimelineEntry, select_agent},
     timeline,
 };
@@ -64,7 +65,19 @@ pub(crate) struct ChildTimeline {
     buffered: Vec<(String, u64, TimelineEntry)>,
 }
 
-fn provider_row(row: &ProviderSubagentDescriptor) -> ChildRow {
+// Keep the raw statuses for progress tracking and child timeline matching.
+pub(crate) fn status_label(lang: Lang, status: &'static str) -> &'static str {
+    match status {
+        "running" => tr(lang, "実行中"),
+        "completed" => tr(lang, "完了済み"),
+        "failed" => tr(lang, "失敗"),
+        "canceled" => tr(lang, "キャンセル済み"),
+        "waiting" => tr(lang, "待機"),
+        _ => status,
+    }
+}
+
+fn provider_row(lang: Lang, row: &ProviderSubagentDescriptor) -> ChildRow {
     fn label(value: &Option<String>) -> Option<&str> {
         value
             .as_deref()
@@ -76,7 +89,10 @@ fn provider_row(row: &ProviderSubagentDescriptor) -> ChildRow {
     let title = label(&row.title);
     ChildRow {
         id: row.id.clone(),
-        title: description.or(title).unwrap_or("Claude subagent").into(),
+        title: description
+            .or(title)
+            .unwrap_or_else(|| tr(lang, "Claude サブエージェント"))
+            .into(),
         subtitle: label(&row.subtitle)
             .or(description.and(title))
             .map(str::to_owned),
@@ -143,7 +159,7 @@ impl State {
             .get(&parent.id)
             .into_iter()
             .flat_map(|p| p.providers.iter())
-            .map(provider_row);
+            .map(|row| provider_row(self.settings.lang(), row));
         let local = self
             .visible_workspaces()
             .flat_map(|w| &w.agents)
@@ -408,7 +424,7 @@ impl State {
                     .as_mut()
                     .filter(|c| c.parent == row.parent_agent_id && c.id == row.id)
                 {
-                    let updated = provider_row(&row);
+                    let updated = provider_row(self.settings.lang(), &row);
                     c.title = updated.title;
                     c.status = updated.status;
                 }

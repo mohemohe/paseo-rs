@@ -4,6 +4,7 @@ use super::{
     BridgeCommand, ComposerDraftKey, State, TimelineEntry, TimelineKind, VisibleError,
     turn_overlay::TurnOverlay,
 };
+use crate::i18n::tr;
 use paseo_protocol::AgentRewindMode;
 use rune::Tx;
 
@@ -75,7 +76,7 @@ impl State {
             .is_some_and(|commands| commands.send(command).is_ok())
         {
             self.turn_overlay.dismiss();
-            self.rewind_error(DISCONNECTED.to_owned());
+            self.rewind_error(tr(self.settings.lang(), DISCONNECTED).to_owned());
             return;
         }
         self.pending_rewinds.insert(
@@ -90,7 +91,7 @@ impl State {
 
     fn rewind_error(&mut self, message: String) {
         self.visible_error = Some(VisibleError {
-            title: "巻き戻しに失敗しました".to_owned(),
+            title: tr(self.settings.lang(), "巻き戻しに失敗しました").to_owned(),
             message,
         });
     }
@@ -102,7 +103,7 @@ impl State {
         }
         if !self.pending_rewinds.is_empty() {
             self.pending_rewinds.clear();
-            self.rewind_error(DISCONNECTED.to_owned());
+            self.rewind_error(tr(self.settings.lang(), DISCONNECTED).to_owned());
         }
     }
 

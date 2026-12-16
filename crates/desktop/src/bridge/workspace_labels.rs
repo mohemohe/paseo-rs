@@ -14,6 +14,7 @@ use tokio::time::Instant;
 
 use super::{BridgeEvent, DirectoryRetry, WorkspaceActionEvent};
 use crate::bridge_sidebar::SidebarObserved;
+use crate::i18n::{LangHandle, tr};
 
 // Upstream's DEFAULT_SESSION_RPC_TIMEOUT_MS applies to workspace.label.list.request.
 const LABEL_LIST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -86,6 +87,7 @@ impl LabelReplica {
 
 #[derive(Debug)]
 pub(crate) struct LabelSubscription {
+    lang: LangHandle,
     pub(super) replica: LabelReplica,
     subscribe: SubscribeRequest,
     active: Option<String>,
@@ -96,8 +98,13 @@ pub(crate) struct LabelSubscription {
 }
 
 impl LabelSubscription {
-    pub(super) fn new(subscribe: SubscribeRequest, replica: LabelReplica) -> Self {
+    pub(super) fn new(
+        subscribe: SubscribeRequest,
+        replica: LabelReplica,
+        lang: LangHandle,
+    ) -> Self {
         Self {
+            lang,
             replica,
             subscribe,
             active: None,
@@ -163,7 +170,7 @@ impl LabelSubscription {
         self.pending = None;
         self.retry.schedule(Instant::now());
         Some(BridgeEvent::Error {
-            title: "ラベルを読み込めません".to_owned(),
+            title: tr(self.lang.get(), "ラベルを読み込めません").to_owned(),
             message: message.to_owned(),
         })
     }
@@ -243,6 +250,7 @@ mod tests {
                 subscription_id: None,
             },
             replica,
+            LangHandle::default(),
         )
     }
 

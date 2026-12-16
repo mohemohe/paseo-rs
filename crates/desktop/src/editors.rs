@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver};
 
+use crate::i18n::{Lang, tr, trf};
 use crate::state::EditorTarget;
 
 struct EditorSpec {
@@ -217,21 +218,30 @@ pub(crate) fn xcode_project(root: &Path) -> Option<PathBuf> {
 
 /// Opens `path` in the editor `editor_id` with macOS `open`. The child is reaped on its own
 /// thread so the UI never waits for it.
-pub(crate) fn launch(editor_id: &str, path: &str) -> Result<Receiver<Result<(), String>>, String> {
+pub(crate) fn launch(
+    lang: Lang,
+    editor_id: &str,
+    path: &str,
+) -> Result<Receiver<Result<(), String>>, String> {
     let spec = EDITORS
         .iter()
         .find(|spec| spec.id == editor_id)
-        .ok_or_else(|| format!("Unknown editor: {editor_id}"))?;
+        .ok_or_else(|| trf(lang, "不明なエディタです: {0}", &[editor_id]))?;
     if !Path::new(path).is_dir() {
-        return Err(format!("The workspace directory does not exist: {path}"));
+        return Err(trf(
+            lang,
+            "ワークスペースのディレクトリが存在しません: {0}",
+            &[path],
+        ));
     }
     if editor_id == "xcode" {
         let root = PathBuf::from(path);
-        return watch_launch(spec.label, move || {
+        return watch_launch(lang, spec.label, move || {
             let document = xcode_project(&root).ok_or_else(|| {
-                format!(
-                    "Xcode で開けるプロジェクトがありません（{}）",
-                    root.display()
+                trf(
+                    lang,
+                    "Xcode で開けるプロジェクトがありません（{0}）",
+                    &[&root.display().to_string()],
                 )
             })?;
             workspace_command(application(spec), &document)
@@ -240,25 +250,31 @@ pub(crate) fn launch(editor_id: &str, path: &str) -> Result<Receiver<Result<(), 
         });
     }
     launch_command(
+        lang,
         workspace_command(application(spec), Path::new(path)),
         spec.label,
     )
 }
 
 fn launch_command(
+    lang: Lang,
     mut command: Command,
     label: &str,
 ) -> Result<Receiver<Result<(), String>>, String> {
-    let child = command
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("Could not start {label}: {error}"))?;
-    watch_launch(label, move || {
+    let child = command.stderr(Stdio::piped()).spawn().map_err(|error| {
+        trf(
+            lang,
+            "{0}を起動できませんでした: {1}",
+            &[label, &error.to_string()],
+        )
+    })?;
+    watch_launch(lang, label, move || {
         child.wait_with_output().map_err(|error| error.to_string())
     })
 }
 
 fn watch_launch(
+    lang: Lang,
     label: &str,
     run: impl FnOnce() -> Result<std::process::Output, String> + Send + 'static,
 ) -> Result<Receiver<Result<(), String>>, String> {
@@ -274,67 +290,99 @@ fn watch_launch(
                 Err(if !stderr.trim().is_empty() {
                     stderr.trim().to_owned()
                 } else if let Some(code) = output.status.code() {
-                    format!("open exited with status {code}")
+                    trf(
+                        lang,
+                        "open がステータス {0} で終了しました",
+                        &[&code.to_string()],
+                    )
                 } else {
-                    "open was terminated by a signal".to_owned()
+                    tr(lang, "open がシグナルにより終了しました").to_owned()
                 })
             });
             let _ = send.send(result);
         })
-        .map_err(|error| format!("Could not watch {label}: {error}"))?;
+        .map_err(|error| {
+            trf(
+                lang,
+                "{0}を監視できませんでした: {1}",
+                &[label, &error.to_string()],
+            )
+        })?;
     Ok(receive)
 }
 
 /// Opens an `https` link in the default browser with macOS `open` (upstream
 /// `openExternalUrl`). The child is reaped on its own thread.
-pub(crate) fn open_url(url: &str) -> Result<(), String> {
+pub(crate) fn open_url(lang: Lang, url: &str) -> Result<(), String> {
     if !url.starts_with("https://") {
-        return Err(format!("Refusing to open a non-https link: {url}"));
+        return Err(trf(lang, "HTTPS 以外のリンクは開けません: {0}", &[url]));
     }
-    spawn_url(url)
+    spawn_url(lang, url)
 }
 
-pub(crate) fn open_browser_url(url: &str) -> Result<(), String> {
-    let url =
-        crate::browser::validated_url(url).ok_or("HTTP または HTTPS の URL を入力してください")?;
-    spawn_url(&url)
+pub(crate) fn open_browser_url(lang: Lang, url: &str) -> Result<(), String> {
+    let url = crate::browser::validated_url(url)
+        .ok_or_else(|| tr(lang, "HTTP または HTTPS の URL を入力してください"))?;
+    spawn_url(lang, &url)
 }
 
-fn spawn_url(url: &str) -> Result<(), String> {
-    let mut child = Command::new("open")
-        .arg(url)
-        .spawn()
-        .map_err(|error| format!("Could not open {url}: {error}"))?;
+fn spawn_url(lang: Lang, url: &str) -> Result<(), String> {
+    let mut child = Command::new("open").arg(url).spawn().map_err(|error| {
+        trf(
+            lang,
+            "{0}を開けませんでした: {1}",
+            &[url, &error.to_string()],
+        )
+    })?;
     std::thread::Builder::new()
         .name("paseo-desktop-open-url".to_owned())
         .spawn(move || {
             let _ = child.wait();
         })
-        .map_err(|error| format!("Could not watch the browser launch: {error}"))?;
+        .map_err(|error| {
+            trf(
+                lang,
+                "ブラウザの起動を監視できませんでした: {0}",
+                &[&error.to_string()],
+            )
+        })?;
     Ok(())
 }
 
 /// The file a reply's file link names: `~/` expands to the home directory and a relative path
 /// is taken from the workspace directory. It must exist.
-pub(crate) fn resolve_file(workspace: Option<&str>, path: &str) -> Result<PathBuf, String> {
+pub(crate) fn resolve_file(
+    lang: Lang,
+    workspace: Option<&str>,
+    path: &str,
+) -> Result<PathBuf, String> {
     let resolved = if let Some(rest) = path.strip_prefix("~/") {
-        let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
+        let home = std::env::var_os("HOME").ok_or_else(|| tr(lang, "HOME が設定されていません"))?;
         Path::new(&home).join(rest)
     } else if Path::new(path).is_absolute() {
         PathBuf::from(path)
     } else {
-        let workspace = workspace.ok_or_else(|| format!("No workspace to open {path} from"))?;
+        let workspace = workspace
+            .ok_or_else(|| trf(lang, "{0}を開くためのワークスペースがありません", &[path]))?;
         Path::new(workspace).join(path)
     };
     // `open` reads an operand that starts with `-` as an option: only an absolute path (as a
     // relative workspace directory would not give) goes to it.
     if !resolved.is_absolute() {
-        return Err(format!("Not an absolute path: {}", resolved.display()));
+        return Err(trf(
+            lang,
+            "絶対パスではありません: {0}",
+            &[&resolved.display().to_string()],
+        ));
     }
     if resolved.exists() {
         Ok(resolved)
     } else {
-        Err(format!("The file does not exist: {}", resolved.display()))
+        Err(trf(
+            lang,
+            "ファイルが存在しません: {0}",
+            &[&resolved.display().to_string()],
+        ))
     }
 }
 
@@ -356,22 +404,33 @@ fn file_open_args(editor_id: Option<&str>) -> Vec<&'static str> {
 /// Opens a reply's file link locally (upstream `useAssistantFileLinkActions().open`): in the
 /// preferred code editor, or revealed in Finder.
 pub(crate) fn open_file(
+    lang: Lang,
     editor_id: Option<&str>,
     workspace: Option<&str>,
     path: &str,
 ) -> Result<(), String> {
-    let resolved = resolve_file(workspace, path)?;
+    let resolved = resolve_file(lang, workspace, path)?;
     let mut command = Command::new("open");
     command.args(file_open_args(editor_id)).arg(&resolved);
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("Could not open {}: {error}", resolved.display()))?;
+    let mut child = command.spawn().map_err(|error| {
+        trf(
+            lang,
+            "{0}を開けませんでした: {1}",
+            &[&resolved.display().to_string(), &error.to_string()],
+        )
+    })?;
     std::thread::Builder::new()
         .name("paseo-desktop-open-file".to_owned())
         .spawn(move || {
             let _ = child.wait();
         })
-        .map_err(|error| format!("Could not watch the file launch: {error}"))?;
+        .map_err(|error| {
+            trf(
+                lang,
+                "ファイルを開く処理を監視できませんでした: {0}",
+                &[&error.to_string()],
+            )
+        })?;
     Ok(())
 }
 
@@ -409,7 +468,10 @@ mod tests {
     fn run_script(script: &str) -> Result<(), String> {
         let mut command = Command::new("sh");
         command.args(["-c", script]);
-        launch_command(command, "test").unwrap().recv().unwrap()
+        launch_command(Lang::En, command, "test")
+            .unwrap()
+            .recv()
+            .unwrap()
     }
 
     #[test]
@@ -432,7 +494,9 @@ mod tests {
 
     #[test]
     fn reports_spawn_failure_immediately() {
-        assert!(launch_command(Command::new("/definitely/missing/editor"), "test").is_err());
+        assert!(
+            launch_command(Lang::En, Command::new("/definitely/missing/editor"), "test").is_err()
+        );
     }
 
     #[test]
@@ -470,8 +534,8 @@ mod tests {
             ]
         );
         assert_eq!(editors[3].application, Some("PyCharm CE"));
-        assert!(launch("emacs", "/").is_err());
-        assert!(launch("finder", "/definitely/not/a/paseo/workspace").is_err());
+        assert!(launch(Lang::En, "emacs", "/").is_err());
+        assert!(launch(Lang::En, "finder", "/definitely/not/a/paseo/workspace").is_err());
     }
 
     #[test]
@@ -536,14 +600,14 @@ mod tests {
         std::fs::write(dir.join("src/a.rs"), "").expect("temp file");
         let workspace = dir.to_str().expect("utf-8 temp dir");
         assert_eq!(
-            resolve_file(Some(workspace), "src/a.rs").ok(),
+            resolve_file(Lang::En, Some(workspace), "src/a.rs").ok(),
             Some(dir.join("src/a.rs"))
         );
-        assert!(resolve_file(Some(workspace), "src/missing.rs").is_err());
-        assert!(resolve_file(None, "src/a.rs").is_err());
+        assert!(resolve_file(Lang::En, Some(workspace), "src/missing.rs").is_err());
+        assert!(resolve_file(Lang::En, None, "src/a.rs").is_err());
         // A relative workspace directory never yields an operand `open` could read as an option.
-        assert!(resolve_file(Some("-n"), "src/a.rs").is_err());
-        assert!(open_file(Some("vscode"), Some(workspace), "src/missing.rs").is_err());
+        assert!(resolve_file(Lang::En, Some("-n"), "src/a.rs").is_err());
+        assert!(open_file(Lang::En, Some("vscode"), Some(workspace), "src/missing.rs").is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 

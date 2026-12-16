@@ -987,7 +987,7 @@ fn plugin_row(state: &State, plugin: &PluginInstallation, selected: bool, t: &Th
     if failed {
         name_line.push_child(
             text(if compatibility_error.is_some() {
-                "Failed"
+                PluginStatus::Failed.label(lang)
             } else {
                 tr(lang, "失敗")
             })
@@ -1218,7 +1218,8 @@ fn plugin_settings_content(state: &State, plugin: &PluginInstallation, t: &Theme
     }
     let active = state.active_settings_screen()?;
     let screens = state.plugin_settings_screens();
-    let mut content = section(format!("plugin-settings-{}", plugin.id), "Settings", t);
+    let lang = state.settings.lang();
+    let mut content = section(format!("plugin-settings-{}", plugin.id), tr(lang, "設定"), t);
     if screens.len() > 1 {
         let mut tabs = row()
             .key("plugin-settings-tabs")
@@ -1270,7 +1271,12 @@ fn plugin_settings_content(state: &State, plugin: &PluginInstallation, t: &Theme
         content.push_child(tabs);
     }
     if let Some(error) = &active.error {
-        content.push_child(text(error.clone()).color(t.status_danger).w_full().wrap());
+        content.push_child(
+            text(crate::plugin_view::panel_error(lang, error))
+                .color(t.status_danger)
+                .w_full()
+                .wrap(),
+        );
     } else if let Some(tree) = &active.tree {
         content.push_child(render_panel_tree(
             tree,
@@ -1512,13 +1518,13 @@ fn runtime_rows(state: &State, plugin: &PluginInstallation, t: &Theme) -> Vec<El
             .plugin_runtime_details
             .get(&plugin.id)
             .and_then(|details| details.cleanup_error.as_deref());
-        let status = match error {
-            Some(error) => format!("failed: {error}"),
-            None => "completed".to_owned(),
+        let message = match error {
+            Some(error) => trf(lang, "前回のランタイムのクリーンアップに失敗しました: {0}", &[error]),
+            None => tr(lang, "前回のランタイムのクリーンアップが完了しました").to_owned(),
         };
         rows.push(message_row(
             format!("plugin-cleanup-status-{}", plugin.id),
-            format!("Previous runtime cleanup: {status}"),
+            message,
             if error.is_some() {
                 t.status_danger
             } else {
@@ -1530,7 +1536,7 @@ fn runtime_rows(state: &State, plugin: &PluginInstallation, t: &Theme) -> Vec<El
     if let Some(error) = &runtime.error {
         rows.push(message_row(
             key("error"),
-            format!("Plugin client error: {error}"),
+            trf(lang, "プラグインクライアントのエラー: {0}", &[error]),
             t.status_danger,
             true,
         ));
@@ -1538,9 +1544,10 @@ fn runtime_rows(state: &State, plugin: &PluginInstallation, t: &Theme) -> Vec<El
     for (index, diagnostic) in runtime.diagnostics.iter().take(3).enumerate() {
         rows.push(message_row(
             format!("plugin-runtime-diagnostic-{}-{index}", plugin.id),
-            format!(
-                "Plugin diagnostic in {}: {}",
-                diagnostic.phase, diagnostic.message
+            trf(
+                lang,
+                "プラグインの診断（{0}）: {1}",
+                &[&diagnostic.phase, &diagnostic.message],
             ),
             t.status_danger,
             true,
@@ -1549,15 +1556,16 @@ fn runtime_rows(state: &State, plugin: &PluginInstallation, t: &Theme) -> Vec<El
     if runtime.diagnostics.len() > 3 {
         rows.push(message_row(
             key("more-diagnostics"),
-            format!(
-                "{} more plugin diagnostics are not shown",
-                runtime.diagnostics.len() - 3
+            trf(
+                lang,
+                "ほかに {0} 件の診断があります",
+                &[&(runtime.diagnostics.len() - 3).to_string()],
             ),
             t.status_warning,
             false,
         ));
     }
-    for (index, line) in contribution_lines(runtime).into_iter().enumerate() {
+    for (index, line) in contribution_lines(lang, runtime).into_iter().enumerate() {
         rows.push(message_row(
             format!("plugin-runtime-contribution-{}-{index}", plugin.id),
             line,

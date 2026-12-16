@@ -110,10 +110,18 @@ pub(super) fn extend_subscriptions(
 
 #[derive(Default)]
 pub(super) struct Requests {
+    lang: LangHandle,
     pending: HashMap<String, (TrackCommand, time::Instant)>,
 }
 
 impl Requests {
+    pub(super) fn new(lang: LangHandle) -> Self {
+        Self {
+            lang,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn start(&mut self, command: TrackCommand) -> SessionInboundMessage {
         let id = new_request_id();
         let message = match &command {
@@ -160,11 +168,12 @@ impl Requests {
     }
 
     pub(super) fn expire(&mut self, now: time::Instant) -> impl Iterator<Item = TrackEvent> + '_ {
+        let lang = self.lang.get();
         self.pending
             .extract_if(move |_, (_, deadline)| *deadline <= now)
-            .map(|(_, (command, _))| TrackEvent::Finished {
+            .map(move |(_, (command, _))| TrackEvent::Finished {
                 command,
-                error: Some("Request timed out".into()),
+                error: Some(tr(lang, "リクエストがタイムアウトしました").into()),
             })
     }
 
@@ -187,7 +196,14 @@ impl Requests {
                 request_id,
                 message,
                 ..
-            } => (request_id, format!("daemon protocol error: {message}")),
+            } => (
+                request_id,
+                trf(
+                    self.lang.get(),
+                    "デーモンのプロトコルエラー: {0}",
+                    &[message],
+                ),
+            ),
             _ => return Err(error),
         };
         let (command, _) = self.pending.remove(id).ok_or(error)?;
@@ -259,12 +275,13 @@ impl Requests {
             {
                 TrackEvent::Finished {
                     command,
-                    error: (!payload.accepted).then(|| "Detach rejected".into()),
+                    error: (!payload.accepted)
+                        .then(|| tr(self.lang.get(), "切り離しが拒否されました").into()),
                 }
             }
             _ => TrackEvent::Finished {
                 command,
-                error: Some("Unexpected daemon response".into()),
+                error: Some(tr(self.lang.get(), "デーモンから予期しない応答がありました").into()),
             },
         })
     }

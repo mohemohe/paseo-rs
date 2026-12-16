@@ -129,7 +129,7 @@ pub(super) fn header(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -
         ),
         None => (
             host_display_label(state),
-            dot(lang, local_status, t).label(state.connection.label()),
+            dot(lang, local_status, t).label(state.connection.label(lang)),
             state
                 .server_info
                 .as_ref()

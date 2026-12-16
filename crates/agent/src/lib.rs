@@ -74,7 +74,9 @@ pub use prompt::{
 pub use rewind::{
     CLAUDE_REWIND_CAPABILITIES, ClaudeRewindCapabilities, ClaudeRewindCut, ClaudeRewindOutcome,
 };
-pub use session::{ClaudeAgentSession, ClaudeProcessState, DEFAULT_INITIALIZE_HANDSHAKE_TIMEOUT};
+pub use session::{
+    ClaudeAgentSession, ClaudeProcessState, DEFAULT_INITIALIZE_HANDSHAKE_TIMEOUT, SdkMcpHandler,
+};
 pub use structured_generation::{
     StructuredGenerationError, StructuredGenerationRequest, StructuredGenerationSpec,
     generate_structured, preferred_metadata_model,

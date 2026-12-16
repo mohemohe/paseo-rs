@@ -19,7 +19,7 @@ use rune::{PointerPress, TextEdit};
 use crate::bridge::{BridgeCommand, BridgeEvent, PluginGalleryUpdate, ViewedAgents};
 pub use crate::command_center::{ArchiveMetadata, CommandCenter};
 use crate::composer::{self, AgentConfig, ComposerStore, ConfigChange};
-use crate::i18n::{tr, trf};
+use crate::i18n::{Lang, tr, trf};
 use crate::preferences::{AppSettings, HOST_LABELS_KEY, PreferenceStore, ThemeSetting};
 use crate::sidebar_model::{
     CheckSummary, DiffStat, PrState, ProjectInfo, PullRequestHint, StatusBucket, UsageGlyph,
@@ -60,11 +60,11 @@ pub enum ConnectionStatus {
 }
 
 impl ConnectionStatus {
-    pub fn label(&self) -> String {
+    pub fn label(&self, lang: Lang) -> String {
         match self {
-            Self::Connected { endpoint } => format!("Connected · {endpoint}"),
-            Self::Connecting { endpoint } => format!("Connecting · {endpoint}"),
-            Self::Disconnected { reason } => format!("Disconnected · {reason}"),
+            Self::Connected { endpoint } => trf(lang, "接続済み · {0}", &[endpoint]),
+            Self::Connecting { endpoint } => trf(lang, "接続中 · {0}", &[endpoint]),
+            Self::Disconnected { reason } => trf(lang, "切断 · {0}", &[reason]),
         }
     }
 }
@@ -84,12 +84,12 @@ impl AgentStatus {
         matches!(self, Self::Streaming | Self::WaitingForPermission)
     }
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: Lang) -> &'static str {
         match self {
-            Self::Idle => "Idle",
-            Self::Streaming => "Streaming",
-            Self::WaitingForPermission => "Permission needed",
-            Self::Error => "Error",
+            Self::Idle => tr(lang, "アイドル"),
+            Self::Streaming => tr(lang, "ストリーミング中"),
+            Self::WaitingForPermission => tr(lang, "権限が必要"),
+            Self::Error => tr(lang, "エラー"),
         }
     }
 }
@@ -888,12 +888,14 @@ pub enum PluginStatus {
 }
 
 impl PluginStatus {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Running => "Running",
-            Self::Disabled => "Disabled",
-            Self::Failed => "Failed",
-        }
+    pub fn label(self, lang: Lang) -> &'static str {
+        let key = match self {
+            Self::Running => "稼働中",
+            Self::Disabled => "無効化済み",
+            Self::Failed => "失敗 (状態)",
+        };
+        let translated = tr(lang, key);
+        translated.strip_suffix(" (状態)").unwrap_or(translated)
     }
 }
 
@@ -936,11 +938,11 @@ pub enum PluginActionKind {
 }
 
 impl PluginActionKind {
-    pub fn label(self) -> &'static str {
+    fn not_sent_title(self, lang: Lang) -> &'static str {
         match self {
-            Self::Enable => "Enable",
-            Self::Disable => "Disable",
-            Self::Reload => "Reload",
+            Self::Enable => tr(lang, "プラグインの有効化要求を送信できませんでした"),
+            Self::Disable => tr(lang, "プラグインの無効化要求を送信できませんでした"),
+            Self::Reload => tr(lang, "プラグインの再読み込み要求を送信できませんでした"),
         }
     }
 }
@@ -1445,7 +1447,9 @@ pub struct State {
     pub page: Page,
     /// The section the Settings page shows.
     pub settings_section: SettingsSection,
-    pub(crate) shortcut_capture: Option<&'static str>,
+    pub(crate) shortcut_capture: Option<crate::shortcuts::Capture>,
+    pub(crate) shortcut_pending: Option<crate::shortcuts::Pending>,
+    pub(crate) shortcut_mismatch: bool,
     /// The palette choice from Settings → 外観 (kept for the session only).
     pub prefs: PreferenceStore,
     pub(crate) provider_cache: PreferenceStore,
@@ -1456,6 +1460,7 @@ pub struct State {
     pub(crate) onboarding: Onboarding,
     pub(crate) projects_loaded: bool,
     pub settings: AppSettings,
+    pub(crate) bridge_lang: crate::i18n::LangHandle,
     pub(crate) appearance_drafts: AppearanceDrafts,
     pub(crate) applied_mono: Option<String>,
     pub theme_preference: ThemePreference,
@@ -1468,6 +1473,7 @@ pub struct State {
     /// Workspace, pane (when split), source and drop target during a tab drag.
     pub(crate) tab_drag: Option<(String, Option<u64>, WorkspaceTabSlot, WorkspaceTabSlot)>,
     pub(crate) browsers: BTreeMap<String, crate::browser::BrowserState>,
+    pub(crate) service_url_prompt: Option<crate::sidebar_actions::ServiceUrlPrompt>,
     next_browser_id: u64,
     /// Split tree and focused pane for each workspace.
     pub workspace_tabs: BTreeMap<String, WorkspaceLayout>,
@@ -1844,6 +1850,8 @@ impl Default for State {
             page: Page::Workspace,
             settings_section: SettingsSection::General,
             shortcut_capture: None,
+            shortcut_pending: None,
+            shortcut_mismatch: false,
             prefs: PreferenceStore::in_memory(),
             provider_cache: PreferenceStore::in_memory(),
             sidebar_layout: Default::default(),
@@ -1853,6 +1861,7 @@ impl Default for State {
             onboarding: Onboarding::Pending,
             projects_loaded: false,
             settings: AppSettings::default(),
+            bridge_lang: Default::default(),
             appearance_drafts: AppearanceDrafts::from(&AppSettings::default()),
             applied_mono: None,
             theme_preference: ThemePreference::System,
@@ -1863,6 +1872,7 @@ impl Default for State {
             layout: Default::default(),
             tab_drag: None,
             browsers: BTreeMap::new(),
+            service_url_prompt: None,
             next_browser_id: 0,
             workspace_tabs: BTreeMap::new(),
             active_tab: ActiveTab::Agent,
@@ -2068,7 +2078,11 @@ impl State {
         if self.creating_workspace.take().is_some() {
             self.visible_error = Some(VisibleError {
                 title: tr(self.settings.lang(), "ワークスペースを作成できませんでした").to_owned(),
-                message: format!("The daemon connection was lost: {reason}"),
+                message: trf(
+                    self.settings.lang(),
+                    "デーモンとの接続が切れました: {0}",
+                    &[reason],
+                ),
             });
         }
         self.history_controls.request = None;
@@ -2085,8 +2099,11 @@ impl State {
             });
         }
         if matches!(self.history, HistoryState::Loading) {
-            self.history =
-                HistoryState::Failed(format!("The daemon connection was lost: {reason}"));
+            self.history = HistoryState::Failed(trf(
+                self.settings.lang(),
+                "デーモンとの接続が切れました: {0}",
+                &[reason],
+            ));
         }
         let mut lost_git_action = None;
         self.git_actions.retain(|_, entry| {
@@ -2099,7 +2116,11 @@ impl State {
         if let Some(action) = lost_git_action {
             self.visible_error = Some(VisibleError {
                 title: tr(self.settings.lang(), action.failure_title()).to_owned(),
-                message: format!("The daemon connection was lost: {reason}"),
+                message: trf(
+                    self.settings.lang(),
+                    "デーモンとの接続が切れました: {0}",
+                    &[reason],
+                ),
             });
         }
     }
@@ -2343,7 +2364,8 @@ impl State {
                 plugin_id.to_owned(),
                 PluginLogRequestState::Failed {
                     code: None,
-                    message: "The daemon bridge is not available".to_owned(),
+                    message: tr(self.settings.lang(), "デーモンブリッジを利用できません")
+                        .to_owned(),
                 },
             );
         }
@@ -2450,7 +2472,13 @@ impl State {
             self.plugin_busy = true;
             self.plugin_error = None;
         } else {
-            self.plugin_error = Some("The desktop is not connected to the daemon".into());
+            self.plugin_error = Some(
+                tr(
+                    self.settings.lang(),
+                    "デスクトップアプリがデーモンに接続されていません",
+                )
+                .into(),
+            );
         }
     }
 
@@ -2484,16 +2512,25 @@ impl State {
             return;
         }
         #[cfg(all(target_os = "macos", not(test)))]
-        self.install_plugin_from_folder_with(|| {
-            rfd::FileDialog::new()
-                .set_title("Install from folder")
-                .pick_folder()
-        });
+        {
+            let lang = self.settings.lang();
+            self.install_plugin_from_folder_with(|| {
+                rfd::FileDialog::new()
+                    .set_title(tr(lang, "フォルダからインストール"))
+                    .pick_folder()
+            });
+        }
         #[cfg(test)]
         self.install_plugin_from_folder_with(|| None);
         #[cfg(all(not(target_os = "macos"), not(test)))]
         {
-            self.plugin_error = Some("Folder selection is unavailable on this platform.".into());
+            self.plugin_error = Some(
+                tr(
+                    self.settings.lang(),
+                    "このプラットフォームではフォルダを選択できません。",
+                )
+                .into(),
+            );
         }
     }
 
@@ -2508,7 +2545,13 @@ impl State {
                 source.to_owned(),
             ));
         } else {
-            self.plugin_error = Some("Select an absolute folder path with valid UTF-8.".into());
+            self.plugin_error = Some(
+                tr(
+                    self.settings.lang(),
+                    "有効な UTF-8 の絶対パスでフォルダを指定してください。",
+                )
+                .into(),
+            );
         }
     }
 
@@ -4361,8 +4404,12 @@ pub(crate) fn interrupt_selected_agent(state: &mut State) {
     if state.live_mode {
         if !state.is_connected() {
             state.visible_error = Some(VisibleError {
-                title: "Interrupt not sent".to_owned(),
-                message: "The desktop is not connected to the daemon".to_owned(),
+                title: tr(state.settings.lang(), "中断要求を送信できませんでした").to_owned(),
+                message: tr(
+                    state.settings.lang(),
+                    "デスクトップアプリがデーモンに接続されていません",
+                )
+                .to_owned(),
             });
             return;
         }
@@ -4377,8 +4424,8 @@ pub(crate) fn interrupt_selected_agent(state: &mut State) {
             state.compose.cancelling.insert(agent_id);
         } else {
             state.visible_error = Some(VisibleError {
-                title: "Interrupt not sent".to_owned(),
-                message: "The daemon bridge is not available".to_owned(),
+                title: tr(state.settings.lang(), "中断要求を送信できませんでした").to_owned(),
+                message: tr(state.settings.lang(), "デーモンブリッジを利用できません").to_owned(),
             });
         }
         return;
@@ -4431,7 +4478,13 @@ pub(crate) fn respond_to_permission(
         let connected = state.is_connected();
         let draft = state.permission_drafts.entry(key.clone()).or_default();
         if !connected {
-            draft.error = Some("The desktop is not connected to the daemon".into());
+            draft.error = Some(
+                tr(
+                    state.settings.lang(),
+                    "デスクトップアプリがデーモンに接続されていません",
+                )
+                .into(),
+            );
         } else if state.bridge_commands.as_ref().is_some_and(|commands| {
             commands
                 .send(BridgeCommand::RespondPermission {
@@ -4445,7 +4498,8 @@ pub(crate) fn respond_to_permission(
             draft.submitted = Some(button.to_owned());
             draft.error = None;
         } else {
-            draft.error = Some("The daemon bridge is not available".into());
+            draft.error =
+                Some(tr(state.settings.lang(), "デーモンブリッジを利用できません").into());
         }
         return;
     }
@@ -4513,8 +4567,12 @@ fn send_live_plugin_action(state: &mut State, plugin_id: &str, action: PluginAct
     }
     if !state.is_connected() {
         state.visible_error = Some(VisibleError {
-            title: format!("Plugin {} not sent", action.label().to_lowercase()),
-            message: "The desktop is not connected to the daemon".to_owned(),
+            title: action.not_sent_title(state.settings.lang()).to_owned(),
+            message: tr(
+                state.settings.lang(),
+                "デスクトップアプリがデーモンに接続されていません",
+            )
+            .to_owned(),
         });
         return;
     }
@@ -4544,8 +4602,8 @@ fn send_live_plugin_action(state: &mut State, plugin_id: &str, action: PluginAct
         );
     } else {
         state.visible_error = Some(VisibleError {
-            title: format!("Plugin {} not sent", action.label().to_lowercase()),
-            message: "The daemon bridge is not available".to_owned(),
+            title: action.not_sent_title(state.settings.lang()).to_owned(),
+            message: tr(state.settings.lang(), "デーモンブリッジを利用できません").to_owned(),
         });
     }
 }
@@ -4620,8 +4678,16 @@ pub(crate) fn dispatch_plugin_ui_event(
     }
     if !state.is_connected() {
         state.visible_error = Some(VisibleError {
-            title: "Plugin action not sent".to_owned(),
-            message: "The desktop is not connected to the daemon".to_owned(),
+            title: tr(
+                state.settings.lang(),
+                "プラグインの操作要求を送信できませんでした",
+            )
+            .to_owned(),
+            message: tr(
+                state.settings.lang(),
+                "デスクトップアプリがデーモンに接続されていません",
+            )
+            .to_owned(),
         });
         return;
     }
@@ -4637,8 +4703,12 @@ pub(crate) fn dispatch_plugin_ui_event(
     });
     if !sent {
         state.visible_error = Some(VisibleError {
-            title: "Plugin action not sent".to_owned(),
-            message: "The daemon bridge is not available".to_owned(),
+            title: tr(
+                state.settings.lang(),
+                "プラグインの操作要求を送信できませんでした",
+            )
+            .to_owned(),
+            message: tr(state.settings.lang(), "デーモンブリッジを利用できません").to_owned(),
         });
     }
 }
@@ -4651,8 +4721,16 @@ pub(crate) fn press_plugin_composer_pill(state: &mut State, plugin_id: &str, pil
     }
     if !state.is_connected() {
         state.visible_error = Some(VisibleError {
-            title: "Plugin action not sent".to_owned(),
-            message: "The desktop is not connected to the daemon".to_owned(),
+            title: tr(
+                state.settings.lang(),
+                "プラグインの操作要求を送信できませんでした",
+            )
+            .to_owned(),
+            message: tr(
+                state.settings.lang(),
+                "デスクトップアプリがデーモンに接続されていません",
+            )
+            .to_owned(),
         });
         return;
     }
@@ -4666,8 +4744,12 @@ pub(crate) fn press_plugin_composer_pill(state: &mut State, plugin_id: &str, pil
     });
     if !sent {
         state.visible_error = Some(VisibleError {
-            title: "Plugin action not sent".to_owned(),
-            message: "The daemon bridge is not available".to_owned(),
+            title: tr(
+                state.settings.lang(),
+                "プラグインの操作要求を送信できませんでした",
+            )
+            .to_owned(),
+            message: tr(state.settings.lang(), "デーモンブリッジを利用できません").to_owned(),
         });
     }
 }
@@ -5066,6 +5148,7 @@ pub(crate) fn update_settings(state: &mut State, f: impl FnOnce(&mut AppSettings
     f(&mut state.settings);
     state.settings.sanitize();
     if state.settings != before {
+        state.bridge_lang.set(state.settings.lang());
         state.prefs.set_app_settings(&state.settings);
     }
     sync_theme(state);
@@ -5073,6 +5156,7 @@ pub(crate) fn update_settings(state: &mut State, f: impl FnOnce(&mut AppSettings
 
 pub(crate) fn apply_preference_store(state: &mut State, prefs: PreferenceStore) {
     state.settings = prefs.app_settings();
+    state.bridge_lang.set(state.settings.lang());
     state.sidebar_layout = prefs.sidebar_layout();
     state.sidebar_order = prefs.sidebar_order();
     state.appearance_drafts = AppearanceDrafts::from(&state.settings);
@@ -5142,7 +5226,7 @@ impl State {
 
     pub(crate) fn commit_browser_address(&mut self, id: &str) {
         if let Some(browser) = self.browsers.get_mut(id)
-            && browser.commit()
+            && browser.commit_in(self.settings.lang())
         {
             self.layout.dirty = true;
         }
@@ -5150,7 +5234,7 @@ impl State {
 
     pub(crate) fn launch_browser(&mut self, id: &str) {
         if let Some(browser) = self.browsers.get_mut(id)
-            && let Err(error) = crate::editors::open_browser_url(&browser.url)
+            && let Err(error) = crate::editors::open_browser_url(self.settings.lang(), &browser.url)
         {
             browser.error = Some(error);
         }

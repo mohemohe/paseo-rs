@@ -9,6 +9,7 @@ mod fork_context;
 mod history;
 mod idle_runtime_cleanup;
 mod import;
+mod paseo_mcp;
 mod peer_window;
 mod prompt;
 mod provider_snapshot;
@@ -224,6 +225,7 @@ impl From<String> for AgentLaunchError {
 }
 
 struct AgentServiceInner {
+    browser_mcp: std::sync::OnceLock<paseo_mcp::BrowserMcp>,
     daemon_config: Option<super::daemon_config::DaemonConfigStore>,
     usage: Option<super::usage::UsageService>,
     attention: std::sync::OnceLock<attention::Delivery>,
@@ -649,6 +651,7 @@ impl AgentService {
                 next_session_generation: AtomicU64::new(1),
                 idle_cleanup: Default::default(),
                 agent_changes: watch::channel(0).0,
+                browser_mcp: Default::default(),
                 schedules: Default::default(),
                 claimed_queues: std::sync::Mutex::default(),
                 queue_sync: Default::default(),
@@ -1610,9 +1613,15 @@ impl AgentService {
             ),
         };
         initial_prompt.client_message_id = request.fields.client_message_id.clone();
-        let mut session = ClaudeAgentSession::start(spec)
-            .await
-            .map_err(|error| format!("Failed to start Claude session: {error}"))?;
+        let mut session = paseo_mcp::start(
+            &inner,
+            spec,
+            &agent_id,
+            &resolved.cwd,
+            Some(&resolved.workspace_id),
+        )
+        .await
+        .map_err(|error| format!("Failed to start Claude session: {error}"))?;
         config::apply_post_launch_settings(&mut session, &settings).await?;
 
         let capabilities = claude_live_capabilities();
@@ -4253,13 +4262,15 @@ async fn resume_agent_session(
             .await
             .map_err(|(reason, error)| AgentResumeError::new(reason, error).resuming(resuming))?;
     let root = claude_root(&spec.env);
-    let mut session = ClaudeAgentSession::start(spec).await.map_err(|error| {
-        AgentResumeError::new(
-            AgentResumeFailureReason::from_start_error(&error),
-            format!("Failed to start Claude session: {error}"),
-        )
-        .resuming(resuming)
-    })?;
+    let mut session = paseo_mcp::start_for_record(&inner, spec, &record)
+        .await
+        .map_err(|error| {
+            AgentResumeError::new(
+                AgentResumeFailureReason::from_start_error(&error),
+                format!("Failed to start Claude session: {error}"),
+            )
+            .resuming(resuming)
+        })?;
     config::apply_post_launch_settings(&mut session, &settings)
         .await
         .map_err(|error| {
@@ -8090,6 +8101,7 @@ mod tests {
             next_session_generation: AtomicU64::new(1),
             idle_cleanup: Default::default(),
             agent_changes: watch::channel(0).0,
+            browser_mcp: Default::default(),
             schedules: Default::default(),
             claimed_queues: std::sync::Mutex::default(),
             queue_sync: Default::default(),

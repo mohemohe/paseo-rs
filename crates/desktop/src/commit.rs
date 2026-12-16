@@ -4,6 +4,7 @@ use rune::{El, ScrollSpec, TextEdit, col, row, text};
 use rune_kit::{Checkbox, CheckboxColors, Dialog, Kit, TextArea};
 
 use crate::bridge::BridgeCommand;
+use crate::i18n::{Lang, tr, trf};
 use crate::sidebar_actions::{dispatch_git, git_pending, send};
 use crate::state::{GitAction, GitRequest, MockOutgoingAction, State};
 use crate::theme::{Theme, type_scale};
@@ -77,7 +78,11 @@ pub(crate) fn open(state: &mut State) {
                 },
             )
         {
-            receive(state, &request_id, Err("ホストに接続できません".into()));
+            receive(
+                state,
+                &request_id,
+                Err(tr(state.settings.lang(), "ホストに接続できません").into()),
+            );
         }
     } else {
         state
@@ -176,6 +181,7 @@ fn checkbox(
 }
 
 fn file_list(
+    lang: Lang,
     files: &[File],
     selected: usize,
     selectable: bool,
@@ -202,22 +208,26 @@ fn file_list(
         heading.push_child(checkbox(
             &checks,
             None,
-            "すべて選択",
+            tr(lang, "すべて選択"),
             selected == files.len(),
             selected > 0 && selected < files.len(),
             pending,
         ));
     }
     heading.push_child(
-        text("変更ファイル")
+        text(tr(lang, "変更ファイル"))
             .font(type_scale::sm_medium())
             .color(t.foreground)
             .grow(1.0),
     );
     heading.push_child(
-        text(format!("{selected} / {} 件", files.len()))
-            .font(type_scale::sm())
-            .color(t.foreground_muted),
+        text(trf(
+            lang,
+            "{0} / {1} 件",
+            &[&selected.to_string(), &files.len().to_string()],
+        ))
+        .font(type_scale::sm())
+        .color(t.foreground_muted),
     );
     let height = 32.0_f32.max(type_scale::base().line_height + 8.0);
     let mut list = col()
@@ -292,16 +302,17 @@ pub(crate) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
     let Some(dialog) = &state.commit_dialog else {
         return;
     };
+    let lang = state.settings.lang();
     let pending = git_pending(state, &dialog.workspace_id);
     let selectable = state.host_supports("checkoutCommitPaths");
     let mut body = col().w_full().padding(20.0).gap(12.0).child(
-        text("変更をコミット")
+        text(tr(lang, "変更をコミット"))
             .font(type_scale::xl())
             .color(t.foreground),
     );
     let mut enabled = false;
     let files = match &dialog.diff {
-        None => text("変更を読み込み中...")
+        None => text(tr(lang, "変更を読み込み中..."))
             .key("commit-loading")
             .font(type_scale::base())
             .color(t.foreground_muted),
@@ -312,19 +323,19 @@ pub(crate) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
             .wrap()
             .font(type_scale::base())
             .color(t.status_danger),
-        Some(Ok(files)) if files.is_empty() => text("コミットする変更がありません")
+        Some(Ok(files)) if files.is_empty() => text(tr(lang, "コミットする変更がありません"))
             .font(type_scale::base())
             .color(t.foreground_muted),
         Some(Ok(files)) => {
             let selected = files.iter().filter(|f| f.selected).count();
             enabled = selected > 0 && ready(state, dialog);
-            file_list(files, selected, selectable, pending, t, kit)
+            file_list(lang, files, selected, selectable, pending, t, kit)
         }
     };
     body.push_child(files);
     if !selectable {
         body.push_child(
-            text("このホストではすべての変更をコミットします。")
+            text(tr(lang, "このホストではすべての変更をコミットします。"))
                 .key("commit-all-note")
                 .font(type_scale::sm())
                 .color(t.foreground_muted),
@@ -336,8 +347,11 @@ pub(crate) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
             .rows(4)
             .read_only(pending)
             .return_inserts_newline(true)
-            .placeholder("コミットメッセージ（空欄の場合はホストが自動生成します）")
-            .label("コミットメッセージ")
+            .placeholder(tr(
+                lang,
+                "コミットメッセージ（空欄の場合はホストが自動生成します）",
+            ))
+            .label(tr(lang, "コミットメッセージ"))
             .on_edit(|state: &mut State| &mut state.commit_message)
             .build(kit)
             .key("commit-message")
@@ -356,15 +370,18 @@ pub(crate) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
         );
     }
     let cancel = if pending {
-        "閉じる"
+        tr(lang, "閉じる")
     } else {
-        "キャンセル"
+        tr(lang, "キャンセル")
     };
-    let submit_label = if pending {
-        GitAction::Commit.pending_label()
-    } else {
-        GitAction::Commit.label()
-    };
+    let submit_label = tr(
+        lang,
+        if pending {
+            GitAction::Commit.pending_label()
+        } else {
+            GitAction::Commit.label()
+        },
+    );
     let actions = row()
         .gap(8.0)
         .child(action_button(
@@ -385,7 +402,7 @@ pub(crate) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
             t.accent_foreground,
             |state, _| submit(state),
         ));
-    Dialog::new("commit-dialog", "変更をコミット")
+    Dialog::new("commit-dialog", tr(lang, "変更をコミット"))
         .open(true)
         .width(540.0)
         .fit()

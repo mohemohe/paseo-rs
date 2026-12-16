@@ -511,21 +511,17 @@ pub(crate) fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return archive::escape(state);
     }
-    if state.page != Page::Workspace
-        || state.command_center.is_some()
-        || state.open_menu.is_some()
-        || state.row_menu.is_some()
-        || archive::confirming(state)
-        || crate::shortcuts::tab_confirming(tx)
-        || tx.text_focused()
-    {
-        return false;
-    }
-    if crate::shortcuts::matches(crate::shortcuts::ARCHIVE, state, event, tx) {
-        if !tx.key_repeat() {
-            archive::shortcut(state);
-        }
-        return true;
-    }
-    crate::shortcuts::matches(crate::shortcuts::UNDO, state, event, tx) && archive::undo(state)
+    [crate::shortcuts::ARCHIVE, crate::shortcuts::UNDO]
+        .into_iter()
+        .any(|id| crate::shortcuts::matches(id, state, event, tx) && crate::run_fallback(id, state, tx))
+}
+
+pub(crate) fn shortcuts_enabled(state: &State, tx: &Tx) -> bool {
+    state.page == Page::Workspace
+        && state.command_center.is_none()
+        && state.open_menu.is_none()
+        && state.row_menu.is_none()
+        && !archive::confirming(state)
+        && !crate::shortcuts::tab_confirming(tx)
+        && !tx.text_focused()
 }

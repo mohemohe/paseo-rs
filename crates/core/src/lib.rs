@@ -20,6 +20,7 @@ pub mod bounded_command;
 pub mod config;
 pub mod database;
 pub mod home;
+pub mod http_url;
 pub mod listeners;
 pub mod machine_kind;
 pub mod paseo_config;

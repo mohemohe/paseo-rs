@@ -1,9 +1,35 @@
 use std::collections::HashSet;
 
-use paseo_core::config::{PersistedConfig, TrueOrStringList};
+use paseo_core::config::{PersistedConfig, ProviderPaseoToolsPolicy, TrueOrStringList};
 use serde_json::{Value, json};
 
 use super::{profiles, speech};
+use crate::services::browser_tools::{self, BrowserToolDefinition};
+
+impl super::DaemonConfigStore {
+    /// Use the same resolved settings (including legacy aliases) as config.get.
+    pub(crate) async fn claude_browser_tools(&self) -> Vec<BrowserToolDefinition> {
+        let state = self.state.lock().await;
+        let tools = &state.view["tools"];
+        if tools["enabled"] != true || tools["groups"]["browser"] != true {
+            return Vec::new();
+        }
+        let policy = state.view["providers"]["claude"]["paseoTools"].clone();
+        drop(state);
+        let Ok(policy) = serde_json::from_value::<Option<ProviderPaseoToolsPolicy>>(policy) else {
+            return Vec::new();
+        };
+        let policy = policy.unwrap_or_default();
+        if policy.enabled == Some(false) {
+            return Vec::new();
+        }
+        let disabled = policy.disabled_tools.unwrap_or_default();
+        browser_tools::definitions()
+            .into_iter()
+            .filter(|tool| !disabled.iter().any(|name| name == tool.name))
+            .collect()
+    }
+}
 
 /// bootstrap.ts createInitialMutableDaemonConfig + toWireDaemonConfig.
 /// Rust has no speech environment provenance (envOverrides) or plugins.*.required.

@@ -458,7 +458,7 @@ fn tree(s: &State, m: &Model, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
     let rows = visible_rows(m);
     if rows.is_empty() && m.filtering() {
         list.push_child(
-            text(m.empty_search_message().to_owned())
+            text(m.empty_search_message(lang).to_owned())
                 .font(type_scale::base())
                 .color(t.foreground_muted)
                 .wrap()

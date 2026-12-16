@@ -898,7 +898,7 @@ fn run_scenario(backend: &Backend) -> String {
                 && rt
                     .elements()
                     .iter()
-                    .any(|e| e.label.as_deref() == Some("Thinking"))
+                    .any(|e| e.label.as_deref() == Some("思考"))
         },
     );
     check_turn_details(&mut rt, started, &footer, backend);

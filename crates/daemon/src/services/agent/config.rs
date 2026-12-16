@@ -798,7 +798,7 @@ pub(super) async fn relaunch(
     } else {
         (spec, settings)
     };
-    let mut relaunched = ClaudeAgentSession::start(spec)
+    let mut relaunched = super::paseo_mcp::start_for_record(&inner, spec, &record)
         .await
         .map_err(|error| format!("Failed to restart Claude session: {error}"))?;
     apply_post_launch_settings(&mut relaunched, &settings).await?;

@@ -28,7 +28,7 @@ async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, paseo_daemon
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(15);
 const BRIDGE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
-const WORKSPACE_LIST_UNAVAILABLE: &str = "Workspace list unavailable";
+const WORKSPACE_LIST_UNAVAILABLE: &str = "ワークスペース一覧を取得できません";
 
 async fn bounded<T>(future: impl Future<Output = T>) -> T {
     timeout(TEST_TIMEOUT, future)

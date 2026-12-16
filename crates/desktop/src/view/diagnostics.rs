@@ -30,7 +30,14 @@ pub(super) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
             let mut previous = None;
             for binding in crate::shortcuts::rows() {
                 let (group, label) = (binding.section, binding.label);
-                let chord = binding.keys(&state.prefs).unwrap_or_else(|| tr(lang, "未設定").to_owned());
+                let labels = binding
+                    .labels(&state.prefs)
+                    .unwrap_or_else(|| vec![tr(lang, "未設定").to_owned()]);
+                let chord = if let [single] = labels.as_slice() {
+                    text(single.clone()).font(type_scale::sm()).color(t.foreground)
+                } else {
+                    super::sidebar::shortcut_chord(labels, t)
+                };
                 if previous != Some(group) {
                     content = content.child(heading(tr(lang, group).to_owned(), t));
                     previous = Some(group);
@@ -45,7 +52,7 @@ pub(super) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
                                 .font(type_scale::sm())
                                 .color(t.foreground_muted),
                         )
-                        .child(text(chord).font(type_scale::sm()).color(t.foreground)),
+                        .child(chord),
                 );
             }
             (

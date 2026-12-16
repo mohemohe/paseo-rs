@@ -1,6 +1,7 @@
 //! Workspace-relative file buffers. Only the tab identity goes into the layout.
 use super::{open_workspace_tab, ActiveTab, State, WorkspaceTab, WorkspaceTabSlot};
 use crate::bridge::{BridgeCommand, FileOperation, FileReply, FileRequest, MAX_EDITABLE_BYTES};
+use crate::i18n::{LangHandle, tr};
 use paseo_protocol::{FileVersion, FileVersionKind, FileWriteResult, FsFileUpdatePayload};
 use rune::TextEdit;
 use std::{collections::BTreeMap, sync::mpsc::Sender};
@@ -21,6 +22,7 @@ pub(crate) enum Conflict {
 
 #[derive(Default)]
 pub(crate) struct Model {
+    lang: LangHandle,
     subscription_id: String,
     generation: u64,
     cwd: String,
@@ -90,7 +92,7 @@ impl Model {
             operation,
         };
         if !tx.is_some_and(|tx| tx.send(BridgeCommand::File(request)).is_ok()) {
-            self.fail("Daemon unavailable".into());
+            self.fail(tr(self.lang.get(), "デーモンが利用できません").into());
         }
     }
 
@@ -340,6 +342,7 @@ impl State {
                     .entry((workspace.id.clone(), path.clone()))
                     .or_insert_with(|| {
                         let mut model = Model {
+                            lang: self.bridge_lang.clone(),
                             cwd: workspace.path.clone(),
                             path: path.clone(),
                             ..Default::default()
@@ -415,7 +418,7 @@ impl State {
                 file.read(self.bridge_commands.as_ref(), true);
             } else {
                 file.subscription_id.clear();
-                file.fail("ホストオフライン".into());
+                file.fail(tr(self.settings.lang(), "ホストオフライン").into());
             }
         }
     }

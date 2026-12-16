@@ -5,6 +5,7 @@ mod claude_provider;
 mod claude_session_config;
 mod discovery;
 mod fake_mcp;
+mod sdk_mcp;
 mod fake_upstream_shapes;
 mod login_shell;
 mod session_replay;

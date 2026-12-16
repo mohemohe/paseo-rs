@@ -86,6 +86,7 @@ pub(super) fn command_center(state: &State, t: &Theme, kit: &Kit, layer: &mut Ve
     }
     let body = col()
         .key("command-center")
+        .on_key_preview(crate::shortcuts::preview)
         .w_full()
         .child(
             row()
