@@ -852,7 +852,7 @@ fn run() -> Result<(), String> {
                     if let Some(state) = &mut mcp
                         && matches!(
                             state.pending.as_ref().map(|p| &p.phase),
-                            Some(McpPhase::Call { .. })
+                            Some(McpPhase::Call { .. } | McpPhase::Relist { .. })
                         )
                     {
                         state.pending = None;
@@ -1078,6 +1078,7 @@ enum McpPhase {
     Initialize,
     Initialized,
     List,
+    Relist { user: String, turn: u64 },
     Call { user: String, tool_id: String },
 }
 
@@ -1136,7 +1137,7 @@ impl FakeMcp {
         let method = match phase {
             McpPhase::Initialize => "initialize",
             McpPhase::Initialized => "notifications/initialized",
-            McpPhase::List => "tools/list",
+            McpPhase::List | McpPhase::Relist { .. } => "tools/list",
             McpPhase::Call { .. } => "tools/call",
         };
         self.outer_sequence += 1;
@@ -1207,6 +1208,10 @@ impl FakeMcp {
                 )?;
                 emit_result(&user, true, false)
             }
+            McpPhase::Relist { user, turn } => {
+                emit_stream_reply(&user, true, turn)?;
+                emit_result(&user, true, error.is_some())
+            }
             _ if error.is_some() => self.discover_next(),
             McpPhase::Initialize => self.send(server, McpPhase::Initialized, Value::Null),
             McpPhase::Initialized => self.send(server, McpPhase::List, json!({})),
@@ -1224,6 +1229,18 @@ impl FakeMcp {
     }
 
     fn turn(&mut self, content: &Value, user: &str, turn: u64) -> Result<(), String> {
+        if let Some(server) = mcp_text(content).and_then(|text| text.strip_prefix("mcp-list:"))
+            && with_session_config(|config| config.mcp_servers.contains_key(server))
+        {
+            return self.send(
+                server.to_owned(),
+                McpPhase::Relist {
+                    user: user.to_owned(),
+                    turn,
+                },
+                json!({}),
+            );
+        }
         let Some((server, tool, input)) = mcp_prompt(content).filter(|(server, _, _)| {
             with_session_config(|config| config.mcp_servers.contains_key(*server))
         }) else {
@@ -1264,11 +1281,14 @@ impl FakeMcp {
     }
 }
 
-fn mcp_prompt(content: &Value) -> Option<(&str, &str, Value)> {
-    let text = content
+fn mcp_text(content: &Value) -> Option<&str> {
+    content
         .as_str()
-        .or_else(|| content.as_array()?.first()?["text"].as_str())?;
-    let (target, args) = text.strip_prefix("mcp:")?.split_once(' ')?;
+        .or_else(|| content.as_array()?.first()?["text"].as_str())
+}
+
+fn mcp_prompt(content: &Value) -> Option<(&str, &str, Value)> {
+    let (target, args) = mcp_text(content)?.strip_prefix("mcp:")?.split_once(' ')?;
     let (server, tool) = target.split_once(':')?;
     Some((server, tool, serde_json::from_str(args).ok()?))
 }
