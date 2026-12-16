@@ -419,7 +419,7 @@ async fn composer_flow_against_the_paseo_rs_daemon() {
                 paseo_home: home.path().to_path_buf(),
                 listen: "0".to_owned(),
             },
-            offline_daemon::integrations(),
+            offline_daemon::integrations_for(home.path()),
         ),
     )
     .await

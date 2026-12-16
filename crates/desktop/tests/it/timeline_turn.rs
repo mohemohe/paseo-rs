@@ -61,7 +61,7 @@ async fn fake_claude_thinking_and_metrics_reach_the_desktop_through_our_daemon()
                 paseo_home: home.path().into(),
                 listen: "0".into(),
             },
-            offline_daemon::integrations(),
+            offline_daemon::integrations_for(home.path()),
         ),
     )
     .await

@@ -461,7 +461,7 @@ async fn bridge_stays_connected_to_the_rust_daemon() {
             paseo_home: home.path().into(),
             listen: "0".into(),
         },
-        offline_daemon::integrations(),
+        offline_daemon::integrations_for(home.path()),
     ))
     .await
     .unwrap();

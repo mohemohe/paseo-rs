@@ -339,6 +339,7 @@ impl WorkspaceUpdatePublisher {
         &self,
         request: paseo_protocol::WorkspaceCreateRequestPayload,
     ) -> Result<Box<paseo_protocol::WorkspaceDescriptor>, String> {
+        let seed = super::naming::Seed::workspace(&request);
         let identity = identity_for("workspace", &request.request_id);
         let _receipt = self.inner.receipt_locks.lock(identity.clone()).await;
         let _provisioning = self.inner.operation_lock.lock().await;
@@ -362,6 +363,8 @@ impl WorkspaceUpdatePublisher {
         })?;
         if outcome.created {
             self.publish_upsert(&workspace.id).await;
+            drop(_provisioning);
+            self.schedule_naming(&workspace.id, seed, worktree).await;
             if worktree {
                 self.schedule_worktree_setup(&workspace.id).await;
             }

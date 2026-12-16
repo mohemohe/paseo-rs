@@ -8,3 +8,4 @@ mod fake_mcp;
 mod fake_upstream_shapes;
 mod login_shell;
 mod session_replay;
+mod structured_generation;

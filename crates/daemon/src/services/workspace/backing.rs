@@ -20,7 +20,7 @@ use paseo_core::bounded_command::run_bounded_capturing_output;
 use paseo_core::paths::normalize_path_for_identity;
 use paseo_core::registry::{RegistryRecord, WorkspaceKind, WorkspaceRecord, WorkspaceRegistry};
 use paseo_core::workspace_provisioning::{
-    has_paseo_worktree_metadata_in_git_dir, validate_new_worktree_path,
+    read_paseo_worktree_metadata_in_git_dir, validate_new_worktree_path,
     write_paseo_worktree_metadata,
 };
 use paseo_protocol::ArchiveWorkspaceDirectoryLeftBehind;
@@ -164,7 +164,7 @@ fn restore_checkout(
     if root.try_exists()? {
         // A manual worktree can reuse both the path and the branch. Check
         // the source registration and, for Paseo checkouts, its own marker.
-        let registered = verified_root(paseo_home, workspace, repo, root)?;
+        let (registered, _) = verified_root(paseo_home, workspace, repo, root)?;
         let expected = workspace.head.clone().or_else(|| {
             workspace
                 .branch
@@ -250,7 +250,11 @@ fn restore_checkout(
         if !workspace.is_paseo_owned_worktree {
             return Ok(());
         }
-        write_paseo_worktree_metadata(root, &name, base.as_deref())
+        write_paseo_worktree_metadata(root, &name, base.as_deref())?;
+        if let Some(source) = &workspace.untrusted_source {
+            super::setup::set_untrusted_source(root, Some(source))?;
+        }
+        Ok(())
     };
     if let Err(error) = validate() {
         // Only roll back a clean checkout this invocation created.
@@ -267,7 +271,7 @@ fn verified_root(
     workspace: &WorkspaceRecord,
     repo: &Path,
     root: &Path,
-) -> io::Result<PathBuf> {
+) -> io::Result<(PathBuf, Option<serde_json::Value>)> {
     if !root.is_absolute() || root.is_symlink() || !root.join(".git").symlink_metadata()?.is_file()
     {
         return Err(io::Error::other(UNPROVEN));
@@ -290,20 +294,22 @@ fn verified_root(
     // worktree's admin dir (and therefore at that worktree's marker).
     let checkout_link = fs::read_to_string(admin.join("gitdir"))?;
     let registrations = git(repo, &["worktree", "list", "--porcelain", "-z"])?;
-    // External worktrees may be reopened without a marker, but are never
-    // eligible for removal. An owned worktree always requires its marker.
+    let mismatch = "The Git registration or Paseo metadata does not match the archived worktree.";
     if admin.parent() != Some(&fs::canonicalize(common.trim_end())?.join("worktrees"))
         || admin.join(checkout_link.trim_end()).canonicalize()? != root.join(".git")
         || !registrations
             .split('\0')
             .any(|entry| entry.strip_prefix("worktree ") == Some(path))
-        || (workspace.is_paseo_owned_worktree && !has_paseo_worktree_metadata_in_git_dir(&admin))
     {
-        return Err(io::Error::other(
-            "The Git registration or Paseo metadata does not match the archived worktree.",
-        ));
+        return Err(io::Error::other(mismatch));
     }
-    Ok(root)
+    // External worktrees may be reopened without a marker, but are never
+    // eligible for removal. An owned worktree always requires its marker.
+    let metadata = read_paseo_worktree_metadata_in_git_dir(&admin);
+    if workspace.is_paseo_owned_worktree && metadata.is_none() {
+        return Err(io::Error::other(mismatch));
+    }
+    Ok((root, metadata))
 }
 
 pub(super) struct ArchiveCheckout {
@@ -370,7 +376,8 @@ pub(super) fn preflight(
     let (Some(path), Some(repo)) = (&workspace.worktree_root, &workspace.main_repo_root) else {
         return Ok(None);
     };
-    let Ok(root) = verified_root(paseo_home, workspace, Path::new(repo), Path::new(path)) else {
+    let Ok((root, _)) = verified_root(paseo_home, workspace, Path::new(repo), Path::new(path))
+    else {
         return Ok(None);
     };
     if workspaces.list_active()?.iter().any(|record| {
@@ -403,7 +410,7 @@ pub(super) fn preflight(
 
 /// A nested checkout can belong to a different repository, so the outer
 /// repository's worktree list alone cannot prove the directory is safe.
-fn assert_no_nested_linked_worktrees(root: &Path) -> io::Result<()> {
+pub(super) fn assert_no_nested_linked_worktrees(root: &Path) -> io::Result<()> {
     let mut pending = vec![root.to_owned()];
     while let Some(directory) = pending.pop() {
         let entries = match fs::read_dir(&directory) {
@@ -444,6 +451,46 @@ fn assert_no_nested_linked_worktrees(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// A manager may decline, but a failed or incomplete removal must not trigger
+/// a second, Git-based deletion. Shared by archive and creation rollback.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_manager_remove(
+    paseo_home: &Path,
+    plugin_id: &str,
+    repo: &Path,
+    root: &Path,
+    branch: Option<&str>,
+    reason: &str,
+    force: bool,
+    untrusted: bool,
+) -> io::Result<bool> {
+    let Some(plugins) = crate::services::plugin::worktree_plugins(paseo_home) else {
+        return Ok(false);
+    };
+    let request = serde_json::json!({
+        "repoRoot": repo,
+        "path": root,
+        "branch": branch,
+        "reason": reason,
+        "force": force,
+        "untrusted": untrusted,
+    });
+    if !plugins
+        .try_worktree_managers_remove(plugin_id, request)
+        .map_err(io::Error::other)?
+    {
+        return Ok(false);
+    }
+    if root.try_exists()? {
+        return Err(io::Error::other(format!(
+            "Plugin {plugin_id} worktree.remove reported removed, but the directory still exists: {}",
+            root.display(),
+        )));
+    }
+    let _ = git(repo, &["worktree", "prune"]);
+    Ok(true)
+}
+
 fn remove(
     paseo_home: &Path,
     workspaces: &WorkspaceRegistry,
@@ -457,7 +504,7 @@ fn remove(
         return Err(io::Error::other(UNPROVEN));
     };
     let repo = Path::new(repo);
-    let root = verified_root(paseo_home, workspace, repo, Path::new(path))?;
+    let (root, metadata) = verified_root(paseo_home, workspace, repo, Path::new(path))?;
     let Some(_reservation) = workspaces.reserve_checkout_removal(&root)? else {
         return Ok(Some(false));
     };
@@ -468,7 +515,8 @@ fn remove(
         .into_iter()
         .filter_map(|agent| agent.workspace_id)
         .collect();
-    if workspaces.list_all()?.iter().any(|record| {
+    let records = workspaces.list_all()?;
+    if records.iter().any(|record| {
         active_ids.contains(&record.workspace_id) && record.references_checkout(&root)
     }) {
         return Err(io::Error::other("The checkout still has active agents."));
@@ -484,7 +532,23 @@ fn remove(
     if canceled.load(Ordering::Acquire) {
         return Ok(None);
     }
-    match run_teardown(&root, repo, workspace, &expected.teardown_cwds)? {
+    // The final archive can include teardown targets from sibling workspaces.
+    let blocked = workspace.untrusted_source.is_some()
+        || metadata
+            .as_ref()
+            .is_some_and(|m| !m["untrustedSource"].is_null())
+        || records.iter().any(|record| {
+            record.untrusted_source.is_some()
+                && Path::new(&normalize_path_for_identity(
+                    record.worktree_root.as_deref().unwrap_or(&record.cwd),
+                )) == root
+        });
+    let teardown = if blocked {
+        Teardown::Skipped
+    } else {
+        run_teardown(&root, repo, workspace, &expected.teardown_cwds)?
+    };
+    match teardown {
         Teardown::Failed => return Ok(Some(false)),
         Teardown::Completed => {
             // Lifecycle scripts can modify the checkout or create a nested worktree.
@@ -500,7 +564,8 @@ fn remove(
     }
     // Status and traversal can take time. Recheck the registration and its
     // marker even if a replacement has the same HEAD and branch.
-    if verified_root(paseo_home, workspace, repo, Path::new(path))? != root {
+    let (verified, metadata) = verified_root(paseo_home, workspace, repo, Path::new(path))?;
+    if verified != root {
         return Err(io::Error::other(UNPROVEN));
     }
     let mut args = vec!["worktree", "remove"];
@@ -523,6 +588,26 @@ fn remove(
     )?;
     if canceled.load(Ordering::Acquire) {
         return Ok(None);
+    }
+    // A directory workspace archived last may never have recorded the manager.
+    let manager = workspace.worktree_manager_plugin_id.as_deref().or_else(|| {
+        metadata.as_ref()?["worktreeManagerPluginId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+    });
+    if let Some(plugin_id) = manager
+        && try_manager_remove(
+            paseo_home,
+            plugin_id,
+            repo,
+            &root,
+            checkout.head.strip_prefix("refs/heads/"),
+            "archive",
+            force,
+            blocked,
+        )?
+    {
+        return Ok(Some(true));
     }
     // Never fall back to recursive deletion if Git fails, even with force.
     git(repo, &args)?;

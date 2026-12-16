@@ -3,6 +3,7 @@
 
 use std::{collections::BTreeMap, fs, io, path::Path};
 
+use crate::config::ServicePortAllocation;
 use serde_json::{Value, json};
 
 pub const MAX_PASEO_CONFIG_BYTES: u64 = 256 * 1024;
@@ -13,15 +14,25 @@ pub type PaseoConfigError = io::Error;
 #[derive(Debug, Default, PartialEq)]
 pub struct PaseoConfig {
     pub worktree: WorktreeConfig,
+    /// Script declaration order for workspace service allocation.
+    pub script_order: Vec<String>,
     pub scripts: BTreeMap<String, ScriptConfig>,
 }
 
 #[derive(Debug, Default, PartialEq)]
 pub struct WorktreeConfig {
+    pub service_ports: Option<ServicePortAllocation>,
+    pub terminals: Vec<WorktreeTerminal>,
     pub setup: Vec<String>,
     pub teardown: Vec<String>,
     /// None selects the caller's default timeout.
     pub teardown_timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct WorktreeTerminal {
+    pub name: Option<String>,
+    pub command: String,
 }
 
 #[derive(Debug, PartialEq)]
@@ -53,6 +64,28 @@ pub fn load_paseo_config(repo_root: &Path) -> Result<Option<PaseoConfig>, PaseoC
     let mut wt = raw["worktree"].clone();
     if valid_service_ports(&mut wt) {
         config.worktree = WorktreeConfig {
+            service_ports: wt.get("servicePorts").map(|ports| ServicePortAllocation {
+                range: ports["range"].as_str().map(str::to_owned),
+                port_script: ports["portScript"].as_str().map(str::to_owned),
+            }),
+            terminals: wt["terminals"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| {
+                    let text = |key: &str| {
+                        entry[key]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    };
+                    Some(WorktreeTerminal {
+                        name: text("name"),
+                        command: text("command")?,
+                    })
+                })
+                .collect(),
             setup: lifecycle_commands(&wt["setup"]),
             teardown: lifecycle_commands(&wt["teardown"]),
             teardown_timeout_ms: wt["teardownTimeoutMs"]
@@ -72,6 +105,7 @@ pub fn load_paseo_config(repo_root: &Path) -> Result<Option<PaseoConfig>, PaseoC
             };
             let service = entry["type"] == "service";
             let port = entry["port"].as_f64().filter(|_| service);
+            config.script_order.push(name.clone());
             config.scripts.insert(
                 name.clone(),
                 ScriptConfig {
@@ -174,6 +208,36 @@ pub fn validate_for_edit(raw: &mut Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_ports_and_terminals() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("paseo.json"), json!({"worktree":{
+            "servicePorts":{"range":" 80-90 ","portScript":" ./pick "},
+            "terminals":[null,{"command":1},{"command":" "},{"name":" dev ","command":" run "},{"name":" ","command":"watch"}]
+        }}).to_string()).unwrap();
+        let wt = load_paseo_config(tmp.path()).unwrap().unwrap().worktree;
+        assert_eq!(
+            wt.service_ports,
+            Some(ServicePortAllocation {
+                range: Some("80-90".into()),
+                port_script: Some("./pick".into())
+            })
+        );
+        assert_eq!(
+            wt.terminals,
+            [
+                WorktreeTerminal {
+                    name: Some("dev".into()),
+                    command: "run".into()
+                },
+                WorktreeTerminal {
+                    name: None,
+                    command: "watch".into()
+                }
+            ]
+        );
+    }
 
     #[test]
     fn runtime_skips_bad_entries_and_preserves_command_whitespace() {

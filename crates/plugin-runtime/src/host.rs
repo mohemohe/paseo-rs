@@ -57,6 +57,11 @@ pub(crate) struct PluginHostState {
     pub daemon_pending: BTreeMap<u64, boa_engine::builtins::promise::ResolvingFunctions>,
     pub startup_notifications: Vec<crate::PluginHostEvent>,
     next_daemon_request: u64,
+    pub lifecycle: std::sync::Arc<std::sync::Mutex<crate::LifecycleCapabilities>>,
+    pub lifecycle_sink: Option<std::sync::Arc<crate::PluginHostEventSink>>,
+    pub timeline_sink: Option<std::sync::Arc<crate::PluginHostEventSink>>,
+    pub timeline_pending: BTreeMap<u64, boa_engine::builtins::promise::ResolvingFunctions>,
+    next_append: u64,
     pub log_sink: PluginLogSink,
 }
 
@@ -70,6 +75,11 @@ impl PluginHostState {
             daemon_pending: BTreeMap::new(),
             startup_notifications: Vec::new(),
             next_daemon_request: 0,
+            lifecycle: Default::default(),
+            lifecycle_sink: None,
+            timeline_sink: None,
+            timeline_pending: BTreeMap::new(),
+            next_append: 0,
             cleanup_invoked: false,
             log_sink,
         }
@@ -704,9 +714,7 @@ pub(crate) fn create_server_context(context: &mut Context) -> JsObject {
         "registerSettings",
         "registerProvider",
         "registerUsageSource",
-        "registerWorktreeManager",
         "registerTunnelProvider",
-        "addHook",
         "on",
         "before",
     ] {
@@ -776,13 +784,26 @@ fn timeline_append(
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let item = crate::runtime::timeline_item(args.first().cloned().unwrap_or_default(), context)?;
-    daemon_request(context, |request_id| {
-        crate::PluginHostEvent::TimelineAppend {
-            request_id,
-            agent_id: agent_id.to_std_string_escaped(),
-            item,
-        }
-    })
+    let state = HostStateHandle::get(context)?;
+    let (promise, resolvers) = JsPromise::new_pending(context);
+    let (sink, request_id) = {
+        let mut state = state.0.borrow_mut();
+        let sink = state
+            .timeline_sink
+            .clone()
+            .or_else(|| state.daemon_sink.clone())
+            .ok_or_else(|| type_error("No daemon connected"))?;
+        state.next_append += 1;
+        let request_id = state.next_append;
+        state.timeline_pending.insert(request_id, resolvers);
+        (sink, request_id)
+    };
+    sink(&crate::PluginHostEvent::TimelineAppend {
+        request_id,
+        agent_id: agent_id.to_std_string_escaped(),
+        item,
+    });
+    Ok(promise.into())
 }
 
 fn notification_send(
@@ -901,7 +922,7 @@ fn emit_console(
     Ok(JsValue::undefined())
 }
 
-fn unsupported_server_method(
+pub(crate) fn unsupported_server_method(
     _this: &JsValue,
     _args: &[JsValue],
     _context: &mut Context,

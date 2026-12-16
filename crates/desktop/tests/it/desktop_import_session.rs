@@ -91,7 +91,7 @@ async fn command_center_import_opens_the_external_session_timeline() {
                 paseo_home: home.path().into(),
                 listen: "0".into(),
             },
-            offline_daemon::integrations(),
+            offline_daemon::integrations_for(home.path()),
         ),
     )
     .await

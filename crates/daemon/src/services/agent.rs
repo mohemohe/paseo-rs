@@ -602,7 +602,7 @@ impl AgentService {
     ) -> Self {
         let storage = workspace_updates.agent_storage();
         workspace_actions::reconcile_startup_status(&storage);
-        Self {
+        let service = Self {
             inner: Arc::new(AgentServiceInner {
                 usage: Some(usage),
                 attention: Default::default(),
@@ -629,7 +629,34 @@ impl AgentService {
                 #[cfg(test)]
                 subscription_hooks: SubscriptionTestHooks::default(),
             }),
-        }
+        };
+        // Scheduled creation has only the publisher. Avoid a strong cycle back to agents.
+        let weak = Arc::downgrade(&service.inner);
+        service
+            .inner
+            .workspace_updates
+            .set_naming_launch(Box::new(move |cwd, env| {
+                let inner = weak.upgrade().ok_or("Agent service closed")?;
+                let config = read_persisted_config(&inner.paseo_home, true)
+                    .map_err(|e| e.to_string())?
+                    .agents
+                    .unwrap_or_default();
+                let provider = config
+                    .providers
+                    .and_then(|mut providers| providers.remove("claude"))
+                    .unwrap_or_default();
+                let launch = resolve_claude_launch(&inner, &provider, env)?;
+                Ok((
+                    paseo_agent::StructuredGenerationSpec {
+                        executable: launch.executable,
+                        command_args: launch.args,
+                        env: launch.env,
+                        cwd,
+                    },
+                    config.metadata_generation.and_then(|m| m.instructions),
+                ))
+            }));
+        service
     }
 
     /// Only an open Claude session using the daemon login has a report scope.
@@ -1301,12 +1328,24 @@ impl AgentService {
             cwd: provisioned.workspace.cwd.clone(),
             created_workspace: true,
         };
+        let seed = super::workspace::naming::Seed::agent(
+            &request.fields,
+            prepared.as_ref().map_or_else(
+                || request.attachments.as_deref().unwrap_or_default(),
+                |p| &p.prompt.attachments,
+            ),
+            prepared.as_ref().map(|p| p.prompt.images.len()),
+        );
         let created = self
             .create_agent_in_workspace(request, resolved, prepared)
             .await;
         if created.is_err() {
             rollback_agent_worktree(self.inner.clone(), provisioned).await;
         } else {
+            self.inner
+                .workspace_updates
+                .schedule_naming(&provisioned.workspace.workspace_id, seed, true)
+                .await;
             self.inner
                 .workspace_updates
                 .schedule_worktree_setup(&provisioned.workspace.workspace_id)
@@ -4566,12 +4605,6 @@ fn validate_public_create(request: &AgentCreateRequest) -> Result<(), String> {
     if request.worktree_name.is_some() || request.git.is_some() {
         return Err("Legacy git/worktreeName agent placement was removed. Use createWorkspace({ source, agent, idempotencyKey }) to create a workspace with an agent, or create the workspace first and pass workspaceId.".into());
     }
-    if matches!(
-        request.worktree,
-        Some(CreateAgentWorktreeTarget::CheckoutPr { .. })
-    ) {
-        return Err(workspace_worktree::change_request_unsupported().message);
-    }
     // The v0.20.3 Claude adapter accepts outputSchema without applying it.
     if let Some(options) = config::fold_feature_values(
         request.fields.config.feature_values.as_ref(),
@@ -4695,17 +4728,24 @@ async fn provision_agent_worktree(
             WorktreeAction::BranchOff,
             Some(new_branch.into_string()),
             base.map(NonEmptyString::into_string),
-            false,
+            None,
         ),
         CreateAgentWorktreeTarget::CheckoutBranch { branch } => (
             WorktreeAction::Checkout,
             None,
             Some(branch.into_string()),
-            false,
+            None,
         ),
-        CreateAgentWorktreeTarget::CheckoutPr { .. } => {
-            (WorktreeAction::Checkout, None, None, true)
-        }
+        CreateAgentWorktreeTarget::CheckoutPr { pr_number } => (
+            WorktreeAction::Checkout,
+            None,
+            None,
+            workspace_worktree::ChangeRequest::from_source(
+                inner.workspace_updates.git_runtime(),
+                None,
+                Some(pr_number),
+            ),
+        ),
     };
     let background = request.fields.background;
     let mut worktree_request = workspace_worktree::WorktreeRequest {

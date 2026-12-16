@@ -53,7 +53,7 @@ pub(super) async fn start_daemon(home: &std::path::Path) -> DaemonHandle {
                 paseo_home: home.into(),
                 listen: "0".into(),
             },
-            offline_daemon::integrations(),
+            offline_daemon::integrations_for(home),
         ),
     )
     .await

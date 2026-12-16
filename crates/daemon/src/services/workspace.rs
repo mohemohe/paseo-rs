@@ -19,6 +19,7 @@ mod cursor;
 mod describe;
 pub(crate) mod import_workspace;
 mod labels;
+pub(super) mod naming;
 mod paseo_worktree;
 #[path = "project.rs"]
 mod project;
@@ -30,6 +31,8 @@ mod recovery;
 pub(crate) mod remote;
 mod runtime;
 mod scripts;
+mod service_port_allocator;
+mod service_port_registry;
 mod setup;
 pub(crate) mod worktree;
 
@@ -71,8 +74,6 @@ use describe::{apply_git_snapshot, describe_workspace_record};
 
 /// Upstream `delivery.begin("workspaces", ...)` family (also the legacy slot).
 const WORKSPACES_SUBSCRIPTION_FAMILY: &str = "workspaces";
-const MVP_UNSUPPORTED_CODE: &str = "mvp_unsupported";
-const MVP_UNSUPPORTED_MESSAGE: &str = "not supported by paseo-rs MVP";
 
 pub(crate) enum WorkspaceRequest {
     Create(Box<WorkspaceCreateRequestPayload>, AgentService),
@@ -152,12 +153,14 @@ impl KeyedLocks {
 }
 
 struct WorkspaceServiceInner {
+    naming_launch: std::sync::OnceLock<Box<naming::ResolveLaunch>>,
     paseo_home: PathBuf,
     projects: ProjectRegistry,
     workspaces: WorkspaceRegistry,
     directory: Arc<DirectorySync>,
     creations: CreationStore,
     scripts: scripts::Scripts,
+    bound_host: Option<std::net::IpAddr>,
     setups: setup::Setups,
     /// Acquired before operation_lock and held through embedded agent launch.
     receipt_locks: KeyedLocks,
@@ -247,15 +250,27 @@ impl From<worktree::WorktreeError> for CreateError {
 }
 
 impl WorkspaceService {
+    #[cfg(test)]
     pub(crate) fn new(
         paseo_home: PathBuf,
         registries: &SharedRegistries,
         git: GitRuntimeService,
     ) -> Self {
+        Self::new_with_listener(paseo_home, registries, git, None)
+    }
+
+    pub(super) fn new_with_listener(
+        paseo_home: PathBuf,
+        registries: &SharedRegistries,
+        git: GitRuntimeService,
+        bound_host: Option<std::net::IpAddr>,
+    ) -> Self {
         let service = Self {
             agents: None,
             inner: Arc::new(WorkspaceServiceInner {
+                naming_launch: Default::default(),
                 scripts: scripts::Scripts::default(),
+                bound_host,
                 setups: setup::Setups::default(),
                 creations: CreationStore::new(&paseo_home),
                 receipt_locks: KeyedLocks::default(),
@@ -579,6 +594,31 @@ async fn run_create_request(
             tokio::spawn(creation::forward(updates, ctx.outbound(), None, None)),
         )
     });
+    let prepared = if let WorkspaceCreateSource::Worktree {
+        cwd,
+        project_id,
+        ref_name,
+        checkout_source,
+        github_pr_number,
+        ..
+    } = &payload.source
+    {
+        worktree::prepare_pr(
+            &inner,
+            worktree::ChangeRequest::from_source(
+                &inner.git,
+                checkout_source.as_ref(),
+                *github_pr_number,
+            ),
+            cwd.clone(),
+            project_id.clone(),
+            ref_name.clone().map(String::from),
+            Some(identity.clone()),
+        )
+        .await
+    } else {
+        None
+    };
     let provisioning = inner.operation_lock.lock().await;
     let live_caller = match payload.caller_agent_id.as_deref() {
         Some(id) => agents.has_live_agent(id).await,
@@ -588,12 +628,13 @@ async fn run_create_request(
     let provision_inner = Arc::clone(&inner);
     let outcome = tokio::task::spawn_blocking(move || {
         (
-            run_create_flow(
+            run_create_flow_with_pr(
                 &provision_inner,
                 &payload,
                 &identity,
                 live_caller,
                 lifecycle_response,
+                prepared,
             ),
             payload,
         )
@@ -631,16 +672,21 @@ async fn run_create_request(
                         update.status = paseo_protocol::WorkspaceStatus::Running;
                     }
                     broadcast_created(&inner, &ctx, &update).await;
-                    if matches!(payload.source, WorkspaceCreateSource::Worktree { .. }) {
-                        WorkspaceUpdatePublisher {
-                            inner: inner.clone(),
-                        }
-                        .schedule_worktree_setup(&descriptor.id)
-                        .await;
-                    }
                 }
             }
             drop(provisioning);
+            if created && let Some(descriptor) = workspace.as_deref() {
+                let publisher = WorkspaceUpdatePublisher {
+                    inner: inner.clone(),
+                };
+                let worktree = matches!(payload.source, WorkspaceCreateSource::Worktree { .. });
+                publisher
+                    .schedule_naming(&descriptor.id, naming::Seed::workspace(&payload), worktree)
+                    .await;
+                if worktree {
+                    publisher.schedule_worktree_setup(&descriptor.id).await;
+                }
+            }
             if snapshot.phase == CreationPhase::WorkspaceReady
                 && let (Some((receipt, prompt)), Some(agent), Some(id), Some(descriptor)) = (
                     pending,
@@ -937,12 +983,16 @@ pub(crate) struct WorkspaceUpdatePublisher {
 }
 
 impl WorkspaceUpdatePublisher {
+    pub(crate) fn git_runtime(&self) -> &GitRuntimeService {
+        &self.inner.git
+    }
+
     pub(crate) async fn schedule_worktree_setup(&self, workspace_id: &str) {
         let service = WorkspaceService {
             agents: None,
             inner: self.inner.clone(),
         };
-        if let Err(error) = service.start_setup(workspace_id).await {
+        if let Err(error) = service.start_setup(workspace_id, false).await {
             eprintln!("Failed to start workspace setup: {error}");
         }
     }
@@ -1047,15 +1097,6 @@ fn validate_create_request(payload: &WorkspaceCreateRequestPayload) -> Option<Cr
         return Some(CreateError::invalid(
             "Public internal workspaces were removed; use background workspace creation.",
         ));
-    }
-    if let WorkspaceCreateSource::Worktree {
-        checkout_source,
-        github_pr_number,
-        ..
-    } = &payload.source
-        && (checkout_source.is_some() || github_pr_number.is_some())
-    {
-        return Some(worktree::change_request_unsupported().into());
     }
     None
 }
@@ -1374,6 +1415,24 @@ fn run_create_flow(
     live_caller: bool,
     lifecycle_response: bool,
 ) -> Result<CreationOutcome, CreateError> {
+    run_create_flow_with_pr(
+        inner,
+        payload,
+        identity,
+        live_caller,
+        lifecycle_response,
+        None,
+    )
+}
+
+fn run_create_flow_with_pr(
+    inner: &WorkspaceServiceInner,
+    payload: &WorkspaceCreateRequestPayload,
+    identity: &str,
+    live_caller: bool,
+    lifecycle_response: bool,
+    prepared: Option<worktree::ChangeRequest>,
+) -> Result<CreationOutcome, CreateError> {
     let directory_cwd = match &payload.source {
         WorkspaceCreateSource::Directory { path, .. } => Some(resolve_directory_path(path)),
         WorkspaceCreateSource::Worktree { .. } => None,
@@ -1578,7 +1637,7 @@ fn run_create_flow(
                     &workspace_id,
                 )
             }
-            _ => provision_worktree_source(inner, payload, &workspace_id, inheritance),
+            _ => provision_worktree_source(inner, payload, &workspace_id, inheritance, prepared),
         }
     });
 
@@ -1612,11 +1671,12 @@ fn run_create_flow(
     };
     record.in_flight = None;
 
+    record.snapshot.setup_skipped_reason = setup::skipped_reason(&workspace_record);
     let project_ref = project_record.as_ref();
     let descriptor = describe_workspace_record(
         &workspace_record,
         project_ref,
-        inner.setups.status(&workspace_record.workspace_id),
+        inner.setups.status(&workspace_record),
         &inner.scripts,
     );
     creation::publish(
@@ -1672,6 +1732,7 @@ fn provision_worktree_source(
     payload: &WorkspaceCreateRequestPayload,
     workspace_id: &str,
     inheritance: WorkspaceInheritance,
+    prepared: Option<worktree::ChangeRequest>,
 ) -> Result<(WorkspaceRecord, Option<ProjectRecord>), CreateError> {
     let WorkspaceCreateSource::Worktree {
         cwd,
@@ -1695,7 +1756,13 @@ fn provision_worktree_source(
         ref_name: ref_name.clone().map(String::from),
         base_branch: base_branch.clone(),
         branch_name: branch_name.clone().map(String::from),
-        change_request: checkout_source.is_some() || github_pr_number.is_some(),
+        change_request: prepared.or_else(|| {
+            worktree::ChangeRequest::from_source(
+                &inner.git,
+                checkout_source.as_ref(),
+                *github_pr_number,
+            )
+        }),
         workspace_id: workspace_id.to_owned(),
         title: workspace_title(payload),
         metadata: payload.metadata.clone(),
@@ -1963,7 +2030,7 @@ impl WorkspaceServiceInner {
         let mut descriptor = describe_workspace_record(
             workspace,
             project,
-            self.setups.status(&workspace.workspace_id),
+            self.setups.status(workspace),
             &self.scripts,
         );
         descriptor.archiving_at = self.archives.archiving_at(&workspace.workspace_id);

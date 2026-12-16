@@ -201,7 +201,7 @@ async fn unix_host_reaches_daemon() {
             paseo_home: home.path().to_path_buf(),
             listen: host.clone(),
         },
-        crate::offline_daemon::integrations(),
+        crate::offline_daemon::integrations_for(home.path()),
     )
     .await
     .unwrap();

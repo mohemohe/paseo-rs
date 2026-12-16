@@ -40,6 +40,8 @@ mod notifications;
 mod runtime_controller;
 mod subscriptions;
 mod supervisor;
+pub(crate) use runtime_controller::PluginRuntimeController as WorktreePlugins;
+pub(crate) use runtime_controller::worktree::{validate_worktree_path, worktree_plugins};
 use runtime_controller::{PluginRuntimeController, PluginRuntimeStatus};
 use subscriptions::SubscriptionRelease;
 
@@ -80,7 +82,7 @@ pub(crate) struct PluginService {
     paseo_home: PathBuf,
     config_lifecycle: AsyncMutex<()>,
     plugin_lifecycles: StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
-    runtime: PluginRuntimeController,
+    runtime: Arc<PluginRuntimeController>,
     shutting_down: AtomicBool,
 }
 
@@ -118,12 +120,14 @@ impl PluginService {
         daemon_config: super::daemon_config::DaemonConfigStore,
         agent: super::agent::AgentService,
     ) -> Self {
+        let runtime = Arc::new(PluginRuntimeController::new(events, Some(agent)));
+        runtime_controller::worktree::register(&paseo_home, &runtime);
         Self {
             daemon_config,
             paseo_home,
             config_lifecycle: AsyncMutex::new(()),
             plugin_lifecycles: StdMutex::new(HashMap::new()),
-            runtime: PluginRuntimeController::new(events, Some(agent)),
+            runtime,
             shutting_down: AtomicBool::new(false),
         }
     }

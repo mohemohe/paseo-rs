@@ -58,6 +58,8 @@ mod plugin_catalog;
 mod plugin_management;
 mod plugin_rpc_timeout;
 mod plugin_runtime;
+#[cfg(unix)]
+mod pr_checkout;
 mod project_add;
 mod project_config;
 mod project_manage;
@@ -79,7 +81,9 @@ mod workspace_base_branch;
 mod workspace_creation_progress;
 mod workspace_labels_manage;
 mod workspace_manage;
+mod workspace_naming;
 mod workspace_recovery;
 mod workspace_scripts;
 mod workspace_setup;
+mod worktree_plugin_hooks;
 mod worktree_sessions;

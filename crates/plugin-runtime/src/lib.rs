@@ -33,9 +33,13 @@ pub use dispatcher::{
 pub use error::PluginError;
 pub use jobs::PluginJobExecutor;
 pub use logging::{PluginLogEntry, PluginLogSink, PluginLogStore, PluginLogStream};
-pub use protocol::{PLUGIN_HOST_PROTOCOL, PluginHostCommand, PluginHostEvent, PluginOutput};
+pub use protocol::{
+    LifecycleCapabilities, LifecycleReply, PLUGIN_HOST_PROTOCOL, PluginHostCommand,
+    PluginHostEvent, PluginOutput, WorktreeManagerCapabilities, WorktreeManagerMethod,
+};
 pub use runtime::{
-    PLUGIN_JSON_DEPTH_LIMIT, PLUGIN_JSON_SERIALIZED_SIZE_LIMIT, PLUGIN_LOOP_ITERATION_LIMIT,
-    PLUGIN_RECURSION_LIMIT, PLUGIN_STACK_SIZE_LIMIT, PluginRuntime, PluginShutdownReport,
+    LifecycleTarget, PLUGIN_JSON_DEPTH_LIMIT, PLUGIN_JSON_SERIALIZED_SIZE_LIMIT,
+    PLUGIN_LOOP_ITERATION_LIMIT, PLUGIN_RECURSION_LIMIT, PLUGIN_STACK_SIZE_LIMIT, PluginRuntime,
+    PluginShutdownReport,
 };
 pub use schema::{PluginSchemaShape, validate_schema_value};

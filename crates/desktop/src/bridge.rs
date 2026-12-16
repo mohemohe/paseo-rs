@@ -221,6 +221,11 @@ pub type BranchReply<T> = Arc<std::sync::OnceLock<Result<T, String>>>;
 
 #[derive(Clone, PartialEq)]
 pub enum BranchQuery {
+    PullRequests {
+        cwd: String,
+        query: String,
+        reply: BranchReply<Vec<paseo_protocol::ForgeSearchItem>>,
+    },
     Suggestions {
         cwd: String,
         query: String,
@@ -236,6 +241,9 @@ pub enum BranchQuery {
 impl BranchQuery {
     pub(crate) fn reject(self, message: &str) {
         match self {
+            Self::PullRequests { reply, .. } => {
+                let _ = reply.set(Err(message.into()));
+            }
             Self::Suggestions { reply, .. } => {
                 let _ = reply.set(Err(message.into()));
             }
@@ -2401,6 +2409,7 @@ struct DirectoryState {
     /// Lent by the bridge for the connection's lifetime.
     shown: ShownTimelines,
     setup_reply: Option<ProjectReply<SetupUpdate>>,
+    setup_runs: BTreeMap<String, (String, time::Instant)>,
     headers: Option<(ProjectReply<ProjectHeaders>, ProjectHeaders)>,
     /// Projects the host listed (`project.list`, `emptyProjects`, a removal's `emptyProject`).
     projects: project_sync::Replica,
@@ -2446,6 +2455,7 @@ impl DirectoryState {
             shown: ShownTimelines::default(),
             projects: Default::default(),
             setup_reply: None,
+            setup_runs: BTreeMap::new(),
             headers: None,
             server_id: String::new(),
             project_list_request: None,
@@ -5149,6 +5159,7 @@ async fn run_connected(
                         | paseo_client::ClientError::InvalidResponse { ref request_id, .. })
                         if request_id.starts_with(crate::diagnostics::REQUEST_PREFIX)
                             || request_id.starts_with(FILE_SEARCH_PREFIX) => {}
+                    Err(ref error) if directory.reject_setup_run(error, waker) => {}
                     Err(ref error) if sidebar.reject_project_request(error) => waker(),
                     Err(error) => match track_requests.rejection(error).or_else(|error| {
                         if let paseo_client::ClientError::Rpc { request_id, .. }
@@ -5611,6 +5622,7 @@ async fn run_connected(
                     search.reply.send(Err("ファイル検索がタイムアウトしました".into()));
                     waker();
                 }
+                directory.expire_setup_runs(time::Instant::now(), waker);
                 for event in track_requests.expire(time::Instant::now()) {
                     if !emit(events, waker, BridgeEvent::Track(event)) {
                         break 'connected LoopExit::Shutdown;
@@ -6105,7 +6117,7 @@ async fn run_connected(
                             }
                         }
                         Ok(BridgeCommand::Setup(command)) => {
-                            if let Some(message) = command.request(&events_client, &mut observed_setup)
+                            if let Some(message) = command.request(&events_client, &mut observed_setup, &mut directory, waker)
                                 && let Err(error) = events_client.send(message).await
                             {
                                 break 'connected LoopExit::Disconnected(connection_lost_reason(error));
@@ -6160,7 +6172,24 @@ async fn run_connected(
                             }
                         }
                         Ok(BridgeCommand::Branch(query)) => {
-                            if let Err(error) = control_commands.try_send(ControlCommand::Branch(query,waker.clone()))
+                            if let BranchQuery::PullRequests { query: text, reply, .. } = &query
+                                && !text.is_empty()
+                            {
+                                // A new edit replaces the UI's slot. Wait outside the control
+                                // worker so typing never holds up unrelated requests.
+                                let slot = Arc::downgrade(reply);
+                                let commands = control_commands.clone();
+                                let wake = waker.clone();
+                                tokio::spawn(async move {
+                                    time::sleep(Duration::from_millis(180)).await;
+                                    if slot.strong_count() > 1
+                                        && let Err(error) = commands.try_send(ControlCommand::Branch(query, wake.clone()))
+                                        && let ControlCommand::Branch(query, _) = error.into_inner() {
+                                        query.reject("The daemon command queue is full");
+                                        wake();
+                                    }
+                                });
+                            } else if let Err(error) = control_commands.try_send(ControlCommand::Branch(query,waker.clone()))
                                 && let ControlCommand::Branch(query, _) = error.into_inner() {
                                 query.reject("The daemon command queue is full");
                                 waker();
@@ -6341,6 +6370,7 @@ async fn run_connected(
         }
     };
 
+    directory.disconnect_setup_runs(&exit, waker);
     if let Some(id) = queue.release() {
         let _ = time::timeout(
             Duration::from_millis(250),

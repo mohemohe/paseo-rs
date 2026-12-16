@@ -745,10 +745,18 @@ fn ref_picker(
         .or(form.project.branch.as_ref())
         .map_or("デフォルト", String::as_str);
     let draft = key.clone();
+    let selected_pr = form.worktree.pull_request.as_ref().map(|pr| pr.0);
     let trigger = picker_trigger(
         "new-workspace-ref",
-        format!("{label}  {}", branch_label(current)),
-        &icons::GIT_BRANCH,
+        match &form.worktree.pull_request {
+            Some((number, _)) => format!("{label}  #{number}  {current}"),
+            None => format!("{label}  {}", branch_label(current)),
+        },
+        if form.worktree.pull_request.is_some() {
+            &icons::GIT_PULL_REQUEST
+        } else {
+            &icons::GIT_BRANCH
+        },
         open,
         locked,
         t,
@@ -757,6 +765,7 @@ fn ref_picker(
         toggle_menu(s, ShellMenu::WorkspaceRef);
         if s.open_menu == Some(ShellMenu::WorkspaceRef) {
             let inputs = s.compose.branches.entry(draft.clone()).or_default();
+            inputs.pr_tab = selected_pr.is_some();
             inputs.checkout = checkout;
             inputs.search = Default::default();
             composer::query_branches(s, &draft, false);
@@ -764,9 +773,14 @@ fn ref_picker(
     });
     let edit = key.clone();
     let changed = key.clone();
+    let placeholder = if inputs.pr_tab {
+        "PR を検索"
+    } else {
+        "ブランチを検索"
+    };
     let search = TextInput::new(&inputs.search)
-        .label("ブランチを検索")
-        .placeholder("ブランチを検索")
+        .label(placeholder)
+        .placeholder(placeholder)
         .leading_icon(&icons::SEARCH)
         .width(None)
         .on_edit(move |s: &mut State| {
@@ -775,11 +789,46 @@ fn ref_picker(
         .on_change(move |s: &mut State, _| composer::query_branches(s, &changed, false))
         .build(&kit)
         .key("new-workspace-ref-search");
-    let mut toolbar = row().w_full().px(12.0).py(4.0).gap(6.0).center_y().child(
-        text("ブランチ")
-            .font(type_scale::sm())
-            .color(t.foreground_muted),
-    );
+    let mut toolbar = row().w_full().px(8.0).py(4.0).gap(4.0).center_y();
+    for (pr, label) in [(false, "ブランチ"), (true, "PR")] {
+        let draft = key.clone();
+        let active = inputs.pr_tab == pr;
+        toolbar.push_child(
+            row()
+                .key(format!("new-workspace-pr-tab-{pr}"))
+                .role("radio")
+                .checked(active)
+                .focusable(true)
+                .label(label)
+                .center_y()
+                .px(6.0)
+                .h(32.0)
+                .radius(8.0)
+                .fill(if active {
+                    t.surface_selected
+                } else {
+                    t.surface1
+                })
+                .hover_fill(t.surface_hover)
+                .child(
+                    text(label)
+                        .font(type_scale::sm_medium())
+                        .color(t.foreground),
+                )
+                .on_press(move |s: &mut State| {
+                    let inputs = s.compose.branches.entry(draft.clone()).or_default();
+                    if inputs.pr_tab != pr {
+                        inputs.pr_tab = pr;
+                        inputs.checkout = if pr == selected_pr.is_some() {
+                            checkout
+                        } else {
+                            pr
+                        };
+                        composer::query_branches(s, &draft, false);
+                    }
+                }),
+        );
+    }
     toolbar.push_child(spacer());
     for (mode, label, hint) in [
         (
@@ -819,7 +868,13 @@ fn ref_picker(
                         .branches
                         .entry(draft.clone())
                         .or_default()
-                        .checkout = mode
+                        .checkout = mode;
+                    if selected_pr.is_some()
+                        && s.compose.branches[&draft].pr_tab
+                        && let Some(form) = composer::workspace_form_mut(s, &draft)
+                    {
+                        form.worktree.checkout = mode;
+                    }
                 }),
         );
     }
@@ -832,6 +887,37 @@ fn ref_picker(
         .custom(col().w_full().px(8.0).pt(8.0).child(search))
         .custom(toolbar);
     let checkout = inputs.checkout;
+    if inputs.pr_tab {
+        match inputs.prs.get() {
+            Some(Ok(items)) if !items.is_empty() => {
+                for item in items {
+                    let draft = key.clone();
+                    let item = item.clone();
+                    let head = item.head_ref_name.as_value().map_or("", String::as_str);
+                    menu = menu.item(
+                        MenuItem::new(format!("#{} {}  ·  {head}", item.number, item.title))
+                            .key(format!("new-workspace-pr-{}", item.number))
+                            .checked(selected_pr == Some(item.number))
+                            .on_select(move |s: &mut State| {
+                                composer::choose_workspace_pr(s, &draft, item.clone(), checkout);
+                                set_open_menu(s, None);
+                            }),
+                    );
+                }
+            }
+            result => {
+                let message = match result {
+                    None => "検索中...",
+                    Some(Err(error)) => error,
+                    _ => "一致する PR がありません。",
+                };
+                menu = menu.item(MenuItem::new(message.to_owned()).disabled(true));
+            }
+        }
+        return menu
+            .on_close(|s: &mut State| set_open_menu(s, None))
+            .build(&kit, layer);
+    }
     if !checkout {
         let draft = key.clone();
         menu = menu.item(MenuItem::new("デフォルト").on_select(move |s: &mut State| {
@@ -839,6 +925,7 @@ fn ref_picker(
                 form.worktree.selected_ref = None;
                 form.worktree.checkout = false;
             }
+            composer::clear_workspace_pr(s, &draft);
             set_open_menu(s, None);
         }));
     }
@@ -869,12 +956,13 @@ fn ref_picker(
                         label.to_owned()
                     })
                     .key(format!("new-workspace-ref-{id}"))
-                    .checked(current == name)
+                    .checked(selected_pr.is_none() && current == name)
                     .on_select(move |s: &mut State| {
                         if let Some(form) = composer::workspace_form_mut(s, &draft) {
                             form.worktree.selected_ref = Some(name.clone());
                             form.worktree.checkout = checkout;
                         }
+                        composer::clear_workspace_pr(s, &draft);
                         set_open_menu(s, None);
                     }),
                 );
