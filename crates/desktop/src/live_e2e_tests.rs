@@ -940,6 +940,43 @@ fn connected_hosts_observes_a_second_offline_test_daemon_going_online() {
 }
 
 #[test]
+fn manager_daemon_config_round_trip() {
+    with_connected_hosts(|rt, tokio, _, home| {
+        let started = Instant::now();
+        rt.update(|s, _| {
+            s.onboarding = crate::state::Onboarding::Hidden;
+            crate::state::open_settings(s);
+            crate::state::select_settings_section(s, crate::state::SettingsSection::Daemon);
+        });
+        pump_until(rt, started, "manager config", |rt| {
+            assert_eq!(rt.state.remote_settings.daemon_config_error, None);
+            rt.state.host_config_bool("/resumeOnStartup") == Some(false)
+                && !rt.state.remote_settings.busy
+        });
+        rt.update(|s, _| {
+            s.set_host_daemon_config(json!({"resumeOnStartup": true, "resumePrompt": "続けて"}));
+        });
+        assert!(rt.state.remote_settings.daemon_config_saving);
+        pump_until(rt, started, "manager config saved", |rt| {
+            assert_eq!(rt.state.remote_settings.daemon_config_error, None);
+            !rt.state.remote_settings.daemon_config_saving
+                && rt.state.host_config_bool("/resumeOnStartup") == Some(true)
+                && rt.state.host_config_str("/resumePrompt") == Some("続けて")
+        });
+        let ConnectionStatus::Connected { endpoint } = &rt.state.connection else {
+            panic!("manager disconnected");
+        };
+        let mut client = tokio.block_on(test_client(endpoint, home));
+        tokio.block_on(client.set_daemon_config(
+            serde_json::from_value(json!({"resumePrompt": "外部変更"})).unwrap(),
+        )).unwrap();
+        pump_until(rt, started, "manager config notification", |rt| {
+            rt.state.host_config_str("/resumePrompt") == Some("外部変更")
+        });
+    });
+}
+
+#[test]
 fn connected_hosts_routes_provider_settings_and_plugin_toggle() {
     with_connected_hosts(|rt, tokio, remote, home| {
         let ConnectionStatus::Connected { endpoint } = &rt.state.connection else {
@@ -1142,7 +1179,7 @@ fn connected_hosts_restarts_remote_worker() {
         let id = rt.state.connected_hosts[0].server_id.0.clone().unwrap();
         rt.update(|s, _| {
             s.select_settings_host(Some(id.clone()));
-            crate::state::request_daemon_restart(s);
+            crate::state::request_daemon_restart(s, false);
         });
         assert!(child.wait().unwrap().success());
         pump(rt, started);

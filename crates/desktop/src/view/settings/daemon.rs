@@ -5,6 +5,9 @@ use crate::state::{
 };
 use crate::view::action_button;
 use rune_kit::{Dialog, Kit, TextInput};
+use serde_json::json;
+
+const CLOSE_TERMINALS: &str = "再起動してターミナルを閉じる";
 
 pub(super) fn daemon_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
     if state.confirm_restart || state.remote_settings.confirm_update {
@@ -93,7 +96,8 @@ pub(super) fn daemon_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<E
             (state.host_supports("connectedHosts") && state.managed_host.is_none())
                 .then(|| connected_hosts::host_card(state, t)),
         )
-        .child(host_controls(state, t, kit));
+        .child(host_controls(state, t, kit))
+        .child(agent_runtime(state, t, kit));
     let summary = if remote.is_some() {
         "ワークスペース・エージェント・プラグインの件数"
     } else {
@@ -142,6 +146,106 @@ pub(super) fn daemon_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<E
     )))
 }
 
+fn agent_runtime(state: &State, t: &Theme, kit: &Kit) -> El {
+    let settings = &state.remote_settings;
+    let disabled = !state.settings_online() || settings.busy || settings.daemon_config_saving || settings.busy;
+    let resume = state.host_config_bool("/resumeOnStartup");
+    let cleanup = state.host_config_bool("/idleRuntimeCleanup");
+    let resume_label = "再起動後にエージェントを再開";
+    let cleanup_label = "アイドル状態のエージェントを解放";
+    let mut rows = vec![setting_row(
+        resume_label,
+        Some("中断された作業を自動的に続行します。".into()),
+        Some(switch(
+            "settings-resume-on-startup",
+            resume_label,
+            resume == Some(true),
+            disabled || resume.is_none(),
+            t,
+            move |s| s.set_host_daemon_config(json!({"resumeOnStartup": resume != Some(true)})),
+        )),
+        t,
+    )];
+    if resume == Some(true) {
+        let input = TextInput::new(&settings.resume_prompt)
+            .label("再開メッセージ")
+            .width(Some(280.0))
+            .text_style(type_scale::base())
+            .read_only(disabled)
+            .on_edit(|s: &mut State| &mut s.remote_settings.resume_prompt)
+            .on_submit(|s: &mut State, tx| {
+                save_resume_prompt(s);
+                tx.blur();
+            })
+            .build(kit)
+            .key("settings-resume-prompt")
+            .disabled(disabled)
+            .shrink()
+            .min_w(0.0);
+        let controls = row()
+            .center_y()
+            .gap(8.0)
+            .shrink()
+            .min_w(0.0)
+            .child(input)
+            .child(action_button(
+                "settings-resume-prompt-save",
+                "保存",
+                "保存",
+                !disabled
+                    && state.host_config_str("/resumePrompt") != Some(&settings.resume_prompt.text),
+                t.surface3,
+                t.foreground,
+                |s, _| save_resume_prompt(s),
+            ));
+        rows.push(setting_row("再開メッセージ", None, Some(controls), t));
+    }
+    rows.push(setting_row(
+        cleanup_label,
+        Some("1 時間のアイドル状態の後にメモリを解放します。".into()),
+        Some(switch(
+            "settings-idle-runtime-cleanup",
+            cleanup_label,
+            cleanup == Some(true),
+            disabled || cleanup.is_none(),
+            t,
+            move |s| s.set_host_daemon_config(json!({"idleRuntimeCleanup": cleanup != Some(true)})),
+        )),
+        t,
+    ));
+    if let Some(error) = &settings.daemon_config_error {
+        rows.push(message_row(
+            "settings-runtime-error".into(),
+            error.clone(),
+            t.status_danger,
+            true,
+        ));
+    } else if !state.settings_online() || settings.daemon_config.is_none() {
+        let message = if !state.settings_online() {
+            "エージェントを管理するにはこのホストに接続してください"
+        } else if settings.busy {
+            "読み込み中..."
+        } else {
+            "このホストではまだ利用できません"
+        };
+        rows.push(message_row(
+            "settings-runtime-unavailable".into(),
+            message.into(),
+            t.foreground_muted,
+            false,
+        ));
+    }
+    section("settings-runtime-section", "エージェントランタイム", t).child(card(
+        "settings-runtime-card",
+        rows,
+        t,
+    ))
+}
+
+fn save_resume_prompt(state: &mut State) {
+    state.set_host_daemon_config(json!({"resumePrompt": state.remote_settings.resume_prompt.text}));
+}
+
 fn host_controls(state: &State, t: &Theme, kit: &Kit) -> El {
     let known = state.settings_target_server_id().is_some();
     let input = TextInput::new(&state.host_name)
@@ -186,15 +290,34 @@ fn host_controls(state: &State, t: &Theme, kit: &Kit) -> El {
         setting_row(
             "デーモンを再起動",
             Some("デーモンプロセスを再起動します。アプリは自動的に再接続します".into()),
-            Some(action_button(
-                "settings-daemon-restart",
-                restart_label,
-                restart_label,
-                enabled,
-                t.surface3,
-                t.foreground,
-                |s, _| s.confirm_restart = true,
-            )),
+            Some(
+                row()
+                    .gap(8.0)
+                    .child(action_button(
+                        "settings-daemon-restart",
+                        restart_label,
+                        restart_label,
+                        enabled,
+                        t.surface3,
+                        t.foreground,
+                        |s, _| {
+                            s.remote_settings.kill_terminals = false;
+                            s.confirm_restart = true;
+                        },
+                    ))
+                    .child(action_button(
+                        "settings-daemon-restart-close-terminals",
+                        CLOSE_TERMINALS,
+                        CLOSE_TERMINALS,
+                        enabled,
+                        t.surface3,
+                        t.destructive,
+                        |s, _| {
+                            s.remote_settings.kill_terminals = true;
+                            s.confirm_restart = true;
+                        },
+                    )),
+            ),
             t,
         ),
     ];
@@ -275,14 +398,18 @@ fn host_controls(state: &State, t: &Theme, kit: &Kit) -> El {
 
 fn restart_dialog(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
     let update = state.remote_settings.confirm_update;
+    let kill_terminals = !update && state.remote_settings.kill_terminals;
     let action = if update {
         "更新して再起動"
+    } else if kill_terminals {
+        CLOSE_TERMINALS
     } else {
         "再起動"
     };
     let title = format!("{}を{action}", host::selected_label(state));
     let cancel = |s: &mut State| {
         s.confirm_restart = false;
+        s.remote_settings.kill_terminals = false;
         s.remote_settings.confirm_update = false;
     };
     let actions = row()
@@ -312,7 +439,7 @@ fn restart_dialog(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
                 if update {
                     request_daemon_update(s);
                 } else {
-                    request_daemon_restart(s);
+                    request_daemon_restart(s, kill_terminals);
                 }
             },
         ));
@@ -327,7 +454,11 @@ fn restart_dialog(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
                 .padding(20.0)
                 .gap(12.0)
                 .child(text(title).w_full().wrap().font(type_scale::xl()).color(t.foreground))
-                .child(text("これによりデーモンが再起動されます。実行中のエージェントのターンは停止します。アプリは自動的に再接続します。").w_full().wrap().font(type_scale::base()).color(t.foreground_muted)),
+                .child(text(if kill_terminals {
+                    "デーモンを再起動し、すべてのターミナルを閉じます。ターミナルで実行中のプログラムは終了します。アプリは自動的に再接続します。"
+                } else {
+                    "これによりデーモンが再起動されます。実行中のエージェントのターンは停止します。アプリは自動的に再接続します。"
+                }).w_full().wrap().font(type_scale::base()).color(t.foreground_muted)),
         )
         .footer(actions)
         .on_close(cancel)
@@ -469,7 +600,7 @@ mod tests {
                     features: ["daemonSelfUpdate".into()].into(),
                     ..Default::default()
                 }),
-                plugins_enabled: Ok(false),
+                config: Ok(serde_json::json!({"pluginsEnabled": false})),
             },
         );
         rt.click("plugin-global-toggle");
@@ -521,7 +652,8 @@ mod tests {
         assert_eq!(
             next().unwrap(),
             BridgeCommand::RestartDaemon {
-                server_id: id.clone()
+                server_id: id.clone(),
+                kill_terminals: false,
             }
         );
         deliver(
@@ -542,10 +674,18 @@ mod tests {
         deliver(&mut rt, response(id.clone()));
         deliver(
             &mut rt,
+            BridgeEvent::HostDaemonConfig {
+                server_id: id.clone(),
+                result: Ok(serde_json::json!({"resumeOnStartup": true})),
+            },
+        );
+        assert!(rt.state.remote_settings.daemon_config.is_none());
+        deliver(
+            &mut rt,
             BridgeEvent::RemoteSettings {
                 server_id: id.clone(),
                 info: None,
-                plugins_enabled: Ok(true),
+                config: Ok(serde_json::json!({"pluginsEnabled": true})),
             },
         );
         deliver(
@@ -640,6 +780,76 @@ mod tests {
     }
 
     #[test]
+    fn runtime_switches_send_only_the_changed_key() {
+        for (key, patch) in [
+            (
+                "settings-resume-on-startup",
+                json!({"resumeOnStartup": true}),
+            ),
+            (
+                "settings-idle-runtime-cleanup",
+                json!({"idleRuntimeCleanup": false}),
+            ),
+        ] {
+            let (mut rt, rx) = daemon_settings(false);
+            rt.set_viewport((1280., 1200.), 1.);
+            rt.update(|s, _| {
+                s.remote_settings.apply_config(json!({
+                    "resumeOnStartup": false, "idleRuntimeCleanup": true,
+                }))
+            });
+            rt.frame(0.);
+            assert!(rt.find("settings-resume-prompt").is_none());
+            rt.click(key);
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                BridgeCommand::SetHostDaemonConfig {
+                    server_id: "test-host".into(),
+                    patch,
+                }
+            );
+            assert!(rt.state.remote_settings.daemon_config_saving);
+        }
+    }
+
+    #[test]
+    fn resume_prompt_saves_an_independent_patch() {
+        let (mut rt, rx) = daemon_settings(false);
+        rt.set_viewport((1280., 1200.), 1.);
+        rt.update(|s, _| {
+            s.remote_settings.apply_config(json!({
+                "resumeOnStartup": true, "resumePrompt": "",
+            }))
+        });
+        rt.frame(0.);
+        rt.click("settings-resume-prompt");
+        rt.paste("続けてください");
+        rt.click("settings-resume-prompt-save");
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BridgeCommand::SetHostDaemonConfig {
+                server_id: "test-host".into(),
+                patch: json!({"resumePrompt": "続けてください"}),
+            }
+        );
+    }
+
+    #[test]
+    fn restart_and_close_terminals_requires_confirmation() {
+        let (mut rt, rx) = daemon_settings(false);
+        rt.click("settings-daemon-restart-close-terminals");
+        assert!(rx.try_recv().is_err());
+        rt.click("settings-daemon-restart-confirm");
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BridgeCommand::RestartDaemon {
+                server_id: "test-host".into(),
+                kill_terminals: true,
+            }
+        );
+    }
+
+    #[test]
     fn settings_host_daemon_restart_requires_confirmation() {
         let (mut rt, rx) = daemon_settings(false);
         assert!(rt.find("settings-daemon-update").is_none());
@@ -647,7 +857,7 @@ mod tests {
         assert!(rx.try_recv().is_err());
         rt.click("settings-daemon-restart-confirm");
         assert!(
-            matches!(rx.try_recv(), Ok(BridgeCommand::RestartDaemon { server_id }) if server_id == "test-host")
+            matches!(rx.try_recv(), Ok(BridgeCommand::RestartDaemon { server_id, kill_terminals: false }) if server_id == "test-host")
         );
         assert!(matches!(
             rt.state.daemon_action,

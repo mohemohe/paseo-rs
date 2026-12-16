@@ -4629,6 +4629,9 @@ pub(crate) fn apply_server_info(state: &mut State, info: ServerInfoView) {
         apply_daemon_handshake(state, &info, changed_host);
     }
     state.server_info = Some(info);
+    if changed_host {
+        state.remote_settings = RemoteSettings::default();
+    }
     if changed_host || !state.host_supports("connectedHosts") {
         state.connected_hosts.clear();
         state.host_management = HostManagement::default();
@@ -4699,7 +4702,7 @@ pub(crate) fn send_host_command(state: &State, command: BridgeCommand) -> bool {
             .is_some_and(|commands| commands.send(command).is_ok())
 }
 
-pub(crate) fn request_daemon_restart(state: &mut State) {
+pub(crate) fn request_daemon_restart(state: &mut State, kill_terminals: bool) {
     state.confirm_restart = false;
     let Some(server_id) = state.settings_target_server_id().map(str::to_owned) else {
         return;
@@ -4710,6 +4713,7 @@ pub(crate) fn request_daemon_restart(state: &mut State) {
     state.daemon_action = if send_host_command(
         state,
         BridgeCommand::RestartDaemon {
+            kill_terminals,
             server_id: server_id.clone(),
         },
     ) {
@@ -4798,7 +4802,7 @@ pub(crate) fn select_settings_section(state: &mut State, section: SettingsSectio
     state.appearance_drafts = AppearanceDrafts::from(&state.settings);
     state.reset_settings_name();
     state.pending_plugin_removal = None;
-    if section == SettingsSection::Plugins && state.managed_host.is_some() {
+    if section == SettingsSection::Daemon || (section == SettingsSection::Plugins && state.managed_host.is_some()) {
         state.request_remote_settings(None);
     } else if section == SettingsSection::Plugins
         && state.is_connected()

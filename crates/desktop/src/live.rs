@@ -209,6 +209,12 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::ServerInfo(info) => {
                 state.support.connected(&info);
                 crate::state::apply_server_info(state, info);
+                if state.page == crate::state::Page::Settings
+                    && state.settings_section == crate::state::SettingsSection::Daemon
+                    && state.managed_host.is_none()
+                {
+                    state.refresh_settings_host();
+                }
                 // The sheet may have opened during the initial handshake or a reconnect.
                 if state.support.dialog == Some(crate::diagnostics::Dialog::Diagnostics) {
                     crate::diagnostics::collect(state);
@@ -279,19 +285,38 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     };
                 }
             }
-            BridgeEvent::RemoteSettings { server_id, info, plugins_enabled } => {
-                if state.managed_host.as_ref() == Some(&server_id) {
+            BridgeEvent::ManagerConfigChanged { server_id, config } => {
+                if state.managed_host.is_none() && state.settings_target_server_id() == Some(&server_id) {
+                    state.remote_settings.apply_config(config);
+                }
+            }
+            BridgeEvent::HostDaemonConfig { server_id, result } => {
+                if state.settings_target_server_id() == Some(&server_id) {
+                    let settings = &mut state.remote_settings;
+                    settings.daemon_config_saving = false;
+                    match result {
+                        Ok(config) => settings.apply_config(config),
+                        Err(error) => settings.daemon_config_error = Some(error),
+                    }
+                }
+            }
+            BridgeEvent::RemoteSettings { server_id, info, config } => {
+                if state.settings_target_server_id() == Some(&server_id) {
                     let settings = &mut state.remote_settings;
                     settings.busy = false;
                     if info.is_some() {
                         settings.info = info;
                     }
-                    match plugins_enabled {
-                        Ok(enabled) => {
-                            settings.plugins_enabled = Some(enabled);
+                    match config {
+                        Ok(config) => {
+                            settings.apply_config(config);
                             settings.error = None;
                         }
-                        Err(error) => settings.error = Some(error),
+                        Err(error) => {
+                            settings.daemon_config = None;
+                            settings.daemon_config_error = Some(error.clone());
+                            settings.error = Some(error);
+                        }
                     }
                 }
             }
@@ -1202,7 +1227,7 @@ mod host_tests {
         assert!(rt.state.provider_settings.config.is_none());
         deliver(&mut rt, response("server"));
         assert_eq!(rt.state.host_providers, Some(snapshot));
-        rt.update(|state, _| request_daemon_restart(state));
+        rt.update(|state, _| request_daemon_restart(state, false));
         deliver(&mut rt, BridgeEvent::ServerInfo(info.clone()));
         assert!(matches!(
             rt.state.daemon_action,
@@ -1216,7 +1241,7 @@ mod host_tests {
         deliver(&mut rt, BridgeEvent::ServerInfo(info));
         assert_eq!(rt.state.daemon_action, DaemonAction::Restarted);
 
-        rt.update(|state, _| request_daemon_restart(state));
+        rt.update(|state, _| request_daemon_restart(state, false));
         deliver(
             &mut rt,
             BridgeEvent::ServerInfo(ServerInfoView {

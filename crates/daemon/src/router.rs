@@ -987,6 +987,7 @@ fn required_permission_for_inbound(
             InboundPermissionRequirement::Any(WORKSPACE_WRITE_PERMISSION)
         }
         SessionInboundMessage::DaemonTailscaleSet(_)
+        | SessionInboundMessage::DaemonGetPairingOffer(_)
         | SessionInboundMessage::SetDaemonConfig(_)
         | SessionInboundMessage::DaemonConfigReload(_)
         | SessionInboundMessage::ShutdownServer(_)
@@ -1342,6 +1343,7 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::DaemonTailscaleSet(_) => "daemon.tailscale.set.request",
         SessionInboundMessage::SetDaemonConfig(_) => "set_daemon_config_request",
         SessionInboundMessage::DaemonConfigReload(_) => "daemon.config.reload.request",
+        SessionInboundMessage::DaemonGetPairingOffer(_) => "daemon.get_pairing_offer.request",
         SessionInboundMessage::DaemonGetStatus(_) => "daemon.get_status.request",
         SessionInboundMessage::ShutdownServer(_) => "shutdown_server_request",
         SessionInboundMessage::ListProviderFeatures(_) => "list_provider_features_request",
@@ -2565,6 +2567,8 @@ fn request_handler(
             .await
             .expect("reload task panicked");
         }
+        // Pairing offers are not implemented by this daemon.
+        SessionInboundMessage::DaemonGetPairingOffer(_) => {}
         SessionInboundMessage::DaemonGetStatus(payload) => {
             use paseo_protocol::{DaemonGetStatusResponsePayload, OptionalNullable};
             let info = services.server_info();
