@@ -155,9 +155,16 @@ Bulk archive checks worktree status, combines warnings and issues parallel per-w
 4. The desktop maps the trees to Rune elements. A press sends the handler ID and revision back to the runtime.
 5. `useRpc` calls go from the plugin UI runtime through the desktop bridge to the daemon and the server worker; the client runtime validates the RPC output against the declared schema before settling.
 
+### Connected hosts and tunnels
+
+- `connected_hosts` loads `hosts.json` at startup, maintains physical WebSocket links and publishes directory changes. A route on the managing daemon opens a virtual socket on the destination, which runs the usual session handler. The manager supplies the producer identity for the routed session.
+- `paseo-client` dedicates one WebSocket to each `DaemonClient::connect_routed` connection. After opening the route, the transport wraps outgoing text and binary frames and filters incoming frames by route ID. The inner hello and subsequent requests use the same transport.
+- `tunnels` keeps providers and active exposures in memory. Workspace services share this registry. The daemon injects providers through its integrations. Each built-in exposure owns a foreground `cloudflared` or Tailscale Funnel process.
+- `network_tunnel` consumes a single-use ticket at `tunnel_hello`, checks destinations before dialing resolved addresses and forwards multiplexed binary streams to TCP sockets. It also manages extra TCP listeners, feeding accepted connections into the main accept loop.
+
 ## Transport and state boundaries
 
-- The daemon binds a single loopback TCP address (`localhost`, `127.0.0.1`, or another loopback IP). Malformed listen values are rejected as invalid; Unix sockets, Windows pipes, multiple listeners, and non-loopback hosts are rejected as unsupported. Both checks run before the pid lock is taken or any socket is bound.
+- The daemon requires a loopback TCP address for its main listener (`localhost`, `127.0.0.1`, or another loopback IP). Malformed listen values are rejected as invalid; Unix sockets, Windows pipes and non-loopback primary addresses are unsupported. Comma-separated extra TCP listeners can bind non-loopback addresses. Both checks run before the pid lock is taken or any socket is bound.
 - `paseo-rs daemon run` resolves its listen address with upstream's `resolveListenAddress` precedence (`paseo_core::config::resolve_listen_address`): `--listen`, `PASEO_LISTEN`, `config.json` `daemon.listen`, then `127.0.0.1:${PORT:-6767}`. The desktop's in-process daemon and `daemon run --managed` share `paseo_core::config::resolve_managed_listen_address`. Like upstream's managed launch, the resolver ignores `PASEO_LISTEN` and `PORT` and uses `config.json` `daemon.listen`, or `127.0.0.1:6767`. Both clients use the address published in the home's `paseo.pid` lock. The CLI also accepts an endpoint via `--host` or `PASEO_HOST`.
 - WebSocket sessions start with protocol-v1 hello negotiation (15-second hello timeout) and allow messages up to 100 MiB, matching upstream.
 - One daemon per `PASEO_HOME` is enforced by `paseo.pid` lock ownership with a heartbeat. The same lock is used whether the daemon runs under `paseo-rs daemon run` or inside the desktop. The desktop writes `desktopManaged: true`. Local stop refuses to signal the app (`DESKTOP_MANAGED_DAEMON`), and the daemon answers `shutdown_server_request` with an `rpc_error` without acknowledging shutdown.

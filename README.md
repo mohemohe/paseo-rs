@@ -8,14 +8,15 @@ This is not a drop-in replacement for upstream Paseo. Compatibility is limited t
 
 The MVP vertical slice for macOS contains:
 
-- a loopback WebSocket daemon (`paseo-daemon`) with a `paseo.pid` singleton lock per `PASEO_HOME`, a subset of protocol-v1 workspace/agent/plugin requests, subscription fan-out, and persisted local state. It also fills each workspace's git, PR and CI state, and serves usage reports for the local Claude Code login, including live agents using that login (see [External tools and accounts](#external-tools-and-accounts));
+- a WebSocket daemon (`paseo-daemon`) with a loopback main listener, a `paseo.pid` singleton lock per `PASEO_HOME`, a subset of protocol-v1 workspace/agent/plugin requests, subscription fan-out, and persisted local state. It also fills each workspace's git, PR and CI state, and serves usage reports for the local Claude Code login, including live agents using that login (see [External tools and accounts](#external-tools-and-accounts));
+- connected hosts with routed WebSocket sessions, ticket-based TCP tunnels, and public tunnels for services and workspace scripts through `cloudflared` or Tailscale Funnel;
 - the `paseo-rs` CLI for daemon, project, workspace, agent, permission, provider, usage, and plugin operations;
-- a Rune desktop app (`paseo-desktop`) that connects to a running daemon or starts an in-process one, with an upstream-style sidebar (新しいワークスペース, 履歴 and 検索 rows, a 固定済み section, project groups with workspace rows showing status, branch, diff, PR and CI state, labels, and usage meters in the footer), header split buttons for open-in-editor and Git actions, a searchable timeline with a prompt outline, Markdown replies, collapsible turns, Thinking and tool rows, and turn statistics, an upstream-style composer (model, effort, permission-mode, Fast and Ultracode controls, image and file attachments, a context ring, send/stop) that also creates Claude agents from a draft tab, interrupt, permission responses, a Settings page (一般, 外観 with a light/dark/system theme choice, チャットとペイン with timeline preferences, デーモン, and プラグイン with plugin enable/disable/reload controls, runtime state and logs), and plugin panels in workspace tabs and the explorer;
+- a Rune desktop app (`paseo-desktop`) that connects to a running daemon or starts an in-process one, with an upstream-style sidebar (新しいワークスペース, 履歴 and 検索 rows, a 固定済み section, project groups with workspace rows showing status, branch, diff, PR and CI state, labels, and usage meters in the footer), header split buttons for open-in-editor and Git actions, a searchable timeline with a prompt outline, Markdown replies, collapsible turns, Thinking and tool rows, and turn statistics, an upstream-style composer (model, effort, permission-mode, Fast and Ultracode controls, image and file attachments, a context ring, send/stop) that also creates Claude agents from a draft tab, interrupt, permission responses, a Settings page (一般, 外観 with a light/dark/system theme choice, チャットとペイン with timeline preferences, a host picker, connected host management under デーモン, プロバイダー with model and provider controls, and プラグイン with plugin enable/disable/reload controls, runtime state and logs), and plugin panels in workspace tabs and the explorer;
 - daemon RPCs to check, select, install, update and uninstall bundled Paseo agent skills;
 - a Claude Code CLI provider that builds its model list from the manifest, CLI discovery, Claude settings and provider overrides, spawns the configured executable directly and speaks the stream-json/control protocol verified for Claude Agent SDK `0.3.326` / Claude Code `2.1.326`;
 - an in-memory Oxc compiler that emits CommonJS client factories, a desktop Boa runtime, and a supervised `paseo-plugin-host` process per server plugin. Plugin RPCs support subscriptions and binary results and events.
 
-Not implemented: arbitrary npm packages, general Node.js/CommonJS support, general React/React Native compatibility, community plugins, remote plugin sources, relay/Hub/pairing, SSH or TLS transport, and non-Claude providers.
+Not implemented: arbitrary npm packages, general Node.js/CommonJS support, general React/React Native compatibility, community plugins, remote plugin sources, relay/Hub/pairing, SSH or TLS transport, plugin-registered tunnel providers, and non-Claude agent providers.
 
 ## Dependency pins
 
@@ -68,7 +69,7 @@ target/debug/paseo-rs daemon run
 3. `daemon.listen` in `config.json`;
 4. `127.0.0.1:${PORT:-6767}`.
 
-`PORT` therefore only matters when `config.json` exists but has no `daemon.listen`; a missing `config.json` resolves to `127.0.0.1:6767`. An empty `PASEO_LISTEN` or `PORT` is not treated as unset and is rejected. `config.json` is always read, so an invalid file fails with `CONFIG_INVALID` even when `--listen` or `PASEO_LISTEN` is set. Only a single loopback TCP `host:port` is accepted (see [Error codes](#error-codes)).
+`PORT` therefore only matters when `config.json` exists but has no `daemon.listen`; a missing `config.json` resolves to `127.0.0.1:6767`. An empty `PASEO_LISTEN` or `PORT` is not treated as unset and is rejected. `config.json` is always read, so an invalid file fails with `CONFIG_INVALID` even when `--listen` or `PASEO_LISTEN` is set. The first address must be a loopback TCP listener. You can append comma-separated TCP addresses or enable a Tailscale listener through the daemon API. Extra listeners use the same admission checks as the main listener. Only expose them on trusted networks.
 
 To run in the background, use `target/debug/paseo-rs daemon start`. It appends output to `<home>/daemon.log` and waits up to 600 seconds for the child to publish its listener. Managed launches use `daemon.listen` or `127.0.0.1:6767` and ignore `PASEO_LISTEN` and `PORT`. Only `daemon run` accepts `--listen`.
 
@@ -258,7 +259,7 @@ Errors are printed to stderr as `Error [CODE]: message`, or as an `error` object
 - `UNKNOWN_ERROR` includes local config path, validation and write failures and unexpected shutdown replies. `CONFIG_SAVED_RELOAD_FAILED` means the edit was saved but the reload request failed. Fix the reported error and retry `daemon reload`. An invalid file on explicit reload returns the daemon's `handler_error`.
 - `CONFIG_INVALID` (`daemon run` or local `daemon status`): `config.json` could not be read or parsed.
 - `LISTEN_INVALID` (`daemon run`): a malformed listen value, such as a bad or out-of-range port, an invalid extra listener, or an unparseable string.
-- `LISTEN_UNSUPPORTED` (`daemon run`): a listen value upstream accepts but paseo-rs does not: multiple addresses, Unix sockets, Windows named pipes, or non-loopback hosts. The message names the loopback `host:port` alternative.
+- `LISTEN_UNSUPPORTED` (`daemon run`): a listen value upstream accepts but paseo-rs does not: Unix sockets, Windows named pipes, or a non-loopback main listener. The message names the loopback `host:port` alternative.
 - `AGENT_RESUME_FAILED` (`agent send`): the daemon could not resume the agent. The CLI checks `errorCode: "agent_resume_failed"` first and falls back to the `Failed to resume agent:` prefix for upstream and older daemons. Other rejected sends use `SEND_FAILED`.
 - `MISSING_AGENT_ID` (`agent reload`): the id is missing or blank.
 - `AGENT_NOT_FOUND` (`agent reload`): the id, prefix or title did not match an agent.

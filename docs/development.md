@@ -32,6 +32,7 @@ Tests must never read or write the developer's real `~/.paseo`.
 - Daemon, CLI, desktop, and persistence tests create their state home with `tempfile::tempdir()` and pass it explicitly (for example as `DaemonConfig::paseo_home`, `BridgeOptions::home`, or `--home`).
 - CLI integration tests clear inherited `PASEO_HOST` and select a temporary home through `--home` or a child-only `PASEO_HOME`. Tests of default-home behavior use a temporary working directory.
 - Listen-precedence tests never mutate the test process environment: `paseo_core::config::resolve_listen_address` takes the environment lookup as a function, and `crates/cli/tests/it/daemon_listen.rs` also removes `PASEO_LISTEN` and `PORT` from the child, sets overrides on the child only, and uses listen values that are rejected before the pid lock or any socket is touched.
+- In `crates/daemon/tests/it/`, `connected_hosts.rs` covers host management and routing. `tunnels.rs` and `workspace_scripts.rs` use a fake tunnel provider. `network_tunnel.rs` uses simulated interfaces and loopback sockets for Tailscale listener changes and direct and routed TCP echo tests. These tests need no Cloudflare or Tailscale account.
 - Test daemons listen on port `0` (`listen: "0"`) so the OS picks a free loopback port. Desktop bridge tests run without a Rune window and use bounded waits.
 - Worktree tests (`crates/daemon/tests/it/worktree_sessions.rs`, `crates/cli/tests/it/worktree_cli.rs`) run `git init` in a temporary directory, so worktrees are created only under the temporary home.
 - Never write to `tests/fixtures/upstream/**`. Tests that install the plugin fixture copy `tests/fixtures/upstream/plugin-examples/local-plugin` into a temporary directory first.
@@ -108,6 +109,9 @@ The fake implements only the scripted cases the tests need. Running against a re
 - `visible-error`
 - `settings` (Settings on 一般)
 - `settings-plugins` (Settings → プラグイン, with a failed plugin and a log tail)
+- `settings-host-picker` and `settings-connected-hosts` (host selection and management)
+- `settings-remote-daemon` and `settings-remote-plugins` (a selected remote host)
+- `provider-detail` (provider and model controls)
 - `history` (履歴 beside the sidebar)
 - `command-center` (the 検索 overlay, ⌘K)
 - `composer-attachments` (the composer with a typed prompt, an image thumbnail and an uploaded file)
