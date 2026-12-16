@@ -17,7 +17,7 @@ impl MatchClass {
 }
 
 // ECMAScript trim and /\s/ include BOM and exclude NEXT LINE.
-fn whitespace(c: char) -> bool {
+pub(super) fn whitespace(c: char) -> bool {
     c == '\u{feff}' || (c != '\u{85}' && c.is_whitespace())
 }
 
