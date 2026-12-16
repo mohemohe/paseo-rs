@@ -84,6 +84,8 @@ struct AbortSignalData {
 pub(crate) enum RegistrationKind {
     TimelineRenderer,
     WorkspacePanel,
+    Screen,
+    SidebarHeaderItem,
     SettingsScreen,
     CommandCenterItem,
     AttachmentSource,
@@ -156,6 +158,7 @@ pub(crate) struct MutationSlot {
 
 #[derive(Clone)]
 pub(crate) enum HookSlot {
+    State { value: JsValue, setter: JsFunction },
     Memo { value: JsValue, deps: Vec<JsValue> },
     Callback { value: JsValue, deps: Vec<JsValue> },
     Workspace { value: JsValue },
@@ -202,9 +205,14 @@ pub(crate) struct PluginClientHostState {
     pub runtime_generation: u64,
     pub cleanup: Option<JsFunction>,
     pub cleanup_invoked: bool,
+    pub warned_invalid_sidebar_icon: bool,
+    pub warned_invalid_provider_icon: bool,
     pub registrations: BTreeMap<u64, Registration>,
     pub timeline_renderers: BTreeMap<String, TimelineRenderer>,
     pub workspace_panels: BTreeMap<String, ComponentRegistration<WorkspacePanelContribution>>,
+    pub warned_popover: bool,
+    pub screens: BTreeMap<u64, ComponentRegistration<crate::PluginScreen>>,
+    pub sidebar_header_items: BTreeMap<u64, ComponentRegistration<crate::PluginSidebarHeaderItem>>,
     pub settings_screens: BTreeMap<u64, ComponentRegistration<SettingsScreenContribution>>,
     pub command_center_items: BTreeMap<String, CommandCenterRegistration>,
     attachment_sources: BTreeMap<u64, AttachmentSourceContribution>,
@@ -235,9 +243,14 @@ impl PluginClientHostState {
             runtime_generation: NEXT_RUNTIME_GENERATION.fetch_add(1, Ordering::Relaxed),
             cleanup: None,
             cleanup_invoked: false,
+            warned_invalid_sidebar_icon: false,
+            warned_invalid_provider_icon: false,
             registrations: BTreeMap::new(),
             timeline_renderers: BTreeMap::new(),
             workspace_panels: BTreeMap::new(),
+            warned_popover: false,
+            screens: BTreeMap::new(),
+            sidebar_header_items: BTreeMap::new(),
             settings_screens: BTreeMap::new(),
             command_center_items: BTreeMap::new(),
             attachment_sources: BTreeMap::new(),
@@ -275,6 +288,12 @@ impl PluginClientHostState {
 
     pub fn contribution_snapshot(&self) -> PluginContributions {
         PluginContributions {
+            screens: self.screens.values().map(|r| r.metadata.clone()).collect(),
+            sidebar_header_items: self
+                .sidebar_header_items
+                .values()
+                .map(|r| r.metadata.clone())
+                .collect(),
             settings_screens: self
                 .settings_screens
                 .values()
@@ -319,6 +338,8 @@ impl PluginClientHostState {
         self.registrations.clear();
         self.timeline_renderers.clear();
         self.workspace_panels.clear();
+        self.screens.clear();
+        self.sidebar_header_items.clear();
         self.settings_screens.clear();
         self.command_center_items.clear();
         self.attachment_sources.clear();
@@ -1285,7 +1306,13 @@ pub(crate) fn host_module(specifier: &str, context: &mut Context) -> JsResult<Mo
         )),
         HOST_REACT => Ok(create_synthetic_module(
             specifier,
-            &["useMemo", "useCallback", "createElement", "default"],
+            &[
+                "useState",
+                "useMemo",
+                "useCallback",
+                "createElement",
+                "default",
+            ],
             init_react_module,
             context,
         )),
@@ -1303,6 +1330,8 @@ pub(crate) fn host_module(specifier: &str, context: &mut Context) -> JsResult<Mo
                 "Pressable",
                 "ScrollView",
                 "ActivityIndicator",
+                "Platform",
+                "Linking",
                 "StyleSheet",
             ],
             init_react_native_module,
@@ -1571,10 +1600,12 @@ fn init_client_module(module: &SyntheticModule, context: &mut Context) -> JsResu
 
 const CLIENT_UI_COMPONENTS: &[&str] = &[
     "Markdown",
+    "SidebarRow",
     "ExternalLink",
     "SettingsSection",
     "SettingsAction",
     "SettingsSwitch",
+    "ProviderIcon",
 ];
 
 fn init_client_ui_module(module: &SyntheticModule, _context: &mut Context) -> JsResult<()> {
@@ -1582,6 +1613,62 @@ fn init_client_ui_module(module: &SyntheticModule, _context: &mut Context) -> Js
         module.set_export(&JsString::from(name), JsString::from(name).into())?;
     }
     Ok(())
+}
+
+pub(crate) fn install_window(context: &mut Context) -> JsResult<()> {
+    let window = ObjectInitializer::new(context)
+        .function(
+            NativeFunction::from_copy_closure(open_external_url),
+            js_string!("open"),
+            1,
+        )
+        .build();
+    context.register_global_property(js_string!("window"), window, Attribute::all())
+}
+
+fn is_external_http_url(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.contains('\\') {
+        return false;
+    }
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if host_port.starts_with('[') {
+        return host_port.parse::<std::net::SocketAddrV6>().is_ok()
+            || host_port
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .is_some_and(|s| s.parse::<std::net::Ipv6Addr>().is_ok());
+    }
+    let host = match host_port.split_once(':') {
+        Some((host, port)) if port.parse::<u16>().is_ok() && !port.starts_with('+') => host,
+        Some(_) => return false,
+        None => host_port,
+    };
+    !host.is_empty() && !host.contains(['[', ']', '<', '>', '^', '|'])
+}
+
+fn open_external_url(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let url = args
+        .first()
+        .and_then(JsValue::as_string)
+        .map(|s| s.to_std_string_escaped())
+        .unwrap_or_default();
+    if is_external_http_url(&url) {
+        let handle = HostStateHandle::get(context)?;
+        emit_event(
+            &handle.0.borrow().shared,
+            PluginUiEvent::OpenExternalUrlRequested { url },
+        );
+    }
+    Ok(JsPromise::from_result(Ok::<_, JsError>(JsValue::undefined()), context)?.into())
 }
 
 fn init_react_native_module(module: &SyntheticModule, context: &mut Context) -> JsResult<()> {
@@ -1594,6 +1681,18 @@ fn init_react_native_module(module: &SyntheticModule, context: &mut Context) -> 
     ] {
         module.set_export(&JsString::from(name), JsString::from(name).into())?;
     }
+    let platform = ObjectInitializer::new(context)
+        .property(js_string!("OS"), js_string!("macos"), Attribute::all())
+        .build();
+    module.set_export(&js_string!("Platform"), platform.into())?;
+    let linking = ObjectInitializer::new(context)
+        .function(
+            NativeFunction::from_copy_closure(open_external_url),
+            js_string!("openURL"),
+            1,
+        )
+        .build();
+    module.set_export(&js_string!("Linking"), linking.into())?;
     let mut stylesheet = ObjectInitializer::new(context);
     stylesheet.function(
         NativeFunction::from_copy_closure(|_, args, _| {
@@ -1614,6 +1713,7 @@ fn init_react_query_module(module: &SyntheticModule, context: &mut Context) -> J
 
 fn init_react_module(module: &SyntheticModule, context: &mut Context) -> JsResult<()> {
     for (name, function) in [
+        ("useState", use_state as NativeCallback),
         ("useMemo", use_memo as NativeCallback),
         ("useCallback", use_callback as NativeCallback),
         ("createElement", jsx_create_element as NativeCallback),
@@ -1622,6 +1722,11 @@ fn init_react_module(module: &SyntheticModule, context: &mut Context) -> JsResul
         module.set_export(&JsString::from(name), function.into())?;
     }
     let mut react = ObjectInitializer::new(context);
+    react.function(
+        NativeFunction::from_copy_closure(use_state),
+        js_string!("useState"),
+        1,
+    );
     react.function(
         NativeFunction::from_copy_closure(use_memo),
         js_string!("useMemo"),
@@ -2286,44 +2391,95 @@ fn abort_controller_abort(
 
 // ---- client context and contribution registry ---------------------------
 
-// Keep these registrations scoped to the client until Rune has screen routes
-// and a sidebar item renderer. Each API owns a separate id namespace.
-const INSTALL_SCREEN_REGISTRATIONS: &str = r#"
-(client, warn) => {
-    function registry(kind, api) {
-        const entries = new Map();
-        let warned = false;
-        return contribution => {
-            if (!contribution || typeof contribution !== "object")
-                throw new Error(api + " takes { id, title, Component }");
-            const id = contribution.id?.trim();
-            if (!id || !/^[a-z][a-z0-9-]*$/.test(id))
-                throw new Error("Invalid " + kind + " id: " + id);
-            if (entries.has(id)) throw new Error("Duplicate " + kind + ": " + id);
-            let title = contribution.title;
-            if (typeof title === "string") title = title.trim();
-            if (!(typeof title === "string" && title.length) &&
-                !(kind === "screen" && typeof title === "function"))
-                throw new Error("Invalid " + kind + " title: " + id);
-            const Component = contribution.Component;
-            if (typeof Component !== "function" &&
-                !(Component && typeof Component === "object" && "$$typeof" in Component))
-                throw new Error(kind + " " + id + " is not a component");
-            const entry = { id, title, Component };
-            entries.set(id, entry);
-            if (!warned) {
-                warned = true;
-                warn(api + " contributions are not displayed yet on desktop");
-            }
-            return () => {
-                if (entries.get(id) === entry) entries.delete(id);
-            };
-        };
+fn register_surface(
+    _this: &JsValue,
+    args: &[JsValue],
+    sidebar: &bool,
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let (kind, name) = if *sidebar {
+        (RegistrationKind::SidebarHeaderItem, "sidebar header item")
+    } else {
+        (RegistrationKind::Screen, "screen")
+    };
+    let source = args
+        .first()
+        .and_then(JsValue::as_object)
+        .ok_or_else(|| type_error("expected { id, title, Component }"))?;
+    let id = required_string(&source, "id", context)?.trim().to_owned();
+    if !valid_contribution_id(&id) {
+        return Err(type_error(format!("Invalid {name} id: {id}")));
     }
-    client.addScreen = registry("screen", "addScreen");
-    client.addSidebarHeaderItem = registry("sidebar header item", "addSidebarHeaderItem");
+    let value = source.get(js_string!("title"), context)?;
+    let title = value
+        .as_string()
+        .map(|s| s.to_std_string_escaped().trim().to_owned())
+        .filter(|s| !s.is_empty());
+    if title.is_none() && (*sidebar || !value.is_callable()) {
+        return Err(type_error(format!("Invalid {name} title: {id}")));
+    }
+    let object = source
+        .get(js_string!("Component"), context)?
+        .as_object()
+        .ok_or_else(|| type_error(format!("{name} {id} is not a component")))?;
+    let component = if let Some(function) = JsFunction::from_object(object.clone()) {
+        function
+    } else if object.has_property(js_string!("$$typeof"), context)? {
+        // React wrappers are valid registrations. Resolve memo/forwardRef at render time.
+        NativeFunction::from_copy_closure_with_captures(
+            |this, args, wrapper, context| {
+                let field = if wrapper.has_property(js_string!("type"), context)? {
+                    "type"
+                } else {
+                    "render"
+                };
+                extract_function(wrapper, field, context)?.call(this, args, context)
+            },
+            object,
+        )
+        .to_js_function(context.realm())
+    } else {
+        return Err(type_error(format!("{name} {id} is not a component")));
+    };
+    let snapshot = ObjectInitializer::new(context)
+        .property(js_string!("title"), value, Attribute::all())
+        .build();
+    let handle = HostStateHandle::get(context)?;
+    let mut state = handle.0.borrow_mut();
+    ensure_unique_contribution(&state, kind, &id)?;
+    let registration_id = state.allocate_registration_id();
+    if *sidebar {
+        state.sidebar_header_items.insert(
+            registration_id,
+            ComponentRegistration {
+                registration_id,
+                metadata: crate::PluginSidebarHeaderItem {
+                    id,
+                    title: title.expect("validated sidebar title"),
+                },
+                component,
+            },
+        );
+    } else {
+        state.screens.insert(
+            registration_id,
+            ComponentRegistration {
+                registration_id,
+                metadata: crate::PluginScreen { id, title },
+                component,
+            },
+        );
+    }
+    state.registrations.insert(
+        registration_id,
+        Registration {
+            kind,
+            source: snapshot,
+        },
+    );
+    state.publish_contributions();
+    Ok(registration_remover(registration_id, context))
 }
-"#;
 
 pub(crate) fn create_client_context(context: &mut Context) -> JsResult<JsObject> {
     let agents = {
@@ -2357,6 +2513,11 @@ pub(crate) fn create_client_context(context: &mut Context) -> JsResult<JsObject>
         1,
     );
     client.function(
+        NativeFunction::from_copy_closure(add_agent_panel),
+        js_string!("addAgentPanel"),
+        1,
+    );
+    client.function(
         NativeFunction::from_copy_closure(add_command_center_item),
         js_string!("addCommandCenterItem"),
         1,
@@ -2382,18 +2543,14 @@ pub(crate) fn create_client_context(context: &mut Context) -> JsResult<JsObject>
         3,
     );
     client.property(js_string!("paseo"), paseo, Attribute::all());
-    let client = client.build();
-    let installer = context.eval(boa_engine::Source::from_bytes(INSTALL_SCREEN_REGISTRATIONS))?;
-    let warn = NativeFunction::from_copy_closure(console_error).to_js_function(context.realm());
-    installer
-        .as_callable()
-        .ok_or_else(|| type_error("invalid screen registration installer"))?
-        .call(
-            &JsValue::undefined(),
-            &[client.clone().into(), warn.into()],
-            context,
-        )?;
-    Ok(client)
+    for (name, sidebar) in [("addScreen", false), ("addSidebarHeaderItem", true)] {
+        client.function(
+            NativeFunction::from_copy_closure_with_captures(register_surface, sidebar),
+            JsString::from(name),
+            1,
+        );
+    }
+    Ok(client.build())
 }
 
 fn registration_object(id: u64, context: &mut Context) -> JsObject {
@@ -2456,7 +2613,7 @@ fn optional_string(
     Ok(Some(value.to_std_string_escaped()))
 }
 
-fn parse_icon(object: &JsObject, context: &mut Context) -> JsResult<Option<PluginIcon>> {
+pub(crate) fn parse_icon(object: &JsObject, context: &mut Context) -> JsResult<Option<PluginIcon>> {
     let icon = object.get(js_string!("icon"), context)?;
     if icon.is_undefined() || icon.is_null() {
         return Ok(None);
@@ -2829,6 +2986,7 @@ fn extract_function(object: &JsObject, name: &str, context: &mut Context) -> JsR
 
 fn validate_panel(
     source: &JsObject,
+    panel_context: String,
     context: &mut Context,
 ) -> JsResult<(WorkspacePanelContribution, JsFunction)> {
     let id = required_string(source, "id", context)?;
@@ -2837,13 +2995,6 @@ fn validate_panel(
     }
     let title = required_string(source, "title", context)?;
     let icon = parse_icon(source, context)?;
-    let context_value =
-        optional_string(source, "context", context)?.unwrap_or_else(|| "workspace".to_owned());
-    if context_value != "workspace" {
-        return Err(type_error(
-            "workspace panels support only context \"workspace\"",
-        ));
-    }
     let locations_value = source.get(js_string!("locations"), context)?;
     let mut locations = Vec::new();
     if locations_value.is_undefined() || locations_value.is_null() {
@@ -2883,7 +3034,7 @@ fn validate_panel(
             id,
             title,
             icon,
-            context: context_value,
+            context: panel_context,
             locations,
         },
         component,
@@ -2973,6 +3124,11 @@ fn ensure_unique_contribution(
     id: &str,
 ) -> JsResult<()> {
     let duplicate = match kind {
+        RegistrationKind::Screen => state.screens.values().any(|r| r.metadata.id == id),
+        RegistrationKind::SidebarHeaderItem => state
+            .sidebar_header_items
+            .values()
+            .any(|r| r.metadata.id == id),
         RegistrationKind::WorkspacePanel | RegistrationKind::CommandCenterItem => {
             state.workspace_panels.contains_key(id) || state.command_center_items.contains_key(id)
         }
@@ -3113,7 +3269,49 @@ fn add_workspace_panel(
             "addWorkspacePanel expects a registration object",
         ));
     };
-    let (metadata, component) = validate_panel(&source, context)?;
+    let value = source.get(js_string!("context"), context)?;
+    let panel_context = if value.is_undefined() {
+        "workspace".to_owned()
+    } else {
+        value
+            .as_string()
+            .ok_or_else(|| type_error("workspace panel context must be a string"))?
+            .to_std_string_escaped()
+    };
+    if !matches!(panel_context.as_str(), "workspace" | "agent") {
+        let id = source.get(js_string!("id"), context)?.to_string(context)?;
+        let message = format!(
+            "[Plugins] Skipping workspace panel {}: unsupported context {panel_context:?}",
+            id.to_std_string_escaped()
+        );
+        emit_console(
+            &[JsString::from(message).into()],
+            ConsoleStream::Stderr,
+            context,
+        )?;
+        return Ok(
+            NativeFunction::from_copy_closure(|_, _, _| Ok(JsValue::undefined()))
+                .to_js_function(context.realm())
+                .into(),
+        );
+    }
+    register_panel(source, panel_context, context)
+}
+
+fn add_agent_panel(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let source = args
+        .first()
+        .and_then(JsValue::as_object)
+        .ok_or_else(|| type_error("addAgentPanel expects a registration object"))?;
+    register_panel(source, "agent".to_owned(), context)
+}
+
+fn register_panel(
+    source: JsObject,
+    panel_context: String,
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let (metadata, component) = validate_panel(&source, panel_context, context)?;
     let state = HostStateHandle::get(context)?;
     let id = {
         let mut state = state.0.borrow_mut();
@@ -3295,7 +3493,11 @@ pub(crate) fn remove_registration(state: &HostStateHandle, id: u64) {
     match registration.kind {
         RegistrationKind::WorkspacePanel
         | RegistrationKind::TimelineRenderer
+        | RegistrationKind::Screen
+        | RegistrationKind::SidebarHeaderItem
         | RegistrationKind::SettingsScreen => {
+            state.screens.remove(&id);
+            state.sidebar_header_items.remove(&id);
             state
                 .timeline_renderers
                 .retain(|_, renderer| renderer.registration_id != id);
@@ -3430,6 +3632,9 @@ fn registration_update(
         RegistrationKind::AttachmentSource => {
             return Err(type_error("attachment sources do not support updates"));
         }
+        RegistrationKind::Screen | RegistrationKind::SidebarHeaderItem => {
+            return Err(type_error("surface registrations only support removal"));
+        }
         RegistrationKind::SettingsScreen => {
             return Err(type_error("settings screens only support removal"));
         }
@@ -3437,20 +3642,21 @@ fn registration_update(
             return Err(type_error("timeline renderers only support removal"));
         }
         RegistrationKind::WorkspacePanel => {
-            let (metadata, component) = validate_panel(&candidate, context)?;
-            let mut state = state.0.borrow_mut();
-            let existing = state
+            let (existing, panel_context) = state
+                .0
+                .borrow()
                 .workspace_panels
                 .values()
                 .find(|panel| panel.registration_id == *id)
-                .map(|panel| panel.metadata.id.clone())
+                .map(|panel| (panel.metadata.id.clone(), panel.metadata.context.clone()))
                 .ok_or_else(|| type_error("workspace panel registration is no longer active"))?;
+            let (metadata, component) = validate_panel(&candidate, panel_context, context)?;
             if metadata.id != existing {
                 return Err(type_error(
                     "registration update cannot change contribution id",
                 ));
             }
-            if let Some(panel) = state.workspace_panels.get_mut(&existing) {
+            if let Some(panel) = state.0.borrow_mut().workspace_panels.get_mut(&existing) {
                 panel.metadata = metadata;
                 panel.component = component;
             }
@@ -3511,11 +3717,28 @@ fn registration_update(
     Ok(JsValue::undefined())
 }
 
-pub(crate) fn client_open_panel(
+fn client_open_panel(
     _this: &JsValue,
     args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
+    open_panel(args, PanelAction::Client, context)
+}
+
+pub(crate) fn command_open_panel(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    open_panel(args, PanelAction::WorkspaceCommand, context)
+}
+
+enum PanelAction {
+    Client,
+    WorkspaceCommand,
+}
+
+fn open_panel(args: &[JsValue], action: PanelAction, context: &mut Context) -> JsResult<JsValue> {
     let panel_id = args
         .first()
         .and_then(|value| value.as_string())
@@ -3531,8 +3754,19 @@ pub(crate) fn client_open_panel(
             .map(|value| value.to_std_string_escaped().trim().to_owned())
             .filter(|value| !value.is_empty()))
     };
-    let workspace_id = option("workspaceId")?;
-    let agent_id = option("agentId")?;
+    let (workspace_id, agent_id) = match action {
+        PanelAction::Client => {
+            let Some(workspace_id) = option("workspaceId")? else {
+                eprintln!(
+                    "Ignoring openPanel for {panel_id:?}: Plugin panel context is unavailable"
+                );
+                return Ok(JsValue::undefined());
+            };
+            (Some(workspace_id), option("agentId")?)
+        }
+        // Command callbacks use the selected workspace and only accept a location.
+        PanelAction::WorkspaceCommand => (None, None),
+    };
     let location =
         option("location")?.filter(|value| matches!(value.as_str(), "workspace" | "explorer"));
     let state = HostStateHandle::get(context)?;
@@ -3860,6 +4094,79 @@ fn deps_equal(left: &[JsValue], right: &[JsValue]) -> bool {
             .iter()
             .zip(right)
             .all(|(left, right)| left.strict_equals(right))
+}
+
+fn use_state(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let (instance_id, index) = next_hook(context)?;
+    let state = HostStateHandle::get(context)?;
+    if let Some(HookSlot::State { value, setter }) = state
+        .0
+        .borrow()
+        .instances
+        .get(&instance_id)
+        .and_then(|instance| instance.hook_slots.get(index))
+    {
+        return Ok(JsArray::from_iter([value.clone(), setter.clone().into()], context).into());
+    }
+    let initial = args.first().cloned().unwrap_or_else(JsValue::undefined);
+    let value = match initial.as_callable() {
+        Some(init) => init.call(&JsValue::undefined(), &[], context)?,
+        None => initial,
+    };
+    let setter =
+        NativeFunction::from_copy_closure_with_captures(set_state, (instance_id, index as u64))
+            .to_js_function(context.realm());
+    let mut state = state.0.borrow_mut();
+    let slots = &mut state
+        .instances
+        .get_mut(&instance_id)
+        .ok_or_else(|| type_error("component instance is unavailable"))?
+        .hook_slots;
+    let slot = HookSlot::State {
+        value: value.clone(),
+        setter: setter.clone(),
+    };
+    if slots.len() == index {
+        slots.push(slot);
+    } else {
+        slots[index] = slot;
+    }
+    Ok(JsArray::from_iter([value, setter.into()], context).into())
+}
+
+fn set_state(
+    _this: &JsValue,
+    args: &[JsValue],
+    (instance_id, index): &(u64, u64),
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let state = HostStateHandle::get(context)?;
+    let update = args.first().cloned().unwrap_or_else(JsValue::undefined);
+    let next = if let Some(updater) = update.as_callable() {
+        let current = {
+            let state = state.0.borrow();
+            let Some(HookSlot::State { value, .. }) = state
+                .instances
+                .get(instance_id)
+                .and_then(|instance| instance.hook_slots.get(*index as usize))
+            else {
+                return Ok(JsValue::undefined());
+            };
+            value.clone()
+        };
+        updater.call(&JsValue::undefined(), &[current], context)?
+    } else {
+        update
+    };
+    let mut state = state.0.borrow_mut();
+    if let Some(instance) = state.instances.get_mut(instance_id)
+        && let Some(HookSlot::State { value, .. }) = instance.hook_slots.get_mut(*index as usize)
+        && !JsValue::same_value(value, &next)
+    {
+        *value = next;
+        state.dirty_instances.insert(*instance_id);
+    }
+    Ok(JsValue::undefined())
 }
 
 fn use_memo(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {

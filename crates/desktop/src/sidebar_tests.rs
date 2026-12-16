@@ -737,7 +737,7 @@ fn history_navigation_cancels_late_selection() {
         };
         navigate(&mut state);
         let before = (
-            state.page,
+            state.page.clone(),
             state.selected_workspace.clone(),
             state.selected_agent.clone(),
         );

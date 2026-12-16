@@ -188,29 +188,76 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El 
         ).child(changes(s, t, kit, layer));
     }
     for p in s.explorer_plugin_panels() {
-        let id = ExplorerTab::Plugin {
-            plugin_id: p.plugin_id.clone(),
-            panel_id: p.panel_id.clone(),
-        };
-        if current == id {
-            body = body.scroll(ScrollSpec::default());
-            if let Some(error) = &p.error {
-                body.push_child(text(error.clone()).color(t.status_danger).wrap());
-            } else if let Some(tree) = &p.tree {
-                body.push_child(crate::plugin_view::render_panel_tree(
-                    tree,
-                    &p.plugin_id,
-                    &PluginPalette::new(t),
-                    "explorer-root",
-                ));
-            }
-        }
         tabs.push_child(tab(
             format!("explorer-tab-{}-{}", p.plugin_id, p.panel_id),
             p.title.clone(),
             crate::plugin_icons::glyph(s, p.icon.as_ref(), 16., t.foreground),
-            id,
+            ExplorerTab::Plugin {
+                plugin_id: p.plugin_id.clone(),
+                panel_id: p.panel_id.clone(),
+                agent_id: None,
+            },
         ));
+    }
+    for opened @ (plugin, target) in s.open_explorer_agent_tabs() {
+        let Some(agent) = &target.agent_id else { continue };
+        let panel_id = &target.panel_id;
+        let panel = s.plugin_panel(plugin, panel_id, Some(agent), "explorer");
+        let key = format!("{plugin}:{panel_id}:agent:{agent}");
+        tabs.push_child(tab(
+            format!("explorer-tab-{key}"),
+            panel.map_or_else(|| panel_id.clone(), |p| p.title.clone()),
+            crate::plugin_icons::glyph(s, panel.and_then(|p| p.icon.as_ref()), 16., t.foreground),
+            ExplorerTab::Plugin {
+                plugin_id: plugin.clone(),
+                panel_id: panel_id.clone(),
+                agent_id: Some(agent.clone()),
+            },
+        ));
+        let opened = opened.clone();
+        tabs.push_child(
+            icon_button(
+                format!("explorer-close-{key}"),
+                &icons::X,
+                tr(lang, "閉じる"),
+                22.,
+                14.,
+                t.foreground_muted,
+                t,
+            )
+            .on_press(move |s: &mut State| s.close_explorer_agent_tab(&opened)),
+        );
+    }
+    if let ExplorerTab::Plugin {
+        plugin_id,
+        panel_id,
+        agent_id,
+    } = &current
+    {
+        let panel = s.plugin_panel(plugin_id, panel_id, agent_id.as_deref(), "explorer");
+        body = body.scroll(ScrollSpec::default());
+        if let Some(p) = panel
+            && agent_id
+                .as_deref()
+                .is_none_or(|id| s.plugin_agent_available(id))
+        {
+            if let Some(error) = &p.error {
+                body.push_child(text(crate::plugin_view::panel_error(lang, error)).color(t.status_danger).wrap());
+            } else if let Some(tree) = &p.tree {
+                let root = agent_id.as_ref().map_or_else(
+                    || "explorer-root".to_owned(),
+                    |id| format!("explorer-root-agent-{id}"),
+                );
+                body.push_child(crate::plugin_view::render_panel_tree(
+                    tree,
+                    plugin_id,
+                    &PluginPalette::new(t),
+                    &root,
+                ));
+            }
+        } else {
+            body.push_child(text(tr(lang, "プラグインを利用できません")).color(t.foreground_muted));
+        }
     }
     row()
         .key("explorer")

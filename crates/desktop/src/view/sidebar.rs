@@ -136,6 +136,18 @@ fn chrome_row(state: &State, t: &Theme, chrome: Chrome) -> El {
 /// `surfaceSidebarHover` while hovered or while its route is shown (`rowHighlighted`) and
 /// `surfaceSidebarSelected` while pressed (`rowPressed`).
 fn nav_row(key: &str, glyph: &'static Icon, label: &str, active: bool, t: &Theme) -> El {
+    nav_row_with_icon(key, label, active, t, |ink| {
+        Some(icon(glyph, metrics::ICON_SM).color(ink))
+    })
+}
+
+pub(crate) fn nav_row_with_icon(
+    key: &str,
+    label: &str,
+    active: bool,
+    t: &Theme,
+    glyph: impl FnOnce(Color) -> Option<El>,
+) -> El {
     let ink = if active {
         t.foreground
     } else {
@@ -161,11 +173,7 @@ fn nav_row(key: &str, glyph: &'static Icon, label: &str, active: bool, t: &Theme
         })
         .hover_fill(t.surface_sidebar_hover)
         .press_fill(t.surface_sidebar_selected)
-        .child(
-            icon(glyph, metrics::ICON_SM)
-                .color(ink)
-                .group_color(t.foreground),
-        )
+        .children(glyph(ink).map(|image| image.group_color(t.foreground)))
         .child(
             text(label.to_owned())
                 .font(type_scale::base())
@@ -241,6 +249,13 @@ fn nav_rows(state: &State, t: &Theme) -> El {
     )
     .expanded(state.page == Page::Schedules)
     .on_press(State::open_schedules);
+    // Follow installation order, retaining registration order within each plugin.
+    let mut items: Vec<_> = state
+        .plugin_surfaces
+        .iter()
+        .filter(|panel| panel.location == "sidebar")
+        .collect();
+    items.sort_by_key(|panel| state.plugins.iter().position(|p| p.id == panel.plugin_id));
     col()
         .key("sidebar-nav")
         .w_full()
@@ -251,6 +266,11 @@ fn nav_rows(state: &State, t: &Theme) -> El {
         .child(history)
         .child(search)
         .child(schedules)
+        .children(
+            items
+                .into_iter()
+                .filter_map(|panel| crate::plugin_view::sidebar_item(state, panel, t)),
+        )
 }
 
 /// A nav row's shortcut, shown while the row is hovered (upstream `SidebarHeaderRow`

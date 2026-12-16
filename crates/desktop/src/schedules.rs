@@ -353,6 +353,7 @@ pub struct ScheduleMetadata {
     pub paths: Vec<String>,
     pub projects: BTreeMap<String, String>,
     pub catalogs: Vec<composer::ProviderCatalog>,
+    pub icons: Option<std::collections::HashMap<String, String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -951,7 +952,11 @@ impl State {
                     paths,
                     projects,
                     catalogs,
+                    icons,
                 } = *data;
+                if let Some(icons) = icons {
+                    self.plugin_icons.replace_snapshot(server_id, icons);
+                }
                 host.agents = agents;
                 host.paths = paths;
                 host.projects = projects;

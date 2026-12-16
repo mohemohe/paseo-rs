@@ -2,7 +2,11 @@
 //! `GitActionsSplitButton`): 26 pt high, `borderAccent` border, radius 6, the primary half
 //! beside a chevron that opens the menu.
 
-use rune::{El, Icon, SurfaceFit, el, icon, row, text};
+use paseo_protocol::{
+    WorkspaceScript, WorkspaceScriptHealth, WorkspaceScriptLifecycle::Running,
+    WorkspaceScriptType::Service,
+};
+use rune::{Color, El, Icon, SurfaceFit, el, icon, row, text};
 use rune_kit::{Kit, Menu, MenuItem};
 
 use crate::i18n::{tr, trf};
@@ -286,6 +290,87 @@ pub(super) fn git_actions_button(
     Some(frame.child(caret))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScriptTone {
+    Idle,
+    Running,
+    Healthy,
+    Unhealthy,
+}
+
+impl ScriptTone {
+    fn color(self, t: &Theme) -> Color {
+        match self {
+            Self::Idle => t.foreground_muted,
+            Self::Running => t.status_dot_running,
+            Self::Healthy => t.status_dot_success,
+            Self::Unhealthy => t.status_dot_danger,
+        }
+    }
+}
+
+fn script_status(script: &WorkspaceScript) -> ScriptTone {
+    match (script.lifecycle, script.kind, script.health.0) {
+        (Running, Service, Some(WorkspaceScriptHealth::Healthy)) => ScriptTone::Healthy,
+        (Running, Service, Some(WorkspaceScriptHealth::Unhealthy)) => ScriptTone::Unhealthy,
+        (Running, _, _) => ScriptTone::Running,
+        _ => ScriptTone::Idle,
+    }
+}
+
+fn scripts_summary(scripts: &[WorkspaceScript]) -> (usize, ScriptTone) {
+    let running = scripts.iter().filter(|s| s.lifecycle == Running);
+    let count = running.clone().count();
+    if count == 0 {
+        return (0, ScriptTone::Idle);
+    }
+    let mut healthy = false;
+    let mut pending = false;
+    for service in running.filter(|s| s.kind == Service) {
+        match script_status(service) {
+            ScriptTone::Unhealthy => return (count, ScriptTone::Unhealthy),
+            ScriptTone::Healthy => healthy = true,
+            ScriptTone::Running => pending = true,
+            ScriptTone::Idle => {}
+        }
+    }
+    if healthy && !pending {
+        (count, ScriptTone::Healthy)
+    } else {
+        (count, ScriptTone::Running)
+    }
+}
+
+fn direct_host(endpoint: &str) -> Option<String> {
+    let ws = endpoint
+        .strip_prefix("http://")
+        .map(|rest| format!("ws://{rest}"));
+    let target = paseo_client::parse_daemon_endpoint(ws.as_deref().unwrap_or(endpoint)).ok()?;
+    let paseo_client::DaemonTransport::Tcp { authority, .. } = target.transport else {
+        return None;
+    };
+    // The client parser validates the authority and preserves IPv6 brackets.
+    if target.local {
+        return None;
+    }
+    if !authority.ends_with(']') && let Some((host, _)) = authority.rsplit_once(':') {
+        return Some(host.to_owned());
+    }
+    Some(authority)
+}
+
+fn script_link(script: &WorkspaceScript, endpoint: Option<&str>) -> Option<String> {
+    if script.kind != Service || script.lifecycle != Running {
+        return None;
+    }
+    let port = script.port.0?;
+    let host = endpoint.and_then(direct_host);
+    Some(format!(
+        "http://{}:{port}",
+        host.as_deref().unwrap_or("localhost")
+    ))
+}
+
 pub(super) fn scripts_button(
     state: &State,
     t: &Theme,
@@ -294,10 +379,13 @@ pub(super) fn scripts_button(
 ) -> Option<El> {
     let lang = state.settings.lang();
     use crate::bridge::SetupCommand;
-    use paseo_protocol::WorkspaceScriptLifecycle::Running;
     let scripts = state.workspace_scripts()?;
     let open = state.open_menu == Some(ShellMenu::Scripts);
-    let running = scripts.iter().filter(|s| s.lifecycle == Running).count();
+    let (running, tone) = scripts_summary(scripts);
+    let endpoint = match &state.connection {
+        crate::state::ConnectionStatus::Connected { endpoint } => Some(endpoint.as_str()),
+        _ => None,
+    };
     let mut trigger = split_frame("workspace-scripts", t)
         .role("button")
         .label(tr(lang, "スクリプト"))
@@ -307,7 +395,7 @@ pub(super) fn scripts_button(
         .px(8.0)
         .gap(5.0)
         .hover_fill(t.surface2)
-        .child(icon(&icons::SQUARE_TERMINAL, metrics::ICON_MD).color(t.foreground_muted))
+        .child(text("▶").font(type_scale::sm_medium()).color(tone.color(t)))
         .on_press(|s: &mut State| {
             toggle_menu(s, ShellMenu::Scripts);
             if s.open_menu == Some(ShellMenu::Scripts) {
@@ -316,9 +404,9 @@ pub(super) fn scripts_button(
         });
     if running > 0 {
         trigger.push_child(
-            text(format!("● {running}"))
+            text(running.to_string())
                 .font(type_scale::sm_medium())
-                .color(t.status_success),
+                .color(tone.color(t)),
         );
     }
     trigger.push_child(icon(&icons::CHEVRON_DOWN, metrics::ICON_MD).color(t.foreground_muted));
@@ -330,15 +418,29 @@ pub(super) fn scripts_button(
     for script in scripts {
         let name = script.script_name.clone();
         let running = script.lifecycle == Running;
-        let (action, glyph, color) = if running {
-            (tr(lang, "実行中 · 停止"), &icons::SQUARE, t.status_success)
-        } else {
-            (tr(lang, "開始"), &icons::TERMINAL, t.foreground_muted)
+        let tone = script_status(script);
+        let action = match tone {
+            ScriptTone::Idle => tr(lang, "開始"),
+            ScriptTone::Running => tr(lang, "実行中 · 停止"),
+            ScriptTone::Healthy => tr(lang, "正常 · 停止"),
+            ScriptTone::Unhealthy => tr(lang, "異常 · 停止"),
         };
+        let glyph = if script.kind == Service {
+            &icons::GLOBE
+        } else {
+            &icons::SQUARE_TERMINAL
+        };
+        let color = tone.color(t);
         menu = menu.item(
             MenuItem::new(format!("{name}    {action}"))
                 .key(format!("workspace-script-{name}"))
-                .lead(icon(glyph, metrics::ICON_MD).color(color))
+                .lead(
+                    row()
+                        .center_y()
+                        .gap(5.0)
+                        .child(el().size(6.0, 6.0).radius(3.0).fill(color))
+                        .child(icon(glyph, metrics::ICON_MD).color(color)),
+                )
                 .on_select(move |s: &mut State| {
                     set_open_menu(s, None);
                     let id = s.selected_workspace.clone();
@@ -349,9 +451,94 @@ pub(super) fn scripts_button(
                     });
                 }),
         );
+        if let Some(url) = script_link(script, endpoint) {
+            menu = menu.item(
+                MenuItem::new(url.trim_start_matches("http://").to_owned())
+                    .key(format!("workspace-service-open-{}", script.script_name))
+                    .lead(icon(&icons::EXTERNAL_LINK, metrics::ICON_MD).color(t.foreground_muted))
+                    .on_select_tx(move |s: &mut State, tx| {
+                        set_open_menu(s, None);
+                        crate::sidebar_actions::open_plugin_link(s, tx, &url);
+                    }),
+            );
+        }
     }
     Some(
         menu.on_close(|s: &mut State| set_open_menu(s, None))
             .build(kit, layer),
     )
+}
+
+#[cfg(test)]
+mod workspace_scripts {
+    use super::*;
+    use paseo_protocol::{
+        WorkspaceScriptHealth::*, WorkspaceScriptLifecycle::Stopped, WorkspaceScriptType::Script,
+    };
+
+    fn service() -> WorkspaceScript {
+        serde_json::from_value(serde_json::json!({
+            "scriptName":"web", "type":"service", "hostname":"localhost", "port":3000,
+            "health":null, "lifecycle":"running", "proxyUrl":"https://proxy.example"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn links_follow_direct_tcp_only() {
+        let mut script = service();
+        for (endpoint, host) in [
+            (None, "localhost"),
+            (Some("192.168.1.5:6767"), "192.168.1.5"),
+            (Some("127.0.0.1:6767"), "localhost"),
+            (Some("[::1]:6767"), "localhost"),
+            (Some("[2001:db8::1]:6767"), "[2001:db8::1]"),
+            (Some("ws://dev.example:6767/ws"), "dev.example"),
+            (Some("ws://dev.example/ws"), "dev.example"),
+            (Some("ws://dev.example:6767"), "dev.example"),
+            (Some("ws://[fe80::1]:6767"), "[fe80::1]"),
+            (Some("ws://[fe80::1]/ws"), "[fe80::1]"),
+            (Some("ws://[::1]/ws"), "localhost"),
+            (Some("ssh://dev.example"), "localhost"),
+            (Some("bad endpoint"), "localhost"),
+        ] {
+            assert_eq!(
+                script_link(&script, endpoint),
+                Some(format!("http://{host}:3000"))
+            );
+        }
+        script.lifecycle = Stopped;
+        assert_eq!(script_link(&script, None), None);
+        script.lifecycle = Running;
+        script.kind = Script;
+        assert_eq!(script_link(&script, None), None);
+        script.kind = Service;
+        script.port.0 = None;
+        assert_eq!(script_link(&script, None), None);
+    }
+
+    #[test]
+    fn only_running_services_affect_health() {
+        let mut plain = service();
+        plain.kind = Script;
+        plain.health.0 = Some(Unhealthy);
+        let mut stopped = service();
+        stopped.lifecycle = Stopped;
+        stopped.health.0 = Some(Unhealthy);
+        assert_eq!(script_status(&stopped), ScriptTone::Idle);
+        assert_eq!(scripts_summary(&[stopped]), (0, ScriptTone::Idle));
+        assert_eq!(script_status(&plain), ScriptTone::Running);
+        let mut scripts = vec![plain];
+        assert_eq!(scripts_summary(&scripts), (1, ScriptTone::Running));
+        scripts.push(service());
+        assert_eq!(script_status(&scripts[1]), ScriptTone::Running);
+        scripts[1].health.0 = Some(Healthy);
+        assert_eq!(script_status(&scripts[1]), ScriptTone::Healthy);
+        assert_eq!(scripts_summary(&scripts), (2, ScriptTone::Healthy));
+        scripts.push(service());
+        assert_eq!(scripts_summary(&scripts), (3, ScriptTone::Running));
+        scripts[1].health.0 = Some(Unhealthy);
+        assert_eq!(script_status(&scripts[1]), ScriptTone::Unhealthy);
+        assert_eq!(scripts_summary(&scripts), (3, ScriptTone::Unhealthy));
+    }
 }

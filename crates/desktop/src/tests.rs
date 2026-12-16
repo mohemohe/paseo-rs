@@ -1007,6 +1007,28 @@ fn epoch_reset_keeps_new_epoch_live_rows_and_merges_history_before_them() {
 }
 
 #[test]
+fn workspace_scripts_open_remote_service_in_system_browser() {
+    let mut state = State::default();
+    let app = spec();
+    let (_, apply) = app
+        .scenes
+        .iter()
+        .find(|s| s.0 == "workspace-scripts")
+        .unwrap();
+    apply(&mut state);
+    state.connection = crate::state::ConnectionStatus::Connected {
+        endpoint: "192.168.1.5:6767".into(),
+    };
+    state.live_mode = true;
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    rt.click("workspace-service-open-api");
+    rt.frame(0.0);
+    assert_eq!(rt.take_url_requests(), ["http://192.168.1.5:8080"]);
+    assert!(rt.state.open_menu.is_none());
+}
+
+#[test]
 fn all_named_scenes_are_registered_and_render_deterministically() {
     let app = spec();
     let names: Vec<&str> = app.scenes.iter().map(|scene| scene.0).collect();
@@ -1038,6 +1060,8 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "pending-permission",
             "plugin-counter",
             "live-plugin-panel",
+            "plugin-provider-icons",
+            "plugin-greeting-screen",
             "browser",
             "disconnected",
             "visible-error",
@@ -1136,6 +1160,11 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             rt.find("navigation-pane").is_some(),
             "{name} renders navigation"
         );
+        if name == "plugin-greeting-screen" {
+            assert!(rt.find("plugin-screen").is_some());
+            assert!(rt.find("workspace-tabs").is_none());
+            continue;
+        }
         if name == "split-panes" {
             assert!(rt.find("pane-0-workspace-tabs").is_some());
             assert!(rt.find("pane-1-workspace-tabs").is_some());
@@ -1187,7 +1216,10 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             rt.find("plugin-panel").is_none(),
             "{name} has no permanent plugin pane"
         );
-        let plugin_tab = matches!(name, "plugin-counter" | "live-plugin-panel");
+        let plugin_tab = matches!(
+            name,
+            "plugin-counter" | "live-plugin-panel" | "plugin-provider-icons"
+        );
         let setup_tab = matches!(name, "setup-completed" | "setup-failed");
         assert_eq!(rt.find("workspace-setup-panel").is_some(), setup_tab);
         let file_tab = matches!(name, "file-tab" | "quit-unsaved");
@@ -2028,6 +2060,15 @@ fn live_settings_plugins_show_runtime_errors_diagnostics_contributions_and_offli
     state.connection = crate::state::ConnectionStatus::Connected {
         endpoint: "test endpoint".to_owned(),
     };
+    let mut snapshots = state.plugin_runtime_snapshots.clone();
+    for location in ["explorer", "screen", "sidebar", "settings", "unknown"] {
+        let mut panel = snapshots[0].panels[0].clone();
+        panel.location = location.into();
+        panel.title = location.into();
+        snapshots[0].panels.push(panel);
+    }
+    state.replace_plugin_runtime_snapshots(snapshots);
+    assert_eq!(state.plugin_surfaces.len(), 2);
     let runtime_state = &mut state.plugin_runtime_snapshots[0];
     runtime_state.error = Some("client entry threw".to_owned());
     runtime_state.diagnostics = vec![PluginUiDiagnostic {
@@ -2096,7 +2137,7 @@ fn live_settings_plugins_show_runtime_errors_diagnostics_contributions_and_offli
         info(&rt, "plugin-runtime-panels-local-example")
             .text
             .as_deref(),
-        Some("Plugin counter")
+        Some("Plugin counter、explorer")
     );
     assert!(rt.find("plugin-logs-unrequested-local-example").is_some());
 
@@ -2815,6 +2856,130 @@ fn pending_permission_scene_constructor_is_deterministic() {
 }
 
 #[test]
+fn plugin_sidebar_navigation_only_sends_relevant_changes() {
+    let mut state = State::default();
+    let (commands, inputs) = std::sync::mpsc::channel();
+    state.bridge_commands = Some(commands);
+    let sync = |state: &State| {
+        let visible = state.sidebar_visible_at(1280.0);
+        state.sync_plugin_navigation(visible);
+        state.sync_plugin_navigation(visible);
+    };
+    for open in [false, true] {
+        state.sidebar_open = open;
+        sync(&state);
+    }
+    state.page = Page::Settings;
+    sync(&state);
+    assert!(inputs.try_recv().is_err());
+
+    let mut greeting = State::default();
+    scenes::plugin_greeting_screen_scene(&mut greeting);
+    state.plugin_surfaces = greeting.plugin_surfaces;
+    for (page, expected) in [(Page::Settings, false), (Page::Workspace, true)] {
+        state.page = page;
+        sync(&state);
+        assert!(matches!(
+            inputs.try_recv(),
+            Ok(BridgeCommand::PluginNavigation {
+                sidebar_visible,
+                current_screen: None,
+            }) if sidebar_visible == expected
+        ));
+        assert!(inputs.try_recv().is_err());
+    }
+}
+
+#[test]
+fn plugin_screen_close_restores_nested_routes_without_sidebar() {
+    let mut state = State::default();
+    scenes::plugin_greeting_screen_scene(&mut state);
+    let Page::PluginScreen(route) = state.page.clone() else {
+        unreachable!()
+    };
+    state.close_plugin_screen();
+    assert_eq!(state.page, Page::Workspace);
+    state.sidebar_open = false;
+    state.page = Page::History;
+    state.open_plugin_screen(route.clone());
+    let mut detail = route.clone();
+    detail.params.insert("name".into(), "Details".into());
+    state.open_plugin_screen(detail);
+    let mut rt = runtime(state);
+    rt.frame(0.016);
+    assert!(rt.find("sidebar-history").is_none());
+    for expected in [Page::PluginScreen(route), Page::History] {
+        rt.click("plugin-surface-close");
+        rt.frame(0.016);
+        assert_eq!(rt.state.page, expected);
+    }
+}
+
+#[test]
+fn plugin_sidebar_navigation_tracks_page_and_handles_removal() {
+    let mut state = State::default();
+    scenes::plugin_greeting_screen_scene(&mut state);
+    let Page::PluginScreen(mut route) = state.page else {
+        unreachable!()
+    };
+    route.params.insert("name".into(), "Paseo".into());
+    state.page = Page::Workspace;
+    let panels = &mut state.plugin_surfaces;
+    let mut second = panels[0].clone();
+    second.panel_id = "another".into();
+    panels.push(second);
+    let (commands, inputs) = std::sync::mpsc::channel();
+    let (events, received) = std::sync::mpsc::channel();
+    state.bridge_commands = Some(commands);
+    state.bridge_events = Some(received);
+    let mut rt = runtime(state);
+    rt.frame(0.016);
+    let keys = rt
+        .elements()
+        .into_iter()
+        .filter_map(|e| e.key)
+        .filter(|k| k == "sidebar-schedules" || k.starts_with("sidebar-plugin-"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        keys,
+        [
+            "sidebar-schedules",
+            "sidebar-plugin-greeting-example-greeting",
+            "sidebar-plugin-greeting-example-another"
+        ]
+    );
+    let poll = |rt: &mut Runtime<State>| {
+        rt.update(|state, tx| {
+            crate::live::poll(state, 0.0, tx);
+        });
+        rt.frame(0.016);
+    };
+    events
+        .send(BridgeEvent::OpenPluginScreen(route.clone()))
+        .unwrap();
+    poll(&mut rt);
+    assert_eq!(rt.state.page, Page::PluginScreen(route.clone()));
+    assert!(inputs.try_iter().any(|c| matches!(c, BridgeCommand::PluginNavigation { current_screen: Some(r), sidebar_visible: true } if r == route)));
+    assert!(rt.find("plugin-screen-title").is_some());
+    events
+        .send(BridgeEvent::PluginPanelsUpdated { plugins: vec![] })
+        .unwrap();
+    poll(&mut rt);
+    assert!(rt.find("plugin-screen-unavailable").is_some());
+    assert!(rt.find(&keys[1]).is_none());
+    rt.click("sidebar-history");
+    rt.frame(0.016);
+    assert_eq!(rt.state.page, Page::History);
+    assert!(inputs.try_iter().any(|c| matches!(
+        c,
+        BridgeCommand::PluginNavigation {
+            current_screen: None,
+            sidebar_visible: true
+        }
+    )));
+}
+
+#[test]
 fn plugin_panel_location_prefers_supported_request_then_workspace_then_first() {
     use crate::plugin_panel::resolve_panel_location;
     let both = ["explorer".to_owned(), "workspace".to_owned()];
@@ -2826,6 +2991,145 @@ fn plugin_panel_location_prefers_supported_request_then_workspace_then_first() {
         "explorer"
     );
     assert_eq!(resolve_panel_location(&[], None), "workspace");
+}
+
+#[test]
+fn plugin_agent_tabs_validate_membership_focus_and_render_only_the_selected_target() {
+    use crate::state::{WorkspaceTab, open_requested_panel};
+
+    let mut state = State::default();
+    scenes::live_plugin_panel_scene(&mut state);
+    state.workspaces[0].background = true;
+    let panels = &mut state.plugin_runtime_snapshots[0].panels;
+    for agent in ["agent-claude", "agent-review"] {
+        let mut details = panels[0].clone();
+        details.panel_id = "details".into();
+        details.title = "Details".into();
+        details.agent_id = Some(agent.into());
+        panels.push(details);
+    }
+    let (commands, inputs) = std::sync::mpsc::channel();
+    state.bridge_commands = Some(commands);
+    let open = |s: &mut State, ws, agent| {
+        open_requested_panel(
+            s,
+            "local-example",
+            "details",
+            Some(ws),
+            agent,
+            true,
+            "workspace",
+        );
+    };
+    let original = state.active_tab.clone();
+    let count = state.selected_workspace_tabs().len();
+    open(&mut state, "missing", Some("agent-review"));
+    open(&mut state, "ws-plugins", Some("agent-review"));
+    open(&mut state, "ws-paseo", Some("missing"));
+    open(&mut state, "ws-paseo", None);
+    assert_eq!(state.selected_workspace, "ws-paseo");
+    assert_eq!(state.active_tab, original);
+    assert_eq!(state.selected_workspace_tabs().len(), count);
+    assert!(inputs.try_recv().is_err());
+
+    let tab = |agent: &str| WorkspaceTab::PluginPanel {
+        plugin_id: "local-example".into(),
+        panel_id: "details".into(),
+        agent_id: Some(agent.into()),
+    };
+    let a = tab("agent-claude");
+    let b = tab("agent-review");
+    open(&mut state, "ws-paseo", Some("agent-claude"));
+    open(&mut state, "ws-paseo", Some("agent-review"));
+    assert_ne!(a.key(), b.key());
+    assert_eq!(state.active_tab, ActiveTab::Other(b.clone()));
+    open(&mut state, "ws-paseo", Some("agent-claude"));
+    assert_eq!(state.active_tab, ActiveTab::Other(a.clone()));
+    assert_eq!(state.selected_workspace_tabs().len(), count + 2);
+    let mounted = inputs
+        .try_iter()
+        .filter_map(|command| match command {
+            BridgeCommand::PluginWorkspaceInput { open_panels, .. } => Some(open_panels),
+            _ => None,
+        })
+        .last()
+        .unwrap();
+    assert_eq!(
+        mounted
+            .into_iter()
+            .filter_map(|(_, target, _)| target.agent_id)
+            .collect::<Vec<_>>(),
+        ["agent-claude", "agent-review"]
+    );
+    assert_eq!(state.available_plugin_panels().len(), 1);
+    let mut rt = runtime(state);
+    rt.frame(0.016);
+    for key in [a.key(), b.key()] {
+        let chip = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_ref() == Some(&key))
+            .unwrap();
+        assert_eq!(chip.label.as_deref(), Some("Details"));
+    }
+    assert!(rt.find("tab-plugin-local-example-counter").is_some());
+    assert!(
+        rt.find("root-agent-agent-claude-panel-2-increment")
+            .is_some()
+    );
+    rt.click(&b.key());
+    rt.frame(0.016);
+    assert!(
+        rt.find("root-agent-agent-review-panel-2-increment")
+            .is_some()
+    );
+    rt.click("new-tab-button");
+    assert!(rt.find("new-tab-plugin-local-example-counter").is_some());
+    assert!(rt.find("new-tab-plugin-local-example-details").is_none());
+    rt.click("new-tab-button");
+    rt.update(|s, _| {
+        s.workspaces[0]
+            .agents
+            .retain(|agent| agent.id != "agent-review");
+    });
+    rt.frame(0.016);
+    assert!(rt.find("live-plugin-panels-empty").is_some());
+    assert!(
+        rt.find("root-agent-agent-review-panel-2-increment")
+            .is_none()
+    );
+}
+
+#[test]
+fn explorer_plugin_agent_chips_select_and_close_independently() {
+    let mut state = State::default();
+    scenes::live_plugin_panel_scene(&mut state);
+    for id in ["agent-claude", "agent-review", "agent-claude"] {
+        crate::state::open_requested_panel(
+            &mut state,
+            "local-example",
+            "details",
+            Some("ws-paseo"),
+            Some(id),
+            true,
+            "explorer",
+        );
+    }
+    let mut rt = runtime(state);
+    rt.frame(0.016);
+    let first = "explorer-tab-local-example:details:agent:agent-claude";
+    let second = "explorer-tab-local-example:details:agent:agent-review";
+    assert!(rt.find(first).is_some());
+    assert!(rt.find(second).is_some());
+    rt.click(second);
+    rt.frame(0.016);
+    assert!(matches!(rt.state.explorer_tab(),
+        crate::explorer::ExplorerTab::Plugin { agent_id: Some(id), .. } if id == "agent-review"
+    ));
+    rt.click("explorer-close-local-example:details:agent:agent-claude");
+    rt.frame(0.016);
+    assert!(rt.find(first).is_none());
+    assert!(rt.find(second).is_some());
 }
 
 #[test]
@@ -2859,8 +3163,9 @@ fn plugin_open_panel_selects_explorer_and_refocuses_workspace_tab() {
             .send(BridgeEvent::OpenPluginPanel {
                 plugin_id: "local-example".into(),
                 panel_id: "counter".into(),
-                workspace_id: None,
+                workspace_id: agent_id.map(|_| "ws-plugins".to_owned()),
                 agent_id: agent_id.map(str::to_owned),
+                agent_panel: false,
                 location: location.into(),
             })
             .unwrap();
@@ -2887,7 +3192,7 @@ fn plugin_open_panel_selects_explorer_and_refocuses_workspace_tab() {
     let tab = rt.state.active_tab.clone();
     assert!(matches!(
         tab,
-        ActiveTab::Other(crate::state::WorkspaceTab::PluginPanel { .. })
+        ActiveTab::Other(crate::state::WorkspaceTab::PluginPanel { agent_id: None, .. })
     ));
     let count = rt.state.selected_workspace_tabs().len();
     rt.update(|state, _| select_agent(state, "ws-plugins", "agent-counter"));
@@ -3871,6 +4176,7 @@ fn plugin_external_link_press_only_requests_web_urls() {
                     state,
                     "local-example",
                     "links",
+                    None,
                     PluginPalette::new(crate::theme::theme(true)),
                     None,
                 )
@@ -4484,6 +4790,7 @@ fn plugin_gallery_requires_confirmation_and_sends_device_decisions_to_the_right_
     rt.frame(0.0);
     assert!(rt.find("plugin-global-toggle").is_none());
     assert!(rt.find("plugin-deny-local-example").is_some());
+    assert!(received.try_recv().is_err());
     rt.click("plugin-allow-local-example");
     assert!(matches!(
         received.try_recv(),
@@ -4535,7 +4842,7 @@ fn plugin_detail_mounts_only_the_selected_settings_screen_without_a_workspace() 
                     open_panels
                         .into_iter()
                         .find(|p| p.2 == "settings")
-                        .map(|p| p.1),
+                        .map(|p| p.1.panel_id),
                 ),
                 _ => None,
             })

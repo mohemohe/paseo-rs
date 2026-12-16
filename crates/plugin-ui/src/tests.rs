@@ -531,11 +531,140 @@ fn start_synthetic_with_host(
 }
 
 #[test]
+fn plugin_agent_panel_registration_shares_ids_and_skips_unknown_contexts() {
+    let runtime = start_synthetic(
+        r#"export default client => {
+            const panel = { id: "details", title: "Details", Component() { return null; } };
+            const skipped = client.addWorkspacePanel({...panel, id: "skipped", context: "other"});
+            const remove = client.addAgentPanel(panel);
+            try {
+                client.addWorkspacePanel(panel);
+                throw new Error("duplicate accepted");
+            } catch (error) {
+                if (!String(error).includes("Duplicate contribution ID: details")) throw error;
+            }
+            const legacy = client.addWorkspacePanel({...panel, id: "legacy", context: "agent"});
+            client.addCommandCenterItem({id: "replace", title: "Replace", onSelect() {
+                remove();
+                client.addWorkspacePanel(panel);
+                remove();
+                legacy();
+            }});
+            return skipped;
+        }"#,
+    )
+    .unwrap();
+    let panels = runtime.contributions().workspace_panels;
+    assert_eq!(panels.len(), 2);
+    assert_eq!(panels[0].id, "details");
+    assert_eq!(panels[1].id, "legacy");
+    assert!(panels.iter().all(|panel| panel.context == "agent"));
+    assert!(runtime.drain_events().iter().any(|event| matches!(
+        event,
+        PluginUiEvent::Console { stream: crate::ConsoleStream::Stderr, message }
+            if message.contains("skipped") && message.contains("unsupported context \"other\"")
+    )));
+    runtime.select_command_center_item("replace").unwrap();
+    let panels = runtime.contributions().workspace_panels;
+    assert_eq!(panels.len(), 1);
+    assert_eq!(panels[0].id, "details");
+    assert_eq!(panels[0].context, "workspace");
+    assert!(runtime.shutdown().unwrap().cleanup_invoked);
+}
+
+#[test]
+fn plugin_agent_panel_props_and_hook_state_are_scoped_to_each_agent() {
+    let runtime = start_synthetic(
+        r#"import { createElement, useState } from "react";
+        export default client => {
+            function Component({workspaceId, context, params, agentId}) {
+                if (!Object.isFrozen(params)) throw new Error("mutable params");
+                const [count, setCount] = useState(() => 0);
+                return createElement("Pressable", {
+                    accessibilityLabel: "Increment", onPress() { setCount(n => n + 1); },
+                }, [workspaceId, context, agentId, JSON.stringify(params), count].join("/"));
+            }
+            client.addWorkspacePanel({id: "plain", title: "Plain", Component});
+            return client.addAgentPanel({id: "details", title: "Details", Component});
+        }"#,
+    )
+    .unwrap();
+    let plain = runtime.render_workspace_panel("plain", input()).unwrap();
+    assert_eq!(texts(&plain), ["workspace-1/workspace//{}/0"]);
+    assert!(runtime.render_workspace_panel("details", input()).is_err());
+    let render = |id: &str| {
+        let mut target = input();
+        target.agent_id = Some(id.into());
+        runtime.render_workspace_panel("details", target).unwrap()
+    };
+    let a = render("a");
+    let b = render("b");
+    assert_ne!(a.instance_id, b.instance_id);
+    let updated = runtime
+        .dispatch_ui_event(a.revision, labeled_press_handler(&a, "Increment"))
+        .unwrap();
+    assert_eq!(updated.instance_id, a.instance_id);
+    assert_eq!(
+        texts(&updated),
+        [r#"workspace-1/agent/a/{"agentId":"a"}/1"#]
+    );
+    assert_eq!(
+        texts(&render("b")),
+        [r#"workspace-1/agent/b/{"agentId":"b"}/0"#]
+    );
+    assert_eq!(texts(&render("a")), texts(&updated));
+    runtime.unmount_workspace_panel(b.instance_id).unwrap();
+    assert_ne!(render("b").instance_id, b.instance_id);
+    assert_eq!(texts(&render("a")), texts(&updated));
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn plugin_open_panel_requires_workspace_except_in_workspace_commands() {
+    let runtime = start_synthetic(
+        r#"export default client => {
+            client.addWorkspacePanel({id: "plain", title: "Plain", Component() { return null; }});
+            client.openPanel("plain");
+            client.openPanel("plain", { workspaceId: "  ", agentId: "a" });
+            client.openPanel("plain", { workspaceId: " ws ", agentId: "  " });
+            return client.addCommandCenterItem({ id: "show", title: "Show", onSelect({openPanel}) {
+                openPanel("plain", { location: "explorer" });
+            }});
+        }"#,
+    )
+    .unwrap();
+    runtime.select_command_center_item("show").unwrap();
+    let requests = runtime
+        .drain_events()
+        .into_iter()
+        .filter(|event| matches!(event, PluginUiEvent::OpenPanelRequested { .. }))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        requests,
+        [
+            PluginUiEvent::OpenPanelRequested {
+                panel_id: "plain".into(),
+                workspace_id: Some("ws".into()),
+                agent_id: None,
+                location: None,
+            },
+            PluginUiEvent::OpenPanelRequested {
+                panel_id: "plain".into(),
+                workspace_id: None,
+                agent_id: None,
+                location: Some("explorer".into()),
+            },
+        ]
+    );
+    runtime.shutdown().unwrap();
+}
+
+#[test]
 fn open_panel_normalizes_options_and_separates_location_instances() {
     let runtime = start_synthetic(r#"export default function contribute(client) {
         client.addWorkspacePanel({id:"both", title:"Both", locations:["explorer","workspace"], Component(){return null;}});
         client.addWorkspacePanel({id:"default", title:"Default", Component(){return null;}});
-        client.openPanel("missing");
+        client.openPanel("missing", {workspaceId:"ws"});
         client.openPanel("both", {workspaceId:" ws ", agentId:" agent ", location:"explorer"});
         return () => {};
     }"#).unwrap();
@@ -3194,14 +3323,273 @@ fn plugin_init_scaffold_client_registers_both_greeting_contributions() {
     let compiled = compile_directory(root, None).unwrap();
     let source =
         paseo_plugin_compiler::emit_client_bundle(compiled.client.as_ref().unwrap()).unwrap();
-    let runtime = start_catalog(&source, Arc::default()).unwrap();
-    let events = runtime.drain_events();
-    for api in ["addScreen", "addSidebarHeaderItem"] {
-        assert!(events.iter().any(|event| matches!(
-            event, PluginUiEvent::Console { message, .. } if message.starts_with(api)
-        )));
-    }
+    let host = Arc::new(FakeHost::default());
+    let runtime = start_catalog(&source, host.clone()).unwrap();
+    let contributions = runtime.contributions();
+    assert_eq!(
+        contributions.screens,
+        [crate::PluginScreen {
+            id: "greeting".into(),
+            title: Some("Greeting".into())
+        }]
+    );
+    assert_eq!(
+        contributions.sidebar_header_items,
+        [crate::PluginSidebarHeaderItem {
+            id: "greeting".into(),
+            title: "Greeting".into()
+        }]
+    );
+    let row = runtime
+        .render_sidebar_header_item("greeting", input())
+        .unwrap();
+    let NeutralNode::Element {
+        component: HostComponentKind::SidebarRow,
+        props,
+        events,
+        ..
+    } = &row.root
+    else {
+        panic!("{row:?}")
+    };
+    assert_eq!(props["label"], "Greeting");
+    assert_eq!(
+        props["icon"],
+        json!(PluginIcon::Named("MessageCircle".into()))
+    );
+    assert_eq!(props["active"], false);
+    runtime
+        .dispatch_ui_event(row.revision, events["onPress"])
+        .unwrap();
+    assert!(runtime.drain_events().iter().any(|e|matches!(e,PluginUiEvent::OpenScreenRequested{screen_id,params} if screen_id=="greeting" && params.is_empty())));
+    let mut active = input();
+    active.current_screen = Some(("greeting".into(), BTreeMap::new()));
+    let updated = runtime
+        .render_sidebar_header_item("greeting", active)
+        .unwrap();
+    assert_eq!(updated.instance_id, row.instance_id);
+    assert!(matches!(updated.root,NeutralNode::Element{props,..} if props["active"]==true));
+    let render = || {
+        runtime
+            .render_screen("greeting", BTreeMap::new(), input())
+            .unwrap()
+    };
+    let screen = render();
+    assert!(texts(&screen).contains(&"Ask the daemon for a greeting.".into()));
+    runtime
+        .dispatch_ui_event(
+            screen.revision,
+            labeled_press_handler(&screen, "Create greeting"),
+        )
+        .unwrap();
+    assert_eq!(
+        host.rpc_inputs(),
+        [("greeting.create".into(), Some(json!({"name":"Paseo"})))]
+    );
+    host.complete_rpc(Ok(json!({"message":"Hello, Paseo!"})));
+    let screen = render();
+    assert!(texts(&screen).contains(&"Hello, Paseo!".into()));
+    runtime
+        .dispatch_ui_event(
+            screen.revision,
+            labeled_press_handler(&screen, "Open the Paseo website"),
+        )
+        .unwrap();
+    assert!(runtime.drain_events().iter().any(
+        |e| matches!(e,PluginUiEvent::OpenExternalUrlRequested{url} if url=="https://paseo.sh")
+    ));
+    runtime.unmount_screen(screen.instance_id).unwrap();
+    runtime
+        .unmount_sidebar_header_item(row.instance_id)
+        .unwrap();
+    assert_ne!(render().instance_id, screen.instance_id);
     assert!(runtime.shutdown().unwrap().cleanup_invoked);
+}
+
+#[test]
+fn plugin_sidebar_omits_component_icon_but_preserves_action() {
+    let runtime = start_synthetic(
+        r#"
+        import {createElement} from "react";
+        import {SidebarRow} from "@getpaseo/plugin/client/ui";
+        export default client => {
+            client.addScreen({id:"home", title:"Home", Component(){return null}});
+            return client.addSidebarHeaderItem({id:"link", title:"Default", Component(props){
+                if ("navigation" in props) throw Error("incomplete navigation");
+                return createElement(SidebarRow, {
+                    icon: () => null, label:"Home", active:true,
+                    onPress: () => props.openScreen({screenId:"home"})
+                });
+            }});
+        }"#,
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let tree = runtime.render_sidebar_header_item("link", input()).unwrap();
+        let NeutralNode::Element {
+            component: HostComponentKind::SidebarRow,
+            props,
+            events,
+            ..
+        } = &tree.root
+        else {
+            panic!("{tree:?}");
+        };
+        assert_eq!(props["label"], "Home");
+        assert_eq!(props["active"], true);
+        assert!(!props.contains_key("icon"));
+        runtime
+            .dispatch_ui_event(tree.revision, events["onPress"])
+            .unwrap();
+    }
+    let events = runtime.drain_events();
+    assert!(events.iter().any(|event| matches!(
+        event, PluginUiEvent::OpenScreenRequested { screen_id, .. } if screen_id == "home"
+    )));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(
+                event, PluginUiEvent::Console { message, .. } if message.contains("SidebarRow")
+            ))
+            .count(),
+        1
+    );
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn plugin_external_urls_require_http_scheme_and_host() {
+    let runtime = start_synthetic(
+        r#"
+        import {Linking} from "react-native";
+        export default client => client.addScreen({id:"links", title:"Links", Component(){
+            for (const open of [Linking.openURL, window.open]) {
+                for (const url of ["https://", "https:///path", "https://?q", "http://#x",
+                    "https://:80", "http://user@", "https://bad host", "http://bad\nhost",
+                    "javascript:alert(1)", "https://paseo.sh"]) open(url);
+            }
+            return null;
+        }})"#,
+    )
+    .unwrap();
+    runtime
+        .render_screen("links", BTreeMap::new(), input())
+        .unwrap();
+    let urls: Vec<_> = runtime
+        .drain_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            PluginUiEvent::OpenExternalUrlRequested { url } => Some(url),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(urls, ["https://paseo.sh", "https://paseo.sh"]);
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn plugin_sidebar_multiple_rows_and_cleanup() {
+    let runtime=start_synthetic(r#"
+        import {createElement} from "react";
+        import {SidebarRow} from "@getpaseo/plugin/client/ui";
+        export default client=>{
+            const remove=client.addScreen({id:"shared", title:"Shared",Component(){return null}});
+            return client.addSidebarHeaderItem({id:"shared",title:"Default",Component({openScreen,openPopover,currentScreen}){
+                return [
+                    createElement(SidebarRow,{id:"one",label:currentScreen.params.label,onPress:()=>{
+                        openPopover();openPopover();window.open("HTTPS://paseo.sh");remove();
+                        try {openScreen({screenId:"shared"})} catch {return}
+                        throw Error("removed screen still available");
+                    }}),
+                    createElement(SidebarRow,{id:"two",trailing:createElement("Text",{},"ignored"),onPress:()=>{}})
+                ];
+            }});
+        }"#).unwrap();
+    let mut route = input();
+    route.current_screen = Some((
+        "shared".into(),
+        BTreeMap::from([("label".into(), "Custom".into())]),
+    ));
+    let tree = runtime.render_sidebar_header_item("shared", route).unwrap();
+    let rows: Vec<_> = nodes(&tree)
+        .into_iter()
+        .filter_map(|node| match node {
+            NeutralNode::Element {
+                component: HostComponentKind::SidebarRow,
+                props,
+                events,
+                ..
+            } => Some((props, events["onPress"])),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].0["label"], "Custom");
+    assert_eq!(rows[1].0["label"], "Default");
+    assert!(!rows[1].0.contains_key("trailing"));
+    runtime.dispatch_ui_event(tree.revision, rows[0].1).unwrap();
+    assert!(runtime.contributions().screens.is_empty());
+    assert_eq!(runtime.contributions().sidebar_header_items.len(), 1);
+    let events = runtime.drain_events();
+    assert_eq!(events.iter().filter(|e|matches!(e,PluginUiEvent::Console{message,..} if message.contains("openPopover"))).count(),1);
+    assert!(events.iter().any(
+        |e| matches!(e,PluginUiEvent::OpenExternalUrlRequested{url} if url=="HTTPS://paseo.sh")
+    ));
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn plugin_screen_params_navigation_and_titles() {
+    let runtime=start_synthetic(r#"
+        import { createElement, useState } from "react";
+        import { Linking, Platform } from "react-native";
+        export default client => client.addScreen({
+            id:"details",title: p=>{if(!p.name)throw Error(); return p.name;},
+            Component(props){
+                if ("navigation" in props) throw Error("incomplete navigation");
+                const {params,openScreen}=props;
+                const [first]=useState(params.name);
+                for(const bad of [{screenId:"missing"},{screenId:"details",params:{n:3}},{screenId:"details",params:null},{screenId:"details",params:[]}]){
+                    try {openScreen(bad)} catch(e) {if(bad.screenId==="missing" && e.message!=="Plugin screen is unavailable: missing") throw e; continue;}
+                    throw Error("accepted invalid route");
+                }
+                Linking.openURL("file:///ignore");
+                openScreen({screenId:"details",params:{name:"new"}});
+                return createElement("Text",{},Platform.OS+":"+first+":"+params.name);
+            }
+        });"#).unwrap();
+    let params = |name: &str| BTreeMap::from([("name".into(), name.to_owned())]);
+    for (p, expected) in [
+        (params(" Hi "), "Hi"),
+        (params(" "), "details"),
+        (BTreeMap::new(), "details"),
+    ] {
+        assert_eq!(
+            runtime.resolve_screen_title("details", p).unwrap(),
+            expected
+        );
+    }
+    let first = runtime
+        .render_screen("details", params("a"), input())
+        .unwrap();
+    let second = runtime
+        .render_screen("details", params("b"), input())
+        .unwrap();
+    assert_eq!(first.instance_id, second.instance_id);
+    assert_eq!(texts(&second), ["macos:a:b"]);
+    let events = runtime.drain_events();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, PluginUiEvent::OpenExternalUrlRequested { .. }))
+    );
+    assert!(
+        events.iter().any(
+            |e| matches!(e,PluginUiEvent::OpenScreenRequested{params:p,..} if *p==params("new"))
+        )
+    );
+    runtime.shutdown().unwrap();
 }
 
 #[test]
@@ -3232,16 +3620,16 @@ fn screen_and_sidebar_registrations_validate_and_release_ids_independently() {
         }"#,
     )
     .unwrap();
-    let events = runtime.drain_events();
+    assert_eq!(runtime.contributions().screens.len(), 2);
+    assert_eq!(runtime.contributions().sidebar_header_items.len(), 1);
+    assert!(runtime.contributions().screens[1].title.is_none());
     assert_eq!(
-        events
-            .iter()
-            .filter(|event| matches!(event,
-                PluginUiEvent::Console { message, .. } if message.contains("not displayed yet")
-            ))
-            .count(),
-        2
+        runtime
+            .resolve_screen_title("other", BTreeMap::new())
+            .unwrap(),
+        "Title"
     );
+    assert!(runtime.drain_events().iter().any(|event|matches!(event,PluginUiEvent::ContributionsChanged{contributions} if contributions.screens.is_empty() && contributions.sidebar_header_items.is_empty())));
     assert!(runtime.shutdown().unwrap().cleanup_invoked);
 }
 
@@ -3870,4 +4258,60 @@ fn timeline_renderer_registration_errors() {
         }"#,
     )
     .unwrap();
+}
+
+#[test]
+fn provider_icon_exports_defaults_and_explicit_props_and_warns_once() {
+    let runtime = start_synthetic(
+        r##"import { createElement as h } from "react";
+        import { ProviderIcon } from "@getpaseo/plugin/client/ui";
+        export default function contribute(client) {
+            client.addWorkspacePanel({
+                id: "icons", title: "Icons", locations: ["workspace"],
+                Component() {
+                    return h("View", null,
+                        h(ProviderIcon, {provider: "codex"}),
+                        h(ProviderIcon, {provider: "MixedCase", hostId: "other", size: 18, color: "#123456"}),
+                        h(ProviderIcon), h(ProviderIcon, {provider: 3}));
+                },
+            });
+            return function cleanup() {};
+        }"##,
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let mut panel = input();
+        panel.host_id = "installation".into();
+        let tree = runtime.render_workspace_panel("icons", panel).unwrap();
+        let icons: Vec<_> = nodes(&tree)
+            .into_iter()
+            .filter_map(|node| match node {
+                NeutralNode::Element {
+                    component: HostComponentKind::ProviderIcon,
+                    props,
+                    ..
+                } => Some(json!(props)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            icons,
+            [
+                json!({"provider": "codex", "hostId": "installation", "size": 24}),
+                json!({"provider": "MixedCase", "hostId": "other", "size": 18, "color": "#123456"}),
+            ]
+        );
+    }
+    assert_eq!(
+        runtime
+            .drain_events()
+            .iter()
+            .filter(|event| matches!(
+                event, PluginUiEvent::Console { stream: crate::ConsoleStream::Stderr, message }
+                if message.contains("ProviderIcon")
+            ))
+            .count(),
+        1
+    );
+    runtime.shutdown().unwrap();
 }

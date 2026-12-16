@@ -5,8 +5,9 @@ use std::{
 };
 
 use paseo_plugin_compiler::{
-    CompileError, DiagnosticPhase, DiagnosticSeverity, JSX_IMPORT_SOURCE, JSX_RUNTIME_SPECIFIER,
-    ManifestErrorKind, ModuleLocation, ModuleSpecifier, UnsupportedModuleKind, compile_directory,
+    CompileError, ContentHash, DiagnosticPhase, DiagnosticSeverity, JSX_IMPORT_SOURCE,
+    JSX_RUNTIME_SPECIFIER, ManifestErrorKind, ModuleLocation, ModuleSpecifier,
+    UnsupportedModuleKind, compile_directory,
 };
 
 fn fixture_root() -> PathBuf {
@@ -1154,6 +1155,125 @@ fn validates_dynamic_import_targets() {
         compile_test_plugin(&crossed),
         Err(CompileError::BoundaryViolation(_))
     ));
+}
+
+const SVG: &str = "<svg id=\"icon\">\n<text>a\\b</text>\n</svg>\n";
+const ICON_MODULE: &str = "import icon from './icon.svg'; export default { icon: { svg: icon } };";
+
+#[cfg(unix)]
+#[test]
+fn rejects_entry_symlink_to_svg() {
+    let temporary = write_plugin(&[("client/icon.svg", SVG)]);
+    let root = temporary.path().join("plugin");
+    std::os::unix::fs::symlink("client/icon.svg", root.join("index.client.ts")).unwrap();
+    assert!(matches!(
+        compile_test_plugin(&temporary),
+        Err(CompileError::InvalidEntry(error))
+            if error.path.ends_with("client/icon.svg")
+                && error.reason.starts_with("unsupported module extension:")
+    ));
+}
+
+#[test]
+fn client_svg_preserves_markup_and_changes_bundle_hash() {
+    let temporary = write_plugin(&[
+        (
+            "index.client.ts",
+            "export { default } from './client/main';",
+        ),
+        ("client/main.ts", ICON_MODULE),
+        ("client/icon.svg", SVG),
+    ]);
+    let bundle = || {
+        let graph = compile_test_plugin(&temporary).unwrap().client.unwrap();
+        paseo_plugin_compiler::emit_client_bundle(&graph).unwrap()
+    };
+    let before = bundle();
+    assert!(
+        before.contains(&serde_json::to_string(SVG).unwrap()),
+        "{before}"
+    );
+    write_file(
+        &temporary.path().join("plugin"),
+        "client/icon.svg",
+        "<svg/>",
+    );
+    assert_ne!(
+        ContentHash::sha256(before.as_bytes()),
+        ContentHash::sha256(bundle().as_bytes())
+    );
+}
+
+#[test]
+fn server_svg_is_a_default_export_with_no_dependencies() {
+    let temporary = write_plugin(&[
+        (
+            "index.server.ts",
+            "export { default } from './server/main';",
+        ),
+        ("server/main.ts", ICON_MODULE),
+        ("server/icon.svg", SVG),
+    ]);
+    let graph = compile_test_plugin(&temporary).unwrap().server.unwrap();
+    let key = ModuleSpecifier::Local("server/icon.svg".into());
+    let main = &graph.modules[&ModuleSpecifier::Local("server/main.ts".into())];
+    assert_eq!(main.resolved_imports["./icon.svg"], key);
+    let icon = &graph.modules[&key];
+    assert!(icon.imports.is_empty() && icon.validation_imports.is_empty());
+    assert_eq!(
+        icon.source,
+        format!("export default {};", serde_json::to_string(SVG).unwrap())
+    );
+    assert_eq!(icon.hash, ContentHash::sha256(icon.source.as_bytes()));
+}
+
+#[test]
+fn rejects_cross_boundary_svg_import() {
+    let temporary = write_plugin(&[
+        (
+            "index.client.ts",
+            "export { default } from './client/main';",
+        ),
+        (
+            "client/main.ts",
+            "import x from '../server/x.svg'; export default x;",
+        ),
+        ("server/x.svg", SVG),
+    ]);
+    assert!(matches!(
+        compile_test_plugin(&temporary),
+        Err(CompileError::BoundaryViolation(_))
+    ));
+}
+
+#[test]
+fn skips_svg_when_probing_and_rejects_other_assets() {
+    for (specifier, kind) in [
+        ("./icon", UnsupportedModuleKind::MissingRelative),
+        ("./icons", UnsupportedModuleKind::MissingRelative),
+        ("./icon.png", UnsupportedModuleKind::UnsupportedExtension),
+        ("./icon.css", UnsupportedModuleKind::UnsupportedExtension),
+        ("./icon.json", UnsupportedModuleKind::UnsupportedExtension),
+    ] {
+        let temporary = write_plugin(&[
+            (
+                "index.client.ts",
+                "export { default } from './client/main';",
+            ),
+            (
+                "client/main.ts",
+                &format!("import x from '{specifier}'; export default x;"),
+            ),
+            ("client/icon.svg", SVG),
+            ("client/icons/index.svg", SVG),
+        ]);
+        let error = compile_test_plugin(&temporary).unwrap_err();
+        assert!(
+            matches!(error, CompileError::UnsupportedModule(ref unsupported)
+            if unsupported.kind == kind && unsupported.specifier == specifier),
+            "{error:?}"
+        );
+    }
 }
 
 fn client_factory(files: &[(&str, &str)]) -> String {

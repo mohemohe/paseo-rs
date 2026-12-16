@@ -141,7 +141,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     "The daemon bridge stopped before a response arrived",
                 );
                 state.requested_rows.clear();
-                state.plugin_runtime_snapshots.clear();
+                state.clear_plugin_snapshots();
                 changed = true;
                 break;
             }
@@ -427,6 +427,8 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     state.reconnect_explorer();
                     composer::retry_uploads(state);
                     state.notify_selected_agent();
+                    // The new supervisor starts on the default visible sidebar.
+                    *state.plugin_navigation.get_mut() = (true, None);
                     state.notify_plugin_workspace();
                     composer::ensure_draft_controls(state);
                 } else if let Some(reason) = disconnected_reason {
@@ -437,7 +439,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                         "The daemon connection was lost before a response arrived: {reason}"
                     ));
                     state.requested_rows.clear();
-                    state.plugin_runtime_snapshots.clear();
+                    state.clear_plugin_snapshots();
                     state.fail_tab_archives(&reason);
                     state.fail_in_flight_sidebar_requests(&reason);
                     state.fail_explorer(&reason);
@@ -731,11 +733,18 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     state.open_browser_tab(Some(url));
                 }
             }
+            BridgeEvent::OpenPluginUrl(url) => sidebar_actions::open_plugin_link(state, tx, &url),
+            BridgeEvent::OpenPluginScreen(route) => {
+                state.row_menu = None;
+                state.open_menu = None;
+                state.open_plugin_screen(route);
+            }
             BridgeEvent::OpenPluginPanel {
                 plugin_id,
                 panel_id,
                 workspace_id,
                 agent_id,
+                agent_panel,
                 location,
             } => {
                 crate::state::open_requested_panel(
@@ -744,6 +753,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     &panel_id,
                     workspace_id.as_deref(),
                     agent_id.as_deref(),
+                    agent_panel,
                     &location,
                 );
             }
@@ -754,17 +764,37 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.visible_error = Some(VisibleError { title, message });
             }
             BridgeEvent::ProvidersUpdated { server_id, payload } => {
+                // A hash-only notification leaves the previous snapshot in place.
+                if let Some(compact) = &payload.compact_snapshot {
+                    state.plugin_icons.replace_snapshot(
+                        &server_id,
+                        crate::plugin_icons::snapshot_icons(&compact.entries),
+                    );
+                } else if !payload.entries.is_empty() {
+                    state.plugin_icons.replace_snapshot(
+                        &server_id,
+                        crate::plugin_icons::snapshot_icons(&payload.entries),
+                    );
+                }
                 composer::catalog_update(state, &server_id, *payload)
+            }
+            BridgeEvent::ProviderIconsHydrated {
+                server_id, icons, ..
+            } => {
+                state.plugin_icons.replace_snapshot(&server_id, icons);
             }
             BridgeEvent::ProvidersNotModified { generation, hash } => {
                 composer::catalog_not_modified(state, generation, hash)
             }
             BridgeEvent::ProvidersLoaded {
+                server_id,
+                icons,
                 generation,
                 hash,
                 catalogs,
                 claude_disabled,
             } => {
+                state.plugin_icons.replace_snapshot(&server_id, icons);
                 composer::catalog_loaded(state, generation, hash, catalogs, claude_disabled);
             }
             BridgeEvent::ProvidersFailed {

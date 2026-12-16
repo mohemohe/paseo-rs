@@ -1,4 +1,4 @@
-use super::{Chrome, State, Theme, action_button, icon_button, sidebar, workspace::provider_icon};
+use super::{Chrome, State, Theme, action_button, icon_button, sidebar};
 use crate::{
     i18n::{Lang, tr, trf},
     icons,
@@ -413,7 +413,14 @@ fn schedule_row(
             provider
                 .as_deref()
                 .filter(|p| !p.is_empty())
-                .map(|p| icon(provider_icon(p), 20.).color(t.foreground_muted)),
+                .map(|p| {
+                    crate::plugin_icons::provider_glyph(
+                        p,
+                        Some(&hosted.key.server_id),
+                        16.,
+                        t.foreground_muted,
+                    )
+                }),
         )
         .child(
             col()

@@ -545,6 +545,7 @@ pub(crate) fn live_plugin_panel_scene(state: &mut State) {
         error: None,
         last_shutdown_cleanup_invoked: false,
         panels: vec![PluginWorkspacePanelSnapshot {
+            agent_id: None,
             locations: vec!["workspace".into()],
             location: "workspace".into(),
             plugin_id: "local-example".to_owned(),
@@ -562,6 +563,155 @@ pub(crate) fn live_plugin_panel_scene(state: &mut State) {
         composer_pills: Vec::new(),
     }];
     open_plugin_panel_tab(state, "local-example", "counter");
+}
+
+/// The CLI scaffold's neutral trees after its greeting mutation succeeds.
+pub(crate) fn plugin_greeting_screen_scene(state: &mut State) {
+    default_scene(state);
+    state.live_mode = true;
+    let plugin_id = "greeting-example";
+    state.page = crate::state::Page::PluginScreen(crate::state::PluginScreenRoute {
+        plugin_id: plugin_id.into(),
+        screen_id: "greeting".into(),
+        params: BTreeMap::new(),
+    });
+    let sidebar = NeutralNode::Element {
+        component: HostComponentKind::SidebarRow,
+        key: None,
+        props: BTreeMap::from([
+            ("label".into(), json!("Greeting")),
+            ("active".into(), json!(true)),
+            (
+                "icon".into(),
+                json!(paseo_plugin_ui::PluginIcon::Named("MessageCircle".into())),
+            ),
+        ]),
+        style: BTreeMap::new(),
+        accessibility_role: None,
+        accessibility_label: None,
+        events: BTreeMap::from([("onPress".into(), 1)]),
+        children: vec![],
+    };
+    let colors = state.plugin_theme.get().panel_theme().colors;
+    let label = |key: &str, text: &str, color: &str| {
+        neutral_text_element(
+            HostComponentKind::Text,
+            key,
+            text,
+            BTreeMap::from([("color".into(), json!(colors[color]))]),
+        )
+    };
+    let button = |role: &str, name: &str, text, handler| NeutralNode::Element {
+        component: HostComponentKind::Pressable,
+        key: None,
+        props: BTreeMap::new(),
+        style: BTreeMap::from([
+            ("padding".into(), json!(12)),
+            ("backgroundColor".into(), json!(colors["accent"])),
+        ]),
+        accessibility_role: Some(role.into()),
+        accessibility_label: Some(name.into()),
+        events: BTreeMap::from([("onPress".into(), handler)]),
+        children: vec![label(role, text, "accentForeground")],
+    };
+    let screen = NeutralNode::Element {
+        component: HostComponentKind::View,
+        key: None,
+        props: BTreeMap::new(),
+        style: BTreeMap::from([
+            ("flex".into(), json!(1)),
+            ("padding".into(), json!(24)),
+            ("backgroundColor".into(), json!(colors["surface0"])),
+        ]),
+        accessibility_role: None,
+        accessibility_label: None,
+        events: BTreeMap::new(),
+        children: vec![
+            label("message", "Hello, Paseo!", "foreground"),
+            button("button", "Create greeting", "Create greeting", 2),
+            button("link", "Open the Paseo website", "Open paseo.sh", 3),
+        ],
+    };
+    let panel = |location: &str, instance_id, root| PluginWorkspacePanelSnapshot {
+        agent_id: None,
+        locations: vec![location.into()],
+        location: location.into(),
+        plugin_id: plugin_id.into(),
+        panel_id: "greeting".into(),
+        workspace_id: String::new(),
+        title: "Greeting".into(),
+        icon: None,
+        tree: Some(NeutralUiTree {
+            panel_id: "greeting".into(),
+            instance_id,
+            revision: instance_id,
+            root,
+        }),
+        error: None,
+    };
+    state.plugin_surfaces = vec![panel("sidebar", 1, sidebar), panel("screen", 2, screen)];
+    state.plugin_runtime_snapshots = vec![PluginRuntimeSnapshot {
+        plugin_id: plugin_id.into(),
+        error: None,
+        last_shutdown_cleanup_invoked: false,
+        panels: vec![],
+        diagnostics: vec![],
+        command_center_items: vec![],
+        attachment_sources: vec![],
+        timeline: Default::default(),
+        composer_pills: vec![],
+    }];
+}
+
+fn plugin_provider_icons_scene(state: &mut State) {
+    live_plugin_panel_scene(state);
+    let panel = &mut state.plugin_runtime_snapshots[0].panels[0];
+    panel.title = "Provider icons".into();
+    let tree = panel.tree.as_mut().unwrap();
+    let NeutralNode::Element {
+        style, children, ..
+    } = &mut tree.root
+    else {
+        unreachable!()
+    };
+    style.insert("flexDirection".into(), json!("row"));
+    style.insert("gap".into(), json!(14));
+    let providers = [
+        "antigravity",
+        "claude",
+        "codex",
+        "kiro",
+        "minimax",
+        "copilot",
+        "omp",
+        "opencode",
+        "pi",
+        "cursor",
+        "gemini",
+        "goose",
+        "unknown",
+    ];
+    crate::plugin_icons::prepare_scene_icons(
+        &state.plugin_icons,
+        &state.compose.image_cache,
+        &providers,
+    );
+    *children = providers
+        .into_iter()
+        .map(|provider| NeutralNode::Element {
+            component: HostComponentKind::ProviderIcon,
+            key: Some(provider.into()),
+            props: BTreeMap::from([
+                ("provider".into(), json!(provider)),
+                ("size".into(), json!(32)),
+            ]),
+            style: BTreeMap::new(),
+            accessibility_role: None,
+            accessibility_label: Some(provider.into()),
+            events: BTreeMap::new(),
+            children: Vec::new(),
+        })
+        .collect();
 }
 
 fn schedules_empty(state: &mut State) {
@@ -1235,7 +1385,8 @@ fn setup_scene(state: &mut State, failed: bool) {
 
 fn workspace_scripts_scene(state: &mut State) {
     use paseo_protocol::{
-        RequiredNullable, WorkspaceScript, WorkspaceScriptLifecycle, WorkspaceScriptType,
+        RequiredNullable, WorkspaceScript, WorkspaceScriptHealth::*, WorkspaceScriptLifecycle::*,
+        WorkspaceScriptType::*,
     };
 
     *state = State::default();
@@ -1243,25 +1394,27 @@ fn workspace_scripts_scene(state: &mut State) {
         features: ["workspaceScriptManagement".to_owned()].into(),
         ..Default::default()
     });
-    let script = |name: &str, lifecycle| WorkspaceScript {
+    let script = |name: &str, kind, lifecycle, port, health| WorkspaceScript {
         script_name: name.into(),
-        kind: WorkspaceScriptType::Script,
+        kind,
         hostname: "localhost".into(),
-        port: RequiredNullable::null(),
+        port: RequiredNullable(port),
         local_proxy_url: Default::default(),
         public_proxy_url: Default::default(),
         proxy_url: None,
         tunnel: Default::default(),
         lifecycle,
-        health: RequiredNullable::null(),
+        health: RequiredNullable(health),
         exit_code: None,
         terminal_id: None,
     };
     state.setup.scripts.insert(
         state.selected_workspace.clone(),
         vec![
-            script("dev", WorkspaceScriptLifecycle::Running),
-            script("test", WorkspaceScriptLifecycle::Stopped),
+            script("dev", Service, Running, Some(3000), Some(Healthy)),
+            script("api", Service, Running, Some(8080), Some(Unhealthy)),
+            script("preview", Service, Running, Some(4173), None),
+            script("test", Script, Stopped, None, None),
         ],
     );
     state.open_menu = Some(ShellMenu::Scripts);
@@ -1484,6 +1637,8 @@ pub(crate) static SCENES: SceneTable = &[
     ("pending-permission", pending_permission_scene),
     ("plugin-counter", plugin_counter_scene),
     ("live-plugin-panel", live_plugin_panel_scene),
+    ("plugin-provider-icons", plugin_provider_icons_scene),
+    ("plugin-greeting-screen", plugin_greeting_screen_scene),
     ("browser", |state| {
         default_scene(state);
         state.open_browser_tab(Some("https://example.org/docs".to_owned()));
