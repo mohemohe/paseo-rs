@@ -191,7 +191,7 @@ MBX_DISPLAY=plain mbx build -j 3 -p paseo-agent --bin paseo-agent-fake-claude --
 scripts/test_upstream_interop.sh run
 ```
 
-`run` uses a temporary home and a loopback port other than 6767. It disables the other providers and writes `daemon.tools.enabled` as `false` in `config.json`. It sets `PASEO_FAKE_CLAUDE_ALLOW_BYPASS_LAUNCH_FLAG=1` so the fake accepts the upstream launch arguments. The tests modify workspaces, labels and agents. Keep them separate from your usual home and daemon.
+`run` uses a temporary home and a loopback port other than 6767. It disables the other providers and writes `daemon.tools.enabled` as `false` in `config.json`. The fake accepts `--allow-dangerously-skip-permissions` without an environment override. The tests modify workspaces, labels and agents. Keep them separate from your usual home and daemon.
 
 The default run without filters proceeds in this order.
 
