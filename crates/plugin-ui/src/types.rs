@@ -69,11 +69,35 @@ pub struct AttachmentSourceContribution {
     pub output: Option<crate::PluginSchemaShape>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TimelineRendererRegistration {
+    pub kind: String,
+    pub version: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TimelineRenderInput {
+    pub agent_id: String,
+    pub item_id: String,
+    pub kind: String,
+    pub version: u64,
+    pub data: Value,
+    /// Unix milliseconds, passed to the component as a JavaScript Date.
+    pub timestamp_ms: i64,
+    pub theme: PanelTheme,
+    pub host_id: String,
+    pub host_label: String,
+    pub layout: PanelLayout,
+    pub platform: String,
+}
+
 /// Current active contribution snapshot maintained by the worker.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PluginContributions {
     #[serde(default)]
     pub settings_screens: Vec<SettingsScreenContribution>,
+    #[serde(default)]
+    pub timeline_renderers: Vec<TimelineRendererRegistration>,
     pub workspace_panels: Vec<WorkspacePanelContribution>,
     pub command_center_items: Vec<CommandCenterItemContribution>,
     #[serde(default)]

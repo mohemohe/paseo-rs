@@ -12,7 +12,7 @@ use crate::types::{
     PluginClientHost, PluginContributions, PluginUiDiagnostic, PluginUiDiagnosticKind,
     PluginUiEvent, SharedPluginState, SharedStateHandle, emit_diagnostic, emit_event, lock_shared,
 };
-use crate::types::{RpcEventSink, RpcOutput, RpcSubscriptionEvent};
+use crate::types::{RpcEventSink, RpcOutput, RpcSubscriptionEvent, TimelineRenderInput};
 use boa_engine::builtins::promise::PromiseState;
 use boa_engine::error::{EngineError, RuntimeLimitError};
 use boa_engine::job::JobExecutor;
@@ -43,11 +43,16 @@ pub struct PluginUiShutdownReport {
 }
 
 pub(crate) enum RenderTarget {
+    Timeline(String, Arc<TimelineRenderInput>),
     WorkspacePanel(String),
     SettingsScreen(String),
 }
 
 pub(crate) enum WorkerCommand {
+    RenderTimeline {
+        input: Arc<TimelineRenderInput>,
+        respond: Sender<Option<NeutralUiTree>>,
+    },
     RenderPanel {
         target: RenderTarget,
         input: PanelRenderInput,
@@ -218,6 +223,21 @@ impl PluginUiRuntime {
         self.render_component(RenderTarget::SettingsScreen(screen_id.to_owned()), input)
     }
 
+    /// Missing renderers, schema failures and component errors use the host fallback.
+    pub fn render_timeline_item(
+        &self,
+        input: TimelineRenderInput,
+    ) -> Result<Option<NeutralUiTree>, PluginError> {
+        let (respond, response) = channel();
+        self.send_control(WorkerCommand::RenderTimeline {
+            input: Arc::new(input),
+            respond,
+        })?;
+        response.recv().map_err(|_| {
+            PluginError::transport("plugin client runtime stopped during timeline rendering")
+        })
+    }
+
     fn render_component(
         &self,
         target: RenderTarget,
@@ -234,7 +254,7 @@ impl PluginUiRuntime {
         })?
     }
 
-    /// Retire one mounted panel or settings screen and its hook subscriptions on the worker.
+    /// Retire a mounted panel, settings screen or timeline item and its subscriptions.
     pub fn unmount_workspace_panel(&self, instance_id: u64) -> Result<(), PluginError> {
         self.send_control(WorkerCommand::UnmountPanel(instance_id))
     }
@@ -400,6 +420,20 @@ fn worker_main(
 
     for command in commands {
         match command {
+            WorkerCommand::RenderTimeline { input, respond } => {
+                let key = format!("{}/{}", input.kind, input.version);
+                let panel = PanelRenderInput {
+                    host_id: input.host_id.clone(),
+                    host_label: input.host_label.clone(),
+                    theme: input.theme.clone(),
+                    layout: input.layout,
+                    location: "timeline".into(),
+                    browser_available: false,
+                    ..PanelRenderInput::new("", "")
+                };
+                let target = RenderTarget::Timeline(key, input);
+                let _ = respond.send(worker.render_panel_inner(&target, panel).ok());
+            }
             WorkerCommand::RenderPanel {
                 target,
                 input,
@@ -557,16 +591,29 @@ impl ClientWorker {
         target: &RenderTarget,
         input: PanelRenderInput,
     ) -> Result<NeutralUiTree, PluginError> {
-        let (panel_id, registration_id, component, existing) = {
+        let (panel_id, registration_id, component, timeline, existing) = {
             let state = self.state.0.borrow();
-            let (panel_id, registration_id, component) = match target {
+            let (panel_id, registration_id, component, timeline) = match target {
+                RenderTarget::Timeline(key, item) => {
+                    let renderer = state.timeline_renderers.get(key).ok_or_else(|| {
+                        PluginError::ContributionValidation {
+                            message: format!("unknown timeline renderer {key:?}"),
+                        }
+                    })?;
+                    (
+                        format!("timeline:{key}:{}", item.item_id),
+                        renderer.registration_id,
+                        renderer.component.clone(),
+                        Some((item.clone(), renderer.schema.clone())),
+                    )
+                }
                 RenderTarget::WorkspacePanel(id) => {
                     let panel = state.workspace_panels.get(id).ok_or_else(|| {
                         PluginError::ContributionValidation {
                             message: format!("unknown workspace panel {id:?}"),
                         }
                     })?;
-                    (id, panel.registration_id, panel.component.clone())
+                    (id.clone(), panel.registration_id, panel.component.clone(), None)
                 }
                 RenderTarget::SettingsScreen(id) => {
                     let screen = state
@@ -576,7 +623,7 @@ impl ClientWorker {
                         .ok_or_else(|| PluginError::ContributionValidation {
                             message: format!("unknown settings screen {id:?}"),
                         })?;
-                    (id, screen.registration_id, screen.component.clone())
+                    (id.clone(), screen.registration_id, screen.component.clone(), None)
                 }
             };
             let existing = state
@@ -586,13 +633,19 @@ impl ClientWorker {
                     instance.registration_id == registration_id
                         && instance.input.workspace_id == input.workspace_id
                         && instance.input.location == input.location
+                        && timeline.as_ref().is_none_or(|(item, _)| {
+                            instance.timeline.as_ref().is_some_and(|(old, _)| {
+                                old.item_id == item.item_id && old.agent_id == item.agent_id
+                            })
+                        })
                 })
                 .map(|instance| instance.id);
-            (panel_id, registration_id, component, existing)
+            (panel_id, registration_id, component, timeline, existing)
         };
         let instance_id = if let Some(instance_id) = existing {
             let mut state = self.state.0.borrow_mut();
             if let Some(instance) = state.instances.get_mut(&instance_id) {
+                instance.timeline = timeline;
                 instance.input = input;
                 instance.component = component;
             }
@@ -605,7 +658,8 @@ impl ClientWorker {
                 ComponentInstance {
                     id: instance_id,
                     registration_id,
-                    panel_id: panel_id.to_owned(),
+                    panel_id,
+                    timeline,
                     component,
                     input,
                     revision: 0,
@@ -642,9 +696,9 @@ impl ClientWorker {
         instance_id: u64,
         subscription: bool,
     ) -> Result<NeutralUiTree, PluginError> {
-        let (component, input, panel_id, hook_snapshot) = {
+        let (component, input, panel_id, hook_snapshot, timeline) = {
             let mut state = self.state.0.borrow_mut();
-            let (component, revision_input, panel_id, hook_snapshot) = {
+            let (component, revision_input, panel_id, hook_snapshot, timeline) = {
                 let Some(instance) = state.instances.get_mut(&instance_id) else {
                     return Err(PluginError::job(
                         "workspace panel render",
@@ -656,6 +710,7 @@ impl ClientWorker {
                     instance.input.clone(),
                     instance.panel_id.clone(),
                     instance.hook_slots.clone(),
+                    instance.timeline.clone(),
                 )
             };
             state.rendering = Some(RenderingState {
@@ -663,10 +718,10 @@ impl ClientWorker {
                 hook_cursor: 0,
                 input: revision_input.clone(),
             });
-            (component, revision_input, panel_id, hook_snapshot)
+            (component, revision_input, panel_id, hook_snapshot, timeline)
         };
 
-        let props = create_panel_props(&input, &mut self.context);
+        let props = create_panel_props(&input, timeline, &mut self.context);
         let call_result = props.and_then(|props| {
             component.call(&JsValue::undefined(), &[props.into()], &mut self.context)
         });
@@ -1322,6 +1377,7 @@ fn cancel_pending_operations(state: &HostStateHandle, context: &mut Context) {
 
 fn create_panel_props(
     input: &PanelRenderInput,
+    timeline: Option<(Arc<TimelineRenderInput>, JsObject)>,
     context: &mut Context,
 ) -> Result<JsObject, JsError> {
     let colors = {
@@ -1348,7 +1404,14 @@ fn create_panel_props(
             Attribute::all(),
         );
         // The SDK uses the web platform for desktop hosts.
-        layout.property(js_string!("platform"), js_string!("web"), Attribute::all());
+        let platform = timeline
+            .as_ref()
+            .map_or("web", |(item, _)| item.platform.as_str());
+        layout.property(
+            js_string!("platform"),
+            JsString::from(platform),
+            Attribute::all(),
+        );
         layout.build()
     };
     let host = {
@@ -1370,6 +1433,46 @@ fn create_panel_props(
         );
         host.build()
     };
+    if let Some((input, schema)) = timeline {
+        let invalid = || JsNativeError::typ().with_message("invalid timeline data");
+        let parse = schema
+            .get(js_string!("safeParse"), context)?
+            .as_callable()
+            .ok_or_else(invalid)?;
+        let data = JsValue::from_json(&input.data, context)?;
+        let parsed = parse
+            .call(&schema.into(), &[data], context)?
+            .as_object()
+            .ok_or_else(invalid)?;
+        if !parsed.get(js_string!("success"), context)?.to_boolean() {
+            return Err(invalid().into());
+        }
+        let data = parsed.get(js_string!("data"), context)?;
+        let date = context.intrinsics().constructors().date().constructor();
+        let timestamp = date.construct(&[JsValue::from(input.timestamp_ms as f64)], None, context)?;
+        let item = ObjectInitializer::new(context)
+            .property(js_string!("type"), js_string!("plugin"), Attribute::all())
+            .property(
+                js_string!("kind"),
+                JsString::from(input.kind.as_str()),
+                Attribute::all(),
+            )
+            .property(js_string!("version"), input.version as f64, Attribute::all())
+            .property(js_string!("data"), data, Attribute::all())
+            .build();
+        return Ok(ObjectInitializer::new(context)
+            .property(
+                js_string!("agentId"),
+                JsString::from(input.agent_id.as_str()),
+                Attribute::all(),
+            )
+            .property(js_string!("timestamp"), timestamp, Attribute::all())
+            .property(js_string!("item"), item, Attribute::all())
+            .property(js_string!("host"), host, Attribute::all())
+            .property(js_string!("theme"), theme, Attribute::all())
+            .property(js_string!("layout"), layout, Attribute::all())
+            .build());
+    }
     let navigation = input.browser_available.then(|| {
         let mut navigation = ObjectInitializer::new(context);
         navigation.function(
