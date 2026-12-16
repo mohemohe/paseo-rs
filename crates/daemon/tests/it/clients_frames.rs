@@ -244,3 +244,82 @@ async fn reconnect_reuses_retained_session_until_expiry() {
     assert_ne!(fresh[1]["sessionId"], first["sessionId"]);
     shutdown_cleanly(handle).await;
 }
+
+#[cfg(unix)]
+async fn check_socket_close_order(newest_first: bool) {
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = home.path().join("shared.sock");
+    let mut config = super::transport::daemon_config(&home);
+    let addr = crate::ports::reserved_addr();
+    // Leading whitespace selects list parsing before entries are trimmed.
+    // Otherwise split_listen treats the comma as part of the Unix path.
+    config.listen = format!(" unix://{},{addr}", socket.display());
+    let handle = bounded(paseo_daemon::start_daemon(config)).await.unwrap();
+    let mut observer = connect(addr, hello("watch", "browser")).await;
+    let request =
+        super::transport::client_request(addr, "/ws", &[]).with_header("User-Agent", "Firefox/1");
+    let (mut tcp, _) = bounded(tokio_tungstenite::connect_async(request))
+        .await
+        .unwrap();
+    send_json(&mut tcp, hello("shared", "browser")).await;
+    assert!(receive_text(&mut tcp).await.contains("server_info"));
+
+    let stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+    let (mut ipc, _) = bounded(tokio_tungstenite::client_async("ws://localhost/ws", stream))
+        .await
+        .unwrap();
+    let mut message = hello("shared", "browser");
+    message["appVersion"] = json!("2");
+    bounded(ipc.send(Message::text(message.to_string())))
+        .await
+        .unwrap();
+    bounded(ipc.next()).await.unwrap().unwrap();
+
+    let initial = list(&mut observer, json!({"observe":true})).await;
+    let id = &initial["subscriptionId"];
+    let check = |session: &Value, count: u64, is_tcp: bool| {
+        assert_eq!(session["sessionId"], initial["sessions"][1]["sessionId"]);
+        assert_eq!(session["socketCount"], count);
+        assert_eq!(session["appVersion"], "2");
+        if is_tcp {
+            assert_eq!(session["transport"], "local");
+            assert_eq!(session["remoteIp"], "127.0.0.1");
+            assert_eq!(session["ipSource"], "direct");
+            assert_eq!(session["browserName"], "Firefox");
+        } else {
+            assert_eq!(session["transport"], "local_ipc");
+            for field in ["remoteIp", "ipSource", "browserName"] {
+                assert_eq!(session.get(field), Some(&Value::Null));
+            }
+        }
+    };
+    check(&initial["sessions"][1], 2, false);
+    let mut tcp = Some(tcp);
+    let mut ipc = Some(ipc);
+    if newest_first {
+        drop(ipc.take());
+    } else {
+        drop(tcp.take());
+    }
+    check(&changed(&mut observer, id).await[1], 1, newest_first);
+    check(
+        &list(&mut observer, json!({})).await["sessions"][1],
+        1,
+        newest_first,
+    );
+    drop((tcp, ipc));
+    check(&changed(&mut observer, id).await[1], 0, false);
+    shutdown_cleanly(handle).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn closing_newest_socket_restores_previous_identity() {
+    check_socket_close_order(true).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn closing_oldest_socket_keeps_newest_identity() {
+    check_socket_close_order(false).await;
+}
