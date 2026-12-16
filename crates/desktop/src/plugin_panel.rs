@@ -24,8 +24,8 @@ use tokio::sync::mpsc as tokio_mpsc;
 use crate::plugin_bundle_cache::BundleCache;
 use crate::preferences::PreferenceStore;
 use crate::state::{
-    PluginActionKind, PluginActionOutcome, PluginInstallation, PluginRuntimeSnapshot, PluginStatus,
-    PluginWorkspacePanelSnapshot,
+    PluginActionKind, PluginActionOutcome, PluginConsoleEntry, PluginInstallation,
+    PluginRuntimeDetails, PluginRuntimeSnapshot, PluginStatus, PluginWorkspacePanelSnapshot,
 };
 
 use crate::bridge::{
@@ -201,7 +201,68 @@ struct ActivePanelInstance {
     workspace_id: String,
 }
 
+impl PluginRuntimeDetails {
+    pub(crate) fn append_console(
+        &mut self,
+        stream: paseo_plugin_ui::ConsoleStream,
+        message: String,
+    ) {
+        const BYTES: usize = 16 * 1024;
+        let message = if message.len() > BYTES {
+            message[message.ceil_char_boundary(message.len() - BYTES)..].to_owned()
+        } else {
+            message
+        };
+        self.console
+            .push_back(PluginConsoleEntry { stream, message });
+        let mut bytes: usize = self.console.iter().map(|line| line.message.len()).sum();
+        while self.console.len() > 200 || bytes > BYTES {
+            bytes -= self.console.pop_front().unwrap().message.len();
+        }
+    }
+}
+
+// Map membership doubles as the pending flag. Cleanup and console changes
+// share a snapshot so neither can overwrite a newer field at UI drain time.
+#[derive(Clone, Debug, Default)]
+pub struct PendingRuntimeDetails(Arc<Mutex<BTreeMap<String, PluginRuntimeDetails>>>);
+
+impl PartialEq for PendingRuntimeDetails {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl PendingRuntimeDetails {
+    fn publish(
+        &self,
+        id: &str,
+        details: &PluginRuntimeDetails,
+        events: &Sender<BridgeEvent>,
+        waker: &BridgeWaker,
+    ) {
+        let first = lock(&self.0)
+            .insert(id.to_owned(), details.clone())
+            .is_none();
+        if first {
+            let _ = emit(
+                events,
+                waker,
+                BridgeEvent::PluginGallery(PluginGalleryUpdate::RuntimeDetails(
+                    id.to_owned(),
+                    self.clone(),
+                )),
+            );
+        }
+    }
+
+    pub(crate) fn take(&self, id: &str) -> Option<PluginRuntimeDetails> {
+        lock(&self.0).remove(id)
+    }
+}
+
 struct RuntimeEntry {
+    details: PluginRuntimeDetails,
     bundle_hash: Option<String>,
     error: Option<String>,
     last_shutdown_cleanup_invoked: bool,
@@ -217,6 +278,7 @@ impl RuntimeEntry {
         Self {
             bundle_hash: None,
             error: None,
+            details: PluginRuntimeDetails::default(),
             last_shutdown_cleanup_invoked: false,
             host: None,
             runtime: None,
@@ -236,6 +298,7 @@ struct SupervisorState {
     plugins: BTreeMap<String, PluginInstallation>,
     approved_plugins: BTreeSet<String>,
     entries: BTreeMap<String, RuntimeEntry>,
+    pending_details: PendingRuntimeDetails,
     // A removed plugin can be reinstalled before its previous worker exits.
     pending_shutdowns: BTreeMap<String, PendingShutdown>,
     catalog_cache: BundleCache,
@@ -264,6 +327,7 @@ impl SupervisorState {
             plugins: BTreeMap::new(),
             approved_plugins: BTreeSet::new(),
             entries: BTreeMap::new(),
+            pending_details: PendingRuntimeDetails::default(),
             pending_shutdowns: BTreeMap::new(),
             catalog_cache: BundleCache::default(),
             catalog_retry: false,
@@ -588,8 +652,28 @@ impl SupervisorState {
         for (plugin_id, outcome) in completed {
             if let Some(entry) = self.entries.get_mut(&plugin_id) {
                 entry.last_shutdown_cleanup_invoked = outcome.cleanup_invoked;
+                let cleanup_error = if outcome.cleanup_invoked {
+                    outcome.error.clone()
+                } else {
+                    None
+                };
+                if entry.details.cleanup_error != cleanup_error {
+                    entry.details.cleanup_error = cleanup_error;
+                    self.pending_details.publish(
+                        &plugin_id,
+                        &entry.details,
+                        &self.events,
+                        &self.waker,
+                    );
+                }
                 if entry.error.is_none() {
-                    entry.error = outcome.error.map(previous_cleanup_issue);
+                    entry.error = outcome.error.map(|error| {
+                        if outcome.cleanup_invoked {
+                            previous_cleanup_issue(format!("plugin cleanup failed: {error}"))
+                        } else {
+                            previous_cleanup_issue(error)
+                        }
+                    });
                 }
                 self.start_pending_runtime(&plugin_id);
                 changed = true;
@@ -821,6 +905,7 @@ impl SupervisorState {
             if events.is_empty() {
                 continue;
             }
+            let mut console_changed = false;
             let mut render_contributions = false;
             for event in events {
                 match event {
@@ -880,12 +965,25 @@ impl SupervisorState {
                             },
                         );
                     }
-                    PluginUiEvent::Console {
-                        stream: paseo_plugin_ui::ConsoleStream::Stderr,
-                        message,
-                    } => eprintln!("paseo-desktop: plugin {plugin_id}: {message}"),
-                    PluginUiEvent::Console { .. } | PluginUiEvent::OpenBrowserRequested { .. } => {}
+                    PluginUiEvent::Console { stream, message } => {
+                        if stream == paseo_plugin_ui::ConsoleStream::Stderr {
+                            eprintln!("paseo-desktop: plugin {plugin_id}: {message}");
+                        }
+                        if let Some(entry) = self.entries.get_mut(&plugin_id) {
+                            entry.details.append_console(stream, message);
+                            console_changed = true;
+                        }
+                    }
+                    PluginUiEvent::OpenBrowserRequested { .. } => {}
                 }
+            }
+            if console_changed {
+                self.pending_details.publish(
+                    &plugin_id,
+                    &self.entries[&plugin_id].details,
+                    &self.events,
+                    &self.waker,
+                );
             }
             if render_contributions {
                 self.render_entry_panels(&plugin_id);
@@ -1024,9 +1122,7 @@ impl PendingShutdown {
                 let outcome = match report {
                     Ok(report) => RuntimeShutdownOutcome {
                         cleanup_invoked: report.cleanup_invoked,
-                        error: report
-                            .cleanup_error
-                            .map(|error| format!("plugin cleanup failed: {error}")),
+                        error: report.cleanup_error.map(|error| error.to_string()),
                     },
                     Err(error) => RuntimeShutdownOutcome {
                         cleanup_invoked: false,
@@ -1268,6 +1364,27 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn console_batches_queue_one_notification_until_drained() {
+        let (events, updates) = channel();
+        let waker: BridgeWaker = Arc::new(|| {});
+        let pending = PendingRuntimeDetails::default();
+        let mut details = PluginRuntimeDetails::default();
+        for n in 0..250 {
+            details.append_console(paseo_plugin_ui::ConsoleStream::Stdout, n.to_string());
+            pending.publish("plugin", &details, &events, &waker);
+        }
+        let BridgeEvent::PluginGallery(PluginGalleryUpdate::RuntimeDetails(id, slot)) =
+            updates.try_recv().unwrap()
+        else {
+            panic!("expected runtime details");
+        };
+        assert!(updates.try_recv().is_err());
+        assert_eq!(slot.take(&id).unwrap(), details);
+        pending.publish("plugin", &details, &events, &waker);
+        assert!(updates.try_recv().is_ok());
+    }
 
     #[test]
     fn device_preferences_survive_reopen_and_are_scoped_to_plugin_and_definition() {
@@ -1537,6 +1654,15 @@ mod tests {
             }
         }
         drop(subscriptions);
+        let BridgeEvent::PluginGallery(PluginGalleryUpdate::RuntimeDetails(id, details)) = updates
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap()
+        else {
+            panic!("expected previous cleanup details");
+        };
+        assert_eq!(id, ID);
+        let details = details.take(&id).unwrap();
+        assert!(details.cleanup_error.unwrap().contains("cleanup marker"));
         let restarted = next_snapshot();
         assert!(lock(&host.subscribers).is_empty());
         assert!(restarted.last_shutdown_cleanup_invoked);

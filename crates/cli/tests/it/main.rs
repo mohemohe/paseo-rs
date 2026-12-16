@@ -17,6 +17,7 @@ mod agent_manage;
 mod agent_options;
 mod agent_reload;
 mod cli;
+mod cli_interop;
 mod client_composer;
 mod composer_interop;
 mod daemon_config;

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 #[path = "upstream.rs"]
 mod upstream;
-pub use upstream::upstream;
+pub use upstream::{cleanup, scratch, upstream};
 
 #[path = "fake_claude.rs"]
 mod fake_claude;
