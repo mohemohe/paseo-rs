@@ -15,11 +15,15 @@ use paseo_core::{
     acquire_pid_lock_with, ensure_private_directory, ensure_private_file, get_pid_lock_info,
     release_pid_lock, start_pid_lock_heartbeat, update_pid_lock, write_new_private_file_atomic,
 };
+use paseo_protocol::frame_transport::{
+    DAEMON_OUTBOUND_FRAME_BYTES, FrameDecoder, FrameEncoder, FrameTransportConfig, LogicalMessage,
+    WireFrame, select_frame_codec, supported_frame_codecs,
+};
 use paseo_protocol::{
     DaemonPermission, NonEmptyString, OptionalNullable, RpcErrorPayload, ServerInfoStatusLiteral,
     ServerInfoStatusPayload, SessionInboundMessage, SessionOutboundMessage, TrimmedNonEmptyString,
-    WS_PROTOCOL_VERSION, WSInboundMessage, WSOutboundMessage, decode_file_transfer_frame,
-    decode_ws_inbound, encode_ws_outbound,
+    WS_PROTOCOL_VERSION, WSInboundMessage, WSOutboundMessage, WirePathSegment,
+    decode_file_transfer_frame, encode_ws_outbound, read_ws_inbound,
 };
 use serde_json::Value;
 mod listener;
@@ -236,6 +240,11 @@ impl fmt::Debug for DaemonHandle {
 }
 
 impl DaemonHandle {
+    #[doc(hidden)]
+    pub fn set_client_session_retention_for_tests(&self, retention: Duration) {
+        self.runtime.services.clients.set_retention(retention);
+    }
+
     /// Per-daemon timing override for integration tests, before sending any peers.
     #[doc(hidden)]
     pub async fn set_peer_window_for_tests(&self, quiet: Duration, maximum: Duration) {
@@ -1113,6 +1122,13 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
         local_credential_auth: Some(true),
         capabilities: None,
         features: Some(paseo_protocol::ServerFeatures {
+            binary_chunking_v1: Some(true),
+            frame_codecs: Some(
+                supported_frame_codecs()
+                    .iter()
+                    .map(|id| (*id).to_owned())
+                    .collect(),
+            ),
             daemon_password_management: Some(true),
             flags: BTreeMap::from([
                 ("importSessionWorkspaceTarget".into(), Value::Bool(true)),
@@ -1177,6 +1193,7 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
                     Value::Bool(true),
                 ),
                 ("workspaceRecovery".to_owned(), Value::Bool(true)),
+                ("connectedClients".to_owned(), Value::Bool(true)),
                 ("workspaceMarkUnread".to_owned(), Value::Bool(true)),
                 ("creationLifecycle".to_owned(), Value::Bool(true)),
                 ("entityMetadata".to_owned(), Value::Bool(true)),
@@ -1311,6 +1328,15 @@ async fn run_connection(
     websocket_config: WebSocketConfig,
 ) {
     let mut shutdown_rx = signals.shutdown;
+    let peer_ip = match &stream {
+        listener::Incoming::Tcp(socket) => match socket.peer_addr() {
+            Ok(addr) => Some(addr.ip().to_canonical()),
+            Err(_) => return,
+        },
+        #[cfg(unix)]
+        listener::Incoming::Unix(_) => None,
+    };
+    let mut user_agent = None;
     let Some(stream) = stream.websocket(&services.download_tokens).await else {
         return;
     };
@@ -1328,6 +1354,11 @@ async fn run_connection(
             let mut response = response;
             let (protocol, token) =
                 admission::upgrade_credentials(request, services.password.configured());
+            user_agent = request
+                .headers()
+                .get("user-agent")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
             bearer = token;
             if let Some(protocol) = protocol {
                 response
@@ -1375,11 +1406,14 @@ async fn run_connection(
     let ctx = SessionContext::new(connection_id, outbound.clone(), disconnect_rx.clone());
     let mut disconnect_watch = disconnect_rx;
     let mut connection = ConnectionState {
+        decoder: FrameDecoder::new(FrameTransportConfig::plain()),
         pre_admitted,
         evict: Some(evict),
         gh_program: signals.gh_program,
         receipt: 0,
         client: None,
+        peer_ip,
+        user_agent,
         request_tasks: JoinSet::new(),
         uploads: ConnectionUploads::new(services.paseo_home.clone()),
     };
@@ -1424,32 +1458,11 @@ async fn run_connection(
                 break;
             }
             incoming = reader.next() => {
-                match incoming {
-                    Some(Ok(Message::Text(text))) => {
-                        if !handle_text_message(
-                            text.as_str(),
-                            &mut connection,
-                            server_info.as_ref(),
-                            &outbound,
-                            &services,
-                            &ctx,
-                        )
-                        .await
-                        {
-                            break;
-                        }
-                    }
+                let frame = match incoming {
                     Some(Ok(Message::Close(_))) | None => break,
-                    Some(Ok(Message::Ping(_))) => {}
-                    Some(Ok(Message::Pong(_))) => {}
-                    Some(Ok(Message::Binary(bytes))) => {
-                        if connection.client.is_some()
-                            && !handle_binary_message(&bytes, &ctx, &mut connection.uploads).await
-                        {
-                            break;
-                        }
-                    }
-                    Some(Ok(Message::Frame(_))) => {}
+                    Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => continue,
+                    Some(Ok(Message::Text(text))) => WireFrame::Text(text.to_string()),
+                    Some(Ok(Message::Binary(bytes))) => WireFrame::Binary(bytes.to_vec()),
                     Some(Err(error)) => {
                         if is_message_too_long(&error) {
                             // Tungstenite reports capacity errors without closing the
@@ -1464,11 +1477,29 @@ async fn run_connection(
                         }
                         break;
                     }
+                };
+                let keep_open = match connection.decoder.push(frame) {
+                    Ok(None) => continue,
+                    Ok(Some(LogicalMessage::Text(text))) => handle_text_message(
+                        &text, &mut connection, server_info.as_ref(), &outbound, &services, &ctx,
+                    ).await,
+                    Ok(Some(LogicalMessage::Binary(bytes))) => {
+                        connection.client.is_none()
+                            || handle_binary_message(&bytes, &ctx, &mut connection.uploads).await
+                    }
+                    Err(_) => {
+                        send_close(&outbound, 1002, "Invalid frame transport").await;
+                        break;
+                    }
+                };
+                if !keep_open {
+                    break;
                 }
             }
         }
     }
 
+    drop(connection.client.take());
     services.password.unregister(connection_id);
     connection.uploads.cancel_all().await;
     finish_connection(
@@ -1506,6 +1537,26 @@ async fn handle_binary_message(
     }
 }
 
+async fn write_message(
+    writer: &mut ServerWriter,
+    encoder: &FrameEncoder,
+    message: LogicalMessage,
+) -> bool {
+    let Ok(frames) = encoder.encode(message) else {
+        return false;
+    };
+    for frame in frames {
+        let message = match frame {
+            WireFrame::Text(text) => Message::text(text),
+            WireFrame::Binary(bytes) => Message::binary(bytes),
+        };
+        if writer.send(message).await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
 async fn outbound_writer(
     mut writer: ServerWriter,
     mut frames: mpsc::Receiver<OutboundFrame>,
@@ -1513,15 +1564,23 @@ async fn outbound_writer(
     shutdown_request: watch::Sender<bool>,
     disconnect_tx: watch::Sender<bool>,
 ) {
+    let mut encoder = FrameEncoder::new(FrameTransportConfig::plain());
     while let Some(frame) = frames.recv().await {
         match frame {
+            // One queue item makes the plain hello response and encoder switch atomic.
+            OutboundFrame::ServerInfo(text, config) => {
+                if writer.send(Message::text(text)).await.is_err() {
+                    break;
+                }
+                encoder = FrameEncoder::new(config);
+            }
             OutboundFrame::Binary(bytes) => {
-                if writer.send(Message::binary(bytes)).await.is_err() {
+                if !write_message(&mut writer, &encoder, LogicalMessage::Binary(bytes)).await {
                     break;
                 }
             }
             OutboundFrame::Text(text) => {
-                if writer.send(Message::text(text)).await.is_err() {
+                if !write_message(&mut writer, &encoder, LogicalMessage::Text(text)).await {
                     break;
                 }
             }
@@ -1533,7 +1592,7 @@ async fn outbound_writer(
                 };
                 let text =
                     encode_ws_outbound(&message).expect("shutdown acknowledgement serializes");
-                if writer.send(Message::text(text)).await.is_err() {
+                if !write_message(&mut writer, &encoder, LogicalMessage::Text(text)).await {
                     break;
                 }
                 shutdown_request.send_replace(true);
@@ -1549,7 +1608,7 @@ async fn outbound_writer(
                 };
                 let text =
                     encode_ws_outbound(&message).expect("restart acknowledgement serializes");
-                if writer.send(Message::text(text)).await.is_err() {
+                if !write_message(&mut writer, &encoder, LogicalMessage::Text(text)).await {
                     break;
                 }
                 // An owner can tear down every connection immediately upon notification.
@@ -1614,11 +1673,14 @@ tokio::task_local! {
 
 /// The per-connection state the reader loop owns.
 struct ConnectionState {
+    decoder: FrameDecoder,
     pre_admitted: Option<String>,
     evict: Option<tokio::sync::oneshot::Sender<&'static str>>,
     gh_program: Arc<PathBuf>,
     receipt: u64,
-    client: Option<Arc<()>>,
+    client: Option<crate::services::clients::Attachment>,
+    peer_ip: Option<std::net::IpAddr>,
+    user_agent: Option<String>,
     request_tasks: JoinSet<()>,
     uploads: ConnectionUploads,
 }
@@ -1631,9 +1693,41 @@ async fn handle_text_message(
     services: &Arc<DaemonServices>,
     ctx: &SessionContext,
 ) -> bool {
-    match decode_ws_inbound(text) {
+    let inbound = read_ws_inbound(text).map(|read| {
+        if !read.skipped.is_empty() {
+            let value = serde_json::from_str::<Value>(text).ok();
+            let kind = value
+                .as_ref()
+                .and_then(|v| v.pointer("/message/type").or_else(|| v.get("type")))
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let skipped = read
+                .skipped
+                .iter()
+                .map(|path| {
+                    path.iter()
+                        .map(|segment| match segment {
+                            WirePathSegment::Key(key) => key.clone(),
+                            WirePathSegment::Index(index) => index.to_string(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(".")
+                })
+                .collect::<Vec<_>>();
+            tracing::warn!(
+                msgType = kind,
+                ?skipped,
+                "Skipped message elements this daemon does not recognize"
+            );
+        }
+        read.data
+    });
+    match inbound {
         Ok(WSInboundMessage::Hello {
             client_id,
+            client_type,
+            client_info,
+            app_version,
             protocol_version,
             capabilities,
             auth,
@@ -1711,7 +1805,6 @@ async fn handle_text_message(
                 return false;
             };
             ctx.set_auth_method(method);
-            connection.client = Some(Arc::clone(&services.clients));
             ctx.set_client_id(client_id.as_str().to_owned());
             ctx.set_owned_subscriptions(
                 capabilities
@@ -1722,17 +1815,49 @@ async fn handle_text_message(
             set_delivery_capabilities(ctx, capabilities.as_deref());
             let negotiated_permissions =
                 effective_permissions(server_info, session_permissions.as_deref());
+            let config = FrameTransportConfig {
+                chunking: capabilities
+                    .as_ref()
+                    .and_then(|caps| caps.binary_chunking_v1)
+                    == Some(true),
+                codec: select_frame_codec(
+                    server_info
+                        .features
+                        .as_ref()
+                        .and_then(|features| features.frame_codecs.as_deref())
+                        .unwrap_or_default(),
+                    capabilities
+                        .as_ref()
+                        .and_then(|caps| caps.frame_codecs.as_deref())
+                        .unwrap_or_default(),
+                ),
+                max_frame_bytes: DAEMON_OUTBOUND_FRAME_BYTES,
+                ..FrameTransportConfig::plain()
+            };
             let server_info = encode_server_info(
                 server_info,
                 &negotiated_permissions,
                 services.password.configured(),
             );
+            connection.client = Some(services.clients.attach(
+                ctx,
+                crate::services::clients::Identity {
+                    client_id: client_id.as_str().to_owned(),
+                    client_type,
+                    client_info,
+                    app_version,
+                    peer_ip: connection.peer_ip,
+                    user_agent: connection.user_agent.take(),
+                    permissions: negotiated_permissions.clone(),
+                },
+            ));
             ctx.set_effective_permissions(negotiated_permissions);
             // Queue server_info before a concurrent observer can send this
             // connection its initial checkout snapshot.
-            if !outbound.send_text(server_info).await {
+            if !outbound.send_server_info(server_info, config.clone()).await {
                 return false;
             }
+            connection.decoder = FrameDecoder::new(config);
             services.workspace.register_script_source(ctx);
             services.workspace.register_setup_source(
                 ctx,

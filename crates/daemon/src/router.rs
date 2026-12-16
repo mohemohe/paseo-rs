@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use paseo_protocol::frame_transport::FrameTransportConfig;
 use paseo_protocol::{
     DaemonPermission, DaemonUpdateResult, IsoDateTimeString, RequiredNullable, RestartRequestedAck,
     RpcErrorPayload, SessionEventSubscription, SessionInboundMessage, SessionOutboundMessage,
@@ -33,6 +34,7 @@ const OUTBOUND_SEND_TIMEOUT: Duration = Duration::from_secs(1);
 /// later application frame can overtake it on the wire.
 #[derive(Debug)]
 pub(crate) enum OutboundFrame {
+    ServerInfo(String, FrameTransportConfig),
     Text(String),
     Binary(Vec<u8>),
     RestartAck(RestartRequestedAck),
@@ -50,6 +52,15 @@ pub(crate) struct OutboundSender {
 }
 
 impl OutboundSender {
+    pub(crate) async fn send_server_info(
+        &self,
+        text: String,
+        config: FrameTransportConfig,
+    ) -> bool {
+        self.send_frame(OutboundFrame::ServerInfo(text, config), false)
+            .await
+    }
+
     pub(crate) async fn send_session(&self, message: SessionOutboundMessage) -> bool {
         let outbound = WSOutboundMessage::Session { message };
         let text = encode_ws_outbound(&outbound).expect("protocol outbound values serialize");
@@ -1424,6 +1435,7 @@ fn request_handler(
         }
         SessionInboundMessage::ClientHeartbeat(mut heartbeat) => {
             heartbeat.app_visibility_changed_at.get_or_insert_with(|| heartbeat.last_activity_at.clone());
+            services.clients.heartbeat(ctx.connection_id(), &heartbeat);
             let token = {
                 let mut source = ctx.owned_streams.lock().expect("owned streams mutex poisoned");
                 source.heartbeat = Some(*heartbeat);
@@ -2603,12 +2615,7 @@ fn request_handler(
             crate::services::file_download::token(&ctx, &services, *request).await;
         }
         SessionInboundMessage::DaemonClientsListRequest(request) => {
-            ctx.send_rpc_error(
-                request.request_id,
-                Some("daemon.clients.list.request".to_owned()),
-                "Daemon client listing is not implemented",
-                Some("unknown_schema".to_owned()),
-            ).await;
+            services.clients.list(&ctx, *request).await;
         }
         SessionInboundMessage::DaemonAuthPasswordSetRequest(request) => {
             crate::services::password::set(&ctx, &services, *request).await;

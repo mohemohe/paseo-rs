@@ -13,6 +13,7 @@ use crate::integrations::DaemonIntegrations;
 
 pub(crate) mod agent;
 pub(crate) mod agent_skills;
+pub(crate) mod clients;
 mod collation;
 pub(crate) mod daemon_config;
 mod directory_sync;
@@ -80,8 +81,7 @@ pub(crate) struct DaemonServices {
     launch: LaunchState,
     started: std::time::Instant,
     listen: String,
-    /// One strong reference per completed hello, plus the service's own.
-    pub(crate) clients: Arc<()>,
+    pub(crate) clients: Arc<clients::Registry>,
     pub(crate) download_tokens: file_download::TokenStore,
     pub(crate) file_observers: fs_watch::Observers,
     pub(crate) workspace: WorkspaceService,
@@ -173,7 +173,7 @@ impl DaemonServices {
             launch,
             started: std::time::Instant::now(),
             listen,
-            clients: Arc::new(()),
+            clients: Default::default(),
             download_tokens: Default::default(),
             file_observers: Default::default(),
             agent_skills: agent_skills::AgentSkills::new(
@@ -214,7 +214,7 @@ impl DaemonServices {
             std::env::consts::OS,
             std::env::consts::ARCH,
             self.listen,
-            Arc::strong_count(&self.clients) - 1,
+            self.clients.live_count(),
             self.agent.diagnostic_summary().await
         )
     }
