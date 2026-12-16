@@ -971,7 +971,17 @@ fn run() -> Result<(), String> {
                         } else {
                             let mut response = json!({"subtype":"success","request_id":request_id,"response":{"still_queued":[]}});
                             if cancel_queued {
-                                response["response"]["cancelled"] = json!(["queued-user-uuid"]);
+                                response["response"]["cancelled"] = if mcp.is_some() {
+                                    Value::Array(
+                                        held.drain(..)
+                                            .filter_map(|mut prompt| {
+                                                prompt.as_object_mut()?.remove("uuid")
+                                            })
+                                            .collect(),
+                                    )
+                                } else {
+                                    json!(["queued-user-uuid"])
+                                };
                             }
                             if script == "interrupt-early-result" {
                                 emit_interrupted_result(

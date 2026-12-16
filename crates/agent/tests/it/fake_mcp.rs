@@ -376,13 +376,17 @@ async fn control_error_becomes_tool_error() {
 #[tokio::test]
 async fn interrupted_call_ignores_late_reply() {
     let (mut host, call, _) = pending("echo").await;
+    host.prompt("queued-a", json!("cancel me")).await;
+    host.prompt("queued-b", json!("cancel me too")).await;
     host.send(
-        json!({"type":"control_request","request_id":"stop","request":{"subtype":"interrupt"}}),
+        json!({"type":"control_request","request_id":"stop","request":{"subtype":"interrupt","cancel_queued":true}}),
     )
     .await;
+    let receipt = host.read("control_response").await;
+    assert_eq!(receipt["response"]["request_id"], "stop");
     assert_eq!(
-        host.read("control_response").await["response"]["request_id"],
-        "stop"
+        receipt["response"]["response"]["cancelled"],
+        json!(["queued-a", "queued-b"])
     );
     assert_eq!(host.read("result").await["is_error"], true);
     host.send(reply(&call, json!({"result":{"content":[]}})))
