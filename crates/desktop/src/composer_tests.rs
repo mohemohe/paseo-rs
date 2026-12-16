@@ -311,6 +311,41 @@ fn fork_workspace_retry_tracks_the_source_settings_and_history() {
 }
 
 #[test]
+fn workspace_picker_pr_source_and_attachment_follow_selection() {
+    let (mut state, _) = live_state();
+    open_workspace_form(&mut state);
+    let key = state.selected_composer_key().unwrap();
+    choose_workspace_isolation(&mut state, &key, WorkspaceIsolation::Worktree);
+    for checkout in [true, false] {
+        let item = serde_json::from_value(serde_json::json!({
+            "kind":"change_request","number":7,"title":"Widgets","state":"OPEN","url":"https://example.invalid/7",
+            "body":null,"labels":[],"projectPath":"Acme/widgets","headRefName":"feature"
+        })).unwrap();
+        choose_workspace_pr(&mut state, &key, item, checkout);
+        assert_eq!(state.compose.attachments[&key].len(), 1);
+        let form = workspace_form_mut(&mut state, &key).unwrap();
+        form.worktree.branch_name = "review".into();
+        let source = serde_json::to_value(form.clone().into_source()).unwrap();
+        assert_eq!(
+            source["action"],
+            if checkout { "checkout" } else { "branch-off" }
+        );
+        assert_eq!(source["refName"], "feature");
+        assert_eq!(source["githubPrNumber"], 7);
+        assert_eq!(
+            source["checkoutSource"],
+            serde_json::json!({"kind":"change_request","forge":"github","number":7,"projectPath":"Acme/widgets"})
+        );
+        assert_eq!(
+            source.get("branchName").and_then(|v| v.as_str()),
+            (!checkout).then_some("review")
+        );
+    }
+    choose_workspace_isolation(&mut state, &key, WorkspaceIsolation::Directory);
+    assert!(state.compose.attachments[&key].is_empty());
+}
+
+#[test]
 fn workspace_picker_search_and_checkout_use_the_new_project() {
     let (mut state, received) = live_state();
     state.projects.push(crate::sidebar_model::ProjectInfo {
@@ -771,64 +806,91 @@ fn live_control_change_is_optimistic_and_reverts_on_a_refusal() {
         Some("max")
     );
     assert_eq!(
-        selected_notice(&state),
+        state
+            .compose
+            .provider_toast
+            .as_ref()
+            .map(|toast| toast.notice.message.as_str()),
         Some("Thinking level applies next turn")
     );
 }
 
-/// Upstream shows a provider notice as a toast: only for its agent, and only for a while (a
-/// warning five seconds).
 #[test]
-fn a_provider_notice_shows_on_its_agents_composer_for_a_while() {
-    let (state, _received) = live_state();
-    let mut rt = runtime(state);
-    let agent_id = rt.state.selected_agent.clone();
-    rt.update(move |state, _| {
+fn provider_toast_durations_and_expiry() {
+    use crate::timeline::NoticeLevel::*;
+    for (level, seconds) in [(Info, 2.2), (Warning, 5.0), (Error, 3.2)] {
+        let mut rt = runtime(State::default());
+        rt.update(|state, tx| {
+            finish_config_change(
+                state,
+                "agent",
+                1,
+                None,
+                Some(ProviderNotice {
+                    level,
+                    message: "notice".into(),
+                }),
+            );
+            assert!(!expire_notice(state, 100.0, tx));
+            assert!(!expire_notice(state, 100.0 + seconds - 0.001, tx));
+            assert!(expire_notice(state, 100.0 + seconds, tx));
+            assert!(state.compose.provider_toast.is_none());
+        });
+    }
+}
+
+#[test]
+fn provider_toast_replaces_across_agents_and_ignores_empty_responses() {
+    use crate::timeline::NoticeLevel::*;
+    let mut rt = fullscreen_runtime();
+    rt.update(|state, tx| {
         finish_config_change(
             state,
-            &agent_id,
-            999,
+            "first",
+            1,
             None,
             Some(ProviderNotice {
-                level: crate::timeline::NoticeLevel::Warning,
-                message: "Thinking level applies next turn".to_owned(),
+                level: Info,
+                message: "first".into(),
             }),
         );
+        expire_notice(state, 0.0, tx);
+        finish_config_change(
+            state,
+            "second",
+            2,
+            None,
+            Some(ProviderNotice {
+                level: Warning,
+                message: "second".into(),
+            }),
+        );
+        expire_notice(state, 1.0, tx);
+        finish_config_change(state, "second", 3, None, None);
+        finish_config_change(
+            state,
+            "second",
+            4,
+            None,
+            Some(ProviderNotice {
+                level: Error,
+                message: "  \n ".into(),
+            }),
+        );
+        assert!(!expire_notice(state, 2.2, tx));
+        let toast = state.compose.provider_toast.as_ref().unwrap();
+        assert_eq!(toast.seq, 2);
+        assert_eq!(toast.notice.level, Warning);
+        assert_eq!(toast.notice.message, "second");
+        assert_eq!(toast.shown_until, Some(6.0));
+        assert!(state.compose.notices.is_empty());
     });
-    assert_eq!(
-        selected_notice(&rt.state),
-        Some("Thinking level applies next turn")
-    );
-    rt.frame(0.0);
-    assert!(rt.find("composer-notice").is_some());
-
-    // Another composer does not show it.
-    rt.update(|state, _| open_new_agent_tab(state));
-    assert_eq!(selected_notice(&rt.state), None);
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.016);
+    assert!(rt.find("provider-toast").is_some());
     assert!(rt.find("composer-notice").is_none());
-    rt.update(|state, _| {
-        let tab = state.active_tab.clone();
-        if let crate::state::ActiveTab::Other(tab) = tab {
-            crate::state::close_workspace_tab(state, &tab);
-        }
-    });
-    assert!(selected_notice(&rt.state).is_some());
-
-    // It goes five seconds after it is first seen.
-    rt.update(|state, tx| {
-        expire_notice(state, 100.0, tx);
-    });
-    rt.update(|state, tx| {
-        expire_notice(state, 104.9, tx);
-    });
-    assert!(selected_notice(&rt.state).is_some());
-    rt.update(|state, tx| {
-        expire_notice(state, 105.0, tx);
-    });
-    assert!(rt.state.compose.notices.is_empty());
-    rt.frame(2.0 / 60.0);
-    assert!(rt.find("composer-notice").is_none());
+    rt.update(|state, tx| assert!(expire_notice(state, 6.0, tx)));
+    rt.frame(0.032);
+    assert!(rt.find("provider-toast").is_none());
 }
 
 #[test]

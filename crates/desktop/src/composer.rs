@@ -116,6 +116,7 @@ pub struct NewWorkspaceForm {
 pub struct WorktreeChoices {
     pub checkout: bool,
     pub selected_ref: Option<String>,
+    pub pull_request: Option<(u64, Option<String>)>,
     pub branch_name: String,
 }
 
@@ -123,6 +124,10 @@ pub struct WorktreeChoices {
 pub(crate) struct BranchInputs {
     pub search: rune::TextEdit,
     pub name: rune::TextEdit,
+    pub pr_tab: bool,
+    pub prs: BranchReply<Vec<paseo_protocol::ForgeSearchItem>>,
+    pr_pending: bool,
+    pr_attachment: Option<u64>,
     pub suggestions: BranchReply<Vec<String>>,
     pub validation: BranchReply<()>,
     suggestions_pending: bool,
@@ -172,8 +177,15 @@ impl NewWorkspaceForm {
                     ref_name,
                     base_branch: None,
                     branch_name,
-                    checkout_source: None,
-                    github_pr_number: None,
+                    github_pr_number: choices.pull_request.as_ref().map(|pr| pr.0),
+                    checkout_source: choices.pull_request.map(|(number, project_path)| {
+                        paseo_protocol::ChangeRequestCheckoutSource {
+                            kind: paseo_protocol::ChangeRequestKindLiteral,
+                            forge: Some("github".into()),
+                            number,
+                            project_path,
+                        }
+                    }),
                     worktree_slug: None,
                 }
             }
@@ -543,8 +555,15 @@ impl ProviderNotice {
     }
 }
 
-/// The notice shown on the composer of the agent whose change returned it, for as long as
-/// upstream's toast shows it.
+/// One per window. Replacing the control response also discards its frame-clock deadline.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProviderToast {
+    pub seq: u64,
+    pub notice: ProviderNotice,
+    shown_until: Option<f64>,
+}
+
+/// Inline feedback for an agent's queue withdrawal.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ComposerNotice {
     pub agent_id: String,
@@ -697,6 +716,11 @@ pub(crate) fn choose_workspace_isolation(
         && form.project.is_git
     {
         form.isolation = isolation;
+        if isolation == WorkspaceIsolation::Directory && form.worktree.pull_request.is_some() {
+            form.worktree.selected_ref = None;
+            form.worktree.checkout = false;
+            clear_workspace_pr(state, key);
+        }
         state.compose.branches.entry(key.clone()).or_default();
     }
 }
@@ -737,6 +761,7 @@ pub(crate) fn choose_project(state: &mut State, key: &ComposerDraftKey, id: &str
         form.isolation = WorkspaceIsolation::Directory;
     }
     form.worktree = WorktreeChoices::default();
+    clear_workspace_pr(state, key);
     state
         .compose
         .branches
@@ -755,6 +780,43 @@ pub(crate) fn workspace_form_mut<'a>(
         .as_mut()?
         .new_workspace
         .as_mut()
+}
+
+pub(crate) fn clear_workspace_pr(state: &mut State, key: &ComposerDraftKey) {
+    if let Some(form) = workspace_form_mut(state, key) {
+        form.worktree.pull_request = None;
+    }
+    if let Some(id) = state
+        .compose
+        .branches
+        .get_mut(key)
+        .and_then(|inputs| inputs.pr_attachment.take())
+        && let Some(list) = state.compose.attachments.get_mut(key)
+    {
+        list.retain(|attachment| attachment.id != id);
+    }
+}
+
+pub(crate) fn choose_workspace_pr(
+    state: &mut State,
+    key: &ComposerDraftKey,
+    item: paseo_protocol::ForgeSearchItem,
+    checkout: bool,
+) {
+    clear_workspace_pr(state, key);
+    let Some(form) = workspace_form_mut(state, key) else {
+        return;
+    };
+    form.worktree.selected_ref = item.head_ref_name.as_value().cloned();
+    form.worktree.pull_request = Some((item.number, item.project_path.clone()));
+    form.worktree.checkout = checkout;
+    attach_forge(state, key, item);
+    state
+        .compose
+        .branches
+        .entry(key.clone())
+        .or_default()
+        .pr_attachment = state.compose.attachments[key].last().map(|a| a.id);
 }
 
 pub(crate) fn query_branches(state: &mut State, key: &ComposerDraftKey, validate: bool) {
@@ -796,7 +858,17 @@ pub(crate) fn query_branches(state: &mut State, key: &ComposerDraftKey, validate
             name,
             reply: inputs.validation.clone(),
         }
+    } else if inputs.pr_tab {
+        inputs.prs = Default::default();
+        inputs.pr_pending = true;
+        BranchQuery::PullRequests {
+            cwd,
+            query: inputs.search.text.trim().to_owned(),
+            reply: inputs.prs.clone(),
+        }
     } else {
+        inputs.prs = Default::default();
+        inputs.pr_pending = false;
         inputs.suggestions = Default::default();
         inputs.suggestions_pending = true;
         BranchQuery::Suggestions {
@@ -1149,7 +1221,8 @@ pub struct ComposerStore {
     pub creating: BTreeMap<ComposerDraftKey, Creation>,
     /// The agent id each draft's last creation asked for, with that request's fingerprint.
     creation_ids: BTreeMap<ComposerDraftKey, (u64, String)>,
-    /// Each agent's latest provider notice (e.g. "Thinking level applies next turn").
+    pub provider_toast: Option<ProviderToast>,
+    /// Inline queue feedback by agent.
     pub notices: BTreeMap<String, ComposerNotice>,
     /// A created agent to select once the directory lists it.
     pub pending_selection: Option<(String, String)>,
@@ -1200,6 +1273,7 @@ impl Default for ComposerStore {
             restored: BTreeMap::new(),
             creating: BTreeMap::new(),
             creation_ids: BTreeMap::new(),
+            provider_toast: None,
             notices: BTreeMap::new(),
             pending_selection: None,
             drop_hover: false,
@@ -1305,6 +1379,7 @@ impl ComposerStore {
         self.restored.clear();
         self.creating.clear();
         self.creation_ids.clear();
+        self.provider_toast = None;
         self.notices.clear();
         self.pending_selection = None;
         self.drop_hover = false;
@@ -2201,8 +2276,12 @@ pub(crate) fn finish_config_change(
             }
         }
     }
-    if let Some(notice) = notice {
-        show_notice(state, agent_id, notice);
+    if let Some(notice) = notice.filter(|notice| !notice.message.trim().is_empty()) {
+        state.compose.provider_toast = Some(ProviderToast {
+            seq,
+            notice,
+            shown_until: None,
+        });
     }
 }
 
@@ -2218,11 +2297,22 @@ pub(crate) fn show_notice(state: &mut State, agent_id: &str, notice: ProviderNot
     );
 }
 
-/// Removes the provider notices whose time is up (upstream's toast goes by itself); `true` when
-/// any went.
+/// Wakes only trigger a poll. Always consult the current toast's own deadline.
 pub(crate) fn expire_notice(state: &mut State, now: f64, tx: &mut Tx) -> bool {
+    let mut expired = false;
+    let mut next = None;
+    if let Some(toast) = &mut state.compose.provider_toast {
+        let until = *toast
+            .shown_until
+            .get_or_insert(now + toast.notice.duration());
+        if now >= until {
+            state.compose.provider_toast = None;
+            expired = true;
+        } else {
+            next = Some(until);
+        }
+    }
     let before = state.compose.notices.len();
-    let mut next: Option<f64> = None;
     state.compose.notices.retain(|_, notice| {
         let until = *notice.shown_until.get_or_insert(now + notice.duration);
         if now >= until {
@@ -2234,10 +2324,10 @@ pub(crate) fn expire_notice(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     if let Some(next) = next {
         tx.wake_at(next);
     }
-    state.compose.notices.len() != before
+    expired || state.compose.notices.len() != before
 }
 
-/// The provider notice for the selected composer: only its agent's composer shows it.
+/// Queue feedback belongs only to the selected agent.
 pub(crate) fn selected_notice(state: &State) -> Option<&str> {
     let key = state.selected_composer_key()?;
     if key.is_draft() {
@@ -3251,6 +3341,10 @@ pub(crate) fn drain_picked_files(state: &mut State) -> bool {
     }
     let mut changed = !picked.is_empty();
     for inputs in state.compose.branches.values_mut() {
+        if inputs.pr_pending && inputs.prs.get().is_some() {
+            inputs.pr_pending = false;
+            changed = true;
+        }
         if inputs.suggestions_pending && inputs.suggestions.get().is_some() {
             inputs.suggestions_pending = false;
             changed = true;

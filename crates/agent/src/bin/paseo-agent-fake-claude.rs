@@ -28,6 +28,7 @@ const IMAGE_MEDIA_TYPES: [&str; 4] = ["image/jpeg", "image/png", "image/gif", "i
 /// Session configuration the fake reports in `system/init` and changes through
 /// `set_model`, `set_permission_mode` and `apply_flag_settings`.
 struct SessionConfig {
+    mcp_servers: BTreeMap<String, Vec<String>>,
     partial_messages: bool,
     model: String,
     permission_mode: String,
@@ -41,6 +42,7 @@ fn with_session_config<T>(apply: impl FnOnce(&mut SessionConfig) -> T) -> T {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let config = guard.get_or_insert_with(|| SessionConfig {
+        mcp_servers: BTreeMap::new(),
         partial_messages: false,
         model: MODEL.to_string(),
         permission_mode: "default".to_string(),
@@ -61,6 +63,17 @@ fn main() {
 }
 
 fn run() -> Result<(), String> {
+    let args = env::args().skip(1).collect::<Vec<_>>();
+    // Naming and discovery share the interactive agent's environment.
+    let internal = args.iter().any(|arg| arg == "--no-session-persistence");
+    let record_dir = env::var_os("PASEO_FAKE_CLAUDE_RECORD_DIR").map(|root| {
+        let root = PathBuf::from(root);
+        if internal {
+            root.join("internal")
+        } else {
+            root
+        }
+    });
     let initial_script = env::var("PASEO_FAKE_CLAUDE_SCRIPT").unwrap_or_default();
     if initial_script == "hold-open" {
         std::thread::sleep(Duration::from_millis(hold_open_ms()));
@@ -109,9 +122,8 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
     if initial_script == "stdin-eof-helper" {
-        let record_dir = env::var_os("PASEO_FAKE_CLAUDE_RECORD_DIR")
-            .map(PathBuf::from)
-            .ok_or_else(|| "missing stdin EOF record directory".to_string())?;
+        let record_dir =
+            record_dir.ok_or_else(|| "missing stdin EOF record directory".to_string())?;
         let mut input = io::stdin().lock();
         let mut discarded = Vec::new();
         input
@@ -120,9 +132,8 @@ fn run() -> Result<(), String> {
         write_file_atomically(&record_dir.join("stdin-eof.txt"), "eof")?;
         return Ok(());
     }
-    let args = env::args().skip(1).collect::<Vec<_>>();
     if args.iter().any(|arg| arg == "--version") {
-        if let Some(directory) = env::var_os("PASEO_FAKE_CLAUDE_RECORD_DIR").map(PathBuf::from) {
+        if let Some(directory) = record_dir {
             fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
             let mut log = OpenOptions::new()
                 .create(true)
@@ -181,16 +192,14 @@ fn run() -> Result<(), String> {
     });
 
     let script = env::var("PASEO_FAKE_CLAUDE_SCRIPT").unwrap_or_else(|_| "stream".to_string());
-    let metadata_stream = matches!(script.as_str(), "stream" | "interrupt")
-        && args.iter().any(|arg| arg == "--no-session-persistence");
+    let metadata_stream = internal && matches!(script.as_str(), "stream" | "interrupt" | "mcp");
     let mut transcript = (script == "rewind")
         .then(|| RewindTranscript::open(&args))
         .transpose()?;
     let preinit_script = script == "interrupt-rate-limit-queue-started-preinit";
-    let record_dir = env::var_os("PASEO_FAKE_CLAUDE_RECORD_DIR").map(PathBuf::from);
     if let Some(directory) = &record_dir {
         fs::create_dir_all(directory).map_err(|error| error.to_string())?;
-        if args.iter().any(|arg| arg == "--no-session-persistence") {
+        if internal {
             let mut log = OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -199,8 +208,7 @@ fn run() -> Result<(), String> {
             writeln!(log, "{}", std::process::id()).map_err(|e| e.to_string())?;
         }
     }
-    // Rust discovery has its own argv assertions. Only the upstream probe
-    // shares a recording directory with concurrent interactive sessions.
+    // Keep the upstream discovery probe from overwriting other internal records.
     let record_dir = record_dir.filter(|_| !upstream_discovery);
     if let Some(directory) = &record_dir {
         write_json(
@@ -429,11 +437,27 @@ fn run() -> Result<(), String> {
     let mut active_preinit_user_uuid: Option<String> = None;
     let mut queued_preinit_user_uuids: VecDeque<String> = VecDeque::new();
     let mut preinit_stream_event_emissions = 0_u64;
-    while let Some(line) = next_line_optional(&mut input)? {
-        record_stdin(record_dir.as_deref(), &line)?;
-        let frame: Value = match serde_json::from_str(&line) {
-            Ok(frame) => frame,
-            Err(_) => continue,
+    let mut mcp = (script == "mcp")
+        .then(|| FakeMcp::start(&first["request"]))
+        .transpose()?;
+    let mut held = VecDeque::new();
+    loop {
+        let busy = mcp.as_ref().is_some_and(|state| state.pending.is_some());
+        let frame: Value = if !busy && let Some(frame) = held.pop_front() {
+            frame
+        } else {
+            let Some(line) = next_line_optional(&mut input)? else {
+                break;
+            };
+            record_stdin(record_dir.as_deref(), &line)?;
+            let Ok(frame) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if busy && frame["type"] == "user" {
+                held.push_back(frame);
+                continue;
+            }
+            frame
         };
         match frame.get("type").and_then(Value::as_str) {
             Some("user") => {
@@ -447,7 +471,15 @@ fn run() -> Result<(), String> {
                     .unwrap_or("user-unknown");
                 if metadata_stream && is_workspace_prompt(&frame["message"]["content"]) {
                     emit_system_init(user_uuid, true)?;
-                    let text = r#"{"title":"Test workspace","branch":"test-workspace"}"#;
+                    if let Some(ms) = env::var("PASEO_FAKE_CLAUDE_NAMING_DELAY_MS")
+                        .ok()
+                        .and_then(|value| value.parse().ok())
+                    {
+                        std::thread::sleep(Duration::from_millis(ms));
+                    }
+                    let text = env::var("PASEO_FAKE_CLAUDE_NAMING_REPLY").unwrap_or_else(|_| {
+                        r#"{"title":"Test workspace","branch":"test-workspace"}"#.into()
+                    });
                     emit(
                         json!({
                             "type":"assistant","uuid":"assistant-workspace","session_id":SESSION_ID,
@@ -505,6 +537,11 @@ fn run() -> Result<(), String> {
                     }
                 }
                 match script.as_str() {
+                    "mcp" => mcp.as_mut().unwrap().turn(
+                        &frame["message"]["content"],
+                        user_uuid,
+                        turn_sequence,
+                    )?,
                     "subagents" => emit_subagent_turn(user_uuid)?,
                     "rate-limit-observation" => {
                         emit_stream_reply(user_uuid, false, turn_sequence)?;
@@ -741,6 +778,10 @@ fn run() -> Result<(), String> {
                 }
             }
             Some("control_response") => {
+                if let Some(state) = &mut mcp {
+                    state.receive(&frame["response"])?;
+                    continue;
+                }
                 let request_id = frame
                     .get("response")
                     .and_then(|response| response.get("request_id"))
@@ -808,6 +849,14 @@ fn run() -> Result<(), String> {
                         json!({"type":"system","subtype":"background_tasks_changed","session_id":SESSION_ID,"tasks":[]}),
                     ])?;
                 } else if subtype == "interrupt" {
+                    if let Some(state) = &mut mcp
+                        && matches!(
+                            state.pending.as_ref().map(|p| &p.phase),
+                            Some(McpPhase::Call { .. })
+                        )
+                    {
+                        state.pending = None;
+                    }
                     let first_interrupt = !interrupted_once;
                     interrupted_once = true;
                     if script == "interrupt-second-error" && !first_interrupt {
@@ -936,7 +985,23 @@ fn run() -> Result<(), String> {
                         } else {
                             let mut response = json!({"subtype":"success","request_id":request_id,"response":{"still_queued":[]}});
                             if cancel_queued {
-                                response["response"]["cancelled"] = json!(["queued-user-uuid"]);
+                                response["response"]["cancelled"] = if mcp.is_some() {
+                                    Value::Array(
+                                        held.drain(..)
+                                            .filter_map(|mut prompt| {
+                                                prompt.as_object_mut()?.remove("uuid")
+                                            })
+                                            .collect(),
+                                    )
+                                } else {
+                                    json!(["queued-user-uuid"])
+                                };
+                            } else if mcp.is_some() {
+                                response["response"]["still_queued"] = Value::Array(
+                                    held.iter()
+                                        .filter_map(|prompt| prompt.get("uuid").cloned())
+                                        .collect(),
+                                );
                             }
                             if script == "interrupt-early-result" {
                                 emit_interrupted_result(
@@ -1009,6 +1074,201 @@ fn run() -> Result<(), String> {
 }
 
 /// Returns true only for the upstream SDK supportedModels probe.
+enum McpPhase {
+    Initialize,
+    Initialized,
+    List,
+    Call { user: String, tool_id: String },
+}
+
+struct PendingMcp {
+    outer: String,
+    rpc: Option<u64>,
+    server: String,
+    phase: McpPhase,
+}
+
+// Serialize discovery and turns, but keep reading stdin for controls between steps.
+#[derive(Default)]
+struct FakeMcp {
+    remaining: std::collections::BTreeSet<String>,
+    pending: Option<PendingMcp>,
+    outer_sequence: u64,
+    rpc_sequence: u64,
+}
+
+impl FakeMcp {
+    fn start(request: &Value) -> Result<Self, String> {
+        let mut state = Self::default();
+        if let Some(servers) = request["mcpServers"].as_object() {
+            for (name, server) in servers {
+                if server["type"] == "sdk" {
+                    state.remaining.insert(name.clone());
+                }
+            }
+        }
+        if let Some(servers) = request["sdkMcpServers"].as_array() {
+            for server in servers {
+                if let Some(name) = server.as_str().or_else(|| server["name"].as_str()) {
+                    state.remaining.insert(name.to_owned());
+                }
+            }
+        }
+        state.discover_next()?;
+        Ok(state)
+    }
+
+    fn discover_next(&mut self) -> Result<(), String> {
+        let Some(server) = self.remaining.pop_first() else {
+            return Ok(());
+        };
+        self.send(
+            server,
+            McpPhase::Initialize,
+            json!({
+                "protocolVersion":"2025-03-26","capabilities":{},
+                "clientInfo":{"name":"fake-claude","version":"2.1.326"}
+            }),
+        )
+    }
+
+    fn send(&mut self, server: String, phase: McpPhase, params: Value) -> Result<(), String> {
+        let method = match phase {
+            McpPhase::Initialize => "initialize",
+            McpPhase::Initialized => "notifications/initialized",
+            McpPhase::List => "tools/list",
+            McpPhase::Call { .. } => "tools/call",
+        };
+        self.outer_sequence += 1;
+        let outer = format!("mc-{}", self.outer_sequence);
+        let mut message = json!({"jsonrpc":"2.0","method":method});
+        let rpc = if matches!(phase, McpPhase::Initialized) {
+            None
+        } else {
+            self.rpc_sequence += 1;
+            message["id"] = json!(self.rpc_sequence);
+            message["params"] = params;
+            Some(self.rpc_sequence)
+        };
+        emit(
+            json!({"type":"control_request","request_id":outer,"request":{
+                "subtype":"mcp_message","server_name":server,"message":message
+            }}),
+            false,
+        )?;
+        self.pending = Some(PendingMcp {
+            outer,
+            rpc,
+            server,
+            phase,
+        });
+        Ok(())
+    }
+
+    fn receive(&mut self, response: &Value) -> Result<(), String> {
+        let Some(pending) = &self.pending else {
+            return Ok(());
+        };
+        if response["request_id"] != pending.outer {
+            return Ok(());
+        }
+        let rpc = &response["response"]["mcp_response"];
+        let error = match response["subtype"].as_str() {
+            Some("error") => Some(response["error"].as_str().unwrap_or("MCP control error")),
+            Some("success") if rpc["id"] == json!(pending.rpc) => rpc["error"]["message"].as_str(),
+            _ => return Ok(()),
+        };
+        let PendingMcp { server, phase, .. } = self.pending.take().unwrap();
+        let result = &rpc["result"];
+        match phase {
+            McpPhase::Call { user, tool_id } => {
+                let content = error.map_or_else(|| result["content"].clone(), Value::from);
+                let failed = error.is_some() || result["isError"] == true;
+                emit(
+                    json!({
+                        "type":"user","message":{"role":"user","content":[{
+                            "type":"tool_result","tool_use_id":tool_id,"content":content,"is_error":failed
+                        }]},"parent_tool_use_id":null,"uuid":format!("result-{tool_id}"),
+                        "session_id":SESSION_ID,"user_message_uuid":user
+                    }),
+                    false,
+                )?;
+                emit(
+                    json!({
+                        "type":"assistant","message":{"id":format!("msg-after-{tool_id}"),"role":"assistant",
+                        "model":session_model(),"content":[{"type":"text","text":"done"}],"stop_reason":"end_turn","stop_sequence":null},
+                        "parent_tool_use_id":null,"uuid":format!("after-{tool_id}"),"session_id":SESSION_ID,"user_message_uuid":user
+                    }),
+                    false,
+                )?;
+                emit_result(&user, true, false)
+            }
+            _ if error.is_some() => self.discover_next(),
+            McpPhase::Initialize => self.send(server, McpPhase::Initialized, Value::Null),
+            McpPhase::Initialized => self.send(server, McpPhase::List, json!({})),
+            McpPhase::List => {
+                if let Some(tools) = result["tools"].as_array() {
+                    let names = tools
+                        .iter()
+                        .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+                        .collect();
+                    with_session_config(|config| config.mcp_servers.insert(server, names));
+                }
+                self.discover_next()
+            }
+        }
+    }
+
+    fn turn(&mut self, content: &Value, user: &str, turn: u64) -> Result<(), String> {
+        let Some((server, tool, input)) = mcp_prompt(content).filter(|(server, _, _)| {
+            with_session_config(|config| config.mcp_servers.contains_key(*server))
+        }) else {
+            emit_stream_reply(user, true, turn)?;
+            return emit_result(user, true, false);
+        };
+        emit_system_init(user, true)?;
+        let tool_id = format!("toolu_mcp_{turn}");
+        let name = format!("mcp__{server}__{tool}");
+        let message_id = format!("msg-{tool_id}");
+        let events = [
+            json!({"type":"message_start","message":{"id":message_id,"role":"assistant","model":session_model(),"content":[]}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":tool_id,"name":name,"input":{}}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":input.to_string()}}),
+            json!({"type":"content_block_stop","index":0}),
+        ];
+        for (index, event) in events.into_iter().enumerate() {
+            emit(
+                json!({"type":"stream_event","event":event,"parent_tool_use_id":null,
+                "uuid":stream_event_uuid(turn,index as u64),"session_id":SESSION_ID,"user_message_uuid":user}),
+                false,
+            )?;
+        }
+        emit(
+            json!({"type":"assistant","message":{"id":message_id,"role":"assistant","model":session_model(),
+            "content":[{"type":"tool_use","id":tool_id,"name":name,"input":input}],"stop_reason":"tool_use","stop_sequence":null},
+            "parent_tool_use_id":null,"uuid":format!("assistant-{tool_id}"),"session_id":SESSION_ID,"user_message_uuid":user}),
+            false,
+        )?;
+        self.send(
+            server.to_owned(),
+            McpPhase::Call {
+                user: user.to_owned(),
+                tool_id,
+            },
+            json!({"name":tool,"arguments":input}),
+        )
+    }
+}
+
+fn mcp_prompt(content: &Value) -> Option<(&str, &str, Value)> {
+    let text = content
+        .as_str()
+        .or_else(|| content.as_array()?.first()?["text"].as_str())?;
+    let (target, args) = text.strip_prefix("mcp:")?.split_once(' ')?;
+    let (server, tool) = target.split_once(':')?;
+    Some((server, tool, serde_json::from_str(args).ok()?))
+}
+
 fn validate_streaming_args(args: &[String]) -> Result<bool, String> {
     let prefix = [
         "--output-format",
@@ -1235,6 +1495,10 @@ fn is_workspace_prompt(content: &Value) -> bool {
         let Some((prompt, schema)) = text.rsplit_once(MARKER) else {
             return false;
         };
+        let schema = schema
+            .split("\n\nPrevious response was invalid with validation errors:")
+            .next()
+            .unwrap_or_default();
         let Ok(schema) = serde_json::from_str::<Value>(schema) else {
             return false;
         };
@@ -1426,11 +1690,23 @@ fn emit_system_init_for(
     } else {
         json!([])
     };
-    let (model, permission_mode) =
-        with_session_config(|config| (config.model.clone(), config.permission_mode.clone()));
+    let (model, permission_mode, tools, servers) = with_session_config(|config| {
+        let mut tools = vec![String::from("Bash"), String::from("Read")];
+        let mut servers = Vec::new();
+        for (server, names) in &config.mcp_servers {
+            servers.push(json!({"name":server,"status":"connected"}));
+            tools.extend(names.iter().map(|name| format!("mcp__{server}__{name}")));
+        }
+        (
+            config.model.clone(),
+            config.permission_mode.clone(),
+            tools,
+            servers,
+        )
+    });
     emit(
         json!({
-            "type":"system","subtype":"init","uuid":"system-init","session_id":session_id,"claude_code_version":"2.1.326","model":model,"cwd":env::current_dir().map_err(|error| error.to_string())?.display().to_string(),"apiKeySource":"none","tools":["Bash","Read"],"mcp_servers":[],"slash_commands":[],"output_style":"default","skills":[],"plugins":[],"permissionMode":permission_mode,"capabilities":capabilities,
+            "type":"system","subtype":"init","uuid":"system-init","session_id":session_id,"claude_code_version":"2.1.326","model":model,"cwd":env::current_dir().map_err(|error| error.to_string())?.display().to_string(),"apiKeySource":"none","tools":tools,"mcp_servers":servers,"slash_commands":[],"output_style":"default","skills":[],"plugins":[],"permissionMode":permission_mode,"capabilities":capabilities,
             "user_message_uuid":user_uuid
         }),
         false,

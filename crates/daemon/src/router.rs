@@ -542,17 +542,16 @@ impl SessionContext {
             .clone()
     }
 
-    pub(crate) fn attention_deliveries(&self) -> Vec<(OutboundSender, Option<String>, bool)> {
+    pub(crate) fn attention_deliveries(
+        &self,
+        event: SessionEventSubscription,
+    ) -> Vec<(OutboundSender, Option<String>, bool)> {
         self.owned_streams
             .lock()
             .expect("owned streams mutex poisoned")
             .events
             .iter()
-            .filter(|entry| {
-                entry
-                    .events
-                    .contains(&SessionEventSubscription::AgentAttentionRequired)
-            })
+            .filter(|entry| entry.events.contains(&event))
             .map(|entry| {
                 (
                     self.subscription_outbound(&entry.id),

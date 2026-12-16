@@ -88,7 +88,7 @@ impl AgentService {
         request: RefreshAgentRequestPayload,
     ) {
         match self.refresh_agent(ctx, &request.agent_id).await {
-            Ok((agent_id, size)) => {
+            Ok((agent_id, size, diverged)) => {
                 Self::send_agent_status_reply(
                     ctx,
                     AgentRefreshedStatusPayload {
@@ -96,7 +96,7 @@ impl AgentService {
                         agent_id,
                         request_id: request.request_id,
                         timeline_size: Some(size),
-                        history_diverged: None,
+                        history_diverged: diverged.then_some(true),
                     },
                 )
                 .await
@@ -119,37 +119,57 @@ impl AgentService {
         &self,
         ctx: &SessionContext,
         identifier: &str,
-    ) -> Result<(String, u64), String> {
+    ) -> Result<(String, u64, bool), String> {
         let inner = self.inner.clone();
         let records = load_agent_records(inner.clone()).await?;
         let resolution = resolve_agent_identifier(&records, identifier);
         let agent_id = resolution.resolved.ok_or(resolution.error)?;
         register_agent_observer(inner.clone(), ctx, agent_id.clone()).await;
-        if let LiveSession::Open(commands) = live_session(&inner, &agent_id).await {
-            let outcome =
-                join_agent_load(inner.clone(), &agent_id, LoadIntent::Refresh(commands)).await;
-            wait_for_agent_load(outcome)
-                .await
-                .map_err(|error| error.message)?;
-        } else {
-            let record = records.iter().find(|record| record.id == agent_id);
-            if record.and_then(stored_resume_session_id).is_none() {
-                if let Some(stamp) = record.and_then(|r| r.archived_at.as_option()) {
-                    self.restore_for_refresh(&agent_id, stamp.clone()).await?;
+        let existed = timeline_head(&inner, &agent_id).await?.is_some();
+        let pending_flush =
+            if let LiveSession::Open(commands) = live_session(&inner, &agent_id).await {
+                let outcome =
+                    join_agent_load(inner.clone(), &agent_id, LoadIntent::Refresh(commands)).await;
+                let completed = completed_load(outcome).await;
+                completed.session.map_err(|error| error.message)?;
+                if let Some(diverged) = completed.history_diverged {
                     let size = timeline_size(&inner, &agent_id).await?;
-                    return Ok((agent_id, size));
+                    return Ok((agent_id, size, diverged));
                 }
-                return Err(format!(
-                    "Agent {agent_id} cannot be refreshed because it lacks persistence"
-                ));
-            }
-            let commands = explicit_load(inner.clone(), &agent_id, LoadIntent::RefreshStored)
-                .await
-                .map_err(|error| error.message)?;
+                None
+            } else {
+                let record = records.iter().find(|record| record.id == agent_id);
+                if record.and_then(stored_resume_session_id).is_none() {
+                    if let Some(stamp) = record.and_then(|r| r.archived_at.as_option()) {
+                        self.restore_for_refresh(&agent_id, stamp.clone()).await?;
+                        let size = timeline_size(&inner, &agent_id).await?;
+                        return Ok((agent_id, size, false));
+                    }
+                    return Err(format!(
+                        "Agent {agent_id} cannot be refreshed because it lacks persistence"
+                    ));
+                }
+                let commands = explicit_load(inner.clone(), &agent_id, LoadIntent::RefreshStored)
+                    .await
+                    .map_err(|error| error.message)?;
+                Some(commands)
+            };
+        let diverged = if existed {
+            let lock = agent_lifecycle_lock(inner.clone(), &agent_id).await;
+            let guard = lock.lock().await;
+            let result = reconcile_history(&inner, &agent_id).await;
+            drop(guard);
+            release_agent_lifecycle_lock(inner.clone(), &agent_id, &lock).await;
+            result
+        } else {
+            Ok(false)
+        };
+        if let Some(commands) = pending_flush {
             let _ = commands.send(SessionCommand::FlushPersistedQueue).await;
         }
+        let diverged = diverged?;
         let size = timeline_size(&inner, &agent_id).await?;
-        Ok((agent_id, size))
+        Ok((agent_id, size, diverged))
     }
 }
 
@@ -268,18 +288,54 @@ pub(super) async fn hydrate_timeline(
 ) -> Result<u64, String> {
     let provider = claude_provider(inner).await?;
     let launch = resolve_claude_launch(inner, &provider, record.launch_env.as_ref())?;
-    hydrate_from_root(inner, record, claude_root(&launch.env))
-        .await
-        .map(|(size, _)| size)
+    hydrate_from_root(inner, record, claude_root(&launch.env)).await
 }
 
-/// Replay only when the scope is missing. Recheck atomically after reading the
-/// transcript so a concurrent writer's scope (even an empty one) wins.
 pub(super) async fn hydrate_from_root(
     inner: &AgentServiceInner,
     record: &StoredAgentRecord,
     root: Result<PathBuf, String>,
-) -> Result<(u64, Option<String>), String> {
+) -> Result<u64, String> {
+    let history = stage_history(inner, record, root).await?;
+    provider_work::apply_history(inner, record, history.children).await;
+    Ok(history.size)
+}
+
+#[derive(Default)]
+pub(super) struct History {
+    pub size: u64,
+    pub title: Option<String>,
+    pub children: children::ChildHistory,
+}
+
+fn read_history(
+    root: &Path,
+    session_id: &str,
+    cwd: &Path,
+) -> Result<
+    (
+        Vec<paseo_agent::SessionHistoryEntry>,
+        children::ChildHistory,
+    ),
+    String,
+> {
+    let replay = paseo_agent::PersistedSession::read_replay(root, session_id, Some(cwd))
+        .map_err(io_error_message)?;
+    let children = replay
+        .children
+        .into_iter()
+        .map(|entry| (entry.timestamp, entry.event))
+        .collect();
+    Ok((replay.root, children))
+}
+
+/// An existing root remains authoritative, but the in-memory children may be
+/// missing after restart. Defer publishing them until registration succeeds.
+pub(super) async fn stage_history(
+    inner: &AgentServiceInner,
+    record: &StoredAgentRecord,
+    root: Result<PathBuf, String>,
+) -> Result<History, String> {
     let scope = TimelineScope::root(record.id.clone());
     let cwd = PathBuf::from(&record.cwd);
     let session_id = stored_resume_session_id(record);
@@ -292,54 +348,168 @@ pub(super) async fn hydrate_from_root(
                 .map(|head| u64::try_from(head.size).map_err(|error| error.to_string()))
                 .transpose()
         };
-        if let Some(count) = size()? {
-            return Ok((count, None));
-        }
-        let Some(session_id) = session_id else {
-            return Ok((0, None));
+        let existing = size()?;
+        let mut history = History {
+            size: existing.unwrap_or_default(),
+            ..History::default()
         };
-        let history = paseo_agent::read_session_history(&root?, &session_id, Some(&cwd))
-            .map_err(io_error_message)?;
-        let title = history
+        let Some(session_id) = session_id else {
+            return Ok(history);
+        };
+        let (rows, children) = match root.and_then(|root| read_history(&root, &session_id, &cwd)) {
+            Ok(replay) => replay,
+            Err(error) if existing.is_some() => {
+                eprintln!("Failed to read child history for session {session_id}: {error}");
+                return Ok(history);
+            }
+            Err(error) => return Err(error),
+        };
+        history.children = children;
+        if existing.is_some() {
+            return Ok(history);
+        }
+        let title = rows
             .iter()
             .find_map(|event| match &event.item {
                 AgentTimelineItem::UserMessage { text, .. } => Some(text.as_str()),
                 _ => None,
             })
             .and_then(derive_initial_agent_title);
-        let mut entries = Vec::with_capacity(history.len());
-        for event in history {
-            let mut entry = TimelineEntry::new(
-                serde_json::to_value(&event.item).map_err(|error| error.to_string())?,
-            );
-            entry.provider = Some("claude".into());
-            entry.timestamp = event.timestamp;
-            if let AgentTimelineItem::UserMessage { message_id, .. } = event.item {
-                entry.provider_message_id = message_id;
-            }
-            entries.push(entry);
-        }
+        let mut entries = replay_entries(rows)?;
+        limit_replay_content(&mut entries);
+        // Recheck atomically so a concurrent writer's scope (even empty) wins.
         match backend
             .import_if_absent(&scope, entries)
             .map_err(|error| error.to_string())?
         {
-            paseo_core::timeline::TimelineImportOutcome::Imported { count } => Ok((
-                u64::try_from(count).map_err(|error| error.to_string())?,
-                title,
-            )),
-            paseo_core::timeline::TimelineImportOutcome::Kept => Ok((size()?.unwrap_or(0), None)),
+            paseo_core::timeline::TimelineImportOutcome::Imported { count } => {
+                history.size = u64::try_from(count).map_err(|error| error.to_string())?;
+                history.title = title;
+            }
+            paseo_core::timeline::TimelineImportOutcome::Kept => {
+                history.size = size()?.unwrap_or_default()
+            }
         }
+        Ok(history)
     })
     .await
 }
 
-async fn timeline_size(inner: &AgentServiceInner, agent_id: &str) -> Result<u64, String> {
-    let scope = TimelineScope::root(agent_id.to_owned());
-    with_agent_database(inner.paseo_home.clone(), move |database| {
-        let head = create_sqlite_timeline_backend(database)
+fn replay_entries(
+    history: Vec<paseo_agent::SessionHistoryEntry>,
+) -> Result<Vec<TimelineEntry>, String> {
+    let mut entries = Vec::with_capacity(history.len());
+    for event in history {
+        let mut entry = TimelineEntry::new(
+            serde_json::to_value(&event.item).map_err(|error| error.to_string())?,
+        );
+        entry.provider = Some("claude".into());
+        entry.timestamp = event.timestamp;
+        if let AgentTimelineItem::UserMessage { message_id, .. } = event.item {
+            entry.provider_message_id = message_id;
+        }
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
+// Keep the original prompt for subsequent refreshes if the stored display
+// text has to be shortened, just as for a live rendered attachment.
+fn limit_replay_content(entries: &mut [TimelineEntry]) {
+    for entry in entries {
+        let prompt = (entry.item["type"] == "user_message")
+            .then(|| entry.item["text"].as_str().map(str::to_owned))
+            .flatten();
+        entry.limit_content();
+        entry.provider_prompt_text = prompt.filter(|text| entry.item["text"] != *text);
+    }
+}
+
+async fn reconcile_history(inner: &Arc<AgentServiceInner>, agent_id: &str) -> Result<bool, String> {
+    use paseo_core::provider_history::{ProviderHistoryPlan, plan_provider_history};
+    let record = load_agent_record(inner, agent_id).await?;
+    let Some(session_id) = stored_resume_session_id(&record) else {
+        return Ok(false);
+    };
+    let provider = claude_provider(inner).await?;
+    let launch = resolve_claude_launch(inner, &provider, record.launch_env.as_ref())?;
+    let root = claude_root(&launch.env)?;
+    let scope = TimelineScope::root(agent_id);
+    let cwd = PathBuf::from(&record.cwd);
+    let (diverged, commit) = with_agent_database(inner.paseo_home.clone(), move |database| {
+        let backend = create_sqlite_timeline_backend(database);
+        let head = backend
             .head(&scope)
-            .map_err(|error| error.to_string())?;
-        u64::try_from(head.map_or(0, |head| head.size)).map_err(|error| error.to_string())
+            .map_err(|e| e.to_string())?
+            .ok_or("Missing timeline")?;
+        if head.rewind.is_some() || head.provider_switch.is_some() {
+            return Ok((false, None));
+        }
+        let (history, children) = read_history(&root, &session_id, &cwd)?;
+        let mut entries = replay_entries(history)?;
+        let prompts = backend.prompt_rows(&scope).map_err(|e| e.to_string())?;
+        match plan_provider_history(&prompts, &entries, head.active_segment_start_seq) {
+            ProviderHistoryPlan::Unchanged => Ok((false, None)),
+            ProviderHistoryPlan::Diverged => Ok((true, None)),
+            ProviderHistoryPlan::Append { from } => {
+                limit_replay_content(&mut entries[from..]);
+                let commit = backend
+                    .append(&scope, &entries[from..])
+                    .map_err(|e| e.to_string())?;
+                Ok((false, Some((commit, children))))
+            }
+        }
+    })
+    .await?;
+    let Some((commit, children)) = commit else {
+        return Ok(diverged);
+    };
+    for row in commit.rows {
+        deliver_agent_stream(
+            inner.clone(),
+            agent_id,
+            AgentStreamPayload {
+                subscription_id: None,
+                agent_id: agent_id.to_owned(),
+                event: AgentStreamEvent::Timeline {
+                    provider: "claude".into(),
+                    item: serde_json::from_value(row.item.clone()).map_err(|e| e.to_string())?,
+                    turn_id: None,
+                    turn_metrics: None,
+                },
+                timestamp: row.timestamp.clone(),
+                seq: Some(u64::try_from(row.seq).map_err(|e| e.to_string())?),
+                epoch: Some(commit.head.epoch.clone()),
+            },
+            commit.head.retirement_count,
+        )
+        .await;
+    }
+    provider_work::apply_history(inner, &record, children).await;
+    if let Some((record, ())) = update_activity(inner, agent_id, |record| {
+        record.updated_at = workspace_actions::next_updated_at(record);
+    })
+    .await
+    {
+        broadcast_agent_upsert(inner.clone(), record, None).await;
+    }
+    Ok(diverged)
+}
+
+async fn timeline_size(inner: &AgentServiceInner, agent_id: &str) -> Result<u64, String> {
+    let head = timeline_head(inner, agent_id).await?;
+    u64::try_from(head.map_or(0, |head| head.size)).map_err(|error| error.to_string())
+}
+
+async fn timeline_head(
+    inner: &AgentServiceInner,
+    agent_id: &str,
+) -> Result<Option<paseo_core::timeline::TimelineHead>, String> {
+    let scope = TimelineScope::root(agent_id);
+    with_agent_database(inner.paseo_home.clone(), move |database| {
+        create_sqlite_timeline_backend(database)
+            .head(&scope)
+            .map_err(|error| error.to_string())
     })
     .await
 }
@@ -349,7 +519,7 @@ pub(super) async fn refresh_live_session(
     inner: &AgentServiceInner,
     agent_id: &str,
     commands: mpsc::Sender<SessionCommand>,
-) -> AgentLoadOutcome {
+) -> Result<(mpsc::Sender<SessionCommand>, bool), AgentResumeError> {
     let (respond, response) = oneshot::channel();
     let result = if commands
         .send(SessionCommand::Refresh { respond })
@@ -362,27 +532,30 @@ pub(super) async fn refresh_live_session(
     } else {
         Err("Agent session is no longer running".into())
     };
-    if let Err(error) = result {
-        if let LiveSession::Closing {
-            generation,
-            torn_down,
-        } = live_session(inner, agent_id).await
-        {
-            wait_for_session_teardown(inner, agent_id, generation, torn_down).await;
+    let diverged = match result {
+        Ok(diverged) => diverged,
+        Err(error) => {
+            if let LiveSession::Closing {
+                generation,
+                torn_down,
+            } = live_session(inner, agent_id).await
+            {
+                wait_for_session_teardown(inner, agent_id, generation, torn_down).await;
+            }
+            return Err(AgentResumeError::new(
+                AgentResumeFailureReason::ClaudeLaunchFailed,
+                error,
+            ));
         }
-        return Err(AgentResumeError::new(
-            AgentResumeFailureReason::ClaudeLaunchFailed,
-            error,
-        ));
-    }
-    Ok(commands)
+    };
+    Ok((commands, diverged))
 }
 
 pub(super) async fn refresh_provider(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
     session: &mut ClaudeAgentSession,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     interrupt_active_turn(session).await?;
     if let Err(error) = settle_and_relaunch(inner.clone(), agent_id, session).await {
         // Launch preparation can fail before relaunch closes the retiring process.
@@ -392,8 +565,15 @@ pub(super) async fn refresh_provider(
         return Err(error);
     }
     publish_idle_session(inner.clone(), agent_id).await;
+    // The load task holds the lifecycle lock and this actor still owns dispatch.
+    // A newly submitted queue row may not yet be in Claude's journal.
+    let history = match timeline_head(&inner, agent_id).await {
+        Ok(Some(_)) => reconcile_history(&inner, agent_id).await,
+        Ok(None) => Ok(false),
+        Err(error) => Err(error),
+    };
     flush_agent_queue(inner, agent_id, session, &mut None).await;
-    Ok(())
+    history
 }
 
 pub(super) async fn publish_idle_session(inner: Arc<AgentServiceInner>, agent_id: &str) {

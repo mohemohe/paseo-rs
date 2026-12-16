@@ -292,9 +292,77 @@ fn home_override_requires_a_path() {
     }
 }
 
+const ENV_DUMP_FLAG: &str = "--paseo-print-shell-env";
+
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
+fn should_probe_shell_env(skip: Option<&str>, imported: Option<&str>, args: &[String]) -> bool {
+    skip != Some("1")
+        && imported != Some("1")
+        && !args
+            .iter()
+            .any(|arg| arg == "--snap" || arg.starts_with("--snap="))
+}
+
+#[test]
+fn shell_env_probe_guards() {
+    assert!(should_probe_shell_env(None, None, &[]));
+    assert!(should_probe_shell_env(
+        Some("0"),
+        Some("0"),
+        &["--snapshot".into()]
+    ));
+    assert!(!should_probe_shell_env(Some("1"), None, &[]));
+    assert!(!should_probe_shell_env(None, Some("1"), &[]));
+    for flag in ["--snap", "--snap=out.png"] {
+        assert!(!should_probe_shell_env(None, None, &[flag.into()]));
+    }
+}
+
+#[cfg(all(not(test), any(target_os = "macos", target_os = "linux")))]
+fn load_shell_env(args: &[String]) {
+    if !should_probe_shell_env(
+        std::env::var("PASEO_SKIP_SHELL_ENV").ok().as_deref(),
+        std::env::var("PASEO_SHELL_ENV_IMPORTED").ok().as_deref(),
+        args,
+    ) {
+        return;
+    }
+    let result = std::thread::Builder::new()
+        .name("login-shell".into())
+        .spawn(|| {
+            let exe = std::env::current_exe()
+                .ok()?
+                .into_os_string()
+                .into_string()
+                .ok()?;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()?;
+            runtime
+                .block_on(paseo_daemon::DaemonIntegrations::load_shell_env(vec![
+                    exe,
+                    ENV_DUMP_FLAG.into(),
+                ]))
+                .ok()
+        })
+        .ok()
+        .and_then(|thread| thread.join().ok().flatten());
+    if result.is_none() {
+        eprintln!("paseo-desktop: warning: login shell failed, keeping inherited environment");
+    }
+}
+
 /// Starts the real Rune application. The bridge hooks are deliberately absent from
 /// [`spec`] so headless scenes and tests cannot start network or daemon work.
 pub fn start(args: impl IntoIterator<Item = String>) -> Result<(), String> {
+    let args: Vec<_> = args.into_iter().collect();
+    if let [flag, marker] = args.as_slice()
+        && flag == ENV_DUMP_FLAG
+    {
+        paseo_daemon::DaemonIntegrations::print_shell_env(marker);
+        return Ok(());
+    }
     let (home, rune_args) = home_override_from_args(args)?;
     HOME_OVERRIDE
         .set(home)
@@ -309,6 +377,8 @@ pub fn start(args: impl IntoIterator<Item = String>) -> Result<(), String> {
     let app = if headless {
         app(spec())
     } else {
+        #[cfg(all(not(test), any(target_os = "macos", target_os = "linux")))]
+        load_shell_env(&rune_args);
         // Dynamic Rune windows otherwise keep the event loop alive after the
         // primary (which owns any managed daemon) closes.
         live_app().on_close(|_, tx| tx.quit())

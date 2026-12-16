@@ -29,7 +29,8 @@ use tokio::time::timeout;
 
 /// `paseo_daemon::start_daemon` without the user's `gh` or Claude login.
 async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, paseo_daemon::DaemonError> {
-    paseo_daemon::start_daemon_with_integrations(config, offline_daemon::integrations()).await
+    let integrations = offline_daemon::integrations_for(&config.paseo_home);
+    paseo_daemon::start_daemon_with_integrations(config, integrations).await
 }
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);

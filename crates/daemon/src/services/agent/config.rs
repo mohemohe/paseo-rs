@@ -81,7 +81,7 @@ pub(super) fn claude_default_mode_id(provider_env: &BTreeMap<String, String>) ->
         provider_env
             .get(key)
             .cloned()
-            .or_else(|| std::env::var(key).ok())
+            .or_else(|| paseo_agent::login_shell::var(key).and_then(|v| v.into_string().ok()))
     };
     if is_truthy_env_value(lookup("CLAUDE_CODE_USE_BEDROCK").as_deref())
         || is_truthy_env_value(lookup("CLAUDE_CODE_USE_VERTEX").as_deref())
@@ -407,7 +407,7 @@ pub(super) async fn session_cli(
     launch: &ClaudeLaunch,
 ) -> Result<(PathBuf, Option<String>), String> {
     let executable = ClaudeCliLocator::with_executable(launch.executable.clone())
-        .locate()
+        .locate_with_env(&launch.env)
         .map_err(|error| error.to_string())?;
     let version = probe_claude(inner, launch, true).await;
     Ok((executable, version))

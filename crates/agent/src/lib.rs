@@ -25,6 +25,7 @@ mod discovery;
 mod error;
 mod launch;
 mod locator;
+pub mod login_shell;
 mod metrics;
 mod models;
 mod persisted_sessions;
@@ -33,6 +34,7 @@ mod prompt;
 mod rewind;
 mod session;
 mod stderr;
+pub mod structured_generation;
 mod subagents;
 mod translator;
 mod wire;
@@ -72,6 +74,10 @@ pub use rewind::{
     CLAUDE_REWIND_CAPABILITIES, ClaudeRewindCapabilities, ClaudeRewindCut, ClaudeRewindOutcome,
 };
 pub use session::{ClaudeAgentSession, ClaudeProcessState, DEFAULT_INITIALIZE_HANDSHAKE_TIMEOUT};
+pub use structured_generation::{
+    StructuredGenerationError, StructuredGenerationRequest, StructuredGenerationSpec,
+    generate_structured, preferred_metadata_model,
+};
 pub use translator::{ClaudeEventTranslator, ObservedUsageWindow};
 pub use wire::{
     CLAUDE_AGENT_SDK_VERSION, CLAUDE_CODE_VERSION_PIN, ClaudeApplyFlagSettingsRequest,

@@ -41,7 +41,7 @@ fn system_language() -> Lang {
     }
 }
 
-pub fn tr(lang: Lang, ja: &'static str) -> &'static str {
+pub fn tr(lang: Lang, ja: &str) -> &str {
     if lang == Lang::En
         && let Ok(i) = EN.binary_search_by_key(&ja, |&(key, _)| key)
     {
@@ -91,11 +91,17 @@ static EN: &[(&str, &str)] = &[
     ("Enterで改行します。", " Enter inserts a new line."),
     ("Git 操作", "Git actions"),
     ("Git 操作を開く", "Open Git actions"),
+    ("GitHub CLI (gh) がインストールされていません。", "GitHub CLI (gh) is not installed."),
+    ("GitHub CLI でログインしてください (gh auth login)。", "Sign in with GitHub CLI (gh auth login)."),
     ("GitHub Issueを作成", "Create GitHub issue"),
+    ("GitHub からの応答が不正です", "Invalid response from GitHub"),
     ("GitHub を検索", "Search GitHub"),
     ("GitHub リポジトリ", "GitHub repository"),
+    ("GitHub リモートがありません。", "No GitHub remote found."),
     ("MR の更新", "MR update"),
     ("PR の更新", "PR update"),
+    ("PR を取得できませんでした。", "Could not fetch PRs."),
+    ("PR を検索", "Search PRs"),
     ("PRのマージ後、未コミットの変更がないPaseoワークスペースを自動でアーカイブします", "Automatically archive clean Paseo workspaces after their pull request is merged"),
     ("PRの監視", "PR watching"),
     ("Paseo とプラグインからエージェントへツールを提供します。", "Let Paseo and plugins give tools to agents."),
@@ -173,6 +179,7 @@ static EN: &[(&str, &str)] = &[
     ("ここから新しいブランチを作成します", "Start a new branch from it"),
     ("ここではリモートホストの個別のプラグインを管理できません。", "You can’t manage individual plugins on a remote host here."),
     ("ここにファイルをドロップ", "Drop files here"),
+    ("このPRは別のリポジトリ {0} からのものです。セットアップとスクリプトは未確認のコードを実行する可能性があります。", "This PR comes from another repository, {0}. Setup and scripts may run unverified code."),
     ("このアプリでプラグインを許可しますか？", "Allow this plugin in the app?"),
     ("このエージェントのワークスペースが見つからないため開けません", "Can't open this agent because its workspace couldn't be found"),
     ("このエージェントのワークスペースはアーカイブされています。ワークスペースを復元してから開いてください", "This agent's workspace is archived. Restore the workspace before opening it."),
@@ -391,11 +398,15 @@ static EN: &[(&str, &str)] = &[
     ("セッションを検索...", "Search sessions..."),
     ("セットアップ", "Setup"),
     ("セットアップの記録はありません", "No setup history"),
+    ("セットアップはブロックされました", "Setup was blocked"),
+    ("セットアップは実行されませんでした", "Setup did not run"),
     ("セットアップをスキップ", "Skip setup"),
     ("セットアップを再実行", "Rerun setup"),
     ("セットアップを実行", "Run setup"),
     ("セットアップを表示", "Show setup"),
+    ("セットアップを開始中…", "Starting setup…"),
     ("セットアップコマンドはありません", "No setup commands ran for this workspace."),
+    ("セットアップ要求がタイムアウトしました", "The setup request timed out"),
     ("ソース", "Source"),
     ("ソースを表示", "View source"),
     ("タイムラインを検索", "Search timeline"),
@@ -587,6 +598,7 @@ static EN: &[(&str, &str)] = &[
     ("ホストから予期しない応答がありました", "Unexpected response from the host"),
     ("ホストが利用できません", "Host unavailable"),
     ("ホストが接続されていません", "Host is not connected"),
+    ("ホストとの接続が切れました", "Lost connection to the host"),
     ("ホストに接続できません", "Can't connect to host"),
     ("ホストの名前を変更", "Rename host"),
     ("ホストを切り替え", "Switch host"),
@@ -657,6 +669,7 @@ static EN: &[(&str, &str)] = &[
     ("ワークスペースとアクションを検索...", "Search workspaces and actions..."),
     ("ワークスペースにジャンプ", "Jump to workspace"),
     ("ワークスペースのアーカイブに失敗しました", "Failed to archive workspace"),
+    ("ワークスペースのセットアップに失敗しました", "Workspace setup failed"),
     ("ワークスペースのパスをコピー", "Copy workspace path"),
     ("ワークスペースの名前を変更", "Rename workspace"),
     ("ワークスペースの固定を解除", "Unpin workspace"),
@@ -674,6 +687,7 @@ static EN: &[(&str, &str)] = &[
     ("ワークスペースパスをコピー", "Copy workspace path"),
     ("ワークスペースパネル", "Workspace panels"),
     ("ワークスペース・エージェント・プラグインの件数", "Workspace, agent, and plugin counts"),
+    ("一致する PR がありません。", "No matching PRs."),
     ("一致するブランチがありません。", "No matching branches."),
     ("一致するプラグインはありません", "No matching plugins"),
     ("一致なし", "No matches"),

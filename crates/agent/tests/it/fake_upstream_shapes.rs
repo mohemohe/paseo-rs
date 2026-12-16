@@ -150,7 +150,7 @@ fn discovery_preserves_interactive_recordings() {
     );
     assert_eq!(recordings(), before);
     assert_eq!(
-        std::fs::read_to_string(dir.join("discoveries.log"))
+        std::fs::read_to_string(dir.join("internal/discoveries.log"))
             .unwrap()
             .lines()
             .count(),

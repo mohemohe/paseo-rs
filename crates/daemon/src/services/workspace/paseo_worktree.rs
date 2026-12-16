@@ -130,9 +130,10 @@ impl WorkspaceService {
     async fn create_paseo_worktree(
         &self,
         request: CreatePaseoWorktreeRequestPayload,
-    ) -> Result<WorkspaceDescriptor, CreateError> {
+        change_request: Option<worktree::ChangeRequest>,
+    ) -> Result<(WorkspaceDescriptor, Option<String>), CreateError> {
         let inner = self.inner.clone();
-        let mut descriptor = tokio::task::spawn_blocking(move || {
+        let (mut descriptor, reason) = tokio::task::spawn_blocking(move || {
             let provisioned = worktree::provision_worktree_workspace(
                 &inner.paseo_home,
                 &inner.projects,
@@ -143,8 +144,7 @@ impl WorkspaceService {
                     worktree_slug: request.worktree_slug,
                     action: request.action,
                     ref_name: request.ref_name.map(String::from),
-                    change_request: request.checkout_source.is_some()
-                        || request.github_pr_number.is_some(),
+                    change_request,
                     workspace_id: super::generate_workspace_id(),
                     base_branch: None,
                     branch_name: None,
@@ -154,16 +154,19 @@ impl WorkspaceService {
                     parent_workspace_id: None,
                 },
             )?;
-            Ok::<_, CreateError>(inner.describe_active(
-                &provisioned.workspace,
-                Some(&provisioned.project),
-                &super::WorkspaceActivity::default(),
+            Ok::<_, CreateError>((
+                inner.describe_active(
+                    &provisioned.workspace,
+                    Some(&provisioned.project),
+                    &super::WorkspaceActivity::default(),
+                ),
+                super::setup::skipped_reason(&provisioned.workspace),
             ))
         })
         .await
         .map_err(|error| CreateError::internal(error.to_string()))??;
         runtime::warm_descriptor(&self.inner.git, &mut descriptor).await;
-        Ok(descriptor)
+        Ok((descriptor, reason))
     }
 
     pub(crate) async fn handle_create_paseo_worktree(
@@ -171,28 +174,52 @@ impl WorkspaceService {
         ctx: &SessionContext,
         request: CreatePaseoWorktreeRequestPayload,
     ) {
+        let pr = worktree::prepare_pr(
+            &self.inner,
+            worktree::ChangeRequest::from_source(
+                &self.inner.git,
+                request.checkout_source.as_ref(),
+                request.github_pr_number.map(|n| n.0),
+            ),
+            Some(request.cwd.clone()),
+            request.project_id.clone(),
+            request.ref_name.clone().map(String::from),
+            None,
+        )
+        .await;
         let _provisioning = self.inner.operation_lock.lock().await;
         let request_id = request.request_id.clone();
-        let (workspace, error, error_code) = match self.create_paseo_worktree(request).await {
-            Ok(workspace) => (Some(workspace), None, None),
-            Err(error) => (None, Some(error.message), error.code),
-        };
+        let context = request.first_agent_context.clone().unwrap_or_else(|| {
+            paseo_protocol::FirstAgentContext {
+                prompt: request.name_context.clone(),
+                attachments: request.attachments.clone(),
+            }
+        });
+        let (workspace, setup_skipped_reason, error, error_code) =
+            match self.create_paseo_worktree(request, pr).await {
+                Ok((workspace, reason)) => (Some(workspace), reason, None, None),
+                Err(error) => (None, None, Some(error.message), error.code),
+            };
         ctx.send_session(SessionOutboundMessage::CreatePaseoWorktreeResponse {
             payload: Box::new(CreatePaseoWorktreeResponsePayload {
                 request_id,
                 workspace: workspace.clone().into(),
                 error_code,
                 setup_terminal_id: None.into(),
-                setup_skipped_reason: None,
+                setup_skipped_reason,
                 error: error.into(),
             }),
         })
         .await;
         if let Some(descriptor) = workspace {
             broadcast_created(&self.inner, ctx, &descriptor).await;
-            if let Err(error) = self.start_setup(&descriptor.id).await {
-                eprintln!("Failed to start workspace setup: {error}");
-            }
+            drop(_provisioning);
+            self.update_publisher()
+                .schedule_naming(&descriptor.id, super::naming::Seed::context(&context), true)
+                .await;
+            self.update_publisher()
+                .schedule_worktree_setup(&descriptor.id)
+                .await;
         }
     }
 

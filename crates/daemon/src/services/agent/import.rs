@@ -155,7 +155,7 @@ async fn import_serialized(
     if archived.is_none() {
         tokio::task::spawn_blocking(move || {
             ClaudeCliLocator::with_executable(launch.executable)
-                .locate()
+                .locate_with_env(&launch.env)
                 .map_err(|error| error.to_string())
         })
         .await
@@ -265,10 +265,11 @@ async fn register(
     record.last_error = StoredOptionalNullable::Null;
     // Stage the entire restoration in memory. A failed replay leaves the archived
     // record, including its workspace and labels, untouched.
-    let (size, replay_title) = resume::hydrate_from_root(&inner, &record, Ok(root)).await?;
+    let history = resume::stage_history(&inner, &record, Ok(root)).await?;
     if archived.is_none() && record.title.as_option().is_none() {
-        record.title = optional_string_to_stored(replay_title);
+        record.title = optional_string_to_stored(history.title);
     }
-    persist_agent_record(inner, record.clone()).await?;
-    Ok((record, size))
+    persist_agent_record(inner.clone(), record.clone()).await?;
+    provider_work::apply_history(&inner, &record, history.children).await;
+    Ok((record, history.size))
 }

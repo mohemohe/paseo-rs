@@ -128,17 +128,31 @@ pub(super) fn direct_target(host: String) -> ForgeTarget {
 }
 
 /// A failed `gh` invocation.
-enum GhError {
+#[derive(Debug)]
+pub(crate) enum GhError {
     Missing,
     Command { stderr: String, message: String },
 }
 
 impl GhError {
-    fn message(&self) -> String {
+    pub(crate) fn message(&self) -> String {
         match self {
             Self::Missing => "GitHub CLI (gh) is not installed".to_owned(),
             Self::Command { message, .. } => message.clone(),
         }
+    }
+
+    pub(super) fn is_auth_failure(&self) -> bool {
+        [
+            "gh auth login",
+            "not logged into any github hosts",
+            "authentication failed",
+            "authentication required",
+            "bad credentials",
+            "http 401",
+        ]
+        .iter()
+        .any(|s| self.stderr_contains(s))
     }
 
     fn stderr_contains(&self, needle: &str) -> bool {
@@ -154,7 +168,7 @@ pub(crate) struct GhCli<'a> {
 }
 
 impl GhCli<'_> {
-    fn run(&self, args: &[&str]) -> Result<String, GhError> {
+    pub(super) fn run(&self, args: &[&str]) -> Result<String, GhError> {
         command_result(args, self.output(args)?)
     }
 
@@ -303,16 +317,7 @@ impl GhCli<'_> {
         if !results.is_empty()
             && results.iter().all(|(_, result)| match result {
                 Err(GhError::Missing) => true,
-                Err(error) => [
-                    "gh auth login",
-                    "not logged into any github hosts",
-                    "authentication failed",
-                    "authentication required",
-                    "bad credentials",
-                    "http 401",
-                ]
-                .iter()
-                .any(|s| error.stderr_contains(s)),
+                Err(error) => error.is_auth_failure(),
                 Ok(_) => false,
             })
         {

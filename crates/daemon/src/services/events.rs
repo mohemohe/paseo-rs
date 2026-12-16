@@ -116,14 +116,16 @@ impl EventSources {
 fn required_permission(event: SessionEventSubscription) -> &'static [DaemonPermission] {
     match event {
         SessionEventSubscription::CheckoutStatusUpdate
-        | SessionEventSubscription::ProjectUpdate => &[DaemonPermission::WorkspaceRead],
+        | SessionEventSubscription::ProjectUpdate
+        | SessionEventSubscription::PluginNotification => &[DaemonPermission::WorkspaceRead],
         SessionEventSubscription::ProvidersSnapshotUpdate => DAEMON_READ_OR_HUB_EXECUTE,
         _ => &[DaemonPermission::DaemonRead],
     }
 }
 
-fn event_allowed(ctx: &SessionContext, event: SessionEventSubscription) -> bool {
-    ctx.has_any_permission(required_permission(event))
+pub(super) fn event_allowed(ctx: &SessionContext, event: SessionEventSubscription) -> bool {
+    (event != SessionEventSubscription::PluginNotification || ctx.plugin_id.is_none())
+        && ctx.has_any_permission(required_permission(event))
 }
 
 fn implicit(ctx: &SessionContext, event: SessionEventSubscription) -> bool {

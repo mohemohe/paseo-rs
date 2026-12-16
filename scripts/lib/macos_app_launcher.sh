@@ -254,6 +254,16 @@ paseo_launcher_export() {
 }
 
 paseo_launcher_start() {
+  local arg
+  if [ "${PASEO_SKIP_SHELL_ENV:-}" = 1 ]; then
+    exec "$@"
+  fi
+  for arg in "$@"; do
+    case $arg in
+      --snap | --snap=*) exec "$@" ;;
+    esac
+  done
+
   if paseo_launcher_login_env; then
     paseo_launcher_export "${paseo_launcher_env[@]}"
   else
@@ -267,6 +277,8 @@ paseo_launcher_start() {
     done
     export PATH
   fi
+  # A failed probe also spent the launcher's timeout budget.
+  export PASEO_SHELL_ENV_IMPORTED=1
   exec "$@"
 }
 

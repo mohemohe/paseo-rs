@@ -211,22 +211,53 @@ async fn discovery_filters_by_directory_query_and_inclusive_activity_time() {
         let page = f.list(json!({"query":query,"limit":1})).await;
         assert_eq!(page["entries"], json!([entry]));
     }
-    let page = f
-        .list(json!({"cwd":f.cwd,"since":"2025-01-01T00:00:00Z"}))
-        .await;
-    assert_eq!(page["entries"], json!([entry]));
+    // Format the fixture's known Unix mtime in the host zone, independently
+    // of the parser's conversion from local wall time to Unix milliseconds.
+    let mut date = std::process::Command::new("/bin/date");
+    #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+    date.args(["-r", "1735689600"]);
+    #[cfg(not(any(target_vendor = "apple", target_os = "freebsd")))]
+    date.args(["-d", "@1735689600"]);
+    let output = date.arg("+%Y-%m-%dT%H:%M").output().unwrap();
+    assert!(output.status.success());
+    let local = std::str::from_utf8(&output.stdout).unwrap().trim();
+    assert_eq!(entry["lastActivityAt"], "2025-01-01T00:00:00.000Z");
+    for since in [
+        "",
+        "2025-01-01",
+        "2025-01-01T00:00:00Z",
+        "2025-01-01T09:00+09:00",
+        "2024-12-31T19:00:00.000-0500",
+        local,
+        &format!("{local}:00"),
+        &format!("{local}:00.0009"),
+    ] {
+        let page = f.list(json!({"cwd":f.cwd,"since":since})).await;
+        assert_eq!(page["entries"], json!([entry]), "{since}");
+    }
     for filters in [
         json!({"query":"unmatched"}),
         json!({"providers":["unknown"]}),
-        json!({"cwd":f.cwd,"since":"2025-01-01T00:00:01Z"}),
+        json!({"cwd":f.cwd,"since":"2025-01-01T00:00:00.001Z"}),
+        json!({"cwd":f.cwd,"since":format!("{local}:00.001")}),
+        json!({"cwd":f.cwd,"since":format!("{local}:01")}),
     ] {
         assert_eq!(f.list(filters).await["entries"], json!([]));
     }
-    let error = f
-        .client
-        .request(json!({"type":LIST,"since":"not-a-date"}), "rpc_error")
-        .await;
-    assert_eq!(error["code"], "invalid_since");
+    for bad in [
+        "not-a-date",
+        "2026-02-29",
+        "2026-12-15T09:60",
+        "2026-12-15T09:00.123",
+        "2026-12-15T09:00+09:60",
+        "2026-12-15T09:00-2400",
+    ] {
+        let error = f
+            .client
+            .request(json!({"type":LIST,"since":bad}), "rpc_error")
+            .await;
+        assert_eq!(error["code"], "invalid_since", "{bad}");
+    }
     f.daemon.shutdown().await.unwrap();
 }
 
@@ -310,6 +341,114 @@ async fn import_seeds_history_hides_active_handle_and_continues_on_next_prompt()
         Some(SESSION)
     );
     assert_eq!(recorded_user_prompts(&f.record), ["Continue"]);
+    f.daemon.shutdown().await.unwrap();
+}
+
+async fn check_imported_child(client: &mut Client, id: &Value) {
+    let list = client
+        .request(
+            json!({"type":"agent.provider_subagents.list.request","parentAgentId":id}),
+            "agent.provider_subagents.list.response",
+        )
+        .await;
+    assert_eq!(list["subagents"].as_array().unwrap().len(), 1, "{list}");
+    let child = &list["subagents"][0];
+    assert_eq!(child["id"], "toolu_task_1");
+    assert_eq!(child["toolCallId"], "toolu_task_1");
+    assert_eq!(child["status"], "completed");
+    assert_eq!(child["title"], "general-purpose");
+    assert_eq!(child["description"], "Inspect files");
+    assert_eq!(child["createdAt"], FIRST);
+    assert_eq!(child["updatedAt"], "2024-12-31T23:59:01.000Z");
+    let page = client
+        .request(
+            json!({"type":"agent.provider_subagents.timeline.get.request",
+            "parentAgentId":id,"subagentId":child["id"]}),
+            "agent.provider_subagents.timeline.get.response",
+        )
+        .await;
+    assert_eq!(page["error"], Value::Null, "{page}");
+    assert_eq!(page["window"]["nextSeq"], 3, "{page}");
+    let rows = page["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["item"]["text"], "Find the README");
+    assert_eq!(rows[0]["timestamp"], FIRST);
+    assert_eq!(rows[1]["item"]["text"], "Child found README.md");
+    assert_eq!(rows[1]["timestamp"], child["updatedAt"]);
+}
+
+#[tokio::test]
+async fn imports_child_once_and_rehydrates_it_after_restart_with_existing_root() {
+    let mut f = Fixture::new().await;
+    let dir = claude_project_dir(&f.home.path().join("claude"), &f.cwd);
+    let transcript = dir.join(format!("{SESSION}.jsonl"));
+    let contents = fs::read_to_string(&transcript).unwrap();
+    let task = json!({"type":"assistant","uuid":"task","timestamp":FIRST,
+        "message":{"role":"assistant","content":[{"type":"tool_use","name":"Task",
+        "id":"toolu_task_1","input":{"subagent_type":"general-purpose","description":"Inspect files"}}]}});
+    fs::write(transcript, format!("{contents}{task}\n")).unwrap();
+    let children = dir.join(SESSION).join("subagents");
+    fs::create_dir_all(&children).unwrap();
+    fs::write(
+        children.join("agent-child.meta.json"),
+        r#"{"toolUseId":"toolu_task_1"}"#,
+    )
+    .unwrap();
+    let prompt = json!({"type":"user","uuid":"prompt","isSidechain":true,"agentId":"child",
+        "timestamp":FIRST,"message":{"role":"user","content":"Find the README"}});
+    let answer = json!({"type":"assistant","uuid":"result","isSidechain":true,"agentId":"child",
+        "timestamp":"2024-12-31T23:59:01.000Z","message":{"role":"assistant","stop_reason":"end_turn",
+        "content":[{"type":"text","text":"Child found README.md"}]}});
+    fs::write(
+        children.join("agent-child.jsonl"),
+        format!("{prompt}\n{answer}\n"),
+    )
+    .unwrap();
+
+    let subscription = f.client.request(
+        json!({"type":"session.events.set_subscription.request","events":["agent.provider_subagents.update"]}),
+        "session.events.set_subscription.response",
+    ).await;
+    let first = f.import().await;
+    assert_eq!(first["status"], "agent_resumed", "{first}");
+    let id = &first["agentId"];
+    let declaration = f.client.event("agent.provider_subagents.update").await;
+    assert_eq!(
+        declaration["subscriptionId"],
+        subscription["subscriptionId"]
+    );
+    assert_eq!(declaration["kind"], "upsert");
+    assert_eq!(declaration["subagent"]["parentAgentId"], *id);
+    loop {
+        let event = f.client.event("agent.provider_subagents.update").await;
+        if event["kind"] == "timeline" {
+            assert_eq!(event["subagentId"], "toolu_task_1");
+            assert_eq!(event["timestamp"], FIRST);
+            break;
+        }
+    }
+    check_imported_child(&mut f.client, id).await;
+    f.client
+        .request(
+            json!({"type":"archive_agent_request","agentId":id}),
+            "agent_archived",
+        )
+        .await;
+    assert_eq!(f.import().await["agentId"], *id);
+    check_imported_child(&mut f.client, id).await;
+
+    drop(f.client);
+    f.daemon.shutdown().await.unwrap();
+    f.daemon = start(f.home.path()).await;
+    f.client = Client::connect(&f.daemon, None).await;
+    for _ in 0..2 {
+        let resumed = f.client.request(
+            json!({"type":"resume_agent_request","handle":{"provider":"claude","sessionId":SESSION}}),
+            "status",
+        ).await;
+        assert_eq!(resumed["agentId"], *id, "{resumed}");
+        check_imported_child(&mut f.client, id).await;
+    }
     f.daemon.shutdown().await.unwrap();
 }
 

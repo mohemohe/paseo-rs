@@ -2162,7 +2162,7 @@ fn plugin_host_process_initialize_invoke_log_result_and_shutdown() {
 
     assert!(matches!(
         events.first(),
-        Some(PluginHostEvent::Ready { plugin_id, methods })
+        Some(PluginHostEvent::Ready { plugin_id, methods, .. })
             if plugin_id == "local-example" && methods.iter().any(|method| method.name == "increment")
     ));
     assert!(events.iter().any(|event| matches!(
@@ -2473,7 +2473,9 @@ fn plugin_host_process_completes_many_sequential_and_burst_invocations_before_sh
         &PluginHostCommand::initialize("local-example", bundle),
     );
     match read_host_event(&mut stdout) {
-        PluginHostEvent::Ready { plugin_id, methods } => assert!(
+        PluginHostEvent::Ready {
+            plugin_id, methods, ..
+        } => assert!(
             plugin_id == "local-example" && methods.iter().any(|method| method.name == "increment"),
             "plugin host became ready with unexpected metadata"
         ),
@@ -2754,3 +2756,4 @@ fn plugin_host() -> std::path::PathBuf {
         .expect("CARGO_BIN_EXE_paseo-plugin-host is missing. Run this test through Cargo")
         .into()
 }
+mod lifecycle;

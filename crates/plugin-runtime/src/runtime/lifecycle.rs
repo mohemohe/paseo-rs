@@ -1,0 +1,157 @@
+use super::{ControlMessage, HostStateHandle, PluginRuntime};
+use crate::{
+    LifecycleCapabilities, PluginError, PluginHostEvent, PluginHostEventSink, PluginOutput,
+    WorktreeManagerCapabilities, WorktreeManagerMethod,
+};
+use boa_engine::{
+    Context, JsObject, JsResult, JsValue, NativeFunction, Source, object::builtins::JsFunction,
+};
+use serde_json::Value;
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
+
+pub(super) fn install(context: &mut Context, server: &JsObject) -> Result<JsFunction, PluginError> {
+    let mut setup = || -> JsResult<JsValue> {
+        let factory = context.eval(Source::from_bytes(include_str!("lifecycle.js")))?;
+        let publish = NativeFunction::from_copy_closure(changed).to_js_function(context.realm());
+        let unsupported = NativeFunction::from_copy_closure(crate::host::unsupported_server_method)
+            .to_js_function(context.realm());
+        factory.as_callable().expect("lifecycle factory").call(
+            &JsValue::undefined(),
+            &[server.clone().into(), publish.into(), unsupported.into()],
+            context,
+        )
+    };
+    setup()
+        .map_err(|e| PluginError::invalid_bundle(format!("lifecycle setup failed: {e}")))?
+        .as_object()
+        .and_then(JsFunction::from_object)
+        .ok_or_else(|| PluginError::invalid_bundle("missing lifecycle dispatcher"))
+}
+
+fn changed(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let state = HostStateHandle::get(context)?;
+    let state = state.0.borrow();
+    let mut hooks = Vec::new();
+    if args[0].to_boolean() {
+        hooks.push("worktree.create.before".into());
+    }
+    if args[1].to_boolean() {
+        hooks.push("worktree.create.after".into());
+    }
+    let lifecycle = LifecycleCapabilities {
+        hooks,
+        worktree_manager: args[2].to_boolean().then(|| WorktreeManagerCapabilities {
+            create: true,
+            remove: args[3].to_boolean(),
+            restore: args[4].to_boolean(),
+        }),
+    };
+    let mut latest = state.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+    if *latest != lifecycle {
+        *latest = lifecycle.clone();
+        drop(latest);
+        if let Some(sink) = &state.lifecycle_sink {
+            sink(&PluginHostEvent::LifecycleChanged { lifecycle });
+        }
+    }
+    Ok(JsValue::undefined())
+}
+
+#[doc(hidden)]
+pub enum LifecycleTarget {
+    Hook(String),
+    Manager(WorktreeManagerMethod),
+}
+
+impl PluginRuntime {
+    pub fn lifecycle_capabilities(&self) -> LifecycleCapabilities {
+        self.lifecycle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Before hooks take a raw request. After hooks take the {worktree} event.
+    pub fn invoke_hook(
+        &self,
+        name: &str,
+        payload: Value,
+        timeout: Duration,
+    ) -> Result<Option<Value>, PluginError> {
+        self.wait_lifecycle(LifecycleTarget::Hook(name.into()), payload, timeout)
+    }
+
+    pub fn invoke_worktree_manager(
+        &self,
+        method: WorktreeManagerMethod,
+        payload: Value,
+        timeout: Duration,
+    ) -> Result<Option<Value>, PluginError> {
+        self.wait_lifecycle(LifecycleTarget::Manager(method), payload, timeout)
+    }
+
+    fn wait_lifecycle(
+        &self,
+        target: LifecycleTarget,
+        payload: Value,
+        timeout: Duration,
+    ) -> Result<Option<Value>, PluginError> {
+        let (tx, rx) = mpsc::channel();
+        self.enqueue_lifecycle(target, payload, move |result| {
+            let _ = tx.send(result);
+        })?;
+        rx.recv_timeout(timeout).map_err(|e| {
+            PluginError::transport(match e {
+                mpsc::RecvTimeoutError::Timeout => "plugin lifecycle invocation timed out",
+                mpsc::RecvTimeoutError::Disconnected => {
+                    "plugin runtime stopped during lifecycle invocation"
+                }
+            })
+        })?
+    }
+
+    /// Queue Ready and subsequent capability changes in worker order.
+    #[doc(hidden)]
+    pub fn announce_lifecycle(&self, sink: Arc<PluginHostEventSink>) -> Result<(), PluginError> {
+        self.enqueue(ControlMessage::Announce(sink))
+    }
+
+    #[doc(hidden)]
+    pub fn enqueue_lifecycle(
+        &self,
+        target: LifecycleTarget,
+        payload: Value,
+        respond: impl FnOnce(Result<Option<Value>, PluginError>) + Send + 'static,
+    ) -> Result<(), PluginError> {
+        let method = match target {
+            LifecycleTarget::Hook(ref name)
+                if matches!(
+                    name.as_str(),
+                    "worktree.create.before" | "worktree.create.after"
+                ) =>
+            {
+                name.as_str()
+            }
+            LifecycleTarget::Hook(name) => {
+                return Err(PluginError::RpcUnknownMethod { method: name });
+            }
+            LifecycleTarget::Manager(WorktreeManagerMethod::Create) => "worktree.create",
+            LifecycleTarget::Manager(WorktreeManagerMethod::Remove) => "worktree.remove",
+            LifecycleTarget::Manager(WorktreeManagerMethod::Restore) => "worktree.restore",
+        };
+        self.enqueue(ControlMessage::Invoke {
+            lifecycle: true,
+            method: method.into(),
+            input: Some(payload),
+            respond: Box::new(move |result| {
+                respond(result.and_then(|output| match output {
+                    PluginOutput::Json(value) => Ok(value.filter(|v| !v.is_null())),
+                    PluginOutput::Binary(_) => {
+                        Err(PluginError::transport("expected JSON lifecycle result"))
+                    }
+                }))
+            }),
+        })
+    }
+}

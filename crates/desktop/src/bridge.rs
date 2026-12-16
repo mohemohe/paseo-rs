@@ -223,6 +223,11 @@ pub type BranchReply<T> = Arc<std::sync::OnceLock<Result<T, String>>>;
 
 #[derive(Clone, PartialEq)]
 pub enum BranchQuery {
+    PullRequests {
+        cwd: String,
+        query: String,
+        reply: BranchReply<Vec<paseo_protocol::ForgeSearchItem>>,
+    },
     Suggestions {
         cwd: String,
         query: String,
@@ -238,6 +243,9 @@ pub enum BranchQuery {
 impl BranchQuery {
     pub(crate) fn reject(self, message: &str) {
         match self {
+            Self::PullRequests { reply, .. } => {
+                let _ = reply.set(Err(message.into()));
+            }
             Self::Suggestions { reply, .. } => {
                 let _ = reply.set(Err(message.into()));
             }
@@ -2417,6 +2425,7 @@ struct DirectoryState {
     /// Lent by the bridge for the connection's lifetime.
     shown: ShownTimelines,
     setup_reply: Option<ProjectReply<SetupUpdate>>,
+    setup_runs: BTreeMap<String, (String, time::Instant)>,
     headers: Option<(ProjectReply<ProjectHeaders>, ProjectHeaders)>,
     /// Projects the host listed (`project.list`, `emptyProjects`, a removal's `emptyProject`).
     projects: project_sync::Replica,
@@ -2462,6 +2471,7 @@ impl DirectoryState {
             shown: ShownTimelines::default(),
             projects: Default::default(),
             setup_reply: None,
+            setup_runs: BTreeMap::new(),
             headers: None,
             server_id: String::new(),
             project_list_request: None,
@@ -3406,10 +3416,6 @@ pub(crate) enum ControlCommand {
     File(FileRequest),
     Schedule(ScheduleRequest),
     Explorer(Box<BridgeCommand>),
-    ListImportSessions {
-        generation: u64,
-        options: paseo_protocol::FetchRecentProviderSessionsOptions,
-    },
     ImportSession {
         generation: u64,
         options: paseo_protocol::ImportAgentOptions,
@@ -4753,6 +4759,7 @@ async fn run_connected(
     let (control_events, mut control_event_receiver) = tokio_mpsc::channel(16);
     let (composer_commands, composer_command_receiver) = tokio_mpsc::unbounded_channel();
     let checkout_connector = composer_connector.clone();
+    let mut import_listings = JoinSet::new();
     let mut schedule_runs = JoinSet::new();
     let mut checkout_tasks = JoinSet::new();
     let composer_task = tokio::spawn(composer_loop(
@@ -5200,6 +5207,7 @@ async fn run_connected(
                         | paseo_client::ClientError::InvalidResponse { ref request_id, .. })
                         if request_id.starts_with(crate::diagnostics::REQUEST_PREFIX)
                             || request_id.starts_with(FILE_SEARCH_PREFIX) => {}
+                    Err(ref error) if directory.reject_setup_run(error, waker) => {}
                     Err(ref error) if sidebar.reject_project_request(error) => waker(),
                     Err(error) => match track_requests.rejection(error).or_else(|error| {
                         if let paseo_client::ClientError::Rpc { request_id, .. }
@@ -5262,6 +5270,16 @@ async fn run_connected(
                 }
             }
             Some(_) = cache.host_tasks.join_next() => {}
+            Some(finished) = import_listings.join_next() => {
+                match finished {
+                    Ok(event) => {
+                        if !emit(events, waker, event) {
+                            break 'connected LoopExit::Shutdown;
+                        }
+                    }
+                    Err(error) => break 'connected LoopExit::Disconnected(format!("import listing task failed: {error}")),
+                }
+            }
             Some(finished) = schedule_runs.join_next() => {
                 match finished {
                     Ok(event) => {
@@ -5652,6 +5670,7 @@ async fn run_connected(
                     search.reply.send(Err("ファイル検索がタイムアウトしました".into()));
                     waker();
                 }
+                directory.expire_setup_runs(time::Instant::now(), waker);
                 for event in track_requests.expire(time::Instant::now()) {
                     if !emit(events, waker, BridgeEvent::Track(event)) {
                         break 'connected LoopExit::Shutdown;
@@ -6149,7 +6168,7 @@ async fn run_connected(
                             }
                         }
                         Ok(BridgeCommand::Setup(command)) => {
-                            if let Some(message) = command.request(&events_client, &mut observed_setup)
+                            if let Some(message) = command.request(&events_client, &mut observed_setup, &mut directory, waker)
                                 && let Err(error) = events_client.send(message).await
                             {
                                 break 'connected LoopExit::Disconnected(connection_lost_reason(error));
@@ -6204,19 +6223,41 @@ async fn run_connected(
                             }
                         }
                         Ok(BridgeCommand::Branch(query)) => {
-                            if let Err(error) = control_commands.try_send(ControlCommand::Branch(query,waker.clone()))
+                            if let BranchQuery::PullRequests { query: text, reply, .. } = &query
+                                && !text.is_empty()
+                            {
+                                // A new edit replaces the UI's slot. Wait outside the control
+                                // worker so typing never holds up unrelated requests.
+                                let slot = Arc::downgrade(reply);
+                                let commands = control_commands.clone();
+                                let wake = waker.clone();
+                                tokio::spawn(async move {
+                                    time::sleep(Duration::from_millis(180)).await;
+                                    if slot.strong_count() > 1
+                                        && let Err(error) = commands.try_send(ControlCommand::Branch(query, wake.clone()))
+                                        && let ControlCommand::Branch(query, _) = error.into_inner() {
+                                        query.reject("The daemon command queue is full");
+                                        wake();
+                                    }
+                                });
+                            } else if let Err(error) = control_commands.try_send(ControlCommand::Branch(query,waker.clone()))
                                 && let ControlCommand::Branch(query, _) = error.into_inner() {
                                 query.reject("The daemon command queue is full");
                                 waker();
                             }
                         }
                         Ok(BridgeCommand::ListImportSessions { generation, options }) => {
-                            if control_commands.try_send(ControlCommand::ListImportSessions { generation, options }).is_err() {
-                                emit(events, waker, BridgeEvent::ImportSessionsListed {
-                                    generation,
-                                    result: Err("The daemon command queue is full".into()),
-                                });
-                            }
+                            // Dropping the previous set aborts its scan and discards any queued
+                            // result. The connection owns the replacement, just like schedule runs.
+                            import_listings = JoinSet::new();
+                            let connector = checkout_connector.clone();
+                            import_listings.spawn(async move {
+                                let result = async {
+                                    let mut client = connector.connect().await?;
+                                    client.fetch_recent_provider_sessions(options).await
+                                }.await.map_err(|error| error.to_string());
+                                BridgeEvent::ImportSessionsListed { generation, result }
+                            });
                         }
                         Ok(BridgeCommand::ImportSession { generation, options }) => {
                             if control_commands.try_send(ControlCommand::ImportSession { generation, options }).is_err() {
@@ -6380,6 +6421,7 @@ async fn run_connected(
         }
     };
 
+    directory.disconnect_setup_runs(&exit, waker);
     if let Some(id) = queue.release() {
         let _ = time::timeout(
             Duration::from_millis(250),
@@ -7319,18 +7361,6 @@ async fn control_loop(
                 })
                 .into_iter()
                 .collect(),
-            ControlCommand::ListImportSessions {
-                generation,
-                options,
-            } => {
-                let result = client
-                    .fetch_recent_provider_sessions(options)
-                    .await
-                    .map_err(|error| error.to_string());
-                vec![ControlEvent::Emit(Box::new(
-                    BridgeEvent::ImportSessionsListed { generation, result },
-                ))]
-            }
             ControlCommand::ImportSession {
                 generation,
                 options,

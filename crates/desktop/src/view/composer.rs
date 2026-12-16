@@ -53,7 +53,7 @@ const DISC: f32 = 28.0;
 /// Upstream `POINTER_OVERHANG` (`composer/input/toolbar-rails.ts`).
 const TOOLBAR_OVERHANG: f32 = 6.0;
 
-/// The composer column: pills, a provider notice, and the box. `toolbar_width` is the toolbar's
+/// The composer column: pills, queue feedback, and the box. `toolbar_width` is the toolbar's
 /// width at the last layout, which picks how much of the toolbar shows.
 pub(crate) fn composer(state: &State, t: &Theme, chrome: super::Chrome, layer: &mut Vec<El>) -> El {
     let Some(key) = state.selected_composer_key() else {

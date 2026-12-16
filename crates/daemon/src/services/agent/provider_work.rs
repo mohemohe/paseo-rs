@@ -3,6 +3,14 @@ use paseo_protocol::{
     AgentActionAck, AgentTimelineCursor, AgentTimelineDirection, ProviderSubagentUpdatePayload,
 };
 
+// Never wait for a replay while holding daemon-wide state.
+async fn child_store(
+    inner: &AgentServiceInner,
+) -> tokio::sync::OwnedMutexGuard<children::ChildStore> {
+    let children = inner.state.lock().await.children.clone();
+    children.lock_owned().await
+}
+
 impl AgentService {
     async fn known_parent(&self, parent: &str) -> bool {
         load_agent_record(&self.inner, parent)
@@ -16,11 +24,8 @@ impl AgentService {
         parent: String,
     ) -> SessionOutboundMessage {
         let known = self.known_parent(&parent).await;
-        self.inner
-            .state
-            .lock()
+        child_store(&self.inner)
             .await
-            .children
             .list(request_id, parent, known)
     }
 
@@ -34,9 +39,9 @@ impl AgentService {
         limit: Option<u64>,
     ) -> SessionOutboundMessage {
         let known = self.known_parent(&parent).await;
-        let state = self.inner.state.lock().await;
-        children::Children::timeline(
-            known.then_some(&state.children),
+        let store = child_store(&self.inner).await;
+        children::ChildStore::timeline(
+            known.then_some(&store),
             request_id,
             parent,
             child,
@@ -105,43 +110,50 @@ pub(super) async fn forward_usage(
 
 pub(super) async fn consume(inner: Arc<AgentServiceInner>, id: &str, event: AgentStreamEvent) {
     let mut observed_mode = None;
-    let (messages, publish) = {
-        let mut state = inner.state.lock().await;
-        match event {
-            AgentStreamEvent::UsageUpdated { usage, .. } => {
-                state.last_usage.insert(id.to_owned(), usage);
-                (vec![], true)
-            }
-            AgentStreamEvent::ModeChanged {
-                current_mode_id,
-                available_modes,
-                ..
-            } => {
-                let live = state.live.entry(id.to_owned()).or_default();
-                observed_mode = current_mode_id.clone();
-                live.mode = Some(current_mode_id.into());
-                if !available_modes.is_empty() {
-                    live.modes = available_modes;
-                }
-                (vec![], true)
-            }
-            AgentStreamEvent::ProviderSubagentUpserted { provider, subagent } => {
-                (state.children.upsert(id, provider, subagent), false)
-            }
-            AgentStreamEvent::ProviderSubagentTimeline {
-                provider,
-                subagent_id,
-                item,
-            } => (
-                state.children.append(id, provider, subagent_id, item),
-                false,
-            ),
-            AgentStreamEvent::BackgroundWorkChanged { items, .. } => {
-                let live = state.live.entry(id.to_owned()).or_default();
-                (vec![live.background.replace(id, items)], true)
-            }
-            _ => return,
+    let (messages, publish) = match event {
+        AgentStreamEvent::UsageUpdated { usage, .. } => {
+            inner
+                .state
+                .lock()
+                .await
+                .last_usage
+                .insert(id.to_owned(), usage);
+            (vec![], true)
         }
+        AgentStreamEvent::ModeChanged {
+            current_mode_id,
+            available_modes,
+            ..
+        } => {
+            let mut state = inner.state.lock().await;
+            let live = state.live.entry(id.to_owned()).or_default();
+            observed_mode = current_mode_id.clone();
+            live.mode = Some(current_mode_id.into());
+            if !available_modes.is_empty() {
+                live.modes = available_modes;
+            }
+            (vec![], true)
+        }
+        AgentStreamEvent::ProviderSubagentUpserted { provider, subagent } => (
+            child_store(&inner).await.upsert(id, provider, subagent),
+            false,
+        ),
+        AgentStreamEvent::ProviderSubagentTimeline {
+            provider,
+            subagent_id,
+            item,
+        } => (
+            child_store(&inner)
+                .await
+                .append(id, provider, subagent_id, item),
+            false,
+        ),
+        AgentStreamEvent::BackgroundWorkChanged { items, .. } => {
+            let mut state = inner.state.lock().await;
+            let live = state.live.entry(id.to_owned()).or_default();
+            (vec![live.background.replace(id, items)], true)
+        }
+        _ => return,
     };
     if observed_mode.is_some() {
         match config::sync_observed_mode(inner.clone(), id, observed_mode).await {
@@ -166,12 +178,35 @@ pub(super) async fn consume(inner: Arc<AgentServiceInner>, id: &str, event: Agen
     }
 }
 
+pub(super) async fn apply_history(
+    inner: &AgentServiceInner,
+    record: &StoredAgentRecord,
+    history: children::ChildHistory,
+) {
+    if history.is_empty() || record.internal == Some(true) {
+        return;
+    }
+    let mut store = child_store(inner).await;
+    let parent = record.id.clone();
+    let messages =
+        match tokio::task::spawn_blocking(move || store.apply_history(&parent, history)).await {
+            Ok(messages) => messages,
+            Err(error) => {
+                eprintln!("Child replay failed for {}: {error}", record.id);
+                return;
+            }
+        };
+    for message in messages {
+        deliver(inner, &record.id, message).await;
+    }
+}
+
 pub(super) async fn retire_children(
     inner: &AgentServiceInner,
     id: &str,
     rows: &[paseo_core::timeline::ProjectedTimelineRow],
 ) {
-    let messages = inner.state.lock().await.children.retire(id, rows);
+    let messages = child_store(inner).await.retire(id, rows);
     for message in messages {
         deliver(inner, id, message).await;
     }

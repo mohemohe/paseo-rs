@@ -1,20 +1,44 @@
 //! Listing external Claude sessions (upstream agent/import-sessions.ts).
 use super::*;
 use crate::router::iso8601_utc_from_unix_ms;
-use crate::services::workspace::iso8601_to_unix_ms;
 use paseo_agent::{PersistedSession, list_persisted_sessions};
 use paseo_core::paths::{last_path_segment, normalize_path_for_identity};
+use paseo_core::since::parse_since;
 use paseo_protocol::{
     FetchRecentProviderSessionsRequestPayload as Request,
-    FetchRecentProviderSessionsResponsePayload as Response, IsoDateTimeString,
-    RecentProviderSessionDescriptor, RecentProviderSessionError,
+    FetchRecentProviderSessionsResponsePayload as Response, RecentProviderSessionDescriptor,
+    RecentProviderSessionError,
 };
 use std::time::{Duration, UNIX_EPOCH};
 
 const SEARCH_SCAN_LIMIT: usize = 500;
-const METADATA_PROMPT: &str = "Generate metadata for a coding agent based on the user prompt.";
 
 impl AgentService {
+    pub(in crate::services) const METADATA_PROMPT: &str =
+        "Generate metadata for a coding agent based on the user prompt.";
+
+    pub(in crate::services) async fn claude_history(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(PersistedSession, i64)>, String> {
+        let inner = self.inner.clone();
+        tokio::task::spawn_blocking(move || {
+            let provider = read_claude_provider(&inner.paseo_home)?;
+            if provider.enabled == Some(false) {
+                return Ok(Vec::new());
+            }
+            Ok(scan_claude(&inner, &provider, None, limit, Some(limit))?
+                .into_iter()
+                .map(|session| {
+                    let time = activity_ms(&session);
+                    (session, time)
+                })
+                .collect())
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+
     pub(super) async fn handle_recent(&self, ctx: &SessionContext, request: Request) {
         let request_id = request.request_id.clone();
         match self.list_recent(request).await {
@@ -39,20 +63,22 @@ impl AgentService {
     }
 
     async fn list_recent(&self, request: Request) -> Result<Response, (&'static str, String)> {
-        let options = request.options;
-        let since = options
-            .since
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(|s| {
-                parse_since(s).ok_or_else(|| {
+        let mut options = request.options;
+        let failed = |error| ("fetch_recent_provider_sessions_failed", error);
+        let since = match options.since.take().filter(|s| !s.is_empty()) {
+            None => None,
+            Some(value) => {
+                let parsed = tokio::task::spawn_blocking(move || parse_since(value.trim()))
+                    .await
+                    .map_err(|error| failed(error.to_string()))?;
+                Some(parsed.ok_or_else(|| {
                     (
                         "invalid_since",
                         "Invalid recent provider sessions since".to_owned(),
                     )
-                })
-            })
-            .transpose()?;
+                })?)
+            }
+        };
         let mut response = Response {
             request_id: request.request_id,
             entries: Vec::new(),
@@ -66,7 +92,6 @@ impl AgentService {
         {
             return Ok(response);
         }
-        let failed = |error| ("fetch_recent_provider_sessions_failed", error);
         let provider = claude_provider(&self.inner).await.map_err(failed)?;
         if provider.enabled == Some(false) {
             return Ok(response);
@@ -100,6 +125,18 @@ impl AgentService {
     }
 }
 
+fn scan_claude(
+    inner: &AgentServiceInner,
+    provider: &paseo_core::config::ProviderOverride,
+    cwd: Option<&Path>,
+    count: usize,
+    scan_limit: Option<usize>,
+) -> Result<Vec<PersistedSession>, String> {
+    let launch = resolve_claude_launch(inner, provider, None)?;
+    let root = claude_root(&launch.env)?;
+    list_persisted_sessions(&root, cwd, count, scan_limit).map_err(io_error_message)
+}
+
 fn list_claude(
     inner: &AgentServiceInner,
     provider: paseo_core::config::ProviderOverride,
@@ -112,11 +149,13 @@ fn list_claude(
     let scan_limit = (!query.is_empty()).then_some(SEARCH_SCAN_LIMIT);
     let count = scan_limit.unwrap_or(limit + imported.sessions.len());
     let cwd = options.cwd.filter(|path| !path.is_empty());
-    let launch = resolve_claude_launch(inner, &provider, None)?;
-    let root = claude_root(&launch.env)?;
-    let mut sessions =
-        list_persisted_sessions(&root, cwd.as_deref().map(Path::new), count, scan_limit)
-            .map_err(io_error_message)?;
+    let mut sessions = scan_claude(
+        inner,
+        &provider,
+        cwd.as_deref().map(Path::new),
+        count,
+        scan_limit,
+    )?;
     let target = cwd.as_deref().map(normalize_path_for_identity);
     sessions.retain(|session| {
         (query.is_empty() || matches_query(session, &query))
@@ -127,7 +166,11 @@ fn list_claude(
             && !session
                 .first_prompt_preview
                 .as_deref()
-                .is_some_and(|prompt| prompt.trim_start().starts_with(METADATA_PROMPT))
+                .is_some_and(|prompt| {
+                    prompt
+                        .trim_start()
+                        .starts_with(AgentService::METADATA_PROMPT)
+                })
     });
     let before = sessions.len();
     sessions.retain(|session| !imported.contains(&session.session_id));
@@ -211,40 +254,4 @@ fn activity_ms(session: &PersistedSession) -> i64 {
         Ok(duration) => duration.as_millis() as i64,
         Err(error) => -(error.duration().as_millis() as i64),
     }
-}
-
-// Normalize ISO date-only and numeric-offset inputs to the daemon's UTC parser.
-fn parse_since(value: &str) -> Option<i64> {
-    let value = value.trim();
-    let (mut utc, mut offset) = (value.to_owned(), 0);
-    if value.len() == 10 {
-        utc.push_str("T00:00:00Z");
-    } else if let Some(index) = value.rfind(['+', '-']).filter(|index| *index >= 16) {
-        let zone = &value[index + 1..];
-        let (hour, minute) = zone.split_once(':').or_else(|| zone.split_at_checked(2))?;
-        if hour.len() != 2
-            || minute.len() != 2
-            || !hour
-                .bytes()
-                .chain(minute.bytes())
-                .all(|b| b.is_ascii_digit())
-        {
-            return None;
-        }
-        let (hour, minute) = (hour.parse::<i64>().ok()?, minute.parse::<i64>().ok()?);
-        if hour > 23 || minute > 59 {
-            return None;
-        }
-        offset = (hour * 60 + minute) * 60000;
-        if value.as_bytes()[index] == b'-' {
-            offset = -offset;
-        }
-        utc.truncate(index);
-        utc.push('Z');
-    }
-    IsoDateTimeString::new(&utc).ok()?;
-    if utc.len() == 17 {
-        utc.insert_str(16, ":00");
-    }
-    Some(iso8601_to_unix_ms(&utc)? - offset)
 }

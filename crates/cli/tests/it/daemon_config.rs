@@ -155,7 +155,7 @@ fn explicit_reload_requires_a_running_daemon() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn first_save_on_empty_home_applies_usage_without_restart() {
     let dir = tempfile::tempdir().unwrap();
-    let daemon = start_test_daemon(&dir).await;
+    let daemon = crate::daemon::start_with(&dir, crate::offline_daemon::integrations()).await;
     assert!(!dir.path().join("config.json").exists());
     let usage = "daemon.usage.enabled";
     assert_eq!(

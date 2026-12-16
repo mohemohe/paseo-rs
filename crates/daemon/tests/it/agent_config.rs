@@ -2042,7 +2042,7 @@ async fn mythos_requires_successful_discovery_and_snapshots_share_the_probe() {
             .any(|row| row["id"] == "claude-mythos-5-2")
     };
     let count = || {
-        std::fs::read_to_string(dir.join("discoveries.log"))
+        std::fs::read_to_string(dir.join("internal/discoveries.log"))
             .unwrap()
             .lines()
             .count()

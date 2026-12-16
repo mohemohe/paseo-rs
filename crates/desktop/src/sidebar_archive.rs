@@ -846,7 +846,6 @@ pub(crate) fn clear_hidden_selection(state: &mut State, width: f32) -> bool {
 }
 
 fn card(state: &State, t: &Theme) -> El {
-    let (blur, alpha) = if t.dark { (8.0, 0.20) } else { (16.0, 0.04) };
     let width = if state.sidebar_visible() {
         state.visible_sidebar_width()
     } else {
@@ -855,6 +854,11 @@ fn card(state: &State, t: &Theme) -> El {
             .width
             .min(State::sidebar_window_width())
     };
+    toast_card(t).max_w((width - 16.0).max(0.0))
+}
+
+pub(crate) fn toast_card(t: &Theme) -> El {
+    let (blur, alpha) = if t.dark { (8.0, 0.20) } else { (16.0, 0.04) };
     row()
         .center_y()
         .gap(12.0)
@@ -865,7 +869,6 @@ fn card(state: &State, t: &Theme) -> El {
         .border(1.0, t.border)
         .border_layout()
         .shadow(4.0, blur, Color::BLACK.alpha(alpha))
-        .max_w((width - 16.0).max(0.0))
 }
 
 fn button(key: &str, label: &str, t: &Theme, enabled: bool) -> El {

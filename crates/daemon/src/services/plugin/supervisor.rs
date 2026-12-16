@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use futures_util::future::{BoxFuture, FutureExt, Shared};
 use paseo_plugin_runtime::{
-    PluginError, PluginHostCommand, PluginHostEvent, PluginLogSink, PluginLogStream, PluginOutput,
-    RpcMethodDescriptor, RuntimePluginBundle,
+    LifecycleCapabilities, LifecycleReply, PluginError, PluginHostCommand, PluginHostEvent,
+    PluginLogSink, PluginLogStream, PluginOutput, RpcMethodDescriptor, RuntimePluginBundle,
 };
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -20,6 +20,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until};
 
 use super::SubscriptionRelease;
+use super::runtime_controller::WorktreeCall;
 use super::subscriptions::Events;
 use crate::services::agent::AgentService;
 
@@ -89,6 +90,7 @@ enum Phase {
     Ready {
         generation: u64,
         methods: Vec<RpcMethodDescriptor>,
+        lifecycle: LifecycleCapabilities,
         #[cfg(test)]
         pid: u32,
     },
@@ -97,7 +99,7 @@ enum Phase {
 
 enum Reply {
     Rpc(Result<PluginOutput, PluginError>),
-    Timeout(String),
+    Error(String),
     Stopped,
 }
 
@@ -110,7 +112,7 @@ struct Request {
     generation: u64,
     request_id: u64,
     method: String,
-    input: Option<Value>,
+    command: Box<PluginHostCommand>,
     events: Option<Events>,
     deadline: Instant,
     reply: oneshot::Sender<Reply>,
@@ -148,6 +150,7 @@ impl Process {
         let (ready, started) = oneshot::channel();
         let supervisor = Supervisor {
             agent,
+            notifications: Default::default(),
             path,
             bundle,
             log,
@@ -202,6 +205,71 @@ impl Process {
         match &*self.phase.borrow() {
             Phase::Ready { pid, .. } => Some(*pid),
             _ => None,
+        }
+    }
+
+    pub(super) fn lifecycle_capabilities(&self) -> LifecycleCapabilities {
+        match &*self.phase.borrow() {
+            Phase::Ready { lifecycle, .. } => lifecycle.clone(),
+            _ => LifecycleCapabilities::default(),
+        }
+    }
+
+    /// Called by the blocking workspace provisioner. The supervisor still owns
+    /// the deadline and process generation, just as for ordinary RPCs.
+    pub(super) fn invoke_worktree(
+        &self,
+        id: &str,
+        call: WorktreeCall,
+        payload: Value,
+        timeout: Duration,
+    ) -> Result<Option<Value>, String> {
+        let request_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (reply, response) = oneshot::channel();
+        {
+            let phase = self.phase.borrow();
+            let Phase::Ready { generation, .. } = &*phase else {
+                return Err(format!("Plugin is not available: {id}"));
+            };
+            let command = match call {
+                WorktreeCall::Hook(name) => PluginHostCommand::Hook {
+                    request_id,
+                    name: name.into(),
+                    payload,
+                },
+                WorktreeCall::Create => PluginHostCommand::WorktreeCreate {
+                    request_id,
+                    payload,
+                },
+                WorktreeCall::Remove => PluginHostCommand::WorktreeRemove {
+                    request_id,
+                    payload,
+                },
+            };
+            self.calls
+                .send(Call::Request(Request {
+                    generation: *generation,
+                    request_id,
+                    method: match call {
+                        WorktreeCall::Hook(_) => "hook",
+                        _ => call.name(),
+                    }
+                    .into(),
+                    command: Box::new(command),
+                    events: None,
+                    deadline: Instant::now() + timeout,
+                    reply,
+                }))
+                .map_err(|_| format!("Plugin is not available: {id}"))?;
+        }
+        match response.blocking_recv() {
+            Ok(Reply::Rpc(Ok(PluginOutput::Json(value)))) => Ok(value),
+            Ok(Reply::Rpc(Ok(PluginOutput::Binary(_)))) => {
+                Err("expected JSON lifecycle result".into())
+            }
+            Ok(Reply::Rpc(Err(error))) => Err(error.to_string()),
+            Ok(Reply::Error(message)) => Err(message),
+            Ok(Reply::Stopped) | Err(_) => Err(format!("Plugin stopped: {id}")),
         }
     }
 
@@ -275,7 +343,19 @@ impl Process {
                     generation: *generation,
                     request_id,
                     method: method.to_owned(),
-                    input,
+                    command: Box::new(if events.is_some() {
+                        PluginHostCommand::Subscribe {
+                            request_id,
+                            method: method.into(),
+                            input,
+                        }
+                    } else {
+                        PluginHostCommand::Invoke {
+                            request_id,
+                            method: method.into(),
+                            input,
+                        }
+                    }),
                     events,
                     deadline: Instant::now() + timeout,
                     reply,
@@ -284,7 +364,7 @@ impl Process {
         }
         match response.await {
             Ok(Reply::Rpc(result)) => result.map_err(|e| e.to_string()),
-            Ok(Reply::Timeout(message)) => Err(message),
+            Ok(Reply::Error(message)) => Err(message),
             Ok(Reply::Stopped) | Err(_) => Err(format!("Plugin stopped: {id}")),
         }
     }
@@ -305,6 +385,7 @@ impl Process {
 }
 
 struct Supervisor {
+    notifications: super::notifications::Dispatcher,
     agent: Option<AgentService>,
     path: PathBuf,
     bundle: RuntimePluginBundle,
@@ -315,6 +396,20 @@ struct Supervisor {
     calls: mpsc::UnboundedReceiver<Call>,
     ready: Option<oneshot::Sender<Result<(), String>>>,
     generation: u64,
+}
+
+pub(super) async fn append_timeline(
+    agent: Option<AgentService>,
+    plugin_id: String,
+    agent_id: String,
+    item: paseo_protocol::AgentTimelineAppendItem,
+) -> Result<paseo_protocol::AgentTimelineCursor, String> {
+    let plugin_id = paseo_protocol::PluginId::new(plugin_id)?;
+    let agent = agent.ok_or("Plugin has no daemon connection")?;
+    let (seq, epoch) = agent
+        .append_timeline(Some(&plugin_id), &agent_id, item, true)
+        .await?;
+    Ok(paseo_protocol::AgentTimelineCursor { seq, epoch })
 }
 
 impl Supervisor {
@@ -420,7 +515,7 @@ impl Supervisor {
         // the session when the child dies without a subscription.closed.
         // A slow database or subscriber must not stall the child watchdog.
         // Dropping the set cancels outstanding work on a worker restart.
-        let mut appends = tokio::task::JoinSet::new();
+        let mut host_calls = tokio::task::JoinSet::new();
         let mut subscriptions = BTreeMap::<u64, Events>::new();
         let init_deadline = Instant::now() + INITIALIZE_TIMEOUT;
         let mut reason = None;
@@ -450,18 +545,18 @@ impl Supervisor {
                         let call = pending.remove(&id).unwrap();
                         let message = format!("Plugin RPC timed out: {}.{}", self.bundle.plugin_id, call.method);
                         self.log.emit(PluginLogStream::Stderr, format!("[paseo] {message}"));
-                        let _ = call.reply.send(Reply::Timeout(message));
+                        let _ = call.reply.send(Reply::Error(message));
                         reason = Some("RPC deadline exceeded".into());
                     } else {
                         reason = Some("plugin host initialization timed out".into());
                     }
                     break;
                 }
-                Some(reply) = appends.join_next(), if !appends.is_empty() => {
+                Some(reply) = host_calls.join_next(), if !host_calls.is_empty() => {
                     match reply {
                         Ok(command) => { let _ = commands.send(command); }
                         Err(error) => {
-                            reason = Some(format!("plugin append task failed: {error}"));
+                            reason = Some(format!("plugin host call failed: {error}"));
                             break;
                         }
                     }
@@ -480,12 +575,12 @@ impl Supervisor {
                         Err(_) => None,
                     };
                     match event {
-                        Some(PluginHostEvent::Ready { plugin_id, methods })
+                        Some(PluginHostEvent::Ready { plugin_id, methods, lifecycle })
                             if !initialized && plugin_id == self.bundle.plugin_id => {
                             if !self.desired() { break; }
                             initialized = true;
                             self.phase.send_replace(Phase::Ready {
-                                generation: self.generation, methods,
+                                generation: self.generation, methods, lifecycle,
                                 #[cfg(test)]
                                 pid,
                             });
@@ -495,21 +590,40 @@ impl Supervisor {
                                 self.log.emit(PluginLogStream::Stdout, "[paseo] Plugin restarted");
                             }
                         }
+                        Some(PluginHostEvent::NotificationSend { request_id, input })
+                            if initialized && stopping.is_none() => {
+                            let send = self.notifications.dispatch(
+                                self.agent.clone(), self.bundle.plugin_id.clone(), input,
+                            );
+                            host_calls.spawn(async move {
+                                let result = send.await;
+                                PluginHostCommand::NotificationSendResult { request_id, result }
+                            });
+                        }
+                        Some(PluginHostEvent::LifecycleChanged { lifecycle }) if initialized => {
+                            // Capability changes do not change process health or catalog status.
+                            self.phase.send_if_modified(|phase| {
+                                if let Phase::Ready { lifecycle: current, .. } = phase {
+                                    *current = lifecycle;
+                                }
+                                false
+                            });
+                        }
+                        Some(PluginHostEvent::LifecycleResult { request_id, reply }) => {
+                            if let Some(call) = pending.remove(&request_id) {
+                                let _ = call.reply.send(match reply {
+                                    LifecycleReply::Ok(value) => Reply::Rpc(Ok(PluginOutput::Json(value))),
+                                    LifecycleReply::Error(message) => Reply::Error(message),
+                                });
+                            }
+                        }
                         Some(PluginHostEvent::TimelineAppend { request_id, agent_id, item })
                             if initialized && stopping.is_none() => {
                             // As with upstream's private plugin socket, the supervised bundle
                             // owns the session and the worker cannot choose its identity.
-                            let plugin_id = paseo_protocol::PluginId::new(self.bundle.plugin_id.clone());
-                            let agent = self.agent.clone();
-                            appends.spawn(async move {
-                                let result = async {
-                                    let plugin_id = plugin_id?;
-                                    let agent = agent.ok_or("Plugin has no daemon connection")?;
-                                    let (seq, epoch) = agent.append_timeline(
-                                        Some(&plugin_id), &agent_id, item, true
-                                    ).await?;
-                                    Ok(paseo_protocol::AgentTimelineCursor { seq, epoch })
-                                }.await;
+                            let append = append_timeline(self.agent.clone(), self.bundle.plugin_id.clone(), agent_id, item);
+                            host_calls.spawn(async move {
+                                let result = append.await;
                                 PluginHostCommand::TimelineAppendResult { request_id, result }
                             });
                         }
@@ -577,19 +691,16 @@ impl Supervisor {
                         })));
                         continue;
                     }
-                    let Request { request_id, method, input, events, deadline, reply, .. } = call;
+                    let Request { request_id, method, command, events, deadline, reply, .. } = call;
                     pending.insert(request_id, Pending {
-                        method: method.clone(), deadline, reply,
+                        method, deadline, reply,
                     });
-                    let command = if let Some(events) = events {
+                    if let Some(events) = events {
                         // Install the route before sending. The session drains
                         // this channel only after responding to the subscriber.
                         subscriptions.insert(request_id, events);
-                        PluginHostCommand::Subscribe { request_id, method, input }
-                    } else {
-                        PluginHostCommand::Invoke { request_id, method, input }
-                    };
-                    let _ = commands.send(command);
+                    }
+                    let _ = commands.send(*command);
                 }
             }
         }
