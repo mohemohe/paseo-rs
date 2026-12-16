@@ -142,6 +142,7 @@ async fn exercise_usage() {
             listen: "0".into(),
         },
         DaemonIntegrations {
+            tunnels: Vec::new(),
             gh_program: home.path().join("missing-gh"),
             glab_program: home.path().join("missing-glab"),
             ssh_program: home.path().join("missing-ssh"),

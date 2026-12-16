@@ -33,6 +33,7 @@ async fn setup(login: Login) -> (TempDir, DaemonHandle) {
                 listen: "0".into(),
             },
             DaemonIntegrations {
+                tunnels: Vec::new(),
                 claude_usage: Arc::new(FakeClaude { login }),
                 commit_message_generator: Arc::new(
                     paseo_daemon::integrations::OfflineCommitMessageGenerator,

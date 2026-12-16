@@ -142,6 +142,7 @@ async fn start(root: &Path) -> DaemonHandle {
             listen: "0".into(),
         },
         DaemonIntegrations {
+            tunnels: Vec::new(),
             gh_program: gh,
             ssh_program: root.join("no-ssh"),
             glab_program: root.join("no-glab"),

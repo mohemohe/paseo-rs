@@ -248,6 +248,7 @@ esac"#,
         ),
     );
     DaemonIntegrations {
+        tunnels: Vec::new(),
         gh_program,
         ssh_program: script(
             dir,

@@ -7,9 +7,11 @@
 //! OAuth login the way upstream's `claude-usage-source` plugin does and calls
 //! the OAuth usage endpoint through `curl`.
 
+use futures_util::future::BoxFuture;
+use paseo_protocol::{TunnelAvailability, TunnelStability, TunnelTarget};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use paseo_protocol::agent::AttentionNotification;
@@ -193,7 +195,126 @@ fn send_expo_batch(
     Ok(())
 }
 
+#[derive(Clone, Debug)]
+pub enum TunnelEvent {
+    Connecting {
+        detail: Option<String>,
+    },
+    Ready {
+        url: String,
+        stability: Option<TunnelStability>,
+        detail: Option<String>,
+    },
+    Reconnecting {
+        reason: Option<String>,
+    },
+    Error {
+        message: String,
+        recoverable: bool,
+    },
+    Closed {
+        reason: Option<String>,
+    },
+}
+pub type TunnelSink = Arc<dyn Fn(TunnelEvent) + Send + Sync>;
+
+pub trait TunnelHandle: Send + Sync {
+    fn close(&self) -> BoxFuture<'_, Result<(), String>>;
+}
+
+pub trait TunnelProvider: Send + Sync {
+    fn id(&self) -> &str;
+    fn plugin_id(&self) -> &str;
+    fn label(&self) -> &str;
+    fn description(&self) -> Option<&str> {
+        None
+    }
+    fn docs_url(&self) -> Option<&str> {
+        None
+    }
+    fn status(&self) -> BoxFuture<'_, Result<TunnelAvailability, String>>;
+    fn open<'a>(
+        &'a self,
+        id: &'a str,
+        target: &'a TunnelTarget,
+        sink: TunnelSink,
+    ) -> BoxFuture<'a, Result<Box<dyn TunnelHandle>, String>>;
+}
+
+/// Deterministic offline provider. Each open replays the configured sequence.
+pub struct FakeTunnelProvider {
+    id: String,
+    status: TunnelAvailability,
+    events: Vec<TunnelEvent>,
+    opens: Mutex<Vec<(String, TunnelTarget)>>,
+    closes: Arc<Mutex<Vec<String>>>,
+}
+impl FakeTunnelProvider {
+    pub fn new(id: &str, status: TunnelAvailability, events: Vec<TunnelEvent>) -> Self {
+        Self {
+            id: id.into(),
+            status,
+            events,
+            opens: Mutex::default(),
+            closes: Arc::default(),
+        }
+    }
+    pub fn opens(&self) -> Vec<(String, TunnelTarget)> {
+        self.opens.lock().unwrap().clone()
+    }
+    pub fn closes(&self) -> Vec<String> {
+        self.closes.lock().unwrap().clone()
+    }
+}
+struct FakeHandle {
+    id: String,
+    closes: Arc<Mutex<Vec<String>>>,
+}
+impl TunnelHandle for FakeHandle {
+    fn close(&self) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            self.closes.lock().unwrap().push(self.id.clone());
+            Ok(())
+        })
+    }
+}
+impl TunnelProvider for FakeTunnelProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn plugin_id(&self) -> &str {
+        &self.id
+    }
+    fn label(&self) -> &str {
+        &self.id
+    }
+    fn status(&self) -> BoxFuture<'_, Result<TunnelAvailability, String>> {
+        Box::pin(async { Ok(self.status.clone()) })
+    }
+    fn open<'a>(
+        &'a self,
+        id: &'a str,
+        target: &'a TunnelTarget,
+        sink: TunnelSink,
+    ) -> BoxFuture<'a, Result<Box<dyn TunnelHandle>, String>> {
+        Box::pin(async move {
+            self.opens.lock().unwrap().push((id.into(), target.clone()));
+            for event in &self.events {
+                sink(event.clone());
+            }
+            Ok(Box::new(FakeHandle {
+                id: id.into(),
+                closes: self.closes.clone(),
+            }) as Box<dyn TunnelHandle>)
+        })
+    }
+}
+
 impl DaemonIntegrations {
+    pub fn tunnel_providers(&self) -> Vec<Arc<dyn TunnelProvider>> {
+        self.tunnels.clone()
+    }
+
     pub(crate) fn default_push_sender() -> Arc<dyn PushSender> {
         Arc::new(ExpoPushSender)
     }
@@ -202,6 +323,7 @@ impl DaemonIntegrations {
 /// The daemon's external integrations.
 #[derive(Clone)]
 pub struct DaemonIntegrations {
+    pub tunnels: Vec<Arc<dyn TunnelProvider>>,
     /// The GitHub CLI used for pull-request and CI status. A path that cannot be
     /// spawned reads as upstream's `cli_missing` auth state.
     pub gh_program: PathBuf,
@@ -222,6 +344,7 @@ pub struct DaemonIntegrations {
 impl Default for DaemonIntegrations {
     fn default() -> Self {
         Self {
+            tunnels: crate::services::tunnels::cli::providers(),
             gh_program: PathBuf::from("gh"),
             ssh_program: PathBuf::from("ssh"),
             glab_program: PathBuf::from("glab"),

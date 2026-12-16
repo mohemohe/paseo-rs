@@ -94,6 +94,7 @@ async fn commit(
             listen: "0".into(),
         },
         DaemonIntegrations {
+            tunnels: Vec::new(),
             gh_program: home.path().join("nonexistent-gh"),
             ssh_program: home.path().join("nonexistent-ssh"),
             glab_program: home.path().join("nonexistent-glab"),

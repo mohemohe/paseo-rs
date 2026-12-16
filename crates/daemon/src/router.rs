@@ -2356,11 +2356,19 @@ fn request_handler(
             services.daemon_config.get(&ctx, payload.request_id).await;
         }
         // connected hosts
-        request @ (SessionInboundMessage::HostsList(_)
-        | SessionInboundMessage::HostsAdd(_)
-        | SessionInboundMessage::HostsUpdate(_)
-        | SessionInboundMessage::HostsRemove(_)
-        | SessionInboundMessage::HostsRouteOpen(_)
+        SessionInboundMessage::HostsList(payload) => {
+            services.connected_hosts.list(&ctx, *payload).await;
+        }
+        SessionInboundMessage::HostsAdd(payload) => {
+            services.connected_hosts.add(&ctx, *payload).await;
+        }
+        SessionInboundMessage::HostsUpdate(payload) => {
+            services.connected_hosts.update(&ctx, *payload).await;
+        }
+        SessionInboundMessage::HostsRemove(payload) => {
+            services.connected_hosts.remove(&ctx, *payload).await;
+        }
+        request @ (SessionInboundMessage::HostsRouteOpen(_)
         | SessionInboundMessage::HostsLinkOpen(_)) => {
             send_not_implemented(&ctx, &request).await;
         }
@@ -2368,13 +2376,25 @@ fn request_handler(
         | SessionInboundMessage::HostsRouteClose(_)
         | SessionInboundMessage::HostsLinkAck(_) => {}
         // tunnels
-        request @ (SessionInboundMessage::TunnelProvidersList(_)
-        | SessionInboundMessage::TunnelExposuresList(_)
-        | SessionInboundMessage::TunnelExposureOpen(_)
-        | SessionInboundMessage::TunnelExposureClose(_)
-        | SessionInboundMessage::WorkspaceScriptTunnelOpen(_)
-        | SessionInboundMessage::WorkspaceScriptTunnelClose(_)
-        | SessionInboundMessage::NetworkTunnelCreateTicket(_)
+        SessionInboundMessage::TunnelProvidersList(payload) => {
+            services.workspace.tunnels().providers_list(&ctx, payload.request_id).await;
+        }
+        SessionInboundMessage::TunnelExposuresList(payload) => {
+            services.workspace.tunnels().exposures_list(&ctx, *payload).await;
+        }
+        SessionInboundMessage::TunnelExposureOpen(payload) => {
+            services.workspace.tunnels().exposure_open(&ctx, *payload).await;
+        }
+        SessionInboundMessage::TunnelExposureClose(payload) => {
+            services.workspace.tunnels().exposure_close(&ctx, *payload).await;
+        }
+        SessionInboundMessage::WorkspaceScriptTunnelOpen(payload) => {
+            services.workspace.handle_workspace_script_tunnel_open(&ctx, *payload).await;
+        }
+        SessionInboundMessage::WorkspaceScriptTunnelClose(payload) => {
+            services.workspace.handle_workspace_script_tunnel_close(&ctx, *payload).await;
+        }
+        request @ (SessionInboundMessage::NetworkTunnelCreateTicket(_)
         | SessionInboundMessage::DaemonTailscaleSet(_)) => {
             send_not_implemented(&ctx, &request).await;
         }

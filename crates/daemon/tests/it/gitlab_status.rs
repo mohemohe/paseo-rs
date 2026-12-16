@@ -99,6 +99,7 @@ async fn checkout(host: &str, mode: &str) -> (Value, Value, String) {
             listen: "0".into(),
         },
         DaemonIntegrations {
+            tunnels: Vec::new(),
             gh_program: root.path().join("missing-gh"),
             ssh_program: root.path().join("missing-ssh"),
             glab_program: glab,

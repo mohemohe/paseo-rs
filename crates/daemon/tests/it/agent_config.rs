@@ -68,6 +68,7 @@ impl ClaudeUsageBackend for NoClaudeLogin {
 /// External integrations that never reach the real `gh`, Keychain or network.
 fn offline_integrations(home: &TempDir) -> DaemonIntegrations {
     DaemonIntegrations {
+        tunnels: Vec::new(),
         gh_program: home.path().join("missing-gh"),
         ssh_program: home.path().join("missing-ssh"),
         glab_program: home.path().join("missing-glab"),

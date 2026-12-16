@@ -1,14 +1,22 @@
 use super::{WorkspaceRecord, WorkspaceUpdatePublisher};
+use crate::{integrations::TunnelProvider, services::tunnels::TunnelService};
 use paseo_core::paseo_config::{PaseoConfig, ScriptConfig, load_paseo_config};
 use paseo_protocol::{
     DaemonPermission, ScriptStatusUpdatePayload, SessionEventSubscription, WorkspaceScript,
     WorkspaceScriptLifecycle as Lifecycle, WorkspaceScriptType as Kind,
 };
+use paseo_protocol::{
+    ScriptTunnel, TunnelExposure, TunnelExposureOpenRequestPayload, TunnelState,
+    WorkspaceScriptTunnelCloseRequestPayload, WorkspaceScriptTunnelOpenRequestPayload,
+    WorkspaceScriptTunnelResponsePayload,
+};
+use std::sync::Arc;
 use std::{collections::HashMap, net::TcpListener, path::Path, process::Stdio, sync::Mutex};
 use tokio::{
     process::Command,
     sync::{broadcast, watch},
 };
+use unicode_normalization::UnicodeNormalization;
 
 use super::{SessionContext, WorkspaceService};
 use paseo_protocol::{
@@ -111,6 +119,7 @@ impl WorkspaceService {
 #[derive(Default)]
 struct Runtime {
     stop: Option<watch::Sender<bool>>,
+    service_cwd: Option<String>,
     port: Option<u16>,
     exit_code: Option<i32>,
 }
@@ -122,6 +131,7 @@ struct State {
 }
 
 pub(super) struct Scripts {
+    tunnels: TunnelService,
     state: Mutex<State>,
     updates: broadcast::Sender<ScriptStatusUpdatePayload>,
 }
@@ -129,6 +139,7 @@ pub(super) struct Scripts {
 impl Default for Scripts {
     fn default() -> Self {
         Self {
+            tunnels: TunnelService::default(),
             state: Mutex::default(),
             updates: broadcast::channel(128).0,
         }
@@ -142,60 +153,139 @@ fn configured_port(config: &ScriptConfig) -> Option<u16> {
         .map(|p| p as u16)
 }
 
-fn project(name: &str, config: &ScriptConfig, runtime: Option<&Runtime>) -> WorkspaceScript {
-    let running = runtime.is_some_and(|r| r.stop.is_some());
-    WorkspaceScript {
-        script_name: name.into(),
-        hostname: name.into(),
-        kind: if config.service {
-            Kind::Service
-        } else {
-            Kind::Script
-        },
-        port: (if running && config.service {
-            runtime.and_then(|r| r.port)
-        } else {
-            configured_port(config)
-        })
-        .map(u64::from)
-        .into(),
-        lifecycle: if running {
-            Lifecycle::Running
-        } else {
-            Lifecycle::Stopped
-        },
-        exit_code: runtime.and_then(|r| r.exit_code).map(f64::from),
-        terminal_id: None,
-        health: None.into(),
-        proxy_url: None,
-        local_proxy_url: OptionalNullable::Null,
-        public_proxy_url: OptionalNullable::Null,
-        tunnel: OptionalNullable::Null,
+fn service_id(workspace_id: &str, name: &str) -> String {
+    format!("service:{workspace_id}:{name}")
+}
+
+fn tunnel_label(value: &str) -> String {
+    let mut label = String::new();
+    for c in value
+        .to_lowercase()
+        .nfkd()
+        .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
+    {
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            label.push(c);
+        } else if !label.is_empty() && !label.ends_with('-') {
+            label.push('-');
+        }
+    }
+    if label.ends_with('-') {
+        label.pop();
+    }
+    if label.is_empty() {
+        "untitled".into()
+    } else {
+        label
     }
 }
 
+fn tunnel_slug(name: &str, branch: Option<&str>, project: &str) -> String {
+    let mut parts = vec![tunnel_label(name)];
+    if let Some(branch) = branch
+        .map(str::trim)
+        .filter(|b| !matches!(*b, "" | "main" | "master"))
+    {
+        parts.push(tunnel_label(branch));
+    }
+    parts.push(tunnel_label(project));
+    let slug = parts.join("--");
+    if slug.len() <= 63 {
+        return slug;
+    }
+    let hash = slug.bytes().fold(0x811c9dc5_u32, |h, b| {
+        (h ^ u32::from(b)).wrapping_mul(0x01000193)
+    });
+    format!("{}--{hash:08x}", slug[..53].trim_end_matches('-'))
+}
+
 impl Scripts {
+    fn project(
+        &self,
+        id: &str,
+        name: &str,
+        config: &ScriptConfig,
+        runtime: Option<&Runtime>,
+    ) -> WorkspaceScript {
+        let running = runtime.is_some_and(|r| r.stop.is_some());
+        let exposure = if running && config.service {
+            self.tunnels.get(&service_id(id, name))
+        } else {
+            None
+        };
+        let proxy_url = exposure
+            .as_ref()
+            .filter(|e| e.state == TunnelState::Ready)
+            .and_then(|e| e.url.0.clone());
+        let tunnel = exposure.map(|e| ScriptTunnel {
+            exposure_id: e.id,
+            provider_id: e.provider_id,
+            state: e.state,
+            url: e.url,
+            stability: e.stability,
+            detail: e.detail,
+            error: e.error,
+        });
+        WorkspaceScript {
+            script_name: name.into(),
+            hostname: name.into(),
+            kind: if config.service {
+                Kind::Service
+            } else {
+                Kind::Script
+            },
+            port: (if running && config.service {
+                runtime.and_then(|r| r.port)
+            } else {
+                configured_port(config)
+            })
+            .map(u64::from)
+            .into(),
+            lifecycle: if running {
+                Lifecycle::Running
+            } else {
+                Lifecycle::Stopped
+            },
+            exit_code: runtime.and_then(|r| r.exit_code).map(f64::from),
+            terminal_id: None,
+            health: None.into(),
+            public_proxy_url: proxy_url
+                .clone()
+                .map_or(OptionalNullable::Null, OptionalNullable::Value),
+            proxy_url,
+            local_proxy_url: OptionalNullable::Null,
+            tunnel: tunnel.map_or(OptionalNullable::Null, |t| {
+                OptionalNullable::Value(serde_json::json!(t))
+            }),
+        }
+    }
+
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().expect("script state poisoned")
     }
 
     pub(super) fn snapshot(&self, w: &WorkspaceRecord) -> Vec<WorkspaceScript> {
-        let config = load_paseo_config(Path::new(&w.cwd))
+        self.snapshot_at(&w.workspace_id, &w.cwd)
+    }
+
+    fn snapshot_at(&self, id: &str, cwd: &str) -> Vec<WorkspaceScript> {
+        let config = load_paseo_config(Path::new(cwd))
             .ok()
             .flatten()
             .unwrap_or_default();
         let state = self.state();
-        let entries = state.workspaces.get(&w.workspace_id);
+        let entries = state.workspaces.get(id);
         let mut scripts: Vec<_> = config
             .scripts
             .iter()
-            .map(|(name, c)| project(name, c, entries.and_then(|m| m.get(name))))
+            .map(|(name, c)| self.project(id, name, c, entries.and_then(|m| m.get(name))))
             .collect();
         // Keep a running command stoppable even after a config edit.
         if let Some(entries) = entries {
             for (name, r) in entries {
                 if r.stop.is_some() && !config.scripts.contains_key(name) {
-                    scripts.push(project(
+                    scripts.push(self.project(
+                        id,
                         name,
                         &ScriptConfig {
                             command: String::new(),
@@ -227,6 +317,14 @@ impl Scripts {
         }
         for stop in stops {
             stop.closed().await;
+        }
+        if let Some(id) = id {
+            let prefix = format!("service:{id}:");
+            for e in self.tunnels.list() {
+                if e.id.starts_with(&prefix) {
+                    self.tunnels.close(&e.id).await;
+                }
+            }
         }
     }
 }
@@ -287,17 +385,199 @@ fn service_env(
 
 impl WorkspaceUpdatePublisher {
     async fn script_changed(&self, w: &WorkspaceRecord) {
+        self.publish_scripts(&w.workspace_id, &w.cwd);
+        self.publish_agent_status(&w.workspace_id).await;
+    }
+
+    fn publish_scripts(&self, id: &str, cwd: &str) {
         let scripts = &self.inner.scripts;
         let _ = scripts.updates.send(ScriptStatusUpdatePayload {
             subscription_id: None,
-            workspace_id: w.workspace_id.clone(),
-            scripts: scripts.snapshot(w),
+            workspace_id: id.into(),
+            scripts: scripts.snapshot_at(id, cwd),
         });
-        self.publish_agent_status(&w.workspace_id).await;
     }
 }
 
 impl WorkspaceService {
+    pub(crate) fn tunnels(&self) -> &TunnelService {
+        &self.inner.scripts.tunnels
+    }
+
+    pub(crate) fn configure_tunnels(&self, providers: Vec<Arc<dyn TunnelProvider>>) {
+        let weak = Arc::downgrade(&self.inner);
+        self.tunnels().configure(
+            providers,
+            Arc::new(move |exposure: &TunnelExposure| {
+                let Some((id, name)) = exposure
+                    .id
+                    .strip_prefix("service:")
+                    .and_then(|s| s.split_once(':'))
+                else {
+                    return;
+                };
+                let Some(inner) = weak.upgrade() else { return };
+                let cwd = inner
+                    .scripts
+                    .state()
+                    .workspaces
+                    .get(id)
+                    .and_then(|m| m.get(name))
+                    .and_then(|r| r.service_cwd.clone());
+                if let Some(cwd) = cwd {
+                    // Capture this transition before a provider can report its next one.
+                    let publisher = WorkspaceUpdatePublisher { inner };
+                    publisher.publish_scripts(id, &cwd);
+                    let id = id.to_owned();
+                    tokio::spawn(async move {
+                        publisher.publish_agent_status(&id).await;
+                    });
+                }
+            }),
+        );
+    }
+
+    pub(crate) async fn handle_workspace_script_tunnel_open(
+        &self,
+        ctx: &SessionContext,
+        request: WorkspaceScriptTunnelOpenRequestPayload,
+    ) {
+        let payload = self
+            .tunnel_response(
+                request.request_id,
+                request.workspace_id,
+                request.script_name,
+                Some(request.provider_id),
+            )
+            .await;
+        ctx.send_session(SessionOutboundMessage::WorkspaceScriptTunnelOpenResponse { payload })
+            .await;
+    }
+
+    pub(crate) async fn handle_workspace_script_tunnel_close(
+        &self,
+        ctx: &SessionContext,
+        request: WorkspaceScriptTunnelCloseRequestPayload,
+    ) {
+        let payload = self
+            .tunnel_response(
+                request.request_id,
+                request.workspace_id,
+                request.script_name,
+                None,
+            )
+            .await;
+        ctx.send_session(SessionOutboundMessage::WorkspaceScriptTunnelCloseResponse { payload })
+            .await;
+    }
+
+    async fn tunnel_response(
+        &self,
+        request_id: String,
+        workspace_id: String,
+        script_name: String,
+        provider: Option<String>,
+    ) -> Box<WorkspaceScriptTunnelResponsePayload> {
+        let result = self
+            .change_tunnel(&request_id, &workspace_id, &script_name, provider)
+            .await;
+        let (script, error) = match result {
+            Ok(script) => (OptionalNullable::Value(script), None),
+            Err(message) => (OptionalNullable::Null, Some(message)),
+        };
+        Box::new(WorkspaceScriptTunnelResponsePayload {
+            request_id,
+            workspace_id,
+            script_name: Some(script_name),
+            scripts: None,
+            script,
+            error: error.into(),
+        })
+    }
+
+    async fn change_tunnel(
+        &self,
+        request_id: &str,
+        id: &str,
+        name: &str,
+        provider: Option<String>,
+    ) -> Result<WorkspaceScript, String> {
+        let w = self.script_workspace(id).await?;
+        let exposure_id = service_id(id, name);
+        if let Some(provider_id) = provider {
+            let not_running = || format!("Service '{name}' is not running");
+            let (port, stop) = self
+                .inner
+                .scripts
+                .state()
+                .workspaces
+                .get(id)
+                .and_then(|m| m.get(name))
+                .filter(|r| r.service_cwd.is_some())
+                .and_then(|r| r.port.zip(r.stop.clone()))
+                .ok_or_else(not_running)?;
+            let host = if tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_ok()
+            {
+                "127.0.0.1"
+            } else if tokio::net::TcpStream::connect(("::1", port)).await.is_ok() {
+                "::1"
+            } else {
+                return Err(format!(
+                    "Service '{name}' is not accepting connections on port {port}"
+                ));
+            };
+            if stop.is_closed() || *stop.borrow() {
+                return Err(not_running());
+            }
+            self.tunnels()
+                .open(TunnelExposureOpenRequestPayload {
+                    request_id: request_id.into(),
+                    provider_id,
+                    id: Some(exposure_id),
+                    host: host.into(),
+                    port,
+                    label: Some(name.into()),
+                    slug: Some(self.service_slug(&w, name)),
+                })
+                .await
+                .map_err(|e| e.message)?;
+        } else {
+            self.tunnels().close(&exposure_id).await;
+        }
+        self.inner
+            .scripts
+            .snapshot(&w)
+            .into_iter()
+            .find(|s| s.script_name == name)
+            .ok_or_else(|| format!("Script '{name}' did not produce a status record"))
+    }
+
+    fn service_slug(&self, w: &WorkspaceRecord, name: &str) -> String {
+        let snapshot = self.inner.git.cached(&w.cwd);
+        let branch = snapshot
+            .as_ref()
+            .and_then(|s| s.current_branch())
+            .or(w.branch.as_deref());
+        let remote = snapshot
+            .as_ref()
+            .and_then(|s| s.git_runtime())
+            .and_then(|git| git.remote_url.into_option())
+            .and_then(|url| super::remote::parse_git_remote_location(&url))
+            .filter(|r| matches!(r.host.as_str(), "github.com" | "ssh.github.com"));
+        let source = remote
+            .as_ref()
+            .and_then(|r| r.path.rsplit('/').next())
+            .or_else(|| Path::new(&w.cwd).file_name()?.to_str())
+            .unwrap_or_default();
+        tunnel_slug(
+            name,
+            branch,
+            &paseo_core::workspace_provisioning::slugify(source),
+        )
+    }
+
     pub(crate) fn register_script_source(&self, ctx: &SessionContext) {
         if !ctx.has_any_permission(&[DaemonPermission::WorkspaceRead]) {
             return;
@@ -408,7 +688,7 @@ impl WorkspaceService {
         }
         let entries = state.workspaces.entry(id.into()).or_default();
         if let Some(r) = entries.get(name).filter(|r| r.stop.is_some()) {
-            return Ok(project(name, c, Some(r)));
+            return Ok(self.inner.scripts.project(id, name, c, Some(r)));
         }
         if c.service {
             service_env(&mut cmd, &config, entries, name)?;
@@ -421,8 +701,9 @@ impl WorkspaceService {
             r.port = None;
         }
         r.stop = Some(cancel);
+        r.service_cwd = c.service.then(|| w.cwd.clone());
         r.exit_code = None;
-        let script = project(name, c, Some(r));
+        let script = self.inner.scripts.project(id, name, c, Some(r));
         let publisher = self.update_publisher();
         let name = name.to_owned();
         tokio::spawn(async move {
@@ -441,6 +722,12 @@ impl WorkspaceService {
                 .stderr(Stdio::null())
                 .status()
                 .await;
+            publisher
+                .inner
+                .scripts
+                .tunnels
+                .close(&service_id(&w.workspace_id, &name))
+                .await;
             {
                 let mut state = publisher.inner.scripts.state();
                 let r = state
@@ -450,10 +737,36 @@ impl WorkspaceService {
                     .get_mut(&name)
                     .unwrap();
                 r.stop = None;
+                r.service_cwd = None;
                 r.exit_code = status.ok().and_then(|s| s.code());
             }
             publisher.script_changed(&w).await;
         });
         Ok(script)
+    }
+}
+
+#[cfg(test)]
+mod tunnels {
+    use super::tunnel_slug;
+
+    #[test]
+    fn service_slug_normalizes_labels_and_omits_default_branches() {
+        assert_eq!(
+            tunnel_slug("Wéb ＡＰＩ", Some("feat/one_two"), "Demo"),
+            "web-api--feat-one-two--demo"
+        );
+        for branch in [None, Some(" "), Some("main"), Some(" master ")] {
+            assert_eq!(tunnel_slug("!", branch, "Demo"), "untitled--demo");
+        }
+    }
+
+    #[test]
+    fn service_slug_hashes_the_full_name_and_trims_the_cut_separator() {
+        let name = "a".repeat(52);
+        assert_eq!(
+            tunnel_slug(&name, Some("feature"), "project"),
+            format!("{name}--ebd39c12")
+        );
     }
 }

@@ -166,6 +166,7 @@ impl Fixture {
         let daemon = start(
             &root,
             DaemonIntegrations {
+                tunnels: Vec::new(),
                 gh_program,
                 ssh_program: "/nonexistent/paseo-tests/ssh".into(),
                 glab_program: "/nonexistent/paseo-tests/glab".into(),

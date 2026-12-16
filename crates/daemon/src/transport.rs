@@ -315,6 +315,7 @@ async fn perform_daemon_teardown(runtime: Arc<DaemonRuntime>) {
         .await;
 
     runtime.services.workspace.shutdown_scripts().await;
+    runtime.services.workspace.tunnels().shutdown().await;
     runtime.services.workspace.shutdown_setups().await;
     runtime.services.workspace.finish_archives().await;
     runtime.services.shutdown_plugins().await;
@@ -621,6 +622,7 @@ async fn start_daemon_internal(
     }
 
     recovery.start();
+    services.connected_hosts.connect_saved().await;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (shutdown_request, _) = watch::channel(false);
     let (restart, _) = watch::channel(None);
@@ -1063,6 +1065,8 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
         local_credential_auth: Some(false),
         capabilities: None,
         features: Some(BTreeMap::from([
+            ("connectedHosts".into(), Value::Bool(true)),
+            ("hostMultiplexing".into(), Value::Bool(true)),
             ("importSessionWorkspaceTarget".into(), Value::Bool(true)),
             ("importSessionSearch".into(), Value::Bool(true)),
             ("pushTokenRevocation".into(), Value::Bool(true)),
@@ -1086,6 +1090,8 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
             ("workspaceSetupObservation".to_owned(), Value::Bool(true)),
             ("workspaceSetupRun".to_owned(), Value::Bool(true)),
             ("workspaceScriptManagement".to_owned(), Value::Bool(true)),
+            ("tunnelProviders".to_owned(), Value::Bool(true)),
+            ("workspaceScriptTunnels".to_owned(), Value::Bool(true)),
             (
                 SELECTIVE_AGENT_TIMELINE_FEATURE.to_owned(),
                 Value::Bool(true),

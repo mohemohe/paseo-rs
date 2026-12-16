@@ -14,6 +14,7 @@ use crate::integrations::DaemonIntegrations;
 pub(crate) mod agent;
 pub(crate) mod agent_skills;
 mod collation;
+pub(crate) mod connected_hosts;
 pub(crate) mod daemon_config;
 mod directory_sync;
 pub(crate) mod events;
@@ -30,6 +31,7 @@ pub(crate) mod push;
 pub(crate) mod suggestions;
 pub(crate) mod text_match;
 pub(crate) mod upload;
+pub(crate) mod tunnels;
 pub(crate) mod usage;
 pub(crate) mod workspace;
 
@@ -86,6 +88,7 @@ pub(crate) struct DaemonServices {
     pub(crate) provider_installation: provider_installation::ProviderInstallationService,
     pub(crate) agent_skills: agent_skills::AgentSkills,
     pub(crate) daemon_config: daemon_config::DaemonConfigStore,
+    pub(crate) connected_hosts: Arc<connected_hosts::ConnectedHostsService>,
     /// Plugin mutations share this gate and serialize internally. Skill config writes
     /// take exclusive access so both services read the latest config before saving.
     pub(crate) config_gate: Arc<tokio::sync::RwLock<()>>,
@@ -138,6 +141,7 @@ impl DaemonServices {
             Arc::clone(&events),
         );
         let mut workspace = WorkspaceService::new(paseo_home.clone(), &registries, git);
+        workspace.configure_tunnels(integrations.tunnels);
         let agent = AgentService::new(
             paseo_home.clone(),
             &registries,
@@ -160,6 +164,10 @@ impl DaemonServices {
             events.clone(),
         );
         Self {
+            connected_hosts: connected_hosts::ConnectedHostsService::new(
+                &paseo_home,
+                &launch.server_info,
+            ),
             launch,
             started: std::time::Instant::now(),
             listen,
@@ -190,6 +198,7 @@ impl DaemonServices {
     }
 
     pub(crate) async fn shutdown_plugins(&self) {
+        self.connected_hosts.shutdown().await;
         self.plugin.shutdown().await;
     }
 

@@ -35,6 +35,7 @@ pub fn offline(home: &Path) -> (DaemonConfig, DaemonIntegrations) {
             listen: "0".into(),
         },
         DaemonIntegrations {
+            tunnels: Vec::new(),
             gh_program: home.join("nonexistent-gh"),
             ssh_program: "/nonexistent/paseo-tests/ssh".into(),
             glab_program: "/nonexistent/paseo-tests/glab".into(),

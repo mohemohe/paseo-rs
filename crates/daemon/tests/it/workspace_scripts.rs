@@ -131,3 +131,96 @@ async fn workspace_scripts() {
     );
     daemon.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn script_tunnel() {
+    use crate::tunnels::{URL, start_tunnels};
+
+    // Run this test binary as the service, without an external HTTP server dependency.
+    if std::env::var_os("PASEO_TEST_TUNNEL_LISTENER").is_some() {
+        let port = std::env::var("PASEO_PORT").unwrap().parse::<u16>().unwrap();
+        let _listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        fs::write("listening", "").unwrap();
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(
+        std::env::current_exe().unwrap(),
+        dir.path().join("listener"),
+    )
+    .unwrap();
+    fs::write(dir.path().join("paseo.json"), json!({"scripts":{
+        "web":{"type":"service","command":"PASEO_TEST_TUNNEL_LISTENER=1 exec ./listener --exact workspace_scripts::script_tunnel"}
+    }}).to_string()).unwrap();
+    let (daemon, fake) = start_tunnels(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    let created = client.request(
+        json!({"type":"workspace.create.request","source":{"kind":"directory","path":dir.path()}}),
+        "workspace.create.response",
+    ).await;
+    let id = &created["workspace"]["id"];
+    let open = json!({
+        "type":"workspace.script.tunnel.open.request", "workspaceId":id,
+        "scriptName":"web", "providerId":"demo"
+    });
+    let response = "workspace.script.tunnel.open.response";
+    let stopped = client.request(open.clone(), response).await;
+    assert_eq!(stopped["error"], "Service 'web' is not running");
+    assert_eq!(stopped.get("script"), Some(&Value::Null));
+
+    let started = operation(&mut client, id, "start", "web").await;
+    assert_eq!(started["script"]["lifecycle"], "running", "{started}");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !dir.path().join("listening").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("service did not start listening");
+    let mut observer = Client::connect(&daemon, Some(json!(["workspace.read"]))).await;
+    let sub = observer.request(
+        json!({"type":"session.events.set_subscription.request","events":["script_status_update"]}),
+        "session.events.set_subscription.response",
+    ).await;
+    let opened = client.request(open.clone(), response).await;
+    assert_eq!(opened.get("error"), Some(&Value::Null), "{opened}");
+    assert_eq!(&opened["workspaceId"], id);
+    assert_eq!(opened["scriptName"], "web");
+    let script = &opened["script"];
+    let exposure_id = format!("service:{}:web", id.as_str().unwrap());
+    assert_eq!(script["tunnel"]["exposureId"], exposure_id);
+    assert_eq!(script["tunnel"]["state"], "ready");
+    assert_eq!(script["tunnel"]["url"], URL);
+    assert_eq!(script["publicProxyUrl"], URL);
+    assert_eq!(script["proxyUrl"], URL);
+    let opens = fake.opens();
+    assert_eq!(opens[0].0, exposure_id);
+    assert_eq!(opens[0].1.host, "127.0.0.1");
+    assert_eq!(json!(opens[0].1.port), started["script"]["port"]);
+    assert_eq!(opens[0].1.label.as_deref(), Some("web"));
+    let update = loop {
+        let event = observer.event("script_status_update").await;
+        if event["scripts"][0]["tunnel"]["state"] == "ready" {
+            break event;
+        }
+    };
+    assert_eq!(update["subscriptionId"], sub["subscriptionId"]);
+    assert_eq!(&update["workspaceId"], id);
+    assert_eq!(&update["scripts"][0], script);
+
+    let closed = operation(&mut client, id, "tunnel.close", "web").await;
+    assert_eq!(closed.get("error"), Some(&Value::Null), "{closed}");
+    assert_eq!(closed["script"]["lifecycle"], "running");
+    for field in ["tunnel", "publicProxyUrl", "proxyUrl"] {
+        assert_eq!(closed["script"].get(field), Some(&Value::Null));
+    }
+    assert_eq!(fake.closes().as_slice(), std::slice::from_ref(&exposure_id));
+    let reopened = client.request(open, response).await;
+    assert_eq!(reopened["script"]["tunnel"]["state"], "ready");
+    let stopped = operation(&mut client, id, "stop", "web").await;
+    assert_eq!(stopped["script"]["lifecycle"], "stopped");
+    assert_eq!(fake.closes(), [exposure_id.clone(), exposure_id]);
+    daemon.shutdown().await.unwrap();
+}
