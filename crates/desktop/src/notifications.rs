@@ -1,5 +1,6 @@
 //! Presence, per-agent read receipts and daemon-selected desktop alerts.
 use crate::bridge::{AttentionClear, BridgeCommand};
+use crate::i18n::tr;
 use crate::locale_time::iso8601_now;
 use crate::state::{ActiveTab, Page, State};
 use paseo_protocol::{
@@ -195,16 +196,20 @@ pub(crate) fn deliver(state: &mut State, payload: &AgentAttentionRequiredPayload
         return;
     }
     let flags = &prefs.events;
+    let lang = state.settings.lang();
     let fallback = match payload.reason {
-        AttentionReason::Permission if flags.agent_permission => {
-            ("エージェントに権限が必要です", "権限を要求しています")
-        }
-        AttentionReason::Error if flags.agent_error => {
-            ("エージェントの確認が必要です", "エラーが発生しました")
-        }
-        AttentionReason::Finished if flags.agent_finished => {
-            ("エージェントが完了しました", "完了しました")
-        }
+        AttentionReason::Permission if flags.agent_permission => (
+            tr(lang, "エージェントに権限が必要です"),
+            tr(lang, "権限を要求しています"),
+        ),
+        AttentionReason::Error if flags.agent_error => (
+            tr(lang, "エージェントの確認が必要です"),
+            tr(lang, "エラーが発生しました"),
+        ),
+        AttentionReason::Finished if flags.agent_finished => (
+            tr(lang, "エージェントが完了しました"),
+            tr(lang, "完了しました"),
+        ),
         _ => return,
     };
     let Some(time) = crate::sidebar_model::iso_millis(&payload.timestamp) else {

@@ -2,7 +2,7 @@
 //! in a temporary home, port zero, bounded waits, and no Rune window or real `~/.paseo`.
 
 #[path = "../support/counter_plugin.rs"]
-mod counter_plugin;
+pub(super) mod counter_plugin;
 use crate::offline_daemon;
 use counter_plugin::{
     TEST_TIMEOUT, copy_local_plugin, shutdown_daemon, start_counter_daemon,
@@ -36,7 +36,7 @@ fn bridge_options(home: &TempDir) -> BridgeOptions {
     }
 }
 
-fn spawn_test_bridge(home: &TempDir) -> BridgeHandle {
+pub(super) fn spawn_test_bridge(home: &TempDir) -> BridgeHandle {
     bridge::spawn(bridge_options(home), Arc::new(|| {})).expect("bridge thread should start")
 }
 
@@ -293,6 +293,7 @@ async fn palette_selection_opens_counter_tab() {
     assert_eq!(
         rt.state.active_tab,
         ActiveTab::Other(WorkspaceTab::PluginPanel {
+            agent_id: None,
             plugin_id: "local-example".into(),
             panel_id: "counter".into(),
         })

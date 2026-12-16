@@ -12,6 +12,7 @@ use rune::{Color, El, Key, KeyEvent, TextEdit, Tx, color::hex, el, row, text};
 use rune_kit::{Kit, Loader, MenuEntry, MenuItem, TextInput};
 
 use crate::bridge::WorkspaceAction;
+use crate::i18n::tr;
 use crate::sidebar_actions::send_workspace_action;
 use crate::state::{State, Workspace};
 use crate::theme::{Theme, type_scale};
@@ -125,7 +126,8 @@ pub(crate) fn assign_workspace(
                 assigned,
             },
         ) {
-            finish(state, &id, &key, Err("このホストはオフラインです。".into()));
+            let offline = tr(state.settings.lang(), "このホストはオフラインです。");
+            finish(state, &id, &key, Err(offline.into()));
         }
     } else {
         // In scenes the two subscriptions are local, preserving an existing definition.
@@ -185,7 +187,7 @@ pub(crate) fn finish(state: &mut State, id: &str, name: &str, result: Result<Vec
         Ok(_) => {}
         Err(message) => {
             picker.error = Some(if message.trim().is_empty() {
-                "ラベルを更新できません".into()
+                tr(state.settings.lang(), "ラベルを更新できません").into()
             } else {
                 message
             });
@@ -251,6 +253,7 @@ pub(crate) fn chips(state: &State, workspace: &Workspace, t: &Theme) -> Vec<El> 
 }
 
 pub(crate) fn menu(state: &State, workspace: &Workspace, t: &Theme, kit: &Kit) -> MenuItem {
+    let lang = state.settings.lang();
     let picker = &state.labels.picker;
     let mut entries = Vec::new();
     if picker.open
@@ -305,7 +308,7 @@ pub(crate) fn menu(state: &State, workspace: &Workspace, t: &Theme, kit: &Kit) -
             Vec::new()
         };
         entries.push(MenuEntry::item(
-            MenuItem::new("ラベルを作成")
+            MenuItem::new(tr(lang, "ラベルを作成"))
                 .key(CREATE)
                 .icon(&icons::PLUS)
                 .disabled(!online(state))
@@ -317,10 +320,12 @@ pub(crate) fn menu(state: &State, workspace: &Workspace, t: &Theme, kit: &Kit) -
                 }),
         ));
         if !state.is_connected() {
-            entries.push(MenuEntry::Label("このホストはオフラインです。".into()));
+            entries.push(MenuEntry::Label(
+                tr(lang, "このホストはオフラインです。").into(),
+            ));
         } else if !state.row_actions.labels {
             entries.push(MenuEntry::Label(
-                "ラベルを使用するにはホストを更新してください。".into(),
+                tr(lang, "ラベルを使用するにはホストを更新してください。").into(),
             ));
         } else if !picker.creating
             && let Some(error) = &picker.error
@@ -328,7 +333,7 @@ pub(crate) fn menu(state: &State, workspace: &Workspace, t: &Theme, kit: &Kit) -
             entries.push(error_hint(error, t));
         }
     }
-    MenuItem::new("ラベル")
+    MenuItem::new(tr(lang, "ラベル"))
         .key(format!("workspace-menu-labels-{}", workspace.id))
         .icon(&icons::TAG)
         .submenu(entries, picker.open)
@@ -366,11 +371,12 @@ fn back(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn create_page(state: &State, t: &Theme, kit: &Kit) -> Vec<MenuEntry> {
+    let lang = state.settings.lang();
     let picker = &state.labels.picker;
     let pending = picker.submitted.is_some();
     let disabled = pending || !online(state);
     let field = TextInput::new(&picker.name)
-        .placeholder("ラベル名")
+        .placeholder(tr(lang, "ラベル名"))
         .width(None)
         .height(28.0)
         .autofocus()
@@ -391,7 +397,7 @@ fn create_page(state: &State, t: &Theme, kit: &Kit) -> Vec<MenuEntry> {
         let dot = el()
             .key(format!("workspace-label-swatch-{slug}"))
             .role("radio")
-            .label(name)
+            .label(tr(lang, name))
             .checked(selected)
             .focusable(!disabled)
             .size(20.0, 20.0)
@@ -415,7 +421,11 @@ fn create_page(state: &State, t: &Theme, kit: &Kit) -> Vec<MenuEntry> {
                 .pending
                 .contains(&(menu.workspace_id.clone(), key))
         });
-    let label = if pending { "作成中…" } else { "作成" };
+    let label = if pending {
+        tr(lang, "作成中…")
+    } else {
+        tr(lang, "作成")
+    };
     // Selecting a regular menu item closes ancestor submenus before the
     // callback. Both Return and a click must preserve the draft through errors.
     let button = row()

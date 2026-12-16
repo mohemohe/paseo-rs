@@ -6,6 +6,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+const SHORTCUTS_KEY: &str = "@paseo:keyboard-shortcut-overrides";
 const DRAFTS_KEY: &str = "paseo-drafts";
 pub const CREATE_AGENT_PREFERENCES_KEY: &str = "@paseo:create-agent-preferences";
 pub const APP_SETTINGS_KEY: &str = "@paseo:app-settings";
@@ -226,12 +227,40 @@ impl PreferenceStore {
         Ok(())
     }
 
+    // The store already holds the startup snapshot. Read it directly so dispatch,
+    // help and Settings always see the same overrides, including explicit nulls.
+    pub(crate) fn shortcut_overrides(&self) -> Option<&Map<String, Value>> {
+        self.get(SHORTCUTS_KEY)?.as_object()
+    }
+
+    pub(crate) fn set_shortcut(&mut self, id: &str, combo: Option<String>) {
+        let mut entries = self.shortcut_overrides().cloned().unwrap_or_default();
+        entries.insert(id.to_owned(), json!(combo));
+        self.set(SHORTCUTS_KEY, Value::Object(entries));
+    }
+
+    pub(crate) fn reset_shortcut(&mut self, id: Option<&str>) {
+        if let Some(id) = id {
+            let mut entries = self.shortcut_overrides().cloned().unwrap_or_default();
+            entries.remove(id);
+            self.set(SHORTCUTS_KEY, Value::Object(entries));
+        } else {
+            self.remove(SHORTCUTS_KEY);
+        }
+    }
+
     pub fn app_settings(&self) -> AppSettings {
         AppSettings::parse(self.get(APP_SETTINGS_KEY).unwrap_or(&Value::Null))
     }
     pub fn set_app_settings(&mut self, settings: &AppSettings) {
         let mut value = self.get(APP_SETTINGS_KEY).cloned().unwrap_or_default();
-        merge(&mut value, settings.to_json());
+        let mut patch = settings.to_json();
+        // A fresh defaults object must not overwrite a language already on disk.
+        // An explicit selection of "system" is a real change and must be saved.
+        if !settings.language_explicit && settings.language == "system" {
+            patch.as_object_mut().unwrap().remove("language");
+        }
+        merge(&mut value, patch);
         self.set(APP_SETTINGS_KEY, value);
     }
 
@@ -755,6 +784,8 @@ impl UsagePrefs {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppSettings {
+    pub language: String,
+    language_explicit: bool,
     pub theme: ThemeSetting,
     pub ui_base_font_size: f32,
     pub content_font_size: f32,
@@ -783,8 +814,20 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    pub(crate) fn set_language(&mut self, language: &str) {
+        self.language = language.to_owned();
+        self.language_explicit = true;
+    }
+
+    /// Effective display language, including the system and snapshot defaults.
+    pub fn lang(&self) -> crate::i18n::Lang {
+        crate::i18n::resolve(&self.language)
+    }
+
     fn parse(v: &Value) -> Self {
         let mut settings = Self {
+            language_explicit: v["language"].is_string(),
+            language: v["language"].as_str().unwrap_or("system").to_owned(),
             theme: ThemeSetting::parse(&v["theme"]),
             ui_base_font_size: v["uiBaseFontSize"].as_f64().unwrap_or(14.) as f32,
             content_font_size: v["contentFontSize"].as_f64().unwrap_or(15.) as f32,
@@ -814,6 +857,7 @@ impl AppSettings {
 
     fn to_json(&self) -> Value {
         json!({
+            "language": self.language,
             "theme": self.theme.as_str(),
             "uiBaseFontSize": self.ui_base_font_size as u32,
             "contentFontSize": self.content_font_size as u32,
@@ -912,6 +956,26 @@ mod tests {
         let raw = store.get(APP_SETTINGS_KEY).unwrap();
         assert_eq!(raw["sidebarRowItems"]["extra"], 42);
         assert_eq!(raw["future"], true);
+    }
+
+    #[test]
+    fn shortcut_overrides_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = PreferenceStore::default_path(dir.path());
+        let mut store = PreferenceStore::load(path.clone());
+        store.set(APP_SETTINGS_KEY, json!({"future": true}));
+        store.set_shortcut("unknown", Some("Cmd+Y".into()));
+        store.set_shortcut("agent-interrupt", None);
+        let mut loaded = PreferenceStore::load(path.clone());
+        assert_eq!(loaded.get("@paseo:keyboard-shortcut-overrides"),
+            Some(&json!({"unknown":"Cmd+Y","agent-interrupt":null})));
+        loaded.reset_shortcut(Some("agent-interrupt"));
+        let mut loaded = PreferenceStore::load(path.clone());
+        assert_eq!(loaded.get(SHORTCUTS_KEY), Some(&json!({"unknown":"Cmd+Y"})));
+        loaded.reset_shortcut(None);
+        let loaded = PreferenceStore::load(path);
+        assert!(loaded.shortcut_overrides().is_none());
+        assert_eq!(loaded.get(APP_SETTINGS_KEY), Some(&json!({"future":true})));
     }
 
     #[test]
@@ -1188,6 +1252,19 @@ mod tests {
         assert_eq!(s.usage.display_as, UsageDisplay::Remaining);
         assert_eq!(s.usage.pins, None);
     }
+    #[test]
+    fn language_round_trip() {
+        let mut store = PreferenceStore::in_memory();
+        assert_eq!(store.app_settings().language, "system");
+        for language in ["en", "ja", "future", "system"] {
+            let mut settings = store.app_settings();
+            settings.language = language.into();
+            store.set_app_settings(&settings);
+            assert_eq!(store.get(APP_SETTINGS_KEY).unwrap()["language"], language);
+            assert_eq!(store.app_settings().language, language);
+        }
+    }
+
     #[test]
     fn preserves_unknown_fields() {
         let mut p = PreferenceStore::in_memory();

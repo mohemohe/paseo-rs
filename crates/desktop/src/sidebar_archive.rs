@@ -9,6 +9,7 @@ use rune::{Color, El, Tx, WakeKey, col, el, icon, row, text};
 use rune_kit::{Dialog, Kit};
 
 use crate::bridge::{WorkspaceAction, WorkspaceActionEvent};
+use crate::i18n::{Lang, tr, trf};
 use crate::icons;
 use crate::sidebar_actions::send_workspace_action;
 use crate::sidebar_model::DiffStat;
@@ -41,31 +42,51 @@ struct Target {
 }
 
 impl Target {
-    fn reasons(&self) -> Vec<String> {
+    fn reasons(&self, lang: Lang) -> Vec<String> {
         let mut reasons = Vec::new();
         if self.dirty {
             let mut lines = Vec::new();
             if let Some(diff) = self.diff {
                 if diff.additions > 0 {
-                    lines.push(format!("{}行追加", diff.additions));
+                    lines.push(if diff.additions == 1 {
+                        tr(lang, "1行追加").to_owned()
+                    } else {
+                        trf(lang, "{0}行追加", &[&diff.additions.to_string()])
+                    });
                 }
                 if diff.deletions > 0 {
-                    lines.push(format!("{}行削除", diff.deletions));
+                    lines.push(if diff.deletions == 1 {
+                        tr(lang, "1行削除").to_owned()
+                    } else {
+                        trf(lang, "{0}行削除", &[&diff.deletions.to_string()])
+                    });
                 }
             }
             reasons.push(if lines.is_empty() {
-                "未コミットの変更".to_owned()
+                tr(lang, "未コミットの変更").to_owned()
             } else {
-                format!("未コミットの変更（{}）", lines.join(", "))
+                trf(lang, "未コミットの変更（{0}）", &[&lines.join(", ")])
             });
         }
         if self.ahead > 0 {
-            reasons.push(format!("{}件の未プッシュコミット", self.ahead));
+            reasons.push(if self.ahead == 1 {
+                tr(lang, "1件の未プッシュコミット").to_owned()
+            } else {
+                trf(
+                    lang,
+                    "{0}件の未プッシュコミット",
+                    &[&self.ahead.to_string()],
+                )
+            });
         }
         if let [path] = self.unsaved.as_slice() {
-            reasons.push(format!("「{path}」の未保存の変更が破棄されます。"));
+            reasons.push(trf(lang, "「{0}」の未保存の変更が破棄されます。", &[path]));
         } else if !self.unsaved.is_empty() {
-            reasons.push(format!("{}件のファイルの未保存の変更が破棄されます。", self.unsaved.len()));
+            reasons.push(trf(
+                lang,
+                "{0}件のファイルの未保存の変更が破棄されます。",
+                &[&self.unsaved.len().to_string()],
+            ));
         }
         reasons
     }
@@ -73,6 +94,7 @@ impl Target {
 
 #[derive(Debug)]
 struct Plan {
+    lang: Lang,
     prefix: String,
     targets: Vec<Target>,
     checking: BTreeSet<String>,
@@ -87,10 +109,10 @@ impl Plan {
 
     fn warning(&self) -> Option<(String, String)> {
         if let [target] = self.targets.as_slice() {
-            let reasons = target.reasons();
+            let reasons = target.reasons(self.lang);
             return (!reasons.is_empty()).then(|| {
                 (
-                    format!("\"{}\"をアーカイブしますか？", target.name),
+                    trf(self.lang, "\"{0}\"をアーカイブしますか？", &[&target.name]),
                     reasons.join("\n"),
                 )
             });
@@ -99,15 +121,17 @@ impl Plan {
             .targets
             .iter()
             .filter_map(|target| {
-                let reasons = target.reasons();
-                (!reasons.is_empty()).then(|| format!("{}：{}", target.name, reasons.join(", ")))
+                let reasons = target.reasons(self.lang);
+                (!reasons.is_empty())
+                    .then(|| trf(self.lang, "{0}：{1}", &[&target.name, &reasons.join(", ")]))
             })
             .collect::<Vec<_>>();
         (!reasons.is_empty()).then(|| {
             (
-                format!(
-                    "{}件のワークスペースをアーカイブしますか？",
-                    self.targets.len()
+                trf(
+                    self.lang,
+                    "{0}件のワークスペースをアーカイブしますか？",
+                    &[&self.targets.len().to_string()],
                 ),
                 reasons.join("\n"),
             )
@@ -311,12 +335,13 @@ fn begin(state: &mut State, ids: Vec<String>) {
     }
     state.row_menu = None;
     if state.live_mode && !state.is_connected() {
-        toast(state, DISCONNECTED);
+        toast(state, tr(state.settings.lang(), DISCONNECTED));
         return;
     }
     // Disconnect resets ArchiveState, but replies from the old bridge may still arrive.
     static NEXT_PLAN: AtomicU64 = AtomicU64::new(1);
     let mut plan = Plan {
+        lang: state.settings.lang(),
         prefix: format!("{}:", NEXT_PLAN.fetch_add(1, Ordering::Relaxed)),
         targets: Vec::new(),
         checking: BTreeSet::new(),
@@ -346,7 +371,7 @@ fn begin(state: &mut State, ids: Vec<String>) {
                     cwd: row.path.clone(),
                 },
             ) {
-                plan.error = Some(DISCONNECTED.to_owned());
+                plan.error = Some(tr(state.settings.lang(), DISCONNECTED).to_owned());
                 break;
             }
             plan.checking.insert(id.clone());
@@ -355,7 +380,9 @@ fn begin(state: &mut State, ids: Vec<String>) {
         // use the checkout_status response. A diff count alone never authorizes force.
         let mock_git = row.git.as_ref().filter(|_| worktree && !state.live_mode);
         plan.targets.push(Target {
-            unsaved: state.files.iter()
+            unsaved: state
+                .files
+                .iter()
                 .filter(|((workspace, _), file)| workspace == &id && file.dirty())
                 .map(|((_, path), _)| path.clone())
                 .collect(),
@@ -424,7 +451,13 @@ fn commit(state: &mut State) {
         })
     }) {
         // Never transfer a confirmation to a changed checkout.
-        toast(state, "ワークスペースのアーカイブに失敗しました");
+        toast(
+            state,
+            tr(
+                state.settings.lang(),
+                "ワークスペースのアーカイブに失敗しました",
+            ),
+        );
         return;
     }
     let mut batch = Batch {
@@ -470,9 +503,13 @@ fn commit(state: &mut State) {
     let count = batch.pending.len();
     state.archive.toast = Some(Toast {
         message: if count == 1 {
-            "ワークスペースをアーカイブしました".to_owned()
+            tr(state.settings.lang(), "ワークスペースをアーカイブしました").to_owned()
         } else {
-            format!("{count}件のワークスペースをアーカイブしました")
+            trf(
+                state.settings.lang(),
+                "{0}件のワークスペースをアーカイブしました",
+                &[&count.to_string()],
+            )
         },
         expires: Instant::now() + UNDO_WINDOW,
     });
@@ -488,7 +525,11 @@ fn commit(state: &mut State) {
                 force: target.dirty,
             },
         ) {
-            archived(state, &target.id, Some(DISCONNECTED.to_owned()));
+            archived(
+                state,
+                &target.id,
+                Some(tr(state.settings.lang(), DISCONNECTED).to_owned()),
+            );
         }
     }
 }
@@ -522,6 +563,19 @@ pub(crate) fn filter_directory(state: &mut State, rows: &mut Vec<Workspace>) {
         }
         !(undo.listed && undo.acknowledged)
     });
+    // External archives remove a directory row; a restored preview item reappears.
+    // Ignore ordinary agent updates and transient rows from our own archive batch.
+    if state.live_mode && crate::sidebar_actions::archives_supported(state) {
+        let before = state.sidebar_archived.len();
+        state.sidebar_archived.retain(|ws| {
+            !rows
+                .iter()
+                .any(|row| row.id == ws.workspace_id && row.archiving_at.is_none())
+        });
+        if rows.len() < state.workspaces.len() || state.sidebar_archived.len() < before {
+            crate::sidebar_actions::request_sidebar_archives(state);
+        }
+    }
 }
 
 fn restore(state: &mut State, snapshot: Snapshot) {
@@ -557,9 +611,10 @@ fn archived(state: &mut State, id: &str, error: Option<String>) {
     let failure = match batch.errors.as_slice() {
         [] => None,
         [one] => Some(one.clone()),
-        multiple => Some(format!(
-            "{}件のワークスペースのアーカイブに失敗しました",
-            multiple.len()
+        multiple => Some(trf(
+            state.settings.lang(),
+            "{0}件のワークスペースのアーカイブに失敗しました",
+            &[&multiple.len().to_string()],
         )),
     };
     if let Some(snapshot) = rollback {
@@ -625,7 +680,10 @@ pub(crate) fn undo(state: &mut State) -> bool {
                     workspace_id: id.clone(),
                 },
             ) {
-                toast(state, "アーカイブを元に戻せませんでした");
+                toast(
+                    state,
+                    tr(state.settings.lang(), "アーカイブを元に戻せませんでした"),
+                );
                 continue;
             }
             state.archive.undoing.insert(
@@ -672,6 +730,7 @@ pub(crate) fn handle(state: &mut State, event: WorkspaceActionEvent) {
             error,
         } => {
             archived(state, &workspace_id, error);
+            crate::sidebar_actions::request_sidebar_archives(state);
             crate::sidebar_actions::request_archives(state);
         }
         WorkspaceActionEvent::Undone {
@@ -679,6 +738,12 @@ pub(crate) fn handle(state: &mut State, event: WorkspaceActionEvent) {
             error,
         } => {
             crate::sidebar_actions::request_archives(state);
+            if error.is_none() {
+                state
+                    .sidebar_archived
+                    .retain(|ws| ws.workspace_id != workspace_id);
+                crate::sidebar_actions::request_sidebar_archives(state);
+            }
             crate::sidebar_actions::history_workspace_restored(
                 state,
                 &workspace_id,
@@ -695,7 +760,10 @@ pub(crate) fn handle(state: &mut State, event: WorkspaceActionEvent) {
                 redirect(state, &BTreeSet::from([workspace_id.clone()]));
                 state.workspaces.retain(|w| w.id != workspace_id);
                 state.workspace_tabs.remove(&workspace_id);
-                toast(state, "アーカイブを元に戻せませんでした");
+                toast(
+                    state,
+                    tr(state.settings.lang(), "アーカイブを元に戻せませんでした"),
+                );
             }
         }
         _ => {}
@@ -718,7 +786,7 @@ pub(crate) fn disconnect(state: &mut State) {
         }
     }
     if failed {
-        toast(state, DISCONNECTED);
+        toast(state, tr(state.settings.lang(), DISCONNECTED));
     }
 }
 
@@ -829,8 +897,8 @@ fn selection_bar(state: &State, t: &Theme, count: usize) -> El {
     let exit = el()
         .key("workspace-selection-exit")
         .role("button")
-        .label("選択を終了")
-        .help("選択を終了")
+        .label(tr(state.settings.lang(), "選択を終了"))
+        .help(tr(state.settings.lang(), "選択を終了"))
         .help_keys(["Esc"])
         .size(28.0, 28.0)
         .center()
@@ -846,13 +914,17 @@ fn selection_bar(state: &State, t: &Theme, count: usize) -> El {
         .key("workspace-selection-toast")
         .role("group")
         .child(
-            text(format!("{count}件選択中"))
-                .key("workspace-selection-count")
-                .font(type_scale::base())
-                .color(t.foreground)
-                .shrink()
-                .min_w(0.0)
-                .truncate(),
+            text(trf(
+                state.settings.lang(),
+                "{0}件選択中",
+                &[&count.to_string()],
+            ))
+            .key("workspace-selection-count")
+            .font(type_scale::base())
+            .color(t.foreground)
+            .shrink()
+            .min_w(0.0)
+            .truncate(),
         )
         .child(
             row()
@@ -861,7 +933,7 @@ fn selection_bar(state: &State, t: &Theme, count: usize) -> El {
                 .child(
                     button(
                         "workspace-selection-archive",
-                        "アーカイブ",
+                        tr(state.settings.lang(), "アーカイブ"),
                         t,
                         ready && count > 0,
                     )
@@ -890,12 +962,17 @@ fn notification(state: &State, t: &Theme, notice: &Toast, archive: bool, undoabl
         );
     if undoable {
         card.push_child(
-            button("workspace-archived-toast-undo", "元に戻す", t, true)
-                .help("元に戻す")
-                .help_keys(["⌘", "Z"])
-                .on_press(|state: &mut State| {
-                    undo(state);
-                }),
+            button(
+                "workspace-archived-toast-undo",
+                tr(state.settings.lang(), "元に戻す"),
+                t,
+                true,
+            )
+            .help(tr(state.settings.lang(), "元に戻す"))
+            .help_keys(crate::shortcuts::caps(crate::shortcuts::UNDO, state))
+            .on_press(|state: &mut State| {
+                undo(state);
+            }),
         );
     } else {
         card = card.px(12.0).py(8.0);
@@ -968,8 +1045,8 @@ pub(crate) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
         .gap(8.0)
         .child(action_button(
             "workspace-archive-cancel",
-            "キャンセル",
-            "キャンセル",
+            tr(state.settings.lang(), "キャンセル"),
+            tr(state.settings.lang(), "キャンセル"),
             true,
             t.surface3,
             t.foreground,
@@ -977,8 +1054,8 @@ pub(crate) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
         ))
         .child(action_button(
             "workspace-archive-confirm",
-            "アーカイブ",
-            "アーカイブ",
+            tr(state.settings.lang(), "アーカイブ"),
+            tr(state.settings.lang(), "アーカイブ"),
             true,
             t.destructive,
             Color::WHITE,

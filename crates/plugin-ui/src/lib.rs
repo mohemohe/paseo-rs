@@ -27,10 +27,16 @@ pub use types::{
     CommandCenterItemContribution, ComposerPillContribution, ConsoleStream, HostCallError,
     HostCompletion, HostComponentKind, NeutralNode, NeutralUiTree, PanelLayout, PanelRenderInput,
     PanelTheme, PluginAgent, PluginAgentSubscriptionEvent, PluginAgentUpdate, PluginClientHost,
-    PluginContributions, PluginIcon, PluginUiDiagnostic, PluginUiDiagnosticKind, PluginUiEvent,
-    RpcEventSink, RpcInvocation, RpcOutput, RpcSubscriptionEvent, TimelineRenderInput,
-    TimelineRendererRegistration, WorkspacePanelContribution,
+    PluginContributions, PluginIcon, PluginScreen, PluginSidebarHeaderItem, PluginUiDiagnostic,
+    PluginUiDiagnosticKind, PluginUiEvent, RpcEventSink, RpcInvocation, RpcOutput,
+    RpcSubscriptionEvent, TimelineRenderInput, TimelineRendererRegistration,
+    WorkspacePanelContribution,
 };
+
+/// Apply the same SVG checks used for plugin contributions to a provider snapshot.
+pub fn validate_icon_svg(svg: &str) -> bool {
+    host::validate_inline_svg(svg).is_ok()
+}
 
 #[cfg(test)]
 #[path = "../../../tests/support/paths.rs"]

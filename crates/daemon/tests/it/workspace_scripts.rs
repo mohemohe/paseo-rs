@@ -419,3 +419,54 @@ async fn script_tunnel() {
     assert_eq!(fake.closes(), [exposure_id.clone(), exposure_id]);
     daemon.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn service_health_updates() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(
+        std::env::current_exe().unwrap(),
+        dir.path().join("listener"),
+    )
+    .unwrap();
+    fs::write(dir.path().join("paseo.json"), json!({"scripts":{
+        "silent":{"type":"service","command":"exec sleep 30"},
+        "web":{"type":"service","command":"PASEO_TEST_TUNNEL_LISTENER=1 exec ./listener --exact workspace_scripts::script_tunnel"}
+    }}).to_string()).unwrap();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    let created = client.request(
+        json!({"type":"workspace.create.request","source":{"kind":"directory","path":dir.path()}}),
+        "workspace.create.response",
+    ).await;
+    let id = &created["workspace"]["id"];
+    let mut observer = Client::connect(&daemon, None).await;
+    observer.request(
+        json!({"type":"session.events.set_subscription.request","events":["script_status_update"]}),
+        "session.events.set_subscription.response",
+    ).await;
+    for name in ["silent", "web"] {
+        let started = operation(&mut client, id, "start", name).await;
+        assert_eq!(started["script"]["lifecycle"], "running", "{started}");
+        assert_eq!(started["script"].get("health"), Some(&Value::Null));
+    }
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let event = observer.event("script_status_update").await;
+            assert_eq!(&event["workspaceId"], id);
+            let scripts = &event["scripts"];
+            if scripts[0]["health"] == "unhealthy" && scripts[1]["health"] == "healthy" {
+                assert_eq!(scripts[0]["lifecycle"], "running");
+                break;
+            }
+        }
+    })
+    .await
+    .expect("missing service health snapshot");
+    for name in ["silent", "web"] {
+        let stopped = operation(&mut client, id, "stop", name).await;
+        assert_eq!(stopped["script"]["lifecycle"], "stopped");
+        assert_eq!(stopped["script"].get("health"), Some(&Value::Null));
+    }
+    daemon.shutdown().await.unwrap();
+}

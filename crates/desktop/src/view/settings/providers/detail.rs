@@ -6,8 +6,9 @@ use rune_kit::{Dialog, Kit, TextInput};
 use serde_json::{Value, json};
 
 fn send(state: &mut State, command: BridgeCommand) {
+    let lang = state.settings.lang();
     if state.settings_target_server_id().is_none() || !state.settings_online() {
-        state.provider_settings.error = Some("ホストが利用できません".into());
+        state.provider_settings.error = Some(tr(lang, "ホストが利用できません").into());
         return;
     }
     if state.provider_settings.busy {
@@ -15,7 +16,7 @@ fn send(state: &mut State, command: BridgeCommand) {
     }
     let sent = send_host_command(state, command);
     state.provider_settings.busy = sent;
-    state.provider_settings.error = (!sent).then(|| "ホストが利用できません".into());
+    state.provider_settings.error = (!sent).then(|| tr(lang, "ホストが利用できません").into());
 }
 
 fn patch(state: &mut State, value: Value) {
@@ -43,6 +44,7 @@ pub(super) fn render(
     kit: &Kit,
     layer: &mut Vec<El>,
 ) -> El {
+    let lang = state.settings.lang();
     let settings = &state.provider_settings;
     let feature = |name: &str| state.settings_supports(name);
     let config = settings.config.as_ref().and_then(|all| all.get(&p.id));
@@ -55,8 +57,8 @@ pub(super) fn render(
                 .justify_between()
                 .child(action_button(
                     "provider-back",
-                    "← プロバイダー",
-                    "プロバイダーに戻る",
+                    tr(lang, "← プロバイダー"),
+                    tr(lang, "プロバイダーに戻る"),
                     true,
                     t.surface1,
                     t.foreground,
@@ -64,8 +66,8 @@ pub(super) fn render(
                 ))
                 .child(action_button(
                     "provider-refresh",
-                    "再読み込み",
-                    "再読み込み",
+                    tr(lang, "再読み込み"),
+                    tr(lang, "再読み込み"),
                     !settings.busy,
                     t.surface1,
                     t.foreground,
@@ -93,13 +95,13 @@ pub(super) fn render(
         .child(card(
             "provider-summary",
             vec![
-                provider_row(p, t),
+                provider_row(lang, p, t),
                 setting_row(
-                    "有効",
+                    tr(lang, "有効"),
                     None,
                     Some(switch(
                         "provider-enabled",
-                        "有効",
+                        tr(lang, "有効"),
                         enabled,
                         settings.busy,
                         t,
@@ -133,12 +135,12 @@ pub(super) fn render(
         })
     {
         if settings.confirm_remove {
-            confirm(&p.label, t, kit, layer);
+            confirm(lang, &p.label, t, kit, layer);
         }
         body = body.child(row().justify_end().child(action_button(
             "provider-remove",
-            "プロバイダーを削除",
-            "プロバイダーを削除",
+            tr(lang, "プロバイダーを削除"),
+            tr(lang, "プロバイダーを削除"),
             !settings.busy,
             t.destructive,
             Color::WHITE,
@@ -159,23 +161,24 @@ fn configured_models(state: &State, key: &str) -> Vec<Value> {
 }
 
 fn discovered(state: &State, p: &HostProviderView, config: &Value, t: &Theme) -> El {
+    let lang = state.settings.lang();
     let busy = state.provider_settings.busy;
     let shown = config["shownModels"]
         .as_array()
         .cloned()
         .unwrap_or_default();
     let hint = if shown.is_empty() {
-        "すべてのモデルを表示".into()
+        tr(lang, "すべてのモデルを表示").into()
     } else {
-        "選択したモデルを優先して表示".into()
+        tr(lang, "選択したモデルを優先して表示").into()
     };
     let mut rows = vec![setting_row(
-        "モデル",
+        tr(lang, "モデル"),
         Some(hint),
         Some(action_button(
             "provider-reset",
-            "リセット",
-            "すべてのモデルを表示",
+            tr(lang, "リセット"),
+            tr(lang, "すべてのモデルを表示"),
             !busy && !shown.is_empty(),
             t.surface3,
             t.foreground,
@@ -212,8 +215,9 @@ fn discovered(state: &State, p: &HostProviderView, config: &Value, t: &Theme) ->
 }
 
 fn custom(state: &State, p: &HostProviderView, models: Vec<Value>, t: &Theme, kit: &Kit) -> El {
+    let lang = state.settings.lang();
     let settings = &state.provider_settings;
-    let mut rows = vec![setting_row("カスタムモデル", None, None, t)];
+    let mut rows = vec![setting_row(tr(lang, "カスタムモデル"), None, None, t)];
     for model in &models {
         let Some(id) = model["id"].as_str() else {
             continue;
@@ -224,8 +228,8 @@ fn custom(state: &State, p: &HostProviderView, models: Vec<Value>, t: &Theme, ki
             Some(id.into()),
             Some(action_button(
                 format!("delete-model-{id}"),
-                "削除",
-                format!("{id} を削除"),
+                tr(lang, "削除"),
+                trf(lang, "{0} を削除", &[id]),
                 !settings.busy,
                 t.surface3,
                 t.status_danger,
@@ -242,16 +246,16 @@ fn custom(state: &State, p: &HostProviderView, models: Vec<Value>, t: &Theme, ki
     let duplicate =
         models.iter().any(|m| m["id"] == id) || p.models.iter().any(|(key, _)| key == id);
     let input = TextInput::new(&settings.model_id)
-        .placeholder("モデル ID")
-        .label("モデル ID")
+        .placeholder(tr(lang, "モデル ID"))
+        .label(tr(lang, "モデル ID"))
         .on_edit(|s: &mut State| &mut s.provider_settings.model_id)
         .build(kit)
         .key("model-id")
         .grow(1.0)
         .min_w(0.0);
     let label = TextInput::new(&settings.model_label)
-        .placeholder("表示名（任意）")
-        .label("表示名")
+        .placeholder(tr(lang, "表示名（任意）"))
+        .label(tr(lang, "表示名"))
         .on_edit(|s: &mut State| &mut s.provider_settings.model_label)
         .build(kit)
         .key("model-label")
@@ -267,8 +271,8 @@ fn custom(state: &State, p: &HostProviderView, models: Vec<Value>, t: &Theme, ki
             .child(label)
             .child(action_button(
                 "add-model",
-                "追加",
-                "モデルを追加",
+                tr(lang, "追加"),
+                tr(lang, "モデルを追加"),
                 !settings.busy && !id.is_empty() && !duplicate,
                 t.surface3,
                 t.foreground,
@@ -284,7 +288,7 @@ fn custom(state: &State, p: &HostProviderView, models: Vec<Value>, t: &Theme, ki
     if duplicate {
         rows.push(message_row(
             "duplicate-model".into(),
-            "このモデル ID は登録済みです".into(),
+            tr(lang, "このモデル ID は登録済みです").into(),
             t.status_danger,
             true,
         ));
@@ -292,14 +296,14 @@ fn custom(state: &State, p: &HostProviderView, models: Vec<Value>, t: &Theme, ki
     card("provider-custom", rows, t)
 }
 
-fn confirm(label: &str, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
-    let title = format!("{label} を削除しますか？");
+fn confirm(lang: Lang, label: &str, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
+    let title = trf(lang, "{0} を削除しますか？", &[label]);
     let actions = row()
         .gap(8.0)
         .child(action_button(
             "provider-cancel",
-            "キャンセル",
-            "キャンセル",
+            tr(lang, "キャンセル"),
+            tr(lang, "キャンセル"),
             true,
             t.surface3,
             t.foreground,
@@ -307,8 +311,8 @@ fn confirm(label: &str, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
         ))
         .child(action_button(
             "provider-confirm",
-            "削除",
-            "削除",
+            tr(lang, "削除"),
+            tr(lang, "削除"),
             true,
             t.destructive,
             Color::WHITE,
@@ -337,11 +341,14 @@ fn confirm(label: &str, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
                         .color(t.foreground),
                 )
                 .child(
-                    text("config.json からプロバイダーを削除します。この操作は取り消せません。")
-                        .w_full()
-                        .wrap()
-                        .font(type_scale::base())
-                        .color(t.foreground_muted),
+                    text(tr(
+                        lang,
+                        "config.json からプロバイダーを削除します。この操作は取り消せません。",
+                    ))
+                    .w_full()
+                    .wrap()
+                    .font(type_scale::base())
+                    .color(t.foreground_muted),
                 ),
         )
         .footer(actions)

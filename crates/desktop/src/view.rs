@@ -21,6 +21,7 @@ mod setup;
 mod sidebar;
 mod tracks;
 mod workspace;
+pub(crate) use sidebar::nav_row_with_icon;
 pub(crate) use workspace::provider_icon;
 
 #[cfg(test)]
@@ -70,6 +71,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     theme::install_appearance(theme::Appearance::from_settings(&state.settings));
     let system_dark = cx.system_dark();
     let t = theme::theme(state.theme_preference.is_dark(system_dark));
+    state.sync_plugin_navigation(state.sidebar_visible());
     let plugin_theme = theme::PluginTheme::new(t.dark, theme::appearance());
     if state.plugin_theme.replace(plugin_theme) != plugin_theme {
         state.notify_plugin_workspace();
@@ -98,12 +100,16 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     };
     let mut layer = Vec::new();
     let body = match state.page {
-        Page::Workspace | Page::History | Page::Schedules => {
+        Page::Workspace | Page::History | Page::Schedules | Page::PluginScreen(_) => {
             let sidebar = state
                 .sidebar_visible()
                 .then(|| sidebar::sidebar(state, t, &kit, chrome, &mut layer));
-            let content = if matches!(state.page, Page::History | Page::Schedules) {
-                let pane = if state.page == Page::Schedules {
+            let content = if state.page == Page::Workspace {
+                workspace::main_pane(state, t, &kit, chrome, &mut layer)
+            } else {
+                let pane = if let Page::PluginScreen(route) = &state.page {
+                    plugin_screen(state, route, t, chrome)
+                } else if state.page == Page::Schedules {
                     schedules::schedules_pane(state, t, chrome)
                 } else {
                     history::history_pane(state, t, chrome)
@@ -112,13 +118,11 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                     col()
                         .w_full()
                         .h_full()
-                        .child(workspace::focus_bar(t))
+                        .child(workspace::focus_bar(t, state.settings.lang()))
                         .child(pane)
                 } else {
                     pane
                 }
-            } else {
-                workspace::main_pane(state, t, &kit, chrome, &mut layer)
             };
             row()
                 .key("desktop-body")
@@ -137,7 +141,13 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         let compact = cx
             .layout_with("paseo-root", |rect| rect[2] < 600.0)
             .unwrap_or(false);
-        layer.push(composer::autocomplete(popup, width, compact, t));
+        layer.push(composer::autocomplete(
+            state.settings.lang(),
+            popup,
+            width,
+            compact,
+            t,
+        ));
     }
     command_center::command_center(state, t, &kit, &mut layer);
     crate::sidebar_archive::overlay(state, t, &kit, &mut layer);
@@ -145,7 +155,13 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     onboarding::overlay(state, t, &kit, &mut layer);
     crate::commit::overlay(state, t, &kit, &mut layer);
     if let Some(lightbox) = &state.compose.lightbox {
-        composer::lightbox(lightbox, cx.window_size(), t, &mut layer);
+        composer::lightbox(
+            state.settings.lang(),
+            lightbox,
+            cx.window_size(),
+            t,
+            &mut layer,
+        );
     }
     add_project::overlay(state, t, &kit, &mut layer);
     crate::import_session_view::overlay(state, t, &kit, &mut layer);
@@ -248,6 +264,76 @@ impl Chrome {
             8.0
         }
     }
+}
+
+fn plugin_screen(
+    state: &State,
+    route: &crate::state::PluginScreenRoute,
+    t: &Theme,
+    chrome: Chrome,
+) -> El {
+    let lang = state.settings.lang();
+    let (title, body) = crate::plugin_view::screen_content(state, route, t);
+    let sidebar_visible = state.sidebar_visible();
+    let mut header = row()
+        .key("plugin-screen-header")
+        .role("toolbar")
+        .label(title.clone())
+        .w_full()
+        .h(metrics::HEADER_HEIGHT)
+        .pl(if sidebar_visible {
+            12.0
+        } else {
+            chrome.content_start()
+        })
+        .pr(12.0)
+        .gap(8.0)
+        .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
+        .window_drag();
+    if !sidebar_visible {
+        header.push_child(sidebar::sidebar_toggle(state, t));
+        header.push_child(sidebar::connection_status(state, t));
+    }
+    header.push_child(
+        text(title.clone())
+            .key("plugin-screen-title")
+            .font(type_scale::base_light())
+            .color(t.foreground)
+            .shrink()
+            .truncate(),
+    );
+    header.push_child(el().grow(1.0));
+    header.push_child(
+        icon_button(
+            "plugin-surface-close",
+            &crate::icons::X,
+            crate::i18n::tr(lang, "プラグインを閉じる"),
+            metrics::HEADER_BUTTON,
+            18.0,
+            t.foreground_muted,
+            t,
+        )
+        .help(crate::i18n::tr(lang, "閉じる"))
+        .on_press(State::close_plugin_screen),
+    );
+    col()
+        .key("plugin-screen")
+        .role("region")
+        .label(title)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h_full()
+        .fill(t.surface0)
+        .child(header)
+        .children(
+            state
+                .visible_error
+                .as_ref()
+                .map(|error| error_banner(error, t)),
+        )
+        .children(body)
 }
 
 /// A square icon-only button: upstream's header toggles (26 pt) and toolbar buttons (28 pt).

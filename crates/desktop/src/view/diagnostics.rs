@@ -1,4 +1,5 @@
 //! Support dialogs share Rune's modal focus boundary and Escape handling.
+use crate::i18n::tr;
 use rune::{El, ScrollSpec, col, row, text};
 use rune_kit::{Dialog, Kit};
 
@@ -18,6 +19,7 @@ fn heading(label: String, t: &Theme) -> El {
 }
 
 pub(super) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) {
+    let lang = state.settings.lang();
     let Some(kind) = state.support.dialog else {
         return;
     };
@@ -26,9 +28,11 @@ pub(super) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
     let (key, title) = match kind {
         Kind::Shortcuts => {
             let mut previous = None;
-            for (group, label, chord) in crate::shortcuts::help_rows() {
+            for binding in crate::shortcuts::rows() {
+                let (group, label) = (binding.section, binding.label);
+                let chord = binding.keys(&state.prefs).unwrap_or_else(|| tr(lang, "未設定").to_owned());
                 if previous != Some(group) {
-                    content = content.child(heading(group.to_owned(), t));
+                    content = content.child(heading(tr(lang, group).to_owned(), t));
                     previous = Some(group);
                 }
                 content = content.child(
@@ -36,7 +40,7 @@ pub(super) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
                         .w_full()
                         .gap(12.0)
                         .child(
-                            text(label)
+                            text(tr(lang, label))
                                 .grow(1.0)
                                 .font(type_scale::sm())
                                 .color(t.foreground_muted),
@@ -44,7 +48,10 @@ pub(super) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
                         .child(text(chord).font(type_scale::sm()).color(t.foreground)),
                 );
             }
-            ("keyboard-shortcuts-dialog", "キーボードショートカット")
+            (
+                "keyboard-shortcuts-dialog",
+                tr(lang, "キーボードショートカット"),
+            )
         }
         Kind::Diagnostics => {
             for (section, body) in diagnostics::sections(state) {
@@ -59,8 +66,8 @@ pub(super) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
             actions = actions
                 .child(action_button(
                     "diagnostics-retry",
-                    "再試行",
-                    "再試行",
+                    tr(lang, "再試行"),
+                    tr(lang, "再試行"),
                     true,
                     t.surface3,
                     t.foreground,
@@ -68,23 +75,23 @@ pub(super) fn overlay(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) 
                 ))
                 .child(action_button(
                     "diagnostics-copy",
-                    "レポートをコピー",
-                    "レポートをコピー",
+                    tr(lang, "レポートをコピー"),
+                    tr(lang, "レポートをコピー"),
                     true,
                     t.surface3,
                     t.foreground,
-                    |state, tx| {
+                    move |state, tx| {
                         tx.copy(diagnostics::report_text(state));
-                        crate::sidebar_archive::toast(state, "レポートをコピーしました");
+                        crate::sidebar_archive::toast(state, tr(lang, "レポートをコピーしました"));
                     },
                 ));
-            ("diagnostics-dialog", "診断")
+            ("diagnostics-dialog", tr(lang, "診断"))
         }
     };
     actions = actions.child(action_button(
         "support-close",
-        "閉じる",
-        "閉じる",
+        tr(lang, "閉じる"),
+        tr(lang, "閉じる"),
         true,
         t.surface3,
         t.foreground,

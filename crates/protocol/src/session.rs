@@ -1127,6 +1127,24 @@ pub struct DaemonConfigReloadResponsePayload {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct DaemonGetPairingOfferRequestPayload {
+    pub request_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonGetPairingOfferResponsePayload {
+    pub request_id: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub qr: OptionalNullable<String>,
+    pub relay_enabled: bool,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct DaemonGetStatusRequestPayload {
     pub request_id: String,
     #[serde(
@@ -1735,6 +1753,8 @@ pub enum SessionInboundMessage {
     SetDaemonConfig(Box<SetDaemonConfigRequestPayload>),
     #[serde(rename = "daemon.config.reload.request")]
     DaemonConfigReload(Box<DaemonConfigReloadRequestPayload>),
+    #[serde(rename = "daemon.get_pairing_offer.request")]
+    DaemonGetPairingOffer(Box<DaemonGetPairingOfferRequestPayload>),
     #[serde(rename = "daemon.get_status.request")]
     DaemonGetStatus(Box<DaemonGetStatusRequestPayload>),
     #[serde(rename = "shutdown_server_request")]
@@ -2502,6 +2522,10 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "daemon.config.reload.response")]
     DaemonConfigReloadResponse {
         payload: Box<DaemonConfigReloadResponsePayload>,
+    },
+    #[serde(rename = "daemon.get_pairing_offer.response")]
+    DaemonGetPairingOfferResponse {
+        payload: Box<DaemonGetPairingOfferResponsePayload>,
     },
     #[serde(rename = "daemon.get_status.response")]
     DaemonGetStatusResponse {
@@ -5125,6 +5149,7 @@ pub fn read_ws_inbound(text: &str) -> WireDecodeResult<WireRead<WSInboundMessage
                         | "daemon.tailscale.set.request"
                         | "set_daemon_config_request"
                         | "daemon.config.reload.request"
+                        | "daemon.get_pairing_offer.request"
                         | "daemon.get_status.request"
                         | "shutdown_server_request"
                         | "list_provider_features_request"
@@ -5379,6 +5404,7 @@ pub fn read_ws_outbound(text: &str) -> WireDecodeResult<WireRead<WSOutboundMessa
                     | "tunnel.exposure.changed"
                     | "set_daemon_config_response"
                     | "daemon.config.reload.response"
+                    | "daemon.get_pairing_offer.response"
                     | "daemon.get_status.response"
                     | "list_provider_features_response"
                     | "list_available_providers_response"
@@ -5792,6 +5818,7 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         | SessionInboundMessage::HostsLinkAck(_) => None,
         SessionInboundMessage::SetDaemonConfig(payload) => Some(&payload.request_id),
         SessionInboundMessage::DaemonConfigReload(payload) => Some(&payload.request_id),
+        SessionInboundMessage::DaemonGetPairingOffer(payload) => Some(&payload.request_id),
         SessionInboundMessage::DaemonGetStatus(payload) => Some(&payload.request_id),
         SessionInboundMessage::ShutdownServer(payload) => Some(&payload.request_id),
         SessionInboundMessage::ListProviderFeatures(payload) => Some(&payload.request_id),

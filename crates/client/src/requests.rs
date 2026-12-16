@@ -1204,6 +1204,14 @@ pub fn daemon_config_reload_request(request_id: &str) -> SessionInboundMessage {
     }))
 }
 
+pub fn daemon_pairing_offer_request(request_id: &str) -> SessionInboundMessage {
+    SessionInboundMessage::DaemonGetPairingOffer(Box::new(
+        paseo_protocol::DaemonGetPairingOfferRequestPayload {
+            request_id: request_id.to_owned(),
+        },
+    ))
+}
+
 pub fn daemon_status_request(request_id: &str, include_providers: bool) -> SessionInboundMessage {
     SessionInboundMessage::DaemonGetStatus(Box::new(DaemonGetStatusRequestPayload {
         request_id: request_id.to_owned(),
@@ -1711,6 +1719,18 @@ mod tests {
     use super::*;
     use paseo_protocol::{WSInboundMessage, encode_ws_inbound};
     use serde_json::{Value, json};
+
+    #[test]
+    fn restart_server_closes_terminals_when_requested() {
+        assert_eq!(
+            wire(restart_server_request(
+                "r",
+                Some("settings".into()),
+                Some(true)
+            )),
+            json!({"type":"restart_server_request","requestId":"r","reason":"settings","killTerminals":true})
+        );
+    }
 
     #[test]
     fn archive_list_omits_unset_filters() {

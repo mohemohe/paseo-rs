@@ -1,7 +1,11 @@
 //! Plugin glyphs shared by composer pills, tabs and menu rows.
+#[path = "provider_icons.rs"]
+mod provider_icons;
+use provider_icons::{builtin_provider_icon_svg, provider_icon_svg};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::rc::Rc;
 
 use paseo_plugin_ui::PluginIcon;
 use rune::{Color, El, Image, el, icon};
@@ -20,11 +24,74 @@ struct Key {
 // while visible, releasing stale theme and scale variants after a frame.
 #[derive(Default)]
 pub(crate) struct GlyphCache {
+    snapshots: RefCell<HashMap<String, HashMap<String, String>>>,
     scale: Cell<f32>,
     images: RefCell<HashMap<Key, (Image, bool)>>,
 }
 
+pub(crate) fn snapshot_icons<M>(
+    entries: &[paseo_protocol::ProviderSnapshotEntry<M>],
+) -> HashMap<String, String> {
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let svg = entry.icon_svg.as_ref()?;
+            paseo_plugin_ui::validate_icon_svg(svg).then(|| (entry.provider.clone(), svg.clone()))
+        })
+        .collect()
+}
+
+// All panel surfaces share the same tree renderer, including timeline and settings.
+// Scope its image handles to this window's synchronous view pass.
+struct Frame {
+    glyphs: Rc<GlyphCache>,
+    images: Rc<rune::ImageCache>,
+}
+
+thread_local! {
+    static FRAME: RefCell<Option<Frame>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn with_frame(state: &State, draw: impl FnOnce() -> El) -> El {
+    let previous = FRAME.replace(Some(Frame {
+        glyphs: state.plugin_icons.clone(),
+        images: state.compose.image_cache.clone(),
+    }));
+    let result = draw();
+    FRAME.set(previous);
+    result
+}
+
+fn provider_svg<'a>(
+    provider: &str,
+    snapshot: Option<&'a HashMap<String, String>>,
+) -> Option<&'a str> {
+    builtin_provider_icon_svg(provider)
+        .or_else(|| snapshot?.get(provider).map(String::as_str))
+        .or_else(|| provider_icon_svg(provider))
+}
+
+fn resolve_provider(provider: &str, host: Option<&str>, size: f32, ink: Color) -> Glyph {
+    FRAME.with_borrow(|frame| {
+        if let Some(frame) = frame {
+            let snapshots = frame.glyphs.snapshots.borrow();
+            let snapshot = host.and_then(|id| snapshots.get(id));
+            if let Some(svg) = provider_svg(provider, snapshot) {
+                let image = frame.glyphs.image(&frame.images, svg, size, ink);
+                if image.is_ready() && image.error().is_none() {
+                    return Glyph::Raster(image);
+                }
+            }
+        }
+        Glyph::Symbol(&icons::BOT)
+    })
+}
+
 impl GlyphCache {
+    pub(crate) fn replace_snapshot(&self, host: &str, icons: HashMap<String, String>) {
+        self.snapshots.borrow_mut().insert(host.to_owned(), icons);
+    }
+
     pub(crate) fn begin_frame(&self, scale: f32) {
         self.scale.set(scale);
         self.images
@@ -49,6 +116,21 @@ impl GlyphCache {
         });
         *used = true;
         image.clone()
+    }
+}
+
+// Headless snapshots can capture the first frame before the image worker finishes.
+pub(crate) fn prepare_scene_icons(
+    glyphs: &GlyphCache,
+    cache: &rune::ImageCache,
+    providers: &[&str],
+) {
+    glyphs.begin_frame(1.);
+    for svg in providers.iter().filter_map(|id| provider_icon_svg(id)) {
+        glyphs
+            .image(cache, svg, 32., crate::theme::theme(true).foreground)
+            .wait()
+            .expect("provider scene SVG");
     }
 }
 
@@ -96,6 +178,15 @@ pub(crate) fn glyph(state: &State, source: Option<&PluginIcon>, size: f32, ink: 
     }
 }
 
+pub(crate) fn provider_glyph(provider: &str, host: Option<&str>, size: f32, ink: Color) -> El {
+    match resolve_provider(provider, host, size, ink) {
+        Glyph::Symbol(symbol) => icon(symbol, size).color(ink),
+        Glyph::Raster(image) => el()
+            .size(size, size)
+            .pixels_fit(image.pixels(), rune::SurfaceFit::Fit),
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn counter_icon() -> PluginIcon {
     let source = include_str!(
@@ -126,6 +217,53 @@ mod tests {
             panic!("invalid raster")
         };
         assert_eq!(symbol.name, icons::BLOCKS.name);
+    }
+
+    #[test]
+    fn provider_icon_precedence() {
+        let snapshot = HashMap::from([
+            ("claude".into(), "custom".into()),
+            ("cursor".into(), "custom".into()),
+        ]);
+        assert_eq!(
+            provider_svg("claude", Some(&snapshot)),
+            builtin_provider_icon_svg("claude")
+        );
+        assert_eq!(provider_svg("cursor", Some(&snapshot)), Some("custom"));
+        assert_eq!(provider_svg("cursor", None), provider_icon_svg("cursor"));
+        assert_eq!(provider_svg("Cursor", Some(&snapshot)), None);
+    }
+
+    #[test]
+    fn provider_icon_snapshot_is_validated_and_host_scoped() {
+        let state = State::default();
+        state.plugin_icons.begin_frame(1.);
+        let svg = r#"<svg viewBox="0 0 24 24"><path d="M4 4h16v16H4z"/></svg>"#;
+        let entries: Vec<paseo_protocol::ProviderSnapshotEntry> =
+            serde_json::from_value(serde_json::json!([
+                {"provider":"custom","status":"ready","iconSvg":svg},
+                {"provider":"unsafe","status":"ready","iconSvg":"<svg><script/></svg>"}
+            ]))
+            .unwrap();
+        let icons = snapshot_icons(&entries);
+        assert_eq!(icons.len(), 1);
+        state.plugin_icons.replace_snapshot("a", icons);
+        state
+            .plugin_icons
+            .image(&state.compose.image_cache, svg, 24., Color::WHITE)
+            .wait()
+            .unwrap();
+        with_frame(&state, || {
+            let resolve = |host| resolve_provider("custom", Some(host), 24., Color::WHITE);
+            assert!(matches!(resolve("a"), Glyph::Raster(_)));
+            let Glyph::Symbol(symbol) = resolve("b") else {
+                panic!("unexpected cross-host icon")
+            };
+            assert_eq!(symbol.name, icons::BOT.name);
+            state.plugin_icons.replace_snapshot("a", HashMap::new());
+            assert!(matches!(resolve("a"), Glyph::Symbol(_)));
+            el()
+        });
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use crate::host::{HostStateHandle, type_error};
-use crate::types::{HostComponentKind, NeutralNode};
+use crate::types::{ConsoleStream, HostComponentKind, NeutralNode, PluginUiEvent, emit_event};
 use boa_engine::object::JsObject;
 use boa_engine::object::builtins::JsFunction;
 use boa_engine::property::PropertyKey;
@@ -125,10 +125,12 @@ fn neutralize_element(
         "Text" | "ActivityIndicator" => HostComponentKind::Text,
         "Pressable" => HostComponentKind::Pressable,
         "Markdown" => HostComponentKind::Markdown,
+        "SidebarRow" => HostComponentKind::SidebarRow,
         "ExternalLink" => HostComponentKind::ExternalLink,
         "SettingsSection" => HostComponentKind::SettingsSection,
         "SettingsAction" => HostComponentKind::SettingsAction,
         "SettingsSwitch" => HostComponentKind::SettingsSwitch,
+        "ProviderIcon" => HostComponentKind::ProviderIcon,
         other => {
             return Err(type_error(format!(
                 "unsupported host component {other:?} in plugin UI"
@@ -141,20 +143,114 @@ fn neutralize_element(
         .map(|value| value.to_std_string_escaped())
         .filter(|_| !key_value.is_null() && !key_value.is_undefined());
     let props_value = object.get(js_string!("props"), context)?;
-    let Some(props_object) = props_value.as_object() else {
+    let props_object = props_value
+        .as_object()
+        .unwrap_or_else(|| JsObject::with_object_proto(context.intrinsics()));
+    let mut props = BTreeMap::new();
+    if component == HostComponentKind::SidebarRow {
+        let handle = HostStateHandle::get(context)?;
+        let title = {
+            let state = handle.0.borrow();
+            state
+                .instances
+                .get(&instance_id)
+                .and_then(|i| state.sidebar_header_items.get(&i.registration_id))
+                .map(|item| item.metadata.title.clone())
+                .unwrap_or_default()
+        };
+        let label = props_object
+            .get(js_string!("label"), context)?
+            .as_string()
+            .map(|s| s.to_std_string_escaped())
+            .unwrap_or(title);
+        props.insert("label".into(), Value::String(label));
+        props.insert(
+            "active".into(),
+            Value::Bool(
+                props_object
+                    .get(js_string!("active"), context)?
+                    .to_boolean(),
+            ),
+        );
+        match crate::host::parse_icon(&props_object, context) {
+            Ok(Some(icon)) => {
+                props.insert("icon".into(), serde_json::json!(icon));
+            }
+            Ok(None) => {}
+            Err(_) => {
+                let mut state = handle.0.borrow_mut();
+                if !state.warned_invalid_sidebar_icon {
+                    state.warned_invalid_sidebar_icon = true;
+                    emit_event(
+                        &state.shared,
+                        PluginUiEvent::Console {
+                            stream: ConsoleStream::Stderr,
+                            message: "SidebarRow omitted an unsupported icon".into(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+    if component == HostComponentKind::ProviderIcon {
+        let provider = props_object
+            .get(js_string!("provider"), context)?
+            .as_string()
+            .map(|s| s.to_std_string_escaped());
+        let Some(provider) = provider.filter(|id| !id.trim().is_empty()) else {
+            let handle = HostStateHandle::get(context)?;
+            let mut state = handle.0.borrow_mut();
+            if !state.warned_invalid_provider_icon {
+                state.warned_invalid_provider_icon = true;
+                emit_event(
+                    &state.shared,
+                    PluginUiEvent::Console {
+                        stream: ConsoleStream::Stderr,
+                        message: "ProviderIcon requires a non-empty provider string".into(),
+                    },
+                );
+            }
+            return Ok(NeutralNode::Empty);
+        };
+        props.insert("provider".into(), Value::String(provider));
+        let size = props_object.get(js_string!("size"), context)?;
+        let size = if size.as_number().is_some_and(|n| n.is_finite() && n >= 0.0) {
+            size.to_json(context)?.unwrap_or(Value::from(24))
+        } else {
+            Value::from(24)
+        };
+        props.insert("size".into(), size);
+        for name in ["hostId", "color"] {
+            if let Some(s) = props_object
+                .get(boa_engine::JsString::from(name), context)?
+                .as_string()
+            {
+                props.insert(name.into(), Value::String(s.to_std_string_escaped()));
+            }
+        }
+        if !props.contains_key("hostId") {
+            let handle = HostStateHandle::get(context)?;
+            let state = handle.0.borrow();
+            if let Some(instance) = state.instances.get(&instance_id)
+                && !instance.input.host_id.is_empty()
+            {
+                props.insert(
+                    "hostId".into(),
+                    Value::String(instance.input.host_id.clone()),
+                );
+            }
+        }
         return Ok(NeutralNode::Element {
             component,
             key,
-            props: BTreeMap::new(),
+            props,
             style: BTreeMap::new(),
             accessibility_role: None,
             accessibility_label: None,
             events: BTreeMap::new(),
             children: Vec::new(),
         });
-    };
-
-    let mut props = BTreeMap::new();
+    }
     let mut style = BTreeMap::new();
     let mut events = BTreeMap::new();
     let mut accessibility_role = None;
@@ -167,6 +263,10 @@ fn neutralize_element(
             PropertyKey::Index(index) => index.get().to_string(),
             PropertyKey::Symbol(_) => continue,
         };
+        if component == HostComponentKind::SidebarRow && !matches!(name.as_str(), "id" | "onPress")
+        {
+            continue;
+        }
         let value = props_object.get(key_name, context)?;
         match name.as_str() {
             "children" => children_values.push(value),

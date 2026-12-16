@@ -91,9 +91,26 @@ pub struct TimelineRenderInput {
     pub platform: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginScreen {
+    pub id: String,
+    /// None for titles computed from route parameters.
+    pub title: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginSidebarHeaderItem {
+    pub id: String,
+    pub title: String,
+}
+
 /// Current active contribution snapshot maintained by the worker.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PluginContributions {
+    #[serde(default)]
+    pub screens: Vec<PluginScreen>,
+    #[serde(default)]
+    pub sidebar_header_items: Vec<PluginSidebarHeaderItem>,
     #[serde(default)]
     pub settings_screens: Vec<SettingsScreenContribution>,
     #[serde(default)]
@@ -161,10 +178,12 @@ pub enum HostComponentKind {
     Text,
     Pressable,
     Markdown,
+    SidebarRow,
     ExternalLink,
     SettingsSection,
     SettingsAction,
     SettingsSwitch,
+    ProviderIcon,
 }
 
 /// One owned UI tree node. Event callbacks are represented only by opaque IDs;
@@ -207,8 +226,13 @@ pub struct PanelRenderInput {
     pub location: String,
     pub workspace_id: String,
     pub workspace_name: String,
+    #[serde(default)]
+    pub agent_id: Option<String>,
     pub theme: PanelTheme,
     pub layout: PanelLayout,
+    /// Supply only the route belonging to this server and plugin installation.
+    #[serde(default)]
+    pub current_screen: Option<(String, BTreeMap<String, String>)>,
     pub browser_available: bool,
 }
 
@@ -221,8 +245,10 @@ impl PanelRenderInput {
             workspace_id,
             location: "workspace".into(),
             workspace_name: workspace_name.into(),
+            agent_id: None,
             theme: PanelTheme::default(),
             layout: PanelLayout::default(),
+            current_screen: None,
             browser_available: true,
         }
     }
@@ -283,6 +309,13 @@ pub enum PluginUiEvent {
     },
     PanelRendered {
         tree: NeutralUiTree,
+    },
+    OpenScreenRequested {
+        screen_id: String,
+        params: BTreeMap<String, String>,
+    },
+    OpenExternalUrlRequested {
+        url: String,
     },
     OpenPanelRequested {
         agent_id: Option<String>,

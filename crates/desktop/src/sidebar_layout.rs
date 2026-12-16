@@ -1,5 +1,6 @@
 //! Sidebar display preferences and the ordered, visible rows shared by the view and navigation.
 use crate::{
+    i18n::{Lang, tr},
     sidebar_actions::PINNED_GROUP,
     sidebar_model::{
         GroupVisibility, ProjectGroup, StatusBucket, agent_bucket, compare_created_desc,
@@ -140,14 +141,14 @@ pub(crate) enum Bucket {
 }
 
 impl Bucket {
-    pub fn header(self) -> (&'static str, &'static str) {
+    pub fn header(self, lang: Lang) -> (&'static str, &'static str) {
         match self {
-            Self::NeedsInput => ("needs_input", "入力待ち"),
-            Self::Failed => ("failed", "失敗"),
-            Self::Attention => ("attention", "レビュー待ち"),
-            Self::Running => ("running", "実行中"),
-            Self::Waiting => ("waiting", "待機中"),
-            Self::Done => ("done", "完了"),
+            Self::NeedsInput => ("needs_input", StatusBucket::NeedsInput.label(lang)),
+            Self::Failed => ("failed", StatusBucket::Failed.label(lang)),
+            Self::Attention => ("attention", StatusBucket::Attention.label(lang)),
+            Self::Running => ("running", StatusBucket::Running.label(lang)),
+            Self::Waiting => ("waiting", tr(lang, "待機中")),
+            Self::Done => ("done", StatusBucket::Done.label(lang)),
         }
     }
 }
@@ -332,11 +333,15 @@ pub(crate) fn reorder(state: &mut State, source: &SidebarDrag, target: &SidebarD
             }
             (Pin(_), Header::Pinned) => {}
             (Child(key, _), Header::Project(p))
-                if *key == p.avatar_key && state.sidebar_layout.effective_sort() == Sort::Manual => {}
+                if *key == p.avatar_key
+                    && state.sidebar_layout.effective_sort() == Sort::Manual => {}
             _ => continue,
         }
         visible.extend(
-            block.rows.visible.into_iter()
+            block
+                .rows
+                .visible
+                .into_iter()
                 .map(|w| format!("{server}:{}", w.id)),
         );
     }
@@ -373,10 +378,15 @@ pub(crate) fn reorder(state: &mut State, source: &SidebarDrag, target: &SidebarD
 fn sort_project(group: &mut ProjectGroup<'_>, state: &State) {
     let sort = state.sidebar_layout.effective_sort();
     if sort == Sort::Manual
-        && let Some(keys) = state.sidebar_order.workspace_order_by_project.get(&group.avatar_key)
+        && let Some(keys) = state
+            .sidebar_order
+            .workspace_order_by_project
+            .get(&group.avatar_key)
     {
         let server = crate::state::host_id(state).unwrap_or_default();
-        rank_by(&mut group.workspaces, keys, true, |w| format!("{server}:{}", w.id));
+        rank_by(&mut group.workspaces, keys, true, |w| {
+            format!("{server}:{}", w.id)
+        });
     } else if sort == Sort::LastPrompt {
         group
             .workspaces
@@ -537,7 +547,10 @@ pub(crate) fn projected_blocks<'a>(state: &'a State, clip: bool) -> Vec<Block<'a
             sort_rows(&mut rows, Sort::Status);
             for chunk in rows.chunk_by(|a, b| bucket(a) == bucket(b)) {
                 let status = bucket(chunk[0]);
-                let rows = if collapsed.groups.contains(status.header().0) {
+                let rows = if collapsed
+                    .groups
+                    .contains(status.header(state.settings.lang()).0)
+                {
                     vec![]
                 } else {
                     chunk.to_vec()

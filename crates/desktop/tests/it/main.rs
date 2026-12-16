@@ -23,6 +23,8 @@ mod file_tab_bridge;
 mod headless_snapshots;
 mod owned_subscriptions;
 mod permission_detail;
+#[cfg(debug_assertions)]
+mod plugin_greeting;
 mod plugin_panel;
 mod plugin_panel_workspace;
 mod plugin_settings;

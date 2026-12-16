@@ -1,6 +1,7 @@
 //! Keep the whole prompt laid out for measurement, selection and resizing. Only
 //! its viewport is capped, leaving the disclosure and trailing actions in flow.
 use super::{El, State, Theme, col, el, row, text, toggle_timeline_row, type_scale};
+use crate::i18n::tr;
 
 const PREVIEW_HEIGHT: f32 = 240.0;
 
@@ -58,10 +59,11 @@ pub(super) fn append(
     }
     bubble.push_child(preview);
     if overflowing {
+        let lang = state.settings.lang();
         let label = if expanded {
-            "折りたたむ"
+            tr(lang, "折りたたむ")
         } else {
-            "もっと見る"
+            tr(lang, "もっと見る")
         };
         let trigger = format!("{key}-toggle");
         let button = el()

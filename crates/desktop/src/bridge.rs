@@ -74,6 +74,8 @@ use crate::timeline::{
     UnknownDetail, UnknownValue,
 };
 
+mod host_devices;
+mod host_remote_data;
 mod host_settings;
 #[cfg(test)]
 mod tls_endpoints;
@@ -520,6 +522,7 @@ pub enum BridgeCommand {
     Branch(BranchQuery),
     ListArchivedWorkspaces {
         query: Option<String>,
+        include_background: Option<bool>,
         reply: ProjectReply<Result<Vec<paseo_protocol::ArchivedWorkspacePayload>, String>>,
     },
     RecoverWorkspace {
@@ -540,6 +543,7 @@ pub enum BridgeCommand {
         name: String,
     },
     RestartDaemon {
+        kill_terminals: bool,
         server_id: String,
     },
     UpdateDaemon {
@@ -560,7 +564,11 @@ pub enum BridgeCommand {
         server_id: String,
         registration_id: String,
     },
+    FetchHostRemoteData { server_id: String },
     FetchRemoteSettings { server_id: String },
+    SetHostDaemonConfig { server_id: String, patch: serde_json::Value },
+    FetchHostDevices { server_id: String },
+    SetHostTailscale { server_id: String, enabled: bool, confirmed: Option<bool> },
     SetRemotePluginsEnabled { server_id: String, enabled: bool },
     FetchHostProviders { server_id: String },
     RefreshHostProvider { server_id: String, provider: String },
@@ -647,13 +655,17 @@ pub enum BridgeCommand {
         plugin_id: String,
     },
     PluginTimelineRows(crate::state::PluginRows),
+    PluginNavigation {
+        sidebar_visible: bool,
+        current_screen: Option<crate::state::PluginScreenRoute>,
+    },
     /// Update the workspace identity supplied to plugin workspace-panel rendering.
     PluginWorkspaceInput {
         theme: crate::theme::PluginTheme,
         host_label: String,
         workspace_id: String,
         workspace_name: String,
-        open_panels: BTreeSet<(String, String, String)>,
+        open_panels: crate::state::OpenPluginPanels,
     },
     /// Dispatch one press against an exact previously rendered plugin tree revision.
     DispatchPluginUiEvent {
@@ -859,6 +871,7 @@ impl std::fmt::Debug for BridgeCommand {
                 .debug_struct("FetchPluginLogs")
                 .field("plugin_id", plugin_id)
                 .finish(),
+            Self::PluginNavigation { .. } => formatter.write_str("PluginNavigation"),
             Self::PluginTimelineRows(rows) => formatter
                 .debug_tuple("PluginTimelineRows")
                 .field(&rows.len())
@@ -936,11 +949,15 @@ impl std::fmt::Debug for BridgeCommand {
                 .debug_struct("CreateWorkspace")
                 .field("project_id", project_id)
                 .finish_non_exhaustive(),
-            Self::RestartDaemon { server_id } => formatter
+            Self::RestartDaemon { server_id, .. } => formatter
                 .debug_struct("RestartDaemon")
                 .field("server_id", server_id)
                 .finish(),
             Self::UpdateDaemon { .. } => formatter.write_str("UpdateDaemon"),
+            Self::SetHostDaemonConfig { .. } => formatter.write_str("SetHostDaemonConfig"),
+            Self::FetchHostDevices { .. } => formatter.write_str("FetchHostDevices"),
+            Self::SetHostTailscale { .. } => formatter.write_str("SetHostTailscale"),
+            Self::FetchHostRemoteData { .. } => formatter.write_str("FetchHostRemoteData"),
             Self::FetchRemoteSettings { .. } => formatter.write_str("FetchRemoteSettings"),
             Self::SetRemotePluginsEnabled { .. } => formatter.write_str("SetRemotePluginsEnabled"),
             Self::FetchHostProviders { .. } => formatter.write_str("FetchHostProviders"),
@@ -1841,10 +1858,14 @@ pub enum BridgeEvent {
     DaemonRestart { server_id: String, result: Result<(), String> },
     DaemonUpdateProgress { server_id: String, phase: paseo_protocol::DaemonUpdatePhase },
     DaemonUpdate { server_id: String, result: Result<String, String> },
+    HostRemoteData { server_id: String, data: Box<crate::state::host_remote_data::HostRemoteData> },
+    HostDaemonConfig { server_id: String, result: Result<Value, String> },
+    HostDevices { server_id: String, part: crate::state::DevicePart },
+    ManagerConfigChanged { server_id: String, config: Value },
     RemoteSettings {
         server_id: String,
         info: Option<crate::state::ServerInfoView>,
-        plugins_enabled: Result<bool, String>,
+        config: Result<Value, String>,
     },
     HostProviders {
         server_id: String,
@@ -2004,12 +2025,14 @@ pub enum BridgeEvent {
         code: Option<String>,
         message: String,
     },
-    /// Owned UI-safe projection for all live plugin client runtimes and workspace panels.
+    OpenPluginScreen(crate::state::PluginScreenRoute),
+    OpenPluginUrl(String),
     OpenPluginPanel {
         plugin_id: String,
         panel_id: String,
         workspace_id: Option<String>,
         agent_id: Option<String>,
+        agent_panel: bool,
         location: String,
     },
     OpenPluginBrowser {
@@ -2082,10 +2105,17 @@ pub enum BridgeEvent {
     },
     /// Enabled providers in snapshot order, plus any explicit Claude disable.
     ProvidersLoaded {
+        server_id: String,
+        icons: std::collections::HashMap<String, String>,
         generation: u64,
         hash: Option<String>,
         catalogs: Vec<ProviderCatalog>,
         claude_disabled: bool,
+    },
+    ProviderIconsHydrated {
+        server_id: String,
+        hash: String,
+        icons: HashMap<String, String>,
     },
     ProvidersNotModified {
         generation: u64,
@@ -2427,6 +2457,7 @@ impl TimelineRead {
 }
 
 struct DirectoryState {
+    provider_icon_hash: Option<String>,
     prs: crate::bridge_sidebar::SidebarPrs,
     checkouts: BTreeMap<String, CheckoutFacts>,
     workspaces: BTreeMap<String, WorkspaceDescriptor>,
@@ -2474,6 +2505,7 @@ impl DirectoryState {
         agent_subscription: DirectorySubscription,
     ) -> Self {
         Self {
+            provider_icon_hash: None,
             prs: Default::default(),
             checkouts: BTreeMap::new(),
             workspaces: BTreeMap::new(),
@@ -3444,6 +3476,7 @@ pub(crate) enum ControlCommand {
     Branch(BranchQuery, BridgeWaker),
     ListArchivedWorkspaces(
         Option<String>,
+        Option<bool>,
         ProjectReply<Result<Vec<paseo_protocol::ArchivedWorkspacePayload>, String>>,
         BridgeWaker,
     ),
@@ -3482,7 +3515,8 @@ pub(crate) enum ControlCommand {
     },
     FetchProviders {
         generation: u64,
-        if_none_match: Option<String>,
+        cached_hash: Option<String>,
+        icon_hash: Option<String>,
         cwd: Option<String>,
     },
     FetchDraftControls(DraftControlsQuery),
@@ -3821,6 +3855,7 @@ fn event_stream_error(
 
 #[derive(Default)]
 struct ReconnectState {
+    provider_icon_hashes: HashMap<String, String>,
     role: crate::live::WindowRole,
     daemon: DaemonLifecycle,
     host_id: String,
@@ -4242,7 +4277,8 @@ fn drain_disconnected_commands(
             Ok(
                 command @ (BridgeCommand::RestartDaemon { .. }
                 | BridgeCommand::UpdateDaemon { .. }
-                | BridgeCommand::FetchRemoteSettings { .. }
+                | BridgeCommand::SetHostDaemonConfig { .. } | BridgeCommand::FetchHostRemoteData { .. } | BridgeCommand::FetchRemoteSettings { .. }
+                | BridgeCommand::FetchHostDevices { .. } | BridgeCommand::SetHostTailscale { .. }
                 | BridgeCommand::SetRemotePluginsEnabled { .. }
                 | BridgeCommand::FetchHostProviders { .. }
                 | BridgeCommand::RefreshHostProvider { .. }
@@ -4253,13 +4289,23 @@ fn drain_disconnected_commands(
             ) => {
                 let message = "デーモンに接続されていません".to_owned();
                 let event = match command {
-                    BridgeCommand::RestartDaemon { server_id } =>
+                    BridgeCommand::RestartDaemon { server_id, .. } =>
                         BridgeEvent::DaemonRestart { server_id, result: Err(message) },
                     BridgeCommand::UpdateDaemon { server_id } =>
                         BridgeEvent::DaemonUpdate { server_id, result: Err(message) },
+                    BridgeCommand::SetHostDaemonConfig { server_id, .. } =>
+                        BridgeEvent::HostDaemonConfig { server_id, result: Err(message) },
+                    BridgeCommand::FetchHostDevices { server_id } =>
+                        host_devices::failed(events, waker, server_id, message),
+                    BridgeCommand::SetHostTailscale { server_id, enabled, .. } =>
+                        BridgeEvent::HostDevices { server_id, part: crate::state::DevicePart::Changed(enabled, Err(message)) },
+                    BridgeCommand::FetchHostRemoteData { server_id } => BridgeEvent::HostRemoteData {
+                        server_id,
+                        data: Box::new(crate::state::host_remote_data::HostRemoteData::failed(message)),
+                    },
                     BridgeCommand::FetchRemoteSettings { server_id }
                     | BridgeCommand::SetRemotePluginsEnabled { server_id, .. } =>
-                        BridgeEvent::RemoteSettings { server_id, info: None, plugins_enabled: Err(message) },
+                        BridgeEvent::RemoteSettings { server_id, info: None, config: Err(message) },
                     BridgeCommand::AddConnectedHost { server_id, .. }
                     | BridgeCommand::UpdateConnectedHost { server_id, .. }
                     | BridgeCommand::RemoveConnectedHost { server_id, .. } =>
@@ -4355,6 +4401,7 @@ fn drain_disconnected_commands(
             | Ok(BridgeCommand::DisablePlugin { .. })
             | Ok(BridgeCommand::ReloadPlugin { .. })
             | Ok(BridgeCommand::FetchPluginLogs { .. })
+            | Ok(BridgeCommand::PluginNavigation { .. })
             | Ok(BridgeCommand::PluginTimelineRows(_))
             | Ok(BridgeCommand::PluginWorkspaceInput { .. })
             | Ok(BridgeCommand::DispatchPluginUiEvent { .. })
@@ -4633,6 +4680,18 @@ fn connected_host_error(error: paseo_client::ClientError) -> String {
 
 async fn settings_command(connector: &ComposerConnector, command: BridgeCommand) -> BridgeEvent {
     match command {
+        BridgeCommand::SetHostTailscale { server_id, enabled, confirmed } =>
+            host_devices::set_tailscale(connector, server_id, enabled, confirmed).await,
+        BridgeCommand::SetHostDaemonConfig { server_id, patch } => {
+            let result = async {
+                let patch = serde_json::from_value(patch).map_err(|e| e.to_string())?;
+                let config = host_client(connector, &server_id).await?
+                    .set_daemon_config(patch).await.map_err(connected_host_error)?;
+                serde_json::to_value(config).map_err(|e| e.to_string())
+            }.await;
+            BridgeEvent::HostDaemonConfig { server_id, result }
+        }
+        BridgeCommand::FetchHostRemoteData { server_id } => host_remote_data::fetch(connector, server_id).await,
         BridgeCommand::FetchRemoteSettings { server_id } => {
             remote_settings(connector, server_id, None).await
         }
@@ -4926,6 +4985,7 @@ async fn run_connected(
         }
     }
 
+    directory.provider_icon_hash = cache.provider_icon_hashes.remove(&directory.server_id);
     let mut command_tick = time::interval(UI_COMMAND_POLL);
     command_tick.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     // Wait for capacity without blocking delivery of control replies or directory updates.
@@ -5064,6 +5124,14 @@ async fn run_connected(
                         {
                             let id = payload.str_field("subscriptionId").map(str::to_owned);
                             if live.routes_event(id.as_ref()) {
+                                if payload.status == "daemon_config_changed"
+                                    && let Some(config) = payload.fields.get("config")
+                                {
+                                    emit(events, waker, BridgeEvent::ManagerConfigChanged {
+                                        server_id: checkout_connector.manager_id.clone(),
+                                        config: config.clone(),
+                                    });
+                                }
                                 // Replacing the list also makes the panel worker re-read the catalog.
                                 plugin_list_pending = true;
                                 if let Some(enabled) = payload.fields.get("config")
@@ -5186,6 +5254,9 @@ async fn run_connected(
                         {
                             supervisor.send(PluginPanelCommand::DirectoryChanged {
                                 agents: plugin_agents(&directory),
+                                panel_workspaces: directory_members(&directory)
+                                    .map(|(workspace, agent)| (agent.id.clone(), workspace))
+                                    .collect(),
                                 workspace_ids: directory.workspaces.keys().cloned().collect(),
                             });
                         }
@@ -5614,6 +5685,11 @@ async fn run_connected(
                         }
                     }
                     Some(ControlEvent::Emit(event)) => {
+                        match &*event {
+                            BridgeEvent::ProvidersLoaded { hash, .. } => directory.provider_icon_hash.clone_from(hash),
+                            BridgeEvent::ProviderIconsHydrated { hash, .. } => directory.provider_icon_hash = Some(hash.clone()),
+                            _ => {}
+                        }
                         if !emit(events, waker, *event) {
                             break 'connected LoopExit::Shutdown;
                         }
@@ -5715,16 +5791,17 @@ async fn run_connected(
                                 waker,
                             );
                         }
-                        Ok(BridgeCommand::RestartDaemon { server_id }) if server_id == checkout_connector.manager_id => {
+                        Ok(BridgeCommand::RestartDaemon { server_id, kill_terminals }) if server_id == checkout_connector.manager_id => {
                             // Keep the acknowledgement ordered before any subsequent handshake.
                             if cache.daemon.owned.is_none() {
                                 cache.daemon.suppress_start_until = Some(time::Instant::now() + Duration::from_secs(60));
                             }
-                            let result = restart_host(&checkout_connector, &server_id).await;
+                            let result = restart_host(&checkout_connector, &server_id, kill_terminals).await;
                             emit(events, waker, BridgeEvent::DaemonRestart { server_id, result });
                         }
                         Ok(command @ (BridgeCommand::UpdateDaemon { .. } | BridgeCommand::RestartDaemon { .. }
-                            | BridgeCommand::FetchRemoteSettings { .. } | BridgeCommand::SetRemotePluginsEnabled { .. }
+                            | BridgeCommand::SetHostDaemonConfig { .. } | BridgeCommand::FetchHostRemoteData { .. } | BridgeCommand::FetchRemoteSettings { .. } | BridgeCommand::SetRemotePluginsEnabled { .. }
+                            | BridgeCommand::FetchHostDevices { .. } | BridgeCommand::SetHostTailscale { .. }
                             | BridgeCommand::FetchHostProviders { .. }
                             | BridgeCommand::AddConnectedHost { .. } | BridgeCommand::UpdateConnectedHost { .. }
                             | BridgeCommand::RemoveConnectedHost { .. }
@@ -5735,8 +5812,8 @@ async fn run_connected(
                             let waker = waker.clone();
                             cache.host_tasks.spawn(async move {
                                 let event = match command {
-                                    BridgeCommand::RestartDaemon { server_id } => {
-                                        let result = restart_host(&connector, &server_id).await;
+                                    BridgeCommand::RestartDaemon { server_id, kill_terminals } => {
+                                        let result = restart_host(&connector, &server_id, kill_terminals).await;
                                         BridgeEvent::DaemonRestart { server_id, result }
                                     }
                                     BridgeCommand::UpdateDaemon { server_id } => {
@@ -5747,6 +5824,8 @@ async fn run_connected(
                                         }).await;
                                         BridgeEvent::DaemonUpdate { server_id, result }
                                     }
+                                    BridgeCommand::FetchHostDevices { server_id } =>
+                                        host_devices::fetch(&connector, &events, &waker, server_id).await,
                                     command => settings_command(&connector, command).await,
                                 };
                                 emit(&events, &waker, event);
@@ -5979,7 +6058,7 @@ async fn run_connected(
                         Ok(BridgeCommand::FetchProviders { cwd, generation, if_none_match }) => {
                             queue_control_request(
                                 &control_commands,
-                                ControlCommand::FetchProviders { cwd, generation, if_none_match },
+                                ControlCommand::FetchProviders { cwd, generation, cached_hash: if_none_match, icon_hash: directory.provider_icon_hash.clone() },
                                 events,
                                 waker,
                             );
@@ -6091,6 +6170,14 @@ async fn run_connected(
                                 waker,
                             );
                         }
+                        Ok(BridgeCommand::PluginNavigation { sidebar_visible, current_screen }) => {
+                            if let Some(supervisor) = &plugin_panels {
+                                supervisor.send(PluginPanelCommand::NavigationChanged {
+                                    sidebar_visible,
+                                    current_screen,
+                                });
+                            }
+                        }
                         Ok(BridgeCommand::PluginTimelineRows(rows)) => {
                             if let Some(supervisor) = &plugin_panels {
                                 supervisor.send(PluginPanelCommand::TimelineRows(rows));
@@ -6194,9 +6281,9 @@ async fn run_connected(
                                 break 'connected LoopExit::Disconnected(connection_lost_reason(error));
                             }
                         }
-                        Ok(BridgeCommand::ListArchivedWorkspaces { query, reply }) => {
-                            if let Err(error) = control_commands.try_send(ControlCommand::ListArchivedWorkspaces(query, reply, waker.clone()))
-                                && let ControlCommand::ListArchivedWorkspaces(_, reply, _) = error.into_inner() {
+                        Ok(BridgeCommand::ListArchivedWorkspaces { query, include_background, reply }) => {
+                            if let Err(error) = control_commands.try_send(ControlCommand::ListArchivedWorkspaces(query, include_background, reply, waker.clone()))
+                                && let ControlCommand::ListArchivedWorkspaces(_, _, reply, _) = error.into_inner() {
                                 reply.send(Err("The daemon command queue is full".into()));
                                 waker();
                             }
@@ -6418,6 +6505,11 @@ async fn run_connected(
     if let Some(search) = file_search {
         search.reply.send(Err("ホストとの接続が切れました".into()));
         waker();
+    }
+    if let Some(hash) = directory.provider_icon_hash.take() {
+        cache
+            .provider_icon_hashes
+            .insert(directory.server_id.clone(), hash);
     }
     directory.save_projects(&mut cache.projects);
     if let Some(labels) = sidebar.labels {
@@ -7229,6 +7321,21 @@ async fn execute_schedule(
     Ok(ScheduleReply::Changed)
 }
 
+fn provider_events(reply: BridgeEvent, generation: u64) -> Vec<ControlEvent> {
+    if let BridgeEvent::ProviderIconsHydrated { hash, .. } = &reply {
+        let unchanged = BridgeEvent::ProvidersNotModified {
+            generation,
+            hash: hash.clone(),
+        };
+        vec![
+            ControlEvent::Emit(Box::new(reply)),
+            ControlEvent::Emit(Box::new(unchanged)),
+        ]
+    } else {
+        vec![ControlEvent::Emit(Box::new(reply))]
+    }
+}
+
 async fn control_loop(
     mut client: DaemonClient,
     connector: ComposerConnector,
@@ -7362,8 +7469,8 @@ async fn control_loop(
                     result,
                 }))]
             }
-            ControlCommand::ListArchivedWorkspaces(query, reply, wake) => {
-                reply.send(recovery::list(&mut client, query).await);
+            ControlCommand::ListArchivedWorkspaces(query, include_background, reply, wake) => {
+                reply.send(recovery::list(&mut client, query, include_background).await);
                 wake();
                 Vec::new()
             }
@@ -7427,10 +7534,19 @@ async fn control_loop(
             ControlCommand::FetchProviders {
                 cwd,
                 generation,
-                if_none_match,
-            } => vec![ControlEvent::Emit(Box::new(
-                bridge_composer::fetch_providers(&mut client, cwd, generation, if_none_match).await,
-            ))],
+                cached_hash,
+                icon_hash,
+            } => {
+                let reply = bridge_composer::fetch_providers(
+                    &mut client,
+                    cwd,
+                    generation,
+                    cached_hash,
+                    icon_hash.as_deref(),
+                )
+                .await;
+                provider_events(reply, generation)
+            }
             ControlCommand::FetchDraftControls(query) => vec![ControlEvent::Emit(Box::new(
                 bridge_composer::fetch_draft_controls(&mut client, query).await,
             ))],
@@ -9124,15 +9240,22 @@ fn process_session_message(
             !directory.ready() || emit_directory(directory, events, waker)
         }
         SessionOutboundMessage::ProvidersSnapshotUpdate { payload } => {
-            !live.routes_event(payload.subscription_id.as_ref())
-                || emit(
-                    events,
-                    waker,
-                    BridgeEvent::ProvidersUpdated {
-                        server_id: directory.server_id.clone(),
-                        payload,
-                    },
-                )
+            if !live.routes_event(payload.subscription_id.as_ref()) {
+                return true;
+            }
+            if payload.compact_snapshot.is_some() || !payload.entries.is_empty() {
+                directory
+                    .provider_icon_hash
+                    .clone_from(&payload.snapshot_hash);
+            }
+            emit(
+                events,
+                waker,
+                BridgeEvent::ProvidersUpdated {
+                    server_id: directory.server_id.clone(),
+                    payload,
+                },
+            )
         }
         SessionOutboundMessage::ActivityLog { payload } => {
             !live.routes_event(payload.subscription_id.as_ref())
@@ -9658,19 +9781,22 @@ fn projected_git(
     git
 }
 
+fn directory_members(
+    directory: &DirectoryState,
+) -> impl Iterator<Item = (String, &AgentSnapshot)> {
+    directory.agents.values().filter_map(|record| {
+        if record.snapshot.archived_at.as_value().is_some() {
+            return None;
+        }
+        let workspace = agent_workspace_id(record, &directory.workspaces)?;
+        Some((workspace, &record.snapshot))
+    })
+}
+
 fn directory_snapshot(directory: &DirectoryState) -> Vec<Workspace> {
     let mut grouped: BTreeMap<String, Vec<&AgentSnapshot>> = BTreeMap::new();
-    for record in directory.agents.values() {
-        if record.snapshot.archived_at.as_value().is_some() {
-            continue;
-        }
-        let Some(workspace_id) = agent_workspace_id(record, &directory.workspaces) else {
-            continue;
-        };
-        grouped
-            .entry(workspace_id)
-            .or_default()
-            .push(&record.snapshot);
+    for (workspace, agent) in directory_members(directory) {
+        grouped.entry(workspace).or_default().push(agent);
     }
 
     directory
@@ -11855,6 +11981,24 @@ mod sidebar_projection_tests {
     use crate::state::WorkspaceKind;
 
     #[test]
+    fn provider_hydration_updates_icons_without_reinstalling_catalog() {
+        let reply = bridge_composer::provider_hydration(
+            Some("cached"),
+            Some("cached"),
+            "host",
+            &mut HashMap::from([("provider".into(), "svg".into())]),
+        )
+        .unwrap();
+        let events = provider_events(reply, 7);
+        assert!(matches!(events.as_slice(),
+            [ControlEvent::Emit(icons), ControlEvent::Emit(unchanged)]
+            if matches!(icons.as_ref(), BridgeEvent::ProviderIconsHydrated { server_id, icons, .. }
+                if server_id == "host" && icons["provider"] == "svg")
+            && matches!(unchanged.as_ref(), BridgeEvent::ProvidersNotModified { generation: 7, hash } if hash == "cached")
+        ));
+    }
+
+    #[test]
     fn diagnostics_correlates_the_ping_and_report_independently() {
         let (mut probe, messages) = DiagnosticsProbe::start("srv".into(), "new".into(), true);
         let [
@@ -12662,6 +12806,17 @@ mod sidebar_projection_tests {
     }
 
     #[test]
+    fn plugin_panel_membership_includes_background_workspace_without_enumerating_it() {
+        let mut directory = shared_checkout_directory();
+        directory.workspaces.get_mut("wks_b").unwrap().background = Some(true);
+        let mut agent = projection_agent();
+        agent.workspace_id = Some("wks_b".into());
+        upsert_agent(&mut directory, agent, None);
+        assert_eq!(directory_members(&directory).next().unwrap().0, "wks_b");
+        assert!(plugin_agents(&directory).is_empty());
+    }
+
+    #[test]
     fn explicit_workspace_waits_for_directory_before_projection() {
         let mut directory = shared_checkout_directory();
         let mut agent = projection_agent();
@@ -13132,6 +13287,7 @@ fn desktop_owned_daemon_restarts_on_same_endpoint() {
         .commands
         .send(BridgeCommand::RestartDaemon {
             server_id: first.0.clone(),
+            kill_terminals: false,
         })
         .unwrap();
     assert_eq!(handshake(), first);

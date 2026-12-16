@@ -296,6 +296,23 @@ fn remote_settings_scene(state: &mut State, section: SettingsSection) {
     select_settings_section(state, section);
     state.remote_settings = crate::state::RemoteSettings {
         plugins_enabled: Some(true),
+        data: crate::state::host_remote_data::HostRemoteData {
+            projects: Some(Ok(vec![crate::state::host_remote_data::RemoteProject {
+                id: "remote-web".into(),
+                name: "Web dashboard".into(),
+                root_path: "/srv/projects/dashboard".into(),
+                workspace_count: Some(3),
+            }])),
+            workspaces: Some(Ok(3)),
+            agents: Some(Ok(5)),
+            plugins: Some(Ok(vec![crate::state::PluginInstallation {
+                id: "remote-dashboard".into(),
+                title: "Dashboard tools".into(),
+                version: "1.2.0".into(),
+                ..state.plugins[0].clone()
+            }])),
+            usage: Some(Ok(Vec::new())),
+        },
         info: Some(crate::state::ServerInfoView {
             server_id: state.managed_host.clone().unwrap(),
             version: Some("0.20.3".into()),
@@ -304,6 +321,31 @@ fn remote_settings_scene(state: &mut State, section: SettingsSection) {
         }),
         ..Default::default()
     };
+}
+
+fn settings_devices_scene(state: &mut State) {
+    use serde_json::json;
+    remote_settings_scene(state, SettingsSection::Devices);
+    state.remote_settings.apply_config(json!({"relay":{"enabled":true}}));
+    let devices = &mut state.remote_settings.devices;
+    devices.tailscale = Some(serde_json::from_value(json!({
+        "state":"on", "ip":"100.64.0.8", "address":"100.64.0.8:6767"
+    })).unwrap());
+    devices.pairing = Some(serde_json::from_value(json!({
+        "requestId":"scene", "url":"https://example.com/pair#demo", "relayEnabled":true
+    })).unwrap());
+    for (name, platform, kind, transport, ip) in [
+        ("Studio", "macOS", "browser", "tailscale", "100.64.0.9"),
+        ("Phone", "iOS", "mobile", "relay", "192.0.2.7"),
+        ("Laptop", "Linux", "cli", "direct", "192.0.2.9"),
+    ] {
+        devices.clients.push(serde_json::from_value(json!({
+            "sessionId":name, "principalId":name, "isCurrentSession":name == "Studio",
+            "name":name, "platform":platform, "clientType":kind, "appVersion":"0.20.3",
+            "transport":transport, "remoteIp":ip, "permissions":[],
+            "connectedAt":"2026-05-03T10:20:00Z", "socketCount":1
+        })).unwrap());
+    }
 }
 
 fn host_picker_scene(state: &mut State) {
@@ -502,6 +544,7 @@ pub(crate) fn live_plugin_panel_scene(state: &mut State) {
         error: None,
         last_shutdown_cleanup_invoked: false,
         panels: vec![PluginWorkspacePanelSnapshot {
+            agent_id: None,
             locations: vec!["workspace".into()],
             location: "workspace".into(),
             plugin_id: "local-example".to_owned(),
@@ -519,6 +562,155 @@ pub(crate) fn live_plugin_panel_scene(state: &mut State) {
         composer_pills: Vec::new(),
     }];
     open_plugin_panel_tab(state, "local-example", "counter");
+}
+
+/// The CLI scaffold's neutral trees after its greeting mutation succeeds.
+pub(crate) fn plugin_greeting_screen_scene(state: &mut State) {
+    default_scene(state);
+    state.live_mode = true;
+    let plugin_id = "greeting-example";
+    state.page = crate::state::Page::PluginScreen(crate::state::PluginScreenRoute {
+        plugin_id: plugin_id.into(),
+        screen_id: "greeting".into(),
+        params: BTreeMap::new(),
+    });
+    let sidebar = NeutralNode::Element {
+        component: HostComponentKind::SidebarRow,
+        key: None,
+        props: BTreeMap::from([
+            ("label".into(), json!("Greeting")),
+            ("active".into(), json!(true)),
+            (
+                "icon".into(),
+                json!(paseo_plugin_ui::PluginIcon::Named("MessageCircle".into())),
+            ),
+        ]),
+        style: BTreeMap::new(),
+        accessibility_role: None,
+        accessibility_label: None,
+        events: BTreeMap::from([("onPress".into(), 1)]),
+        children: vec![],
+    };
+    let colors = state.plugin_theme.get().panel_theme().colors;
+    let label = |key: &str, text: &str, color: &str| {
+        neutral_text_element(
+            HostComponentKind::Text,
+            key,
+            text,
+            BTreeMap::from([("color".into(), json!(colors[color]))]),
+        )
+    };
+    let button = |role: &str, name: &str, text, handler| NeutralNode::Element {
+        component: HostComponentKind::Pressable,
+        key: None,
+        props: BTreeMap::new(),
+        style: BTreeMap::from([
+            ("padding".into(), json!(12)),
+            ("backgroundColor".into(), json!(colors["accent"])),
+        ]),
+        accessibility_role: Some(role.into()),
+        accessibility_label: Some(name.into()),
+        events: BTreeMap::from([("onPress".into(), handler)]),
+        children: vec![label(role, text, "accentForeground")],
+    };
+    let screen = NeutralNode::Element {
+        component: HostComponentKind::View,
+        key: None,
+        props: BTreeMap::new(),
+        style: BTreeMap::from([
+            ("flex".into(), json!(1)),
+            ("padding".into(), json!(24)),
+            ("backgroundColor".into(), json!(colors["surface0"])),
+        ]),
+        accessibility_role: None,
+        accessibility_label: None,
+        events: BTreeMap::new(),
+        children: vec![
+            label("message", "Hello, Paseo!", "foreground"),
+            button("button", "Create greeting", "Create greeting", 2),
+            button("link", "Open the Paseo website", "Open paseo.sh", 3),
+        ],
+    };
+    let panel = |location: &str, instance_id, root| PluginWorkspacePanelSnapshot {
+        agent_id: None,
+        locations: vec![location.into()],
+        location: location.into(),
+        plugin_id: plugin_id.into(),
+        panel_id: "greeting".into(),
+        workspace_id: String::new(),
+        title: "Greeting".into(),
+        icon: None,
+        tree: Some(NeutralUiTree {
+            panel_id: "greeting".into(),
+            instance_id,
+            revision: instance_id,
+            root,
+        }),
+        error: None,
+    };
+    state.plugin_surfaces = vec![panel("sidebar", 1, sidebar), panel("screen", 2, screen)];
+    state.plugin_runtime_snapshots = vec![PluginRuntimeSnapshot {
+        plugin_id: plugin_id.into(),
+        error: None,
+        last_shutdown_cleanup_invoked: false,
+        panels: vec![],
+        diagnostics: vec![],
+        command_center_items: vec![],
+        attachment_sources: vec![],
+        timeline: Default::default(),
+        composer_pills: vec![],
+    }];
+}
+
+fn plugin_provider_icons_scene(state: &mut State) {
+    live_plugin_panel_scene(state);
+    let panel = &mut state.plugin_runtime_snapshots[0].panels[0];
+    panel.title = "Provider icons".into();
+    let tree = panel.tree.as_mut().unwrap();
+    let NeutralNode::Element {
+        style, children, ..
+    } = &mut tree.root
+    else {
+        unreachable!()
+    };
+    style.insert("flexDirection".into(), json!("row"));
+    style.insert("gap".into(), json!(14));
+    let providers = [
+        "antigravity",
+        "claude",
+        "codex",
+        "kiro",
+        "minimax",
+        "copilot",
+        "omp",
+        "opencode",
+        "pi",
+        "cursor",
+        "gemini",
+        "goose",
+        "unknown",
+    ];
+    crate::plugin_icons::prepare_scene_icons(
+        &state.plugin_icons,
+        &state.compose.image_cache,
+        &providers,
+    );
+    *children = providers
+        .into_iter()
+        .map(|provider| NeutralNode::Element {
+            component: HostComponentKind::ProviderIcon,
+            key: Some(provider.into()),
+            props: BTreeMap::from([
+                ("provider".into(), json!(provider)),
+                ("size".into(), json!(32)),
+            ]),
+            style: BTreeMap::new(),
+            accessibility_role: None,
+            accessibility_label: Some(provider.into()),
+            events: BTreeMap::new(),
+            children: Vec::new(),
+        })
+        .collect();
 }
 
 fn schedules_empty(state: &mut State) {
@@ -850,6 +1042,33 @@ fn sidebar_label_create(state: &mut State) {
     crate::sidebar_labels::scene(state, "ws-paseo", true);
 }
 
+fn sidebar_archived(state: &mut State) {
+    default_scene(state);
+    // Leave enough space for the entire group in the snapshot viewport.
+    state
+        .workspaces
+        .retain(|ws| ws.id == state.selected_workspace);
+    state.sidebar_archived = [
+        ("bookmarks", "awayuki-desktop", "fix/bookmarks"),
+        ("notifications", "paseo", "feat/notifications"),
+        ("keybindings", "dotfiles", "update-keybindings"),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(
+        |(index, (id, project, name))| paseo_protocol::ArchivedWorkspacePayload {
+            workspace_id: id.into(),
+            project_id: project.into(),
+            project_name: project.into(),
+            name: name.into(),
+            branch: paseo_protocol::RequiredNullable(Some(name.into())),
+            archived_at: format!("2026-12-{}T10:24:00Z", 14 - index),
+            agents: vec![],
+        },
+    )
+    .collect();
+}
+
 fn sidebar_selection(state: &mut State) {
     default_scene(state);
     crate::sidebar_labels::scene(state, "ws-paseo", false);
@@ -1127,7 +1346,8 @@ fn setup_scene(state: &mut State, failed: bool) {
 
 fn workspace_scripts_scene(state: &mut State) {
     use paseo_protocol::{
-        RequiredNullable, WorkspaceScript, WorkspaceScriptLifecycle, WorkspaceScriptType,
+        RequiredNullable, WorkspaceScript, WorkspaceScriptHealth::*, WorkspaceScriptLifecycle::*,
+        WorkspaceScriptType::*,
     };
 
     *state = State::default();
@@ -1135,25 +1355,27 @@ fn workspace_scripts_scene(state: &mut State) {
         features: ["workspaceScriptManagement".to_owned()].into(),
         ..Default::default()
     });
-    let script = |name: &str, lifecycle| WorkspaceScript {
+    let script = |name: &str, kind, lifecycle, port, health| WorkspaceScript {
         script_name: name.into(),
-        kind: WorkspaceScriptType::Script,
+        kind,
         hostname: "localhost".into(),
-        port: RequiredNullable::null(),
+        port: RequiredNullable(port),
         local_proxy_url: Default::default(),
         public_proxy_url: Default::default(),
         proxy_url: None,
         tunnel: Default::default(),
         lifecycle,
-        health: RequiredNullable::null(),
+        health: RequiredNullable(health),
         exit_code: None,
         terminal_id: None,
     };
     state.setup.scripts.insert(
         state.selected_workspace.clone(),
         vec![
-            script("dev", WorkspaceScriptLifecycle::Running),
-            script("test", WorkspaceScriptLifecycle::Stopped),
+            script("dev", Service, Running, Some(3000), Some(Healthy)),
+            script("api", Service, Running, Some(8080), Some(Unhealthy)),
+            script("preview", Service, Running, Some(4173), None),
+            script("test", Script, Stopped, None, None),
         ],
     );
     state.open_menu = Some(ShellMenu::Scripts);
@@ -1289,6 +1511,8 @@ pub(crate) static SCENES: SceneTable = &[
     ("pending-permission", pending_permission_scene),
     ("plugin-counter", plugin_counter_scene),
     ("live-plugin-panel", live_plugin_panel_scene),
+    ("plugin-provider-icons", plugin_provider_icons_scene),
+    ("plugin-greeting-screen", plugin_greeting_screen_scene),
     ("browser", |state| {
         default_scene(state);
         state.open_browser_tab(Some("https://example.org/docs".to_owned()));
@@ -1303,8 +1527,12 @@ pub(crate) static SCENES: SceneTable = &[
     ("settings", settings_scene),
     ("settings-host-picker", host_picker_scene),
     ("settings-connected-hosts", connected_hosts_scene),
+    ("settings-devices", settings_devices_scene),
     ("settings-remote-daemon", |s| {
         remote_settings_scene(s, SettingsSection::Daemon);
+    }),
+    ("settings-remote-projects", |s| {
+        remote_settings_scene(s, SettingsSection::Projects);
     }),
     ("settings-remote-plugins", |s| {
         remote_settings_scene(s, SettingsSection::Plugins);
@@ -1337,6 +1565,7 @@ pub(crate) static SCENES: SceneTable = &[
     ("sidebar-row-menu", sidebar_row_menu),
     ("sidebar-label-create", sidebar_label_create),
     ("sidebar-selection", sidebar_selection),
+    ("sidebar-archived", sidebar_archived),
     ("archive-confirm", archive_confirm),
     ("commit-dialog", commit_dialog),
     ("add-project", crate::view::add_project::scene),

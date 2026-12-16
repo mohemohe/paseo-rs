@@ -583,3 +583,100 @@ fn shift_tab_passes_through_without_an_alternate_mode() {
         assert!(!rt.state.composer.focused);
     }
 }
+
+#[test]
+fn printable_overrides_yield_to_text_fields() {
+    use crate::shortcuts::COMMAND_CENTER;
+    let mut rt = runtime(State::default());
+    rt.state.prefs.set_shortcut(COMMAND_CENTER, Some("J".into()));
+    press(&mut rt, KeyEvent::from(Key::Text("j".into())));
+    assert!(rt.state.command_center.is_some());
+
+    let mut rt = runtime(State::default());
+    rt.click(crate::view::COMPOSER_INPUT_KEY);
+    for (spec, text, shift) in [("J", "j", false), ("Shift+J", "J", true)] {
+        rt.state.prefs.set_shortcut(COMMAND_CENTER, Some(spec.into()));
+        let mut event = KeyEvent::from(Key::Text(text.into()));
+        event.mods.shift = shift;
+        press(&mut rt, event);
+        assert!(rt.state.command_center.is_none());
+    }
+    assert_eq!(rt.state.composer.text, "jJ");
+    rt.state.prefs.set_shortcut(COMMAND_CENTER, Some("Mod+J".into()));
+    press(&mut rt, cmd('j'));
+    assert!(rt.state.command_center.is_some());
+}
+
+#[test]
+fn overrides_match_display_disable_and_restore() {
+    use crate::shortcuts::{COMMAND_CENTER, binding};
+    let mut rt = runtime(State::default());
+    let center = binding(COMMAND_CENTER);
+    let default = rune::Chord::parse("mod+k").unwrap().label();
+    assert_eq!(center.keys(&rt.state.prefs), Some(default.clone()));
+    rt.state
+        .prefs
+        .set_shortcut(COMMAND_CENTER, Some("Mod+J".into()));
+    assert_eq!(
+        center.keys(&rt.state.prefs),
+        Some(rune::Chord::parse("mod+j").unwrap().label())
+    );
+    press(&mut rt, cmd('k'));
+    assert!(rt.state.command_center.is_none());
+    press(&mut rt, cmd('j'));
+    assert!(rt.state.command_center.is_some());
+    press(&mut rt, cmd('j'));
+    assert!(rt.state.command_center.is_none());
+    rt.state.prefs.set_shortcut(COMMAND_CENTER, None);
+    assert_eq!(center.keys(&rt.state.prefs), None);
+    press(&mut rt, cmd('k'));
+    press(&mut rt, cmd('j'));
+    assert!(rt.state.command_center.is_none());
+    rt.state.prefs.reset_shortcut(Some(COMMAND_CENTER));
+    assert_eq!(center.keys(&rt.state.prefs), Some(default));
+    press(&mut rt, cmd('k'));
+    assert!(rt.state.command_center.is_some());
+}
+
+#[test]
+fn capture_consumes_global_shortcuts_and_normalizes_digits() {
+    use crate::shortcuts::{COMMAND_CENTER, rows};
+    let mut s = State::default();
+    crate::scenes::settings_scene(&mut s);
+    s.settings_section = crate::state::SettingsSection::Shortcuts;
+    let mut rt = runtime(s);
+    rt.state.shortcut_capture = Some(COMMAND_CENTER);
+    press(&mut rt, cmd(','));
+    assert_eq!(rt.state.page, Page::Settings);
+    assert_eq!(rt.state.shortcut_capture, None);
+    let prefix = if cfg!(target_os = "macos") {
+        "Cmd"
+    } else {
+        "Ctrl"
+    };
+    assert_eq!(
+        rt.state.prefs.shortcut_overrides().unwrap()[COMMAND_CENTER],
+        format!("{prefix}+,")
+    );
+    assert_eq!(
+        crate::shortcuts::binding(COMMAND_CENTER).conflict(&rt.state.prefs),
+        Some("設定を切り替え")
+    );
+    let id = rows().find(|b| b.indexed()).unwrap().id;
+    rt.state.shortcut_capture = Some(id);
+    press(&mut rt, cmd('k'));
+    assert!(rt.state.command_center.is_none());
+    press(&mut rt, cmd('4'));
+    assert_eq!(
+        rt.state.prefs.shortcut_overrides().unwrap()[id],
+        format!("{prefix}+Digit")
+    );
+    rt.update(|s, tx| {
+        assert!(crate::shortcuts::show_workspace_numbers(s, cmd('1').mods, tx));
+        s.prefs.set_shortcut(id, Some("Mod+Shift+Digit".into()));
+        assert!(!crate::shortcuts::show_workspace_numbers(s, cmd('1').mods, tx));
+        assert!(crate::shortcuts::show_workspace_numbers(s, cmd('A').mods, tx));
+        s.prefs.set_shortcut(id, None);
+        assert!(!crate::shortcuts::show_workspace_numbers(s, cmd('A').mods, tx));
+    });
+}

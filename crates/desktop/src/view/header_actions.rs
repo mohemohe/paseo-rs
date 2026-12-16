@@ -2,9 +2,14 @@
 //! `GitActionsSplitButton`): 26 pt high, `borderAccent` border, radius 6, the primary half
 //! beside a chevron that opens the menu.
 
-use rune::{El, Icon, SurfaceFit, el, icon, row, text};
+use paseo_protocol::{
+    WorkspaceScript, WorkspaceScriptHealth, WorkspaceScriptLifecycle::Running,
+    WorkspaceScriptType::Service,
+};
+use rune::{Color, El, Icon, SurfaceFit, el, icon, row, text};
 use rune_kit::{Kit, Menu, MenuItem};
 
+use crate::i18n::{tr, trf};
 use crate::icons;
 use crate::sidebar_actions::{
     choose_editor, git_action_unavailable, open_in_editor, preferred_editor, primary_git_action,
@@ -92,8 +97,9 @@ pub(super) fn open_in_editor_button(
     kit: &Kit,
     layer: &mut Vec<El>,
 ) -> Option<El> {
+    let lang = state.settings.lang();
     let preferred = preferred_editor(state)?;
-    let label = format!("{}でワークスペースを開く", preferred.label);
+    let label = trf(lang, "{0}でワークスペースを開く", &[&preferred.label]);
     let primary = el()
         .key("workspace-open-in-editor-primary")
         .role("button")
@@ -109,10 +115,15 @@ pub(super) fn open_in_editor_button(
     let mut frame = split_frame("workspace-open-in-editor", t).child(primary);
     if state.available_editors().nth(1).is_some() {
         let open = state.open_menu == Some(ShellMenu::Editor);
-        let caret = split_caret("workspace-open-in-editor-caret", "エディタを選択", open, t)
-            .on_press(|state: &mut State| toggle_menu(state, ShellMenu::Editor));
+        let caret = split_caret(
+            "workspace-open-in-editor-caret",
+            tr(lang, "エディタを選択"),
+            open,
+            t,
+        )
+        .on_press(|state: &mut State| toggle_menu(state, ShellMenu::Editor));
         let mut menu = Menu::new("workspace-open-in-editor-menu")
-            .label("エディタを選択")
+            .label(tr(lang, "エディタを選択"))
             .trigger(caret)
             .open(open)
             .min_width(148.0);
@@ -164,20 +175,26 @@ pub(super) fn git_actions_button(
     kit: &Kit,
     layer: &mut Vec<El>,
 ) -> Option<El> {
+    let lang = state.settings.lang();
     let git = workspace.git.as_ref()?;
     let primary = primary_git_action(workspace);
     let progress = state.git_actions.get(&workspace.id);
     let pending = progress.is_some_and(|entry| entry.status == GitActionStatus::Pending);
     let caption = |action: GitAction| match progress {
         Some(entry) if entry.action == action => match entry.status {
-            GitActionStatus::Pending => action.pending_label().to_owned(),
-            GitActionStatus::Succeeded => action.success_label().to_owned(),
+            GitActionStatus::Pending => tr(lang, action.pending_label()).to_owned(),
+            GitActionStatus::Succeeded => tr(lang, action.success_label()).to_owned(),
         },
-        _ if action == GitAction::UpdateFromBase => format!(
-            "{}から更新",
-            git.base_ref.as_deref().map(base_label).unwrap_or("ベース")
+        _ if action == GitAction::UpdateFromBase => trf(
+            lang,
+            "{0}から更新",
+            &[git
+                .base_ref
+                .as_deref()
+                .map(base_label)
+                .unwrap_or(tr(lang, "ベース"))],
         ),
-        _ => action.label().to_owned(),
+        _ => tr(lang, action.label()).to_owned(),
     };
     let mut frame = split_frame("changes-actions", t);
     let open = state.open_menu == Some(ShellMenu::Git);
@@ -205,12 +222,17 @@ pub(super) fn git_actions_button(
         } else {
             button.on_press(move |state: &mut State| run_git_action(state, action))
         });
-        split_caret("changes-primary-cta-caret", "その他のオプション", open, t)
+        split_caret(
+            "changes-primary-cta-caret",
+            tr(lang, "その他のオプション"),
+            open,
+            t,
+        )
     } else {
         row()
             .key("changes-primary-cta-caret")
             .role("button")
-            .label("Git 操作")
+            .label(tr(lang, "Git 操作"))
             .focusable(true)
             .expanded(open)
             .h_full()
@@ -223,7 +245,7 @@ pub(super) fn git_actions_button(
     }
     .on_press(|state: &mut State| toggle_menu(state, ShellMenu::Git));
     let mut menu = Menu::new("changes-primary-cta-menu")
-        .label("その他のオプション")
+        .label(tr(lang, "その他のオプション"))
         .trigger(caret)
         .open(open)
         .min_width(200.0);
@@ -236,7 +258,7 @@ pub(super) fn git_actions_button(
         let item = match git_action_unavailable(git, action) {
             Some(message) => item
                 .lead(icon(git_icon(action), metrics::ICON_SM).color(t.foreground_extra_muted))
-                .help(message),
+                .help(tr(lang, message)),
             None => item.icon(git_icon(action)),
         };
         menu = menu.item(if pending {
@@ -247,9 +269,9 @@ pub(super) fn git_actions_button(
     }
     // Archive has its own preflight and pending state, independent of checkout actions.
     let label = if crate::sidebar_archive::row_busy(state, workspace) {
-        "アーカイブ中..."
+        tr(lang, "アーカイブ中...")
     } else {
-        "ワークスペースをアーカイブ"
+        tr(lang, "ワークスペースをアーカイブ")
     };
     let archive = MenuItem::new(label)
         .key("workspace-archive-action")
@@ -268,27 +290,112 @@ pub(super) fn git_actions_button(
     Some(frame.child(caret))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScriptTone {
+    Idle,
+    Running,
+    Healthy,
+    Unhealthy,
+}
+
+impl ScriptTone {
+    fn color(self, t: &Theme) -> Color {
+        match self {
+            Self::Idle => t.foreground_muted,
+            Self::Running => t.status_dot_running,
+            Self::Healthy => t.status_dot_success,
+            Self::Unhealthy => t.status_dot_danger,
+        }
+    }
+}
+
+fn script_status(script: &WorkspaceScript) -> ScriptTone {
+    match (script.lifecycle, script.kind, script.health.0) {
+        (Running, Service, Some(WorkspaceScriptHealth::Healthy)) => ScriptTone::Healthy,
+        (Running, Service, Some(WorkspaceScriptHealth::Unhealthy)) => ScriptTone::Unhealthy,
+        (Running, _, _) => ScriptTone::Running,
+        _ => ScriptTone::Idle,
+    }
+}
+
+fn scripts_summary(scripts: &[WorkspaceScript]) -> (usize, ScriptTone) {
+    let running = scripts.iter().filter(|s| s.lifecycle == Running);
+    let count = running.clone().count();
+    if count == 0 {
+        return (0, ScriptTone::Idle);
+    }
+    let mut healthy = false;
+    let mut pending = false;
+    for service in running.filter(|s| s.kind == Service) {
+        match script_status(service) {
+            ScriptTone::Unhealthy => return (count, ScriptTone::Unhealthy),
+            ScriptTone::Healthy => healthy = true,
+            ScriptTone::Running => pending = true,
+            ScriptTone::Idle => {}
+        }
+    }
+    if healthy && !pending {
+        (count, ScriptTone::Healthy)
+    } else {
+        (count, ScriptTone::Running)
+    }
+}
+
+fn direct_host(endpoint: &str) -> Option<String> {
+    let ws = endpoint
+        .strip_prefix("http://")
+        .map(|rest| format!("ws://{rest}"));
+    let target = paseo_client::parse_daemon_endpoint(ws.as_deref().unwrap_or(endpoint)).ok()?;
+    let paseo_client::DaemonTransport::Tcp { authority, .. } = target.transport else {
+        return None;
+    };
+    // The client parser validates the authority and preserves IPv6 brackets.
+    if target.local {
+        return None;
+    }
+    if !authority.ends_with(']') && let Some((host, _)) = authority.rsplit_once(':') {
+        return Some(host.to_owned());
+    }
+    Some(authority)
+}
+
+fn script_link(script: &WorkspaceScript, endpoint: Option<&str>) -> Option<String> {
+    if script.kind != Service || script.lifecycle != Running {
+        return None;
+    }
+    let port = script.port.0?;
+    let host = endpoint.and_then(direct_host);
+    Some(format!(
+        "http://{}:{port}",
+        host.as_deref().unwrap_or("localhost")
+    ))
+}
+
 pub(super) fn scripts_button(
     state: &State,
     t: &Theme,
     kit: &Kit,
     layer: &mut Vec<El>,
 ) -> Option<El> {
+    let lang = state.settings.lang();
     use crate::bridge::SetupCommand;
-    use paseo_protocol::WorkspaceScriptLifecycle::Running;
     let scripts = state.workspace_scripts()?;
     let open = state.open_menu == Some(ShellMenu::Scripts);
-    let running = scripts.iter().filter(|s| s.lifecycle == Running).count();
+    let (running, tone) = scripts_summary(scripts);
+    let endpoint = match &state.connection {
+        crate::state::ConnectionStatus::Connected { endpoint } => Some(endpoint.as_str()),
+        _ => None,
+    };
     let mut trigger = split_frame("workspace-scripts", t)
         .role("button")
-        .label("スクリプト")
+        .label(tr(lang, "スクリプト"))
         .focusable(true)
         .expanded(open)
         .center_y()
         .px(8.0)
         .gap(5.0)
         .hover_fill(t.surface2)
-        .child(icon(&icons::SQUARE_TERMINAL, metrics::ICON_MD).color(t.foreground_muted))
+        .child(text("▶").font(type_scale::sm_medium()).color(tone.color(t)))
         .on_press(|s: &mut State| {
             toggle_menu(s, ShellMenu::Scripts);
             if s.open_menu == Some(ShellMenu::Scripts) {
@@ -297,29 +404,43 @@ pub(super) fn scripts_button(
         });
     if running > 0 {
         trigger.push_child(
-            text(format!("● {running}"))
+            text(running.to_string())
                 .font(type_scale::sm_medium())
-                .color(t.status_success),
+                .color(tone.color(t)),
         );
     }
     trigger.push_child(icon(&icons::CHEVRON_DOWN, metrics::ICON_MD).color(t.foreground_muted));
     let mut menu = Menu::new("workspace-scripts-menu")
-        .label("スクリプト")
+        .label(tr(lang, "スクリプト"))
         .trigger(trigger)
         .open(open)
         .min_width(208.0);
     for script in scripts {
         let name = script.script_name.clone();
         let running = script.lifecycle == Running;
-        let (action, glyph, color) = if running {
-            ("実行中 · 停止", &icons::SQUARE, t.status_success)
-        } else {
-            ("開始", &icons::TERMINAL, t.foreground_muted)
+        let tone = script_status(script);
+        let action = match tone {
+            ScriptTone::Idle => tr(lang, "開始"),
+            ScriptTone::Running => tr(lang, "実行中 · 停止"),
+            ScriptTone::Healthy => tr(lang, "正常 · 停止"),
+            ScriptTone::Unhealthy => tr(lang, "異常 · 停止"),
         };
+        let glyph = if script.kind == Service {
+            &icons::GLOBE
+        } else {
+            &icons::SQUARE_TERMINAL
+        };
+        let color = tone.color(t);
         menu = menu.item(
             MenuItem::new(format!("{name}    {action}"))
                 .key(format!("workspace-script-{name}"))
-                .lead(icon(glyph, metrics::ICON_MD).color(color))
+                .lead(
+                    row()
+                        .center_y()
+                        .gap(5.0)
+                        .child(el().size(6.0, 6.0).radius(3.0).fill(color))
+                        .child(icon(glyph, metrics::ICON_MD).color(color)),
+                )
                 .on_select(move |s: &mut State| {
                     set_open_menu(s, None);
                     let id = s.selected_workspace.clone();
@@ -330,9 +451,94 @@ pub(super) fn scripts_button(
                     });
                 }),
         );
+        if let Some(url) = script_link(script, endpoint) {
+            menu = menu.item(
+                MenuItem::new(url.trim_start_matches("http://").to_owned())
+                    .key(format!("workspace-service-open-{}", script.script_name))
+                    .lead(icon(&icons::EXTERNAL_LINK, metrics::ICON_MD).color(t.foreground_muted))
+                    .on_select_tx(move |s: &mut State, tx| {
+                        set_open_menu(s, None);
+                        crate::sidebar_actions::open_plugin_link(s, tx, &url);
+                    }),
+            );
+        }
     }
     Some(
         menu.on_close(|s: &mut State| set_open_menu(s, None))
             .build(kit, layer),
     )
+}
+
+#[cfg(test)]
+mod workspace_scripts {
+    use super::*;
+    use paseo_protocol::{
+        WorkspaceScriptHealth::*, WorkspaceScriptLifecycle::Stopped, WorkspaceScriptType::Script,
+    };
+
+    fn service() -> WorkspaceScript {
+        serde_json::from_value(serde_json::json!({
+            "scriptName":"web", "type":"service", "hostname":"localhost", "port":3000,
+            "health":null, "lifecycle":"running", "proxyUrl":"https://proxy.example"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn links_follow_direct_tcp_only() {
+        let mut script = service();
+        for (endpoint, host) in [
+            (None, "localhost"),
+            (Some("192.168.1.5:6767"), "192.168.1.5"),
+            (Some("127.0.0.1:6767"), "localhost"),
+            (Some("[::1]:6767"), "localhost"),
+            (Some("[2001:db8::1]:6767"), "[2001:db8::1]"),
+            (Some("ws://dev.example:6767/ws"), "dev.example"),
+            (Some("ws://dev.example/ws"), "dev.example"),
+            (Some("ws://dev.example:6767"), "dev.example"),
+            (Some("ws://[fe80::1]:6767"), "[fe80::1]"),
+            (Some("ws://[fe80::1]/ws"), "[fe80::1]"),
+            (Some("ws://[::1]/ws"), "localhost"),
+            (Some("ssh://dev.example"), "localhost"),
+            (Some("bad endpoint"), "localhost"),
+        ] {
+            assert_eq!(
+                script_link(&script, endpoint),
+                Some(format!("http://{host}:3000"))
+            );
+        }
+        script.lifecycle = Stopped;
+        assert_eq!(script_link(&script, None), None);
+        script.lifecycle = Running;
+        script.kind = Script;
+        assert_eq!(script_link(&script, None), None);
+        script.kind = Service;
+        script.port.0 = None;
+        assert_eq!(script_link(&script, None), None);
+    }
+
+    #[test]
+    fn only_running_services_affect_health() {
+        let mut plain = service();
+        plain.kind = Script;
+        plain.health.0 = Some(Unhealthy);
+        let mut stopped = service();
+        stopped.lifecycle = Stopped;
+        stopped.health.0 = Some(Unhealthy);
+        assert_eq!(script_status(&stopped), ScriptTone::Idle);
+        assert_eq!(scripts_summary(&[stopped]), (0, ScriptTone::Idle));
+        assert_eq!(script_status(&plain), ScriptTone::Running);
+        let mut scripts = vec![plain];
+        assert_eq!(scripts_summary(&scripts), (1, ScriptTone::Running));
+        scripts.push(service());
+        assert_eq!(script_status(&scripts[1]), ScriptTone::Running);
+        scripts[1].health.0 = Some(Healthy);
+        assert_eq!(script_status(&scripts[1]), ScriptTone::Healthy);
+        assert_eq!(scripts_summary(&scripts), (2, ScriptTone::Healthy));
+        scripts.push(service());
+        assert_eq!(scripts_summary(&scripts), (3, ScriptTone::Running));
+        scripts[1].health.0 = Some(Unhealthy);
+        assert_eq!(script_status(&scripts[1]), ScriptTone::Unhealthy);
+        assert_eq!(scripts_summary(&scripts), (3, ScriptTone::Unhealthy));
+    }
 }

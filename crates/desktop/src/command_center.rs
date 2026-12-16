@@ -3,6 +3,7 @@
 //! stable across label and checked-state changes. Keywords are lowercase aliases.
 //! Query-only actions also appear on the empty Actions tab.
 
+use crate::i18n::{Lang, tr, trf};
 use crate::import_session::{self, ImportSessionSource};
 use crate::shortcuts::{PANE_BINDINGS, PaneAction, panes_available};
 use crate::sidebar_model::iso_millis;
@@ -244,11 +245,11 @@ pub(crate) enum Sublist {
 }
 
 impl Sublist {
-    pub(crate) fn title(self) -> &'static str {
+    pub(crate) fn title(self, lang: Lang) -> &'static str {
         match self {
-            Self::Models => "モデルを変更",
-            Self::Themes => "テーマを変更",
-            Self::Files => "ファイルを検索",
+            Self::Models => tr(lang, "モデルを変更"),
+            Self::Themes => tr(lang, "テーマを変更"),
+            Self::Files => tr(lang, "ファイルを検索"),
         }
     }
 }
@@ -308,6 +309,7 @@ pub(crate) enum WorkspaceAction {
 }
 
 fn workspace_actions(state: &State, list: &mut Vec<CommandAction>) {
+    let lang = state.settings.lang();
     use WorkspaceAction::*;
     let Some(workspace) = state.selected_workspace() else {
         return;
@@ -325,7 +327,7 @@ fn workspace_actions(state: &State, list: &mut Vec<CommandAction>) {
         };
     push(
         "new-agent",
-        "現在のワークスペースに新しいエージェントを作成",
+        tr(lang, "現在のワークスペースに新しいエージェントを作成"),
         &["new agent in current workspace"],
         true,
         NewAgent,
@@ -335,9 +337,9 @@ fn workspace_actions(state: &State, list: &mut Vec<CommandAction>) {
         push(
             "pin-workspace",
             if pinned {
-                "ワークスペースの固定を解除"
+                tr(lang, "ワークスペースの固定を解除")
             } else {
-                "ワークスペースを上部に固定"
+                tr(lang, "ワークスペースを上部に固定")
             },
             if pinned {
                 &["unpin workspace"]
@@ -351,7 +353,7 @@ fn workspace_actions(state: &State, list: &mut Vec<CommandAction>) {
     if state.visible_sidebar_width() > 0.0 {
         push(
             "rename-workspace",
-            "ワークスペースの名前を変更",
+            tr(lang, "ワークスペースの名前を変更"),
             &["rename workspace"],
             false,
             Rename,
@@ -359,7 +361,7 @@ fn workspace_actions(state: &State, list: &mut Vec<CommandAction>) {
     }
     push(
         "copy-workspace-path",
-        "ワークスペースのパスをコピー",
+        tr(lang, "ワークスペースのパスをコピー"),
         &["copy workspace path"],
         false,
         CopyPath,
@@ -367,7 +369,7 @@ fn workspace_actions(state: &State, list: &mut Vec<CommandAction>) {
     if crate::sidebar_rows::copyable_branch(workspace).is_some() {
         push(
             "copy-branch",
-            "ブランチ名をコピー",
+            tr(lang, "ブランチ名をコピー"),
             &["copy branch name"],
             false,
             CopyBranch,
@@ -376,7 +378,7 @@ fn workspace_actions(state: &State, list: &mut Vec<CommandAction>) {
     if !crate::sidebar_archive::selecting(state) {
         push(
             "archive-workspace",
-            "ワークスペースをアーカイブ",
+            tr(lang, "ワークスペースをアーカイブ"),
             &["archive workspace"],
             false,
             Archive,
@@ -386,7 +388,7 @@ fn workspace_actions(state: &State, list: &mut Vec<CommandAction>) {
         for binding in PANE_BINDINGS.iter() {
             push(
                 binding.id,
-                binding.label,
+                tr(lang, binding.label),
                 std::slice::from_ref(&binding.id),
                 false,
                 Pane(binding.action),
@@ -396,7 +398,7 @@ fn workspace_actions(state: &State, list: &mut Vec<CommandAction>) {
     for (key, label, checked) in crate::sidebar_labels::choices(state, workspace) {
         list.push(CommandAction {
             id: format!("workspace-label-{key}"),
-            label: format!("ラベル › {}", label.name),
+            label: trf(lang, "ラベル › {0}", &[&label.name]),
             keywords: &["labels"],
             always_visible: false,
             checked: Some(checked),
@@ -406,6 +408,7 @@ fn workspace_actions(state: &State, list: &mut Vec<CommandAction>) {
 }
 
 fn run_workspace_action(state: &mut State, kind: &WorkspaceAction, tx: &mut Tx) {
+    let lang = state.settings.lang();
     use crate::{sidebar_archive, sidebar_labels, sidebar_rows};
     use WorkspaceAction::*;
     let Some(workspace) = state.selected_workspace() else {
@@ -428,12 +431,12 @@ fn run_workspace_action(state: &mut State, kind: &WorkspaceAction, tx: &mut Tx) 
         }
         CopyPath => {
             if workspace.path.trim().is_empty() {
-                sidebar_archive::toast(state, "ワークスペースパスが利用できません");
+                sidebar_archive::toast(state, tr(lang, "ワークスペースパスが利用できません"));
                 return;
             }
             let path = workspace.path.trim_end_matches('/');
             tx.copy(if path.is_empty() { "/" } else { path }.to_owned());
-            sidebar_archive::toast(state, "パスをコピーしました");
+            sidebar_archive::toast(state, tr(lang, "パスをコピーしました"));
         }
         CopyBranch => {
             if let Some(branch) = sidebar_rows::copyable_branch(workspace).map(str::to_owned) {
@@ -464,10 +467,11 @@ fn selectable_models(state: &State) -> Option<composer::ControlsView> {
 }
 
 fn actions(state: &State) -> Vec<CommandAction> {
+    let lang = state.settings.lang();
     let mut list = vec![
         CommandAction {
             id: "new-workspace".into(),
-            label: "新しいワークスペース".into(),
+            label: tr(lang, "新しいワークスペース").into(),
             keywords: &["new workspace"],
             always_visible: true,
             checked: None,
@@ -475,7 +479,7 @@ fn actions(state: &State) -> Vec<CommandAction> {
         },
         CommandAction {
             id: "add-project".into(),
-            label: "プロジェクトを追加".into(),
+            label: tr(lang, "プロジェクトを追加").into(),
             keywords: &["add project"],
             always_visible: false,
             checked: None,
@@ -483,7 +487,7 @@ fn actions(state: &State) -> Vec<CommandAction> {
         },
         CommandAction {
             id: "import-session".into(),
-            label: import_session::TITLE.into(),
+            label: tr(lang, import_session::TITLE).into(),
             keywords: &["import", "session", "terminal"],
             always_visible: true,
             checked: None,
@@ -491,7 +495,7 @@ fn actions(state: &State) -> Vec<CommandAction> {
         },
         CommandAction {
             id: "open-settings".into(),
-            label: "設定を開く".into(),
+            label: tr(lang, "設定を開く").into(),
             keywords: &["open settings", "preferences"],
             always_visible: true,
             checked: None,
@@ -501,7 +505,7 @@ fn actions(state: &State) -> Vec<CommandAction> {
     if !state.focus_mode() {
         list.push(CommandAction {
             id: "toggle-sidebar".into(),
-            label: "左サイドバーを切り替え".into(),
+            label: tr(lang, "左サイドバーを切り替え").into(),
             keywords: &["toggle left sidebar"],
             always_visible: false,
             checked: None,
@@ -512,7 +516,7 @@ fn actions(state: &State) -> Vec<CommandAction> {
     let mut add = |id: &str, sublist: Sublist, keywords: &'static [&'static str]| {
         list.push(CommandAction {
             id: id.into(),
-            label: sublist.title().into(),
+            label: sublist.title(lang).into(),
             keywords,
             always_visible: true,
             checked: None,
@@ -571,11 +575,12 @@ fn actions(state: &State) -> Vec<CommandAction> {
 }
 
 fn choices(state: &State, sublist: Sublist) -> Vec<CommandAction> {
+    let lang = state.settings.lang();
     match sublist {
         Sublist::Themes => [
-            (ThemePreference::Light, "ライト", "light"),
-            (ThemePreference::Dark, "ダーク", "dark"),
-            (ThemePreference::System, "システム", "system"),
+            (ThemePreference::Light, tr(lang, "ライト"), "light"),
+            (ThemePreference::Dark, tr(lang, "ダーク"), "dark"),
+            (ThemePreference::System, tr(lang, "システム"), "system"),
         ]
         .into_iter()
         .map(|(theme, label, id)| CommandAction {
@@ -972,19 +977,22 @@ impl FileSearch {
 }
 
 impl CommandCenter {
-    pub(crate) fn empty_message(&self) -> String {
+    pub(crate) fn empty_message(&self, lang: Lang) -> String {
         if self.sublist != Some(Sublist::Files) {
-            return "一致なし".into();
+            return tr(lang, "一致なし").into();
         }
         match self.files.as_ref().map(|search| &search.status) {
-            Some(FileStatus::Error(message)) => format!("ファイル検索に失敗しました（{message}）"),
-            Some(FileStatus::Ready(_)) => "ファイルが見つかりません".into(),
-            _ => "ファイルを検索中…".into(),
+            Some(FileStatus::Error(message)) => {
+                trf(lang, "ファイル検索に失敗しました（{0}）", &[message])
+            }
+            Some(FileStatus::Ready(_)) => tr(lang, "ファイルが見つかりません").into(),
+            _ => tr(lang, "ファイルを検索中…").into(),
         }
     }
 }
 
 fn poll_files(state: &mut State, tx: &mut Tx) -> bool {
+    let lang = state.settings.lang();
     let Some(workspace) = state.selected_workspace() else {
         set_sublist(state, None, tx);
         return true;
@@ -1012,7 +1020,7 @@ fn poll_files(state: &mut State, tx: &mut Tx) -> bool {
             status: if connected {
                 FileStatus::Debouncing(Instant::now() + delay)
             } else {
-                FileStatus::Error("接続されていません".into())
+                FileStatus::Error(tr(lang, "接続されていません").into())
             },
         };
         state.command_center.as_mut().unwrap().files = Some(files);
@@ -1049,13 +1057,15 @@ fn poll_files(state: &mut State, tx: &mut Tx) -> bool {
             {
                 FileStatus::Waiting(rx)
             } else {
-                FileStatus::Error("リクエストを送信できません".into())
+                FileStatus::Error(tr(lang, "リクエストを送信できません").into())
             }
         }
         FileStatus::Waiting(rx) => match rx.try_recv() {
             Ok(Ok(paths)) => FileStatus::Ready(paths),
             Ok(Err(message)) => FileStatus::Error(message),
-            Err(TryRecvError::Disconnected) => FileStatus::Error("接続が切断されました".into()),
+            Err(TryRecvError::Disconnected) => {
+                FileStatus::Error(tr(lang, "接続が切断されました").into())
+            }
             Err(TryRecvError::Empty) => return false,
         },
         _ => return changed,
@@ -1244,6 +1254,29 @@ fn archived_results(state: &State) -> Vec<CommandResult> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_center_renders_english_tabs_and_actions() {
+        let mut state = State::default();
+        state.settings.set_language("en");
+        toggle_command_center(&mut state);
+        let mut rt =
+            rune::Runtime::new(state, crate::view, (1280., 800.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        let tree = rt.accessibility_tree();
+        for (key, label) in [
+            ("command-center-tab-all", "All"),
+            ("command-center-tab-actions", "Actions"),
+            ("command-center-action-new-workspace", "New workspace"),
+        ] {
+            assert!(
+                tree.nodes
+                    .iter()
+                    .any(|(_, node)| node.author_id() == Some(key) && node.label() == Some(label)),
+                "{key}"
+            );
+        }
+    }
 
     #[test]
     fn plugin_commands_follow_live_snapshots_and_workspace_selection() {
