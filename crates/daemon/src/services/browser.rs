@@ -1,8 +1,8 @@
 use crate::router::{OutboundSender, SessionContext};
 use paseo_protocol::{
-    BrowserAutomationCommand, BrowserAutomationError as Error, BrowserAutomationErrorCode as Code,
-    BrowserAutomationExecuteRequest, BrowserAutomationExecuteResponsePayload,
-    BrowserHostRegisterRequestPayload, BrowserHostRegisterResponsePayload, SessionOutboundMessage,
+    BrowserAutomationCommand, BrowserAutomationErrorCode as Code, BrowserAutomationExecuteRequest,
+    BrowserAutomationExecuteResponsePayload, BrowserDialogEvent, BrowserHostRegisterRequestPayload,
+    BrowserHostRegisterResponsePayload, SessionOutboundMessage,
 };
 use serde_json::Value;
 use std::{
@@ -35,7 +35,35 @@ struct Host {
     registration: BrowserHostRegisterRequestPayload,
 }
 
-type Outcome = Result<Value, Error>;
+#[derive(Debug)]
+pub struct BrowserExecutionResult {
+    pub result: Value,
+    pub dialogs: Option<Vec<BrowserDialogEvent>>,
+}
+
+#[derive(Debug)]
+pub struct BrowserExecutionError {
+    pub code: Code,
+    pub message: String,
+    pub retryable: bool,
+    pub dialogs: Option<Vec<BrowserDialogEvent>>,
+}
+
+type Outcome = Result<BrowserExecutionResult, BrowserExecutionError>;
+
+fn execution_outcome(response: BrowserAutomationExecuteResponsePayload) -> Outcome {
+    let dialogs = response.dialogs;
+    match response.outcome {
+        Ok(result) => Ok(BrowserExecutionResult { result, dialogs }),
+        Err(error) => Err(BrowserExecutionError {
+            code: error.code,
+            message: error.message,
+            retryable: error.retryable,
+            dialogs,
+        }),
+    }
+}
+
 struct Pending {
     host_id: String,
     deadline: Instant,
@@ -48,14 +76,15 @@ struct State {
     pending: HashMap<String, Pending>,
 }
 
-fn failure(code: Code, message: &str, retryable: bool) -> Error {
-    Error {
+fn failure(code: Code, message: &str, retryable: bool) -> BrowserExecutionError {
+    BrowserExecutionError {
+        dialogs: None,
         code,
         message: message.into(),
         retryable,
     }
 }
-fn disconnected() -> Error {
+fn disconnected() -> BrowserExecutionError {
     failure(
         Code::BrowserNoHost,
         "The browser automation host disconnected before responding.",
@@ -169,7 +198,7 @@ impl BrowserToolsBroker {
             return;
         }
         if let Some(pending) = state.pending.remove(&response.request_id) {
-            let _ = pending.reply.send(response.outcome);
+            let _ = pending.reply.send(execution_outcome(response));
         }
     }
 
@@ -273,6 +302,23 @@ mod browser_host_tests {
 
     fn command() -> BrowserAutomationCommand {
         serde_json::from_value(json!({"command":"list_tabs", "args":{}})).unwrap()
+    }
+
+    #[test]
+    fn failed_execution_preserves_dialogs() {
+        let dialogs = json!([{
+            "type":"confirm", "message":"Continue?", "action":"dismissed", "timestamp":42.0
+        }]);
+        let response = serde_json::from_value(json!({
+            "requestId":"request", "ok":false, "dialogs":dialogs,
+            "error":{"code":"browser_denied", "message":"Denied", "retryable":false}
+        }))
+        .unwrap();
+        let error = execution_outcome(response).unwrap_err();
+        assert_eq!(error.code, Code::BrowserDenied);
+        assert_eq!(error.message, "Denied");
+        assert!(!error.retryable);
+        assert_eq!(json!(error.dialogs), dialogs);
     }
 
     #[tokio::test]

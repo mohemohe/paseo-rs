@@ -87,6 +87,9 @@ async fn only_registered_owner_can_resolve_execution() {
         .unwrap_err();
     assert_eq!(error.code, BrowserAutomationErrorCode::BrowserUnsupported);
 
+    let dialogs = json!([{
+        "type":"prompt", "message":"Name?", "action":"accepted", "promptText":"Ada", "timestamp":42.0
+    }]);
     let result = json!({"command":"list_tabs","tabs":[]});
     let (outcome, ()) = tokio::join!(broker.execute(list_tabs(), Default::default()), async {
         let request = next_execution(&mut client).await;
@@ -108,11 +111,15 @@ async fn only_registered_owner_can_resolve_execution() {
         client
             .send_session(json!({
                 "type":"browser.automation.execute.response",
-                "payload":{"requestId":request["requestId"],"ok":true,"result":result}
+                "payload":{
+                    "requestId":request["requestId"], "ok":true, "result":result, "dialogs":dialogs
+                }
             }))
             .await;
     });
-    assert_eq!(outcome.unwrap(), result);
+    let reply = outcome.unwrap();
+    assert_eq!(reply.result, result);
+    assert_eq!(json!(reply.dialogs), dialogs);
     client.send_session(execution_response()).await;
     release(&mut client, id).await;
     assert!(

@@ -527,7 +527,11 @@ fn worker_main(
                                     .build();
                             (resolvers.resolve, JsValue::from(value))
                         }
-                        Err(message) => (resolvers.reject, JsValue::from(JsString::from(message))),
+                        Err(message) => {
+                            let error = JsNativeError::error().with_message(message);
+                            let value = error.into_opaque(&mut worker.context);
+                            (resolvers.reject, JsValue::from(value))
+                        }
                     };
                     let _ = callback.call(&JsValue::undefined(), &[value], &mut worker.context);
                     let _ = pump_jobs(&mut worker.context, &worker.executor, "timeline append");

@@ -245,6 +245,9 @@ async fn supervised_handler_appends_under_the_installed_plugin_identity() {
                 return await agent.timeline.append({
                     type: "plugin", id: "result", kind: "check", version: 1,
                     pluginId: "spoof", data: { success: true }
+                }).catch(error => {
+                    if (!(error instanceof Error)) throw new Error("Expected an Error");
+                    throw new Error("append failed: " + error.message);
                 });
             });
             return () => {};
@@ -273,7 +276,10 @@ async fn supervised_handler_appends_under_the_installed_plugin_identity() {
     };
     let error = client.request(report("missing"), "rpc_error").await;
     assert!(
-        error["error"].as_str().unwrap().contains("Unknown agent"),
+        error["error"]
+            .as_str()
+            .unwrap()
+            .contains("append failed: Unknown agent 'missing'"),
         "{error}"
     );
     let reply = client

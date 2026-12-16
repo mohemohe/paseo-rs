@@ -1581,7 +1581,7 @@ pub fn apply_rewind(rows: &mut Vec<TimelineEntry>, epoch: &str, seq: u64, retire
 
 /// Keeps only the rows of `keep_epoch` (none without one), and of those only what stands for
 /// seqs after `keep_after` when it is set: a folded text row keeps its later chunks, and a
-/// folded tool row or compaction marker with an update after it stays whole (at its first
+/// tool row, plugin row or compaction marker with a later update stays whole (at its first
 /// update's place), so the refetched history folds into it rather than losing that update.
 pub fn retain_after(
     rows: &mut Vec<TimelineEntry>,
@@ -1617,7 +1617,7 @@ pub fn retain_after(
                 rows.extend(kept_runs(row, &keep));
             }
         } else if position.seq > after
-            || ((row.tool.is_some() || row.compaction().is_some())
+            || ((row.tool.is_some() || row.plugin.is_some() || row.compaction().is_some())
                 && position.ranges().iter().any(|&(_, end)| end > after))
         {
             rows.push(row);
@@ -2271,9 +2271,8 @@ mod tests {
         assert_eq!(rows[1].body, "run");
     }
 
-    #[test]
-    fn timeline_cards_plugin_identity_and_work_boundaries() {
-        let plugin = |seq: u64, name: &str| TimelineEntry {
+    fn plugin(seq: u64, name: &str) -> TimelineEntry {
+        TimelineEntry {
             plugin: Some(
                 PluginItem {
                     id: "item".into(),
@@ -2286,7 +2285,11 @@ mod tests {
             ),
             turn_id: Some(format!("turn-{seq}")),
             ..chunk(seq, TimelineKind::Plugin, "fallback", None)
-        };
+        }
+    }
+
+    #[test]
+    fn timeline_cards_plugin_identity_and_work_boundaries() {
         let mut rows = vec![];
         apply_live_row(&mut rows, plugin(2, "a"));
         apply_live_row(&mut rows, plugin(6, "a"));
@@ -3255,6 +3258,20 @@ mod tests {
             }
         ));
         assert!(matches!(items[2], StreamItem::Running { .. }));
+    }
+
+    #[test]
+    fn retain_after_keeps_a_plugin_replacement_across_stale_history() {
+        let mut rows = Vec::new();
+        apply_live_row(&mut rows, plugin(2, "a"));
+        apply_live_row(&mut rows, plugin(6, "a"));
+        retain_after(&mut rows, Some("epoch-a"), Some(4));
+        merge_history(&mut rows, vec![plugin(2, "a"), plugin(4, "a")]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].plugin.as_ref().unwrap().data, Value::from(6));
+
+        retain_after(&mut rows, Some("epoch-a"), Some(6));
+        assert!(rows.is_empty());
     }
 
     #[test]
