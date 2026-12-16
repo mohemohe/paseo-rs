@@ -1192,6 +1192,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "explorer-rename",
             "session-streaming",
             "timeline-lightbox",
+            "timeline-image",
             "timeline-history-error",
             "timeline-initial-loading",
             "timeline-scroll-to-bottom",
