@@ -1,0 +1,318 @@
+use super::{ActiveTab, BridgeCommand, State, WorkspaceTab, WorkspaceTabSlot, close_workspace_tab};
+use crate::browser_automation::{AutomationHost, TabInfo};
+use paseo_protocol::browser::{
+    BrowserAutomationCommandName, BrowserAutomationExecuteRequest as Request,
+    BrowserAutomationExecuteResponsePayload as Response,
+};
+use std::time::{Duration, Instant};
+
+fn now_ms() -> u64 {
+    static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+    START.elapsed().as_millis() as u64
+}
+
+impl State {
+    fn reply_browser(&self, responses: impl IntoIterator<Item = Response>) {
+        if let Some(commands) = &self.bridge_commands {
+            for response in responses {
+                let _ = commands.send(BridgeCommand::BrowserAutomationResponse(response));
+            }
+        }
+    }
+
+    pub(crate) fn start_browser_automation(&mut self, request: Request) {
+        // Idle events predate this command and cannot complete its navigation.
+        if self.browser_automation.is_idle() {
+            self.browser_ipc_inbox.clear();
+            self.browser_page_loads.clear();
+        }
+        let closing = request.command.command == BrowserAutomationCommandName::CloseTab;
+        let mut runner = std::mem::take(&mut self.browser_automation);
+        let reply = runner.start(request, now_ms(), self);
+        self.browser_automation = runner;
+        // During dispatch the tab close hook saw the temporary empty runner.
+        if closing
+            && let Some(Ok(result)) = reply.as_ref().map(|r| &r.outcome)
+            && let Some(id) = result["browserId"].as_str()
+        {
+            self.browser_tab_closed(id);
+        }
+        self.reply_browser(reply);
+    }
+
+    pub(super) fn drain_browser_events(&mut self) {
+        if self.browser_automation.is_idle() {
+            return;
+        }
+        let now = now_ms();
+        for (id, body) in std::mem::take(&mut self.browser_ipc_inbox) {
+            let replies = self.browser_automation.on_ipc(&id, &body, now);
+            self.reply_browser(replies);
+        }
+        for (id, url) in std::mem::take(&mut self.browser_page_loads) {
+            let replies = self
+                .browser_automation
+                .on_page_load_finished(&id, &url, now);
+            self.reply_browser(replies);
+        }
+    }
+
+    pub(super) fn browser_tab_closed(&mut self, id: &str) {
+        let replies = self.browser_automation.on_tab_closed(id);
+        self.reply_browser(replies);
+    }
+
+    pub(super) fn remove_browser(&mut self, id: &str) {
+        self.browsers.remove(id);
+        self.browser_tab_closed(id);
+    }
+
+    pub(crate) fn poll_browser_automation(&mut self) -> Option<Duration> {
+        if self.browser_automation.is_idle() {
+            return None;
+        }
+        let now = now_ms();
+        let replies = self.browser_automation.tick(now);
+        self.reply_browser(replies);
+        self.browser_automation
+            .next_deadline_ms()
+            .map(|deadline| Duration::from_millis(deadline.saturating_sub(now)))
+    }
+
+    fn ensure_browser_view(&self, id: &str, restore: bool) -> Result<(), String> {
+        let browser = self.browsers.get(id).ok_or("Browser tab not found")?;
+        let mut tabs = self.browser_tabs.borrow_mut();
+        let sink = tabs.sinks()(id);
+        let url = (restore && !browser.url.is_empty()).then(|| browser.url.clone());
+        tabs.ensure(id, url, sink)
+    }
+}
+
+impl AutomationHost for State {
+    fn tabs(&self) -> Vec<TabInfo> {
+        let mut tabs = Vec::new();
+        // Layout keys are daemon workspace descriptor ids, shared by all panes.
+        for (workspace_id, layout) in &self.workspace_tabs {
+            for (pane, _) in layout.panes() {
+                for slot in &pane.slots {
+                    let WorkspaceTabSlot::Other(WorkspaceTab::Browser { browser_id }) = slot else {
+                        continue;
+                    };
+                    let Some(browser) = self.browsers.get(browser_id) else {
+                        continue;
+                    };
+                    tabs.push(TabInfo {
+                        browser_id: browser_id.clone(),
+                        workspace_id: Some(workspace_id.clone()),
+                        url: if browser.url.is_empty() {
+                            "about:blank".into()
+                        } else {
+                            browser.url.clone()
+                        },
+                        title: browser.title(),
+                        is_active: workspace_id == &self.selected_workspace
+                            && pane.selected.as_ref() == Some(slot),
+                        is_loading: browser.loading,
+                    });
+                }
+            }
+        }
+        tabs
+    }
+
+    fn evaluate(&mut self, id: &str, script: &str) -> Result<(), String> {
+        self.ensure_browser_view(id, true)?;
+        self.browser_tabs.borrow().evaluate(id, script)
+    }
+
+    fn reload(&mut self, id: &str) -> Result<(), String> {
+        self.ensure_browser_view(id, true)?;
+        self.browser_tabs.borrow().reload(id)
+    }
+
+    fn load_url(&mut self, id: &str, url: &str) -> Result<(), String> {
+        self.ensure_browser_view(id, false)?;
+        let browser = self.browsers.get_mut(id).ok_or("Browser tab not found")?;
+        browser.address = rune::TextEdit::new(url);
+        if !browser.commit_in(self.settings.lang()) {
+            return Err("Invalid browser URL".into());
+        }
+        self.layout.dirty = true;
+        let result = self.browser_tabs.borrow_mut().navigate(id, &browser.url);
+        browser.webview_error = result.as_ref().err().cloned();
+        result
+    }
+
+    fn new_tab(
+        &mut self,
+        workspace_id: Option<&str>,
+        url: Option<&str>,
+    ) -> Result<(String, Option<String>), String> {
+        if self.selected_workspace().is_none()
+            || workspace_id.is_some_and(|id| id != self.selected_workspace)
+        {
+            return Err("workspace is not open in this window".into());
+        }
+        self.open_browser_tab(url.map(str::to_owned));
+        let ActiveTab::Other(WorkspaceTab::Browser { browser_id }) = &self.active_tab else {
+            return Err("Could not open browser tab".into());
+        };
+        Ok((browser_id.clone(), Some(self.selected_workspace.clone())))
+    }
+
+    fn close_tab(&mut self, id: &str) -> bool {
+        let tab = WorkspaceTab::Browser {
+            browser_id: id.into(),
+        };
+        let slot = WorkspaceTabSlot::Other(tab.clone());
+        if self.selected_workspace_tabs().contains(&slot) {
+            close_workspace_tab(self, &tab);
+            return true;
+        }
+        // Closing a background tab must not switch the user's workspace or pane.
+        for layout in self.workspace_tabs.values_mut() {
+            if layout.panes().any(|(pane, _)| pane.slots.contains(&slot)) {
+                layout.update_panes(|pane| pane.slots.retain(|s| s != &slot));
+                self.layout.dirty = true;
+                self.remove_browser(id);
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browser_webview::{
+        WebviewEvent,
+        fake::{FakeCall, FakeWebviews},
+    };
+    use paseo_protocol::browser::{BrowserAutomationCommand, BrowserAutomationCommandName::*};
+    use serde_json::json;
+
+    fn request(command: BrowserAutomationCommandName, id: &str, call: &str) -> Request {
+        Request {
+            request_id: call.into(),
+            subscription_id: None,
+            agent_id: None,
+            cwd: None,
+            workspace_id: None,
+            command: BrowserAutomationCommand {
+                command,
+                args: json!({"browserId":id}),
+            },
+        }
+    }
+
+    #[test]
+    fn browser_host_lists_pane_selection_and_committed_addresses() -> Result<(), String> {
+        let mut state = State::default();
+        let ws = state.selected_workspace.clone();
+        assert!(state.new_tab(Some("missing"), None).is_err());
+        let (first, owner) = state.new_tab(Some(&ws), Some("https://example.org/"))?;
+        assert_eq!(owner.as_ref(), Some(&ws));
+        state.apply_browser_event(&first, WebviewEvent::TitleChanged("Example".into()));
+        state.apply_browser_event(
+            &first,
+            WebviewEvent::PageLoadStarted("https://example.org/".into()),
+        );
+        let (second, _) = state.new_tab(None, None)?;
+        let tabs = state.tabs();
+        assert_eq!(
+            tabs[0],
+            TabInfo {
+                browser_id: first.clone(),
+                workspace_id: Some(ws),
+                url: "https://example.org/".into(),
+                title: "Example".into(),
+                is_active: false,
+                is_loading: true,
+            }
+        );
+        assert_eq!(tabs[1].url, "about:blank");
+        assert!(tabs[1].is_active);
+        assert!(state.close_tab(&first));
+        assert!(!state.close_tab(&first));
+        assert!(state.close_tab(&second));
+        assert!(state.tabs().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn browser_host_dispatches_ipc_and_cancels_on_close() -> Result<(), String> {
+        let mut state = State::default();
+        let fake = FakeWebviews::new();
+        state
+            .browser_tabs
+            .borrow_mut()
+            .set_factory(Some(fake.factory()));
+        let (id, _) = state.new_tab(None, None)?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.bridge_commands = Some(tx);
+        state.start_browser_automation(request(Snapshot, &id, "snapshot-1"));
+        assert!(state.poll_browser_automation().is_some());
+        assert!(fake.calls().iter().any(|(target, call)| target == &id
+            && matches!(call, FakeCall::Evaluate(script) if script.contains("snapshot-1"))));
+        state.apply_browser_event(
+            &id,
+            WebviewEvent::Ipc(
+                json!({
+                    "paseoAutomation":1, "callId":"snapshot-1", "ok":true, "result":{"text":"page"}
+                })
+                .to_string(),
+            ),
+        );
+        let BridgeCommand::BrowserAutomationResponse(reply) = rx.try_recv().unwrap() else {
+            panic!("expected snapshot response")
+        };
+        assert_eq!(reply.request_id, "snapshot-1");
+        assert_eq!(reply.outcome.unwrap()["text"], "page");
+        assert!(state.poll_browser_automation().is_none());
+
+        state.start_browser_automation(request(Snapshot, &id, "snapshot-2"));
+        state.start_browser_automation(request(CloseTab, &id, "close"));
+        let BridgeCommand::BrowserAutomationResponse(reply) = rx.try_recv().unwrap() else {
+            panic!("expected cancellation")
+        };
+        assert_eq!(reply.request_id, "snapshot-2");
+        assert_eq!(
+            reply.outcome.unwrap_err().code,
+            paseo_protocol::browser::BrowserAutomationErrorCode::BrowserTabClosed
+        );
+        assert!(state.poll_browser_automation().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn browser_host_navigation_waits_for_a_fresh_load() -> Result<(), String> {
+        let mut state = State::default();
+        let fake = FakeWebviews::new();
+        state
+            .browser_tabs
+            .borrow_mut()
+            .set_factory(Some(fake.factory()));
+        let (id, _) = state.new_tab(None, None)?;
+        state.apply_browser_event(
+            &id,
+            WebviewEvent::PageLoadFinished("https://example.com/".into()),
+        );
+        let url = "https://example.org/";
+        let mut navigate = request(Navigate, &id, "navigate");
+        navigate.command.args["url"] = json!(url);
+        state.layout.dirty = false;
+        state.start_browser_automation(navigate);
+        assert!(state.layout.dirty);
+        assert_eq!(state.browsers[&id].url, url);
+        assert_eq!(state.browsers[&id].address.text, url);
+        assert!(
+            fake.calls()
+                .contains(&(id.clone(), FakeCall::LoadUrl(url.into())))
+        );
+        assert!(state.poll_browser_automation().is_some());
+        state.apply_browser_event(&id, WebviewEvent::PageLoadFinished(url.into()));
+        assert!(state.poll_browser_automation().is_none());
+        Ok(())
+    }
+}

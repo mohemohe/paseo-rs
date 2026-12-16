@@ -28,6 +28,7 @@ use crate::sidebar_model::{
 use crate::timeline;
 
 mod browser_events;
+mod browser_host;
 mod connected_hosts;
 pub(crate) mod host_remote_data;
 mod host_devices;
@@ -1479,6 +1480,7 @@ pub struct State {
     pub(crate) browser_webview_available: bool,
     pub(crate) browser_window_visible: bool,
     pub(crate) browser_overlay_visible: Cell<bool>,
+    browser_automation: crate::browser_automation::AutomationRunner,
     pub(crate) browser_ipc_inbox: Vec<(String, String)>,
     pub(crate) browser_page_loads: Vec<(String, String)>,
     pub(crate) service_url_prompt: Option<crate::sidebar_actions::ServiceUrlPrompt>,
@@ -1884,6 +1886,7 @@ impl Default for State {
             browser_webview_available: false,
             browser_window_visible: true,
             browser_overlay_visible: Cell::new(false),
+            browser_automation: Default::default(),
             browser_ipc_inbox: Vec::new(),
             browser_page_loads: Vec::new(),
             service_url_prompt: None,
@@ -5416,7 +5419,7 @@ pub(crate) fn finish_workspace_tab_close(state: &mut State, tab: &WorkspaceTab) 
         state.notify_plugin_workspace();
     }
     if let WorkspaceTab::Browser { browser_id } = tab {
-        state.browsers.remove(browser_id);
+        state.remove_browser(browser_id);
     }
     // A closed draft's composer is never shown again (draft ids are not reused): its text,
     // attachments and choices go with it, unless its agent is being created from them. Such a

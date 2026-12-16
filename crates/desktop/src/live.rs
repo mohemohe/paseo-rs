@@ -77,6 +77,10 @@ pub(crate) fn setup(state: &mut State, waker: Waker) {
             state.bridge_commands = Some(handle.commands);
             state.bridge_events = Some(handle.events);
             state.bridge_done = Some(handle.done);
+            // Window creation and bridge setup may happen in either order.
+            if state.browser_webview_available {
+                sync_browser_host(state);
+            }
         }
         Err(error) => {
             let lang = state.settings.lang();
@@ -96,6 +100,17 @@ pub(crate) fn setup(state: &mut State, waker: Waker) {
                 ),
             });
         }
+    }
+}
+
+pub(crate) fn sync_browser_host(state: &State) {
+    if cfg!(target_os = "macos")
+        && state.live_mode
+        && let Some(commands) = &state.bridge_commands
+    {
+        let _ = commands.send(BridgeCommand::SetBrowserHost(
+            state.browser_webview_available,
+        ));
     }
 }
 
@@ -165,6 +180,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
         };
         changed = true;
         match event {
+            BridgeEvent::BrowserAutomationRequest(request) => {
+                state.start_browser_automation(*request)
+            }
             BridgeEvent::Explorer {
                 workspace,
                 path,
@@ -1047,6 +1065,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 );
             }
         }
+    }
+    if let Some(remaining) = state.poll_browser_automation() {
+        tx.wake_after(remaining);
     }
     if let Some(deadline) = state.restart_deadline {
         if let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {

@@ -81,6 +81,7 @@ pub(crate) type HostControlsResult = Result<
     ),
     String,
 >;
+mod browser_host;
 pub(crate) mod host_plugins;
 mod host_projects;
 mod host_remote_data;
@@ -462,6 +463,8 @@ impl ViewedAgents {
 /// Commands sent by the UI thread to the daemon bridge.
 #[derive(Clone, PartialEq)]
 pub enum BridgeCommand {
+    SetBrowserHost(bool),
+    BrowserAutomationResponse(paseo_protocol::BrowserAutomationExecuteResponsePayload),
     WatchFiles(ProjectReply<FileBridgeEvent>),
     File(FileRequest),
     Schedule(String, ScheduleRequest),
@@ -975,6 +978,11 @@ impl std::fmt::Debug for BridgeCommand {
             Self::ProjectAction { .. } => formatter.write_str("ProjectAction(..)"),
             Self::RemoveProject { .. } => formatter.write_str("RemoveProject(..)"),
             BridgeCommand::Schedule(..) => formatter.write_str("Schedule(..)"),
+            Self::SetBrowserHost(enabled) => formatter
+                .debug_tuple("SetBrowserHost")
+                .field(enabled)
+                .finish(),
+            Self::BrowserAutomationResponse(_) => formatter.write_str("BrowserAutomationResponse"),
             Self::WatchFiles(_) => formatter.write_str("WatchFiles"),
             Self::File(_) => formatter.write_str("File(..)"),
             BridgeCommand::ExplorerList { .. }
@@ -2048,6 +2056,7 @@ fn attention_stored_reply_must_match_requested_agent() {
 /// UI-ready events emitted by the bridge.
 #[derive(Clone, Debug, PartialEq)]
 pub enum BridgeEvent {
+    BrowserAutomationRequest(Box<paseo_protocol::BrowserAutomationExecuteRequest>),
     Attention(Box<paseo_protocol::AgentAttentionRequiredPayload>),
     TerminalAttention(Box<paseo_protocol::TerminalAttentionRequiredPayload>),
     PluginNotification(Box<paseo_protocol::PluginNotificationPayload>),
@@ -4249,6 +4258,7 @@ fn event_stream_error(
 
 #[derive(Default)]
 struct ReconnectState {
+    browser_host: browser_host::BrowserHost,
     provider_icon_hashes: HashMap<String, String>,
     role: crate::live::WindowRole,
     daemon: DaemonLifecycle,
@@ -4302,7 +4312,14 @@ async fn run_bridge(
     let prepared_sends = SharedPreparedSends::default();
 
     loop {
-        if drain_disconnected_commands(lang.get(), &commands, &mut viewed, &events, &waker) {
+        if drain_disconnected_commands(
+            lang.get(),
+            &commands,
+            &mut viewed,
+            &mut cache.browser_host,
+            &events,
+            &waker,
+        ) {
             break;
         }
 
@@ -4323,7 +4340,7 @@ async fn run_bridge(
                 }
                 if wait_backoff(
                     &lang,
-                    &mut cache.daemon,
+                    &mut cache,
                     backoff,
                     &commands,
                     &mut viewed,
@@ -4408,7 +4425,7 @@ async fn run_bridge(
 
         if wait_backoff(
             &lang,
-            &mut cache.daemon,
+            &mut cache,
             backoff,
             &commands,
             &mut viewed,
@@ -4527,13 +4544,16 @@ fn drain_disconnected_commands(
     lang: Lang,
     commands: &Receiver<BridgeCommand>,
     viewed: &mut ViewedAgents,
+    browser_host: &mut browser_host::BrowserHost,
     events: &Sender<BridgeEvent>,
     waker: &BridgeWaker,
 ) -> bool {
     loop {
         match commands.try_recv() {
+            Ok(BridgeCommand::SetBrowserHost(enabled)) => browser_host.enabled = enabled,
             Ok(
-                BridgeCommand::WatchFiles(_)
+                BridgeCommand::BrowserAutomationResponse(_)
+                | BridgeCommand::WatchFiles(_)
                 | BridgeCommand::File(_)
                 | BridgeCommand::ExplorerChangesUnsubscribe { .. },
             ) => {}
@@ -4916,7 +4936,7 @@ fn drain_disconnected_commands(
 
 async fn wait_backoff(
     lang: &LangHandle,
-    daemon: &mut DaemonLifecycle,
+    cache: &mut ReconnectState,
     duration: Duration,
     commands: &Receiver<BridgeCommand>,
     viewed: &mut ViewedAgents,
@@ -4928,13 +4948,13 @@ async fn wait_backoff(
     let mut command_tick = time::interval(UI_COMMAND_POLL);
     loop {
         tokio::select! {
-            _ = daemon.restart_requested() => {
-                daemon.prepare_restart().await;
+            _ = cache.daemon.restart_requested() => {
+                cache.daemon.prepare_restart().await;
                 return false;
             }
             _ = &mut deadline => return false,
             _ = command_tick.tick() => {
-                if drain_disconnected_commands(lang.get(), commands, viewed, events, waker) {
+                if drain_disconnected_commands(lang.get(), commands, viewed, &mut cache.browser_host, events, waker) {
                     return true;
                 }
             }
@@ -5533,6 +5553,7 @@ async fn run_connected(
     let mut usage_due = usage_supported.then(|| time::Instant::now() + USAGE_POLL_INTERVAL);
     let mut queue = queue::QueueRequests::new(lang.clone());
     let queue_supported = events_client.supports_agent_message_queue();
+    let browser_host = &mut cache.browser_host;
     let initial_requests = [
         hosts_request.as_deref().map(|id| paseo_client::hosts_list_request(id, true)),
         live.events_request(&events_client),
@@ -5546,6 +5567,7 @@ async fn run_connected(
         usage_supported.then(|| sidebar.usage_request(false)),
         project_list,
         sidebar.labels.as_mut().map(LabelSubscription::request),
+        browser_host.connect(),
     ];
     for message in initial_requests.into_iter().flatten() {
         if let Err(error) = events_client.send(message).await {
@@ -5639,6 +5661,21 @@ async fn run_connected(
                     continue 'connected;
                 }
                 match message {
+                    Ok(SessionOutboundMessage::BrowserHostRegisterResponse { payload }) => {
+                        if let Some(release) = browser_host.registered(*payload)
+                            && let Err(error) = events_client.send(release).await
+                        {
+                            break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
+                        }
+                    }
+                    Err(ref error) if browser_host.registration_failed(error) => {}
+                    Ok(SessionOutboundMessage::BrowserAutomationExecuteRequest(request)) => {
+                        if browser_host.accept(&request)
+                            && !emit(events, waker, BridgeEvent::BrowserAutomationRequest(request))
+                        {
+                            break 'connected LoopExit::Shutdown;
+                        }
+                    }
                     Ok(SessionOutboundMessage::HostsListResponse { payload })
                         if hosts_request.as_deref() == Some(&payload.request_id) => {
                         emit(events, waker, BridgeEvent::ConnectedHosts {
@@ -6360,6 +6397,20 @@ async fn run_connected(
                             } else {
                                 // A routed request or long-running agent must not hold the control socket.
                                 schedule_tasks.spawn(schedule_host::dispatch(checkout_connector.clone(), server_id, request));
+                            }
+                        }
+                        Ok(BridgeCommand::SetBrowserHost(enabled)) => {
+                            if let Some(message) = browser_host.set_enabled(enabled)
+                                && let Err(error) = events_client.send(message).await
+                            {
+                                break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
+                            }
+                        }
+                        Ok(BridgeCommand::BrowserAutomationResponse(response)) => {
+                            if let Some(message) = browser_host.response(response)
+                                && let Err(error) = events_client.send(message).await
+                            {
+                                break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
                             }
                         }
                         Ok(BridgeCommand::WatchFiles(reply)) => file_events = Some(reply),
@@ -14143,6 +14194,7 @@ mod disconnected_command_tests {
             Lang::Ja,
             &receiver,
             &mut ViewedAgents::default(),
+            &mut Default::default(),
             &events,
             &waker
         ));
@@ -14215,6 +14267,7 @@ mod disconnected_command_tests {
             Lang::Ja,
             &receiver,
             &mut viewed,
+            &mut Default::default(),
             &events,
             &waker
         ));

@@ -2,7 +2,6 @@
 //! CDP's trusted input is approximated with DOM pointer, mouse, drag, wheel and
 //! keyboard events, focus, editing commands and explicit keyboard defaults.
 //! This cannot grant user activation or make synthetic events trusted.
-#![allow(dead_code)] // wired in by the bridge browser host
 
 mod args;
 mod scripts;

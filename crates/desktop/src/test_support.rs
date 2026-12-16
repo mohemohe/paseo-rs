@@ -216,3 +216,37 @@ pub fn daemon_action(state: &State) -> &DaemonAction {
 pub fn set_host_daemon_config(state: &mut State, patch: serde_json::Value) {
     state.set_host_daemon_config(patch)
 }
+
+/// Open a browser with a test sink standing in for the native window's event queue.
+pub fn open_fake_browser(
+    state: &mut State,
+    fake: &crate::browser_webview::fake::FakeWebviews,
+    url: &str,
+    sink: crate::browser_webview::WebviewEventSink,
+) -> String {
+    state
+        .browser_tabs
+        .borrow_mut()
+        .set_factory(Some(fake.factory()));
+    state.browser_webview_available = true;
+    state.open_browser_tab(Some(url.into()));
+    let state::ActiveTab::Other(state::WorkspaceTab::Browser { browser_id }) = &state.active_tab
+    else {
+        panic!("expected a selected browser tab")
+    };
+    state
+        .browser_tabs
+        .borrow_mut()
+        .ensure(browser_id, Some(url.into()), sink)
+        .unwrap();
+    browser_id.clone()
+}
+
+/// Deliver a callback from a headless webview to the UI thread.
+pub fn apply_browser_event(
+    state: &mut State,
+    id: &str,
+    event: crate::browser_webview::WebviewEvent,
+) {
+    state.apply_browser_event(id, event);
+}

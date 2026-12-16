@@ -253,14 +253,20 @@ pub(crate) fn install(app: App<State>, init: impl FnOnce() -> State + 'static) -
             shared.borrow_mut().set_factory(Some(Box::new(
                 crate::browser_webview::WryWebviewFactory::new(window.clone()),
             )));
-            handle.update(|state, _| state.browser_webview_available = true);
+            handle.update(|state, _| {
+                state.browser_webview_available = true;
+                crate::live::sync_browser_host(state);
+            });
         })
     };
     let released = controller.clone();
     let closing = handle.clone();
     app.on_window_released(move |_| {
         released.borrow_mut().set_factory(None);
-        closing.update(|state, _| state.browser_webview_available = false);
+        closing.update(|state, _| {
+            state.browser_webview_available = false;
+            crate::live::sync_browser_host(state);
+        });
     })
     .on_visibility(|state, visible, _| {
         state.browser_window_visible = visible;

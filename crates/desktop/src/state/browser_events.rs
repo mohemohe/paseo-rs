@@ -12,7 +12,9 @@ fn enqueue(queue: &mut Vec<(String, String)>, id: &str, value: String) {
 impl State {
     pub(super) fn clear_browser_tabs(&mut self) {
         self.browser_tabs.borrow_mut().clear();
-        self.browsers.clear();
+        for id in std::mem::take(&mut self.browsers).into_keys() {
+            self.browser_tab_closed(&id);
+        }
         self.browser_ipc_inbox.clear();
         self.browser_page_loads.clear();
     }
@@ -73,6 +75,7 @@ impl State {
                 }
             }
         }
+        self.drain_browser_events();
     }
 
     fn open_browser_child(&mut self, id: &str, url: String) {
