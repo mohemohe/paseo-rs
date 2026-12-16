@@ -21,13 +21,64 @@ impl HostManagement {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct PasswordEditor {
+    pub open: bool,
+    pub confirm_remove: bool,
+    pub saving: bool,
+    pub current: TextEdit,
+    pub new_password: TextEdit,
+    pub confirm: TextEdit,
+    pub error: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct ProjectEditor {
+    pub id: String,
+    pub root: String,
+    pub original_name: String,
+    pub name: TextEdit,
+    pub pending: bool,
+    pub confirm_remove: bool,
+    pub error: Option<String>,
+    pub config_pending: bool,
+    pub config_error: Option<String>,
+    pub config: Option<serde_json::Value>,
+    pub revision: Option<paseo_protocol::ProjectConfigRevision>,
+    pub hooks: [TextEdit; 2],
+    pub metadata: [TextEdit; 3],
+    pub scripts: Vec<ProjectScriptEdit>,
+}
+
+#[derive(Default)]
+pub(crate) struct ProjectScriptEdit {
+    pub original_name: Option<String>,
+    pub name: TextEdit,
+    pub command: TextEdit,
+    pub port: TextEdit,
+    pub service: bool,
+    pub raw: serde_json::Value,
+}
+
 /// Never mix routed capabilities or plugin config with the workspace runtime.
 #[derive(Default)]
 pub(crate) struct RemoteSettings {
+    pub project: ProjectEditor,
     pub devices: HostDevices,
+    pub pairing_qr: crate::qr::PairingQr,
+    pub password_configured: Option<bool>,
+    pub password_managed_by_env: bool,
+    pub password_editor: PasswordEditor,
     pub info: Option<ServerInfoView>,
     pub data: host_remote_data::HostRemoteData,
     pub plugins_enabled: Option<bool>,
+    pub plugin_source: TextEdit,
+    pub plugin_pending: bool,
+    pub plugin_preview_pending: bool,
+    pub plugin_updates: std::collections::HashMap<String, paseo_protocol::PluginUpdatePreview>,
+    pub plugin_error: Option<String>,
+    pub plugin_preview_error: Option<String>,
+    pub plugin_confirm_remove: Option<String>,
     pub busy: bool,
     pub error: Option<String>,
     pub confirm_update: bool,
@@ -35,9 +86,13 @@ pub(crate) struct RemoteSettings {
     pub daemon_config: Option<serde_json::Value>,
     pub daemon_config_error: Option<String>,
     pub daemon_config_saving: bool,
+    pub metadata_manual_pending: bool,
+    pub metadata_picker_open: bool,
+    pub metadata_instructions: TextEdit,
     pub resume_prompt: TextEdit,
     pub append_system_prompt: TextEdit,
     pub agent_profile: crate::view::settings::agent_profiles::AgentProfileEdit,
+    pub profile_controls_request: Option<String>,
     pub terminal_profile: crate::view::settings::terminals::TerminalProfileEdit,
 }
 
@@ -52,10 +107,26 @@ impl RemoteSettings {
         {
             self.resume_prompt = TextEdit::new(prompt);
         }
-        let appended = config["appendSystemPrompt"].as_str().unwrap_or_default();
+        let instructions = config["metadataGeneration"]["instructions"]
+            .as_str()
+            .unwrap_or_default();
         if self.daemon_config.as_ref().is_none_or(|old| {
-            old["appendSystemPrompt"].as_str().unwrap_or_default() != appended
+            old["metadataGeneration"]["instructions"]
+                .as_str()
+                .unwrap_or_default()
+                != instructions
         }) {
+            self.metadata_instructions = TextEdit::new(instructions);
+        }
+        if config.pointer("/metadataGeneration/providers/0").is_some() {
+            self.metadata_manual_pending = false;
+        }
+        let appended = config["appendSystemPrompt"].as_str().unwrap_or_default();
+        if self
+            .daemon_config
+            .as_ref()
+            .is_none_or(|old| old["appendSystemPrompt"].as_str().unwrap_or_default() != appended)
+        {
             self.append_system_prompt = TextEdit::new(appended);
         }
         self.plugins_enabled = Some(config["pluginsEnabled"].as_bool().unwrap_or(false));
@@ -87,6 +158,47 @@ impl State {
             .as_ref()?
             .pointer(pointer)?
             .as_str()
+    }
+
+    pub(crate) fn fetch_host_provider_controls(
+        &mut self,
+        draft_config: paseo_protocol::ProviderDraftConfig,
+    ) {
+        self.remote_settings.profile_controls_request = None;
+        let Some(server_id) = self.settings_target_server_id().map(str::to_owned) else {
+            return;
+        };
+        let request_id = paseo_client::new_request_id();
+        if self.settings_online()
+            && send_host_command(
+                self,
+                BridgeCommand::FetchHostProviderControls {
+                    server_id,
+                    request_id: request_id.clone(),
+                    draft_config,
+                },
+            )
+        {
+            self.remote_settings.profile_controls_request = Some(request_id);
+        }
+    }
+
+    pub(crate) fn finish_host_provider_controls(
+        &mut self,
+        server_id: &str,
+        request_id: &str,
+        result: crate::bridge::HostControlsResult,
+    ) {
+        if self.settings_target_server_id() == Some(server_id)
+            && self.remote_settings.profile_controls_request.as_deref() == Some(request_id)
+        {
+            self.remote_settings.profile_controls_request = None;
+            if let Ok((controls, options)) = result {
+                self.remote_settings
+                    .agent_profile
+                    .apply_controls(controls, options);
+            }
+        }
     }
 
     pub(crate) fn set_host_daemon_config(&mut self, patch: serde_json::Value) {
@@ -174,7 +286,12 @@ impl State {
             send_host_command(self, BridgeCommand::RefreshPlugins);
         }
         self.fetch_host_remote_data();
-        if matches!(self.settings_section, SettingsSection::Providers | SettingsSection::AgentProfiles) {
+        if matches!(
+            self.settings_section,
+            SettingsSection::Providers
+                | SettingsSection::AgentProfiles
+                | SettingsSection::Workspaces
+        ) {
             request_host_providers(self);
         }
     }

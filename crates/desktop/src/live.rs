@@ -207,6 +207,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.row_actions.archived_agents_filter = archived_agents_filter;
             }
             BridgeEvent::ServerInfo(info) => {
+                state.compose.profiles.clear();
                 state.support.connected(&info);
                 crate::state::apply_server_info(state, info);
                 state.reconcile_schedules(false);
@@ -287,17 +288,128 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 }
             }
             BridgeEvent::ManagerConfigChanged { server_id, config } => {
-                if state.managed_host.is_none() && state.settings_target_server_id() == Some(&server_id) {
+                composer::update_profiles(state, &server_id, &config);
+                if state.managed_host.is_none()
+                    && state.settings_target_server_id() == Some(&server_id)
+                {
                     state.remote_settings.apply_config(config);
                 }
             }
-            BridgeEvent::HostDevices { server_id, part } => state.apply_device_part(server_id, part),
+            BridgeEvent::HostPasswordStatus {
+                server_id,
+                configured,
+                managed_by_env,
+            } => {
+                if state.settings_target_server_id() == Some(&server_id) {
+                    let settings = &mut state.remote_settings;
+                    if settings.password_configured != configured || managed_by_env {
+                        settings.password_editor = Default::default();
+                    }
+                    settings.password_configured = configured;
+                    settings.password_managed_by_env = managed_by_env;
+                }
+            }
+            BridgeEvent::HostDaemonPassword { server_id, result } => {
+                if state.settings_target_server_id() == Some(&server_id) {
+                    let settings = &mut state.remote_settings;
+                    match result {
+                        Ok((configured, _)) => {
+                            settings.password_editor = Default::default();
+                            settings.password_configured = Some(configured);
+                            state.fetch_host_devices();
+                        }
+                        Err(error) => {
+                            settings.password_editor.saving = false;
+                            settings.password_editor.error = Some(error);
+                        }
+                    }
+                }
+            }
+            BridgeEvent::HostDevices { server_id, part } => {
+                state.apply_device_part(server_id, part)
+            }
+            BridgeEvent::HostPluginUpdatePreview { server_id, result } => {
+                if state.managed_host.as_ref() == Some(&server_id) {
+                    state.remote_settings.plugin_preview_pending = false;
+                    let plugins = match result {
+                        Ok(plugins) => {
+                            let errors: Vec<_> = plugins
+                                .iter()
+                                .filter(|p| p.outcome == paseo_protocol::PluginUpdatePreviewOutcome::Error)
+                                .map(|p| p.error.as_deref().unwrap_or(p.id.as_str()))
+                                .collect();
+                            state.remote_settings.plugin_preview_error =
+                                (!errors.is_empty()).then(|| errors.join("\n"));
+                            plugins
+                        }
+                        Err(error) => {
+                            state.remote_settings.plugin_preview_error = Some(error);
+                            Vec::new()
+                        }
+                    };
+                    state.remote_settings.plugin_updates = plugins
+                        .into_iter()
+                        .map(|p| (p.id.as_str().to_owned(), p))
+                        .collect();
+                }
+            }
+            BridgeEvent::HostPluginUpdateApplied { server_id, result } => {
+                if state.managed_host.as_ref() == Some(&server_id) {
+                    state.remote_settings.plugin_pending = false;
+                    state.remote_settings.plugin_updates.clear();
+                    state.remote_settings.plugin_error = match result {
+                        Err(error) => Some(error),
+                        Ok(plugins) => {
+                            let errors: Vec<_> = plugins
+                                .into_iter()
+                                .filter(|p| {
+                                    p.outcome == paseo_protocol::PluginUpdateApplyOutcome::Error
+                                })
+                                .map(|p| p.error.unwrap_or_else(|| p.id.as_str().to_owned()))
+                                .collect();
+                            (!errors.is_empty()).then(|| errors.join("\n"))
+                        }
+                    };
+                    state.fetch_host_remote_data();
+                }
+            }
+            BridgeEvent::HostPluginOperation { server_id, result } => {
+                if state.managed_host.as_ref() == Some(&server_id) {
+                    state.remote_settings.plugin_pending = false;
+                    state.remote_settings.plugin_error = result.err();
+                    // Enabling plugins can succeed even when installation fails.
+                    if state.remote_settings.plugins_enabled != Some(true) {
+                        state.refresh_settings_host();
+                    } else if state.remote_settings.plugin_error.is_none() {
+                        state.fetch_host_remote_data();
+                    }
+                }
+            }
             BridgeEvent::HostRemoteData { server_id, data } => {
                 if state.managed_host.as_ref() == Some(&server_id) && state.settings_online() {
                     state.remote_settings.data = data.localized(state.settings.lang());
+                    state.remote_settings.plugin_updates.clear();
+                    state.remote_settings.plugin_preview_error = None;
+                    state.remote_settings.plugin_preview_pending = state.settings_section
+                        == crate::state::SettingsSection::Plugins
+                        && matches!(state.remote_settings.data.plugins, Some(Ok(_)))
+                        && crate::state::send_host_command(
+                            state,
+                            BridgeCommand::HostPluginUpdatePreview { server_id },
+                        );
                 }
             }
+            BridgeEvent::HostProviderControls {
+                server_id,
+                request_id,
+                result,
+            } => {
+                state.finish_host_provider_controls(&server_id, &request_id, result);
+            }
             BridgeEvent::HostDaemonConfig { server_id, result } => {
+                if let Ok(config) = &result {
+                    composer::update_profiles(state, &server_id, config);
+                }
                 if state.settings_target_server_id() == Some(&server_id) {
                     let settings = &mut state.remote_settings;
                     settings.daemon_config_saving = false;
@@ -312,7 +424,29 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     }
                 }
             }
-            BridgeEvent::RemoteSettings { server_id, info, config } => {
+            BridgeEvent::HostProjectChanged {
+                server_id,
+                project_id,
+                removed,
+                result,
+            } => {
+                state.apply_project_change(&server_id, &project_id, removed, result);
+            }
+            BridgeEvent::HostProjectConfig {
+                server_id,
+                repo_root,
+                result,
+            } => {
+                state.apply_project_config(&server_id, &repo_root, result);
+            }
+            BridgeEvent::RemoteSettings {
+                server_id,
+                info,
+                config,
+            } => {
+                if let Ok(config) = &config {
+                    composer::update_profiles(state, &server_id, config);
+                }
                 if state.settings_target_server_id() == Some(&server_id) {
                     let settings = &mut state.remote_settings;
                     settings.busy = false;

@@ -1,10 +1,12 @@
 use super::*;
+use crate::state::{PasswordEditor, send_host_command};
 use crate::view::action_button;
 use paseo_protocol::{
     ClientType, DaemonSessionSummary, DaemonSessionTransport, TailscaleLockedBy, TailscaleState,
     TailscaleStatus,
 };
-use rune_kit::{Dialog, Kit};
+use rune::TextEdit;
+use rune_kit::{Dialog, Kit, TextInput};
 use serde_json::json;
 
 pub(super) fn devices_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
@@ -36,6 +38,12 @@ pub(super) fn devices_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<
             .collect()
     };
     page("settings-devices", title, None, t)
+        .children(
+            state
+                .remote_settings
+                .password_configured
+                .map(|configured| access(state, configured, t, kit)),
+        )
         .child(section("devices-ways", tr(lang, "接続方法"), t).child(ways_to_connect(state, t)))
         .child(
             section("devices-pair", tr(lang, "デバイスをペアリング"), t).child(card(
@@ -49,6 +57,234 @@ pub(super) fn devices_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<
             sessions,
             t,
         )))
+}
+
+fn local_credential(state: &State) -> bool {
+    state
+        .remote_settings
+        .devices
+        .clients
+        .iter()
+        .find(|session| session.is_current_session)
+        .and_then(|session| session.auth_method.as_value())
+        .is_some_and(|method| method == "local_credential")
+}
+
+fn access(state: &State, configured: bool, t: &Theme, kit: &Kit) -> El {
+    let lang = state.settings.lang();
+    let managed = state.remote_settings.password_managed_by_env;
+    let edit = &state.remote_settings.password_editor;
+    let enabled = state.settings_online() && !managed && !edit.saving;
+    let label = tr(
+        lang,
+        if managed {
+            "環境変数で設定"
+        } else if configured {
+            "変更する"
+        } else {
+            "設定する"
+        },
+    );
+    let summary = tr(
+        lang,
+        if configured {
+            "設定済み"
+        } else {
+            "未設定"
+        },
+    );
+    let mut rows = vec![
+        setting_row(
+            tr(lang, "パスワード"),
+            Some(summary.into()),
+            Some(action_button(
+                "devices-password-edit",
+                label,
+                label,
+                enabled && !edit.open,
+                t.surface3,
+                t.foreground,
+                |s, _| {
+                    s.remote_settings.password_editor = PasswordEditor {
+                        open: true,
+                        current: TextEdit::default().secure(),
+                        new_password: TextEdit::default().secure(),
+                        confirm: TextEdit::default().secure(),
+                        ..Default::default()
+                    }
+                },
+            )),
+            t,
+        )
+        .key("devices-password"),
+    ];
+    if edit.open && !managed {
+        let input = |key: &'static str,
+                     label: &'static str,
+                     field: &TextEdit,
+                     access: fn(&mut PasswordEditor) -> &mut TextEdit| {
+            let label = tr(lang, label);
+            let control = TextInput::new(field)
+                .secure()
+                .label(label)
+                .width(Some(320.))
+                .text_style(type_scale::base())
+                .read_only(!enabled)
+                .on_edit(move |s: &mut State| access(&mut s.remote_settings.password_editor))
+                .build(kit)
+                .key(key)
+                .disabled(!enabled)
+                .shrink()
+                .min_w(0.);
+            setting_row(label, None, Some(control), t)
+        };
+        let local = local_credential(state);
+        let confirming = configured && local && edit.confirm_remove;
+        if configured && !local {
+            rows.push(input(
+                "devices-password-current",
+                "現在のパスワード",
+                &edit.current,
+                |e| &mut e.current,
+            ));
+        }
+        if confirming {
+            rows.push(message_row(
+                "devices-password-remove-warning".into(),
+                tr(lang, "ペアリングリンクまたはネットワークアクセスを持つ誰でもパスワードなしで接続できるようになります。").into(),
+                t.status_danger,
+                true,
+            ));
+        } else {
+            rows.push(input(
+                "devices-password-new",
+                "新しいパスワード",
+                &edit.new_password,
+                |e| &mut e.new_password,
+            ));
+            rows.push(input(
+                "devices-password-confirm",
+                if configured {
+                    "新しいパスワードの確認"
+                } else {
+                    "パスワードの確認"
+                },
+                &edit.confirm,
+                |e| &mut e.confirm,
+            ));
+        }
+        if let Some(error) = &edit.error {
+            rows.push(message_row(
+                "devices-password-error".into(),
+                error.clone(),
+                t.status_danger,
+                true,
+            ));
+        }
+        let save = tr(
+            lang,
+            if configured {
+                "パスワードを保存"
+            } else {
+                "パスワードを設定"
+            },
+        );
+        let cancel = tr(lang, "キャンセル");
+        let mut buttons = row().padding(16.).gap(8.);
+        if !confirming {
+            buttons = buttons.child(action_button(
+                "devices-password-save",
+                save,
+                save,
+                enabled,
+                t.surface3,
+                t.foreground,
+                |s, _| submit_password(s, false),
+            ));
+        }
+        if configured {
+            let remove = tr(lang, "パスワードを削除");
+            buttons = buttons.child(action_button(
+                if confirming {
+                    "devices-password-confirm-remove"
+                } else {
+                    "devices-password-remove"
+                },
+                remove,
+                remove,
+                enabled,
+                t.destructive,
+                Color::WHITE,
+                |s, _| submit_password(s, true),
+            ));
+        }
+        rows.push(buttons.child(action_button(
+            "devices-password-cancel",
+            cancel,
+            cancel,
+            !edit.saving,
+            t.surface3,
+            t.foreground,
+            move |s, _| {
+                let edit = &mut s.remote_settings.password_editor;
+                if confirming {
+                    edit.confirm_remove = false;
+                    edit.error = None;
+                } else {
+                    *edit = Default::default();
+                }
+            },
+        )));
+    }
+    section("devices-access", tr(lang, "アクセス"), t).child(card("devices-access-card", rows, t))
+}
+
+fn submit_password(state: &mut State, remove: bool) {
+    let Some(configured) = state.remote_settings.password_configured else {
+        return;
+    };
+    let edit = &state.remote_settings.password_editor;
+    if edit.saving || state.remote_settings.password_managed_by_env || (remove && !configured) {
+        return;
+    }
+    let needs_current = configured && !local_credential(state);
+    if remove && !needs_current && !edit.confirm_remove {
+        let edit = &mut state.remote_settings.password_editor;
+        edit.confirm_remove = true;
+        edit.error = None;
+        return;
+    }
+    let password = &edit.new_password.text;
+    let error = if needs_current && edit.current.text.is_empty() {
+        Some("現在のパスワードを入力してください。")
+    } else if !remove && password.chars().count() < 8 {
+        Some("8文字以上で入力してください。")
+    } else if !remove && password.len() > 72 {
+        Some("パスワードは72バイト以内で入力してください。")
+    } else if !remove && *password != edit.confirm.text {
+        Some("パスワードが一致しません。")
+    } else {
+        None
+    };
+    let lang = state.settings.lang();
+    if let Some(error) = error {
+        state.remote_settings.password_editor.error = Some(tr(lang, error).into());
+        return;
+    }
+    let sent = state.settings_online()
+        && state.settings_target_server_id().is_some_and(|id| {
+            send_host_command(
+                state,
+                crate::bridge::BridgeCommand::SetHostDaemonPassword {
+                    server_id: id.to_owned(),
+                    password: (!remove).then(|| password.clone()),
+                    current_password: needs_current.then(|| edit.current.text.clone()),
+                },
+            )
+        });
+    let edit = &mut state.remote_settings.password_editor;
+    edit.saving = sent;
+    edit.error = (!sent).then(|| tr(lang, "ホストが利用できません").into());
 }
 
 fn tailscale_hint(status: &TailscaleStatus, lang: Lang) -> String {
@@ -209,6 +445,17 @@ fn copy_row(key: &'static str, value: &str, lang: Lang, t: &Theme) -> El {
 fn pairing(state: &State, t: &Theme) -> El {
     let lang = state.settings.lang();
     let devices = &state.remote_settings.devices;
+    let url = devices
+        .pairing
+        .as_ref()
+        .filter(|offer| {
+            offer.relay_enabled
+                && !offer.url.trim().is_empty()
+                && !devices.unsupported
+                && devices.pairing_error.is_none()
+        })
+        .map(|offer| offer.url.as_str());
+    let image = state.remote_settings.pairing_qr.image(url);
     let hint = if devices.unsupported {
         tr(lang, "このホストはデバイスのペアリングに対応していません。")
     } else if let Some(error) = &devices.pairing_error {
@@ -218,10 +465,46 @@ fn pairing(state: &State, t: &Theme) -> El {
             t.status_danger,
             true,
         );
-    } else if let Some(offer) = &devices.pairing {
-        if offer.relay_enabled && !offer.url.trim().is_empty() {
-            return copy_row("devices-pair-url", &offer.url, lang, t);
-        }
+    } else if let Some(url) = url {
+        let qr = if let Some((side, pixels)) = image {
+            el().key("devices-pair-qr")
+                .size(224., 224.)
+                .padding(12.)
+                .radius(8.)
+                .border(1., t.border)
+                .fill(Color::WHITE)
+                .center()
+                .child(el().size(side, side).pixels(&pixels))
+        } else {
+            text(tr(lang, "QRコードを表示できません。"))
+                .font(type_scale::sm())
+                .color(t.foreground_muted)
+        };
+        let intro = tr(
+            lang,
+            "スマートフォンのPaseoでこのQRコードをスキャンするか、下のリンクをコピーしてください。",
+        );
+        let security = tr(
+            lang,
+            "ペアリングリンクはパスワードと同様に扱ってください。リンクを知っている人は誰でもこのデーモンにアクセスできます。",
+        );
+        return col()
+            .w_full()
+            .child(message_row(
+                "devices-pair-intro".into(),
+                intro.into(),
+                t.foreground_muted,
+                false,
+            ))
+            .child(row().w_full().center().child(qr))
+            .child(copy_row("devices-pair-url", url, lang, t))
+            .child(message_row(
+                "devices-pair-security".into(),
+                security.into(),
+                t.foreground_muted,
+                false,
+            ));
+    } else if devices.pairing.is_some() {
         tr(
             lang,
             "リレーが有効になっていません。デバイスをペアリングするにはリレーを有効にしてください。",
@@ -533,6 +816,8 @@ mod tests {
         rt.frame(0.);
         assert!(!rt.state.remote_settings.devices.unsupported);
         assert!(shows(&rt, url));
+        assert!(shows(&rt, "スマートフォンのPaseoでこのQRコード"));
+        assert!(rt.find("devices-pair-qr").is_some());
         rt.click("devices-pair-url-copy");
         assert_eq!(clipboard.text().as_deref().map(String::as_str), Some(url));
         for (link, relay) in [(url, false), ("", true)] {
@@ -540,6 +825,8 @@ mod tests {
             rt.frame(0.);
             assert!(shows(&rt, "リレーを有効にしてください"));
             assert!(rt.find("devices-pair-url").is_none());
+            assert!(rt.find("devices-pair-qr").is_none());
+            assert!(rt.find("devices-pair-intro").is_none());
         }
         rt.update(|s, _| s.apply_device_part("host".into(), DevicePart::Pairing(Ok(None))));
         rt.frame(0.);
@@ -547,6 +834,145 @@ mod tests {
             &rt,
             "このホストはデバイスのペアリングに対応していません。"
         ));
+    }
+
+    #[test]
+    fn password_feature_and_set_validation() {
+        let (mut rt, rx) = devices();
+        assert!(rt.find("devices-password").is_none());
+        rt.update(|s, _| s.remote_settings.password_configured = Some(false));
+        rt.frame(0.);
+        rt.click("devices-password-edit");
+        rt.frame(0.);
+        assert!(rt.find("devices-password-current").is_none());
+        for (value, confirm, message) in [
+            ("short", "short", "8文字以上"),
+            ("abcdefgh", "different", "パスワードが一致しません"),
+            ("あいうえお".repeat(5).as_str(), "", "72バイト以内"),
+            ("abcdefgh", "abcdefgh", ""),
+        ] {
+            rt.update(|s, _| {
+                let edit = &mut s.remote_settings.password_editor;
+                edit.new_password = TextEdit::new(value).secure();
+                edit.confirm = TextEdit::new(confirm).secure();
+            });
+            rt.frame(0.);
+            rt.click("devices-password-save");
+            rt.frame(0.);
+            if !message.is_empty() {
+                assert!(shows(&rt, message));
+                assert!(rx.try_recv().is_err());
+            }
+        }
+        assert!(
+            matches!(rx.try_recv(), Ok(BridgeCommand::SetHostDaemonPassword {
+            server_id, password:Some(value), current_password:None
+        }) if server_id == "host" && value == "abcdefgh")
+        );
+    }
+
+    #[test]
+    fn password_environment_disables_editor() {
+        let (mut rt, rx) = devices();
+        rt.update(|s, _| {
+            s.settings.set_language("en");
+            s.remote_settings.password_configured = Some(true);
+            s.remote_settings.password_managed_by_env = true;
+        });
+        rt.frame(0.);
+        assert!(shows(&rt, "Set by environment"));
+        rt.click("devices-password-edit");
+        rt.frame(0.);
+        assert!(rt.find("devices-password-current").is_none());
+        assert!(rx.try_recv().is_err());
+    }
+
+    fn session(current: bool, method: &str) -> DaemonSessionSummary {
+        let id = if current { "current" } else { "other" };
+        serde_json::from_value(json!({
+            "sessionId":id,"principalId":id,"isCurrentSession":current,"name":null,
+            "platform":"macos","clientType":"browser","appVersion":"0.21.1",
+            "transport":"direct","authMethod":method,"permissions":[],
+            "socketCount":1,"connectedAt":"2026-12-10T12:00:00Z"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn password_local_credential_change_and_confirmed_removal() {
+        for remove in [false, true] {
+            let (mut rt, rx) = devices();
+            rt.update(|s, _| {
+                s.settings.set_language("en");
+                s.remote_settings.password_configured = Some(true);
+                s.remote_settings.devices.clients = vec![
+                    session(false, "password"),
+                    session(true, "local_credential"),
+                ];
+            });
+            rt.frame(0.);
+            rt.click("devices-password-edit");
+            rt.frame(0.);
+            assert!(rt.find("devices-password-current").is_none());
+            if remove {
+                rt.click("devices-password-remove");
+                rt.frame(0.);
+                assert!(shows(&rt, "Anyone with a pairing link or network access"));
+                assert!(rx.try_recv().is_err());
+                rt.click("devices-password-cancel");
+                rt.frame(0.);
+                assert!(rt.find("devices-password-new").is_some());
+                rt.click("devices-password-remove");
+                rt.frame(0.);
+                assert!(rx.try_recv().is_err());
+                rt.click("devices-password-confirm-remove");
+            } else {
+                rt.update(|s, _| {
+                    let edit = &mut s.remote_settings.password_editor;
+                    edit.new_password = TextEdit::new("abcdefgh").secure();
+                    edit.confirm = TextEdit::new("abcdefgh").secure();
+                });
+                rt.frame(0.);
+                rt.click("devices-password-save");
+            }
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                BridgeCommand::SetHostDaemonPassword {
+                    server_id: "host".into(),
+                    password: (!remove).then(|| "abcdefgh".to_owned()),
+                    current_password: None,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn password_remove_requires_current() {
+        let (mut rt, rx) = devices();
+        rt.update(|s, _| {
+            s.remote_settings.password_configured = Some(true);
+            s.remote_settings.devices.clients = vec![
+                session(false, "local_credential"),
+                session(true, "password"),
+            ];
+        });
+        rt.frame(0.);
+        rt.click("devices-password-edit");
+        rt.frame(0.);
+        rt.click("devices-password-remove");
+        rt.frame(0.);
+        assert!(shows(&rt, "現在のパスワードを入力してください。"));
+        assert!(rx.try_recv().is_err());
+        rt.update(|s, _| {
+            s.remote_settings.password_editor.current = TextEdit::new("existing").secure()
+        });
+        rt.frame(0.);
+        rt.click("devices-password-remove");
+        assert!(
+            matches!(rx.try_recv(), Ok(BridgeCommand::SetHostDaemonPassword {
+            server_id, password:None, current_password:Some(value)
+        }) if server_id == "host" && value == "existing")
+        );
     }
 
     #[test]

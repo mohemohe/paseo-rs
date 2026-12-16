@@ -1177,7 +1177,7 @@ pub enum MockOutgoingAction {
         model: Option<String>,
         mode_id: Option<String>,
         thinking_option_id: Option<String>,
-        options: BTreeMap<String, bool>,
+        options: paseo_protocol::ProviderOptions,
     },
 }
 
@@ -5020,7 +5020,11 @@ pub(crate) fn select_settings_section(state: &mut State, section: SettingsSectio
     state.appearance_drafts = AppearanceDrafts::from(&state.settings);
     state.reset_settings_name();
     state.pending_plugin_removal = None;
-    if section == SettingsSection::AgentProfiles && state.settings_section != section {
+    if matches!(
+        section,
+        SettingsSection::AgentProfiles | SettingsSection::Workspaces
+    ) && state.settings_section != section
+    {
         request_host_providers(state);
     }
     state.remote_settings.devices.confirm = None;

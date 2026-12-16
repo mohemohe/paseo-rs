@@ -96,7 +96,7 @@ fn fork_tab_seeds_before_controls_and_keeps_its_history_on_retry() {
         assert!(setup.new_workspace.is_none());
         assert_eq!(setup.history, Some(fork_history()));
         assert_eq!(setup.options["opaque"], config.options["opaque"]);
-        assert!(!request.options["fast_mode"]);
+        assert_eq!(request.options["fast_mode"], false);
         assert_eq!(request.prompt, "continue");
         assert!(!format!("{commands:?}").contains("private"));
         if let Some(ref id) = sent_id {
@@ -678,7 +678,10 @@ fn draft_holds_its_controls_and_creates_the_agent_with_them() {
     assert_eq!(model.as_deref(), Some("claude-sonnet-5-5"));
     assert_eq!(mode_id.as_deref(), Some("plan"));
     assert_eq!(thinking.as_deref(), Some("high"));
-    assert_eq!(options, BTreeMap::from([("ultracode".to_owned(), true)]));
+    assert_eq!(
+        options,
+        BTreeMap::from([("ultracode".to_owned(), true.into())])
+    );
 
     // The new agent is selected, the draft tab closed and the draft forgotten.
     assert_eq!(rt.state.selected_agent, "agent-new-1");
@@ -1213,7 +1216,7 @@ fn live_draft_send_creates_the_agent_and_selects_it_once_listed() {
     assert_eq!(request.prompt, "build the feature");
     assert_eq!(
         request.options,
-        BTreeMap::from([("fast_mode".to_owned(), true)])
+        BTreeMap::from([("fast_mode".to_owned(), true.into())])
     );
     assert!(rt.state.compose.creating.contains_key(&key));
     assert!(!can_send(&rt.state), "a draft is sent once");
@@ -4241,6 +4244,238 @@ fn codex_catalog() -> ProviderCatalog {
     c.modes[0].id = "sandbox".into();
     c.default_mode = Some("sandbox".into());
     c
+}
+
+fn saved_profiles() -> Vec<paseo_core::config::AgentProfile> {
+    serde_json::from_value(serde_json::json!([
+        {"id":"review","name":"Review code","provider":" codex ","model":" gpt-b ",
+         "modeId":" sandbox ","thinkingOptionId":" high ","systemPrompt":" Review carefully.  ",
+         "featureValues":{"legacy":1,"tier":"old","removed":true},
+         "options":{"tier":"fast","removed":null,"opaque":{"keys":[1,2]}}},
+        {"id":"fast","name":"Fast edits","provider":"claude","model":"claude-opus-5-5",
+         "modeId":"plan","systemPrompt":" Edit files ","options":{"fast_mode":true}},
+        {"id":"empty","name":"Use defaults","provider":"claude","model":"gone",
+         "modeId":"bypassPermissions","thinkingOptionId":"gone","systemPrompt":"   ",
+         "options":{"removed":null}}
+    ]))
+    .unwrap()
+}
+
+#[test]
+fn composer_profiles_follow_manager_config_while_settings_show_a_remote() {
+    use crate::bridge::BridgeEvent;
+    use serde_json::json;
+    let (mut state, _commands) = live_state();
+    let (events, incoming) = channel();
+    state.bridge_events = Some(incoming);
+    state.server_info = Some(crate::state::ServerInfoView {
+        server_id: "manager".into(),
+        ..Default::default()
+    });
+    state.managed_host = Some("worker".into());
+    let mut rt = runtime(state);
+    let manager = |config| BridgeEvent::ManagerConfigChanged {
+        server_id: "manager".into(),
+        config,
+    };
+    events
+        .send(manager(json!({"agentProfiles":saved_profiles()})))
+        .unwrap();
+    events
+        .send(BridgeEvent::RemoteSettings {
+            server_id: "worker".into(),
+            info: None,
+            config: Ok(json!({"agentProfiles":[]})),
+        })
+        .unwrap();
+    rt.update(|s, tx| {
+        crate::live::poll(s, 0., tx);
+    });
+    assert_eq!(rt.state.compose.profiles, saved_profiles());
+    assert_eq!(
+        rt.state.remote_settings.daemon_config,
+        Some(json!({"agentProfiles":[]}))
+    );
+    events.send(manager(json!({}))).unwrap();
+    rt.update(|s, tx| {
+        crate::live::poll(s, 0., tx);
+    });
+    assert!(rt.state.compose.profiles.is_empty());
+}
+
+#[test]
+fn profiles_keep_the_first_applicable_id_in_saved_order() {
+    let mut state = State::default();
+    state.compose.profiles = saved_profiles();
+    let mut duplicate = state.compose.profiles[1].clone();
+    duplicate.name = "Ignored".into();
+    state.compose.profiles.push(duplicate);
+    let mut unavailable = codex_catalog();
+    unavailable.error = Some("offline".into());
+    state.compose.catalogs.push(unavailable);
+    let names = state
+        .compose
+        .applicable_profiles()
+        .map(|(p, _)| p.name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["Fast edits", "Use defaults"]);
+    state.compose.catalogs.pop();
+    assert_eq!(state.compose.applicable_profiles().count(), 2);
+}
+
+#[test]
+fn profile_picker_searches_names_and_stays_hidden_on_agents_and_forks() {
+    let mut state = State::default();
+    state.compose.profiles = saved_profiles();
+    assert!(!crate::model_browser::has_profiles(
+        &state,
+        &view_of(&state)
+    ));
+    let source = state.selected_workspace.clone();
+    open_fork_draft(
+        &mut state,
+        &source,
+        mock_agent_config("high", false, false),
+        fork_history(),
+        true,
+    );
+    let key = state.selected_composer_key().unwrap();
+    remove_chat_history(&mut state, &key);
+    assert!(!crate::model_browser::has_profiles(
+        &state,
+        &view_of(&state)
+    ));
+    apply_profile(&mut state, "fast");
+    assert!(state.compose.drafts[&key].profile_system_prompt.is_none());
+    open_new_agent_tab(&mut state);
+    let rows = crate::model_browser::profile_rows(&state, &view_of(&state), "FAST edits");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].name, "Fast edits");
+    assert_eq!(rows[0].id, "fast");
+    assert_eq!(rows[0].summary, "Claude · Opus 5.5 · Plan mode");
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    rt.click("composer-model");
+    assert!(rt.find("composer-profile-fast").is_some());
+    rt.paste("FAST edits");
+    rt.frame(0.);
+    assert!(rt.find("composer-profile-empty").is_none());
+    rt.key(Key::Enter.into());
+    rt.frame(0.);
+    assert!(rt.state.open_menu.is_none());
+    assert_eq!(view_of(&rt.state).mode_id.as_deref(), Some("plan"));
+}
+
+#[test]
+fn applying_a_profile_copies_choices_and_options_to_both_creation_requests() {
+    use serde_json::json;
+    for workspace in [false, true] {
+        let (mut state, received) = live_state();
+        state.compose.catalogs.push(codex_catalog());
+        state.compose.profiles = saved_profiles();
+        if workspace {
+            open_workspace_form(&mut state);
+        } else {
+            open_new_agent_tab(&mut state);
+        }
+        apply_profile(&mut state, "review");
+        let view = view_of(&state);
+        assert_eq!(view.provider, "codex");
+        assert_eq!(view.model_id.as_deref(), Some("gpt-b"));
+        assert_eq!(view.mode_id.as_deref(), Some("sandbox"));
+        assert_eq!(view.thinking_id.as_deref(), Some("high"));
+        let saved = state.prefs.create_agent_preferences();
+        assert_eq!(
+            saved["providerPreferences"]["codex"]["thinkingByModel"]["gpt-b"],
+            "high"
+        );
+        assert!(saved.get("systemPrompt").is_none());
+        state.compose.profiles.clear();
+        state.selected_composer_mut().replace_text("start");
+        let mut rt = runtime(state);
+        drain(&received);
+        rt.update(submit);
+        let commands = drain(&received);
+        let request = match commands.as_slice() {
+            [BridgeCommand::CreateAgent(request)] if !workspace => request,
+            [BridgeCommand::CreateForkAgent(request, setup)] if workspace => {
+                assert!(setup.new_workspace.is_some());
+                assert_eq!(setup.provider, "codex");
+                request
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(request.system_prompt.as_deref(), Some("Review carefully."));
+        assert_eq!(
+            json!(request.options),
+            json!({"legacy":1,"tier":"fast","opaque":{"keys":[1,2]}})
+        );
+        let fingerprint = creation_fingerprint(request, &[], None);
+        let mut changed = request.clone();
+        changed.system_prompt = None;
+        assert_ne!(creation_fingerprint(&changed, &[], None), fingerprint);
+        let mut changed = request.clone();
+        changed.options.insert("tier".into(), json!("default"));
+        assert_ne!(creation_fingerprint(&changed, &[], None), fingerprint);
+    }
+}
+
+#[test]
+fn profile_edits_override_seed_and_manual_model_or_provider_picks_clear_it() {
+    let mut state = State::default();
+    state.compose.catalogs.push(codex_catalog());
+    state.compose.profiles = saved_profiles();
+    open_new_agent_tab(&mut state);
+    let key = state.selected_composer_key().unwrap();
+    toggle_option(&mut state, "ultracode");
+    apply_profile(&mut state, "fast");
+    assert!(state.compose.drafts[&key].options.is_empty());
+    let fast = |s: &State| {
+        view_of(s)
+            .toggles
+            .iter()
+            .find(|t| t.key == "fast_mode")
+            .unwrap()
+            .value
+    };
+    assert!(fast(&state));
+    toggle_option(&mut state, "fast_mode");
+    assert!(!fast(&state));
+    apply_change(&mut state, ConfigChange::Mode("default".into()));
+    let draft = &state.compose.drafts[&key];
+    assert_eq!(draft.profile_system_prompt.as_deref(), Some("Edit files"));
+    assert_eq!(draft.profile_options["fast_mode"], true);
+    assert_eq!(
+        draft.creation_options(&view_of(&state).toggles)["fast_mode"],
+        false
+    );
+    select_draft_model(&mut state, "claude", "claude-sonnet-5-5");
+    let draft = &state.compose.drafts[&key];
+    assert!(draft.profile_system_prompt.is_none());
+    assert!(draft.profile_options.is_empty());
+    assert!(draft.creation_options(&view_of(&state).toggles).is_empty());
+    apply_profile(&mut state, "review");
+    select_draft_model(&mut state, "claude", "claude-fable-5-2");
+    let draft = &state.compose.drafts[&key];
+    assert!(draft.profile_system_prompt.is_none());
+    assert!(draft.profile_options.is_empty());
+}
+
+#[test]
+fn blank_profile_replaces_seed_and_invalid_choices_fall_back_to_preferences() {
+    let mut state = State::default();
+    state.compose.profiles = saved_profiles();
+    open_new_agent_tab(&mut state);
+    apply_profile(&mut state, "fast");
+    apply_change(&mut state, ConfigChange::Thinking(Some("low".into())));
+    apply_profile(&mut state, "empty");
+    let key = state.selected_composer_key().unwrap();
+    let draft = &state.compose.drafts[&key];
+    assert_eq!(draft.model.as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(draft.mode_id.as_deref(), Some("plan"));
+    assert_eq!(draft.thinking_option_id.as_deref(), Some("low"));
+    assert!(draft.profile_system_prompt.is_none());
+    assert!(draft.creation_options(&view_of(&state).toggles).is_empty());
 }
 
 #[test]

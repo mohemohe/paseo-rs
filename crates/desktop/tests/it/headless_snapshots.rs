@@ -21,7 +21,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// Every scene `paseo_desktop::spec()` registers, in registration order.
-const SCENES: [&str; 75] = [
+const SCENES: [&str; 76] = [
     "default",
     "split-panes",
     "explorer-files",
@@ -57,6 +57,7 @@ const SCENES: [&str; 75] = [
     "settings-host-picker",
     "settings-connected-hosts",
     "settings-devices",
+    "settings-agent-profiles",
     "settings-remote-daemon",
     "settings-remote-projects",
     "settings-remote-plugins",
@@ -568,7 +569,11 @@ fn check_snapshots(group: &str) {
                 "setup-completed" | "setup-failed" | "workspace-scripts" => "setup",
                 "new-workspace-form" | "new-workspace-form-ref-picker" => "new-workspace",
                 "history" => "history",
-                "settings-devices" | "settings-remote-daemon" | "settings-remote-plugins" | "settings-remote-projects" => "remote-host",
+                "settings-devices"
+                | "settings-agent-profiles"
+                | "settings-remote-daemon"
+                | "settings-remote-plugins"
+                | "settings-remote-projects" => "remote-host",
                 _ => "main",
             };
             if owner != group && name != "default" {

@@ -1,0 +1,170 @@
+//! Saved profiles belong to the connected manager. Applying one copies only creation values.
+use paseo_core::config::AgentProfile;
+use serde_json::Value;
+
+use super::{
+    ComposerDraftKey, ComposerStore, DraftConfig, HashSet, Lang, ProviderCatalog, ProviderOptions,
+    State, ToggleControl, controls_view, ensure_draft_controls, localized_thinking_label,
+    mode_label, provider_label,
+};
+
+pub(crate) fn update_profiles(state: &mut State, server_id: &str, config: &Value) {
+    if crate::state::host_id(state) != Some(server_id) {
+        return;
+    }
+    state.compose.profiles = config["agentProfiles"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| serde_json::from_value(entry.clone()).ok())
+        .collect();
+}
+
+impl ComposerStore {
+    pub(crate) fn applicable_profiles(
+        &self,
+    ) -> impl Iterator<Item = (&AgentProfile, &ProviderCatalog)> {
+        let mut seen = HashSet::new();
+        self.profiles.iter().filter_map(move |profile| {
+            let catalog = self.catalogue(profile.provider.trim())?;
+            (catalog.error.is_none()
+                && (!catalog.loading || !catalog.models.is_empty())
+                && seen.insert(&profile.id))
+            .then_some((profile, catalog))
+        })
+    }
+}
+
+fn trimmed(value: &Option<String>) -> Option<&str> {
+    value.as_deref().map(str::trim).filter(|s| !s.is_empty())
+}
+
+pub(crate) fn profile_summary(
+    lang: Lang,
+    profile: &AgentProfile,
+    catalog: &ProviderCatalog,
+) -> String {
+    let mut parts = vec![provider_label(Some(catalog))];
+    if let Some(id) = trimmed(&profile.model) {
+        parts.push(
+            catalog
+                .model(id)
+                .map_or(id, |model| &model.label)
+                .to_owned(),
+        );
+    }
+    if let Some(id) = trimmed(&profile.mode_id) {
+        parts.push(
+            catalog
+                .modes
+                .iter()
+                .find(|mode| mode.id == id)
+                .map_or_else(|| id.to_owned(), mode_label),
+        );
+    }
+    if let Some(id) = trimmed(&profile.thinking_option_id) {
+        parts.push(localized_thinking_label(lang, id, ""));
+    }
+    parts.join(" · ")
+}
+
+impl DraftConfig {
+    pub(crate) fn is_fork(&self) -> bool {
+        self.fork.as_ref().is_some_and(|setup| setup.from_agent)
+    }
+
+    pub(super) fn reset_provider(&mut self, provider: &str, defaults: &Value) {
+        // A fresh workspace keeps its checkout form when its initial agent changes provider.
+        if let Some(setup) = &mut self.fork {
+            setup.provider = provider.to_owned();
+        }
+        self.provider = Some(provider.to_owned());
+        self.defaults.clone_from(defaults);
+        self.model = None;
+        self.mode_id = None;
+        self.thinking_option_id = None;
+        self.options.clear();
+        self.profile_system_prompt = None;
+        self.profile_options.clear();
+    }
+
+    pub(super) fn creation_options(&self, toggles: &[ToggleControl]) -> ProviderOptions {
+        let mut options: ProviderOptions = self
+            .profile_options
+            .iter()
+            .filter(|(_, value)| !value.is_null())
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        for (key, value) in &self.options {
+            if self.is_fork() || toggles.iter().any(|toggle| &toggle.key == key) {
+                options.insert(key.clone(), Value::Bool(*value));
+            }
+        }
+        options
+    }
+}
+
+pub(crate) fn apply_profile(state: &mut State, id: &str) {
+    let Some(key) = state
+        .selected_composer_key()
+        .filter(ComposerDraftKey::is_draft)
+    else {
+        return;
+    };
+    if state.compose.creating.contains_key(&key)
+        || state
+            .compose
+            .drafts
+            .get(&key)
+            .is_some_and(DraftConfig::is_fork)
+    {
+        return;
+    }
+    let Some((profile, catalog)) = state
+        .compose
+        .applicable_profiles()
+        .find(|(p, _)| p.id == id)
+    else {
+        return;
+    };
+    let model = trimmed(&profile.model)
+        .and_then(|id| catalog.model(id))
+        .map(|m| m.id.clone());
+    let profile = profile.clone();
+    let provider = profile.provider.trim();
+    let draft = state.compose.drafts.entry(key.clone()).or_default();
+    draft.reset_provider(provider, state.prefs.create_agent_preferences());
+    draft.model = model;
+    draft.profile_system_prompt = trimmed(&profile.system_prompt).map(str::to_owned);
+    draft.profile_options = profile.feature_values.unwrap_or_default();
+    draft
+        .profile_options
+        .extend(profile.options.unwrap_or_default());
+
+    // Resolve the model first so effort validation and fallbacks use the same preferences
+    // and offered choices as a manual pick. Freeze the result on this draft.
+    let Some(view) = controls_view(state) else {
+        return;
+    };
+    let draft = state.compose.drafts.get_mut(&key).expect("selected draft");
+    draft.model = view.model_id;
+    draft.mode_id = trimmed(&profile.mode_id)
+        .filter(|id| view.modes.iter().any(|mode| mode.id == *id))
+        .map(str::to_owned)
+        .or(view.mode_id);
+    draft.thinking_option_id = trimmed(&profile.thinking_option_id)
+        .filter(|id| view.thinking.iter().any(|choice| choice.id == *id))
+        .map(str::to_owned)
+        .or(view.thinking_id);
+    state.prefs.remember_agent_choices(
+        provider,
+        draft.model.as_deref(),
+        draft.mode_id.as_deref(),
+        draft
+            .model
+            .as_deref()
+            .zip(draft.thinking_option_id.as_deref()),
+    );
+    crate::state::set_open_menu(state, None);
+    ensure_draft_controls(state);
+}

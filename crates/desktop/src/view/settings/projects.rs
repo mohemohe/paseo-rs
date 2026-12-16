@@ -1,3 +1,11 @@
+use crate::bridge::BridgeCommand;
+use crate::state::{ProjectEditor, ProjectScriptEdit, send_host_command};
+use crate::view::action_button;
+use paseo_protocol::ProjectConfigRevision;
+use rune::TextEdit;
+use rune_kit::{TextArea, TextInput};
+use serde_json::{Value, json};
+
 use super::*;
 use crate::sidebar_model::project_display_name;
 use std::collections::HashMap;
@@ -6,18 +14,48 @@ pub(super) fn projects_page(state: &State, t: &Theme) -> El {
     let lang = state.settings.lang();
     let page = page("settings-projects", tr(lang, "プロジェクト"), None, t);
     let project_row = |id: &str, name: &str, root: &str, count: Option<usize>| {
-        setting_row(
-            &project_display_name(name, root),
-            Some(root.to_owned()),
-            count.map(|count| {
-                value_text(
-                    format!("settings-project-count-{id}"),
-                    trf(lang, "ワークスペース {0}件", &[&count.to_string()]),
-                    t,
-                )
-            }),
-            t,
-        )
+        let display = project_display_name(name, root);
+        let open = state.remote_settings.project.id == id;
+        let mut actions = row().gap(8.).center_y();
+        if let Some(count) = count {
+            actions.push_child(value_text(
+                format!("settings-project-count-{id}"),
+                trf(lang, "ワークスペース {0}件", &[&count.to_string()]),
+                t,
+            ));
+        }
+        let label = tr(lang, if open { "閉じる" } else { "編集" });
+        let (id, root) = (id.to_owned(), root.to_owned());
+        let title = display.clone();
+        let hint = root.clone();
+        actions.push_child(action_button(
+            format!("project-edit-{id}"),
+            label,
+            label,
+            state.settings_online() && state.settings_target_server_id().is_some(),
+            t.surface3,
+            t.foreground,
+            move |s, _| {
+                s.remote_settings.project = ProjectEditor::default();
+                if !open {
+                    s.remote_settings.project = ProjectEditor {
+                        id: id.clone(),
+                        root: root.clone(),
+                        name: TextEdit::new(&display),
+                        original_name: display.clone(),
+                        ..Default::default()
+                    };
+                    read_config(s);
+                }
+            },
+        ));
+        let mut block = col()
+            .w_full()
+            .child(setting_row(&title, Some(hint), Some(actions), t));
+        if open {
+            block.push_child(panel(state, &title, t));
+        }
+        block
     };
     let rows: Vec<_> = if state.managed_host.is_some() {
         match &state.remote_settings.data.projects {
@@ -68,6 +106,545 @@ pub(super) fn projects_page(state: &State, t: &Theme) -> El {
         ));
     }
     page.child(card("settings-projects-card", rows, t))
+}
+
+const HOOKS: [&str; 2] = ["setup", "teardown"];
+const META: [&str; 3] = ["branchName", "commitMessage", "pullRequest"];
+const STALE: &str = "ディスク上の設定が変更されました";
+
+impl State {
+    pub(crate) fn apply_project_change(
+        &mut self,
+        server: &str,
+        id: &str,
+        removed: bool,
+        result: Result<(), String>,
+    ) {
+        if self.settings_target_server_id() != Some(server) {
+            return;
+        }
+        let d = &mut self.remote_settings.project;
+        if d.id == id {
+            d.pending = false;
+            match &result {
+                Ok(()) if removed => *d = ProjectEditor::default(),
+                Ok(()) => d.original_name = d.name.text.trim().to_owned(),
+                Err(error) => d.error = Some(error.clone()),
+            }
+        }
+        // The manager's sidebar subscription already receives project changes.
+        if result.is_ok() {
+            self.fetch_host_remote_data();
+        }
+    }
+
+    pub(crate) fn apply_project_config(
+        &mut self,
+        server: &str,
+        root: &str,
+        result: Result<(Value, Option<ProjectConfigRevision>), String>,
+    ) {
+        if self.settings_target_server_id() != Some(server) {
+            return;
+        }
+        let d = &mut self.remote_settings.project;
+        if d.root != root || !d.config_pending {
+            return;
+        }
+        d.config_pending = false;
+        match result {
+            Err(error) => d.config_error = Some(error),
+            Ok((config, revision)) => {
+                d.config_error = None;
+                d.hooks = HOOKS.map(|key| TextEdit::new(command_text(&config["worktree"][key])));
+                d.metadata = META.map(|key| {
+                    TextEdit::new(
+                        config["metadataGeneration"][key]["instructions"]
+                            .as_str()
+                            .unwrap_or_default(),
+                    )
+                });
+                d.scripts = config["scripts"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .map(|(name, raw)| ProjectScriptEdit {
+                        original_name: Some(name.clone()),
+                        name: TextEdit::new(name.as_str()),
+                        command: TextEdit::new(command_text(&raw["command"])),
+                        port: TextEdit::new(port_text(&raw["port"])),
+                        service: raw["type"] == "service",
+                        raw: raw.clone(),
+                    })
+                    .collect();
+                d.config = Some(config);
+                d.revision = revision;
+            }
+        }
+    }
+}
+
+fn read_config(s: &mut State) {
+    let Some(server_id) = s.settings_target_server_id().map(str::to_owned) else {
+        return;
+    };
+    let repo_root = s.remote_settings.project.root.clone();
+    let sent = send_host_command(
+        s,
+        BridgeCommand::HostProjectConfigRead {
+            server_id,
+            repo_root,
+        },
+    );
+    let d = &mut s.remote_settings.project;
+    d.config = None;
+    d.config_pending = sent;
+    d.config_error = (!sent).then(|| "ホストが利用できません".into());
+}
+
+fn change_project(s: &mut State, remove: bool) {
+    let Some(server_id) = s.settings_target_server_id().map(str::to_owned) else {
+        return;
+    };
+    let d = &s.remote_settings.project;
+    let project_id = d.id.clone();
+    let command = if remove {
+        if !d.confirm_remove || !s.settings_supports("projectRemove") {
+            return;
+        }
+        BridgeCommand::HostProjectRemove {
+            server_id,
+            project_id,
+        }
+    } else {
+        let name = d.name.text.trim();
+        if name == d.original_name.trim() {
+            return;
+        }
+        BridgeCommand::HostProjectRename {
+            server_id,
+            project_id,
+            custom_name: (!name.is_empty()).then(|| name.to_owned()),
+        }
+    };
+    let sent = send_host_command(s, command);
+    let d = &mut s.remote_settings.project;
+    d.pending = sent;
+    d.error = (!sent).then(|| "ホストが利用できません".into());
+}
+
+// Prune only empty containers on the edited path. Siblings may belong to newer clients.
+fn remove_key(value: &mut Value, key: &str) {
+    if let Some(map) = value.as_object_mut() {
+        map.remove(key);
+    }
+}
+fn prune(value: &mut Value, key: &str) {
+    if value[key].as_object().is_some_and(|m| m.is_empty()) {
+        remove_key(value, key);
+    }
+}
+
+// The editor displays one line per array entry, but an entry can itself
+// contain newlines. Only convert this lossy projection after an edit.
+fn command_text(raw: &Value) -> String {
+    match raw {
+        Value::String(text) => text.clone(),
+        Value::Array(entries) => entries
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn edited_command(raw: &Value, text: &str) -> Option<Value> {
+    let lines: Vec<_> = text
+        .split('\n')
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    match lines.as_slice() {
+        [] => None,
+        _ if raw.is_string() => Some(Value::String(lines.join("\n"))),
+        [line] if !raw.is_array() => Some(json!(line)),
+        _ => Some(json!(lines)),
+    }
+}
+
+fn port_text(port: &Value) -> String {
+    match port {
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        _ => String::new(),
+    }
+}
+
+fn edited_port(text: &str) -> Option<Value> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if text.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(n) = text.parse::<u64>() {
+            return Some(json!(n));
+        }
+        if let Ok(n) = text.parse::<f64>()
+            && n.is_finite()
+        {
+            return Some(json!(n));
+        }
+    }
+    Some(json!(text))
+}
+
+fn edited_config(d: &ProjectEditor, mut config: Value) -> Result<Value, &'static str> {
+    for (key, field) in HOOKS.into_iter().zip(&d.hooks) {
+        let raw = &config["worktree"][key];
+        if field.text == command_text(raw) {
+            continue;
+        }
+        if let Some(command) = edited_command(raw, &field.text) {
+            config["worktree"][key] = command;
+        } else if let Some(wt) = config.get_mut("worktree") {
+            remove_key(wt, key);
+        }
+    }
+    prune(&mut config, "worktree");
+    for (key, field) in META.into_iter().zip(&d.metadata) {
+        if field.text.trim().is_empty() {
+            if let Some(meta) = config.get_mut("metadataGeneration")
+                && let Some(item) = meta.get_mut(key)
+            {
+                remove_key(item, "instructions");
+                prune(meta, key);
+            }
+        } else {
+            config["metadataGeneration"][key]["instructions"] = json!(field.text);
+        }
+    }
+    prune(&mut config, "metadataGeneration");
+    let mut scripts = serde_json::Map::new();
+    for script in &d.scripts {
+        let name = script.name.text.as_str();
+        let name = if script.original_name.as_deref() == Some(name) {
+            name
+        } else {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return Err("名前は必須です");
+            }
+            trimmed
+        };
+        if scripts.contains_key(name) {
+            return Err("スクリプト名が重複しています");
+        }
+        let mut raw = script.raw.clone();
+        if script.original_name.is_none() || script.command.text != command_text(&raw["command"]) {
+            if script.command.text.trim().is_empty() {
+                return Err("コマンドは必須です");
+            }
+            raw["command"] = Value::String(script.command.text.clone());
+        }
+        if script.port.text != port_text(&raw["port"]) {
+            if let Some(port) = edited_port(&script.port.text) {
+                raw["port"] = port;
+            } else {
+                remove_key(&mut raw, "port");
+            }
+        }
+        if script.service {
+            raw["type"] = json!("service");
+        } else if raw["type"] == "service" {
+            remove_key(&mut raw, "type");
+        }
+        scripts.insert(name.to_owned(), raw);
+    }
+    if scripts.is_empty() {
+        remove_key(&mut config, "scripts");
+    } else {
+        config["scripts"] = Value::Object(scripts);
+    }
+    Ok(config)
+}
+
+fn save_config(s: &mut State) {
+    let Some(server_id) = s.settings_target_server_id().map(str::to_owned) else {
+        return;
+    };
+    let d = &s.remote_settings.project;
+    let Some(raw) = d.config.clone() else { return };
+    let config = match edited_config(d, raw) {
+        Ok(config) => config,
+        Err(error) => {
+            s.remote_settings.project.config_error = Some(error.into());
+            return;
+        }
+    };
+    let sent = send_host_command(
+        s,
+        BridgeCommand::HostProjectConfigWrite {
+            server_id,
+            repo_root: d.root.clone(),
+            config,
+            expected_revision: d.revision.clone(),
+        },
+    );
+    let d = &mut s.remote_settings.project;
+    d.config_pending = sent;
+    d.config_error = (!sent).then(|| "ホストが利用できません".into());
+}
+
+fn field(
+    key: impl Into<String>,
+    label: &'static str,
+    value: &TextEdit,
+    access: impl Fn(&mut State) -> &mut TextEdit + 'static,
+    multi: bool,
+    disabled: bool,
+    t: &Theme,
+) -> El {
+    let kit = crate::theme::kit(t.dark);
+    let control = if multi {
+        TextArea::new(value)
+            .width(None)
+            .auto_grow(2, 5)
+            .label(label)
+            .return_inserts_newline(true)
+            .read_only(disabled)
+            .on_edit(access)
+            .build(&kit)
+            .w_full()
+    } else {
+        TextInput::new(value)
+            .width(Some(320.))
+            .label(label)
+            .text_style(type_scale::base())
+            .read_only(disabled)
+            .on_edit(access)
+            .build(&kit)
+    }
+    .key(key)
+    .disabled(disabled)
+    .shrink()
+    .min_w(0.);
+    col()
+        .w_full()
+        .gap(4.)
+        .child(text(label).font(type_scale::sm()).color(t.foreground_muted))
+        .child(control)
+}
+
+fn panel(state: &State, title: &str, t: &Theme) -> El {
+    let lang = state.settings.lang();
+    let d = &state.remote_settings.project;
+    let heading = |label: &str| {
+        text(label.to_owned())
+            .font(type_scale::base())
+            .color(t.foreground)
+            .w_full()
+            .wrap()
+    };
+    let button = |key: &str, label: &'static str, enabled: bool, press: fn(&mut State)| {
+        let label = tr(lang, label);
+        action_button(
+            key,
+            label,
+            label,
+            enabled,
+            t.surface3,
+            t.foreground,
+            move |s, _| press(s),
+        )
+    };
+    let mut panel = col()
+        .w_full()
+        .padding(16.)
+        .gap(12.)
+        .child(field(
+            "project-name",
+            tr(lang, "名前"),
+            &d.name,
+            |s| &mut s.remote_settings.project.name,
+            false,
+            d.pending,
+            t,
+        ))
+        .child(button(
+            "project-rename",
+            "変更を保存",
+            !d.pending && d.name.text.trim() != d.original_name.trim(),
+            |s| change_project(s, false),
+        ));
+    if let Some(error) = &d.error {
+        panel.push_child(heading(tr(lang, error)).color(t.status_danger));
+    }
+    panel.push_child(heading("paseo.json"));
+    let busy = d.config_pending;
+    if busy {
+        panel.push_child(value_text(
+            "project-config-loading",
+            tr(
+                lang,
+                if d.config.is_some() {
+                    "保存中..."
+                } else {
+                    "読み込み中..."
+                },
+            ),
+            t,
+        ));
+    }
+    if let Some(error) = &d.config_error {
+        panel.push_child(
+            heading(tr(lang, error))
+                .key("project-config-error")
+                .color(t.status_danger),
+        );
+        panel.push_child(button("project-reload", "再読み込み", !busy, read_config));
+    }
+    if d.config.is_some() {
+        panel.push_child(heading(tr(lang, "ワークツリーのライフサイクルフック")));
+        for (i, label) in ["セットアップ", "テアダウン"].into_iter().enumerate() {
+            panel.push_child(field(
+                format!("project-{}", HOOKS[i]),
+                tr(lang, label),
+                &d.hooks[i],
+                move |s| &mut s.remote_settings.project.hooks[i],
+                true,
+                busy,
+                t,
+            ));
+        }
+        panel.push_child(heading(tr(lang, "スクリプト")));
+        for (i, script) in d.scripts.iter().enumerate() {
+            panel.push_child(field(
+                format!("script-name-{i}"),
+                tr(lang, "名前"),
+                &script.name,
+                move |s| &mut s.remote_settings.project.scripts[i].name,
+                false,
+                busy,
+                t,
+            ));
+            panel.push_child(field(
+                format!("script-command-{i}"),
+                tr(lang, "コマンド"),
+                &script.command,
+                move |s| &mut s.remote_settings.project.scripts[i].command,
+                true,
+                busy,
+                t,
+            ));
+            let label = tr(lang, "サービスとして実行");
+            let service = script.service;
+            if service {
+                panel.push_child(field(
+                    format!("script-port-{i}"),
+                    tr(lang, "ポート"),
+                    &script.port,
+                    move |s| &mut s.remote_settings.project.scripts[i].port,
+                    false,
+                    busy,
+                    t,
+                ));
+            }
+            let remove = tr(lang, "削除");
+            panel.push_child(
+                row()
+                    .center_y()
+                    .gap(8.)
+                    .child(text(label).font(type_scale::base()).color(t.foreground))
+                    .child(switch(
+                        format!("script-service-{i}"),
+                        label,
+                        service,
+                        busy,
+                        t,
+                        move |s| s.remote_settings.project.scripts[i].service = !service,
+                    ))
+                    .child(action_button(
+                        format!("script-remove-{i}"),
+                        remove,
+                        remove,
+                        !busy,
+                        t.surface3,
+                        t.status_danger,
+                        move |s, _| {
+                            s.remote_settings.project.scripts.remove(i);
+                        },
+                    )),
+            );
+        }
+        panel.push_child(button(
+            "script-add",
+            "スクリプトを追加",
+            !busy,
+            |s| {
+                s.remote_settings
+                    .project
+                    .scripts
+                    .push(ProjectScriptEdit::default())
+            },
+        ));
+        panel.push_child(heading(tr(lang, "メタデータ生成")));
+        for (i, label) in ["ブランチ名の生成", "コミットメッセージ", "プルリクエスト"]
+            .into_iter()
+            .enumerate()
+        {
+            panel.push_child(field(
+                format!("project-{}", META[i]),
+                tr(lang, label),
+                &d.metadata[i],
+                move |s| &mut s.remote_settings.project.metadata[i],
+                true,
+                busy,
+                t,
+            ));
+        }
+        panel.push_child(button(
+            "project-save",
+            "保存",
+            !busy && d.config_error.as_deref() != Some(STALE),
+            save_config,
+        ));
+    }
+    if state.settings_supports("projectRemove") {
+        panel.push_child(heading(tr(lang, "危険な操作")).color(t.status_danger));
+        if d.confirm_remove {
+            panel.push_child(heading(tr(lang, "プロジェクトを削除しますか？")));
+            panel.push_child(heading(&trf(
+                lang,
+                "「{0}」をサイドバーから削除しますか？\n\nディスク上のファイルは変更されません。",
+                &[title],
+            )));
+            panel.push_child(
+                row()
+                    .gap(8.)
+                    .child(button("project-confirm", "削除", !d.pending, |s| {
+                        change_project(s, true)
+                    }))
+                    .child(button(
+                        "project-cancel",
+                        "キャンセル",
+                        !d.pending,
+                        |s| s.remote_settings.project.confirm_remove = false,
+                    )),
+            );
+        } else {
+            panel.push_child(heading(tr(
+                lang,
+                "ディスク上のファイルを削除せずに、このプロジェクトを Paseo から削除します",
+            )));
+            panel.push_child(button(
+                "project-remove",
+                "プロジェクトを削除",
+                !d.pending,
+                |s| s.remote_settings.project.confirm_remove = true,
+            ));
+        }
+    }
+    panel
 }
 
 #[cfg(test)]
@@ -166,5 +743,302 @@ mod tests {
         rt.state.workspaces.clear();
         rt.click("settings-nav-projects");
         assert!(rt.find("settings-projects-empty").is_some());
+    }
+    fn editor_runtime() -> (
+        rune::Runtime<State>,
+        std::sync::mpsc::Receiver<BridgeCommand>,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut s = State::default();
+        s.page = Page::Settings;
+        s.settings_section = SettingsSection::Projects;
+        s.settings.set_language("en");
+        s.live_mode = true;
+        s.bridge_commands = Some(tx);
+        s.server_info = Some(crate::state::ServerInfoView {
+            server_id: "manager".into(),
+            hostname: None,
+            desktop_managed: false,
+            version: None,
+            features: Default::default(),
+        });
+        s.projects = vec![ProjectInfo {
+            id: "app".into(),
+            name: "App".into(),
+            root_path: "/app".into(),
+            ..Default::default()
+        }];
+        let mut rt = rune::Runtime::new(s, crate::view, (1280., 2400.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        (rt, rx)
+    }
+
+    #[test]
+    fn service_ports_preserve_type_until_edited() {
+        for port in [json!(80), json!("0080"), json!("auto")] {
+            let (mut rt, _rx) = editor_runtime();
+            rt.click("project-edit-app");
+
+            let original =
+                json!({"scripts":{"web":{"type":"service","command":"serve","port":port}}});
+            rt.state
+                .apply_project_config("manager", "/app", Ok((original.clone(), None)));
+            let d = &mut rt.state.remote_settings.project;
+            assert_eq!(
+                edited_config(d, original.clone()).unwrap()["scripts"],
+                original["scripts"]
+            );
+            for (text, expected) in [
+                (" 003000 ", json!(3000)),
+                (" auto ", json!("auto")),
+                (" ", Value::Null),
+            ] {
+                d.scripts[0].port = TextEdit::new(text);
+                let saved = edited_config(d, original.clone()).unwrap();
+                assert_eq!(
+                    saved["scripts"]["web"].get("port"),
+                    (!expected.is_null()).then_some(&expected)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn project_commands_preserve_shell_boundaries_until_edited() {
+        let (mut rt, _rx) = editor_runtime();
+        rt.click("project-edit-app");
+        let original = json!({
+            "worktree":{"setup":"cd sub\n\nmake","teardown":["cd sub\nmake clean","", "done"]},
+            "scripts":{" run ":{"command":["export X=1\nrun", "", "check"],"port":80}}
+        });
+        rt.state
+            .apply_project_config("manager", "/app", Ok((original.clone(), None)));
+        let d = &mut rt.state.remote_settings.project;
+        assert_eq!(d.hooks[0].text, "cd sub\n\nmake");
+        assert_eq!(d.hooks[1].text, "cd sub\nmake clean\n\ndone");
+        assert_eq!(d.scripts[0].command.text, "export X=1\nrun\n\ncheck");
+        d.metadata[0] = TextEdit::new("prefix");
+        let saved = edited_config(d, original.clone()).unwrap();
+        assert_eq!(saved["worktree"], original["worktree"]);
+        assert_eq!(saved["scripts"], original["scripts"]);
+
+        d.hooks[0] = TextEdit::new("cd src\n \n make");
+        d.hooks[1] = TextEdit::new("clean");
+        d.scripts[0].command = TextEdit::new("start\n\nstop");
+        let saved = edited_config(d, original).unwrap();
+        assert_eq!(
+            saved["worktree"],
+            json!({"setup":"cd src\n make","teardown":["clean"]})
+        );
+        assert_eq!(
+            saved["scripts"][" run "],
+            json!({"command":"start\n\nstop","port":80})
+        );
+        assert_eq!(edited_command(&json!("old"), "a\nb"), Some(json!("a\nb")));
+        assert_eq!(
+            edited_command(&Value::Null, "a\nb"),
+            Some(json!(["a", "b"]))
+        );
+    }
+
+    #[test]
+    fn project_config_round_trip_and_stale_reload() {
+        let (mut rt, rx) = editor_runtime();
+        rt.click("project-edit-app");
+        let read = BridgeCommand::HostProjectConfigRead {
+            server_id: "manager".into(),
+            repo_root: "/app".into(),
+        };
+        assert_eq!(rx.try_recv().unwrap(), read);
+        assert!(rt.find("project-config-loading").is_some());
+        let rev = ProjectConfigRevision {
+            mtime_ms: 1.into(),
+            size: 42.into(),
+        };
+        rt.update(|s, _| {
+            s.apply_project_config("other", "/app", Err("wrong host".into()));
+            assert!(s.remote_settings.project.config_pending);
+            s.apply_project_config(
+                "manager",
+                "/app",
+                Ok((
+                    json!({
+                        "future":42,"worktree":{"setup":["one","two"],"other":true},
+                        "metadataGeneration":{"branchName":{"instructions":"prefix","extra":1}},
+                        "scripts":{"web":{"command":"serve","port":80,"future":true}}
+                    }),
+                    Some(rev.clone()),
+                )),
+            );
+            let d = &mut s.remote_settings.project;
+            assert_eq!(d.hooks[0].text, "one\ntwo");
+            assert_eq!(d.metadata[0].text, "prefix");
+            assert_eq!(d.scripts[0].command.text, "serve");
+            d.hooks[0] = TextEdit::default();
+            d.hooks[1] = TextEdit::new("a\n\nb");
+            d.metadata[0] = TextEdit::default();
+            d.metadata[1] = TextEdit::new("subject");
+            d.scripts[0].name = TextEdit::new(" api ");
+        });
+        rt.frame(0.);
+        rt.click("script-service-0");
+        rt.click("project-save");
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BridgeCommand::HostProjectConfigWrite {
+                server_id: "manager".into(),
+                repo_root: "/app".into(),
+                expected_revision: Some(rev),
+                config: json!({
+                    "future":42,"worktree":{"teardown":["a","b"],"other":true},
+                    "metadataGeneration":{"branchName":{"extra":1},"commitMessage":{"instructions":"subject"}},
+                    "scripts":{"api":{"command":"serve","type":"service","port":80,"future":true}}
+                })
+            }
+        );
+        rt.update(|s, _| s.apply_project_config("manager", "/app", Err(STALE.into())));
+        rt.frame(0.);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Config changed on disk"))
+        );
+        rt.click("project-reload");
+        assert_eq!(rx.try_recv().unwrap(), read);
+    }
+
+    #[test]
+    fn missing_config_uses_null_revision_then_tracks_saved_revision() {
+        let (mut rt, rx) = editor_runtime();
+        rt.click("project-edit-app");
+        rx.try_recv().unwrap();
+        rt.update(|s, _| s.apply_project_config("manager", "/app", Ok((json!({}), None))));
+        rt.click("script-add");
+        rt.update(|s, _| {
+            let script = &mut s.remote_settings.project.scripts[0];
+            script.name = TextEdit::new("lint");
+            script.command = TextEdit::new("cd src\nmake lint");
+        });
+        rt.click("project-save");
+        let saved = json!({"scripts":{"lint":{"command":"cd src\nmake lint"}}});
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BridgeCommand::HostProjectConfigWrite {
+                server_id: "manager".into(),
+                repo_root: "/app".into(),
+                config: saved.clone(),
+                expected_revision: None,
+            }
+        );
+        let revision = ProjectConfigRevision {
+            mtime_ms: 2.into(),
+            size: 42.into(),
+        };
+        rt.update(|s, _| {
+            s.apply_project_config("manager", "/app", Ok((saved, Some(revision.clone()))))
+        });
+        rt.click("script-remove-0");
+        rt.click("project-save");
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BridgeCommand::HostProjectConfigWrite {
+                server_id: "manager".into(),
+                repo_root: "/app".into(),
+                config: json!({}),
+                expected_revision: Some(revision),
+            }
+        );
+    }
+
+    #[test]
+    fn rename_only_changes_and_remove_only_after_confirmation() {
+        let (mut rt, rx) = editor_runtime();
+        rt.click("project-edit-app");
+        rx.try_recv().unwrap();
+        assert!(rt.find("project-remove").is_none());
+        rt.update(|s, _| {
+            change_project(s, false);
+            s.remote_settings.project.name = TextEdit::new("  ");
+            s.server_info
+                .as_mut()
+                .unwrap()
+                .features
+                .insert("projectRemove".into());
+        });
+        assert!(rx.try_recv().is_err());
+        rt.click("project-rename");
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BridgeCommand::HostProjectRename {
+                server_id: "manager".into(),
+                project_id: "app".into(),
+                custom_name: None
+            }
+        );
+        rt.update(|s, _| s.apply_project_change("manager", "app", false, Ok(())));
+        rt.click("project-remove");
+        assert!(rx.try_recv().is_err());
+        rt.click("project-cancel");
+        assert!(rx.try_recv().is_err());
+        rt.click("project-remove");
+        rt.click("project-confirm");
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BridgeCommand::HostProjectRemove {
+                server_id: "manager".into(),
+                project_id: "app".into()
+            }
+        );
+        rt.update(|s, _| s.apply_project_change("manager", "app", true, Ok(())));
+        rt.frame(0.);
+        assert!(rt.find("project-name").is_none());
+    }
+
+    #[test]
+    fn remote_edit_targets_selected_host_and_refreshes_snapshot() {
+        let (mut rt, rx) = editor_runtime();
+        rt.update(|s, _| {
+            s.connected_hosts = crate::state::sample_connected_hosts();
+            s.managed_host = s.connected_hosts[0].server_id.0.clone();
+            s.server_info
+                .as_mut()
+                .unwrap()
+                .features
+                .insert("projectRemove".into());
+            s.remote_settings.data.projects =
+                Some(Ok(vec![crate::state::host_remote_data::RemoteProject {
+                    id: "remote".into(),
+                    name: "Remote".into(),
+                    root_path: "/remote".into(),
+                    workspace_count: None,
+                }]));
+        });
+        rt.click("project-edit-remote");
+        let server_id = rt.state.managed_host.clone().unwrap();
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BridgeCommand::HostProjectConfigRead {
+                server_id: server_id.clone(),
+                repo_root: "/remote".into()
+            }
+        );
+        assert!(rt.find("project-remove").is_none());
+        rt.update(|s, _| s.remote_settings.project.name = TextEdit::new("New"));
+        rt.click("project-rename");
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BridgeCommand::HostProjectRename {
+                server_id: server_id.clone(),
+                project_id: "remote".into(),
+                custom_name: Some("New".into())
+            }
+        );
+        rt.update(|s, _| s.apply_project_change(&server_id, "remote", false, Ok(())));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BridgeCommand::FetchHostRemoteData { server_id }
+        );
+        rt.update(|s, _| s.select_settings_host(None));
+        assert!(rt.state.remote_settings.project.id.is_empty());
     }
 }

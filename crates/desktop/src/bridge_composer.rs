@@ -8,18 +8,18 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use paseo_client::{
-    DaemonClient, agent_config_apply_request, list_provider_models_request,
-    list_provider_modes_request, new_request_id, provider_controls_list_request,
-    providers_snapshot_request_with_if_none_match, set_agent_mode_request, set_agent_model_request,
-    set_agent_thinking_request,
+    DaemonClient, agent_config_apply_request, list_provider_features_request,
+    list_provider_models_request, list_provider_modes_request, new_request_id,
+    provider_controls_list_request, providers_snapshot_request_with_if_none_match,
+    set_agent_mode_request, set_agent_model_request, set_agent_thinking_request,
 };
 use paseo_protocol::workspace::{
     FirstAgentContext, WorkspaceCreateRequestPayload, WorkspaceInitialAgent,
 };
 use paseo_protocol::{
-    AgentAttachment, AgentConfigApply, AgentCreateFields, AgentCreateRequest, AgentOptionControl,
-    AgentSessionConfig, AgentSnapshot, ImageAttachment, NormalizedAttachments, OptionalNullable,
-    ProviderDraftConfig, ProviderOptions, ProviderSnapshotEntry, ProviderStatus,
+    AgentAttachment, AgentConfigApply, AgentCreateFields, AgentCreateRequest, AgentFeature,
+    AgentOptionControl, AgentSessionConfig, AgentSnapshot, ImageAttachment, NormalizedAttachments,
+    OptionalNullable, ProviderDraftConfig, ProviderOptions, ProviderSnapshotEntry, ProviderStatus,
     SendAgentMessageRequestPayload, SessionInboundMessage, SessionOutboundMessage, UuidString,
 };
 use serde_json::Value;
@@ -307,7 +307,7 @@ pub(crate) async fn create_agent(
     let workspace_fork = setup
         .as_ref()
         .is_some_and(|setup| setup.new_workspace.is_some());
-    let message = creation_message(
+    let mut message = creation_message(
         request,
         setup.map(|setup| *setup),
         images,
@@ -315,6 +315,11 @@ pub(crate) async fn create_agent(
         lifecycle,
         request_id.clone(),
     );
+    if uses_legacy_options(client)
+        && let Err(error) = route_legacy_options(client, &mut message).await
+    {
+        return failed(error);
+    }
     let outcome = match client
         .request_with_timeout(message, &request_id, COMPOSER_REQUEST_TIMEOUT)
         .await
@@ -405,12 +410,8 @@ fn creation_message(
         ),
         None => (request.provider, ProviderOptions::new(), None, None),
     };
-    options.extend(
-        request
-            .options
-            .into_iter()
-            .map(|(key, value)| (key, Value::Bool(value))),
-    );
+    options.extend(request.options);
+    options.retain(|_, value| !value.is_null());
     let attachments: Vec<AgentAttachment> = history
         .into_iter()
         .map(AgentAttachment::from)
@@ -428,7 +429,7 @@ fn creation_message(
             title: OptionalNullable::Missing,
             provider_options: (!options.is_empty()).then_some(options),
             tool_policy: None,
-            system_prompt: None,
+            system_prompt: request.system_prompt,
             mcp_servers: None,
         },
         env: None,
@@ -1183,39 +1184,151 @@ pub(super) async fn branch_query(client: &mut DaemonClient, query: crate::bridge
     }
 }
 
+fn uses_legacy_options(client: &DaemonClient) -> bool {
+    client
+        .server_info()
+        .features
+        .as_ref()
+        .and_then(|features| features.get("providerOptionControls"))
+        != Some(&Value::Bool(true))
+}
+
+async fn legacy_features(
+    client: &mut DaemonClient,
+    draft: ProviderDraftConfig,
+) -> Result<Vec<AgentFeature>, String> {
+    let id = new_request_id();
+    let message = list_provider_features_request(&id, draft);
+    match client
+        .request(message, &id)
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        SessionOutboundMessage::ListProviderFeaturesResponse { payload } => {
+            if let Some(error) = payload.error.as_value() {
+                return Err(error.clone());
+            }
+            Ok(payload.features.unwrap_or_default())
+        }
+        _ => Err("ホストから予期しない応答がありました".to_owned()),
+    }
+}
+
+// Legacy daemons list features for the exact creation config, including non-toggle controls.
+// The draft UI's cached toggles alone cannot identify those keys.
+async fn route_legacy_options(
+    client: &mut DaemonClient,
+    message: &mut SessionInboundMessage,
+) -> Result<(), String> {
+    let config = match message {
+        SessionInboundMessage::AgentCreate(request) => &mut request.fields.config,
+        SessionInboundMessage::WorkspaceCreate(request) => {
+            let Some(agent) = &mut request.agent else {
+                return Ok(());
+            };
+            &mut agent.fields.config
+        }
+        _ => return Ok(()),
+    };
+    if config.provider_options.is_none() {
+        return Ok(());
+    }
+    let features = legacy_features(
+        client,
+        ProviderDraftConfig {
+            provider: config.provider.clone(),
+            cwd: config.cwd.clone(),
+            model: config.model.clone(),
+            mode_id: config.mode_id.clone(),
+            thinking_option_id: config.thinking_option_id.clone(),
+            feature_values: config.provider_options.clone(),
+            provider_options: None,
+        },
+    )
+    .await?;
+    split_legacy_options(config, features);
+    Ok(())
+}
+
+fn split_legacy_options(config: &mut AgentSessionConfig, features: Vec<AgentFeature>) {
+    let Some(options) = &mut config.provider_options else {
+        return;
+    };
+    for feature in features {
+        let (AgentFeature::Toggle { id, .. } | AgentFeature::Select { id, .. }) = feature;
+        if let Some(value) = options.remove(&id) {
+            config
+                .feature_values
+                .get_or_insert_default()
+                .insert(id, value);
+        }
+    }
+    if options.is_empty() {
+        config.provider_options = None;
+    }
+}
+
 /// `provider.controls.list.request` for a draft.
 pub(crate) async fn fetch_draft_controls(
     client: &mut DaemonClient,
     query: DraftControlsQuery,
 ) -> BridgeEvent {
-    let request_id = new_request_id();
-    let message = provider_controls_list_request(
-        &request_id,
-        ProviderDraftConfig {
-            provider: query.provider.clone(),
-            cwd: query.cwd,
-            mode_id: query.mode_id,
-            model: query.model.clone(),
-            thinking_option_id: query.thinking_option_id,
-            feature_values: None,
-            provider_options: None,
-        },
-    );
-    match client.request(message, &request_id).await {
-        // Upstream answers a failure with `error` and no controls
-        // (provider-catalog-session.ts:380-383): retried like a failed request.
-        Ok(SessionOutboundMessage::ProviderControlsListResponse { payload })
-            if payload.error.as_value().is_none() =>
-        {
-            BridgeEvent::DraftControlsLoaded {
-                provider: query.provider,
-                workspace_id: query.workspace_id,
-                draft_id: query.draft_id,
-                model: query.model,
-                toggles: toggles(payload.controls.as_deref(), payload.options.as_ref()),
+    let draft = ProviderDraftConfig {
+        provider: query.provider.clone(),
+        cwd: query.cwd,
+        mode_id: query.mode_id,
+        model: query.model.clone(),
+        thinking_option_id: query.thinking_option_id,
+        feature_values: None,
+        provider_options: None,
+    };
+    let listed = if uses_legacy_options(client) {
+        legacy_features(client, draft).await.ok().map(|features| {
+            features
+                .into_iter()
+                .filter_map(|feature| match feature {
+                    AgentFeature::Toggle {
+                        id,
+                        label,
+                        tooltip,
+                        value,
+                        ..
+                    } => Some(ToggleControl {
+                        key: id,
+                        label,
+                        tooltip,
+                        value,
+                    }),
+                    AgentFeature::Select { .. } => None,
+                })
+                .collect()
+        })
+    } else {
+        let request_id = new_request_id();
+        let message = provider_controls_list_request(&request_id, draft);
+        match client.request(message, &request_id).await {
+            // Upstream answers a failure with `error` and no controls
+            // (provider-catalog-session.ts:380-383): retried like a failed request.
+            Ok(SessionOutboundMessage::ProviderControlsListResponse { payload })
+                if payload.error.as_value().is_none() =>
+            {
+                Some(toggles(
+                    payload.controls.as_deref(),
+                    payload.options.as_ref(),
+                ))
             }
+            _ => None,
         }
-        _ => BridgeEvent::DraftControlsFailed {
+    };
+    match listed {
+        Some(toggles) => BridgeEvent::DraftControlsLoaded {
+            provider: query.provider,
+            workspace_id: query.workspace_id,
+            draft_id: query.draft_id,
+            model: query.model,
+            toggles,
+        },
+        None => BridgeEvent::DraftControlsFailed {
             provider: query.provider,
             workspace_id: query.workspace_id,
             draft_id: query.draft_id,
@@ -1288,7 +1401,8 @@ mod tests {
             model: Some("custom".to_owned()),
             mode_id: Some("plan".to_owned()),
             thinking_option_id: Some("high".to_owned()),
-            options: BTreeMap::from([("fast".to_owned(), false)]),
+            system_prompt: None,
+            options: BTreeMap::from([("fast".to_owned(), json!(false))]),
             prompt: "continue".to_owned(),
             images: vec![],
             attachments: vec![],
@@ -1311,6 +1425,106 @@ mod tests {
         assert_eq!(json["config"]["provider"], "codex");
         assert_eq!(json["config"]["model"], "custom");
         assert_eq!(json["config"]["thinkingOptionId"], "high");
+    }
+
+    #[test]
+    fn profile_creation_serializes_only_config_values_for_both_destinations() {
+        for workspace in [false, true] {
+            let mut request = draft_request("codex");
+            request.system_prompt = Some("Review carefully.".into());
+            request.options.insert("tier".into(), json!("fast"));
+            request
+                .options
+                .insert("opaque".into(), json!({"keys":[1,2]}));
+            let setup = workspace.then(|| ForkSetup {
+                from_agent: false,
+                source_is_git: None,
+                provider: request.provider.clone(),
+                cwd: request.cwd.clone(),
+                options: ProviderOptions::new(),
+                history: None,
+                new_workspace: Some(NewWorkspaceForm {
+                    project: ForkProject {
+                        id: "prj_a".into(),
+                        name: "Source".into(),
+                        checkout: "/repo".into(),
+                        is_git: false,
+                        branch: None,
+                    },
+                    isolation: WorkspaceIsolation::Directory,
+                    worktree: Default::default(),
+                }),
+            });
+            let id = UuidString::new(request.agent_id.clone()).unwrap();
+            let message = creation_message(
+                request,
+                setup,
+                PreparedImages::default(),
+                id,
+                true,
+                "r".into(),
+            );
+            let wire = serde_json::to_value(message).unwrap();
+            let agent = if workspace { &wire["agent"] } else { &wire };
+            assert_eq!(
+                agent["config"],
+                json!({
+                    "provider":"codex","cwd":"/repo/subdirectory","model":"custom","modeId":"plan",
+                    "thinkingOptionId":"high","systemPrompt":"Review carefully.",
+                    "providerOptions":{"fast":false,"tier":"fast","opaque":{"keys":[1,2]}}
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn empty_profile_values_are_omitted() {
+        let mut request = draft_request("claude");
+        request.options = BTreeMap::from([("removed".into(), Value::Null)]);
+        let id = UuidString::new(request.agent_id.clone()).unwrap();
+        let message = creation_message(
+            request,
+            None,
+            PreparedImages::default(),
+            id,
+            true,
+            "r".into(),
+        );
+        let wire = serde_json::to_value(message).unwrap();
+        for key in ["systemPrompt", "providerOptions", "featureValues"] {
+            assert!(wire["config"].get(key).is_none());
+        }
+    }
+
+    #[test]
+    fn legacy_creation_routes_only_listed_options_including_selects() {
+        let mut request = draft_request("codex");
+        request.options.insert("tier".into(), json!("fast"));
+        request.options.insert("opaque".into(), json!([1, 2]));
+        let id = UuidString::new(request.agent_id.clone()).unwrap();
+        let mut message = creation_message(
+            request,
+            None,
+            PreparedImages::default(),
+            id,
+            true,
+            "r".into(),
+        );
+        let SessionInboundMessage::AgentCreate(agent) = &mut message else {
+            unreachable!()
+        };
+        let features = serde_json::from_value(json!([
+            {"type":"toggle","id":"fast","label":"Fast","value":true},
+            {"type":"select","id":"tier","label":"Tier","value":"fast","options":[]}
+        ]))
+        .unwrap();
+        split_legacy_options(&mut agent.fields.config, features);
+        let wire = serde_json::to_value(message).unwrap();
+        assert_eq!(
+            wire["config"]["featureValues"],
+            json!({"fast":false,"tier":"fast"})
+        );
+        assert_eq!(wire["config"]["providerOptions"], json!({"opaque":[1,2]}));
     }
 
     #[test]
@@ -1346,6 +1560,7 @@ mod tests {
             let request = draft_request("claude");
             let creation_id = request.agent_id.clone();
             let setup = ForkSetup {
+                from_agent: true,
                 source_is_git: None,
                 provider: "codex".to_owned(),
                 cwd: request.cwd.clone(),
