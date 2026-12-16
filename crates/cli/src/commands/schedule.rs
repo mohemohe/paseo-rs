@@ -209,7 +209,7 @@ pub async fn run(matches: &ArgMatches, global: &GlobalOptions) -> Result<(), Cli
             }
             "run-once" => {
                 let p = client
-                    .schedule_run_once(id, DEFAULT_REQUEST_TIMEOUT)
+                    .schedule_run_once(id, std::time::Duration::from_secs(60))
                     .await?;
                 check(p.error)?;
                 rows::single(p.schedule.0.ok_or_else(missing)?.into())
