@@ -11,6 +11,13 @@ use paseo_protocol::{
 use crate::output::CliError;
 
 pub fn parse_duration_ms(input: &str) -> Result<u64, String> {
+    match duration_ms_allow_zero(input)? {
+        0 => Err("Timeout must be positive".into()),
+        ms => Ok(ms),
+    }
+}
+
+pub(super) fn duration_ms_allow_zero(input: &str) -> Result<u64, String> {
     let invalid =
         || format!("Invalid duration format: {input}. Use formats like: 5m, 30s, 1h, 2h30m, 1d");
     let trimmed = input.trim();
@@ -37,11 +44,7 @@ pub fn parse_duration_ms(input: &str) -> Result<u64, String> {
         }
         rest = &suffix[1..];
     }
-    if total == 0 {
-        Err("Timeout must be positive".into())
-    } else {
-        Ok(total)
-    }
+    Ok(total)
 }
 
 pub fn parse_timeout_option(

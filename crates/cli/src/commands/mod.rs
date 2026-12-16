@@ -16,6 +16,7 @@ pub mod plugin;
 mod plugin_scaffold;
 pub mod project;
 pub mod provider;
+pub mod schedule;
 pub mod usage;
 pub mod workspace;
 
@@ -78,6 +79,7 @@ pub fn root_command() -> Command {
         .subcommand(daemon::command())
         .subcommand(permit::command())
         .subcommand(provider::command())
+        .subcommand(schedule::command())
         .subcommand(usage::command())
         .subcommand(plugin::command())
         .subcommand(project::command())
