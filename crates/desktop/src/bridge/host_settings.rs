@@ -97,12 +97,55 @@ async fn status(client: &mut DaemonClient) -> Result<Box<DaemonGetStatusResponse
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct WorkerInstance<'a> {
+    pid: u32,
+    started_at: Option<&'a str>,
+}
+
+impl<'a> WorkerInstance<'a> {
+    fn from_status(status: &'a DaemonGetStatusResponsePayload) -> Self {
+        Self {
+            pid: status.pid,
+            started_at: status.started_at.as_value().map(String::as_str),
+        }
+    }
+}
+
+pub(crate) enum RestartEvidence<'a> {
+    ManagerHandshake {
+        acknowledged: bool,
+    },
+    Routed {
+        previous: WorkerInstance<'a>,
+        current: WorkerInstance<'a>,
+    },
+}
+
+pub(crate) fn restart_complete(
+    expected: &str,
+    actual: &str,
+    evidence: RestartEvidence<'_>,
+) -> Result<bool, String> {
+    if expected != actual {
+        return Err("再接続先のホストが異なります。".into());
+    }
+    Ok(match evidence {
+        RestartEvidence::ManagerHandshake { acknowledged } => acknowledged,
+        RestartEvidence::Routed { previous, current } => {
+            // The Rust CLI can recreate the daemon in the same process.
+            previous.pid != current.pid
+                || matches!((previous.started_at, current.started_at), (Some(a), Some(b)) if a != b)
+        }
+    })
+}
+
 // A manager handshake says nothing about a routed worker. Each attempt opens a new
 // route so it can follow the registration when the manager reconnects to the worker.
 async fn wait_for_replacement(
     connector: &ComposerConnector,
     server_id: &str,
-    pid: u32,
+    previous: WorkerInstance<'_>,
     expected_version: Option<&str>,
 ) -> Result<(), String> {
     time::timeout(Duration::from_secs(600), async {
@@ -110,7 +153,14 @@ async fn wait_for_replacement(
             time::sleep(Duration::from_millis(250)).await;
             if let Ok(mut client) = host_client(connector, server_id).await
                 && let Ok(worker) = status(&mut client).await
-                && worker.pid != pid
+                && restart_complete(
+                    server_id,
+                    &worker.server_id,
+                    RestartEvidence::Routed {
+                        previous,
+                        current: WorkerInstance::from_status(&worker),
+                    },
+                )?
             {
                 if let Some(expected) = expected_version {
                     let actual = worker.version.as_value().map_or("不明", String::as_str);
@@ -134,8 +184,8 @@ pub(super) async fn restart_host(
 ) -> Result<(), String> {
     let mut client = host_client(connector, server_id).await?;
     let remote = server_id != connector.manager_id;
-    let pid = if remote {
-        Some(status(&mut client).await?.pid)
+    let previous = if remote {
+        Some(status(&mut client).await?)
     } else {
         None
     };
@@ -148,8 +198,14 @@ pub(super) async fn restart_host(
         Err(error) => return Err(connected_host_error(error)),
     }
     drop(client);
-    if let Some(pid) = pid {
-        wait_for_replacement(connector, server_id, pid, None).await?;
+    if let Some(previous) = previous {
+        wait_for_replacement(
+            connector,
+            server_id,
+            WorkerInstance::from_status(&previous),
+            None,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -165,8 +221,8 @@ pub(super) async fn update_host(
     {
         return Err("このデーモンは更新に対応していません".into());
     }
-    let pid = if server_id != connector.manager_id {
-        Some(status(&mut client).await?.pid)
+    let previous = if server_id != connector.manager_id {
+        Some(status(&mut client).await?)
     } else {
         None
     };
@@ -182,11 +238,46 @@ pub(super) async fn update_host(
             .unwrap_or_else(|| "更新に失敗しました".into()));
     }
     let version = result.new_version.0.unwrap_or_default();
-    if let Some(pid) = pid {
+    if let Some(previous) = previous {
         if version.is_empty() {
             return Err("更新後のバージョンを確認できませんでした".into());
         }
-        wait_for_replacement(connector, server_id, pid, Some(&version)).await?;
+        wait_for_replacement(
+            connector,
+            server_id,
+            WorkerInstance::from_status(&previous),
+            Some(&version),
+        )
+        .await?;
     }
     Ok(version)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routed_restart_requires_a_new_instance_of_the_selected_host() {
+        let before = "2026-12-16T01:00:00Z";
+        let after = "2026-12-16T01:01:00Z";
+        let check = |id: &str, pid, started_at: Option<&str>| {
+            restart_complete(
+                "host",
+                id,
+                RestartEvidence::Routed {
+                    previous: WorkerInstance {
+                        pid: 42,
+                        started_at: Some(before),
+                    },
+                    current: WorkerInstance { pid, started_at },
+                },
+            )
+        };
+        assert!(check("host", 42, Some(after)).unwrap());
+        assert!(!check("host", 42, Some(before)).unwrap());
+        assert!(check("host", 43, Some(before)).unwrap());
+        assert!(!check("host", 42, None).unwrap());
+        assert!(check("other", 43, Some(after)).is_err());
+    }
 }

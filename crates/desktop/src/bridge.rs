@@ -75,6 +75,7 @@ use crate::timeline::{
 };
 
 mod host_settings;
+pub(crate) use host_settings::{RestartEvidence, restart_complete};
 use host_settings::{host_client, manager_client, remote_settings, restart_host, server_info_view, update_host};
 mod queue;
 

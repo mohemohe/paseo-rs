@@ -4421,13 +4421,14 @@ pub(crate) fn apply_server_info(state: &mut State, info: ServerInfoView) {
 
 fn apply_daemon_handshake(state: &mut State, info: &ServerInfoView, changed_host: bool) {
     if let DaemonAction::Restarting(expected) = &state.daemon_action {
-        if expected != &info.server_id {
-            state.daemon_action = DaemonAction::Error("再接続先のホストが異なります。".to_owned());
-            state.restart_deadline = None;
-        } else if state.restart_deadline.take().is_some() {
-            // The bridge emits the acknowledgement before reopening the session.
-            // An earlier handshake queued before the command is not a restart.
-            state.daemon_action = DaemonAction::Restarted;
+        // The bridge orders the acknowledgement before reopening the manager session.
+        let evidence = crate::bridge::RestartEvidence::ManagerHandshake {
+            acknowledged: state.restart_deadline.take().is_some(),
+        };
+        match crate::bridge::restart_complete(expected, &info.server_id, evidence) {
+            Ok(true) => state.daemon_action = DaemonAction::Restarted,
+            Ok(false) => {}
+            Err(error) => state.daemon_action = DaemonAction::Error(error),
         }
     } else if changed_host && state.daemon_action.busy() {
         state.restart_deadline = None;
