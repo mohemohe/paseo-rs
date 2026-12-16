@@ -688,6 +688,33 @@ fn session_events_response_roundtrips_with_optional_subscription_id() {
 }
 
 #[test]
+fn terminal_attention_required_roundtrips() {
+    use paseo_protocol::TerminalAttentionReason;
+    let mut message = json!({
+        "type": "terminal_attention_required",
+        "payload": {
+            "terminalId": "term", "cwd": "/work", "reason": "needs_input",
+            "title": "Terminal needs input", "body": "shell", "shouldNotify": true
+        }
+    });
+    assert!(matches!(
+        assert_outbound_roundtrip(message.clone()),
+        SessionOutboundMessage::TerminalAttentionRequired { payload }
+            if payload.reason == TerminalAttentionReason::NeedsInput
+    ));
+    message["payload"]["subscriptionId"] = json!("sub");
+    message["payload"]["serverId"] = json!("server");
+    message["payload"]["workspaceId"] = json!("workspace");
+    message["payload"]["reason"] = json!("finished");
+    message["payload"]["shouldNotify"] = json!(false);
+    assert!(matches!(
+        assert_outbound_roundtrip(message),
+        SessionOutboundMessage::TerminalAttentionRequired { payload }
+            if payload.reason == TerminalAttentionReason::Finished && !payload.should_notify
+    ));
+}
+
+#[test]
 fn plugin_notification_roundtrips_with_optional_navigation() {
     let mut message = json!({
         "type": "plugin.notification",

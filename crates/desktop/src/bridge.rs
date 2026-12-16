@@ -122,7 +122,7 @@ const TIMELINE_CATCH_UP_MAX_PAGES: usize = 5;
 /// Session events the desktop renders, owned through
 /// `session.events.set_subscription.request` (a subset of upstream's
 /// `session-context.tsx` set). A modern daemon delivers them only through it.
-const DESKTOP_SESSION_EVENTS: [SessionEventSubscription; 11] = [
+const DESKTOP_SESSION_EVENTS: [SessionEventSubscription; 12] = [
     // Upstream's directory sync observes `project.update` (renames, adds and removals of
     // projects, including those without workspaces).
     SessionEventSubscription::ProjectUpdate,
@@ -130,6 +130,7 @@ const DESKTOP_SESSION_EVENTS: [SessionEventSubscription; 11] = [
     SessionEventSubscription::AgentPermissionRequest,
     SessionEventSubscription::AgentPermissionResolved,
     SessionEventSubscription::AgentAttentionRequired,
+    SessionEventSubscription::TerminalAttentionRequired,
     SessionEventSubscription::StatusUsageReportChanged,
     SessionEventSubscription::StatusPluginCatalogChanged,
     SessionEventSubscription::StatusPluginSettingsChanged,
@@ -2001,6 +2002,8 @@ fn attention_stored_reply_must_match_requested_agent() {
 #[derive(Clone, Debug, PartialEq)]
 pub enum BridgeEvent {
     Attention(Box<paseo_protocol::AgentAttentionRequiredPayload>),
+    TerminalAttention(Box<paseo_protocol::TerminalAttentionRequiredPayload>),
+    PluginNotification(Box<paseo_protocol::PluginNotificationPayload>),
     AttentionCleared {
         agent_id: String,
         result: Result<AttentionClear, String>,
@@ -2998,6 +3001,8 @@ struct LiveSubscriptions {
     requested: HashMap<String, u64>,
     events_pending: Option<PendingSubscription>,
     events_current: Option<LiveSubscription>,
+    plugin_pending: Option<String>,
+    plugin_subscription: Option<String>,
     /// Request ids of `subscription.release.request`s awaiting their echo.
     releases: BTreeSet<String>,
 }
@@ -3100,6 +3105,36 @@ impl LiveSubscriptions {
         tracks::extend_subscriptions(client, &mut events);
         let message = client.events_subscription_request(&request_id, &events, Some(true))?;
         self.events_pending = Some(PendingSubscription::new(request_id, Vec::new()));
+        Some(message)
+    }
+
+    fn plugin_notifications_request(
+        &mut self,
+        client: &DaemonClient,
+    ) -> Option<SessionInboundMessage> {
+        let info = client.server_info();
+        let supported = match info
+            .features
+            .as_ref()
+            .and_then(|f| f.get("pluginNotifications"))
+        {
+            Some(flag) => flag.as_bool() == Some(true),
+            // The bundled Rust daemon implements this feed but omits its feature flag.
+            None => {
+                info.version.as_deref() == Some(env!("CARGO_PKG_VERSION"))
+                    && setup::supports(client, "pluginSubscriptions")
+            }
+        };
+        if !self.owned || !supported {
+            return None;
+        }
+        let request_id = new_request_id();
+        let message = client.events_subscription_request(
+            &request_id,
+            &[SessionEventSubscription::PluginNotification],
+            Some(true),
+        )?;
+        self.plugin_pending = Some(request_id);
         Some(message)
     }
 
@@ -3239,7 +3274,11 @@ impl LiveSubscriptions {
                 }
             }
             SessionOutboundMessage::SessionEventsSetSubscriptionResponse { payload } => {
-                if self
+                if self.plugin_pending.as_ref() == Some(&payload.request_id) {
+                    self.plugin_subscription =
+                        self.accepted_id(payload.subscription_id.as_ref())?;
+                    self.plugin_pending = None;
+                } else if self
                     .events_pending
                     .as_ref()
                     .is_some_and(|p| p.request_id == payload.request_id)
@@ -3285,6 +3324,10 @@ impl LiveSubscriptions {
     /// Handles the daemon's rejection of one request. Returns `None` when the request is not one
     /// of these subscriptions.
     fn reject(&mut self, request_id: &str) -> Option<LiveRejection> {
+        if self.plugin_pending.as_deref() == Some(request_id) {
+            self.plugin_pending = None;
+            return Some(LiveRejection::Fallback);
+        }
         if self
             .timeline_pending
             .as_ref()
@@ -3319,6 +3362,7 @@ impl LiveSubscriptions {
                 .events_pending
                 .as_ref()
                 .is_some_and(|p| p.request_id == request_id)
+            || self.plugin_pending.as_deref() == Some(request_id)
             || self.releases.contains(request_id)
     }
 }
@@ -5295,6 +5339,7 @@ async fn run_connected(
     let initial_requests = [
         hosts_request.as_deref().map(|id| paseo_client::hosts_list_request(id, true)),
         live.events_request(&events_client),
+        live.plugin_notifications_request(&events_client),
         viewed
             .focused
             .as_deref()
@@ -10010,6 +10055,20 @@ fn process_session_message(
             }
             true
         }
+        SessionOutboundMessage::TerminalAttentionRequired { payload } => {
+            !live.routes_event(payload.subscription_id.as_ref())
+                || emit(events, waker, BridgeEvent::TerminalAttention(payload))
+        }
+        SessionOutboundMessage::PluginNotification { payload } => {
+            let Some(current) = &live.plugin_subscription else {
+                return true;
+            };
+            payload
+                .subscription_id
+                .as_ref()
+                .is_some_and(|id| id != current)
+                || emit(events, waker, BridgeEvent::PluginNotification(payload))
+        }
         SessionOutboundMessage::AgentAttentionRequired { payload } => {
             !live.routes_event(payload.subscription_id.as_ref())
                 || emit(
@@ -12859,6 +12918,56 @@ mod sidebar_projection_tests {
                 if server_id == "host" && payload.id == "entry")
             );
         }
+    }
+
+    #[test]
+    fn notifications_terminal_routing_survives_plugin_subscription_rejection() {
+        assert!(
+            DESKTOP_SESSION_EVENTS.contains(&SessionEventSubscription::TerminalAttentionRequired)
+        );
+        let mut directory = directory();
+        let mut live = LiveSubscriptions {
+            owned: true,
+            events_enabled: true,
+            events_pending: Some(PendingSubscription::new("events".into(), Vec::new())),
+            plugin_pending: Some("plugin".into()),
+            ..LiveSubscriptions::default()
+        };
+        assert!(matches!(
+            live.reject("plugin"),
+            Some(LiveRejection::Fallback)
+        ));
+        assert!(live.events_enabled);
+        live.observe(&session(json!({
+            "type": "session.events.set_subscription.response",
+            "payload": {"requestId": "events", "subscriptionId": "current"}
+        })))
+        .unwrap();
+        let (events, received) = std::sync::mpsc::channel();
+        let waker: BridgeWaker = Arc::new(|| {});
+        for id in ["old", "current"] {
+            let message = session(json!({
+                "type": "terminal_attention_required",
+                "payload": {
+                    "subscriptionId": id, "terminalId": "term", "cwd": "/work",
+                    "reason": "finished", "title": "Terminal finished",
+                    "body": "shell", "shouldNotify": true
+                }
+            }));
+            assert!(process_session_message(
+                &mut directory,
+                &live,
+                message,
+                &events,
+                &waker
+            ));
+        }
+        assert!(matches!(
+            received.try_recv(),
+            Ok(BridgeEvent::TerminalAttention(payload))
+                if payload.subscription_id.as_deref() == Some("current")
+        ));
+        assert!(received.try_recv().is_err());
     }
 
     #[test]

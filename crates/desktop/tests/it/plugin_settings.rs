@@ -241,6 +241,86 @@ async fn catalog_updates_after_install_by_another_client() {
 
 #[cfg(debug_assertions)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn plugin_notification_reaches_desktop_sink() {
+    use paseo_desktop::State;
+    use rune::{Env, Runtime};
+    use std::sync::Mutex;
+
+    static MESSAGES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+    let home = tempfile::tempdir().unwrap();
+    write_plugin_test_config(&home);
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("local-example");
+    let plugin_path = copy_local_plugin(&directory);
+    fs::write(
+        directory.join("index.server.ts"),
+        r#"import { defineRpc } from "@getpaseo/plugin";
+        import { z } from "zod";
+        export default function contribute(server) {
+            const notify = defineRpc({name: "notify", input: z.unknown(), output: z.unknown()});
+            server.handle(notify, input => server.notifications.send(input));
+            return () => {};
+        }"#,
+    )
+    .unwrap();
+    let daemon = start_test_daemon(&home).await;
+    let endpoint = daemon.local_addr().to_string();
+    let bridge = spawn_test_bridge(&home);
+    wait_for_event(&bridge.events, |event| {
+        matches!(
+            event,
+            BridgeEvent::ConnectionChanged(ConnectionStatus::Connected { .. })
+        )
+    });
+
+    // Poll the real desktop heartbeat before installing the plugin so this connection is eligible.
+    let (incoming, events) = std::sync::mpsc::channel();
+    let mut state = State::default();
+    let poll = bridge::composer_test_channels(&mut state, bridge.commands.clone(), events);
+    state.connection = ConnectionStatus::Connected {
+        endpoint: endpoint.clone(),
+    };
+    state.set_test_notification_sink(|title, body| {
+        MESSAGES.lock().unwrap().push((title.into(), body.into()));
+    });
+    let mut rt = Runtime::new(
+        state,
+        paseo_desktop::view,
+        (1280.0, 800.0),
+        Env::new(true, 1.0),
+    );
+    rt.update(poll);
+
+    let mut admin = bounded(DaemonClient::connect(
+        &endpoint,
+        home.path(),
+        Duration::from_secs(5),
+        &test_identity(),
+    ))
+    .await
+    .unwrap();
+    install_local_plugin(&mut admin, &plugin_path).await;
+    wait_for_local_plugin_list(&bridge.events, |p| p.status == PluginStatus::Running);
+    bounded(admin.invoke_plugin_rpc_output(
+        "local-example",
+        "notify",
+        Some(serde_json::json!({"title": "Build", "body": "完了"})),
+    ))
+    .await
+    .unwrap();
+    let event = wait_for_event(&bridge.events, |event| {
+        matches!(event, BridgeEvent::PluginNotification(_))
+    });
+    incoming.send(event).unwrap();
+    rt.update(poll);
+    assert_eq!(*MESSAGES.lock().unwrap(), [("Build".into(), "完了".into())]);
+    bounded(admin.close()).await;
+    shutdown_bridge(&bridge);
+    shutdown_daemon(daemon).await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn folder_install_approval_global_toggle_and_removal_reach_settings() {
     use paseo_desktop::State;
     use rune::{Env, Runtime};

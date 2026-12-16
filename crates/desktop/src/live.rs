@@ -171,6 +171,12 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 result,
             } => state.apply_explorer(&workspace, &path, generation, result),
             BridgeEvent::Attention(payload) => crate::notifications::deliver(state, &payload),
+            BridgeEvent::TerminalAttention(payload) => {
+                crate::notifications::deliver_terminal(state, &payload)
+            }
+            BridgeEvent::PluginNotification(payload) => {
+                crate::notifications::deliver_plugin(state, &payload)
+            }
             BridgeEvent::AttentionCleared { agent_id, result } => {
                 crate::notifications::cleared(state, &agent_id, result)
             }
