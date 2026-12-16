@@ -1,6 +1,6 @@
 use super::super::WorkspaceServiceInner;
 use super::{State, WorkspaceUpdatePublisher};
-use futures_util::future::{join_all, select_ok};
+use futures_util::future::join_all;
 use paseo_protocol::WorkspaceScriptHealth as Health;
 use std::{collections::HashMap, sync::Weak, time::Duration};
 use tokio::{
@@ -12,7 +12,7 @@ use tokio::{
 pub(super) struct Config {
     interval: Duration,
     grace: Duration,
-    pub(super) timeout: Duration,
+    timeout: Duration,
 }
 
 impl Default for Config {
@@ -59,14 +59,13 @@ impl Service {
     }
 }
 
-pub(super) async fn loopback_host(port: u16, timeout: Duration) -> Option<&'static str> {
-    let attempts = ["127.0.0.1", "::1"]
-        .map(|host| Box::pin(async move { TcpStream::connect((host, port)).await.map(|_| host) }));
-    time::timeout(timeout, select_ok(attempts))
-        .await
-        .ok()?
-        .ok()
-        .map(|(host, _)| host)
+pub(super) async fn loopback_host(port: u16) -> Option<&'static str> {
+    for host in ["127.0.0.1", "::1"] {
+        if TcpStream::connect((host, port)).await.is_ok() {
+            return Some(host);
+        }
+    }
+    None
 }
 
 struct Probe {
@@ -97,7 +96,22 @@ fn targets(state: &State, now: Instant, grace: Duration) -> Vec<Probe> {
     probes
 }
 
-fn apply(state: &mut State, results: Vec<(Probe, bool)>) -> HashMap<String, String> {
+struct Changes {
+    cwd: String,
+    names: Vec<String>,
+}
+
+impl Changes {
+    fn visible_in(&self, scripts: &[super::WorkspaceScript]) -> bool {
+        // record() only transitions to non-null health. A null projection
+        // masks both the previous and current values for a plain script.
+        scripts
+            .iter()
+            .any(|script| script.health.0.is_some() && self.names.contains(&script.script_name))
+    }
+}
+
+fn apply(state: &mut State, results: Vec<(Probe, bool)>) -> HashMap<String, Changes> {
     let mut changed = HashMap::new();
     for (probe, success) in results {
         if let Some(runtime) = state
@@ -113,7 +127,12 @@ fn apply(state: &mut State, results: Vec<(Probe, bool)>) -> HashMap<String, Stri
         {
             changed
                 .entry(probe.id)
-                .or_insert_with(|| service.cwd.clone());
+                .or_insert_with(|| Changes {
+                    cwd: service.cwd.clone(),
+                    names: Vec::new(),
+                })
+                .names
+                .push(probe.name);
         }
     }
     changed
@@ -130,15 +149,20 @@ pub(super) fn start(weak: Weak<WorkspaceServiceInner>, config: Config) -> tokio:
                 targets(&inner.scripts.state(), Instant::now(), config.grace)
             };
             let results = join_all(probes.into_iter().map(|probe| async {
-                let success = loopback_host(probe.port, config.timeout).await.is_some();
+                let success = time::timeout(config.timeout, loopback_host(probe.port))
+                    .await
+                    .is_ok_and(|host| host.is_some());
                 (probe, success)
             }))
             .await;
             let Some(inner) = weak.upgrade() else { break };
             let changed = apply(&mut inner.scripts.state(), results);
             let publisher = WorkspaceUpdatePublisher { inner };
-            for (id, cwd) in changed {
-                publisher.publish_scripts(&id, &cwd);
+            for (id, changes) in changed {
+                let scripts = publisher.inner.scripts.snapshot_at(&id, &changes.cwd);
+                if changes.visible_in(&scripts) {
+                    publisher.publish_snapshot(&id, scripts);
+                }
             }
         }
     })
@@ -173,6 +197,30 @@ mod tests {
             .or_default();
         r.stop = Some(watch::channel(false).0);
         r.service = Service::new(port, String::new());
+    }
+
+    #[test]
+    fn plain_script_masks_health_changes() {
+        let scripts = super::super::Scripts::default();
+        let mut state = scripts.state();
+        register(&mut state, 1234);
+        let probes = targets(&state, Instant::now(), Duration::ZERO);
+        let changed = apply(&mut state, vec![(probes.into_iter().next().unwrap(), true)]);
+        let runtime = &state.workspaces["w"]["s"];
+        let project = |name, service| {
+            scripts.project(
+                "w",
+                name,
+                &super::super::ScriptConfig {
+                    command: String::new(),
+                    service,
+                    port: None,
+                },
+                Some(runtime),
+            )
+        };
+        assert!(changed["w"].visible_in(&[project("s", true)]));
+        assert!(!changed["w"].visible_in(&[project("s", false), project("other", true)]));
     }
 
     #[test]

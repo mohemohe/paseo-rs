@@ -401,11 +401,14 @@ impl WorkspaceUpdatePublisher {
     }
 
     fn publish_scripts(&self, id: &str, cwd: &str) {
-        let scripts = &self.inner.scripts;
-        let _ = scripts.updates.send(ScriptStatusUpdatePayload {
+        self.publish_snapshot(id, self.inner.scripts.snapshot_at(id, cwd));
+    }
+
+    fn publish_snapshot(&self, id: &str, scripts: Vec<WorkspaceScript>) {
+        let _ = self.inner.scripts.updates.send(ScriptStatusUpdatePayload {
             subscription_id: None,
             workspace_id: id.into(),
-            scripts: scripts.snapshot_at(id, cwd),
+            scripts,
         });
     }
 }
@@ -526,11 +529,9 @@ impl WorkspaceService {
                 .and_then(|m| m.get(name))
                 .and_then(|r| Some((r.service.as_ref()?.port, r.stop.clone()?)))
                 .ok_or_else(not_running)?;
-            let host = script_health::loopback_host(port, script_health::Config::default().timeout)
-                .await
-                .ok_or_else(|| {
-                    format!("Service '{name}' is not accepting connections on port {port}")
-                })?;
+            let host = script_health::loopback_host(port).await.ok_or_else(|| {
+                format!("Service '{name}' is not accepting connections on port {port}")
+            })?;
             if stop.is_closed() || *stop.borrow() {
                 return Err(not_running());
             }
