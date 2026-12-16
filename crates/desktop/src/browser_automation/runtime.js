@@ -1,6 +1,7 @@
 (() => {
   if (window.__PASEO_BROWSER_AUTOMATION__) return;
   const nativeDowns = new Map();
+  const pendingHovers = new Map();
   if (window === window.top) {
     let lastFocus = -Infinity;
     window.addEventListener("pointerdown", event => {
@@ -73,6 +74,33 @@
 
   const runtime = {
     nativeDowns,
+    watchHover(callId, { ref, x, y }, deadline) {
+      const element = runtime.resolve(ref);
+      function stop() {
+        window.removeEventListener("pointermove", moved, true);
+        window.removeEventListener("mousemove", moved, true);
+        clearTimeout(timer);
+        pendingHovers.delete(callId);
+      }
+      function moved(event) {
+        if (!event.isTrusted || !event.composedPath().includes(element) ||
+            Math.abs(event.clientX - x) > 1 || Math.abs(event.clientY - y) > 1) return;
+        stop();
+        runtime.reply(callId, { hoverDelivered: true });
+      }
+      pendingHovers.get(callId)?.();
+      // The host decides when to fall back. This only cleans up abandoned calls.
+      const timer = setTimeout(stop, deadline - Date.now());
+      pendingHovers.set(callId, stop);
+      window.addEventListener("pointermove", moved, true);
+      window.addEventListener("mousemove", moved, true);
+    },
+    takeHover(callId) {
+      const stop = pendingHovers.get(callId);
+      if (!stop) return false;
+      stop();
+      return true;
+    },
     preparePointer(callId, command, args) {
       if (command !== "click" && command !== "drag") return;
       const marker = {

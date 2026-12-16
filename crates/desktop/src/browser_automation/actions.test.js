@@ -56,6 +56,43 @@ function element(selector, left = 0) {
   assert.deepEqual(entries, ["html", "body", "div", "strong", "span"].flatMap(selector =>
     [[selector, "pointerenter"], [selector, "mouseenter"]]));
   assert.deepEqual(inner.events, ["pointerover", "mouseover", "pointerenter", "mouseenter", "pointermove", "mousemove"]);
+
+  const replies = [], listeners = new Map();
+  window.ipc = { postMessage(body) { replies.push(JSON.parse(body)); } };
+  window.addEventListener = (type, listener) => listeners.set(type, listener);
+  window.removeEventListener = (type, listener) => {
+    assert.equal(listeners.get(type), listener);
+    listeners.delete(type);
+  };
+  init();
+  const runtime = window.__PASEO_BROWSER_AUTOMATION__;
+  runtime.refs.set("@e1", target);
+  target.isConnected = true;
+  runtime.fingerprintMatches = () => true;
+  const trusted = { isTrusted: true, clientX: 110, clientY: 10, composedPath: () => [inner, target] };
+  for (const type of ["pointermove", "mousemove", null]) {
+    inner.events = [];
+    await prepareHover();
+    assert.deepEqual(replies.pop().result, { ref: "@e1", x: 110, y: 10 });
+    const moved = listeners.get("pointermove");
+    moved({ ...trusted, isTrusted: false });
+    moved({ ...trusted, composedPath: () => [icon, source] });
+    moved({ ...trusted, clientX: 500 });
+    assert.deepEqual(replies, []);
+    // The host can have queued a fallback before the move IPC arrives.
+    const fallback = fallbackHover();
+    if (type) {
+      listeners.get(type)(trusted);
+      const ack = replies.pop();
+      assert.equal(ack.callId, "move");
+      assert.equal(ack.hoverDelivered, true);
+    }
+    await fallback;
+    assert.deepEqual(replies.pop().result, { ref: "@e1", x: 110, y: 10 });
+    assert.deepEqual(inner.events, type ? [] :
+      ["pointerover", "mouseover", "pointerenter", "mouseenter", "pointermove", "mousemove"]);
+    assert.ok(!listeners.has("pointermove") && !listeners.has("mousemove"));
+  }
   await run("drag", { sourceRef: "source", targetRef: "target" });
   assert.ok(icon.events.includes("dragstart"));
   assert.ok(inner.events.includes("drop"));

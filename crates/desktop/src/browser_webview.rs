@@ -47,6 +47,29 @@ pub struct NativeCapabilities {
     pub dialogs: bool,
 }
 
+/// Top-left document extent in CSS pixels, after applying the capture limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FullDocumentSize {
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenshotTarget {
+    Viewport,
+    FullDocument(FullDocumentSize),
+}
+
+impl ScreenshotTarget {
+    pub(crate) fn document_size(self) -> Option<FullDocumentSize> {
+        match self {
+            Self::Viewport => None,
+            Self::FullDocument(size) => Some(size),
+        }
+    }
+}
+
+/// Dimensions here are the encoded PNG's pixel dimensions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScreenshotImage {
     pub png: Vec<u8>,
@@ -56,6 +79,7 @@ pub struct ScreenshotImage {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScreenshotError {
+    FullPageUnsupported,
     NoFrame,
     Failed(String),
 }
@@ -148,10 +172,9 @@ pub trait BrowserWebview {
     fn set_bounds(&self, rect: [f32; 4]) -> Result<(), String>;
     fn set_visible(&self, visible: bool) -> Result<(), String>;
     fn focus(&self) -> Result<(), String>;
-    /// Start a PNG capture. The optional `[x, y, width, height]` in viewport CSS
-    /// pixels may extend beyond the viewport. None captures the visible viewport.
+    /// Start a viewport or full-document PNG capture at native resolution.
     /// Completion arrives as `WebviewEvent::Screenshot` with the same call ID.
-    fn take_screenshot(&self, _call_id: &str, _rect: Option<[f64; 4]>) -> Result<(), String> {
+    fn take_screenshot(&self, _call_id: &str, _target: ScreenshotTarget) -> Result<(), String> {
         Err(UNSUPPORTED.into())
     }
     /// Deliver native input synchronously, in order.
@@ -182,8 +205,8 @@ pub trait BrowserWebviewFactory {
 #[doc(hidden)]
 pub mod fake {
     use super::{
-        BrowserWebview, BrowserWebviewFactory, NativeCapabilities, NativeInput, WebviewEvent,
-        WebviewEventSink, WebviewSpec,
+        BrowserWebview, BrowserWebviewFactory, FullDocumentSize, NativeCapabilities, NativeInput,
+        ScreenshotTarget, WebviewEvent, WebviewEventSink, WebviewSpec,
     };
     use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
@@ -196,7 +219,8 @@ pub mod fake {
         SetBounds([f32; 4]),
         SetVisible(bool),
         Focus,
-        TakeScreenshot(String, Option<[f64; 4]>),
+        /// Records the requested CSS size for full documents, None for the viewport.
+        TakeScreenshot(String, Option<FullDocumentSize>),
         SendInput(Vec<NativeInput>),
         InsertText(String),
         SetDialogCapture(bool),
@@ -355,8 +379,11 @@ pub mod fake {
             self.record(FakeCall::Focus);
             Ok(())
         }
-        fn take_screenshot(&self, call_id: &str, rect: Option<[f64; 4]>) -> Result<(), String> {
-            self.record_native(FakeCall::TakeScreenshot(call_id.into(), rect))
+        fn take_screenshot(&self, call_id: &str, target: ScreenshotTarget) -> Result<(), String> {
+            self.record_native(FakeCall::TakeScreenshot(
+                call_id.into(),
+                target.document_size(),
+            ))
         }
         fn send_input(&self, input: &[NativeInput]) -> Result<(), String> {
             self.record_native(FakeCall::SendInput(input.to_vec()))
@@ -374,8 +401,8 @@ pub mod fake {
 #[cfg(test)]
 mod tests {
     use super::{
-        InputModifiers, NativeCapabilities, NativeDialog, NativeInput, ScreenshotError,
-        WebviewEvent, WebviewSpec,
+        FullDocumentSize, InputModifiers, NativeCapabilities, NativeDialog, NativeInput,
+        ScreenshotError, ScreenshotTarget, WebviewEvent, WebviewSpec,
         fake::{FakeCall, FakeWebviews},
     };
     use paseo_protocol::browser::{BrowserDialogAction, BrowserDialogType};
@@ -454,7 +481,10 @@ mod tests {
         assert_eq!(factory.native_capabilities(), capabilities);
         let (tx, rx) = mpsc::channel();
         let view = factory.create(spec(), Arc::new(move |event| tx.send(event).unwrap()))?;
-        let rect = Some([-15., -25., 2000., 3000.]);
+        let size = FullDocumentSize {
+            width: 2000,
+            height: 3000,
+        };
         let input = vec![
             NativeInput::MouseMove {
                 x: 10.,
@@ -471,7 +501,7 @@ mod tests {
             },
         ];
         view.set_dialog_capture(true)?;
-        view.take_screenshot("full", rect)?;
+        view.take_screenshot("full", ScreenshotTarget::FullDocument(size))?;
         view.send_input(&input)?;
         view.insert_text("日本語")?;
         view.set_dialog_capture(false)?;
@@ -495,7 +525,7 @@ mod tests {
         let expected = [
             FakeCall::Create(spec()),
             FakeCall::SetDialogCapture(true),
-            FakeCall::TakeScreenshot("full".into(), rect),
+            FakeCall::TakeScreenshot("full".into(), Some(size)),
             FakeCall::SendInput(input),
             FakeCall::InsertText("日本語".into()),
             FakeCall::SetDialogCapture(false),
@@ -513,8 +543,11 @@ mod tests {
             .create(spec(), Arc::new(|_| panic!("unexpected event")))?;
         fake.fail_next_native("capture");
         view.set_dialog_capture(true)?;
-        assert_eq!(view.take_screenshot("id", None), Err("capture".into()));
-        view.take_screenshot("retry", None)?;
+        assert_eq!(
+            view.take_screenshot("id", ScreenshotTarget::Viewport),
+            Err("capture".into())
+        );
+        view.take_screenshot("retry", ScreenshotTarget::Viewport)?;
         fake.fail_next_native("input");
         assert_eq!(view.send_input(&[]), Err("input".into()));
         view.send_input(&[])?;

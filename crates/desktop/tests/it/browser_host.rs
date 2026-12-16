@@ -7,13 +7,16 @@ use paseo_desktop::{
     State,
     bridge::{BridgeCommand, BridgeEvent, BridgeHandle, BridgeOptions, spawn},
     browser_webview::{
-        WebviewEvent,
+        NativeCapabilities, NativeDialog, WebviewEvent,
         fake::{FakeCall, FakeWebviews},
     },
     state::ConnectionStatus,
     test_support,
 };
-use paseo_protocol::{BrowserAutomationCommand, BrowserAutomationCommandName as Command};
+use paseo_protocol::{
+    BrowserAutomationCommand, BrowserAutomationCommandName as Command,
+    browser::{BrowserDialogAction, BrowserDialogType},
+};
 use serde_json::json;
 use std::{
     path::Path,
@@ -96,7 +99,7 @@ async fn disabled_does_not_register() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-async fn lists_tabs_and_executes_snapshot() {
+async fn lists_tabs_and_executes_snapshot_and_native_click() {
     let home = tempfile::tempdir().unwrap();
     let (daemon, bridge) = connected(home.path(), true).await;
     let broker = daemon.browser_tools();
@@ -211,6 +214,67 @@ async fn lists_tabs_and_executes_snapshot() {
     assert_eq!(result["command"], "snapshot");
     assert_eq!(result["browserId"], id);
     assert_eq!(result["snapshot"], expected);
+
+    fake.set_native_capabilities(NativeCapabilities {
+        input: true,
+        dialogs: true,
+        ..Default::default()
+    });
+    fake.take_calls();
+    let click = BrowserAutomationCommand {
+        command: Command::Click,
+        args: json!({"browserId":id,"ref":"@e5"}),
+    };
+    let (reply, ()) = timeout(TIMEOUT, async {
+        tokio::join!(broker.execute(click, context()), async {
+            let call_id = loop {
+                if let Some(id) = pump(&mut state) {
+                    break id;
+                }
+                sleep(Duration::from_millis(10)).await;
+            };
+            let body = json!({"paseoAutomation":1,"callId":call_id,"ok":true,
+                "result":{"ref":"@e5","x":10,"y":20}});
+            assert!(fake.emit(&id, WebviewEvent::Ipc(body.to_string())));
+            test_support::apply_browser_event(&mut state, &id, callbacks.try_recv().unwrap());
+            // Dispatch has returned. The delegate must still see capture enabled.
+            assert!(matches!(
+                fake.take_calls().as_slice(),
+                [
+                    (_, FakeCall::SetDialogCapture(true)),
+                    (_, FakeCall::Evaluate(_)),
+                    (_, FakeCall::SendInput(_)),
+                ]
+            ));
+            let panel = NativeDialog {
+                kind: BrowserDialogType::BeforeUnload,
+                action: BrowserDialogAction::Dismissed,
+                message: "Leave?".into(),
+                default_value: None,
+                timestamp_ms: 123,
+            };
+            assert!(fake.emit(&id, WebviewEvent::Dialog(panel)));
+            test_support::apply_browser_event(&mut state, &id, callbacks.try_recv().unwrap());
+            test_support::poll(&mut state, 0., &mut Default::default());
+            assert_eq!(
+                fake.take_calls(),
+                [(id.clone(), FakeCall::SetDialogCapture(false))]
+            );
+        })
+    })
+    .await
+    .unwrap();
+    let click = reply.unwrap();
+    assert_eq!(
+        click.result,
+        json!({"command":"click","browserId":id,"ref":"@e5","x":10,"y":20})
+    );
+    assert_eq!(
+        json!(click.dialogs),
+        json!([{
+            "type":"beforeunload","message":"Leave?","action":"dismissed","timestamp":123.0
+        }])
+    );
 
     let mut misrouted = false;
     for event in other.events.try_iter() {

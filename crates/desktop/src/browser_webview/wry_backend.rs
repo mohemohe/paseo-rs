@@ -1,6 +1,6 @@
 use super::{
-    BrowserWebview, BrowserWebviewFactory, NativeCapabilities, NativeInput, WebviewEvent,
-    WebviewEventSink, WebviewSpec, native_macos,
+    BrowserWebview, BrowserWebviewFactory, NativeCapabilities, NativeInput, ScreenshotTarget,
+    WebviewEvent, WebviewEventSink, WebviewSpec, native_macos,
 };
 use objc2::rc::Retained;
 use wry::{
@@ -127,10 +127,10 @@ impl BrowserWebview for WryBrowserWebview {
     fn focus(&self) -> Result<(), String> {
         self.view.focus().map_err(|e| e.to_string())
     }
-    fn take_screenshot(&self, call_id: &str, rect: Option<[f64; 4]>) -> Result<(), String> {
+    fn take_screenshot(&self, call_id: &str, target: ScreenshotTarget) -> Result<(), String> {
         let events = self.events.clone();
         let call_id = call_id.to_owned();
-        native_macos::take_screenshot(&self.view.webview(), rect, move |result| {
+        native_macos::take_screenshot(&self.view.webview(), target, move |result| {
             events(WebviewEvent::Screenshot {
                 call_id: call_id.clone(),
                 result,

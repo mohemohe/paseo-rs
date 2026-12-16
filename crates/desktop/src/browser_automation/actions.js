@@ -1,4 +1,4 @@
-(async (command, args, resolve, fail, prepare = false) => {
+(async (command, args, resolve, fail, prepare = false, takeHover) => {
   const { ref, value } = args;
 
   // Bypass framework value trackers, as in Paseo's snapshot-engine fill script.
@@ -133,6 +133,8 @@
   const result = target ? { ref, x: target.x, y: target.y } : {};
   if (command === "hover" || command === "click") {
     if (prepare) return result;
+    // A trusted move can win the race while the fallback awaits stable layout.
+    if (takeHover && !takeHover()) return result;
     const path = [];
     for (let hit = target.hit; hit; hit = hit.parentElement) {
       path.push(hit);

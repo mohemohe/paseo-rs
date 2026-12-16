@@ -85,6 +85,9 @@ pub(super) fn build(id: &str, command: Command, args: &Value, deadline: u128) ->
 }
 
 pub(super) fn input_fallback(id: &str, command: Command, args: &Value, deadline: u128) -> String {
+    if command == Command::Hover {
+        return build_mode(id, command, args, deadline, Mode::HoverFallback);
+    }
     let script = build(id, command, args, deadline);
     // Clear before the deadline guard, even if the fallback arrives late.
     if matches!(command, Command::Click | Command::Drag) {
@@ -100,6 +103,7 @@ pub(super) fn input_fallback(id: &str, command: Command, args: &Value, deadline:
 pub(super) enum Mode {
     Normal,
     Prepare,
+    HoverFallback,
     KnownHistory,
 }
 
@@ -138,7 +142,6 @@ pub(super) fn build_mode(
                     r#"(() => {
                     const root = document.documentElement, body = document.body;
                     return {
-                      scrollX: window.scrollX, scrollY: window.scrollY,
                       width: Math.max(root.scrollWidth, root.clientWidth, body?.scrollWidth ?? 0, body?.clientWidth ?? 0),
                       height: Math.max(root.scrollHeight, root.clientHeight, body?.scrollHeight ?? 0, body?.clientHeight ?? 0)
                     };
@@ -149,6 +152,12 @@ pub(super) fn build_mode(
                 Logs => LOGS,
                 Evaluate => EVALUATE,
                 Snapshot => concat!(include_str!("snapshot.js"), "(args, runtime)"),
+                Hover if matches!(mode, Mode::HoverFallback) => {
+                    concat!(
+                        include_str!("actions.js"),
+                        "(command, args, resolve, fail, prepare, () => runtime.takeHover(callId))"
+                    )
+                }
                 Click | Hover | Fill | Select | Drag | Scroll | Type | Keypress => {
                     concat!(
                         include_str!("actions.js"),
@@ -159,7 +168,8 @@ pub(super) fn build_mode(
             };
             format!(
                 "const result = await {expression};
-                 if (prepare) runtime.preparePointer(callId, command, args);
+                 if (prepare && command === \"hover\") runtime.watchHover(callId, result, epochDeadline);
+                 else if (prepare) runtime.preparePointer(callId, command, args);
                  runtime.reply(callId, {{ok:true, result}});"
             )
         }

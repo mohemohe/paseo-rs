@@ -497,11 +497,15 @@ const performance = {now: Date.now, getEntriesByType() {return []}};
 
 #[test]
 fn actions_in_simulated_dom() {
-    node(concat!(
-        "const actions = ",
+    let args = json!({"ref":"@e1"});
+    let deadline = test_deadline();
+    node(&format!(
+        "const actions = {};\nconst init = () => {{ {} }};\nconst prepareHover = () => {};\nconst fallbackHover = () => {};\n{}",
         include_str!("actions.js"),
-        ";\n",
-        include_str!("actions.test.js")
+        init_script(),
+        scripts::build_mode("move", Hover, &args, deadline, scripts::Mode::Prepare),
+        scripts::input_fallback("move", Hover, &args, deadline),
+        include_str!("actions.test.js"),
     ));
 }
 
@@ -764,7 +768,7 @@ fn upload_page_script() {
 }
 
 #[test]
-fn screenshot_measures_document_and_scroll_offset() {
+fn screenshot_measures_document_independently_of_scroll_offset() {
     let script = scripts::build(
         "shot",
         Screenshot,
@@ -781,7 +785,7 @@ const document = {{
   documentElement: {{scrollWidth:600, clientWidth:750, scrollHeight:500, clientHeight:450}},
   body: {{scrollWidth:700, clientWidth:550, scrollHeight:2000, clientHeight:300}}
 }};
-{script}.then(() => assert.deepEqual(reply.result, {{width:750,height:2000,scrollX:1.5,scrollY:15}}));
+{script}.then(() => assert.deepEqual(reply.result, {{width:750,height:2000}}));
 "#
     ));
 }

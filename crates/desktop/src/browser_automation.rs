@@ -8,7 +8,9 @@ mod scripts;
 mod tests;
 mod upload;
 
-use crate::browser_webview::{NativeDialog, ScreenshotError, ScreenshotImage};
+use crate::browser_webview::{
+    FullDocumentSize, NativeDialog, ScreenshotError, ScreenshotImage, ScreenshotTarget,
+};
 use Command::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 pub(crate) use input::{Input, SendInput};
@@ -58,7 +60,7 @@ impl WaitEvaluator for crate::state::State {
     }
 }
 
-pub(crate) type Capture = Box<dyn Fn(Option<[f64; 4]>) -> Result<(), String>>;
+pub(crate) type Capture = Box<dyn Fn(ScreenshotTarget) -> Result<(), String>>;
 
 pub(crate) trait AutomationHost: WaitEvaluator {
     fn native_input(&self, _id: &str) -> Option<SendInput> {
@@ -85,11 +87,26 @@ pub(crate) trait AutomationHost: WaitEvaluator {
 
 const MAX_DIALOGS: usize = 20;
 const WAIT_REPLY_GRACE_MS: u64 = 500;
+// AppKit returns before WebKit processes the batch. Use the host clock even
+// when background pages throttle timers. A mouseup alone cannot settle a
+// click or drop: its default action can still open a beforeunload panel.
+const POINTER_SETTLE_MS: u64 = 400;
 
-struct PendingWait {
+struct DeferredScript {
     args: Value,
     epoch_deadline: u128,
     evaluate: EvaluateWait,
+}
+
+impl DeferredScript {
+    fn input_fallback(&self, id: &str, command: Command) -> Result<(), String> {
+        (self.evaluate)(&scripts::input_fallback(
+            id,
+            command,
+            &self.args,
+            self.epoch_deadline,
+        ))
+    }
 }
 
 // Shared by all outstanding commands on the same tab.
@@ -103,15 +120,20 @@ impl Drop for DialogCapture {
 
 enum Step {
     Prepare {
-        args: Value,
-        epoch_deadline: u128,
         send: SendInput,
-        evaluate: EvaluateWait,
+        fallback: DeferredScript,
     },
+    Pointer {
+        result: Value,
+        until: u64,
+        hover: Option<DeferredScript>,
+    },
+    // Layout sampling in the fallback can still be interrupted by navigation.
+    HoverFallback(Value),
     Page,
-    Wait(PendingWait),
+    Wait(DeferredScript),
     Measure(Capture),
-    Capturing,
+    Capturing(ScreenshotTarget),
     Upload(Value),
 }
 
@@ -135,6 +157,19 @@ impl Pending {
 
     fn navigation(&self) -> bool {
         matches!(self.command, Navigate | Back | Forward | Reload)
+    }
+
+    fn pointer_outcome(&self, now_ms: u64) -> Option<Result<Value, Error>> {
+        match &self.step {
+            Step::Pointer { result, .. } | Step::HoverFallback(result) => {
+                Some(if now_ms >= self.deadline {
+                    Err(timeout())
+                } else {
+                    Ok(result.clone())
+                })
+            }
+            _ => None,
+        }
     }
 }
 
@@ -167,12 +202,12 @@ fn timeout() -> Error {
     error(Code::BrowserTimeout, "Browser command timed out.")
 }
 
-fn full_page_rect(value: &Value) -> Result<[f64; 4], Error> {
+fn full_page_size(value: &Value) -> Result<FullDocumentSize, Error> {
     let dimension = |name: &str| {
         value[name]
             .as_f64()
             .filter(|n| *n > 0.)
-            .map(|n| n.ceil().min(16384.))
+            .map(|n| n.ceil().min(16_384.) as u32)
             .ok_or_else(|| {
                 error(
                     Code::BrowserUnsupported,
@@ -180,12 +215,10 @@ fn full_page_rect(value: &Value) -> Result<[f64; 4], Error> {
                 )
             })
     };
-    Ok([
-        -value["scrollX"].as_f64().unwrap_or_default(),
-        -value["scrollY"].as_f64().unwrap_or_default(),
-        dimension("width")?,
-        dimension("height")?,
-    ])
+    Ok(FullDocumentSize {
+        width: dimension("width")?,
+        height: dimension("height")?,
+    })
 }
 
 impl AutomationRunner {
@@ -300,8 +333,8 @@ impl AutomationRunner {
                     step = Step::Measure(capture);
                     host.evaluate(id, &scripts::build(call_id, command, args, epoch_deadline))
                 } else {
-                    step = Step::Capturing;
-                    capture(None)
+                    step = Step::Capturing(ScreenshotTarget::Viewport);
+                    capture(ScreenshotTarget::Viewport)
                 }
             }
             Upload => {
@@ -356,10 +389,12 @@ impl AutomationRunner {
             Click | Hover | Drag | Keypress | Type => {
                 let mode = if let Some(send) = host.native_input(id) {
                     step = Step::Prepare {
-                        args: args.clone(),
-                        epoch_deadline,
                         send,
-                        evaluate: host.wait_evaluator(id.to_owned()),
+                        fallback: DeferredScript {
+                            args: args.clone(),
+                            epoch_deadline,
+                            evaluate: host.wait_evaluator(id.to_owned()),
+                        },
                     };
                     scripts::Mode::Prepare
                 } else {
@@ -379,7 +414,7 @@ impl AutomationRunner {
         }
         // Allow the page timeout reply to reach the host after polling stops.
         let grace = if command == Wait {
-            step = Step::Wait(PendingWait {
+            step = Step::Wait(DeferredScript {
                 args: args.clone(),
                 epoch_deadline,
                 evaluate: host.wait_evaluator(id.to_owned()),
@@ -414,10 +449,17 @@ impl AutomationRunner {
         }
         let id = wire["callId"].as_str()?.to_owned();
         let pending = self.pending.get_mut(&id)?;
-        if matches!(pending.step, Step::Capturing) {
+        if matches!(pending.step, Step::Capturing(_)) {
             return None;
         }
         if pending.browser_id != browser_id || matches!(pending.command, Navigate | Reload) {
+            return None;
+        }
+        if wire["hoverDelivered"] == true && pending.command == Hover {
+            let outcome = pending.pointer_outcome(now_ms)?;
+            return Some(self.pending.remove(&id)?.complete(response(id, outcome)));
+        }
+        if matches!(pending.step, Step::Pointer { .. }) {
             return None;
         }
         if wire["ok"].as_bool()? {
@@ -444,36 +486,42 @@ impl AutomationRunner {
             reply.outcome = Err(timeout());
         } else if let Err(e) = &mut reply.outcome {
             e.retryable = e.code == Code::BrowserTimeout;
-        } else if let (
-            Step::Prepare {
-                args,
-                epoch_deadline,
-                send,
-                evaluate,
-            },
-            Ok(result),
-        ) = (&pending.step, &reply.outcome)
+        } else if matches!(pending.step, Step::Prepare { .. })
+            && let Step::Prepare { send, fallback } =
+                std::mem::replace(&mut pending.step, Step::Page)
+            && let Ok(result) = &reply.outcome
         {
-            match input::prepare(pending.command, args, result) {
+            match input::prepare(pending.command, &fallback.args, result) {
                 None => reply.outcome = Err(unknown("Missing browser input coordinates.")),
                 Some(input) => {
                     if send(input).is_err() {
-                        let script =
-                            scripts::input_fallback(&id, pending.command, args, *epoch_deadline);
-                        match evaluate(&script) {
+                        match fallback.input_fallback(&id, pending.command) {
                             Ok(()) => {
-                                pending.step = Step::Page;
+                                if pending.command == Hover {
+                                    pending.step = Step::HoverFallback(result.clone());
+                                }
                                 return None;
                             }
                             Err(err) => reply.outcome = Err(unknown(err)),
                         }
+                    } else if matches!(pending.command, Click | Hover | Drag) {
+                        pending.step = Step::Pointer {
+                            result: result.clone(),
+                            until: now_ms.saturating_add(POINTER_SETTLE_MS),
+                            hover: (pending.command == Hover).then_some(fallback),
+                        };
+                        return None;
                     }
                 }
             }
         } else if let (Step::Measure(capture), Ok(metrics)) = (&pending.step, &reply.outcome) {
-            match full_page_rect(metrics).and_then(|rect| capture(Some(rect)).map_err(unknown)) {
-                Ok(()) => {
-                    pending.step = Step::Capturing;
+            match full_page_size(metrics).and_then(|size| {
+                let target = ScreenshotTarget::FullDocument(size);
+                capture(target).map_err(unknown)?;
+                Ok(target)
+            }) {
+                Ok(target) => {
+                    pending.step = Step::Capturing(target);
                     return None;
                 }
                 Err(err) => reply.outcome = Err(err),
@@ -490,7 +538,10 @@ impl AutomationRunner {
         now_ms: u64,
     ) -> Option<Response> {
         let pending = self.pending.get(&id)?;
-        if pending.browser_id != browser_id || !matches!(pending.step, Step::Capturing) {
+        let Step::Capturing(target) = pending.step else {
+            return None;
+        };
+        if pending.browser_id != browser_id {
             return None;
         }
         let outcome = if now_ms >= pending.deadline {
@@ -498,11 +549,21 @@ impl AutomationRunner {
         } else {
             match result {
                 Ok(image) if !image.png.is_empty() && image.width > 0 && image.height > 0 => {
+                    let (width, height) = match target {
+                        ScreenshotTarget::Viewport => (image.width, image.height),
+                        ScreenshotTarget::FullDocument(size) => {
+                            (size.width.min(image.width), size.height.min(image.height))
+                        }
+                    };
                     Ok(json!({
                         "command":Screenshot, "browserId":browser_id, "mimeType":"image/png",
-                        "dataBase64":STANDARD.encode(image.png), "width":image.width,"height":image.height
+                        "dataBase64":STANDARD.encode(image.png), "width":width,"height":height
                     }))
                 }
+                Err(ScreenshotError::FullPageUnsupported) => Err(error(
+                    Code::BrowserUnsupported,
+                    "browser_screenshot fullPage requires full-document capture support",
+                )),
                 Err(ScreenshotError::Failed(message)) => Err(unknown(message)),
                 Err(ScreenshotError::NoFrame) | Ok(_) => Err(error(
                     Code::ScreenshotNoFrame,
@@ -535,6 +596,11 @@ impl AutomationRunner {
         self.finish(|id, p| {
             if p.browser_id != browser_id {
                 return None;
+            }
+            if finished_url.is_none()
+                && let Some(outcome) = p.pointer_outcome(now_ms)
+            {
+                return Some(outcome);
             }
             if let Step::Wait(wait) = &p.step {
                 let remaining = p
@@ -589,6 +655,9 @@ impl AutomationRunner {
             if p.dialogs.len() < MAX_DIALOGS {
                 p.dialogs.push(event.clone());
             }
+            if cancelled && matches!(p.command, Click | Drag) {
+                return p.pointer_outcome(now_ms);
+            }
             (cancelled && p.navigation()).then(|| {
                 Err(unknown(
                     "Navigation was cancelled by the page's beforeunload handler.",
@@ -605,7 +674,29 @@ impl AutomationRunner {
     }
 
     pub(crate) fn tick(&mut self, now_ms: u64) -> Vec<Response> {
-        self.finish(|_, p| (now_ms >= p.deadline).then(|| Err(timeout())))
+        self.finish(|id, p| {
+            if now_ms >= p.deadline {
+                return Some(Err(timeout()));
+            }
+            let Step::Pointer {
+                result,
+                until,
+                hover,
+            } = &p.step
+            else {
+                return None;
+            };
+            if now_ms < *until {
+                return None;
+            }
+            let Some(fallback) = hover else {
+                // Never replay a click or drag that WebKit may have delivered.
+                return Some(Ok(result.clone()));
+            };
+            let error = fallback.input_fallback(id, Hover).err();
+            p.step = Step::HoverFallback(result.clone());
+            error.map(|e| Err(unknown(e)))
+        })
     }
 
     fn finish(
@@ -625,7 +716,13 @@ impl AutomationRunner {
     }
 
     pub(crate) fn next_deadline_ms(&self) -> Option<u64> {
-        self.pending.values().map(|p| p.deadline).min()
+        self.pending
+            .values()
+            .map(|p| match &p.step {
+                Step::Pointer { until, .. } => p.deadline.min(*until),
+                _ => p.deadline,
+            })
+            .min()
     }
 
     pub(crate) fn is_idle(&self) -> bool {

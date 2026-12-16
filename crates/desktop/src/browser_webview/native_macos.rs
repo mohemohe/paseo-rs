@@ -7,16 +7,16 @@ use std::{
 
 use block2::{DynBlock, RcBlock};
 use objc2::{
-    ClassType, DefinedClass, MainThreadOnly, define_class, msg_send,
+    AnyThread, ClassType, DefinedClass, MainThreadOnly, define_class, msg_send,
     rc::Retained,
     runtime::{Bool, NSObject, NSObjectProtocol, ProtocolObject, Sel},
     sel,
 };
 use objc2_app_kit::{
-    NSBitmapImageFileType, NSBitmapImageRep, NSDeleteFunctionKey, NSDownArrowFunctionKey,
-    NSEndFunctionKey, NSEvent, NSEventModifierFlags, NSEventType, NSHomeFunctionKey, NSImage,
-    NSLeftArrowFunctionKey, NSPageDownFunctionKey, NSPageUpFunctionKey, NSResponder,
-    NSRightArrowFunctionKey, NSUpArrowFunctionKey,
+    NSBitmapImageFileType, NSBitmapImageRep, NSCompositingOperation, NSDeleteFunctionKey,
+    NSDeviceRGBColorSpace, NSDownArrowFunctionKey, NSEndFunctionKey, NSEvent, NSEventModifierFlags,
+    NSEventType, NSGraphicsContext, NSHomeFunctionKey, NSImage, NSLeftArrowFunctionKey,
+    NSPageDownFunctionKey, NSPageUpFunctionKey, NSRightArrowFunctionKey, NSUpArrowFunctionKey,
 };
 use objc2_foundation::{
     NSDictionary, NSError, NSNotFound, NSPoint, NSProcessInfo, NSRange, NSRect, NSSize, NSString,
@@ -26,7 +26,7 @@ use paseo_protocol::browser::{BrowserDialogAction, BrowserDialogType};
 
 use super::{
     InputModifiers, MouseButton, NativeDialog, NativeInput, ScreenshotError, ScreenshotImage,
-    WebviewEvent, WebviewEventSink,
+    ScreenshotTarget, WebviewEvent, WebviewEventSink,
 };
 
 // WebKit can preserve lone JavaScript surrogates that have no UTF-8 encoding.
@@ -39,20 +39,28 @@ fn decode_string(value: &NSString) -> String {
 
 pub(super) fn take_screenshot(
     webview: &WKWebView,
-    rect: Option<[f64; 4]>,
+    target: ScreenshotTarget,
     done: impl Fn(Result<ScreenshotImage, ScreenshotError>) + 'static,
 ) {
-    let configuration = rect.map(|[x, y, width, height]| {
-        let rect = NSRect::new(NSPoint::new(x, y), NSSize::new(width, height));
-        // SAFETY: The live WKWebView supplies the main-thread marker. Both setters
-        // take values on a newly created, exclusively configured snapshot object.
-        unsafe {
-            let configuration = WKSnapshotConfiguration::new(webview.mtm());
-            configuration.setRect(rect);
-            configuration.setAfterScreenUpdates(true);
-            configuration
+    let (configuration, clip) = if let ScreenshotTarget::FullDocument(size) = target {
+        // SAFETY: The live view supplies the main-thread marker.
+        let configuration = unsafe { WKSnapshotConfiguration::new(webview.mtm()) };
+        if !configuration.respondsToSelector(sel!(_setUsesContentsRect:)) {
+            done(Err(ScreenshotError::FullPageUnsupported));
+            return;
         }
-    });
+        // SAFETY: Checked the macOS 15+ void (BOOL) setter on this instance.
+        unsafe {
+            let _: () = msg_send![&*configuration, _setUsesContentsRect: Bool::YES];
+        }
+        // FullContentRect ignores rect and snapshotWidth. WebKit sizes the
+        // NSImage in backing pixels, so apply the CSS limit at the same scale.
+        let pixels =
+            webview.convertSizeToBacking(NSSize::new(size.width.into(), size.height.into()));
+        (Some(configuration), Some((pixels, size)))
+    } else {
+        (None, None)
+    };
     let done = Cell::new(Some(done));
     let completion = RcBlock::new(move |image: *mut NSImage, error: *mut NSError| {
         let Some(done) = done.take() else { return };
@@ -64,7 +72,7 @@ pub(super) fn take_screenshot(
                 &error.localizedDescription(),
             ))),
             (None, None) => Err(ScreenshotError::NoFrame),
-            (Some(image), None) => encode_png(image),
+            (Some(image), None) => screenshot(image, clip),
         });
     });
     // SAFETY: Called on the view's main thread with a live optional configuration.
@@ -75,16 +83,71 @@ pub(super) fn take_screenshot(
     }
 }
 
-fn encode_png(image: &NSImage) -> Result<ScreenshotImage, ScreenshotError> {
+fn rgba_bitmap(size: NSSize) -> Result<Retained<NSBitmapImageRep>, ScreenshotError> {
+    // SAFETY: Null planes let AppKit allocate the 8-bit RGBA storage and
+    // choose the row stride. NSDeviceRGBColorSpace is an AppKit constant.
+    unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(), std::ptr::null_mut(), size.width as isize,
+            size.height as isize, 8, 4, true, false, NSDeviceRGBColorSpace, 0, 0,
+        )
+    }.ok_or_else(|| ScreenshotError::Failed("Could not allocate snapshot crop".into()))
+}
+
+fn crop_top_left(
+    image: &NSImage,
+    clip: NSSize,
+) -> Result<Retained<NSBitmapImageRep>, ScreenshotError> {
+    let bitmap = rgba_bitmap(clip)?;
+    let context = NSGraphicsContext::graphicsContextWithBitmapImageRep(&bitmap)
+        .ok_or_else(|| ScreenshotError::Failed("Could not create snapshot context".into()))?;
+    // AppKit's source origin is bottom-left. Copy pixel-for-pixel without
+    // scaling the part of the document beyond the limit into the result.
+    let source = NSRect::new(NSPoint::new(0., image.size().height - clip.height), clip);
+    NSGraphicsContext::saveGraphicsState_class();
+    NSGraphicsContext::setCurrentContext(Some(&context));
+    image.drawAtPoint_fromRect_operation_fraction(
+        NSPoint::new(0., 0.),
+        source,
+        NSCompositingOperation::Copy,
+        1.,
+    );
+    NSGraphicsContext::restoreGraphicsState_class();
+    Ok(bitmap)
+}
+
+fn screenshot(
+    image: &NSImage,
+    clip: Option<(NSSize, super::FullDocumentSize)>,
+) -> Result<ScreenshotImage, ScreenshotError> {
+    let mut shot = encode_png(image, clip.map(|(pixels, _)| pixels))?;
+    // WebKit returns backing pixels, but full-page responses use CSS units.
+    if let Some((pixels, css)) = clip {
+        shot.width = (f64::from(shot.width) * f64::from(css.width) / pixels.width).ceil() as u32;
+        shot.height =
+            (f64::from(shot.height) * f64::from(css.height) / pixels.height).ceil() as u32;
+    }
+    Ok(shot)
+}
+
+fn encode_png(image: &NSImage, clip: Option<NSSize>) -> Result<ScreenshotImage, ScreenshotError> {
     let size = image.size();
     if size.width <= 0. || size.height <= 0. {
         return Err(ScreenshotError::NoFrame);
     }
-    let tiff = image
-        .TIFFRepresentation()
-        .ok_or_else(|| ScreenshotError::Failed("Could not encode snapshot as TIFF".into()))?;
-    let bitmap = NSBitmapImageRep::imageRepWithData(&tiff)
-        .ok_or_else(|| ScreenshotError::Failed("Could not decode snapshot bitmap".into()))?;
+    // An independently scrolling body can exceed WebKit's frame bounds.
+    let bounds =
+        clip.map(|limit| NSSize::new(size.width.min(limit.width), size.height.min(limit.height)));
+    let bitmap = match bounds {
+        Some(clip) if size != clip => crop_top_left(image, clip)?,
+        _ => {
+            let tiff = image.TIFFRepresentation().ok_or_else(|| {
+                ScreenshotError::Failed("Could not encode snapshot as TIFF".into())
+            })?;
+            NSBitmapImageRep::imageRepWithData(&tiff)
+                .ok_or_else(|| ScreenshotError::Failed("Could not decode snapshot bitmap".into()))?
+        }
+    };
     let width = u32::try_from(bitmap.pixelsWide()).unwrap_or_default();
     let height = u32::try_from(bitmap.pixelsHigh()).unwrap_or_default();
     if width == 0 || height == 0 {
@@ -267,7 +330,7 @@ pub(super) fn send_input(webview: &WKWebView, input: &[NativeInput]) -> Result<(
     use MouseButton::{Left, Middle, Right};
     use NSEventType as Event;
 
-    type MouseDispatch = (Event, fn(&NSResponder, &NSEvent));
+    type MouseDispatch = (Event, fn(&WKWebView, &NSEvent));
 
     validate_input(input)?;
     let window = webview.window().ok_or(NO_WINDOW)?;
@@ -285,9 +348,21 @@ pub(super) fn send_input(webview: &WKWebView, input: &[NativeInput]) -> Result<(
                 modifiers,
             } => {
                 let mouse: MouseDispatch = match pressed {
-                    None => (Event::MouseMoved, NSResponder::mouseMoved),
-                    Some(Left) => (Event::LeftMouseDragged, NSResponder::mouseDragged),
-                    Some(Right) => (Event::RightMouseDragged, NSResponder::rightMouseDragged),
+                    None => {
+                        // WebKit's tracking-area observer owns mouseMoved:, not the view.
+                        if !webview.respondsToSelector(sel!(_simulateMouseMove:)) {
+                            return Err("Webview does not support _simulateMouseMove:".into());
+                        }
+                        (Event::MouseMoved, |view, event| {
+                            // SAFETY: Checked this view's void (NSEvent *) SPI above.
+                            // The event stays live throughout the main-thread call.
+                            unsafe {
+                                let _: () = msg_send![view, _simulateMouseMove: event];
+                            }
+                        })
+                    }
+                    Some(Left) => (Event::LeftMouseDragged, |v, e| v.mouseDragged(e)),
+                    Some(Right) => (Event::RightMouseDragged, |v, e| v.rightMouseDragged(e)),
                     Some(Middle) => return Err(MIDDLE_UNSUPPORTED.into()),
                 };
                 (
@@ -307,8 +382,8 @@ pub(super) fn send_input(webview: &WKWebView, input: &[NativeInput]) -> Result<(
                 modifiers,
             } => {
                 let mouse: MouseDispatch = match button {
-                    Left => (Event::LeftMouseDown, NSResponder::mouseDown),
-                    Right => (Event::RightMouseDown, NSResponder::rightMouseDown),
+                    Left => (Event::LeftMouseDown, |v, e| v.mouseDown(e)),
+                    Right => (Event::RightMouseDown, |v, e| v.rightMouseDown(e)),
                     Middle => return Err(MIDDLE_UNSUPPORTED.into()),
                 };
                 (x, y, modifiers, click_count, 1., mouse)
@@ -321,8 +396,8 @@ pub(super) fn send_input(webview: &WKWebView, input: &[NativeInput]) -> Result<(
                 modifiers,
             } => {
                 let mouse: MouseDispatch = match button {
-                    Left => (Event::LeftMouseUp, NSResponder::mouseUp),
-                    Right => (Event::RightMouseUp, NSResponder::rightMouseUp),
+                    Left => (Event::LeftMouseUp, |v, e| v.mouseUp(e)),
+                    Right => (Event::RightMouseUp, |v, e| v.rightMouseUp(e)),
                     Middle => return Err(MIDDLE_UNSUPPORTED.into()),
                 };
                 (x, y, modifiers, click_count, 0., mouse)
@@ -365,6 +440,14 @@ pub(super) struct DialogIvars {
     inner: Option<Retained<ProtocolObject<dyn WKUIDelegate>>>,
     capture: Cell<bool>,
     events: WebviewEventSink,
+}
+
+fn before_unload_response(capturing: bool) -> (BrowserDialogAction, Bool) {
+    if capturing {
+        (BrowserDialogAction::Dismissed, Bool::NO)
+    } else {
+        (BrowserDialogAction::Accepted, Bool::YES)
+    }
 }
 
 define_class!(
@@ -411,14 +494,9 @@ define_class!(
             _frame: &WKFrameInfo,
             complete: &DynBlock<dyn Fn(Bool)>,
         ) {
-            let accept = !self.ivars().capture.get();
-            let action = if accept {
-                BrowserDialogAction::Accepted
-            } else {
-                BrowserDialogAction::Dismissed
-            };
+            let (action, accept) = before_unload_response(self.ivars().capture.get());
             self.emit(BrowserDialogType::BeforeUnload, message, None, action);
-            complete.call((Bool::new(accept),));
+            complete.call((accept,));
         }
     }
 
@@ -513,6 +591,63 @@ mod tests {
         InputModifiers, MouseButton, NSEventModifierFlags as Flags, NativeInput, key_mapping,
         modifier_flags, validate_input,
     };
+
+    #[test]
+    fn document_png_clips_to_top_left_without_scaling_or_padding() {
+        use super::{
+            AnyThread, NSBitmapImageRep, NSImage, NSSize, encode_png, rgba_bitmap, screenshot,
+        };
+        use objc2_foundation::NSData;
+        use std::ptr::NonNull;
+
+        let size = NSSize::new(2., 2.);
+        let bitmap = rgba_bitmap(size).unwrap();
+        for y in 0..2 {
+            for x in 0..2 {
+                let mut pixel: [usize; 4] = if (x, y) == (0, 0) {
+                    [255; 4]
+                } else {
+                    [0, 0, 0, 255]
+                };
+                // SAFETY: One sample per RGBA channel, within this 2x2 bitmap.
+                unsafe { bitmap.setPixel_atX_y(NonNull::from(&mut pixel).cast(), x, y) };
+            }
+        }
+        let image = NSImage::initWithSize(NSImage::alloc(), size);
+        image.addRepresentation(&bitmap);
+        let shot = encode_png(&image, Some(NSSize::new(1., 1.))).unwrap();
+        assert_eq!((shot.width, shot.height), (1, 1));
+        let decoded = NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(&shot.png)).unwrap();
+        let mut pixel = [0usize; 4];
+        assert!(decoded.samplesPerPixel() <= 4);
+        // SAFETY: The output buffer holds every sample of the single pixel.
+        unsafe { decoded.getPixel_atX_y(NonNull::from(&mut pixel).cast(), 0, 0) };
+        assert!(
+            pixel[0] > 250,
+            "expected white top-left pixel, got {pixel:?}"
+        );
+        let css = crate::browser_webview::FullDocumentSize {
+            width: 1,
+            height: 3,
+        };
+        let shot = screenshot(&image, Some((NSSize::new(2., 6.), css))).unwrap();
+        assert_eq!((shot.width, shot.height), (1, 1));
+        let decoded = NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(&shot.png)).unwrap();
+        assert_eq!((decoded.pixelsWide(), decoded.pixelsHigh()), (2, 2));
+    }
+
+    #[test]
+    fn before_unload_cancels_only_during_capture() {
+        use super::{Bool, BrowserDialogAction, before_unload_response};
+        assert_eq!(
+            before_unload_response(true),
+            (BrowserDialogAction::Dismissed, Bool::NO)
+        );
+        assert_eq!(
+            before_unload_response(false),
+            (BrowserDialogAction::Accepted, Bool::YES)
+        );
+    }
 
     #[test]
     fn maps_dom_keys_and_rejects_unknown_names() {

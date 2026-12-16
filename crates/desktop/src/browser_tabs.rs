@@ -5,8 +5,8 @@
 use crate::{
     State,
     browser_webview::{
-        BrowserWebview, BrowserWebviewFactory, NativeCapabilities, WebviewEvent, WebviewEventSink,
-        WebviewSpec,
+        BrowserWebview, BrowserWebviewFactory, NativeCapabilities, ScreenshotTarget, WebviewEvent,
+        WebviewEventSink, WebviewSpec,
     },
     view::pane_key,
 };
@@ -297,9 +297,9 @@ impl BrowserTabs {
         &self,
         id: &str,
         call_id: &str,
-        rect: Option<[f64; 4]>,
+        target: ScreenshotTarget,
     ) -> Result<(), String> {
-        self.view(id)?.take_screenshot(call_id, rect)
+        self.view(id)?.take_screenshot(call_id, target)
     }
     pub fn back(&self, id: &str) -> Result<(), String> {
         self.evaluate(id, "history.back()")

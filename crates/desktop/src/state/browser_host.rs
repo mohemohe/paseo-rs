@@ -155,8 +155,8 @@ impl AutomationHost for State {
         let tabs = self.browser_tabs.clone();
         let id = id.to_owned();
         let call_id = call_id.to_owned();
-        Ok(Some(Box::new(move |rect| {
-            tabs.borrow().take_screenshot(&id, &call_id, rect)
+        Ok(Some(Box::new(move |target| {
+            tabs.borrow().take_screenshot(&id, &call_id, target)
         })))
     }
 
@@ -623,7 +623,7 @@ mod tests {
 
     #[test]
     fn browser_screenshot_waits_for_matching_native_completion() -> Result<(), String> {
-        use crate::browser_webview::{NativeCapabilities, ScreenshotImage};
+        use crate::browser_webview::{FullDocumentSize, NativeCapabilities, ScreenshotImage};
         let (mut state, fake) = with_views();
         let (id, _) = state.new_tab(None, None)?;
         let reply = bridge(&mut state);
@@ -631,14 +631,19 @@ mod tests {
             screenshot: true,
             ..Default::default()
         });
-        for full in [false, true] {
+        for (full, width, height) in [
+            (false, 800, 600),
+            (true, 481, 16_384),
+            (true, 481, 600),
+            (true, 400, 16_384),
+        ] {
             fake.take_calls();
             let mut req = request(Screenshot, &id, "shot");
             req.command.args["fullPage"] = json!(full);
             state.start_browser_automation(req);
             let ipc = WebviewEvent::Ipc(
                 json!({"paseoAutomation":1,"callId":"shot","ok":true,
-                "result":{"scrollX":4.5,"scrollY":30,"width":480.2,"height":20000}})
+                "result":{"width":480.2,"height":20000}})
                 .to_string(),
             );
             if full {
@@ -654,7 +659,10 @@ mod tests {
                     id.clone(),
                     FakeCall::TakeScreenshot(
                         "shot".into(),
-                        full.then_some([-4.5, -30., 481., 16384.])
+                        full.then_some(FullDocumentSize {
+                            width: 481,
+                            height: 16_384
+                        })
                     )
                 )]
             );
@@ -662,8 +670,8 @@ mod tests {
                 call_id: call.into(),
                 result: Ok(ScreenshotImage {
                     png: vec![255, 0],
-                    width: 800,
-                    height: 600,
+                    width,
+                    height,
                 }),
             };
             state.apply_browser_event(&id, shot("other"));
@@ -671,10 +679,60 @@ mod tests {
             state.apply_browser_event(&id, shot("shot"));
             assert_eq!(
                 reply().outcome.unwrap(),
-                json!({"command":"screenshot","browserId":id,"dataBase64":"/wA=","mimeType":"image/png","width":800,"height":600})
+                json!({"command":"screenshot","browserId":id,"dataBase64":"/wA=","mimeType":"image/png","width":width,"height":height})
             );
             assert!(state.poll_browser_automation().is_none());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn browser_screenshot_missing_full_page_spi_does_not_retry_viewport() -> Result<(), String> {
+        use crate::browser_webview::{FullDocumentSize, NativeCapabilities, ScreenshotError};
+        use paseo_protocol::browser::BrowserAutomationErrorCode::BrowserUnsupported;
+        let (mut state, fake) = with_views();
+        let (id, _) = state.new_tab(None, None)?;
+        let reply = bridge(&mut state);
+        fake.set_native_capabilities(NativeCapabilities {
+            screenshot: true,
+            ..Default::default()
+        });
+        let mut req = request(Screenshot, &id, "shot");
+        req.command.args["fullPage"] = json!(true);
+        state.start_browser_automation(req);
+        fake.take_calls();
+        state.apply_browser_event(
+            &id,
+            WebviewEvent::Ipc(
+                json!({"paseoAutomation":1,"callId":"shot","ok":true,
+                    "result":{"width":1465,"height":3851}})
+                .to_string(),
+            ),
+        );
+        state.apply_browser_event(
+            &id,
+            WebviewEvent::Screenshot {
+                call_id: "shot".into(),
+                result: Err(ScreenshotError::FullPageUnsupported),
+            },
+        );
+        let err = reply().outcome.unwrap_err();
+        assert_eq!(err.code, BrowserUnsupported);
+        assert!(!err.retryable);
+        assert_eq!(
+            fake.take_calls(),
+            [(
+                id,
+                FakeCall::TakeScreenshot(
+                    "shot".into(),
+                    Some(FullDocumentSize {
+                        width: 1465,
+                        height: 3851
+                    })
+                )
+            )]
+        );
+        assert!(state.poll_browser_automation().is_none());
         Ok(())
     }
 
@@ -828,6 +886,12 @@ mod tests {
             )
         }
 
+        fn hover_ack(call: &str) -> WebviewEvent {
+            WebviewEvent::Ipc(
+                json!({"paseoAutomation":1,"callId":call,"hoverDelivered":true}).to_string(),
+            )
+        }
+
         #[test]
         fn browser_native_input_sequences_and_results() -> Result<(), String> {
             let (mut state, fake) = with_views();
@@ -956,6 +1020,22 @@ mod tests {
                 );
                 state.apply_browser_event(&id, ipc("input", result.clone()));
                 assert_eq!(fake.take_calls(), [(id.clone(), expected)]);
+                match cmd {
+                    Hover => {
+                        state.apply_browser_event(&id, hover_ack("other"));
+                        assert!(!state.browser_automation.is_idle());
+                        state.apply_browser_event(&id, hover_ack("input"));
+                    }
+                    Click | Drag => {
+                        let until = state.browser_automation.next_deadline_ms().unwrap();
+                        assert!(state.browser_automation.tick(until - 1).is_empty());
+                        let replies = state.browser_automation.tick(until);
+                        state.reply_browser(replies);
+                    }
+                    _ => {}
+                }
+                assert!(fake.take_calls().is_empty());
+                assert!(state.browser_automation.is_idle());
                 result["browserId"] = json!(id);
                 result["command"] = json!(cmd);
                 assert_eq!(reply().outcome.unwrap(), result);
@@ -968,7 +1048,7 @@ mod tests {
             let (mut state, fake) = with_views();
             let (id, _) = state.new_tab(None, None)?;
             let reply = bridge(&mut state);
-            for (cmd, input) in [(Click, false), (Click, true), (Type, true)] {
+            for (cmd, input) in [(Click, false), (Click, true), (Hover, true), (Type, true)] {
                 fake.set_native_capabilities(NativeCapabilities {
                     input,
                     ..Default::default()
@@ -984,7 +1064,11 @@ mod tests {
                     matches!(fake.take_calls().as_slice(),[(_,FakeCall::Evaluate(script))] if script.contains(&format!("prepare = {input}")))
                 );
                 if input {
-                    fake.fail_next_native("failed");
+                    fake.fail_next_native(if cmd == Hover {
+                        "unsupported _simulateMouseMove:"
+                    } else {
+                        "failed"
+                    });
                     state.apply_browser_event(
                         &id,
                         ipc("fallback", json!({"ref":"@e1","x":1,"y":2})),
@@ -996,6 +1080,80 @@ mod tests {
                 state.apply_browser_event(&id, ipc("fallback", json!({"ref":"@e1","x":3,"y":4})));
                 assert_eq!(reply().outcome.unwrap()["x"], 3);
                 assert!(fake.take_calls().is_empty());
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn browser_hover_without_ack_retries_once_at_host_deadline() -> Result<(), String> {
+            let (mut state, fake) = with_views();
+            let (id, _) = state.new_tab(None, None)?;
+            let reply = bridge(&mut state);
+            fake.set_native_capabilities(NativeCapabilities {
+                input: true,
+                dialogs: true,
+                ..Default::default()
+            });
+            let mut req = request(Hover, &id, "hover");
+            req.command.args["ref"] = json!("@e1");
+            state.start_browser_automation(req);
+            fake.take_calls();
+            let point = json!({"ref":"@e1","x":1,"y":2});
+            let before = now_ms();
+            state.apply_browser_event(&id, ipc("hover", point.clone()));
+            assert!(matches!(fake.take_calls().as_slice(), [(_, SendInput(_))]));
+            let runner = &mut state.browser_automation;
+            let until = runner.next_deadline_ms().unwrap();
+            assert!((before + 400..=now_ms() + 400).contains(&until));
+            assert!(runner.tick(until - 1).is_empty());
+            assert!(fake.take_calls().is_empty());
+            assert!(runner.tick(until).is_empty());
+            assert!(
+                matches!(fake.take_calls().as_slice(), [(_, FakeCall::Evaluate(script))]
+                if script.contains("prepare = false") && script.contains("runtime.takeHover(callId)"))
+            );
+            assert!(runner.tick(until + 1).is_empty());
+            assert!(!state.browser_automation.is_idle());
+            state.apply_browser_event(&id, ipc("hover", point));
+            assert_eq!(
+                reply().outcome.unwrap(),
+                json!({"command":"hover","browserId":id,"ref":"@e1","x":1,"y":2})
+            );
+            assert_eq!(fake.take_calls(), [(id, SetDialogCapture(false))]);
+            Ok(())
+        }
+
+        #[test]
+        fn browser_native_pointer_finishes_on_new_document() -> Result<(), String> {
+            let (mut state, fake) = with_views();
+            let (id, _) = state.new_tab(None, None)?;
+            let reply = bridge(&mut state);
+            fake.set_native_capabilities(NativeCapabilities {
+                input: true,
+                dialogs: true,
+                ..Default::default()
+            });
+            for (cmd, queued_fallback) in [(Click, false), (Hover, false), (Hover, true)] {
+                let mut req = request(cmd, &id, "pointer");
+                req.command.args["ref"] = json!("@e1");
+                state.start_browser_automation(req);
+                state.apply_browser_event(&id, ipc("pointer", json!({"ref":"@e1","x":2,"y":3})));
+                if queued_fallback {
+                    let runner = &mut state.browser_automation;
+                    assert!(runner.tick(runner.next_deadline_ms().unwrap()).is_empty());
+                }
+                assert!(!state.browser_automation.is_idle());
+                fake.take_calls();
+                state.apply_browser_event(
+                    &id,
+                    WebviewEvent::PageLoadStarted("https://example.org/".into()),
+                );
+                assert_eq!(
+                    reply().outcome.unwrap(),
+                    json!({"command":cmd,"browserId":id,"ref":"@e1","x":2,"y":3})
+                );
+                assert!(state.browser_automation.is_idle());
+                assert_eq!(fake.take_calls(), [(id.clone(), SetDialogCapture(false))]);
             }
             Ok(())
         }
