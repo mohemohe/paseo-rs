@@ -246,7 +246,7 @@
   const parts = args.key.split("+");
   const rawKey = parts.pop() || "+";
   const flags = modifiers(parts);
-  const key = rawKey === "Space" ? " " : flags.shiftKey && rawKey.length === 1 ? rawKey.toUpperCase() : rawKey;
+  const key = rawKey === "Space" ? " " : flags.shiftKey && [...rawKey].length === 1 ? rawKey.toUpperCase() : rawKey;
   const code = /^[a-z]$/i.test(key) ? "Key" + key.toUpperCase() :
     /^[0-9]$/.test(key) ? "Digit" + key : key === " " ? "Space" : key;
   const send = type => active.dispatchEvent(new KeyboardEvent(type, { ...eventOptions, ...flags, key, code }));
@@ -273,7 +273,7 @@
       activateSpace = true;
     } else if (key === "Backspace" || key === "Delete") {
       edit("", key === "Backspace" ? "delete" : "forwardDelete");
-    } else if (key.length === 1 && !flags.altKey) {
+    } else if ([...key].length === 1 && !flags.altKey) {
       edit(key);
     }
   }

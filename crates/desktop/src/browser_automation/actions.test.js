@@ -6,6 +6,7 @@ const getComputedStyle = el => el.style;
 class FakeEvent {
   constructor(type, options) { Object.assign(this, options, { type }); }
 }
+const InputEvent = FakeEvent;
 const MouseEvent = FakeEvent, WheelEvent = FakeEvent, DragEvent = FakeEvent, KeyboardEvent = FakeEvent;
 
 const entries = [];
@@ -109,6 +110,16 @@ function element(selector, left = 0) {
     await press("Space");
     assert.equal(active.events.at(-1), "keyup");
   }
+
+  const input = document.activeElement = element("input");
+  input.ownerDocument = document;
+  input.value = "";
+  await press("𠮷");
+  assert.equal(input.value, "𠮷");
+  await press("Shift+𐐨");
+  assert.equal(input.value, "𠮷𐐀");
+  await press("ab");
+  assert.equal(input.value, "𠮷𐐀");
 
   const scrolls = [];
   document.elementFromPoint = (x, y) => {
