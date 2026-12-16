@@ -274,6 +274,7 @@ fn plugin_fixture() -> (State, Receiver<BridgeCommand>) {
         }],
         diagnostics: vec![],
         command_center_items: vec![],
+        timeline: Default::default(),
         composer_pills: vec![],
         attachment_sources: vec![],
     }];

@@ -122,6 +122,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.fail_in_flight_plugin_requests(
                     "The daemon bridge stopped before a response arrived",
                 );
+                state.requested_rows.clear();
                 state.plugin_runtime_snapshots.clear();
                 changed = true;
                 break;
@@ -280,6 +281,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     state.fail_in_flight_plugin_requests(&format!(
                         "The daemon connection was lost before a response arrived: {reason}"
                     ));
+                    state.requested_rows.clear();
                     state.plugin_runtime_snapshots.clear();
                     state.fail_tab_archives(&reason);
                     state.fail_in_flight_sidebar_requests(&reason);
@@ -727,6 +729,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     // explicitly re-arm it; incoming history or live chunks never force a jump.
     changed |= state.poll_navigation(tx);
     changed |= state.poll_timeline_viewport();
+    crate::view::session::sync_plugin_rows(state);
     composer::retry_failed_requests(state, seconds, tx);
     if composer::expire_notice(state, seconds, tx) {
         changed = true;

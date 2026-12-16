@@ -2806,6 +2806,79 @@ fn plugin_open_panel_selects_explorer_and_refocuses_workspace_tab() {
 }
 
 #[test]
+fn timeline_plugin_rows_request_only_visible_items_and_mount_the_cached_tree() {
+    let mut state = State::default();
+    scenes::live_plugin_panel_scene(&mut state);
+    state.connection = crate::state::ConnectionStatus::Connected {
+        endpoint: "test".into(),
+    };
+    let agent = state.agent_by_id_mut("agent-claude").unwrap();
+    agent.timeline = (1..=100)
+        .map(|seq| {
+            daemon_row("plugin", seq).with_plugin(crate::timeline::PluginItem {
+                id: seq.to_string(),
+                plugin_id: "local-example".into(),
+                kind: "build".into(),
+                version: 1.into(),
+                data: seq.into(),
+            })
+        })
+        .collect();
+    let (commands, received) = std::sync::mpsc::channel();
+    state.bridge_commands = Some(commands);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    open_agent(&mut rt, "agent-claude");
+    rt.frame(0.1);
+    crate::view::session::sync_plugin_rows(&mut rt.state);
+    let rows = received
+        .try_iter()
+        .find_map(|command| match command {
+            BridgeCommand::PluginTimelineRows(rows) => Some(rows),
+            _ => None,
+        })
+        .expect("visible rows");
+    assert!(!rows.is_empty() && rows.len() < 100);
+    let middle = rows.len() / 2;
+    let (key, input) = rows.into_iter().nth(middle).unwrap();
+    let path = format!(
+        "timeline-entry-agent-claude-plugin-{}-plugin-increment",
+        key.item
+    );
+    let mut tree = scenes::live_counter_tree(7, 0, 42);
+    tree.panel_id = format!("timeline:build/1:{}", key.item);
+    let expected = tree.panel_id.clone();
+    let paseo_plugin_ui::NeutralNode::Element { mut children, .. } = tree.root else {
+        panic!("expected panel children");
+    };
+    tree.root = children.pop().unwrap();
+    rt.state.plugin_runtime_snapshots[0].timeline.insert(
+        key,
+        crate::state::PluginRowSnapshot {
+            input,
+            tree: Some(tree.into()),
+        },
+    );
+    rt.invalidate();
+    rt.frame(0.2);
+    assert!(rt.find(&path).is_some());
+    rt.click(&path);
+    assert!(received.try_iter().any(|command| matches!(command,
+        BridgeCommand::DispatchPluginUiEvent { panel_id, revision: 7, handler_id: 42, .. } if panel_id == expected)));
+    rt.state
+        .agent_by_id_mut("agent-claude")
+        .unwrap()
+        .timeline
+        .clear();
+    rt.invalidate();
+    rt.frame(0.3);
+    crate::view::session::sync_plugin_rows(&mut rt.state);
+    assert!(
+        matches!(received.try_iter().last(), Some(BridgeCommand::PluginTimelineRows(rows)) if rows.is_empty())
+    );
+}
+
+#[test]
 fn live_plugin_panels_from_another_workspace_are_cleared_and_ignored() {
     let mut state = State::default();
     scenes::live_plugin_panel_scene(&mut state);

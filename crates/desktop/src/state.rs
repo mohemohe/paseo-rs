@@ -968,12 +968,37 @@ pub struct PluginWorkspacePanelSnapshot {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PluginRowKey {
+    pub server: String,
+    pub agent: String,
+    pub plugin: String,
+    pub item: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginRowInput {
+    pub item: std::sync::Arc<crate::timeline::PluginItem>,
+    pub timestamp_ms: i64,
+    pub dark: bool,
+    pub host_label: String,
+}
+
+pub type PluginRows = std::collections::BTreeMap<PluginRowKey, PluginRowInput>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginRowSnapshot {
+    pub input: PluginRowInput,
+    pub tree: Option<std::sync::Arc<NeutralUiTree>>,
+}
+
 /// Latest owned projection for one live plugin client runtime.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PluginRuntimeSnapshot {
     pub plugin_id: String,
     pub error: Option<String>,
     pub last_shutdown_cleanup_invoked: bool,
+    pub timeline: std::collections::BTreeMap<PluginRowKey, PluginRowSnapshot>,
     pub panels: Vec<PluginWorkspacePanelSnapshot>,
     pub diagnostics: Vec<PluginUiDiagnostic>,
     pub command_center_items: Vec<CommandCenterItemContribution>,
@@ -1312,6 +1337,8 @@ pub struct State {
     pub(crate) explorers: BTreeMap<String, crate::explorer::Model>,
     pub(crate) explorer_generation: u64,
     pub(crate) explorer_panels: BTreeMap<String, (String, String)>,
+    pub(crate) plugin_rows: std::cell::RefCell<Vec<crate::view::session::PluginRow>>,
+    pub(crate) requested_rows: PluginRows,
     pub plugin_runtime_snapshots: Vec<PluginRuntimeSnapshot>,
     pub counter: PluginCounterState,
     pub visible_error: Option<VisibleError>,
@@ -1680,6 +1707,8 @@ impl Default for State {
             explorers: Default::default(),
             explorer_generation: 0,
             explorer_panels: BTreeMap::new(),
+            plugin_rows: Default::default(),
+            requested_rows: Default::default(),
             plugin_runtime_snapshots: Vec::new(),
             counter: PluginCounterState {
                 value: 0,

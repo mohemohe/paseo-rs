@@ -591,6 +591,7 @@ pub enum BridgeCommand {
     FetchPluginLogs {
         plugin_id: String,
     },
+    PluginTimelineRows(crate::state::PluginRows),
     /// Update the workspace identity supplied to plugin workspace-panel rendering.
     PluginWorkspaceInput {
         host_label: String,
@@ -797,6 +798,10 @@ impl std::fmt::Debug for BridgeCommand {
             Self::FetchPluginLogs { plugin_id } => formatter
                 .debug_struct("FetchPluginLogs")
                 .field("plugin_id", plugin_id)
+                .finish(),
+            Self::PluginTimelineRows(rows) => formatter
+                .debug_tuple("PluginTimelineRows")
+                .field(&rows.len())
                 .finish(),
             Self::PluginWorkspaceInput { workspace_id, .. } => formatter
                 .debug_struct("PluginWorkspaceInput")
@@ -3664,6 +3669,7 @@ fn drain_disconnected_commands(
             | Ok(BridgeCommand::DisablePlugin { .. })
             | Ok(BridgeCommand::ReloadPlugin { .. })
             | Ok(BridgeCommand::FetchPluginLogs { .. })
+            | Ok(BridgeCommand::PluginTimelineRows(_))
             | Ok(BridgeCommand::PluginWorkspaceInput { .. })
             | Ok(BridgeCommand::DispatchPluginUiEvent { .. })
             | Ok(BridgeCommand::PressPluginComposerPill { .. })
@@ -5272,6 +5278,11 @@ async fn run_connected(
                                 events,
                                 waker,
                             );
+                        }
+                        Ok(BridgeCommand::PluginTimelineRows(rows)) => {
+                            if let Some(supervisor) = &plugin_panels {
+                                supervisor.send(PluginPanelCommand::TimelineRows(rows));
+                            }
                         }
                         Ok(BridgeCommand::PluginWorkspaceInput {
                             host_label,

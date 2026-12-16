@@ -186,6 +186,7 @@ fn composer_tracks_scene(state: &mut State) {
         diagnostics: Vec::new(),
         command_center_items: Vec::new(),
         attachment_sources: Vec::new(),
+        timeline: Default::default(),
         composer_pills: checks
             .into_iter()
             .enumerate()
@@ -441,6 +442,7 @@ pub(crate) fn live_plugin_panel_scene(state: &mut State) {
         diagnostics: Vec::new(),
         command_center_items: Vec::new(),
         attachment_sources: Vec::new(),
+        timeline: Default::default(),
         composer_pills: Vec::new(),
     }];
     open_plugin_panel_tab(state, "local-example", "counter");

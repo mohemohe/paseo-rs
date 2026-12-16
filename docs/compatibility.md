@@ -313,6 +313,7 @@ Covered by `crates/desktop/tests/it/composer_bridge.rs` (our daemon with the fak
 | Validation schemas | The fixture's Zod subset: `z.object`, `z.number`, and `z.string` for RPC input/output contracts | `implemented` |
 | Server RPC registration | `PluginServerContext.handle(incrementRpc, increment)` | `implemented` |
 | Server lifecycle | Cleanup function returned by the server contribution | `implemented` |
+| Timeline renderers | `PluginClientContext.addTimelineRenderer` with `kind`, `version`, `schema` and `Component` | `partial`: the desktop renders visible items with the panel UI subset and shows the unavailable card for missing or rejected renderers |
 | Workspace panels | `PluginClientContext.addWorkspacePanel` with `id`, `title`, `icon`, `context`, `locations`, and `Component` | `partial`: registration and rendering work; the desktop shows panel icons and supports workspace tabs and the `explorer` area. Agent-targeted panels are unsupported |
 | Command Center | `PluginClientContext.addCommandCenterItem` and `onSelect({ openPanel })` | `partial`: registration and selection work in the runtime; the desktop only lists item titles as text in Settings → プラグイン and cannot select them |
 | Composer pills | `PluginClientContext.addComposerPill`, removal, and press behavior | `partial`: registration, removal, and press work in the runtime; the desktop shows the label and supported icon above the matching composer, with the title as a tooltip |

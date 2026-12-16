@@ -66,6 +66,7 @@ fn apply_mono_font(state: &mut State, tx: &mut Tx) {
 
 /// Renders the complete desktop shell.
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
+    state.plugin_rows.borrow_mut().clear();
     theme::install_appearance(theme::Appearance::from_settings(&state.settings));
     let system_dark = cx.system_dark();
     let t = theme::theme(state.theme_preference.is_dark(system_dark));
@@ -164,6 +165,12 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .h_full()
         .fill(t.surface0)
         .child(body);
+    if state.plugin_rows.borrow().is_empty()
+        && !state.requested_rows.is_empty()
+        && let Some(wake) = &state.compose.waker
+    {
+        wake();
+    }
     rune_kit::root(root, layer)
         .on_wheel(|state: &mut State, _, _| {
             state.attention.activity();

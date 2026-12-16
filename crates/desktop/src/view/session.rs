@@ -60,6 +60,8 @@ impl TimelineLayout {
 struct SessionPane<'a> {
     id: Option<u64>,
     focused: bool,
+    agent_id: &'a str,
+    viewport: &'a rune::Live<[f32; 4]>,
     child: Option<&'a ChildTimeline>,
 }
 
@@ -79,7 +81,11 @@ pub(super) fn session_content(
     pane_id: Option<u64>,
 ) -> El {
     let child = state.child_timeline().filter(|_| focused);
+    let viewport_rect = rune::Live::new([0.0; 4]);
+    let before = state.plugin_rows.borrow().len();
     let session = SessionPane {
+        agent_id: child.map_or(&agent.id, |child| &child.id),
+        viewport: &viewport_rect,
         id: pane_id,
         focused,
         child,
@@ -104,7 +110,7 @@ pub(super) fn session_content(
         .filter(|_| child.is_none());
     let status = page.map(|page| page.status()).unwrap_or_default();
     let mut layout = page.map(|_| TimelineLayout {
-        viewport: rune::Live::new([0.0; 4]),
+        viewport: viewport_rect.clone(),
         rows: Vec::new(),
     });
     let (entries, prompts) = timeline_entries(state, agent, session, t, layer, layout.as_mut());
@@ -132,16 +138,26 @@ pub(super) fn session_content(
             }
         });
     }
+    let has_plugins = state.plugin_rows.borrow().len() > before;
+    if has_plugins || layout.is_some() {
+        scroll = scroll.drawn_rect_into(&viewport_rect);
+    }
     if let (Some(page), Some(layout)) = (page, layout) {
-        scroll = scroll.drawn_rect_into(&layout.viewport);
         page.layout.replace(Some(layout));
         let viewport = page.viewport.clone();
         let wake = state.compose.waker.clone();
         scroll = scroll.scroll_anchor().on_scroll_offset(move |pos| {
             let next = TimelineViewport::measured(pos);
-            if viewport.replace(next) != next
+            if (viewport.replace(next) != next || has_plugins)
                 && let Some(wake) = &wake
             {
+                wake();
+            }
+        });
+    } else if has_plugins {
+        let wake = state.compose.waker.clone();
+        scroll = scroll.on_scroll_offset(move |_| {
+            if let Some(wake) = &wake {
                 wake();
             }
         });
@@ -666,7 +682,7 @@ fn stream_item(
             work_run(state, run, *thinking, t, session.child.map(|c| c.status))
         }
         StreamItem::Todo(entry) => todo_row(state, entry, t),
-        StreamItem::Plugin(entry) => plugin_row(entry, t),
+        StreamItem::Plugin(entry) => plugin_row(state, session, entry, t),
         StreamItem::Notice(entry) => notice_row(entry, t),
         StreamItem::Marker(entry) => marker_row(entry, t),
         StreamItem::Footer(footer) => turn_footer(state, footer, t, layer, session),
@@ -1610,7 +1626,101 @@ fn todo_row(state: &State, entry: &TimelineEntry, t: &Theme) -> El {
     card
 }
 
-fn plugin_row(entry: &TimelineEntry, t: &Theme) -> El {
+pub(crate) struct PluginRow {
+    key: crate::state::PluginRowKey,
+    input: crate::state::PluginRowInput,
+    viewport: rune::Live<[f32; 4]>,
+    rect: rune::Live<[f32; 4]>,
+}
+
+// Drawn coordinates change even when Rune scrolls without rebuilding the view.
+// Keep visited rows mounted until they leave the stream so their height stays stable.
+pub(crate) fn sync_plugin_rows(state: &mut State) {
+    let Some(commands) = &state.bridge_commands else {
+        return;
+    };
+    let mut rows = crate::state::PluginRows::new();
+    for row in state.plugin_rows.borrow().iter() {
+        let [_, top, _, height] = row.viewport.get();
+        let [_, y, _, h] = row.rect.get();
+        if state.requested_rows.contains_key(&row.key)
+            || (height > 0.0 && h > 0.0 && y + h > top && y < top + height)
+        {
+            rows.insert(row.key.clone(), row.input.clone());
+        }
+    }
+    if rows != state.requested_rows
+        && commands
+            .send(crate::bridge::BridgeCommand::PluginTimelineRows(
+                rows.clone(),
+            ))
+            .is_ok()
+    {
+        state.requested_rows = rows;
+    }
+}
+
+fn plugin_row(state: &State, session: SessionPane<'_>, entry: &TimelineEntry, t: &Theme) -> El {
+    let Some((item, server)) = entry.plugin.as_ref().zip(crate::state::host_id(state)) else {
+        return unavailable_plugin_row(entry, t);
+    };
+    let Some(plugin) = state
+        .plugin_runtime_snapshots
+        .iter()
+        .find(|p| p.plugin_id == item.plugin_id)
+    else {
+        return unavailable_plugin_row(entry, t);
+    };
+    let key = crate::state::PluginRowKey {
+        server: server.into(),
+        agent: session.agent_id.into(),
+        plugin: item.plugin_id.clone(),
+        item: item.id.clone(),
+    };
+    let input = crate::state::PluginRowInput {
+        item: item.clone(),
+        timestamp_ms: entry
+            .timestamp
+            .as_deref()
+            .and_then(crate::sidebar_model::iso_millis)
+            .unwrap_or_default(),
+        dark: t.dark,
+        host_label: crate::state::host_display_label(state),
+    };
+    if input.version().is_none() {
+        return unavailable_plugin_row(entry, t);
+    }
+    let content = match plugin
+        .timeline
+        .get(&key)
+        .filter(|row| row.input == input)
+        .and_then(|row| row.tree.as_ref())
+    {
+        Some(tree) => {
+            let path = session.key(&format!("timeline-entry-{}", entry.id));
+            col()
+                .key(path.clone())
+                .w_full()
+                .child(crate::plugin_view::render_panel_tree(
+                    tree,
+                    &item.plugin_id,
+                    &crate::plugin_view::PluginPalette::new(t),
+                    &format!("{path}-plugin"),
+                ))
+        }
+        None => unavailable_plugin_row(entry, t),
+    };
+    let rect = rune::Live::new([0.0; 4]);
+    state.plugin_rows.borrow_mut().push(PluginRow {
+        key,
+        input,
+        viewport: session.viewport.clone(),
+        rect: rect.clone(),
+    });
+    content.drawn_rect_into(&rect)
+}
+
+fn unavailable_plugin_row(entry: &TimelineEntry, t: &Theme) -> El {
     col()
         .key(format!("timeline-entry-{}", entry.id))
         .role("note")
