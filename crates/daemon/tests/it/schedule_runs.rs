@@ -144,6 +144,51 @@ async fn run_on_create_records_ids_and_archives_by_default() {
 }
 
 #[tokio::test]
+async fn canceled_new_agent_run_fails_and_archives() {
+    let Some(mut f) = Fixture::with_script("interrupt").await else {
+        return;
+    };
+    let key = f
+        .new_agent(json!({"provider":"claude","cwd":f.cwd.path()}), false)
+        .await;
+    let mut observer = Client::connect(&f.daemon, None).await;
+    let cancel = async {
+        loop {
+            let reply = observer
+                .request(
+                    json!({"type":"schedule/inspect","scheduleId":key["scheduleId"]}),
+                    "schedule/inspect/response",
+                )
+                .await;
+            let run = &reply["schedule"]["runs"][0];
+            if let Some(id) = run["agentId"].as_str() {
+                assert_eq!(run["status"], "running", "{reply}");
+                let canceled = observer
+                    .request(
+                        json!({"type":"cancel_agent_request","agentId":id}),
+                        "cancel_agent_response",
+                    )
+                    .await;
+                assert_eq!(canceled["agent"]["id"], id, "{canceled}");
+                break id.to_owned();
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let (record, id) = timeout(Duration::from_secs(10), async {
+        tokio::join!(f.schedule("run-once", key.clone()), cancel)
+    })
+    .await
+    .expect("scheduled turn did not cancel");
+    let run = &record["runs"][0];
+    assert_eq!(run["agentId"], id);
+    assert_eq!(run["status"], "failed", "{record}");
+    assert_eq!(run["error"], format!("Scheduled agent {id} was canceled"));
+    assert!(f.archived(&run["workspaceId"]).await);
+    f.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn missing_directory_completes_but_unsupported_provider_only_fails_the_run() {
     let Some(mut f) = Fixture::new().await else {
         return;

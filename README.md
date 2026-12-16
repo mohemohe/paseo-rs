@@ -218,6 +218,7 @@ Subcommands (you can omit `agent` before `ls`, `run`, `send`, `wait`, `stop`, `i
 - `daemon set-password [--remove]` (local home only, rejects `--host`)
 - `daemon config get [path]`, `daemon config set <path> <value> [--string]`, `daemon config unset <path>`, `daemon reload`
 - `project ls`
+- `schedule create <prompt> --provider <provider[/model]> (--every <duration> | --cron <expr>)`, `schedule ls [--all]`, and `schedule inspect|logs|pause|resume|run-once|update|delete <id>`
 - `workspace create [path]` (also `--path`, `--title`, `--project`, `--background`/`--no-background`, and `--isolation local|worktree` with the worktree options `--mode`, `--worktree-slug`, `--new-branch`, `--base`, `--branch`, `--pr-number`, `--forge`), `workspace ls [--background]`, `workspace rename <workspace-id> <title>`, `workspace rename <workspace-id> --reset` (restore the derived name), `workspace archive <workspace-id> [--force]` (keeps dirty worktrees unless forced)
 - `agent ls [-g|--global] [-a|--all] [--background] [--label <key=value>] [--thinking <id>]`
 - `agent run <prompt> [--cwd <path>] [--title <title>] [--mode <mode>] [--provider claude] [--model <model>] [--thinking <id>] [--env <key=value>] [--label <key=value>] [--image <path>] [--workspace <id>] [--no-wait] [--wait-timeout <duration>]`, plus `--new-workspace local|worktree` with `--worktree-mode`, `--worktree-slug`, `--new-branch`, `--base`, `--branch`, `--pr-number`, `--forge` to create a workspace first and start the agent in it

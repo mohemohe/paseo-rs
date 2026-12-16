@@ -1016,6 +1016,9 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "default",
             "split-panes",
             "explorer-files",
+            "explorer-changes",
+            "explorer-search",
+            "file-tab",
             "explorer-rename",
             "session-streaming",
             "timeline-lightbox",
@@ -1049,7 +1052,11 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "schedules-empty",
             "schedules-list",
             "schedules-form",
+            "schedules-ended",
+            "schedules-details",
+            "schedules-logs",
             "command-center",
+            "command-center-plugins",
             "import-session",
             "composer-attachments",
             "composer-forge-picker",
@@ -1175,14 +1182,15 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
         assert_eq!(rt.find("workspace-setup-panel").is_some(), setup_tab);
         assert_eq!(
             rt.find("timeline-scroll").is_some(),
-            !plugin_tab && !setup_tab && name != "browser",
+            !plugin_tab && !setup_tab && !matches!(name, "file-tab" | "browser"),
             "{name} renders the timeline only on agent tabs"
         );
-        assert_eq!(rt.find("explorer").is_some(), name.starts_with("explorer-"));
+        assert_eq!(rt.find("file-panel").is_some(), name == "file-tab");
         assert_eq!(
-            rt.find("explorer-draft").is_some(),
-            name == "explorer-rename"
+            rt.find("explorer").is_some(),
+            name.starts_with("explorer-") || name == "file-tab"
         );
+        assert_eq!(rt.find("explorer-draft").is_some(), name == "explorer-rename");
         match name {
             "composer-queue" => {
                 assert!(rt.find("composer-queue").is_some());

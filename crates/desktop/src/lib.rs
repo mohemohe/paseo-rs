@@ -128,10 +128,14 @@ fn poll_ui(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
 pub fn app(spec: AppSpec<State>) -> App<State> {
     let app = App::new(spec)
         .titlebar(titlebar())
-        .on_modifiers(workspace_switcher::modifiers)
+        .on_modifiers(|state, mods, tx| {
+            state.sidebar_numbers = mods.cmd && !mods.shift && !mods.alt;
+            workspace_switcher::modifiers(state, mods, tx);
+        })
         .on_focus(|state, focused, _| {
             if !focused {
                 state.switcher = None;
+                state.sidebar_numbers = false;
             }
         });
     #[cfg(target_os = "macos")]
@@ -323,7 +327,17 @@ fn live_app() -> App<State> {
     let mut spec = spec();
     spec.setup = Some(live::setup);
     spec.poll = Some(|state, seconds, tx| {
+        let loaded = state.projects_loaded;
         let changed = live::poll(state, seconds, tx);
+        // Projects can arrive independently, after the initial directory.
+        if changed
+            && state.projects_loaded
+            && (!loaded || state.projects.iter().any(|p| {
+                !p.view_key.is_empty() && !state.sidebar_order.project_order.contains(&p.view_key)
+            }))
+        {
+            state.sync_sidebar_order();
+        }
         poll_ui(state, seconds, tx) || changed
     });
     app(spec).on_quit_cleanup(Duration::from_secs(4), live::quit_cleanup)

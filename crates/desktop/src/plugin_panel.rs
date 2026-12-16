@@ -133,6 +133,10 @@ pub(crate) enum PluginPanelCommand {
         revision: u64,
         handler_id: u64,
     },
+    SelectCommand {
+        plugin_id: String,
+        item_id: String,
+    },
     /// Runs a plugin composer pill's press handler (`press_composer_pill`).
     PressComposerPill {
         plugin_id: String,
@@ -509,6 +513,15 @@ impl SupervisorState {
                 revision,
                 handler_id,
             } => self.dispatch_ui_event(&plugin_id, &panel_id, revision, handler_id),
+            PluginPanelCommand::SelectCommand { plugin_id, item_id } => {
+                if let Some(entry) = self.entries.get_mut(&plugin_id)
+                    && let Some(runtime) = &entry.runtime
+                    && let Err(error) = runtime.select_command_center_item(&item_id)
+                {
+                    entry.error = Some(format!("Plugin command failed: {error}"));
+                    self.emit_snapshot();
+                }
+            }
             PluginPanelCommand::PressComposerPill {
                 plugin_id,
                 pill_key,

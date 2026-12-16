@@ -52,6 +52,7 @@ fn release(rt: &mut Runtime<State>) {
 
 #[test]
 fn visible_order_and_workspace_shortcuts() {
+    use crate::sidebar_layout::{Grouping, Section, Sort};
     let mut s = State::default();
     s.workspaces = (0..12)
         .map(|n| Workspace {
@@ -65,11 +66,35 @@ fn visible_order_and_workspace_shortcuts() {
         .collect();
     s.selected_workspace = "9".into();
     let order = sidebar_workspace_order(&s);
-    assert_eq!(order.len(), 9);
-    assert_eq!(&order[..2], ["10", "9"]);
+    assert_eq!(order.len(), 11);
+    assert_eq!(&order[..2], ["10", "0"]);
     assert!(!order.contains(&"11".to_string()));
     s.expanded_groups.insert("project".into());
-    assert_eq!(sidebar_workspace_order(&s).len(), 11);
+    assert_eq!(sidebar_workspace_order(&s), order);
+    s.sidebar_layout.sort = Sort::Manual;
+    s.sidebar_order.workspace_order_by_project.insert(
+        "project".into(),
+        (0..10).rev().map(|i| format!(":{i}")).collect(),
+    );
+    s.expanded_groups.clear();
+    assert_eq!(sidebar_workspace_order(&s)[8], "2");
+    let mut clipped = runtime(s);
+    assert!(clipped.find("workspace-2").is_none());
+    press(&mut clipped, cmd('9'));
+    assert_eq!(clipped.state.selected_workspace, "2");
+    let s = &mut clipped.state;
+    s.workspaces.push(Workspace {
+        id: "loose".into(),
+        ..Default::default()
+    });
+    assert_eq!(&sidebar_workspace_order(s)[..3], ["10", "loose", "9"]);
+    s.toggle_sidebar_section(&Section::Status("no-project"));
+    s.toggle_sidebar_section(&Section::Project("project".into()));
+    assert_eq!(sidebar_workspace_order(s), ["10"]);
+    s.toggle_sidebar_section(&Section::Pinned);
+    assert!(sidebar_workspace_order(s).is_empty());
+    s.set_sidebar_grouping(Grouping::None);
+    assert_eq!(sidebar_workspace_order(s).len(), 11);
 
     let mut rt = runtime(State::default());
     let ids = sidebar_workspace_order(&rt.state);

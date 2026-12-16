@@ -1,0 +1,869 @@
+//! Workspace-relative file buffers. Only the tab identity goes into the layout.
+use super::{open_workspace_tab, ActiveTab, State, WorkspaceTab, WorkspaceTabSlot};
+use crate::bridge::{BridgeCommand, FileOperation, FileReply, FileRequest, MAX_EDITABLE_BYTES};
+use paseo_protocol::{FileVersion, FileVersionKind, FileWriteResult, FsFileUpdatePayload};
+use rune::TextEdit;
+use std::{collections::BTreeMap, sync::mpsc::Sender};
+
+pub(crate) type Files = BTreeMap<(String, String), Model>;
+type Commands<'a> = Option<&'a Sender<BridgeCommand>>;
+
+#[derive(PartialEq)]
+pub(crate) struct Stamp {
+    modified_at: String,
+    revision: Option<String>,
+}
+
+pub(crate) enum Conflict {
+    Changed(Option<Stamp>),
+    Deleted,
+}
+
+#[derive(Default)]
+pub(crate) struct Model {
+    subscription_id: String,
+    generation: u64,
+    cwd: String,
+    path: String,
+    pub(crate) edit: TextEdit,
+    // The last acknowledged text, never the contents of a dirty editor.
+    base: Option<(Stamp, String)>,
+    saving: Option<String>,
+    refresh_after_save: bool,
+    pub(crate) reloading: bool,
+    pub(crate) conflict: Option<Conflict>,
+    pub(crate) notice: Option<String>,
+}
+
+impl Model {
+    pub(crate) fn loaded(&self) -> bool {
+        self.base.is_some()
+    }
+
+    // Use the disk size so a draft that grows too large can still be trimmed.
+    pub(crate) fn read_only(&self) -> bool {
+        self.base
+            .as_ref()
+            .is_some_and(|(_, text)| text.len() as u64 > MAX_EDITABLE_BYTES)
+    }
+
+    pub(crate) fn dirty(&self) -> bool {
+        !self.read_only()
+            && self
+                .base
+                .as_ref()
+                .is_some_and(|(_, text)| *text != self.edit.text)
+    }
+
+    pub(crate) fn saving(&self) -> bool {
+        self.saving.is_some()
+    }
+
+    pub(crate) fn can_save(&self, overwrite: bool) -> bool {
+        !self.saving()
+            && !self.read_only()
+            && !self.reloading
+            && self.edit.text.len() as u64 <= MAX_EDITABLE_BYTES
+            && match &self.conflict {
+                None => !overwrite && self.dirty(),
+                Some(Conflict::Changed(Some(_))) => overwrite,
+                _ => false,
+            }
+    }
+
+    pub(crate) fn close(&self, tx: Commands<'_>) {
+        if let Some(tx) = tx.filter(|_| !self.subscription_id.is_empty()) {
+            let _ = tx.send(BridgeCommand::File(FileRequest {
+                subscription_id: self.subscription_id.clone(),
+                generation: self.generation,
+                operation: FileOperation::Close,
+            }));
+        }
+    }
+
+    fn send(&mut self, tx: Commands<'_>, operation: FileOperation) {
+        self.generation += 1;
+        self.notice = None;
+        let request = FileRequest {
+            subscription_id: self.subscription_id.clone(),
+            generation: self.generation,
+            operation,
+        };
+        if !tx.is_some_and(|tx| tx.send(BridgeCommand::File(request)).is_ok()) {
+            self.fail("Daemon unavailable".into());
+        }
+    }
+
+    fn fail(&mut self, error: String) {
+        self.saving = None;
+        self.reloading = false;
+        self.notice = Some(error);
+    }
+
+    fn read(&mut self, tx: Commands<'_>, subscribe: bool) {
+        if subscribe {
+            self.subscription_id = paseo_client::new_request_id();
+        }
+        self.send(
+            tx,
+            FileOperation::Read {
+                cwd: self.cwd.clone(),
+                path: self.path.clone(),
+                subscribe,
+            },
+        );
+    }
+
+    fn save(&mut self, tx: Commands<'_>, overwrite: bool) {
+        if !self.can_save(overwrite) {
+            return;
+        }
+        let stamp = match &self.conflict {
+            Some(Conflict::Changed(Some(disk))) => disk,
+            _ => &self.base.as_ref().unwrap().0,
+        };
+        self.saving = Some(self.edit.text.clone());
+        self.send(
+            tx,
+            FileOperation::Write {
+                cwd: self.cwd.clone(),
+                path: self.path.clone(),
+                content: self.edit.text.clone(),
+                expected_modified_at: stamp.modified_at.clone(),
+                expected_revision: stamp.revision.clone(),
+            },
+        );
+    }
+
+    fn changed(&mut self, version: FileVersion) {
+        self.conflict = Some(match version {
+            FileVersion::Missing { .. } => Conflict::Deleted,
+            FileVersion::Ready {
+                modified_at,
+                revision,
+                size,
+                kind,
+                ..
+            } if size <= MAX_EDITABLE_BYTES
+                && matches!(kind, None | Some(FileVersionKind::Text)) =>
+            {
+                Conflict::Changed(Some(Stamp {
+                    modified_at,
+                    revision,
+                }))
+            }
+            _ => Conflict::Changed(None),
+        });
+    }
+
+    fn load(&mut self, stamp: Stamp, text: String) {
+        if !self.reloading && self.dirty() && self.edit.text != text {
+            // A read may have begun while clean, or on reconnect with unsaved edits.
+            self.conflict = self
+                .base
+                .as_ref()
+                .is_some_and(|(old, _)| *old != stamp)
+                .then_some(Conflict::Changed(
+                    (text.len() as u64 <= MAX_EDITABLE_BYTES).then_some(stamp),
+                ));
+            return;
+        }
+        if self.edit.text != text {
+            let focused = self.edit.focused;
+            self.edit = TextEdit::new(text.clone());
+            self.edit.set_selection(0, 0);
+            self.edit.focused = focused;
+        }
+        self.base = Some((stamp, text));
+        self.conflict = None;
+        self.reloading = false;
+    }
+
+    pub(crate) fn reply(&mut self, result: Result<FileReply, String>) {
+        self.notice = None;
+        match result {
+            Ok(FileReply::Content(file)) => {
+                self.load(
+                    Stamp {
+                        modified_at: file.modified_at,
+                        revision: file.revision,
+                    },
+                    file.content.expect("bridge validated complete UTF-8 text"),
+                );
+            }
+            Ok(FileReply::ReadOnly(message)) => {
+                if self.dirty() && !self.reloading {
+                    self.conflict = Some(Conflict::Changed(None));
+                } else {
+                    self.base = None;
+                    self.edit = TextEdit::default();
+                    self.conflict = None;
+                }
+                self.reloading = false;
+                self.notice = Some(message.into());
+            }
+            Ok(FileReply::Written(FileWriteResult::Written {
+                modified_at,
+                revision,
+                ..
+            })) => {
+                if let Some(sent) = self.saving.take() {
+                    // Edits made between pressing Save and the acknowledgement stay dirty.
+                    self.base = Some((
+                        Stamp {
+                            modified_at,
+                            revision,
+                        },
+                        sent,
+                    ));
+                    self.conflict = None;
+                }
+            }
+            Ok(FileReply::Written(FileWriteResult::Conflict { version })) => {
+                self.saving = None;
+                self.changed(version);
+            }
+            Ok(FileReply::Written(FileWriteResult::Error { error })) | Err(error) => {
+                self.fail(error)
+            }
+        }
+    }
+}
+
+pub(crate) struct Discard {
+    workspace: String,
+    pub(crate) path: String,
+    pub(crate) explorer_was_open: bool,
+    was_active: bool,
+}
+
+impl State {
+    pub(super) fn request_file_discard(&mut self, path: &str) {
+        if self.file_discard.is_some() {
+            return;
+        }
+        self.file_discard = Some(Discard {
+            workspace: self.selected_workspace.clone(),
+            path: path.to_owned(),
+            explorer_was_open: self.explorer_open,
+            was_active: matches!(&self.active_tab, ActiveTab::Other(WorkspaceTab::File { path: active }) if active == path),
+        });
+        // Mount the explorer's dialog layer even when its tree is hidden.
+        self.explorer_open = true;
+    }
+
+    pub(crate) fn resolve_file_discard(&mut self, discard: bool) {
+        let Some(pending) = self.file_discard.take() else { return };
+        self.explorer_open = pending.explorer_was_open;
+        if pending.workspace != self.selected_workspace {
+            return;
+        }
+        let tab = WorkspaceTab::File { path: pending.path };
+        if discard {
+            super::finish_workspace_tab_close(self, &tab);
+        } else if pending.was_active {
+            super::select_workspace_tab(self, &tab);
+        }
+    }
+
+    pub(crate) fn open_file_tab(&mut self, path: &str) {
+        open_workspace_tab(self, WorkspaceTab::File { path: path.into() });
+        self.ensure_file_tabs();
+    }
+
+    pub(crate) fn rename_file_tabs(&mut self, workspace: &str, old: &str, new: &str) {
+        let Some(layout) = self.workspace_tabs.get_mut(workspace) else {
+            return;
+        };
+        let moves: BTreeMap<_, _> = self
+            .files
+            .keys()
+            .filter(|(id, path)| id == workspace && crate::explorer::under(path, old))
+            .map(|(_, path)| (path.clone(), format!("{new}{}", &path[old.len()..])))
+            // A deleted destination may still have its own unsaved buffer.
+            .filter(|(_, to)| !self.files.contains_key(&(workspace.into(), to.clone())))
+            .collect();
+        if moves.is_empty() {
+            return;
+        }
+        let retarget = |tab: &mut WorkspaceTab| {
+            if let WorkspaceTab::File { path } = tab
+                && let Some(to) = moves.get(path)
+            {
+                path.clone_from(to);
+            }
+        };
+        layout.update_panes(|pane| {
+            for slot in pane
+                .slots
+                .iter_mut()
+                .chain(&mut pane.selected)
+                .chain(&mut pane.history)
+            {
+                if let WorkspaceTabSlot::Other(tab) = slot {
+                    retarget(tab);
+                }
+            }
+        });
+        self.layout.dirty = true;
+        if workspace == self.selected_workspace
+            && let ActiveTab::Other(tab) = &mut self.active_tab
+        {
+            retarget(tab);
+        }
+        for (from, to) in moves {
+            let mut file = self.files.remove(&(workspace.into(), from)).unwrap();
+            file.path.clone_from(&to);
+            if !file.subscription_id.is_empty() {
+                let tx = self.bridge_commands.as_ref();
+                file.close(tx);
+                file.saving = None;
+                file.refresh_after_save = false;
+                file.reloading = false;
+                file.read(tx, true);
+            }
+            self.files.insert((workspace.into(), to), file);
+        }
+    }
+
+    pub(super) fn ensure_file_tabs(&mut self) {
+        let live = self.live_mode && self.is_connected() && self.file_events.is_some();
+        for workspace in &self.workspaces {
+            let Some(tabs) = self.workspace_tabs.get(&workspace.id) else {
+                continue;
+            };
+            for slot in tabs.panes().flat_map(|(pane, _)| &pane.slots) {
+                let WorkspaceTabSlot::Other(WorkspaceTab::File { path }) = slot else {
+                    continue;
+                };
+                self.files
+                    .entry((workspace.id.clone(), path.clone()))
+                    .or_insert_with(|| {
+                        let mut model = Model {
+                            cwd: workspace.path.clone(),
+                            path: path.clone(),
+                            ..Default::default()
+                        };
+                        if live {
+                            model.read(self.bridge_commands.as_ref(), true);
+                        }
+                        model
+                    });
+            }
+        }
+        if self.live_mode
+            && self.is_connected()
+            && self.file_events.is_none()
+            && !self.files.is_empty()
+        {
+            self.watch_files();
+        }
+    }
+
+    pub(crate) fn file_tab(&self, path: &str) -> Option<&Model> {
+        self.files
+            .get(&(self.selected_workspace.clone(), path.into()))
+    }
+
+    pub(super) fn poll_files(&mut self) -> bool {
+        use crate::bridge::FileBridgeEvent;
+        if !self.is_connected() || self.files.is_empty() {
+            if self.file_events.take().is_some() {
+                self.file_connection_changed(false);
+                return true;
+            }
+            return false;
+        }
+        if self.file_events.is_none() {
+            self.watch_files();
+            return self.file_events.is_some();
+        }
+        let mut changed = false;
+        while let Some(event) = self.file_events.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            match event {
+                FileBridgeEvent::Reply {
+                    subscription_id,
+                    generation,
+                    result,
+                } => self.apply_file(&subscription_id, generation, result),
+                FileBridgeEvent::Update(update) => self.file_update(*update),
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    fn watch_files(&mut self) {
+        use crate::bridge::ProjectReply;
+        let (reply, rx) = ProjectReply::channel();
+        if self
+            .bridge_commands
+            .as_ref()
+            .is_some_and(|tx| tx.send(BridgeCommand::WatchFiles(reply)).is_ok())
+        {
+            self.file_events = Some(rx);
+            self.file_connection_changed(true);
+        }
+    }
+
+    fn file_connection_changed(&mut self, connected: bool) {
+        for file in self.files.values_mut() {
+            file.saving = None;
+            file.refresh_after_save = false;
+            file.reloading = false;
+            if connected {
+                file.read(self.bridge_commands.as_ref(), true);
+            } else {
+                file.subscription_id.clear();
+                file.fail("ホストオフライン".into());
+            }
+        }
+    }
+
+    pub(crate) fn apply_file(
+        &mut self,
+        id: &str,
+        generation: u64,
+        result: Result<FileReply, String>,
+    ) {
+        if let Some(file) = self
+            .files
+            .values_mut()
+            .find(|f| f.subscription_id == id && f.generation == generation)
+        {
+            file.generation += 1;
+            file.reply(result);
+            if std::mem::take(&mut file.refresh_after_save) {
+                file.read(self.bridge_commands.as_ref(), false);
+            }
+        }
+    }
+
+    pub(crate) fn file_update(&mut self, update: FsFileUpdatePayload) {
+        let Some(file) = self
+            .files
+            .values_mut()
+            .find(|f| f.subscription_id == update.subscription_id)
+        else {
+            return;
+        };
+        if matches!(&update.version, FileVersion::Ready { modified_at, revision, .. }
+            if file.base.as_ref().is_some_and(|(stamp, _)| stamp.modified_at == *modified_at && stamp.revision == *revision))
+            && file.conflict.is_none()
+        {
+            return;
+        }
+        if file.saving() {
+            // A notification can race the write response. Check the current
+            // disk contents once the write has settled.
+            file.refresh_after_save = true;
+        } else if file.dirty() && !file.reloading
+            || matches!(update.version, FileVersion::Missing { .. })
+        {
+            file.generation += 1;
+            file.reloading = false;
+            file.changed(update.version);
+        } else {
+            file.read(self.bridge_commands.as_ref(), false);
+        }
+    }
+
+    fn active_file(&mut self) -> Option<(&mut Model, Commands<'_>)> {
+        let ActiveTab::Other(WorkspaceTab::File { path }) = &self.active_tab else {
+            return None;
+        };
+        if !self.is_connected() {
+            return None;
+        }
+        let file = self
+            .files
+            .get_mut(&(self.selected_workspace.clone(), path.clone()))?;
+        Some((file, self.bridge_commands.as_ref()))
+    }
+
+    pub(crate) fn save_file(&mut self, overwrite: bool) {
+        if let Some((file, tx)) = self.active_file() {
+            file.save(tx, overwrite);
+        }
+    }
+
+    pub(crate) fn reload_file(&mut self) {
+        if let Some((file, tx)) = self.active_file().filter(|(f, _)| !f.saving()) {
+            file.reloading = true;
+            file.read(tx, false);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn open_dirty_file(s: &mut State, path: &str) {
+    s.open_file_tab(path);
+    let file = s
+        .files
+        .get_mut(&(s.selected_workspace.clone(), path.into()))
+        .unwrap();
+    file.base = Some((
+        Stamp {
+            modified_at: "initial".into(),
+            revision: None,
+        },
+        String::new(),
+    ));
+    file.edit = TextEdit::new("edited");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{close_workspace_tab, select_workspace};
+    use std::sync::mpsc::{channel, Receiver};
+
+    const PATH: &str = "src/main.rs";
+
+    #[track_caller]
+    fn request(rx: &Receiver<BridgeCommand>) -> FileRequest {
+        rx.try_iter()
+            .find_map(|cmd| match cmd {
+                BridgeCommand::File(request) => Some(request),
+                _ => None,
+            })
+            .expect("file command")
+    }
+
+    fn fixture() -> (State, Receiver<BridgeCommand>, FileRequest) {
+        let (tx, rx) = channel();
+        let mut state = State {
+            live_mode: true,
+            bridge_commands: Some(tx),
+            ..Default::default()
+        };
+        state.explorer_press_row(PATH);
+        let req = request(&rx);
+        assert!(matches!(
+            req.operation,
+            FileOperation::Read {
+                subscribe: true,
+                ..
+            }
+        ));
+        content(&mut state, &req, "initial");
+        (state, rx, req)
+    }
+
+    fn content(state: &mut State, req: &FileRequest, value: &str) {
+        let file = paseo_protocol::FileExplorerFile {
+            path: PATH.into(),
+            kind: "text".into(),
+            encoding: "utf-8".into(),
+            content: Some(value.into()),
+            size: value.len() as u64,
+            modified_at: value.into(),
+            revision: Some(format!("r-{value}")),
+            mime_type: None,
+        };
+        state.apply_file(
+            &req.subscription_id,
+            req.generation,
+            Ok(FileReply::Content(file)),
+        );
+    }
+
+    fn version(value: &str) -> FileVersion {
+        FileVersion::Ready {
+            cwd: "/work".into(),
+            path: PATH.into(),
+            size: value.len() as u64,
+            kind: Some(FileVersionKind::Text),
+            mime_type: None,
+            modified_at: value.into(),
+            revision: Some(format!("r-{value}")),
+        }
+    }
+
+    fn update(state: &mut State, req: &FileRequest, value: &str) {
+        state.file_update(FsFileUpdatePayload {
+            subscription_id: req.subscription_id.clone(),
+            version: version(value),
+        });
+    }
+
+    fn edit(state: &mut State, value: &str) {
+        state.active_file().unwrap().0.edit = TextEdit::new(value);
+    }
+
+    #[test]
+    fn rename_retargets_dirty_file_and_replaces_subscription() {
+        let (mut s, rx, old) = fixture();
+        let workspace = s.selected_workspace.clone();
+        let renamed = "src/lib.rs";
+        edit(&mut s, "draft");
+        s.rename_file_tabs(&workspace, PATH, renamed);
+        let tab = WorkspaceTab::File { path: renamed.into() };
+        assert_eq!(s.active_tab, ActiveTab::Other(tab.clone()));
+        let pane = s.workspace_tabs[&workspace].focused();
+        let slot = WorkspaceTabSlot::Other(tab);
+        assert!(pane.slots.contains(&slot));
+        assert_eq!(pane.selected.as_ref(), Some(&slot));
+        assert!(s.file_tab(PATH).is_none());
+        let close = request(&rx);
+        assert_eq!(close.subscription_id, old.subscription_id);
+        assert!(matches!(close.operation, FileOperation::Close));
+        let new = request(&rx);
+        assert_ne!(new.subscription_id, old.subscription_id);
+        assert!(matches!(&new.operation,
+            FileOperation::Read { path, subscribe: true, .. } if path == renamed));
+        content(&mut s, &new, "initial");
+        update(&mut s, &old, "stale");
+        assert!(s.file_tab(renamed).unwrap().dirty());
+        s.save_file(false);
+        assert!(matches!(request(&rx).operation,
+            FileOperation::Write { path, content, .. } if path == renamed && content == "draft"));
+    }
+
+    #[test]
+    fn large_text_is_visible_read_only_until_replaced_by_editable_text() {
+        let mut file = Model::default();
+        let stamp = || Stamp {
+            modified_at: "now".into(),
+            revision: None,
+        };
+        let large = "x".repeat(2 * 1024 * 1024);
+        file.load(stamp(), large.clone());
+        assert!(file.loaded() && file.read_only());
+        assert_eq!(file.edit.text, large);
+        assert!(!file.dirty() && !file.can_save(false) && !file.can_save(true));
+
+        file.load(stamp(), "x".repeat(MAX_EDITABLE_BYTES as usize));
+        assert!(!file.read_only());
+        file.edit.text.push('y');
+        assert!(file.dirty() && !file.read_only() && !file.can_save(false));
+        file.edit.text.truncate(2);
+        assert!(file.can_save(false));
+    }
+
+    #[test]
+    fn dirty_file_close_requires_confirmation_before_unsubscribing() {
+        let (mut s, rx, open) = fixture();
+        edit(&mut s, "keep this draft");
+        assert!(s.close_active_tab());
+        let spec = crate::spec();
+        let mut rt = rune::Runtime::new(s, spec.view, spec.size, rune::Env::new(true, 1.0));
+        rt.frame(0.);
+        rt.click("tab-cancel");
+        assert_eq!(rt.state.file_tab(PATH).unwrap().edit.text, "keep this draft");
+        assert!(!rx.try_iter().any(|cmd| matches!(cmd, BridgeCommand::File(_))));
+
+        assert!(rt.state.close_active_tab());
+        rt.frame(0.);
+        rt.click("tab-archive");
+        assert!(rt.state.file_tab(PATH).is_none());
+        let close = request(&rx);
+        assert_eq!(close.subscription_id, open.subscription_id);
+        assert!(matches!(close.operation, FileOperation::Close));
+    }
+
+    #[test]
+    fn open_deduplicates_per_workspace_and_cleanup_invalidates_old_ids() {
+        let (mut s, rx, first) = fixture();
+        let tab = WorkspaceTab::File { path: PATH.into() };
+        let ws = s.selected_workspace.clone();
+        let count = s.selected_workspace_tabs().len();
+        s.active_tab = ActiveTab::Agent;
+        s.explorer_press_row(PATH);
+        assert_eq!(s.active_tab, ActiveTab::Other(tab.clone()));
+        assert_eq!(s.selected_workspace_tabs().len(), count);
+        assert!(rx.try_recv().is_err());
+        let other = s.workspaces.iter().find(|w| w.id != ws).unwrap().id.clone();
+        select_workspace(&mut s, &other);
+        s.open_file_tab(PATH);
+        let second = request(&rx);
+        assert_ne!(first.subscription_id, second.subscription_id);
+        assert_eq!(s.files.len(), 2);
+        close_workspace_tab(&mut s, &tab);
+        let close = request(&rx);
+        assert_eq!(close.subscription_id, second.subscription_id);
+        assert!(matches!(close.operation, FileOperation::Close));
+        s.open_file_tab(PATH);
+        let third = request(&rx);
+        content(&mut s, &second, "old");
+        assert!(!s.file_tab(PATH).unwrap().loaded());
+        content(&mut s, &third, "new");
+        assert_eq!(s.file_tab(PATH).unwrap().edit.text, "new");
+        s.replace_live_workspaces(vec![]);
+        assert!(s.files.is_empty());
+        for _ in 0..2 {
+            assert!(matches!(request(&rx).operation, FileOperation::Close));
+        }
+    }
+
+    #[test]
+    fn follows_clean_content_and_preserves_edits_across_updates_and_reconnect() {
+        let (mut s, rx, open) = fixture();
+        update(&mut s, &open, "first");
+        let old = request(&rx);
+        update(&mut s, &open, "second");
+        let latest = request(&rx);
+        content(&mut s, &latest, "second");
+        content(&mut s, &old, "first");
+        assert_eq!(s.file_tab(PATH).unwrap().edit.text, "second");
+        edit(&mut s, "mine");
+        update(&mut s, &open, "external");
+        s.save_file(false);
+        assert!(rx.try_recv().is_err());
+        assert!(s.file_tab(PATH).unwrap().conflict.is_some());
+        assert_eq!(s.file_tab(PATH).unwrap().edit.text, "mine");
+        s.file_connection_changed(false);
+        s.file_connection_changed(true);
+        let reconnect = request(&rx);
+        assert_ne!(open.subscription_id, reconnect.subscription_id);
+        content(&mut s, &reconnect, "external");
+        update(&mut s, &open, "stale");
+        assert_eq!(s.file_tab(PATH).unwrap().edit.text, "mine");
+        s.reload_file();
+        content(&mut s, &request(&rx), "external");
+        let file = s.file_tab(PATH).unwrap();
+        assert_eq!(file.edit.text, "external");
+        assert!(!file.dirty() && file.conflict.is_none());
+    }
+
+    #[test]
+    fn save_conflict_overwrite_uses_new_version_and_acknowledges_only_sent_text() {
+        let (mut s, rx, _) = fixture();
+        edit(&mut s, "mine");
+        s.save_file(false);
+        let save = request(&rx);
+        assert!(
+            matches!(&save.operation, FileOperation::Write { expected_modified_at, expected_revision: Some(r), content, .. }
+            if expected_modified_at == "initial" && r == "r-initial" && content == "mine")
+        );
+        s.apply_file(
+            &save.subscription_id,
+            save.generation,
+            Ok(FileReply::Written(FileWriteResult::Conflict {
+                version: version("external"),
+            })),
+        );
+        assert!(s.file_tab(PATH).unwrap().can_save(true));
+        s.save_file(true);
+        let overwrite = request(&rx);
+        assert!(
+            matches!(&overwrite.operation, FileOperation::Write { expected_modified_at, expected_revision: Some(r), .. }
+            if expected_modified_at == "external" && r == "r-external")
+        );
+        edit(&mut s, "newer input");
+        let written = || {
+            Ok(FileReply::Written(FileWriteResult::Written {
+                modified_at: "saved".into(),
+                revision: Some("r-saved".into()),
+                size: 4,
+            }))
+        };
+        s.apply_file(&overwrite.subscription_id, overwrite.generation, written());
+        let file = s.file_tab(PATH).unwrap();
+        assert!(file.dirty() && file.conflict.is_none());
+        assert_eq!(file.edit.text, "newer input");
+        s.save_file(false);
+        let last = request(&rx);
+        s.apply_file(&last.subscription_id, last.generation, written());
+        assert!(!s.file_tab(PATH).unwrap().dirty());
+    }
+
+    #[test]
+    fn editor_mod_s_submits_the_active_buffer_and_displays_a_conflict() {
+        use crate::bridge::FileBridgeEvent;
+        use rune::{Env, Key, KeyEvent, Mods, Runtime};
+
+        let mut s = State::default();
+        crate::scenes::explorer_files(&mut s);
+        let (tx, rx) = channel();
+        s.bridge_commands = Some(tx);
+        s.live_mode = true;
+        let spec = crate::spec();
+        let mut rt = Runtime::new(s, spec.view, spec.size, Env::new(true, 1.0));
+        rt.on_key = spec.on_key;
+        rt.frame(0.);
+        rt.click("explorer-row-src/main.rs");
+        let events = rx
+            .try_iter()
+            .find_map(|cmd| match cmd {
+                BridgeCommand::WatchFiles(events) => Some(events),
+                _ => None,
+            })
+            .unwrap();
+        let open = request(&rx);
+        rt.update(|s, _| content(s, &open, "hello"));
+        rt.frame(0.);
+        rt.click("file-editor");
+        rt.key(KeyEvent::from(Key::Text("!".into())));
+        rt.frame(0.);
+        let file = rt.state.file_tab(PATH).unwrap();
+        assert!(file.dirty());
+        let buffer = file.edit.text.clone();
+        assert!(file.can_save(false));
+        rt.key(KeyEvent {
+            key: Key::Command('s'),
+            mods: Mods {
+                cmd: true,
+                ..Default::default()
+            },
+        });
+        rt.frame(0.);
+        assert!(rt.state.file_tab(PATH).unwrap().saving());
+        let save = request(&rx);
+        assert!(
+            matches!(save.operation, FileOperation::Write { content, .. } if content == buffer)
+        );
+        events.send(FileBridgeEvent::Reply {
+            subscription_id: save.subscription_id,
+            generation: save.generation,
+            result: Ok(FileReply::Written(FileWriteResult::Conflict {
+                version: version("changed"),
+            })),
+        });
+        rt.update(|s, _| assert!(s.poll_files()));
+        rt.frame(0.);
+        assert!(rt.find("file-conflict-alert").is_some());
+        assert!(rt.find("file-overwrite").is_some());
+        assert!(rt.find("file-reload").is_some());
+        rt.click("file-reload");
+        rt.frame(0.);
+        assert!(rt.state.file_tab(PATH).unwrap().reloading);
+        content(&mut rt.state, &request(&rx), "changed");
+        assert_eq!(rt.state.file_tab(PATH).unwrap().edit.text, "changed");
+    }
+
+    #[test]
+    fn file_tab_layout_restores_identity_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layout.json");
+        let layout = || {
+            let mut s = State::default();
+            s.set_layout_store_path(&path);
+            s.connect_layout("server", "mock");
+            s.replace_live_workspaces(s.workspaces.clone());
+            s
+        };
+        let mut s = layout();
+        s.open_file_tab(PATH);
+        assert!(s.split_pane(super::super::PaneDirection::Right));
+        s.open_file_tab("second.txt");
+        s.open_file_tab(PATH);
+        assert_eq!(s.workspace_tabs[&s.selected_workspace].panes().count(), 2);
+        edit(&mut s, "unsaved text");
+        s.flush_layout();
+        assert!(!std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("unsaved text"));
+        let restored = layout();
+        assert_eq!(s.active_tab, restored.active_tab);
+        assert!(restored.file_tab(PATH).is_some());
+        assert!(restored.file_tab("second.txt").is_some());
+        let mut restored = restored;
+        assert!(restored.focus_adjacent_pane(super::super::PaneDirection::Right));
+        assert_eq!(restored.active_tab, ActiveTab::Other(WorkspaceTab::File {
+            path: "second.txt".into(),
+        }));
+        restored.open_file_tab(PATH);
+        assert!(restored.focus_adjacent_pane(super::super::PaneDirection::Right));
+    }
+}

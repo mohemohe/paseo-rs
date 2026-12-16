@@ -1,0 +1,175 @@
+//! The source panel for an open workspace file.
+use crate::{
+    icons,
+    state::file_tab::{Conflict, Model},
+    theme::{type_scale, Theme},
+    view::{action_button, pane_key},
+    State,
+};
+use rune::{col, icon, row, text, El, ScrollSpec};
+use rune_kit::{Kit, TextArea, TextAreaMetrics};
+
+pub(super) fn panel(state: &State, path: &str, t: &Theme, kit: &Kit, id: Option<u64>) -> El {
+    let mut body = col().key(pane_key(id, "file-panel")).grow(1.).shrink().min_h(0.).w_full();
+    let Some(file) = state.file_tab(path) else {
+        return body;
+    };
+    let mut toolbar = row()
+        .w_full()
+        .px(12.)
+        .py(6.)
+        .center_y()
+        .gap(10.)
+        .border_sides([0., 0., 1., 0.], t.border)
+        .child(
+            text(path.to_owned())
+                .font(type_scale::code())
+                .color(t.foreground_muted)
+                .grow(1.)
+                .shrink()
+                .min_w(0.)
+                .truncate()
+                .help(path.to_owned()),
+        );
+    if file.read_only() {
+        toolbar.push_child(
+            text("読み取り専用")
+                .font(type_scale::sm())
+                .color(t.foreground_muted),
+        );
+    } else if file.loaded() {
+        if file.saving() {
+            toolbar.push_child(
+                text("保存中...")
+                    .font(type_scale::sm())
+                    .color(t.foreground_muted),
+            );
+        } else if file.dirty() {
+            toolbar.push_child(text("●").label("未保存の変更").color(t.status_warning));
+        }
+        toolbar.push_child(action_button(
+            pane_key(id, "file-save"),
+            "保存",
+            "保存",
+            state.is_connected() && file.can_save(false),
+            t.surface3,
+            t.foreground,
+            |s, _| s.save_file(false),
+        ));
+    }
+    body.push_child(toolbar);
+    if let Some(conflict) = &file.conflict {
+        body.push_child(alert(file, conflict, state.is_connected(), t, id));
+    }
+    if let Some(message) = &file.notice {
+        body.push_child(
+            text(message.clone())
+                .padding(16.)
+                .font(type_scale::base())
+                .color(t.foreground_muted)
+                .wrap(),
+        );
+    }
+    if !file.loaded() {
+        if file.notice.is_none() && file.conflict.is_none() {
+            body.push_child(
+                text("読み込み中...")
+                    .padding(16.)
+                    .font(type_scale::base())
+                    .color(t.foreground_muted),
+            );
+        }
+        return body;
+    }
+    let mut kit = kit.clone();
+    kit.metrics.text_area = Some(TextAreaMetrics {
+        style: type_scale::code(),
+        padding: 12.,
+    });
+    let key = (state.selected_workspace.clone(), path.to_owned());
+    let input = TextArea::new(&file.edit)
+        .plain()
+        .label(path.to_owned())
+        .width(None)
+        .spellcheck(false)
+        .return_inserts_newline(true)
+        .read_only(file.reloading || file.read_only())
+        .on_edit(move |s: &mut State| &mut s.files.get_mut(&key).expect("open file").edit)
+        .build(&kit)
+        .key(pane_key(id, "file-editor"));
+    body.child(
+        col()
+            .key(format!("file-source-{}-{path}", state.selected_workspace))
+            .grow(1.)
+            .shrink()
+            .min_h(0.)
+            .w_full()
+            .scroll(ScrollSpec::default())
+            .child(input),
+    )
+}
+
+fn alert(file: &Model, conflict: &Conflict, connected: bool, t: &Theme, id: Option<u64>) -> El {
+    let (title, description) = match conflict {
+        Conflict::Deleted => (
+            "ファイルはディスク上から削除されました",
+            Some("開いているコピーは保持されています。"),
+        ),
+        Conflict::Changed(stamp) => (
+            "ディスク上で変更されました",
+            stamp
+                .as_ref()
+                .map(|_| "ローカルの内容は保持されています。残すバージョンを選択してください。"),
+        ),
+    };
+    let mut message = col().grow(1.).shrink().min_w(0.).gap(4.).child(
+        text(title)
+            .font(type_scale::base_medium())
+            .color(t.status_warning)
+            .wrap(),
+    );
+    if let Some(description) = description {
+        message.push_child(
+            text(description)
+                .font(type_scale::sm())
+                .color(t.foreground_muted)
+                .wrap(),
+        );
+    }
+    let mut alert = row()
+        .key(pane_key(id, "file-conflict-alert"))
+        .role("alert")
+        .label(title)
+        .w_full()
+        .center_y()
+        .px(12.)
+        .py(8.)
+        .gap(8.)
+        .fill(t.surface1)
+        .border_sides([0., 0., 1., 0.], t.status_warning)
+        .child(icon(&icons::TRIANGLE_ALERT, 16.).color(t.status_warning))
+        .child(message);
+    if let Conflict::Changed(stamp) = conflict {
+        if stamp.is_some() {
+            alert.push_child(action_button(
+                pane_key(id, "file-overwrite"),
+                "上書き",
+                "上書き",
+                connected && file.can_save(true),
+                t.surface3,
+                t.foreground,
+                |s, _| s.save_file(true),
+            ));
+        }
+        alert.push_child(action_button(
+            pane_key(id, "file-reload"),
+            "再読み込み",
+            "再読み込み",
+            connected && !file.saving() && !file.reloading,
+            t.surface3,
+            t.foreground,
+            |s, _| s.reload_file(),
+        ));
+    }
+    alert
+}

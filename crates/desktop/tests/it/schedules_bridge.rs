@@ -126,6 +126,18 @@ async fn schedules_round_trip() {
     assert_eq!(created.status, ScheduleStatus::Active);
     let id = created.id.clone();
 
+    test_actions::inspect(&mut rt.state, &id);
+    let details = rt.state.schedules.details.as_ref().unwrap();
+    assert!(details.record.is_none());
+    wait(&mut rt, |event| {
+        matches!(event, BridgeEvent::Schedule(Request::Inspect(..), Ok(_)))
+    });
+    let details = rt.state.schedules.details.take().unwrap();
+    let record = details.record.unwrap().unwrap();
+    assert_eq!(record.id, id);
+    assert_eq!(record.prompt, "Report project activity");
+    assert!(record.runs.is_empty());
+
     test_actions::pause(&mut rt.state, &id);
     wait(&mut rt, listed);
     assert_eq!(rows(&rt.state)[0].status, ScheduleStatus::Paused);

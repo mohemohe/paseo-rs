@@ -9,13 +9,16 @@ use rune::{
 use rune_kit::{Kit, Menu, MenuItem, Placement, Popover, context_menu};
 
 use super::{Chrome, icon_button};
-use crate::preferences::{UsageDisplay, UsagePin};
+use crate::preferences::{
+    SidebarChecksDisplay as Checks, SidebarWorkspaceTrailing as Trailing, UsageDisplay, UsagePin,
+    WorkspaceTitleSource,
+};
 use crate::sidebar_actions::{
     self, PINNED_GROUP, create_workspace_in_project, open_history, open_hosts, open_row_menu,
     open_workspace, toggle_command_center, toggle_group_expanded, toggle_help_menu,
     toggle_usage_popover,
 };
-use crate::sidebar_layout::{Header, Section, display_blocks};
+use crate::sidebar_layout::{Header, Section, SidebarDrag, display_blocks, reorder};
 use crate::sidebar_model::{
     CheckSummary, GroupVisibility, IDENTITY_COLORS, PinnedUsageSource, PrState, ProjectGroup,
     StatusBucket, UsageGlyph, UsageReportView, UsageTone, compact_count, effective_status,
@@ -371,7 +374,20 @@ fn workspace_list(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> E
         .role("listbox")
         .label("Workspaces")
         .w_full();
-    let cx = ListCx { state, t, kit };
+    let shortcuts = if state.sidebar_numbers
+        && state.command_center.is_none()
+        && !archive::selecting(state)
+    {
+        crate::shortcuts::sidebar_workspace_order(state)
+    } else {
+        Vec::new()
+    };
+    let cx = ListCx {
+        state,
+        t,
+        kit,
+        shortcuts,
+    };
     for block in display_blocks(state) {
         match block.header {
             Header::Pinned => {
@@ -385,7 +401,7 @@ fn workspace_list(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> E
                     )
                     .mb(4.),
                 );
-                push_group_rows(&mut list, &cx, &block.rows, true, PINNED_GROUP, layer);
+                push_group_rows(&mut list, &cx, &block.rows, RowGroup::Pins, layer);
             }
             Header::Workspaces => {
                 list.push_child(
@@ -408,8 +424,11 @@ fn workspace_list(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> E
             Header::Project(group) => {
                 list.push_child(project_block(&cx, &group, &block.rows, layer));
             }
-            Header::Status(bucket) => {
-                let (key, title) = bucket.header();
+            Header::Status(_) | Header::Unowned => {
+                let (key, title) = match block.header {
+                    Header::Status(bucket) => bucket.header(),
+                    _ => ("no-project", "プロジェクトなし"),
+                };
                 list.push_child(section_header(
                     state,
                     &format!("sidebar-status-{key}"),
@@ -417,9 +436,11 @@ fn workspace_list(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> E
                     Section::Status(key),
                     t,
                 ));
-                push_group_rows(&mut list, &cx, &block.rows, false, key, layer);
+                push_group_rows(&mut list, &cx, &block.rows, RowGroup::Other(key), layer);
             }
-            Header::Flat => push_group_rows(&mut list, &cx, &block.rows, false, "flat", layer),
+            Header::Flat => {
+                push_group_rows(&mut list, &cx, &block.rows, RowGroup::Other("flat"), layer)
+            }
         }
     }
 
@@ -447,21 +468,68 @@ struct ListCx<'a> {
     state: &'a State,
     t: &'a Theme,
     kit: &'a Kit,
+    shortcuts: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+enum RowGroup<'a> {
+    Pins,
+    Project(&'a ProjectGroup<'a>),
+    Other(&'a str),
+}
+
+/// Project drags start on the header but target the whole section. Rune falls
+/// through child targets that reject the payload to their enclosing section.
+fn drop_target(mut item: El, target: SidebarDrag, cx: &ListCx<'_>) -> El {
+    if let Some((hovered, after)) = &cx.state.sidebar_drop
+        && hovered == &target
+    {
+        item.push_child(
+            el().pin(
+                Some(0.),
+                (!after).then_some(0.),
+                Some(0.),
+                after.then_some(0.),
+            )
+            .h(2.)
+            .fill(cx.t.accent_bright),
+        );
+    }
+    let accept = target.clone();
+    let hover = target.clone();
+    item.accepts_payload(move |_: &State, payload| {
+        payload
+            .downcast_ref::<SidebarDrag>()
+            .is_some_and(|source| accept.accepts(source))
+    })
+    .on_payload_hover(move |s: &mut State, event, _| {
+        s.sidebar_drop = event.point().map(|p| (hover.clone(), p.y >= p.h / 2.));
+    })
+    .on_payload_drop_as(move |s: &mut State, source: &SidebarDrag, p, _| {
+        reorder(s, source, &target, p.y >= p.h / 2.);
+    })
 }
 
 fn push_group_rows(
     list: &mut El,
     cx: &ListCx<'_>,
     visibility: &GroupVisibility<'_>,
-    pinned: bool,
-    group_key: &str,
+    group: RowGroup<'_>,
     layer: &mut Vec<El>,
 ) {
-    let (state, t, kit) = (cx.state, cx.t, cx.kit);
-    for workspace in visibility.leading.iter().chain(visibility.visible.iter()) {
-        list.push_child(workspace_row(state, workspace, pinned, t, kit, layer));
+    let (state, t) = (cx.state, cx.t);
+    if let Some(workspace) = visibility.leading {
+        list.push_child(workspace_row(cx, workspace, group, false, layer));
+    }
+    for workspace in &visibility.visible {
+        list.push_child(workspace_row(cx, workspace, group, true, layer));
     }
     if visibility.can_toggle {
+        let group_key = match group {
+            RowGroup::Pins => PINNED_GROUP,
+            RowGroup::Project(project) => &project.key,
+            RowGroup::Other(key) => key,
+        };
         let expanded = state.expanded_groups.contains(group_key);
         let key = group_key.to_owned();
         let label = if expanded {
@@ -583,6 +651,9 @@ fn project_block(
             create_workspace_in_project(state, &project_id, &root_path)
         });
     let secondary_id = group.key.clone();
+    let editor = project_menu::editor(state, &group.key, kit);
+    let drag = (editor.is_none() && !archive::selecting(state))
+        .then(|| SidebarDrag::Project(group.avatar_key.clone()));
     let header = row()
         .key(format!("project-{}", group.key))
         .role("group")
@@ -620,7 +691,7 @@ fn project_block(
             ),
         )
         .child(
-            project_menu::editor(state, &group.key, kit).unwrap_or_else(|| {
+            editor.unwrap_or_else(|| {
                 text(group.name.clone())
                     .font(type_scale::base())
                     .color(t.foreground_muted)
@@ -642,15 +713,19 @@ fn project_block(
     let mut block = col()
         .key(format!("project-block-{}", group.key))
         .w_full()
-        .pb(12.0)
-        .child(header);
-    if collapsed {
-        return block;
-    }
-    if group.workspaces.is_empty() {
-        block.push_child(ghost_row(group, t));
+        .pb(12.0);
+    if let Some(target) = drag {
+        block.push_child(header.drag_payload(target.clone()));
+        block = drop_target(block, target, cx);
     } else {
-        push_group_rows(&mut block, cx, visibility, false, &group.key, layer);
+        block.push_child(header);
+    }
+    if !collapsed {
+        if group.workspaces.is_empty() {
+            block.push_child(ghost_row(group, t));
+        } else {
+            push_group_rows(&mut block, cx, visibility, RowGroup::Project(group), layer);
+        }
     }
     block
 }
@@ -699,27 +774,16 @@ fn kind_icon(kind: WorkspaceKind) -> &'static Icon {
     }
 }
 
-/// Upstream's running `StatusRing` (without its rotating head): a 6 pt dot in a 12 pt ring.
-fn running_ring(t: &Theme) -> El {
-    el().size(14.0, 14.0).center().child(
-        el().size(12.0, 12.0)
-            .center()
-            .radius(6.0)
-            .border(1.5, t.status_dot_running.alpha(0.3))
-            .child(el().size(6.0, 6.0).radius(3.0).fill(t.status_dot_running)),
-    )
-}
-
 /// Upstream `WorkspaceStatusIndicator` in the 16×20 status slot. An idle row keeps a muted dot
 /// (upstream `idleStatusDot`) so the rail has an edge to read against.
-fn status_glyph(bucket: StatusBucket, kind: WorkspaceKind, t: &Theme) -> El {
+fn status_glyph(key: &str, bucket: StatusBucket, kind: WorkspaceKind, t: &Theme) -> El {
     match bucket {
         StatusBucket::Done => el()
             .size(6.0, 6.0)
             .radius(3.0)
             .fill(t.foreground_extra_muted)
             .opacity(0.3),
-        StatusBucket::Running => running_ring(t),
+        StatusBucket::Running => super::workspace::running_ring(key, 12.0, t),
         StatusBucket::NeedsInput => el()
             .size(12.0, 12.0)
             .center()
@@ -741,15 +805,10 @@ fn status_glyph(bucket: StatusBucket, kind: WorkspaceKind, t: &Theme) -> El {
 }
 
 /// A pinned row's status, as a 12 pt badge on the project avatar's bottom-right corner.
-fn avatar_badge(bucket: StatusBucket, backdrop: Color, t: &Theme) -> Option<El> {
+fn avatar_badge(key: &str, bucket: StatusBucket, backdrop: Color, t: &Theme) -> Option<El> {
     let inner = match bucket {
         StatusBucket::Done => return None,
-        StatusBucket::Running => el()
-            .size(10.0, 10.0)
-            .center()
-            .radius(5.0)
-            .border(1.5, t.status_dot_running.alpha(0.3))
-            .child(el().size(4.0, 4.0).radius(2.0).fill(t.status_dot_running)),
+        StatusBucket::Running => super::workspace::running_ring(key, 10.0, t),
         StatusBucket::NeedsInput => icon(&icons::CIRCLE_ALERT, 10.0).color(t.status_dot_warning),
         StatusBucket::Attention => el().size(6.0, 6.0).radius(3.0).fill(t.status_dot_success),
         StatusBucket::Failed => el().size(6.0, 6.0).radius(3.0).fill(t.status_dot_danger),
@@ -778,7 +837,8 @@ fn meta_separator(t: &Theme) -> El {
 /// `WorkspaceMetaRow`). `None` when it has nothing to show.
 fn meta_row(state: &State, workspace: &Workspace, t: &Theme) -> Option<El> {
     let mut items: Vec<El> = Vec::new();
-    if let Some(branch) = &workspace.branch {
+    let prefs = state.settings.sidebar_row_items;
+    if let Some(branch) = workspace.branch.as_ref().filter(|_| prefs.branch) {
         items.push(
             row()
                 .key(format!("workspace-{}-branch", workspace.id))
@@ -795,41 +855,49 @@ fn meta_row(state: &State, workspace: &Workspace, t: &Theme) -> Option<El> {
                 ),
         );
     }
+    if prefs.project && !workspace.project_name.is_empty() {
+        items.push(meta_text(workspace.project_name.clone(), t.foreground_muted)
+            .key(format!("workspace-{}-project", workspace.id))
+            .shrink().min_w(0.0).truncate());
+    }
     if let Some(pull_request) = &workspace.pull_request {
-        let (glyph, color) = match pull_request.state {
-            PrState::Open => (&icons::GIT_PULL_REQUEST, t.status_success),
-            PrState::Merged => (&icons::GIT_MERGE, t.status_merged),
-            PrState::Closed => (&icons::GIT_PULL_REQUEST_CLOSED, t.status_danger),
-        };
-        let number = pull_request
-            .number
-            .map(|number| number.to_string())
-            .unwrap_or_default();
-        let label = format!("{number}{}", pull_request.state.badge_suffix());
-        let url = pull_request.url.clone();
-        items.push(
-            row()
-                .key(format!("workspace-{}-pr", workspace.id))
-                .role("link")
-                .focusable(true)
-                .cursor(rune::Cursor::Pointer)
-                .radius(4.0)
-                .hover_fill(t.interaction_highlight)
-                .on_press(move |state: &mut State| {
-                    if url.starts_with("https://") {
-                        sidebar_actions::open_help_link(state, &url);
-                    }
-                })
-                .label(format!(
-                    "プルリクエスト {number} {}",
-                    pull_request.state.label(pull_request.draft)
-                ))
-                .gap(3.0)
-                .center_y()
-                .child(icon(glyph, metrics::ICON_XS).color(color))
-                .child(meta_text(label, t.foreground_muted).group_color(t.foreground)),
-        );
-        if let Some(checks) = pull_request.checks {
+        if prefs.change_request {
+            let (glyph, color) = match pull_request.state {
+                PrState::Open => (&icons::GIT_PULL_REQUEST, t.status_success),
+                PrState::Merged => (&icons::GIT_MERGE, t.status_merged),
+                PrState::Closed => (&icons::GIT_PULL_REQUEST_CLOSED, t.status_danger),
+            };
+            let number = pull_request
+                .number
+                .map(|number| number.to_string())
+                .unwrap_or_default();
+            let label = format!("{number}{}", pull_request.state.badge_suffix());
+            let url = pull_request.url.clone();
+            items.push(
+                row()
+                    .key(format!("workspace-{}-pr", workspace.id))
+                    .role("link")
+                    .focusable(true)
+                    .cursor(rune::Cursor::Pointer)
+                    .radius(4.0)
+                    .hover_fill(t.interaction_highlight)
+                    .on_press(move |state: &mut State| {
+                        if url.starts_with("https://") {
+                            sidebar_actions::open_help_link(state, &url);
+                        }
+                    })
+                    .label(format!(
+                        "プルリクエスト {number} {}",
+                        pull_request.state.label(pull_request.draft)
+                    ))
+                    .gap(3.0)
+                    .center_y()
+                    .child(icon(glyph, metrics::ICON_XS).color(color))
+                    .child(meta_text(label, t.foreground_muted).group_color(t.foreground)),
+            );
+        }
+        let display = state.settings.sidebar_checks_display;
+        if let Some(checks) = pull_request.checks.filter(|_| display != Checks::None) {
             let (glyph, color) = match checks {
                 CheckSummary::Passed => (&icons::CIRCLE_CHECK, t.status_success),
                 CheckSummary::Failed => (&icons::CIRCLE_X, t.status_danger),
@@ -843,11 +911,16 @@ fn meta_row(state: &State, workspace: &Workspace, t: &Theme) -> Option<El> {
                     .gap(3.0)
                     .center_y()
                     .child(icon(glyph, metrics::ICON_XS).color(color))
-                    .child(meta_text(checks.label().to_owned(), color)),
+                    .children((display == Checks::IconAndText)
+                        .then(|| meta_text(checks.label().to_owned(), color))),
             );
         }
     }
-    let chips = sidebar_labels::chips(state, workspace, t);
+    let chips = if prefs.labels {
+        sidebar_labels::chips(state, workspace, t)
+    } else {
+        Vec::new()
+    };
     if !chips.is_empty() {
         items.push(
             row()
@@ -883,13 +956,14 @@ fn meta_row(state: &State, workspace: &Workspace, t: &Theme) -> Option<El> {
 /// avatar with a status badge), title, trailing diff stat, then the meta line. The "…" menu
 /// shows while hovered; a secondary press opens the same menu at the pointer.
 fn workspace_row(
-    state: &State,
+    cx: &ListCx<'_>,
     workspace: &Workspace,
-    pinned: bool,
-    t: &Theme,
-    kit: &Kit,
+    group: RowGroup<'_>,
+    draggable: bool,
     layer: &mut Vec<El>,
 ) -> El {
+    let (state, t, kit) = (cx.state, cx.t, cx.kit);
+    let pinned = matches!(group, RowGroup::Pins);
     let selecting = archive::selecting(state);
     let selected = if selecting {
         archive::selected(state, &workspace.id)
@@ -908,12 +982,16 @@ fn workspace_row(
     } else {
         t.surface_sidebar_hover
     };
-    let title = workspace.display_title().to_owned();
+    let title = match state.settings.workspace_title_source {
+        WorkspaceTitleSource::Title => workspace.display_title(),
+        WorkspaceTitleSource::Branch => workspace.branch.as_deref().unwrap_or(workspace.display_title()),
+    }.to_owned();
     let mut a11y = format!("{title}, {}", workspace.project_name);
     if bucket != StatusBucket::Done {
         a11y.push_str(&format!(", {}", bucket.label()));
     }
 
+    let status_key = format!("workspace-{}-status", workspace.id);
     let mut slot = el().size(16.0, 20.0).center();
     if selecting {
         let border = if selected {
@@ -945,14 +1023,14 @@ fn workspace_row(
             &state.projects,
         );
         let mut avatar = project_avatar(&key, &workspace.project_name);
-        if let Some(badge) = avatar_badge(bucket, backdrop, t) {
+        if let Some(badge) = avatar_badge(&status_key, bucket, backdrop, t) {
             avatar.push_child(badge);
         }
         slot.push_child(avatar);
     } else {
-        slot.push_child(status_glyph(bucket, workspace.kind, t));
+        slot.push_child(status_glyph(&status_key, bucket, workspace.kind, t));
     }
-    let slot = slot.key(format!("workspace-{}-status", workspace.id));
+    let slot = slot.key(status_key);
 
     let title_ink = if selected {
         t.foreground
@@ -976,7 +1054,38 @@ fn workspace_row(
             .min_w(0.0)
             .truncate()
     }));
-    if let Some(diff) = workspace.diff_stat {
+    let shortcut = cx.shortcuts.iter().take(9).position(|id| id == &workspace.id);
+    if let Some(index) = shortcut {
+        title_row.push_child(
+            el().key(format!("workspace-{}-shortcut", workspace.id))
+                .size(18., 18.)
+                .center()
+                .radius(4.)
+                .border(1., t.surface2)
+                .fill(t.surface0)
+                .child(
+                    text((index + 1).to_string())
+                        .font(type_scale::sm_medium())
+                        .color(t.foreground_muted),
+                ),
+        );
+    } else if state.settings.sidebar_workspace_trailing == Trailing::Timestamp {
+        if let Some(age) = workspace.status_entered_at.as_deref()
+            .and_then(|at| crate::sidebar_model::compact_age(at, state.sidebar_now_ms))
+        {
+            title_row.push_child(
+                text(age)
+                    .key(format!("workspace-{}-timestamp", workspace.id))
+                    .font(type_scale::sm())
+                    .h(20.0)
+                    .color(if selected { t.foreground } else { t.foreground_extra_muted })
+                    .group_color(t.foreground)
+                    .opacity(if busy { 0.0 } else { 1.0 }),
+            );
+        }
+    } else if let Some(diff) = workspace.diff_stat
+        .filter(|_| state.settings.sidebar_workspace_trailing == Trailing::Diff)
+    {
         title_row.push_child(
             row()
                 .key(format!("workspace-{}-diff", workspace.id))
@@ -1055,7 +1164,25 @@ fn workspace_row(
         );
     }
     if actions {
-        entry.push_child(row_menu_button(state, workspace, hovered, t, kit, layer));
+        if shortcut.is_none() {
+            entry.push_child(row_menu_button(state, workspace, hovered, t, kit, layer));
+        }
+        let drag = match group {
+            RowGroup::Pins => Some(SidebarDrag::Pin(workspace.id.clone())),
+            RowGroup::Project(project)
+                if !workspace.project_id.is_empty()
+                    && state.sidebar_layout.effective_sort() == crate::sidebar_layout::Sort::Manual =>
+            {
+                Some(SidebarDrag::Child(
+                    project.avatar_key.clone(),
+                    workspace.id.clone(),
+                ))
+            }
+            _ => None,
+        };
+        if draggable && let Some(target) = drag {
+            entry = drop_target(entry.drag_payload(target.clone()), target, cx);
+        }
     }
     entry
         .on_press_tx(move |state: &mut State, tx| {

@@ -48,6 +48,7 @@ struct Tabs {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 enum TabId {
+    File { path: String },
     Setup { setup: () },
     Agent(String),
     Panel { plugin_id: String, panel_id: String },
@@ -60,6 +61,9 @@ impl TabId {
         browsers: &BTreeMap<String, BrowserState>,
     ) -> Option<Self> {
         match slot {
+            WorkspaceTabSlot::Other(WorkspaceTab::File { path }) => {
+                Some(Self::File { path: path.clone() })
+            }
             WorkspaceTabSlot::Other(WorkspaceTab::Setup) => Some(Self::Setup { setup: () }),
             WorkspaceTabSlot::Agent(id) => Some(Self::Agent(id.clone())),
             WorkspaceTabSlot::Other(WorkspaceTab::Browser { browser_id }) => Some(Self::Browser {
@@ -79,6 +83,7 @@ impl TabId {
 
     fn slot(&self) -> WorkspaceTabSlot {
         match self {
+            Self::File { path } => WorkspaceTabSlot::Other(WorkspaceTab::File { path: path.clone() }),
             Self::Setup { .. } => WorkspaceTabSlot::Other(WorkspaceTab::Setup),
             Self::Agent(id) => WorkspaceTabSlot::Agent(id.clone()),
             Self::Browser { browser_id, .. } => WorkspaceTabSlot::Other(WorkspaceTab::Browser {
@@ -169,6 +174,7 @@ impl State {
 
     pub(crate) fn connect_layout(&mut self, server_id: &str, endpoint: &str) {
         self.watch_setup();
+        self.file_events = None;
         let server = if server_id.is_empty() {
             endpoint
         } else {
@@ -191,6 +197,7 @@ impl State {
             store.restored = false;
             self.layout.visits.clear();
             self.workspace_tabs.clear();
+            self.files.clear();
             self.browsers.clear();
         }
     }
