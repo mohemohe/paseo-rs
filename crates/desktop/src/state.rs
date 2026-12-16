@@ -26,6 +26,8 @@ use crate::sidebar_model::{
 };
 use crate::timeline;
 
+mod connected_hosts;
+pub(crate) use connected_hosts::*;
 #[path = "file_tab.rs"]
 pub(crate) mod file_tab;
 mod fork;
@@ -560,6 +562,7 @@ pub struct GitActionState {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ServerInfoView {
+    pub desktop_managed: bool,
     pub server_id: String,
     pub hostname: Option<String>,
     pub version: Option<String>,
@@ -574,6 +577,8 @@ pub struct HostProviderView {
     pub enabled: Option<bool>,
     pub error: Option<String>,
     pub model_count: usize,
+    pub source: Option<String>,
+    pub models: Vec<(String, String)>,
     pub description: Option<String>,
 }
 
@@ -1439,10 +1444,15 @@ pub struct State {
     pub server_info: Option<ServerInfoView>,
     pub(crate) support: crate::diagnostics::Support,
     pub(crate) host_name: TextEdit,
+    pub connected_hosts: Vec<paseo_protocol::ConnectedHost>,
+    pub managed_host: Option<String>,
+    pub(crate) remote_settings: RemoteSettings,
+    pub(crate) host_management: HostManagement,
     pub(crate) confirm_restart: bool,
     pub(crate) daemon_action: DaemonAction,
     /// Set by the restart acknowledgement while waiting for a fresh handshake.
     pub(crate) restart_deadline: Option<std::time::Instant>,
+    pub(crate) provider_settings: ProviderSettings,
     pub host_providers: Option<Result<Vec<HostProviderView>, String>>,
     pub(crate) editor_icons: BTreeMap<String, rune::Image>,
     pub(crate) editor_detection: Option<Receiver<Vec<EditorTarget>>>,
@@ -1823,9 +1833,14 @@ impl Default for State {
             server_info: None,
             support: Default::default(),
             host_name: TextEdit::new(""),
+            connected_hosts: Vec::new(),
+            managed_host: None,
+            remote_settings: RemoteSettings::default(),
+            host_management: HostManagement::default(),
             confirm_restart: false,
             daemon_action: DaemonAction::Idle,
             restart_deadline: None,
+            provider_settings: ProviderSettings::default(),
             host_providers: None,
             editor_icons: BTreeMap::new(),
             editor_detection: None,
@@ -2084,6 +2099,7 @@ impl State {
     pub(crate) fn sync_settings_screen(&mut self) {
         let visible = self.page == Page::Settings
             && self.settings_section == SettingsSection::Plugins
+            && self.managed_host.is_none()
             && self.plugin_tab == PluginTab::Installed
             && self.plugins_enabled != Some(false)
             && self.plugins.iter().any(|plugin| {
@@ -2289,7 +2305,11 @@ impl State {
     }
 
     pub fn set_plugins_enabled(&mut self, enabled: bool) {
-        self.send_gallery_mutation(BridgeCommand::SetPluginsEnabled { enabled });
+        if self.managed_host.is_some() {
+            self.request_remote_settings(Some(enabled));
+        } else {
+            self.send_gallery_mutation(BridgeCommand::SetPluginsEnabled { enabled });
+        }
     }
 
     pub fn confirm_plugin_removal(&mut self) {
@@ -4542,18 +4562,19 @@ pub(crate) fn host_id(state: &State) -> Option<&str> {
         .filter(|id| !id.trim().is_empty())
 }
 
-fn custom_host_label(state: &State) -> Option<&str> {
+pub(crate) fn custom_host_label<'a>(state: &'a State, id: &str) -> Option<&'a str> {
     state
         .prefs
         .get(HOST_LABELS_KEY)?
-        .get(host_id(state)?)?
+        .get(id)?
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
 }
 
 pub(crate) fn host_display_label(state: &State) -> String {
-    custom_host_label(state)
+    host_id(state)
+        .and_then(|id| custom_host_label(state, id))
         .or_else(|| {
             state
                 .server_info
@@ -4572,9 +4593,11 @@ pub(crate) fn host_display_label(state: &State) -> String {
 }
 
 pub(crate) fn rename_host(state: &mut State) {
-    let Some(id) = host_id(state) else { return };
+    let Some(id) = state.settings_target_server_id() else {
+        return;
+    };
     let label = state.host_name.text.trim();
-    if label == custom_host_label(state).unwrap_or_default() {
+    if label == custom_host_label(state, id).unwrap_or_default() {
         return;
     }
     let mut labels = state
@@ -4594,19 +4617,52 @@ pub(crate) fn rename_host(state: &mut State) {
     } else {
         state.prefs.set(HOST_LABELS_KEY, labels.into());
     }
-    state.notify_plugin_workspace();
+    if state.managed_host.is_none() {
+        state.notify_plugin_workspace();
+    }
 }
 
 pub(crate) fn apply_server_info(state: &mut State, info: ServerInfoView) {
     let changed_host = host_id(state) != Some(info.server_id.as_str());
+    // Only a handshake from the direct target can complete a local lifecycle action.
+    if state.managed_host.is_none() {
+        apply_daemon_handshake(state, &info, changed_host);
+    }
+    state.server_info = Some(info);
+    if changed_host || !state.host_supports("connectedHosts") {
+        state.connected_hosts.clear();
+        state.host_management = HostManagement::default();
+        state.select_settings_host(None);
+    }
+    state.sync_plugin_approvals();
+    if changed_host {
+        state.plugin_runtime_snapshots.clear();
+        state.plugin_runtime_details.clear();
+        state.mounted_settings_screen = None;
+        state.plugin_registry = None;
+        state.plugins_enabled = None;
+        state.plugin_descriptions.clear();
+        state.client_plugins.clear();
+        state.pending_plugin_removal = None;
+        state.plugin_tab_chosen = false;
+        crate::commit::close(state);
+        state.confirm_restart = false;
+        state.reset_settings_name();
+        state.host_providers = None;
+        state.provider_settings = ProviderSettings::default();
+    }
+}
+
+fn apply_daemon_handshake(state: &mut State, info: &ServerInfoView, changed_host: bool) {
     if let DaemonAction::Restarting(expected) = &state.daemon_action {
-        if expected != &info.server_id {
-            state.daemon_action = DaemonAction::Error("再接続先のホストが異なります。".to_owned());
-            state.restart_deadline = None;
-        } else if state.restart_deadline.take().is_some() {
-            // The bridge emits the acknowledgement before reopening the session.
-            // An earlier handshake queued before the command is not a restart.
-            state.daemon_action = DaemonAction::Restarted;
+        // The bridge orders the acknowledgement before reopening the manager session.
+        let evidence = crate::bridge::RestartEvidence::ManagerHandshake {
+            acknowledged: state.restart_deadline.take().is_some(),
+        };
+        match crate::bridge::restart_complete(expected, &info.server_id, evidence) {
+            Ok(true) => state.daemon_action = DaemonAction::Restarted,
+            Ok(false) => {}
+            Err(error) => state.daemon_action = DaemonAction::Error(error),
         }
     } else if changed_host && state.daemon_action.busy() {
         state.restart_deadline = None;
@@ -4625,30 +4681,14 @@ pub(crate) fn apply_server_info(state: &mut State, info: ServerInfoView) {
     } else if changed_host {
         state.daemon_action = DaemonAction::Idle;
     }
-    state.server_info = Some(info);
-    state.sync_plugin_approvals();
-    if changed_host {
-        state.plugin_runtime_snapshots.clear();
-        state.plugin_runtime_details.clear();
-        state.mounted_settings_screen = None;
-        state.plugin_registry = None;
-        state.plugins_enabled = None;
-        state.plugin_descriptions.clear();
-        state.client_plugins.clear();
-        state.pending_plugin_removal = None;
-        state.plugin_tab_chosen = false;
-        crate::commit::close(state);
-        state.confirm_restart = false;
-        state.host_name = TextEdit::new(custom_host_label(state).unwrap_or_default());
-        state.host_providers = None;
-    }
 }
 
 pub(crate) fn supports_daemon_update(state: &State) -> bool {
-    state
-        .server_info
-        .as_ref()
-        .is_some_and(|info| info.features.contains("daemonSelfUpdate"))
+    state.settings_supports("daemonSelfUpdate")
+        && (state.managed_host.is_none()
+            || state.remote_settings.info.as_ref().is_some_and(|info| {
+                !info.desktop_managed && info.version_mismatch()
+            }))
 }
 
 pub(crate) fn send_host_command(state: &State, command: BridgeCommand) -> bool {
@@ -4661,10 +4701,10 @@ pub(crate) fn send_host_command(state: &State, command: BridgeCommand) -> bool {
 
 pub(crate) fn request_daemon_restart(state: &mut State) {
     state.confirm_restart = false;
-    let Some(server_id) = host_id(state).map(str::to_owned) else {
+    let Some(server_id) = state.settings_target_server_id().map(str::to_owned) else {
         return;
     };
-    if state.daemon_action.busy() {
+    if !state.settings_online() || state.daemon_action.busy() {
         return;
     }
     state.daemon_action = if send_host_command(
@@ -4680,11 +4720,11 @@ pub(crate) fn request_daemon_restart(state: &mut State) {
 }
 
 pub(crate) fn request_daemon_update(state: &mut State) {
-    if !supports_daemon_update(state) || state.daemon_action.busy() {
+    if !state.settings_online() || !supports_daemon_update(state) || state.daemon_action.busy() {
         return;
     }
     state.confirm_restart = false;
-    let Some(server_id) = host_id(state).map(str::to_owned) else {
+    let Some(server_id) = state.settings_target_server_id().map(str::to_owned) else {
         return;
     };
     state.daemon_action = if send_host_command(state, BridgeCommand::UpdateDaemon { server_id }) {
@@ -4694,9 +4734,30 @@ pub(crate) fn request_daemon_update(state: &mut State) {
     };
 }
 
-#[allow(dead_code)] // Called by the upcoming providers settings page.
+#[derive(Default)]
+pub(crate) struct ProviderSettings {
+    pub selected: Option<String>,
+    pub config: Option<serde_json::Value>,
+    pub error: Option<String>,
+    pub busy: bool,
+    pub confirm_remove: bool,
+    pub model_id: TextEdit,
+    pub model_label: TextEdit,
+}
+
+impl ProviderSettings {
+    pub fn select(&mut self, id: Option<String>) {
+        self.selected = id;
+        self.confirm_remove = false;
+        self.model_id = TextEdit::new("");
+        self.model_label = TextEdit::new("");
+    }
+}
+
 pub(crate) fn request_host_providers(state: &mut State) {
+    state.provider_settings = ProviderSettings::default();
     state.host_providers = if !state.live_mode {
+        state.provider_settings.config = Some(serde_json::json!({}));
         Some(Ok(vec![HostProviderView {
             id: "claude".to_owned(),
             label: "Claude".to_owned(),
@@ -4704,9 +4765,14 @@ pub(crate) fn request_host_providers(state: &mut State) {
             enabled: Some(true),
             error: None,
             model_count: 1,
+            models: vec![("sonnet".into(), "Sonnet".into())],
+            source: None,
             description: None,
         }]))
-    } else if send_host_command(state, BridgeCommand::FetchHostProviders) {
+    } else if let Some(server_id) = state.settings_target_server_id().map(str::to_owned)
+        && state.settings_online()
+        && send_host_command(state, BridgeCommand::FetchHostProviders { server_id })
+    {
         None
     } else {
         Some(Err("ホストが利用できません".to_owned()))
@@ -4717,6 +4783,7 @@ pub(crate) fn request_host_providers(state: &mut State) {
 /// `/settings` route redirects to `general` on desktop.
 pub(crate) fn open_settings(state: &mut State) {
     state.confirm_restart = false;
+    state.remote_settings.confirm_update = false;
     state.history_controls.reopening = None;
     state.open_menu = None;
     state.settings_section = SettingsSection::General;
@@ -4727,10 +4794,13 @@ pub(crate) fn open_settings(state: &mut State) {
 /// Shows one section of the Settings page.
 pub(crate) fn select_settings_section(state: &mut State, section: SettingsSection) {
     state.confirm_restart = false;
+    state.remote_settings.confirm_update = false;
     state.appearance_drafts = AppearanceDrafts::from(&state.settings);
-    state.host_name = TextEdit::new(custom_host_label(state).unwrap_or_default());
+    state.reset_settings_name();
     state.pending_plugin_removal = None;
-    if section == SettingsSection::Plugins
+    if section == SettingsSection::Plugins && state.managed_host.is_some() {
+        state.request_remote_settings(None);
+    } else if section == SettingsSection::Plugins
         && state.is_connected()
         && let Some(commands) = &state.bridge_commands
     {
@@ -4781,8 +4851,13 @@ pub(crate) fn apply_preference_store(state: &mut State, prefs: PreferenceStore) 
 
 /// Returns from Settings to the workspace that was open.
 pub(crate) fn close_settings(state: &mut State) {
+    state.host_management.picker_open = false;
+    if !state.host_management.pending {
+        state.host_management.close_dialog();
+    }
     state.pending_plugin_removal = None;
     state.confirm_restart = false;
+    state.remote_settings.confirm_update = false;
     state.history_controls.reopening = None;
     state.page = Page::Workspace;
     state.sync_settings_screen();
@@ -5121,11 +5196,15 @@ mod host_tests {
         let (commands, received) = std::sync::mpsc::channel();
         state.bridge_commands = Some(commands);
         state.live_mode = true;
+        state.server_info = Some(ServerInfoView {
+            server_id: "test".into(),
+            ..Default::default()
+        });
         request_host_providers(&mut state);
         assert!(state.host_providers.is_none());
         assert_eq!(
             received.try_recv().unwrap(),
-            BridgeCommand::FetchHostProviders
+            BridgeCommand::FetchHostProviders { server_id: "test".into() }
         );
     }
 }

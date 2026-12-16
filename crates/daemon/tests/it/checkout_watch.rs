@@ -101,6 +101,8 @@ fn feature_repo(root: &Path) -> PathBuf {
 
 async fn start(home: &TempDir) -> DaemonHandle {
     let integrations = DaemonIntegrations {
+        network_interfaces: std::sync::Arc::new(paseo_daemon::integrations::OfflineNetworkInterfaces::default()),
+        tunnels: Vec::new(),
         gh_program: fake_gh(home.path()),
         ssh_program: "/nonexistent/paseo-tests/ssh".into(),
         glab_program: "/nonexistent/paseo-tests/glab".into(),

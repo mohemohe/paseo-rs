@@ -22,6 +22,7 @@ pub(crate) enum ModelRow {
     Fold {
         provider: String,
         count: usize,
+        curated: bool,
         expanded: bool,
     },
 }
@@ -75,6 +76,43 @@ fn search_score(query: &str, model: &ModelChoice, provider: &str) -> Option<(usi
         })
 }
 
+struct Partition<'a> {
+    primary: Vec<&'a ModelChoice>,
+    folded: Vec<&'a ModelChoice>,
+    curated: bool,
+}
+
+fn partition_models(catalog: &ProviderCatalog) -> Partition<'_> {
+    let mut primary = Vec::new();
+    let mut folded = Vec::new();
+    for model in &catalog.models {
+        if let Some(rank) = catalog.shown_models.iter().position(|id| id == &model.id) {
+            primary.push((rank, model));
+        } else {
+            folded.push(model);
+        }
+    }
+    if !primary.is_empty() {
+        primary.sort_by_key(|(rank, _)| *rank);
+        return Partition {
+            primary: primary.into_iter().map(|(_, model)| model).collect(),
+            folded,
+            curated: true,
+        };
+    }
+
+    // Empty or stale preferences fall back to the older-releases fold.
+    let has_current = catalog.models.iter().any(|model| !model.legacy);
+    let (primary, folded) = folded
+        .into_iter()
+        .partition(|model| !has_current || !model.legacy);
+    Partition {
+        primary,
+        folded,
+        curated: false,
+    }
+}
+
 pub(crate) fn rows(
     state: &State,
     view: &ControlsView,
@@ -109,16 +147,19 @@ pub(crate) fn rows(
             favorite: favorite(model).is_some(),
             selected: selected(model),
         };
-        // An all-legacy catalogue has no primary choices to fold behind.
-        let has_current = catalog.models.iter().any(|model| !model.legacy);
-        let folded = |model: &ModelChoice| has_current && model.legacy;
+        let Partition {
+            primary,
+            folded,
+            curated,
+        } = partition_models(catalog);
         if !query.is_empty() {
-            for model in &catalog.models {
+            for (model, hidden) in primary
+                .into_iter()
+                .map(|m| (m, false))
+                .chain(folded.into_iter().map(|m| (m, true)))
+            {
                 if let Some(score) = search_score(&query, model, &label) {
-                    matches.push((
-                        (score, folded(model), model.label.to_lowercase()),
-                        row(model),
-                    ));
+                    matches.push(((score, hidden, model.label.to_lowercase()), row(model)));
                 }
             }
             continue;
@@ -127,29 +168,25 @@ pub(crate) fn rows(
             provider: provider.clone(),
             label,
         });
-        let mut older = Vec::new();
-        for model in &catalog.models {
+        for model in primary.iter().chain(&folded) {
             if let Some(index) = favorite(model) {
                 pinned.insert(index, row(model));
             }
-            if folded(model) {
-                older.push(model);
-            } else {
-                sections.push(row(model));
-            }
         }
-        if !older.is_empty() {
+        sections.extend(primary.into_iter().map(row));
+        if !folded.is_empty() {
             let expanded = folds
                 .get(provider)
                 .copied()
-                .unwrap_or_else(|| older.iter().any(|m| selected(m)));
+                .unwrap_or_else(|| folded.iter().any(|m| selected(m)));
             sections.push(ModelRow::Fold {
                 provider: provider.clone(),
-                count: older.len(),
+                count: folded.len(),
+                curated,
                 expanded,
             });
             if expanded {
-                sections.extend(older.into_iter().map(row));
+                sections.extend(folded.into_iter().map(row));
             }
         }
     }
@@ -164,4 +201,49 @@ pub(crate) fn rows(
         );
     }
     sections
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn partition_ids(shown: &[&str]) -> (Vec<String>, Vec<String>, bool) {
+        let entry = serde_json::from_value(serde_json::json!({
+            "provider":"claude", "status":"ready", "enabled":true,
+            "shownModels": shown,
+            "models":[
+                {"provider":"claude","id":"a","label":"A"},
+                {"provider":"claude","id":"b","label":"B","legacy":true},
+                {"provider":"claude","id":"c","label":"C"},
+                {"provider":"claude","id":"d","label":"D"}
+            ]
+        }))
+        .unwrap();
+        let catalog = crate::bridge_composer::provider_catalog(entry, None);
+        let partition = partition_models(&catalog);
+        let ids = |models: Vec<&ModelChoice>| models.into_iter().map(|m| m.id.clone()).collect();
+        (
+            ids(partition.primary),
+            ids(partition.folded),
+            partition.curated,
+        )
+    }
+
+    #[test]
+    fn shown_models_follow_saved_order_including_legacy() {
+        let (primary, folded, curated) = partition_ids(&["d", "missing", "b"]);
+        assert!(curated);
+        assert_eq!(primary, ["d", "b"]);
+        assert_eq!(folded, ["a", "c"]);
+    }
+
+    #[test]
+    fn shown_models_empty_or_stale_keep_legacy_fold() {
+        for shown in [&[][..], &["missing"][..]] {
+            let (primary, folded, curated) = partition_ids(shown);
+            assert!(!curated);
+            assert_eq!(primary, ["a", "c", "d"]);
+            assert_eq!(folded, ["b"]);
+        }
+    }
 }

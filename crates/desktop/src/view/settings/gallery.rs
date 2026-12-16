@@ -62,31 +62,62 @@ pub(super) fn controls(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>)
             .child(search),
     );
     if let Some(enabled) = state.plugins_enabled {
-        let toggle = switch(
-            "plugin-global-toggle",
-            "Plugins enabled",
-            enabled,
-            !can_manage(state),
-            t,
-            move |s| s.set_plugins_enabled(!enabled),
-        );
-        let hint = if !enabled && state.plugin_tab == PluginTab::Discover {
-            "プラグインはサンドボックス化されていません。インストールするとプラグインもオンになります。"
-        } else {
-            "設定済みプラグインすべての共通スイッチ"
-        };
-        controls.push_child(card(
-            "plugin-global",
-            vec![setting_row(
-                "プラグインを有効化",
-                Some(hint.into()),
-                Some(toggle),
-                t,
-            )],
-            t,
-        ));
+        controls.push_child(global_toggle(state, enabled, !can_manage(state), t));
     }
     if let Some(error) = &state.plugin_error {
+        controls.push_child(message_row(
+            "plugin-management-error".into(),
+            error.clone(),
+            t.status_danger,
+            true,
+        ));
+    }
+    controls
+}
+
+fn global_toggle(state: &State, enabled: bool, disabled: bool, t: &Theme) -> El {
+    let toggle = switch(
+        "plugin-global-toggle",
+        "Plugins enabled",
+        enabled,
+        disabled,
+        t,
+        move |s| s.set_plugins_enabled(!enabled),
+    );
+    let hint = if !enabled
+        && state.managed_host.is_none()
+        && state.plugin_tab == PluginTab::Discover
+    {
+        "プラグインはサンドボックス化されていません。インストールするとプラグインもオンになります。"
+    } else {
+        "設定済みプラグインすべての共通スイッチ"
+    };
+    card(
+        "plugin-global",
+        vec![setting_row(
+            "プラグインを有効化",
+            Some(hint.into()),
+            Some(toggle),
+            t,
+        )],
+        t,
+    )
+}
+
+pub(super) fn remote_controls(state: &State, t: &Theme) -> El {
+    let settings = &state.remote_settings;
+    let mut controls = col().w_full().gap(16.0).mb(24.0);
+    if let Some(enabled) = settings.plugins_enabled {
+        controls.push_child(global_toggle(
+            state,
+            enabled,
+            settings.busy || !state.settings_online(),
+            t,
+        ));
+    } else if settings.busy {
+        controls.push_child(value_text("plugin-global-loading", "読み込み中...", t));
+    }
+    if let Some(error) = &settings.error {
         controls.push_child(message_row(
             "plugin-management-error".into(),
             error.clone(),

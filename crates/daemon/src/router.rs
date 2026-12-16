@@ -38,9 +38,16 @@ pub(crate) enum OutboundFrame {
     ServerInfo(String, FrameTransportConfig),
     Text(String),
     Binary(Vec<u8>),
+    Host {
+        message: tokio_tungstenite::tungstenite::Message,
+        written: tokio::sync::oneshot::Sender<()>,
+    },
     RestartAck(RestartRequestedAck),
     ShutdownAck(paseo_protocol::ShutdownRequestedAck),
-    Close { code: u16, reason: &'static str },
+    Close {
+        code: u16,
+        reason: &'static str,
+    },
 }
 
 #[derive(Clone)]
@@ -74,6 +81,14 @@ impl OutboundSender {
 
     pub(crate) async fn send_binary(&self, bytes: Vec<u8>) -> bool {
         self.send_frame(OutboundFrame::Binary(bytes), false).await
+    }
+
+    // Host link acknowledgements cover the socket write, including the writer queue.
+    pub(crate) async fn send_host(&self, message: tokio_tungstenite::tungstenite::Message) -> bool {
+        let (written, done) = tokio::sync::oneshot::channel();
+        self.send_frame(OutboundFrame::Host { message, written }, false)
+            .await
+            && done.await.is_ok()
     }
 
     pub(crate) async fn send_close(&self, code: u16, reason: &'static str) -> bool {
@@ -304,7 +319,9 @@ struct OwnedStreams {
 
 #[derive(Clone)]
 pub(crate) struct SessionContext {
+    pub(crate) hosts: Arc<crate::services::connected_hosts::HostSession>,
     receipt: u64,
+    pub(crate) local_endpoint: Option<std::net::SocketAddr>,
     connection_id: u64,
     outbound: OutboundSender,
     subscriptions: Arc<SubscriptionRegistry>,
@@ -327,7 +344,9 @@ impl SessionContext {
         disconnect: watch::Receiver<bool>,
     ) -> Self {
         Self {
+            hosts: Arc::default(),
             receipt: 0,
+            local_endpoint: None,
             connection_id,
             outbound,
             subscriptions: Arc::new(SubscriptionRegistry::default()),
@@ -352,6 +371,13 @@ impl SessionContext {
 
     pub(crate) fn set_client_id(&self, client_id: String) {
         let _ = self.client_id.set(client_id);
+    }
+
+    pub(crate) fn host_identity(&self) -> (&str, &[DaemonPermission]) {
+        (
+            self.client_id.get().expect("hello received"),
+            self.effective_permissions.get().expect("hello received"),
+        )
     }
 
     pub(crate) fn for_request(&self, receipt: u64) -> Self {
@@ -699,7 +725,8 @@ impl SessionContext {
             family,
             ids,
             release,
-            !self.owned_subscriptions(),
+            // Channels always have independent server-assigned IDs, even for legacy clients.
+            !self.owned_subscriptions() && !matches!(family, "host-link" | "host-route"),
             self.receipt,
             publish,
         )
@@ -934,7 +961,33 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::WorkspaceCreate(_) => {
             InboundPermissionRequirement::Any(WORKSPACE_MANAGE_PERMISSION)
         }
-        SessionInboundMessage::SetDaemonConfig(_)
+        SessionInboundMessage::HostsList(_) => {
+            InboundPermissionRequirement::Any(DAEMON_READ_PERMISSION)
+        }
+        SessionInboundMessage::HostsAdd(_)
+        | SessionInboundMessage::HostsUpdate(_)
+        | SessionInboundMessage::HostsRemove(_)
+        | SessionInboundMessage::TunnelExposureOpen(_)
+        | SessionInboundMessage::TunnelExposureClose(_)
+        | SessionInboundMessage::WorkspaceScriptTunnelOpen(_)
+        | SessionInboundMessage::WorkspaceScriptTunnelClose(_) => {
+            InboundPermissionRequirement::Any(&[DaemonPermission::TunnelManage])
+        }
+        SessionInboundMessage::HostsRouteOpen(_)
+        | SessionInboundMessage::HostsLinkOpen(_)
+        | SessionInboundMessage::HostsRouteFrame(_)
+        | SessionInboundMessage::HostsRouteClose(_)
+        | SessionInboundMessage::HostsLinkAck(_) => InboundPermissionRequirement::None,
+        SessionInboundMessage::TunnelProvidersList(_)
+        | SessionInboundMessage::TunnelExposuresList(_) => InboundPermissionRequirement::Any(&[
+            DaemonPermission::DaemonRead,
+            DaemonPermission::TunnelManage,
+        ]),
+        SessionInboundMessage::NetworkTunnelCreateTicket(_) => {
+            InboundPermissionRequirement::Any(WORKSPACE_WRITE_PERMISSION)
+        }
+        SessionInboundMessage::DaemonTailscaleSet(_)
+        | SessionInboundMessage::SetDaemonConfig(_)
         | SessionInboundMessage::DaemonConfigReload(_)
         | SessionInboundMessage::ShutdownServer(_)
         | SessionInboundMessage::RestartServer { .. }
@@ -1264,6 +1317,29 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
             "agent.skills.import_legacy_selection.request"
         }
         SessionInboundMessage::GetDaemonConfig(_) => "get_daemon_config_request",
+        SessionInboundMessage::HostsList(_) => "hosts.list.request",
+        SessionInboundMessage::HostsAdd(_) => "hosts.add.request",
+        SessionInboundMessage::HostsUpdate(_) => "hosts.update.request",
+        SessionInboundMessage::HostsRemove(_) => "hosts.remove.request",
+        SessionInboundMessage::HostsRouteOpen(_) => "hosts.route.open.request",
+        SessionInboundMessage::HostsLinkOpen(_) => "hosts.link.open.request",
+        SessionInboundMessage::HostsRouteFrame(_) => "hosts.route.frame.request",
+        SessionInboundMessage::HostsRouteClose(_) => "hosts.route.close.request",
+        SessionInboundMessage::HostsLinkAck(_) => "hosts.link.ack.request",
+        SessionInboundMessage::TunnelProvidersList(_) => "tunnel.providers.list.request",
+        SessionInboundMessage::TunnelExposuresList(_) => "tunnel.exposures.list.request",
+        SessionInboundMessage::TunnelExposureOpen(_) => "tunnel.exposure.open.request",
+        SessionInboundMessage::TunnelExposureClose(_) => "tunnel.exposure.close.request",
+        SessionInboundMessage::WorkspaceScriptTunnelOpen(_) => {
+            "workspace.script.tunnel.open.request"
+        }
+        SessionInboundMessage::WorkspaceScriptTunnelClose(_) => {
+            "workspace.script.tunnel.close.request"
+        }
+        SessionInboundMessage::NetworkTunnelCreateTicket(_) => {
+            "network.tunnel.create_ticket.request"
+        }
+        SessionInboundMessage::DaemonTailscaleSet(_) => "daemon.tailscale.set.request",
         SessionInboundMessage::SetDaemonConfig(_) => "set_daemon_config_request",
         SessionInboundMessage::DaemonConfigReload(_) => "daemon.config.reload.request",
         SessionInboundMessage::DaemonGetStatus(_) => "daemon.get_status.request",
@@ -2412,6 +2488,60 @@ fn request_handler(
         SessionInboundMessage::GetDaemonConfig(payload) => {
             services.daemon_config.get(&ctx, payload.request_id).await;
         }
+        // connected hosts
+        SessionInboundMessage::HostsList(payload) => {
+            services.connected_hosts.list(&ctx, *payload).await;
+        }
+        SessionInboundMessage::HostsAdd(payload) => {
+            services.connected_hosts.add(&ctx, *payload).await;
+        }
+        SessionInboundMessage::HostsUpdate(payload) => {
+            services.connected_hosts.update(&ctx, *payload).await;
+        }
+        SessionInboundMessage::HostsRemove(payload) => {
+            services.connected_hosts.remove(&ctx, *payload).await;
+        }
+        SessionInboundMessage::HostsRouteOpen(payload) => {
+            services.connected_hosts.open_route(&ctx, *payload).await;
+        }
+        SessionInboundMessage::HostsLinkOpen(payload) => {
+            ctx.hosts.open_link(&ctx, services, *payload).await;
+        }
+        SessionInboundMessage::HostsRouteFrame(payload) => {
+            ctx.hosts.frame(&ctx, &payload.route_id, payload.data.into()).await;
+        }
+        SessionInboundMessage::HostsRouteClose(payload) => {
+            ctx.hosts.close(&ctx, *payload).await;
+        }
+        SessionInboundMessage::HostsLinkAck(payload) => {
+            ctx.hosts.ack(*payload);
+        }
+        // tunnels
+        SessionInboundMessage::TunnelProvidersList(payload) => {
+            services.workspace.tunnels().providers_list(&ctx, payload.request_id).await;
+        }
+        SessionInboundMessage::TunnelExposuresList(payload) => {
+            services.workspace.tunnels().exposures_list(&ctx, *payload).await;
+        }
+        SessionInboundMessage::TunnelExposureOpen(payload) => {
+            services.workspace.tunnels().exposure_open(&ctx, *payload).await;
+        }
+        SessionInboundMessage::TunnelExposureClose(payload) => {
+            services.workspace.tunnels().exposure_close(&ctx, *payload).await;
+        }
+        SessionInboundMessage::WorkspaceScriptTunnelOpen(payload) => {
+            services.workspace.handle_workspace_script_tunnel_open(&ctx, *payload).await;
+        }
+        SessionInboundMessage::WorkspaceScriptTunnelClose(payload) => {
+            services.workspace.handle_workspace_script_tunnel_close(&ctx, *payload).await;
+        }
+        SessionInboundMessage::NetworkTunnelCreateTicket(payload) => {
+            services.network.issue(&services, &ctx, payload.request_id).await;
+        }
+        SessionInboundMessage::DaemonTailscaleSet(payload) => {
+            services.network.set(&services, &ctx, *payload).await;
+        }
+
         SessionInboundMessage::SetDaemonConfig(payload) => {
             services
                 .daemon_config
@@ -2443,6 +2573,7 @@ fn request_handler(
             } else {
                 services.agent.status_providers().await
             };
+            let (tailscale, extras) = services.network.status(&services, &ctx).await;
             ctx.send_session(SessionOutboundMessage::DaemonGetStatusResponse {
                 payload: Box::new(DaemonGetStatusResponsePayload {
                     request_id: payload.request_id,
@@ -2458,11 +2589,8 @@ fn request_handler(
                     started_at: OptionalNullable::Value(services.started_at().to_owned()),
                     listen: RequiredNullable(Some(services.bound_listen().to_string())),
                     providers,
-                    tailscale: None,
-                    extra_listeners: Some(services.extra_listeners().iter().map(|extra| {
-                        let state = if extra.bound.get().is_some() { "listening" } else { "waiting" };
-                        serde_json::json!({"address": extra.address, "state": state})
-                    }).collect()),
+                    tailscale: Some(serde_json::json!(tailscale)),
+                    extra_listeners: Some(serde_json::json!(extras)),
                     terminal_cleanup_unconfirmed: None,
                     terminals_unavailable: None,
                     password_configured: Some(services.password.configured().into()),

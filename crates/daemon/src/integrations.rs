@@ -7,9 +7,11 @@
 //! OAuth login the way upstream's `claude-usage-source` plugin does and calls
 //! the OAuth usage endpoint through `curl`.
 
+use futures_util::future::BoxFuture;
+use paseo_protocol::{TunnelAvailability, TunnelStability, TunnelTarget};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use paseo_protocol::agent::AttentionNotification;
@@ -193,7 +195,126 @@ fn send_expo_batch(
     Ok(())
 }
 
+#[derive(Clone, Debug)]
+pub enum TunnelEvent {
+    Connecting {
+        detail: Option<String>,
+    },
+    Ready {
+        url: String,
+        stability: Option<TunnelStability>,
+        detail: Option<String>,
+    },
+    Reconnecting {
+        reason: Option<String>,
+    },
+    Error {
+        message: String,
+        recoverable: bool,
+    },
+    Closed {
+        reason: Option<String>,
+    },
+}
+pub type TunnelSink = Arc<dyn Fn(TunnelEvent) + Send + Sync>;
+
+pub trait TunnelHandle: Send + Sync {
+    fn close(&self) -> BoxFuture<'_, Result<(), String>>;
+}
+
+pub trait TunnelProvider: Send + Sync {
+    fn id(&self) -> &str;
+    fn plugin_id(&self) -> &str;
+    fn label(&self) -> &str;
+    fn description(&self) -> Option<&str> {
+        None
+    }
+    fn docs_url(&self) -> Option<&str> {
+        None
+    }
+    fn status(&self) -> BoxFuture<'_, Result<TunnelAvailability, String>>;
+    fn open<'a>(
+        &'a self,
+        id: &'a str,
+        target: &'a TunnelTarget,
+        sink: TunnelSink,
+    ) -> BoxFuture<'a, Result<Box<dyn TunnelHandle>, String>>;
+}
+
+/// Deterministic offline provider. Each open replays the configured sequence.
+pub struct FakeTunnelProvider {
+    id: String,
+    status: TunnelAvailability,
+    events: Vec<TunnelEvent>,
+    opens: Mutex<Vec<(String, TunnelTarget)>>,
+    closes: Arc<Mutex<Vec<String>>>,
+}
+impl FakeTunnelProvider {
+    pub fn new(id: &str, status: TunnelAvailability, events: Vec<TunnelEvent>) -> Self {
+        Self {
+            id: id.into(),
+            status,
+            events,
+            opens: Mutex::default(),
+            closes: Arc::default(),
+        }
+    }
+    pub fn opens(&self) -> Vec<(String, TunnelTarget)> {
+        self.opens.lock().unwrap().clone()
+    }
+    pub fn closes(&self) -> Vec<String> {
+        self.closes.lock().unwrap().clone()
+    }
+}
+struct FakeHandle {
+    id: String,
+    closes: Arc<Mutex<Vec<String>>>,
+}
+impl TunnelHandle for FakeHandle {
+    fn close(&self) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            self.closes.lock().unwrap().push(self.id.clone());
+            Ok(())
+        })
+    }
+}
+impl TunnelProvider for FakeTunnelProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn plugin_id(&self) -> &str {
+        &self.id
+    }
+    fn label(&self) -> &str {
+        &self.id
+    }
+    fn status(&self) -> BoxFuture<'_, Result<TunnelAvailability, String>> {
+        Box::pin(async { Ok(self.status.clone()) })
+    }
+    fn open<'a>(
+        &'a self,
+        id: &'a str,
+        target: &'a TunnelTarget,
+        sink: TunnelSink,
+    ) -> BoxFuture<'a, Result<Box<dyn TunnelHandle>, String>> {
+        Box::pin(async move {
+            self.opens.lock().unwrap().push((id.into(), target.clone()));
+            for event in &self.events {
+                sink(event.clone());
+            }
+            Ok(Box::new(FakeHandle {
+                id: id.into(),
+                closes: self.closes.clone(),
+            }) as Box<dyn TunnelHandle>)
+        })
+    }
+}
+
 impl DaemonIntegrations {
+    pub fn tunnel_providers(&self) -> Vec<Arc<dyn TunnelProvider>> {
+        self.tunnels.clone()
+    }
+
     pub(crate) fn default_push_sender() -> Arc<dyn PushSender> {
         Arc::new(ExpoPushSender)
     }
@@ -202,6 +323,8 @@ impl DaemonIntegrations {
 /// The daemon's external integrations.
 #[derive(Clone)]
 pub struct DaemonIntegrations {
+    pub network_interfaces: Arc<dyn NetworkInterfaces>,
+    pub tunnels: Vec<Arc<dyn TunnelProvider>>,
     /// The GitHub CLI used for pull-request and CI status. A path that cannot be
     /// spawned reads as upstream's `cli_missing` auth state.
     pub gh_program: PathBuf,
@@ -222,6 +345,8 @@ pub struct DaemonIntegrations {
 impl Default for DaemonIntegrations {
     fn default() -> Self {
         Self {
+            network_interfaces: Arc::new(SystemNetworkInterfaces),
+            tunnels: crate::services::tunnels::cli::providers(),
             gh_program: PathBuf::from("gh"),
             ssh_program: PathBuf::from("ssh"),
             glab_program: PathBuf::from("glab"),
@@ -638,5 +763,74 @@ mod tests {
         .expect("proxied response");
         assert_eq!(proxied.status, 200);
         assert_eq!(proxied.body, "{\"five_hour\":null}");
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct NetworkInterface {
+    pub name: String,
+    pub addrs: Vec<std::net::IpAddr>,
+}
+
+pub trait NetworkInterfaces: Send + Sync {
+    fn list(&self) -> Vec<NetworkInterface>;
+    fn detected_ip_override(&self) -> Option<std::net::IpAddr> {
+        None
+    }
+}
+
+#[derive(Default)]
+pub struct OfflineNetworkInterfaces {
+    pub interfaces: Vec<NetworkInterface>,
+    pub detected_ip: Option<std::net::IpAddr>,
+}
+
+impl NetworkInterfaces for OfflineNetworkInterfaces {
+    fn list(&self) -> Vec<NetworkInterface> {
+        self.interfaces.clone()
+    }
+    fn detected_ip_override(&self) -> Option<std::net::IpAddr> {
+        self.detected_ip
+    }
+}
+
+struct SystemNetworkInterfaces;
+
+impl NetworkInterfaces for SystemNetworkInterfaces {
+    fn list(&self) -> Vec<NetworkInterface> {
+        // Both tools print interface headers followed by indented inet/inet6 rows.
+        let commands: &[(&str, &[&str])] = if cfg!(target_os = "linux") {
+            &[("/usr/sbin/ip", &["addr"]), ("/sbin/ip", &["addr"]), ("/usr/bin/ip", &["addr"])]
+        } else {
+            &[("/sbin/ifconfig", &["-a"])]
+        };
+        let Some(output) = commands.iter().find_map(|(path, args)| {
+            std::process::Command::new(path).args(*args).output().ok().filter(|o| o.status.success())
+        }) else {
+            return Vec::new();
+        };
+        let mut result = Vec::new();
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let mut words = line.split_whitespace();
+            let Some(first) = words.next() else { continue };
+            if !line.starts_with(char::is_whitespace) {
+                let name = if first.trim_end_matches(':').parse::<usize>().is_ok() {
+                    words.next().unwrap_or_default()
+                } else {
+                    first
+                };
+                result.push(NetworkInterface {
+                    name: name.trim_end_matches(':').to_owned(),
+                    addrs: Vec::new(),
+                });
+            } else if matches!(first, "inet" | "inet6")
+                && let Some(interface) = result.last_mut()
+                && let Some(value) = words.next()
+                && let Ok(ip) = value.split(['/', '%']).next().unwrap_or_default().parse()
+            {
+                interface.addrs.push(ip);
+            }
+        }
+        result
     }
 }

@@ -1,7 +1,19 @@
+mod detail;
 use super::*;
 use crate::state::{HostProviderView, request_host_providers};
 
-pub(super) fn providers_page(state: &State, t: &Theme) -> El {
+pub(super) fn providers_page(
+    state: &State,
+    t: &Theme,
+    kit: &rune_kit::Kit,
+    layer: &mut Vec<El>,
+) -> El {
+    if let Some(id) = &state.provider_settings.selected
+        && let Some(Ok(entries)) = &state.host_providers
+        && let Some(provider) = entries.iter().find(|entry| entry.id == *id)
+    {
+        return detail::render(state, provider, t, kit, layer);
+    }
     let reload = row()
         .key("settings-providers-reload")
         .role("button")
@@ -36,7 +48,16 @@ pub(super) fn providers_page(state: &State, t: &Theme) -> El {
         ),
         Some(Ok(providers)) => card(
             "settings-providers-list",
-            providers.iter().map(|p| provider_row(p, t)).collect(),
+            providers
+                .iter()
+                .map(|p| {
+                    let id = p.id.clone();
+                    provider_row(p, t)
+                        .focusable(true)
+                        .hover_fill(t.interaction_highlight)
+                        .on_press(move |s: &mut State| s.provider_settings.select(Some(id.clone())))
+                })
+                .collect(),
             t,
         )
         .role("list")
@@ -44,11 +65,20 @@ pub(super) fn providers_page(state: &State, t: &Theme) -> El {
     };
     page("settings-providers", "プロバイダー", None, t)
         .child(row().w_full().justify_end().mb(12.0).child(reload))
+        .children(state.provider_settings.error.as_ref().map(|error| {
+            message_row(
+                "provider-error".into(),
+                error.clone(),
+                t.status_danger,
+                true,
+            )
+        }))
         .child(content)
 }
 
 fn provider_row(provider: &HostProviderView, t: &Theme) -> El {
     let (status, ink, fill) = match provider.status.as_str() {
+        _ if provider.enabled == Some(false) => ("無効", t.foreground_muted, t.surface2),
         "ready" => ("利用可能", t.status_success, t.status_success_tint),
         "loading" => ("読み込み中", t.status_warning, t.status_warning_tint),
         "error" => ("エラー", t.status_danger, t.status_danger_tint),
@@ -61,7 +91,7 @@ fn provider_row(provider: &HostProviderView, t: &Theme) -> El {
         .px(6.0)
         .radius(4.0)
         .fill(fill);
-    let mut details = format!("{} · {}つのモデル", provider.id, provider.model_count);
+    let mut details = format!("{} · {} 件のモデル", provider.id, provider.model_count);
     if let Some(enabled) = provider.enabled {
         details.push_str(if enabled { " · 有効" } else { " · 無効" });
     }
@@ -87,6 +117,10 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let mut state = State::default();
         open_settings(&mut state);
+        state.server_info = Some(crate::state::ServerInfoView {
+            server_id: "test".into(),
+            ..Default::default()
+        });
         state.live_mode = true;
         state.bridge_commands = Some(tx);
         let mut rt = rune::Runtime::new(
@@ -99,7 +133,7 @@ mod tests {
         rt.click("settings-nav-providers");
         assert!(matches!(
             rx.try_recv(),
-            Ok(BridgeCommand::FetchHostProviders)
+            Ok(BridgeCommand::FetchHostProviders { .. })
         ));
         assert!(rt.find("settings-providers-loading").is_some());
         rt.click("settings-nav-providers");
@@ -107,14 +141,14 @@ mod tests {
         rt.click("settings-providers-reload");
         assert!(matches!(
             rx.try_recv(),
-            Ok(BridgeCommand::FetchHostProviders)
+            Ok(BridgeCommand::FetchHostProviders { .. })
         ));
         assert!(rx.try_recv().is_err());
         rt.click("settings-nav-projects");
         rt.click("settings-nav-providers");
         assert!(matches!(
             rx.try_recv(),
-            Ok(BridgeCommand::FetchHostProviders)
+            Ok(BridgeCommand::FetchHostProviders { .. })
         ));
         assert!(rx.try_recv().is_err());
     }
@@ -136,5 +170,137 @@ mod tests {
         rt.click("settings-providers-reload");
         assert!(rt.find("settings-provider-status-claude").is_some());
         assert!(rt.find("settings-providers-error").is_none());
+    }
+
+    fn detail() -> (rune::Runtime<State>, mpsc::Receiver<BridgeCommand>) {
+        let (tx, rx) = mpsc::channel();
+        let mut state = State::default();
+        crate::scenes::provider_detail_scene(&mut state);
+        state.provider_settings.select(None);
+        state.live_mode = true;
+        state.bridge_commands = Some(tx);
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::view,
+            (1280.0, 1100.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.click("settings-provider-studio");
+        assert!(rt.find("provider-detail").is_some());
+        (rt, rx)
+    }
+
+    fn expect_patch(rx: &mpsc::Receiver<BridgeCommand>, expected: serde_json::Value) {
+        let BridgeCommand::PatchHostProviders { server_id, patch } = rx.try_recv().unwrap() else {
+            panic!("expected provider patch")
+        };
+        assert_eq!(server_id, "demo");
+        assert_eq!(serde_json::to_value(patch).unwrap(), expected);
+    }
+
+    #[test]
+    fn providers_detail_toggle_and_refresh() {
+        let (mut rt, rx) = detail();
+        rt.click("provider-enabled");
+        expect_patch(
+            &rx,
+            serde_json::json!({"providers":{"studio":{"enabled":false}}}),
+        );
+        let (mut rt, rx) = detail();
+        rt.click("provider-refresh");
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BridgeCommand::RefreshHostProvider {
+                server_id: "demo".into(),
+                provider: "studio".into()
+            }
+        );
+        rt.click("provider-back");
+        assert!(rt.find("settings-providers-list").is_some());
+    }
+
+    #[test]
+    fn providers_custom_model_arrays() {
+        let (mut rt, rx) = detail();
+        rt.click("add-model");
+        assert!(rx.try_recv().is_err());
+        rt.update(|s, _| s.provider_settings.model_id = rune::TextEdit::new(" studio/preview "));
+        rt.frame(0.0);
+        rt.click("add-model");
+        assert!(rx.try_recv().is_err());
+        rt.update(|s, _| {
+            s.provider_settings.model_id = rune::TextEdit::new(" new ");
+            s.provider_settings.model_label = rune::TextEdit::new(" New model ");
+        });
+        rt.frame(0.0);
+        rt.click("add-model");
+        expect_patch(
+            &rx,
+            serde_json::json!({"providers":{"studio":{"additionalModels":[{"id":"studio/preview","label":"Preview"},{"id":"new","label":"New model"}]}}}),
+        );
+        let (mut rt, rx) = detail();
+        rt.click("delete-model-studio/preview");
+        expect_patch(
+            &rx,
+            serde_json::json!({"providers":{"studio":{"additionalModels":[]}}}),
+        );
+    }
+
+    #[test]
+    fn providers_shown_models_and_reset() {
+        let (mut rt, rx) = detail();
+        rt.click("show-model-pro");
+        expect_patch(
+            &rx,
+            serde_json::json!({"providers":{"studio":{"shownModels":["fast","pro"]}}}),
+        );
+        let (mut rt, rx) = detail();
+        rt.click("provider-reset");
+        expect_patch(
+            &rx,
+            serde_json::json!({"providers":{"studio":{"shownModels":[]}}}),
+        );
+    }
+
+    #[test]
+    fn providers_remove_requires_confirmation() {
+        let (mut rt, rx) = detail();
+        rt.click("provider-remove");
+        assert!(rx.try_recv().is_err());
+        rt.click("provider-cancel");
+        assert!(rx.try_recv().is_err());
+        rt.click("provider-remove");
+        rt.click("provider-confirm");
+        expect_patch(&rx, serde_json::json!({"removeProviders":["studio"]}));
+    }
+
+    #[test]
+    fn providers_detail_visibility() {
+        let (mut rt, _) = detail();
+        rt.update(|s, _| s.server_info.as_mut().unwrap().features.clear());
+        rt.frame(0.0);
+        assert!(rt.find("provider-remove").is_none());
+        assert!(rt.find("provider-models").is_none());
+        assert!(rt.find("provider-custom").is_some());
+        let (mut rt, _) = detail();
+        for status in ["error", "unavailable", "not-installed"] {
+            rt.update(|s, _| {
+                s.host_providers.as_mut().unwrap().as_mut().unwrap()[0].status = status.into()
+            });
+            rt.frame(0.0);
+            assert!(rt.find("provider-models").is_none());
+            assert_eq!(rt.find("provider-custom").is_some(), status == "error");
+        }
+        rt.update(|s, _| {
+            let p = &mut s.host_providers.as_mut().unwrap().as_mut().unwrap()[0];
+            p.status = "ready".into();
+            p.enabled = Some(false);
+            p.source = None;
+        });
+        rt.frame(0.0);
+        assert!(rt.find("provider-custom").is_none());
+        assert!(rt.find("provider-models").is_none());
+        assert!(rt.find("provider-remove").is_none());
     }
 }

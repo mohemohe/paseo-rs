@@ -231,10 +231,16 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             } => {
                 state.support.report(&server_id, &request_id, result);
             }
-            BridgeEvent::DaemonRestart(result) => {
-                // An acknowledgement alone does not prove that the daemon came back.
-                if matches!(state.daemon_action, DaemonAction::Restarting(_)) {
+            BridgeEvent::DaemonRestart { server_id, result } => {
+                if state.settings_target_server_id() == Some(&server_id)
+                    && matches!(state.daemon_action, DaemonAction::Restarting(_))
+                {
                     match result {
+                        Ok(()) if state.managed_host.is_some() => {
+                            // The bridge has already verified the replacement worker over a new route.
+                            state.daemon_action = DaemonAction::Restarted;
+                            state.refresh_settings_host();
+                        }
                         Ok(()) => {
                             state.restart_deadline =
                                 Some(std::time::Instant::now() + Duration::from_secs(60))
@@ -246,14 +252,22 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     }
                 }
             }
-            BridgeEvent::DaemonUpdateProgress(phase) => {
-                if let DaemonAction::Updating(current) = &mut state.daemon_action {
+            BridgeEvent::DaemonUpdateProgress { server_id, phase } => {
+                if state.settings_target_server_id() == Some(&server_id)
+                    && let DaemonAction::Updating(current) = &mut state.daemon_action
+                {
                     *current = phase;
                 }
             }
-            BridgeEvent::DaemonUpdate(result) => {
-                if matches!(state.daemon_action, DaemonAction::Updating(_)) {
+            BridgeEvent::DaemonUpdate { server_id, result } => {
+                if state.settings_target_server_id() == Some(&server_id)
+                    && matches!(state.daemon_action, DaemonAction::Updating(_))
+                {
                     state.daemon_action = match result {
+                        Ok(version) if state.managed_host.is_some() => {
+                            state.refresh_settings_host();
+                            DaemonAction::Updated(version)
+                        }
                         Ok(version) => {
                             state.restart_deadline =
                                 Some(std::time::Instant::now() + Duration::from_secs(600));
@@ -265,7 +279,76 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     };
                 }
             }
-            BridgeEvent::HostProviders(result) => state.host_providers = Some(result),
+            BridgeEvent::RemoteSettings { server_id, info, plugins_enabled } => {
+                if state.managed_host.as_ref() == Some(&server_id) {
+                    let settings = &mut state.remote_settings;
+                    settings.busy = false;
+                    if info.is_some() {
+                        settings.info = info;
+                    }
+                    match plugins_enabled {
+                        Ok(enabled) => {
+                            settings.plugins_enabled = Some(enabled);
+                            settings.error = None;
+                        }
+                        Err(error) => settings.error = Some(error),
+                    }
+                }
+            }
+            BridgeEvent::HostProviders { server_id, entries, config } => {
+                if state.settings_target_server_id() == Some(&server_id) {
+                    state.provider_settings.busy = false;
+                    match config {
+                        Ok(config) => state.provider_settings.config = Some(config),
+                        Err(error) => state.provider_settings.error = Some(error),
+                    }
+                    state.host_providers = Some(entries);
+                }
+            }
+            BridgeEvent::ConnectedHosts { server_id, result } => {
+                crate::state::apply_connected_hosts(state, server_id, result);
+            }
+            BridgeEvent::ConnectedHostChange { server_id, result } => {
+                crate::state::apply_connected_host_change(state, server_id, result);
+            }
+            BridgeEvent::HostProviderChange { server_id, result, removed } => {
+                if state.settings_target_server_id() == Some(&server_id) {
+                    let settings = &mut state.provider_settings;
+                    settings.busy = false;
+                    match result {
+                        Err(error) => settings.error = Some(error),
+                        Ok(config) => {
+                            if let Some(config) = config {
+                                if let Some(id) = &settings.selected
+                                    && config[id]["additionalModels"].as_array().is_some_and(|models|
+                                        models.iter().any(|m| m["id"] == settings.model_id.text.trim()))
+                                {
+                                    settings.model_id = rune::TextEdit::default();
+                                    settings.model_label = rune::TextEdit::default();
+                                }
+                                settings.config = Some(config);
+                            }
+                            if removed {
+                                settings.select(None);
+                            }
+                            if state.settings_online()
+                                && crate::state::send_host_command(
+                                    state,
+                                    BridgeCommand::FetchHostProviders { server_id },
+                                )
+                            {
+                                state.provider_settings.busy = true;
+                            } else {
+                                state.provider_settings.error =
+                                    Some("ホストが利用できません".into());
+                            }
+                            if state.managed_host.is_none() {
+                                composer::request_catalog(state);
+                            }
+                        }
+                    }
+                }
+            }
             BridgeEvent::ConnectionChanged(status) => {
                 let connected = matches!(status, ConnectionStatus::Connected { .. });
                 let disconnected_reason = match &status {
@@ -276,12 +359,16 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.clear_tracks();
                 state.connection = status;
                 if !connected {
+                    state.remote_settings = Default::default();
                     crate::import_session::disconnected(state);
                     state.attention.disconnected();
                     state.support.disconnected();
                     state.confirm_restart = false;
                 }
                 if connected {
+                    if state.page == crate::state::Page::Settings && state.managed_host.is_some() {
+                        state.refresh_settings_host();
+                    }
                     if state.page == crate::state::Page::Schedules {
                         state.schedules_refresh();
                     }
@@ -1039,14 +1126,14 @@ mod host_tests {
             rt.update(|state, _| crate::state::request_daemon_update(state));
             deliver(
                 &mut rt,
-                BridgeEvent::DaemonUpdateProgress(DaemonUpdatePhase::Installing),
+                BridgeEvent::DaemonUpdateProgress { server_id: "server".into(), phase: DaemonUpdatePhase::Installing },
             );
             deliver(&mut rt, handshake("server", "1"));
             assert_eq!(
                 rt.state.daemon_action,
                 DaemonAction::Updating(DaemonUpdatePhase::Installing)
             );
-            deliver(&mut rt, BridgeEvent::DaemonUpdate(Ok("2".into())));
+            deliver(&mut rt, BridgeEvent::DaemonUpdate { server_id: "server".into(), result: Ok("2".into()) });
             assert_eq!(
                 rt.state.daemon_action,
                 DaemonAction::AwaitingUpdateRestart("2".into())
@@ -1099,7 +1186,21 @@ mod host_tests {
             ..Default::default()
         };
         deliver(&mut rt, BridgeEvent::ServerInfo(info.clone()));
-        deliver(&mut rt, BridgeEvent::HostProviders(snapshot.clone()));
+        let response = |id: &str| BridgeEvent::HostProviders {
+            server_id: id.into(),
+            entries: snapshot.clone(),
+            config: Ok(serde_json::json!({})),
+        };
+        deliver(&mut rt, response("other"));
+        assert!(rt.state.host_providers.is_none());
+        assert!(rt.state.provider_settings.config.is_none());
+        deliver(&mut rt, BridgeEvent::HostProviderChange {
+            server_id: "other".into(),
+            result: Ok(Some(serde_json::json!({"other":{}}))),
+            removed: true,
+        });
+        assert!(rt.state.provider_settings.config.is_none());
+        deliver(&mut rt, response("server"));
         assert_eq!(rt.state.host_providers, Some(snapshot));
         rt.update(|state, _| request_daemon_restart(state));
         deliver(&mut rt, BridgeEvent::ServerInfo(info.clone()));
@@ -1107,7 +1208,7 @@ mod host_tests {
             rt.state.daemon_action,
             DaemonAction::Restarting(_)
         ));
-        deliver(&mut rt, BridgeEvent::DaemonRestart(Ok(())));
+        deliver(&mut rt, BridgeEvent::DaemonRestart { server_id: "server".into(), result: Ok(()) });
         assert!(matches!(
             rt.state.daemon_action,
             DaemonAction::Restarting(_)

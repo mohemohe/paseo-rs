@@ -19,6 +19,8 @@ use tokio::{
 
 pub(crate) struct Identity {
     pub client_id: String,
+    pub via_session_id: Option<String>,
+    pub host_link: bool,
     pub client_type: ClientType,
     pub client_info: Option<Box<HelloClientInfo>>,
     pub app_version: Option<String>,
@@ -88,6 +90,11 @@ impl Drop for Attachment {
         }
         self.registry.changes.send_replace(());
         if !session.sockets.is_empty() {
+            return;
+        }
+        // A virtual socket belongs to one route. It cannot reconnect independently.
+        if session.summary.via_session_id.is_some() {
+            sessions.remove(&self.key);
             return;
         }
         let deadline = Instant::now() + *self.registry.retention.lock().expect("retention");
@@ -172,6 +179,7 @@ impl Registry {
                 expiry: None,
             }
         };
+        ctx.hosts.set_session_id(session.summary.session_id.clone());
         session.sockets.insert(id);
         sessions.insert(key.clone(), session);
         self.changes.send_replace(());
@@ -370,6 +378,7 @@ impl Identity {
             ),
             app_version,
             transport: match self.peer_ip {
+                _ if self.via_session_id.is_some() => DaemonSessionTransport::Via,
                 None => DaemonSessionTransport::LocalIpc,
                 Some(ip) if ip.is_loopback() => DaemonSessionTransport::Local,
                 Some(_) => DaemonSessionTransport::Direct,
@@ -377,8 +386,8 @@ impl Identity {
             remote_ip: nullable(self.peer_ip.map(|ip| ip.to_string())),
             ip_source: nullable(self.peer_ip.map(|_| DaemonSessionIpSource::Direct)),
             auth_method: OptionalNullable::Value(auth.into()),
-            via_session_id: None,
-            serves_host_link: None,
+            via_session_id: self.via_session_id,
+            serves_host_link: self.host_link.then_some(true),
             permissions: self.permissions,
             socket_count: 0,
         };

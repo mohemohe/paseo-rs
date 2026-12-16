@@ -1042,6 +1042,11 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "visible-error",
             "onboarding",
             "settings",
+            "settings-host-picker",
+            "settings-connected-hosts",
+            "settings-remote-daemon",
+            "settings-remote-plugins",
+            "provider-detail",
             "settings-plugins",
             "history",
             "schedules-empty",
@@ -1082,7 +1087,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
         let mut rt = runtime(state);
         rt.frame(0.0);
         assert!(rt.find("paseo-root").is_some(), "{name} renders the root");
-        if name.starts_with("settings") {
+        if name.starts_with("settings") || name == "provider-detail" {
             assert!(rt.find("settings-back").is_some(), "{name} can go back");
             assert!(rt.find("settings-sidebar").is_some());
             assert!(rt.find("navigation-pane").is_none());
@@ -1092,7 +1097,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
                 assert!(rt.find("settings-general").is_some(), "{name} opens 一般");
                 assert!(rt.find("settings-app-version").is_none());
                 assert!(rt.find("plugin-panel").is_none());
-            } else {
+            } else if name == "settings-plugins" {
                 assert!(
                     rt.find("plugin-panel").is_some(),
                     "{name} renders plugin settings"
@@ -1104,6 +1109,16 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
                 assert!(rt.find("plugin-directory-local-example").is_some());
                 assert!(rt.find("plugin-runtime-panels-local-example").is_some());
                 assert!(rt.find("plugin-log-local-example-2").is_some());
+            } else {
+                let expected = match name {
+                    "settings-host-picker" => "settings-host-option-self",
+                    "provider-detail" => "provider-detail",
+                    "settings-connected-hosts" => "connected-host-add",
+                    "settings-remote-daemon" => "settings-daemon",
+                    "settings-remote-plugins" => "plugin-remote-list",
+                    _ => panic!("unhandled settings scene {name}"),
+                };
+                assert!(rt.find(expected).is_some(), "{name} renders {expected}");
             }
             continue;
         }
@@ -4445,9 +4460,7 @@ fn plugin_gallery_requires_confirmation_and_sends_device_decisions_to_the_right_
     };
     state.server_info = Some(ServerInfoView {
         server_id: "test-host".into(),
-        hostname: None,
-        version: None,
-        features: Default::default(),
+        ..Default::default()
     });
     state.client_plugins.insert("local-example".into());
     let (commands, received) = std::sync::mpsc::channel();

@@ -1,0 +1,274 @@
+use super::*;
+use paseo_protocol::{ConnectedHost, HostDirectory};
+
+#[derive(Default)]
+pub(crate) struct HostManagement {
+    pub picker_open: bool,
+    pub adding: bool,
+    pub connection: TextEdit,
+    pub label: TextEdit,
+    pub removing: Option<String>,
+    pub pending: bool,
+    pub error: Option<String>,
+}
+
+impl HostManagement {
+    pub(super) fn close_dialog(&mut self) {
+        self.adding = false;
+        self.removing = None;
+        self.connection = TextEdit::new("");
+        self.label = TextEdit::new("");
+    }
+}
+
+/// Never mix routed capabilities or plugin config with the workspace runtime.
+#[derive(Default)]
+pub(crate) struct RemoteSettings {
+    pub info: Option<ServerInfoView>,
+    pub plugins_enabled: Option<bool>,
+    pub busy: bool,
+    pub error: Option<String>,
+    pub confirm_update: bool,
+}
+
+impl ServerInfoView {
+    pub(crate) fn version_mismatch(&self) -> bool {
+        self.version
+            .as_deref()
+            .is_some_and(|version| !version.is_empty() && version != env!("CARGO_PKG_VERSION"))
+    }
+}
+
+impl State {
+    pub fn settings_target_server_id(&self) -> Option<&str> {
+        self.managed_host.as_deref().or_else(|| host_id(self))
+    }
+
+    pub(crate) fn settings_supports(&self, feature: &str) -> bool {
+        if self.managed_host.is_some() {
+            self.remote_settings
+                .info
+                .as_ref()
+                .is_some_and(|info| info.features.contains(feature))
+        } else {
+            self.host_supports(feature)
+        }
+    }
+
+    pub(crate) fn selected_remote(&self) -> Option<&ConnectedHost> {
+        let id = self.managed_host.as_ref()?;
+        self.connected_hosts
+            .iter()
+            .filter(|h| h.server_id.as_option() == Some(id))
+            .max_by_key(|h| h.enabled && h.status == paseo_protocol::HostStatus::Online)
+    }
+
+    pub(crate) fn settings_online(&self) -> bool {
+        self.is_connected()
+            && (self.managed_host.is_none()
+                || self
+                    .selected_remote()
+                    .is_some_and(|h| h.enabled && h.status == paseo_protocol::HostStatus::Online))
+    }
+
+    pub(super) fn reset_settings_name(&mut self) {
+        let name = self
+            .settings_target_server_id()
+            .and_then(|id| custom_host_label(self, id))
+            .unwrap_or_default();
+        self.host_name = TextEdit::new(name);
+    }
+
+    pub(crate) fn select_settings_host(&mut self, id: Option<String>) {
+        self.host_management.picker_open = false;
+        if id == self.managed_host {
+            return;
+        }
+        self.managed_host = id;
+        self.remote_settings = RemoteSettings::default();
+        self.daemon_action = DaemonAction::Idle;
+        self.restart_deadline = None;
+        self.confirm_restart = false;
+        self.pending_plugin_removal = None;
+        self.reset_settings_name();
+        self.host_providers = None;
+        self.provider_settings = ProviderSettings::default();
+        self.sync_settings_screen();
+        self.refresh_settings_host();
+    }
+
+    pub(crate) fn refresh_settings_host(&mut self) {
+        if self.managed_host.is_some() {
+            self.request_remote_settings(None);
+        } else if self.settings_section == SettingsSection::Plugins {
+            send_host_command(self, BridgeCommand::RefreshPlugins);
+        }
+        if self.settings_section == SettingsSection::Providers {
+            request_host_providers(self);
+        }
+    }
+
+    pub(super) fn request_remote_settings(&mut self, enabled: Option<bool>) {
+        let Some(server_id) = self.managed_host.clone() else {
+            return;
+        };
+        if self.remote_settings.busy {
+            return;
+        }
+        let command = match enabled {
+            Some(enabled) => BridgeCommand::SetRemotePluginsEnabled { server_id, enabled },
+            None => BridgeCommand::FetchRemoteSettings { server_id },
+        };
+        let sent = self.settings_online() && send_host_command(self, command);
+        self.remote_settings.busy = sent;
+        self.remote_settings.error = (!sent).then(|| "ホストが利用できません".into());
+    }
+}
+
+pub(crate) fn apply_connected_hosts(
+    state: &mut State,
+    server_id: String,
+    result: Result<HostDirectory, String>,
+) {
+    if host_id(state) != Some(&server_id) || !state.host_supports("connectedHosts") {
+        return;
+    }
+    match result {
+        Ok(directory) => {
+            let was_online = state.settings_online();
+            state.connected_hosts = directory.hosts;
+            if let Some(id) = &state.host_management.removing
+                && !state
+                    .connected_hosts
+                    .iter()
+                    .any(|h| &h.registration_id == id)
+            {
+                state.host_management.removing = None;
+            }
+            if state.managed_host.is_some() {
+                if state.selected_remote().is_none() {
+                    state.select_settings_host(None);
+                } else if !state.settings_online() {
+                    state.remote_settings = RemoteSettings::default();
+                } else if !was_online {
+                    state.refresh_settings_host();
+                }
+            }
+        }
+        Err(error) => state.host_management.error = Some(error),
+    }
+}
+
+pub(crate) fn apply_connected_host_change(
+    state: &mut State,
+    server_id: String,
+    result: Result<(), String>,
+) {
+    if host_id(state) != Some(&server_id) || !state.host_supports("connectedHosts") {
+        return;
+    }
+    let form = &mut state.host_management;
+    form.pending = false;
+    form.error = result.err();
+    if form.error.is_none() {
+        form.close_dialog();
+    }
+}
+
+// Registry mutations always belong to the managing daemon, even with a remote selection.
+fn send_change(state: &mut State, command: impl FnOnce(String) -> BridgeCommand) {
+    if state.host_management.pending || !state.host_supports("connectedHosts") {
+        return;
+    }
+    let Some(id) = host_id(state) else {
+        return;
+    };
+    let sent = send_host_command(state, command(id.to_owned()));
+    state.host_management.pending = sent;
+    state.host_management.error = (!sent).then(|| "ホストが利用できません".into());
+}
+
+pub(crate) fn open_add_host(state: &mut State) {
+    if !state.host_management.pending {
+        state.host_management = HostManagement {
+            adding: true,
+            ..Default::default()
+        };
+    }
+}
+
+pub(crate) fn submit_connected_host(state: &mut State) {
+    let form = &state.host_management;
+    let connection = form.connection.text.trim().to_owned();
+    if connection.is_empty() {
+        return;
+    }
+    let label = form.label.text.trim();
+    let label = (!label.is_empty()).then(|| label.to_owned());
+    send_change(state, |server_id| BridgeCommand::AddConnectedHost {
+        server_id,
+        connection,
+        label,
+    });
+}
+
+pub(crate) fn toggle_connected_host(state: &mut State, registration_id: String, enabled: bool) {
+    send_change(state, |server_id| BridgeCommand::UpdateConnectedHost {
+        server_id,
+        registration_id,
+        enabled: Some(enabled),
+        label: None,
+    });
+}
+
+pub(crate) fn remove_connected_host(state: &mut State) {
+    if let Some(registration_id) = state.host_management.removing.clone() {
+        send_change(state, |server_id| BridgeCommand::RemoveConnectedHost {
+            server_id,
+            registration_id,
+        });
+    }
+}
+
+pub(crate) fn sample_connected_hosts() -> Vec<ConnectedHost> {
+    use paseo_protocol::{HostSource, HostStatus, OptionalNullable, RequiredNullable};
+    [
+        (
+            "reg-online",
+            "c72436db-3060-4b9b-94fe-f8f9c3e33388",
+            "Build server",
+            "build.local:6767",
+            HostStatus::Online,
+        ),
+        (
+            "reg-offline",
+            "fe04c228-48f3-470b-96a8-77075faee917",
+            "Studio Mac",
+            "studio.local:6767",
+            HostStatus::Offline,
+        ),
+    ]
+    .into_iter()
+    .map(
+        |(registration_id, id, label, target, status)| ConnectedHost {
+            registration_id: registration_id.into(),
+            server_id: RequiredNullable::value(id.into()),
+            label: RequiredNullable::value(label.into()),
+            source: HostSource {
+                id: "manual".into(),
+                key: id.into(),
+            },
+            metadata: Default::default(),
+            enabled: true,
+            status,
+            target_description: target.into(),
+            last_online_at: RequiredNullable::null(),
+            next_retry_at: RequiredNullable::null(),
+            error: RequiredNullable::null(),
+            version: OptionalNullable::Value("0.20.3".into()),
+            permissions: None,
+            connected_at: OptionalNullable::Missing,
+        },
+    )
+    .collect()
+}

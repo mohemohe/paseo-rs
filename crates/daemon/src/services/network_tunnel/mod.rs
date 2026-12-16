@@ -1,0 +1,263 @@
+mod destination_policy;
+mod detection;
+pub(crate) mod listeners;
+mod session;
+pub(crate) mod ticket_store;
+
+use super::DaemonServices;
+use crate::{integrations::NetworkInterfaces, router::SessionContext};
+use detection::Tailnet;
+use listeners::Manager;
+use paseo_core::{ListenTarget, parse_listen_string, split_listen};
+use paseo_protocol::{
+    DaemonTailscaleSetRequestPayload, DaemonTailscaleSetResponsePayload, ExtraListener,
+    SessionOutboundMessage as Response, TailscaleStatus,
+};
+use std::{net::SocketAddr, sync::Arc, time::SystemTime};
+use ticket_store::{Identity, TicketStore};
+use tokio::sync::Mutex;
+use tokio::sync::mpsc;
+
+pub(crate) struct Network {
+    pub(crate) tickets: Mutex<TicketStore>,
+    interfaces: Arc<dyn NetworkInterfaces>,
+    listeners: Arc<Manager>,
+    changes: Mutex<ListenerState>,
+}
+
+#[derive(Default)]
+struct ListenerState {
+    startup: String,
+    stopped: bool,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct ListenerCheck(Arc<Manager>);
+
+impl ListenerCheck {
+    pub(super) async fn owns(&self, host: &str, port: u16) -> std::io::Result<bool> {
+        if !self.0.has_port(port) {
+            return Ok(false);
+        }
+        let host = host.trim_matches(['[', ']']);
+        let addresses: Vec<_> = tokio::net::lookup_host((host, port)).await?.collect();
+        Ok(self.0.owns_destination(&addresses))
+    }
+}
+
+impl Network {
+    pub(super) fn new(interfaces: Arc<dyn NetworkInterfaces>, main: Option<SocketAddr>) -> Self {
+        Self {
+            tickets: Mutex::default(),
+            interfaces,
+            listeners: Arc::new(Manager::new(main)),
+            changes: Mutex::default(),
+        }
+    }
+    pub(crate) async fn issue(
+        &self,
+        services: &DaemonServices,
+        ctx: &SessionContext,
+        request_id: String,
+    ) {
+        let identity = Identity {
+            principal_id: services
+                .server_info()
+                .source_id
+                .clone()
+                .unwrap_or_else(|| "owner".into()),
+            permissions: ctx.host_identity().1.to_vec(),
+            session_id: ctx.connection_id(),
+        };
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        let payload = self.tickets.lock().await.issue(request_id, identity, now);
+        ctx.send_session(Response::NetworkTunnelCreateTicketResponse {
+            payload: Box::new(payload),
+        })
+        .await;
+    }
+    pub(crate) async fn start(
+        &self,
+        listen: &str,
+        mut extras: Vec<String>,
+        services: &DaemonServices,
+    ) -> mpsc::Receiver<listeners::Accepted> {
+        // Some in-process callers pass only the previously allocated main address.
+        if self.listeners.main.is_some()
+            && !services.launch_options().listen_override
+            && listen == services.bound_listen()
+        {
+            let home = services.paseo_home.clone();
+            if let Ok(Some(saved)) = tokio::task::spawn_blocking(move || {
+                let config = paseo_core::read_persisted_config(&home, false).ok()?;
+                split_listen(config.daemon?.listen.as_deref()?).ok()
+            })
+            .await
+            {
+                extras.extend(saved.into_iter().skip(1));
+            }
+        }
+        let (sender, receiver) = mpsc::channel(32);
+        self.listeners.sender.set(sender).expect("one accept loop");
+        services
+            .workspace
+            .tunnels()
+            .set_listener_check(ListenerCheck(self.listeners.clone()));
+        self.changes.lock().await.startup = listen.to_owned();
+        for address in extras {
+            self.listeners.add(address).await;
+        }
+        receiver
+    }
+
+    pub(crate) fn extra_local_addrs(&self) -> Vec<SocketAddr> {
+        self.listeners.extras()
+    }
+
+    pub(crate) fn restart_listen(&self, main: &str) -> String {
+        let mut listen = main.to_owned();
+        for extra in self.listeners.status() {
+            listen.push(',');
+            listen.push_str(&extra.address);
+        }
+        listen
+    }
+
+    pub(crate) async fn shutdown(&self) {
+        self.tickets.lock().await.clear();
+        let mut state = self.changes.lock().await;
+        state.stopped = true;
+        self.listeners.remove(|_| true).await;
+    }
+    async fn inspect(&self) -> Result<Tailnet, String> {
+        let source = self.interfaces.clone();
+        tokio::task::spawn_blocking(move || Tailnet::inspect(source.as_ref()))
+            .await
+            .map_err(|_| "Tailscale is unavailable".into())
+    }
+    pub(crate) async fn status(
+        &self,
+        services: &DaemonServices,
+        ctx: &SessionContext,
+    ) -> (TailscaleStatus, Vec<ExtraListener>) {
+        let net = self.inspect().await.unwrap_or_default();
+        self.listeners.describe(&net, services, ctx)
+    }
+    pub(crate) async fn set(
+        &self,
+        services: &DaemonServices,
+        ctx: &SessionContext,
+        request: DaemonTailscaleSetRequestPayload,
+    ) {
+        let mut removed = Vec::new();
+        let mut disconnect = false;
+        let result = async {
+            let net = self.inspect().await?;
+            let state = self.changes.lock().await;
+            let manager = &self.listeners;
+            let (status, extras) = manager.describe(&net, services, ctx);
+            let main = manager
+                .main
+                .filter(|_| !state.stopped && status.locked_by.is_none())
+                .ok_or_else(|| "Tailscale listen address cannot be changed".to_owned())?;
+            let confirmation_required = !request.enabled
+                && request.confirmed != Some(true)
+                && status.disconnects_current_connection == Some(true);
+            let already_enabled = request.enabled && extras.iter().any(|e| net.matches(&e.address));
+            if !confirmation_required && !already_enabled {
+                let add = if request.enabled {
+                    let ip = *net.addresses.first().ok_or("Tailscale is not running")?;
+                    Some(SocketAddr::new(ip, main.port()).to_string())
+                } else {
+                    None
+                };
+                let startup = state.startup.clone();
+                let saved = add.clone();
+                let network = net.clone();
+                services
+                    .daemon_config
+                    .update_listen(move |persisted| {
+                        updated_listen(persisted.unwrap_or(&startup), saved, &network)
+                    })
+                    .await?;
+                if let Some(address) = add {
+                    manager.add(address).await;
+                } else {
+                    disconnect = status.disconnects_current_connection == Some(true);
+                    removed = manager.remove(|address| net.matches(address)).await;
+                }
+            }
+            let (tailscale, extra_listeners) = manager.describe(&net, services, ctx);
+            Ok::<_, String>(DaemonTailscaleSetResponsePayload {
+                request_id: request.request_id.clone(),
+                confirmation_required,
+                tailscale,
+                extra_listeners,
+            })
+        }
+        .await;
+        match result {
+            Ok(payload) => {
+                ctx.send_session(Response::DaemonTailscaleSetResponse {
+                    payload: Box::new(payload),
+                })
+                .await;
+            }
+            Err(error) => {
+                ctx.send_handler_error(request.request_id, "daemon.tailscale.set.request", &error)
+                    .await;
+            }
+        };
+        // Queue a close behind the response so transport drains the writer.
+        if disconnect {
+            ctx.outbound().send_close(1001, "Listener stopped").await;
+        }
+        drop(removed);
+    }
+}
+impl Manager {
+    fn describe(
+        &self,
+        net: &Tailnet,
+        services: &DaemonServices,
+        ctx: &SessionContext,
+    ) -> (TailscaleStatus, Vec<ExtraListener>) {
+        let extras = self.status();
+        (
+            net.status(
+                self.main,
+                services.launch_options().listen_override,
+                ctx.local_endpoint,
+                &extras,
+            ),
+            extras,
+        )
+    }
+}
+
+fn updated_listen(
+    listen: &str,
+    saved: Option<String>,
+    network: &Tailnet,
+) -> Result<String, String> {
+    let mut entries = split_listen(listen).map_err(|e| e.to_string())?;
+    if let Some(address) = saved {
+        if matches!(
+            parse_listen_string(&entries[0]),
+            Ok(ListenTarget::Pipe { .. } | ListenTarget::Socket { .. })
+        ) {
+            return Err("The configured main listener is a socket".into());
+        }
+        if !entries[1..].contains(&address) {
+            entries.push(address);
+        }
+    } else {
+        let mut extras = entries.split_off(1);
+        extras.retain(|a| !network.matches(a));
+        entries.extend(extras);
+    }
+    Ok(entries.join(","))
+}

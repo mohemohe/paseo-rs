@@ -166,6 +166,8 @@ impl Fixture {
         let daemon = start(
             &root,
             DaemonIntegrations {
+                network_interfaces: std::sync::Arc::new(paseo_daemon::integrations::OfflineNetworkInterfaces::default()),
+                tunnels: Vec::new(),
                 gh_program,
                 ssh_program: "/nonexistent/paseo-tests/ssh".into(),
                 glab_program: "/nonexistent/paseo-tests/glab".into(),

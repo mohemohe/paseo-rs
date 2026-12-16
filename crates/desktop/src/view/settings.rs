@@ -6,6 +6,7 @@
 mod about;
 mod appearance;
 mod chat;
+mod connected_hosts;
 mod daemon;
 mod gallery;
 mod general;
@@ -48,15 +49,29 @@ pub(super) fn settings_page(
         SettingsSection::Notifications => notifications::notifications_page(state, t),
         SettingsSection::Shortcuts => shortcuts::shortcuts_page(state, t),
         SettingsSection::About => about::about_page(t),
-        SettingsSection::Providers => providers::providers_page(state, t),
-        SettingsSection::Projects => projects::projects_page(state, t),
-        SettingsSection::Usage => usage::usage_page(state, t),
         SettingsSection::Appearance => {
             appearance::appearance_page(state, t, system_dark, kit, layer)
         }
+        _ if state.managed_host.is_some() && !state.settings_online() => page(
+            "settings-host-offline",
+            &host::selected_label(state),
+            None,
+            t,
+        )
+        .child(remote_placeholder("このホストはオフラインです", t)),
+        SettingsSection::Providers => providers::providers_page(state, t, kit, layer),
+        SettingsSection::Projects if state.managed_host.is_some() => {
+            page("settings-projects", "プロジェクト", None, t).child(remote_unavailable(t))
+        }
+        SettingsSection::Usage if state.managed_host.is_some() => {
+            page("settings-usage", "使用状況", None, t).child(remote_unavailable(t))
+        }
+        SettingsSection::Projects => projects::projects_page(state, t),
+        SettingsSection::Usage => usage::usage_page(state, t),
         SettingsSection::Daemon => daemon::daemon_page(state, t, kit, layer),
         SettingsSection::Plugins => plugins_page(state, t, kit, layer),
     };
+    connected_hosts::dialogs(state, t, kit, layer);
     let mut detail = col()
         .key("settings-detail")
         .grow(1.0)
@@ -91,11 +106,17 @@ pub(super) fn settings_page(
         .label("Settings")
         .w_full()
         .h_full()
-        .child(settings_sidebar(state, t, chrome))
+        .child(settings_sidebar(state, t, chrome, kit, layer))
         .child(detail)
 }
 
-fn settings_sidebar(state: &State, t: &Theme, chrome: Chrome) -> El {
+fn settings_sidebar(
+    state: &State,
+    t: &Theme,
+    chrome: Chrome,
+    kit: &rune_kit::Kit,
+    layer: &mut Vec<El>,
+) -> El {
     col()
         .key("settings-sidebar")
         .role("navigation")
@@ -180,7 +201,7 @@ fn settings_sidebar(state: &State, t: &Theme, chrome: Chrome) -> El {
                 .child(nav_group(
                     "settings-group-host",
                     "ホスト",
-                    Some(host::header(state, t)),
+                    Some(host::header(state, t, kit, layer)),
                     &[
                         (SettingsSection::Providers, "プロバイダー", &icons::BOT),
                         (
@@ -650,6 +671,14 @@ fn sidebar_footer_rows(state: &State, t: &Theme) -> Vec<El> {
     rows
 }
 
+fn remote_unavailable(t: &Theme) -> El {
+    remote_placeholder("リモートホストではまだ利用できません", t)
+}
+
+fn remote_placeholder(message: &str, t: &Theme) -> El {
+    value_text("settings-remote-unavailable", message, t).role("status")
+}
+
 fn plugins_page(state: &State, t: &Theme, kit: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
     let mut page = page(
         "plugin-panel",
@@ -658,6 +687,13 @@ fn plugins_page(state: &State, t: &Theme, kit: &rune_kit::Kit, layer: &mut Vec<E
         t,
     )
     .label("Plugin settings");
+
+    if state.managed_host.is_some() {
+        return page.child(gallery::remote_controls(state, t)).child(
+            section("plugin-remote-list", "インストール済みプラグインとギャラリー", t)
+                .child(remote_unavailable(t)),
+        );
+    }
 
     if state.live_mode && !state.is_connected() {
         page.push_child(

@@ -16,6 +16,7 @@ pub(crate) mod agent_skills;
 pub(crate) mod browser;
 pub(crate) mod clients;
 mod collation;
+pub(crate) mod connected_hosts;
 pub(crate) mod daemon_config;
 mod directory_sync;
 pub(crate) mod events;
@@ -24,6 +25,7 @@ pub(crate) mod file_explorer;
 pub(crate) mod fs_entries;
 pub(crate) mod fs_watch;
 pub(crate) mod git;
+pub(crate) mod network_tunnel;
 pub(crate) mod plugin;
 pub(crate) mod process;
 pub(crate) mod provider_installation;
@@ -31,6 +33,7 @@ pub(crate) mod push;
 pub(crate) mod schedule;
 pub(crate) mod suggestions;
 pub(crate) mod text_match;
+pub(crate) mod tunnels;
 pub(crate) mod upload;
 pub(crate) mod usage;
 pub(crate) mod workspace;
@@ -77,7 +80,6 @@ pub(crate) struct ExtraListener {
 
 pub(crate) struct LaunchState {
     pub(crate) main_tcp: Option<(String, u16)>,
-    pub(crate) extra_listeners: Vec<Arc<ExtraListener>>,
     pub(crate) password: Arc<password::PasswordStore>,
     pub(crate) local_credential: String,
     pub(crate) options: crate::DaemonLaunchOptions,
@@ -89,6 +91,7 @@ pub(crate) struct DaemonServices {
     pub(crate) password: Arc<password::PasswordStore>,
     launch: LaunchState,
     started: std::time::Instant,
+    pub(crate) network: network_tunnel::Network,
     listen: String,
     pub(crate) clients: Arc<clients::Registry>,
     pub(crate) browser: browser::BrowserToolsBroker,
@@ -101,6 +104,7 @@ pub(crate) struct DaemonServices {
     pub(crate) provider_installation: provider_installation::ProviderInstallationService,
     pub(crate) agent_skills: agent_skills::AgentSkills,
     pub(crate) daemon_config: daemon_config::DaemonConfigStore,
+    pub(crate) connected_hosts: Arc<connected_hosts::ConnectedHostsService>,
     /// Plugin mutations share this gate and serialize internally. Skill config writes
     /// take exclusive access so both services read the latest config before saving.
     pub(crate) config_gate: Arc<tokio::sync::RwLock<()>>,
@@ -124,11 +128,11 @@ impl DaemonServices {
     pub(crate) fn bound_listen(&self) -> &str {
         &self.listen
     }
-    pub(crate) fn extra_listeners(&self) -> &[Arc<ExtraListener>] {
-        &self.launch.extra_listeners
-    }
     pub(crate) fn started_at(&self) -> &str {
         &self.launch.started_at
+    }
+    pub(crate) fn shared_server_info(&self) -> Arc<paseo_protocol::ServerInfoStatusPayload> {
+        self.launch.server_info.clone()
     }
     pub(crate) fn server_info(&self) -> &paseo_protocol::ServerInfoStatusPayload {
         &self.launch.server_info
@@ -160,6 +164,7 @@ impl DaemonServices {
             Arc::clone(&events),
         );
         let mut workspace = WorkspaceService::new(paseo_home.clone(), &registries, git);
+        workspace.configure_tunnels(integrations.tunnels);
         let agent = AgentService::new(
             paseo_home.clone(),
             &registries,
@@ -183,6 +188,14 @@ impl DaemonServices {
             &launch,
         );
         Self {
+            connected_hosts: connected_hosts::ConnectedHostsService::new(
+                &paseo_home,
+                &launch.server_info,
+            ),
+            network: network_tunnel::Network::new(
+                integrations.network_interfaces,
+                listen.parse().ok(),
+            ),
             clients: Arc::clone(&launch.password.clients),
             password: Arc::clone(&launch.password),
             launch,
@@ -220,6 +233,8 @@ impl DaemonServices {
     }
 
     pub(crate) async fn shutdown_plugins(&self) {
+        self.network.shutdown().await;
+        self.connected_hosts.shutdown().await;
         self.plugin.shutdown().await;
     }
 

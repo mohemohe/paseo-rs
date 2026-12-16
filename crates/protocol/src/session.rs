@@ -7,12 +7,14 @@ use crate::browser::*;
 use crate::checkout::*;
 use crate::events::*;
 use crate::forge::CheckoutPrStatusPayload;
+use crate::hosts::*;
 use crate::json::{OptionalNullable, RequiredNullable, parse_wire_json};
 use crate::paseo_worktree::*;
 use crate::plugin::*;
 use crate::project_add::*;
 use crate::project_config::*;
 use crate::timeline::*;
+use crate::tunnels::*;
 use crate::usage::*;
 use crate::validated::{MaxUtf16String, NonEmptyString, TrimmedNonEmptyString};
 use crate::workspace::*;
@@ -1695,6 +1697,40 @@ pub enum SessionInboundMessage {
     },
     #[serde(rename = "get_daemon_config_request")]
     GetDaemonConfig(Box<GetDaemonConfigRequestPayload>),
+    #[serde(rename = "hosts.list.request")]
+    HostsList(Box<HostsListRequestPayload>),
+    #[serde(rename = "hosts.add.request")]
+    HostsAdd(Box<HostsAddRequestPayload>),
+    #[serde(rename = "hosts.update.request")]
+    HostsUpdate(Box<HostsUpdateRequestPayload>),
+    #[serde(rename = "hosts.remove.request")]
+    HostsRemove(Box<HostsRemoveRequestPayload>),
+    #[serde(rename = "hosts.route.open.request")]
+    HostsRouteOpen(Box<HostsRouteOpenRequestPayload>),
+    #[serde(rename = "hosts.link.open.request")]
+    HostsLinkOpen(Box<HostsLinkOpenRequestPayload>),
+    #[serde(rename = "hosts.route.frame.request")]
+    HostsRouteFrame(Box<HostsRouteFrameRequestPayload>),
+    #[serde(rename = "hosts.route.close.request")]
+    HostsRouteClose(Box<HostsRouteCloseRequestPayload>),
+    #[serde(rename = "hosts.link.ack.request")]
+    HostsLinkAck(Box<HostsLinkAckRequestPayload>),
+    #[serde(rename = "tunnel.providers.list.request")]
+    TunnelProvidersList(Box<TunnelProvidersListRequestPayload>),
+    #[serde(rename = "tunnel.exposures.list.request")]
+    TunnelExposuresList(Box<TunnelExposuresListRequestPayload>),
+    #[serde(rename = "tunnel.exposure.open.request")]
+    TunnelExposureOpen(Box<TunnelExposureOpenRequestPayload>),
+    #[serde(rename = "tunnel.exposure.close.request")]
+    TunnelExposureClose(Box<TunnelExposureCloseRequestPayload>),
+    #[serde(rename = "workspace.script.tunnel.open.request")]
+    WorkspaceScriptTunnelOpen(Box<WorkspaceScriptTunnelOpenRequestPayload>),
+    #[serde(rename = "workspace.script.tunnel.close.request")]
+    WorkspaceScriptTunnelClose(Box<WorkspaceScriptTunnelCloseRequestPayload>),
+    #[serde(rename = "network.tunnel.create_ticket.request")]
+    NetworkTunnelCreateTicket(Box<NetworkTunnelCreateTicketRequestPayload>),
+    #[serde(rename = "daemon.tailscale.set.request")]
+    DaemonTailscaleSet(Box<DaemonTailscaleSetRequestPayload>),
     #[serde(rename = "set_daemon_config_request")]
     SetDaemonConfig(Box<SetDaemonConfigRequestPayload>),
     #[serde(rename = "daemon.config.reload.request")]
@@ -2383,6 +2419,76 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "get_daemon_config_response")]
     GetDaemonConfigResponse {
         payload: Box<GetDaemonConfigResponsePayload>,
+    },
+    #[serde(rename = "hosts.list.response")]
+    HostsListResponse {
+        payload: Box<HostsListResponsePayload>,
+    },
+    #[serde(rename = "hosts.add.response")]
+    HostsAddResponse {
+        payload: Box<HostsAddResponsePayload>,
+    },
+    #[serde(rename = "hosts.update.response")]
+    HostsUpdateResponse {
+        payload: Box<HostsUpdateResponsePayload>,
+    },
+    #[serde(rename = "hosts.remove.response")]
+    HostsRemoveResponse {
+        payload: Box<HostsRemoveResponsePayload>,
+    },
+    #[serde(rename = "hosts.route.open.response")]
+    HostsRouteOpenResponse {
+        payload: Box<HostsRouteOpenResponsePayload>,
+    },
+    #[serde(rename = "hosts.link.open.response")]
+    HostsLinkOpenResponse {
+        payload: Box<HostsLinkOpenResponsePayload>,
+    },
+    #[serde(rename = "tunnel.providers.list.response")]
+    TunnelProvidersListResponse {
+        payload: Box<TunnelProvidersListResponsePayload>,
+    },
+    #[serde(rename = "tunnel.exposures.list.response")]
+    TunnelExposuresListResponse {
+        payload: Box<TunnelExposuresListResponsePayload>,
+    },
+    #[serde(rename = "tunnel.exposure.open.response")]
+    TunnelExposureOpenResponse {
+        payload: Box<TunnelExposureOpenResponsePayload>,
+    },
+    #[serde(rename = "tunnel.exposure.close.response")]
+    TunnelExposureCloseResponse {
+        payload: Box<TunnelExposureCloseResponsePayload>,
+    },
+    #[serde(rename = "workspace.script.tunnel.open.response")]
+    WorkspaceScriptTunnelOpenResponse {
+        payload: Box<WorkspaceScriptTunnelResponsePayload>,
+    },
+    #[serde(rename = "workspace.script.tunnel.close.response")]
+    WorkspaceScriptTunnelCloseResponse {
+        payload: Box<WorkspaceScriptTunnelResponsePayload>,
+    },
+    #[serde(rename = "network.tunnel.create_ticket.response")]
+    NetworkTunnelCreateTicketResponse {
+        payload: Box<NetworkTunnelCreateTicketResponsePayload>,
+    },
+    #[serde(rename = "daemon.tailscale.set.response")]
+    DaemonTailscaleSetResponse {
+        payload: Box<DaemonTailscaleSetResponsePayload>,
+    },
+    #[serde(rename = "hosts.changed")]
+    HostsChanged { payload: Box<HostsChangedPayload> },
+    #[serde(rename = "hosts.route.frame")]
+    HostsRouteFrame {
+        payload: Box<HostsRouteFramePayload>,
+    },
+    #[serde(rename = "hosts.route.closed")]
+    HostsRouteClosed {
+        payload: Box<HostsRouteClosedPayload>,
+    },
+    #[serde(rename = "tunnel.exposure.changed")]
+    TunnelExposureChanged {
+        payload: Box<TunnelExposureChangedPayload>,
     },
     #[serde(rename = "set_daemon_config_response")]
     SetDaemonConfigResponse {
@@ -4995,6 +5101,23 @@ pub fn read_ws_inbound(text: &str) -> WireDecodeResult<WireRead<WSInboundMessage
                         | "agent.skills.save_selection.request"
                         | "agent.skills.import_legacy_selection.request"
                         | "get_daemon_config_request"
+                        | "hosts.list.request"
+                        | "hosts.add.request"
+                        | "hosts.update.request"
+                        | "hosts.remove.request"
+                        | "hosts.route.open.request"
+                        | "hosts.link.open.request"
+                        | "hosts.route.frame.request"
+                        | "hosts.route.close.request"
+                        | "hosts.link.ack.request"
+                        | "tunnel.providers.list.request"
+                        | "tunnel.exposures.list.request"
+                        | "tunnel.exposure.open.request"
+                        | "tunnel.exposure.close.request"
+                        | "workspace.script.tunnel.open.request"
+                        | "workspace.script.tunnel.close.request"
+                        | "network.tunnel.create_ticket.request"
+                        | "daemon.tailscale.set.request"
                         | "set_daemon_config_request"
                         | "daemon.config.reload.request"
                         | "daemon.get_status.request"
@@ -5230,6 +5353,24 @@ pub fn read_ws_outbound(text: &str) -> WireDecodeResult<WireRead<WSOutboundMessa
                     | "agent.skills.save_selection.response"
                     | "agent.skills.import_legacy_selection.response"
                     | "get_daemon_config_response"
+                    | "hosts.list.response"
+                    | "hosts.add.response"
+                    | "hosts.update.response"
+                    | "hosts.remove.response"
+                    | "hosts.route.open.response"
+                    | "hosts.link.open.response"
+                    | "tunnel.providers.list.response"
+                    | "tunnel.exposures.list.response"
+                    | "tunnel.exposure.open.response"
+                    | "tunnel.exposure.close.response"
+                    | "workspace.script.tunnel.open.response"
+                    | "workspace.script.tunnel.close.response"
+                    | "network.tunnel.create_ticket.response"
+                    | "daemon.tailscale.set.response"
+                    | "hosts.changed"
+                    | "hosts.route.frame"
+                    | "hosts.route.closed"
+                    | "tunnel.exposure.changed"
                     | "set_daemon_config_response"
                     | "daemon.config.reload.response"
                     | "daemon.get_status.response"
@@ -5626,6 +5767,23 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
             Some(request_id)
         }
         SessionInboundMessage::GetDaemonConfig(payload) => Some(&payload.request_id),
+        SessionInboundMessage::HostsList(payload) => Some(&payload.request_id),
+        SessionInboundMessage::HostsAdd(payload) => Some(&payload.request_id),
+        SessionInboundMessage::HostsUpdate(payload) => Some(&payload.request_id),
+        SessionInboundMessage::HostsRemove(payload) => Some(&payload.request_id),
+        SessionInboundMessage::HostsRouteOpen(payload) => Some(&payload.request_id),
+        SessionInboundMessage::HostsLinkOpen(payload) => Some(&payload.request_id),
+        SessionInboundMessage::TunnelProvidersList(payload) => Some(&payload.request_id),
+        SessionInboundMessage::TunnelExposuresList(payload) => Some(&payload.request_id),
+        SessionInboundMessage::TunnelExposureOpen(payload) => Some(&payload.request_id),
+        SessionInboundMessage::TunnelExposureClose(payload) => Some(&payload.request_id),
+        SessionInboundMessage::WorkspaceScriptTunnelOpen(payload) => Some(&payload.request_id),
+        SessionInboundMessage::WorkspaceScriptTunnelClose(payload) => Some(&payload.request_id),
+        SessionInboundMessage::NetworkTunnelCreateTicket(payload) => Some(&payload.request_id),
+        SessionInboundMessage::DaemonTailscaleSet(payload) => Some(&payload.request_id),
+        SessionInboundMessage::HostsRouteFrame(_)
+        | SessionInboundMessage::HostsRouteClose(_)
+        | SessionInboundMessage::HostsLinkAck(_) => None,
         SessionInboundMessage::SetDaemonConfig(payload) => Some(&payload.request_id),
         SessionInboundMessage::DaemonConfigReload(payload) => Some(&payload.request_id),
         SessionInboundMessage::DaemonGetStatus(payload) => Some(&payload.request_id),
