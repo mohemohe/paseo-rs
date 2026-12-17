@@ -238,7 +238,7 @@ async fn source_key_and_validation() {
         client.request(request.clone(), "rpc_error").await["code"],
         "source_conflict"
     );
-    request["input"]["connection"] = json!("ssh://x");
+    request["input"]["connection"] = json!("ssh://-bad");
     assert_eq!(
         client.request(request, "rpc_error").await["code"],
         "invalid_connection"

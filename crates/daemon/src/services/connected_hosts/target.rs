@@ -1,11 +1,19 @@
 use super::{Error, error};
 use tokio_tungstenite::tungstenite::http::Uri;
 
+pub(super) struct SshTarget {
+    pub user: Option<String>,
+    pub host: String,
+    pub ssh_port: Option<u16>,
+    pub daemon_port: u16,
+}
+
 pub(super) struct Target {
     pub url: String,
     pub tls: bool,
     pub origin: String,
     pub password: Option<String>,
+    pub ssh: Option<SshTarget>,
 }
 
 fn invalid() -> Error {
@@ -34,8 +42,159 @@ fn decode(s: &str) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+fn decode_strict(s: &str) -> Result<String, Error> {
+    let mut bytes = Vec::with_capacity(s.len());
+    let mut input = s.as_bytes();
+    while let Some((&b, rest)) = input.split_first() {
+        if b == b'%' {
+            let hex = rest.get(..2).ok_or_else(invalid)?;
+            let hex = std::str::from_utf8(hex).map_err(|_| invalid())?;
+            let value = u8::from_str_radix(hex, 16).map_err(|_| invalid())?;
+            bytes.push(value);
+            input = &rest[2..];
+        } else {
+            bytes.push(b);
+            input = rest;
+        }
+    }
+    String::from_utf8(bytes).map_err(|_| invalid())
+}
+
+fn parse_ssh_port(raw: &str) -> Result<u16, Error> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    let port: u32 = raw.parse().map_err(|_| invalid())?;
+    if port == 0 || port > u32::from(u16::MAX) {
+        return Err(invalid());
+    }
+    Ok(port as u16)
+}
+
+fn validate_ssh_host(host: &str) -> Result<(), Error> {
+    if host.is_empty() || host.starts_with('-') || host.chars().any(char::is_whitespace) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn parse_ssh_hostport(raw: &str) -> Result<(String, String, Option<u16>), Error> {
+    if let Some(rest) = raw.strip_prefix('[') {
+        let (ip, suffix) = rest.split_once(']').ok_or_else(invalid)?;
+        let ip = ip.parse::<std::net::Ipv6Addr>().map_err(|_| invalid())?;
+        let port = if suffix.is_empty() {
+            None
+        } else {
+            Some(parse_ssh_port(
+                suffix.strip_prefix(':').ok_or_else(invalid)?,
+            )?)
+        };
+        return Ok((ip.to_string(), format!("[{ip}]"), port));
+    }
+    let (host, port) = match raw.split_once(':') {
+        Some((host, port)) => (host, Some(parse_ssh_port(port)?)),
+        None => (raw, None),
+    };
+    if host.is_empty()
+        || host.starts_with(['-', '.'])
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    {
+        return Err(invalid());
+    }
+    if host.contains('.')
+        && host.bytes().all(|b| b == b'.' || b.is_ascii_digit())
+        && host.parse::<std::net::Ipv4Addr>().is_err()
+    {
+        return Err(invalid());
+    }
+    let host = host.to_ascii_lowercase();
+    Ok((host.clone(), host, port))
+}
+
+fn parse_ssh(raw: &str) -> Result<Target, Error> {
+    if raw.contains('#') {
+        return Err(invalid());
+    }
+    let rest = raw.strip_prefix("ssh://").ok_or_else(invalid)?;
+    let (address, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let authority = match address.split_once('/') {
+        Some((authority, "")) => authority,
+        Some(_) => return Err(invalid()),
+        None => address,
+    };
+    if authority.is_empty() {
+        return Err(invalid());
+    }
+    let (userinfo, hostport) = match authority.rsplit_once('@') {
+        Some((userinfo, hostport)) => (Some(userinfo), hostport),
+        None => (None, authority),
+    };
+    let user = match userinfo {
+        Some(userinfo) => {
+            let (name, password) = userinfo.split_once(':').unwrap_or((userinfo, ""));
+            if !password.is_empty() {
+                return Err(invalid());
+            }
+            let name = decode_strict(name)?;
+            (!name.is_empty()).then_some(name)
+        }
+        None => None,
+    };
+    let (host, host_display, ssh_port) = parse_ssh_hostport(hostport)?;
+    let ssh_host = match &user {
+        Some(user) => format!("{user}@{host}"),
+        None => host.clone(),
+    };
+    validate_ssh_host(&ssh_host)?;
+
+    let mut password = None;
+    let mut password_count = 0usize;
+    let mut daemon_port = None;
+    for part in query.split('&').filter(|s| !s.is_empty()) {
+        let (key, value) = part.split_once('=').unwrap_or((part, ""));
+        match decode(key).as_str() {
+            "password" => {
+                password_count += 1;
+                if password_count > 1 {
+                    return Err(invalid());
+                }
+                let value = decode(value);
+                if !value.is_empty() {
+                    password = Some(value);
+                }
+            }
+            "daemonPort" => {
+                if daemon_port.is_some() {
+                    return Err(invalid());
+                }
+                daemon_port = Some(parse_ssh_port(&decode(value))?);
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    let daemon_port = daemon_port.unwrap_or(6767);
+    let ssh_port_suffix = ssh_port.map_or_else(String::new, |port| format!(":{port}"));
+    Ok(Target {
+        url: format!("ws://127.0.0.1:{daemon_port}/ws"),
+        tls: false,
+        origin: format!("ssh://{host_display}{ssh_port_suffix} (daemon port {daemon_port})"),
+        password,
+        ssh: Some(SshTarget {
+            user,
+            host,
+            ssh_port,
+            daemon_port,
+        }),
+    })
+}
+
 pub(super) fn parse(connection: &str) -> Result<Target, Error> {
     let raw = connection.trim();
+    if raw.starts_with("ssh://") {
+        return parse_ssh(raw);
+    }
     let wss = raw.starts_with("wss://");
     let explicit = wss || raw.starts_with("ws://");
     let tcp = raw.starts_with("tcp://");
@@ -140,6 +299,7 @@ pub(super) fn parse(connection: &str) -> Result<Target, Error> {
         tls,
         origin,
         password: password.filter(|s| !tcp || !s.is_empty()),
+        ssh: None,
     })
 }
 
@@ -210,6 +370,65 @@ mod tests {
     }
 
     #[test]
+    fn ssh_targets() {
+        let target = parse("ssh://deploy@build-box:2222?daemonPort=7777&password=secret").unwrap();
+        let ssh = target.ssh.as_ref().unwrap();
+        assert_eq!(ssh.user.as_deref(), Some("deploy"));
+        assert_eq!(ssh.host, "build-box");
+        assert_eq!(ssh.ssh_port, Some(2222));
+        assert_eq!(ssh.daemon_port, 7777);
+        assert_eq!(target.password.as_deref(), Some("secret"));
+        assert_eq!(target.origin, "ssh://build-box:2222 (daemon port 7777)");
+        assert_eq!(target.url, "ws://127.0.0.1:7777/ws");
+        assert!(!target.tls);
+
+        let target = parse("ssh://build-box?daemonPort=7777").unwrap();
+        let ssh = target.ssh.as_ref().unwrap();
+        assert_eq!(ssh.user, None);
+        assert_eq!(ssh.host, "build-box");
+        assert_eq!(ssh.ssh_port, None);
+        assert_eq!(ssh.daemon_port, 7777);
+        assert_eq!(target.origin, "ssh://build-box (daemon port 7777)");
+
+        let target = parse("ssh://deploy@[2001:db8::1]:2222").unwrap();
+        let ssh = target.ssh.as_ref().unwrap();
+        assert_eq!(ssh.user.as_deref(), Some("deploy"));
+        assert_eq!(ssh.host, "2001:db8::1");
+        assert_eq!(ssh.ssh_port, Some(2222));
+        assert_eq!(ssh.daemon_port, 6767);
+        assert_eq!(target.origin, "ssh://[2001:db8::1]:2222 (daemon port 6767)");
+
+        let target = parse("ssh://deploy@my_ssh-alias").unwrap();
+        let ssh = target.ssh.as_ref().unwrap();
+        assert_eq!(ssh.user.as_deref(), Some("deploy"));
+        assert_eq!(ssh.host, "my_ssh-alias");
+        assert_eq!(target.origin, "ssh://my_ssh-alias (daemon port 6767)");
+
+        let target = parse("ssh://alice%3Aexample-secret@my-alias").unwrap();
+        let ssh = target.ssh.as_ref().unwrap();
+        assert_eq!(ssh.user.as_deref(), Some("alice:example-secret"));
+        assert_eq!(target.origin, "ssh://my-alias (daemon port 6767)");
+        assert!(!target.origin.contains("secret"));
+
+        for raw in [
+            "ssh://",
+            "ssh://-bad",
+            "ssh://user:secret@host",
+            "ssh://host?unknown=secret",
+            "ssh://host/path",
+            "ssh://host?daemonPort=0",
+            "ssh://host?daemonPort=70000",
+            "ssh://host?daemonPort=7777&daemonPort=7778",
+            "ssh://host?password=a&password=b",
+            "ssh://host#fragment",
+            "ssh://bad host",
+            "ssh://999.0.0.1",
+        ] {
+            assert!(parse(raw).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
     fn targets() {
         for raw in [
             "1234",
@@ -234,7 +453,6 @@ mod tests {
             "host:1234?password=secret",
             "ws://u@host",
             "ws://host/#foo",
-            "ssh://x",
             "unix:///a",
             "pipe://foo",
             "https://example",

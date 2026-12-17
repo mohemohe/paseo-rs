@@ -3,10 +3,18 @@ use crate::router::{iso8601_utc_from_unix_ms, iso8601_utc_now, unix_time_ms};
 use futures_util::{SinkExt, StreamExt};
 use paseo_protocol::binary_frames::MAX_WEBSOCKET_MESSAGE_BYTES;
 use serde_json::{Value, json};
-use std::{sync::Mutex as StdMutex, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    pin::Pin,
+    process::Stdio,
+    sync::Mutex as StdMutex,
+    task::{Context, Poll},
+    time::Duration,
+};
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
     net::TcpStream,
+    process::{Child, ChildStdout, Command},
     sync::{mpsc, oneshot, watch},
     time::{Instant, sleep, sleep_until, timeout},
 };
@@ -67,6 +75,87 @@ trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 type Socket = WebSocketStream<Box<dyn Stream>>;
 type Handler = mpsc::Sender<Result<Message, Error>>;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct SshCommand {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+}
+
+pub(super) fn ssh_command(target: &target::SshTarget, program: &Path) -> SshCommand {
+    let mut args = [
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=10",
+        "-o",
+        "ClearAllForwardings=yes",
+        "-o",
+        "ExitOnForwardFailure=yes",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect::<Vec<_>>();
+    if let Some(port) = target.ssh_port {
+        args.extend(["-p".into(), port.to_string()]);
+    }
+    args.extend([
+        "-W".into(),
+        format!("127.0.0.1:{}", target.daemon_port),
+        match &target.user {
+            Some(user) => format!("{user}@{}", target.host),
+            None => target.host.clone(),
+        },
+    ]);
+    SshCommand {
+        program: program.to_path_buf(),
+        args,
+    }
+}
+
+// Tie kill_on_drop to the WebSocket lifetime, including cancellation during upgrade.
+struct SshOutput {
+    _child: Child,
+    stdout: ChildStdout,
+}
+
+impl AsyncRead for SshOutput {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stdout).poll_read(cx, buf)
+    }
+}
+
+fn spawn_ssh(target: &target::SshTarget, program: &Path) -> Result<Box<dyn Stream>, Error> {
+    let command = ssh_command(target, program);
+    let mut child = Command::new(command.program)
+        .args(command.args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| offline())?;
+    let stdin = child.stdin.take().expect("piped ssh stdin");
+    let stdout = child.stdout.take().expect("piped ssh stdout");
+    let mut stderr = child.stderr.take().expect("piped ssh stderr");
+    // Drain stderr so a chatty ssh process cannot block on a full pipe.
+    tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        while matches!(stderr.read(&mut buf).await, Ok(n) if n > 0) {}
+    });
+    Ok(Box::new(tokio::io::join(
+        SshOutput {
+            _child: child,
+            stdout,
+        },
+        stdin,
+    )))
+}
 
 fn authentication_failed() -> Error {
     error(
@@ -263,34 +352,38 @@ impl ConnectedHostsService {
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES))
             .max_frame_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES));
-        let host = request.uri().host().ok_or_else(offline)?;
-        let port = request
-            .uri()
-            .port_u16()
-            .unwrap_or(if target.tls { 443 } else { 80 });
-        let tcp = TcpStream::connect(format!("{host}:{port}"))
-            .await
-            .map_err(|_| offline())?;
-        let stream: Box<dyn Stream> = if target.tls {
-            let tls_error = |e: std::io::Error| {
-                error(
-                    "host_offline",
-                    format!("TLS connection to {host}:{port} failed: {e}"),
-                )
-            };
-            let name = paseo_core::tls::server_name(host).map_err(tls_error)?;
-            let cfg = match &self.tls_config {
-                Some(cfg) => Arc::clone(cfg),
-                None => paseo_core::tls::client_config().map_err(tls_error)?,
-            };
-            Box::new(
-                tokio_rustls::TlsConnector::from(cfg)
-                    .connect(name, tcp)
-                    .await
-                    .map_err(tls_error)?,
-            )
+        let stream: Box<dyn Stream> = if let Some(ssh) = &target.ssh {
+            spawn_ssh(ssh, &self.ssh_program)?
         } else {
-            Box::new(tcp)
+            let host = request.uri().host().ok_or_else(offline)?;
+            let port = request
+                .uri()
+                .port_u16()
+                .unwrap_or(if target.tls { 443 } else { 80 });
+            let tcp = TcpStream::connect(format!("{host}:{port}"))
+                .await
+                .map_err(|_| offline())?;
+            if target.tls {
+                let tls_error = |e: std::io::Error| {
+                    error(
+                        "host_offline",
+                        format!("TLS connection to {host}:{port} failed: {e}"),
+                    )
+                };
+                let name = paseo_core::tls::server_name(host).map_err(tls_error)?;
+                let cfg = match &self.tls_config {
+                    Some(cfg) => Arc::clone(cfg),
+                    None => paseo_core::tls::client_config().map_err(tls_error)?,
+                };
+                Box::new(
+                    tokio_rustls::TlsConnector::from(cfg)
+                        .connect(name, tcp)
+                        .await
+                        .map_err(tls_error)?,
+                )
+            } else {
+                Box::new(tcp)
+            }
         };
         let (mut socket, _) = client_async_with_config(request, stream, Some(config))
             .await
@@ -516,6 +609,67 @@ impl ConnectedHostsService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssh_command_builds_non_interactive_stdio_tunnel() {
+        let target = target::SshTarget {
+            user: Some("deploy".into()),
+            host: "build-box".into(),
+            ssh_port: Some(2222),
+            daemon_port: 7777,
+        };
+        assert_eq!(
+            ssh_command(&target, Path::new("/opt/bin/ssh")),
+            SshCommand {
+                program: PathBuf::from("/opt/bin/ssh"),
+                args: [
+                    "-T",
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "ConnectTimeout=10",
+                    "-o",
+                    "ClearAllForwardings=yes",
+                    "-o",
+                    "ExitOnForwardFailure=yes",
+                    "-p",
+                    "2222",
+                    "-W",
+                    "127.0.0.1:7777",
+                    "deploy@build-box",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect()
+            }
+        );
+        let target = target::SshTarget {
+            user: None,
+            host: "my_ssh-alias".into(),
+            ssh_port: None,
+            daemon_port: 6767,
+        };
+        assert_eq!(
+            ssh_command(&target, Path::new("/opt/bin/ssh")).args,
+            [
+                "-T",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=10",
+                "-o",
+                "ClearAllForwardings=yes",
+                "-o",
+                "ExitOnForwardFailure=yes",
+                "-W",
+                "127.0.0.1:6767",
+                "my_ssh-alias",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>()
+        );
+    }
 
     #[tokio::test]
     async fn correlation_and_route_delivery() {
