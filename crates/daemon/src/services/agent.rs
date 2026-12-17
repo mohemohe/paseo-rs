@@ -532,6 +532,7 @@ struct AgentEventConnection {
 
 #[derive(Clone, Default)]
 struct LiveAgentState {
+    effective_options: paseo_protocol::ProviderOptions,
     // A provider can observe a queued prompt before its timeline row is committed.
     queue_publication: Arc<Mutex<()>>,
     slash_commands: Vec<paseo_protocol::AgentSlashCommand>,
@@ -1600,7 +1601,7 @@ impl AgentService {
             env: launch.env,
             ..config::launch_defaults(
                 &provider,
-                effective,
+                effective.clone(),
                 Some(&stored_config),
                 inner.append_system_prompt().await,
                 false,
@@ -1675,7 +1676,7 @@ impl AgentService {
         record.last_user_message_at = StoredOptionalNullable::Null;
         record.last_mode_id = optional_string_to_stored(request.fields.config.mode_id.clone());
 
-        let mut session = paseo_mcp::start(&inner, spec, &record, "create")
+        let mut session = Box::pin(paseo_mcp::start(&inner, spec, &record, "create"))
             .await
             .map_err(|error| format!("Failed to start Claude session: {error}"))?;
         config::apply_post_launch_settings(&inner.paseo_home, &mut session, &settings).await?;
@@ -1695,7 +1696,7 @@ impl AgentService {
         if let Some(receipt) = receipt {
             let ready = snapshot_from_record_with_live(
                 &record,
-                Some(&provider),
+                Some(effective.clone()),
                 Some(capabilities.clone()),
                 request.fields.config.mode_id.clone(),
             );
@@ -1750,14 +1751,20 @@ impl AgentService {
 
         let snapshot = snapshot_from_record_with_live(
             &record,
-            Some(&provider),
+            Some(effective.clone()),
             Some(capabilities),
             request.fields.config.mode_id.clone(),
         );
         let prompt_started = initial_turn.is_some();
-        let (_, monitor) =
-            spawn_held_session_monitor(inner.clone(), agent_id, session, &record, initial_turn)
-                .await;
+        let (_, monitor) = spawn_held_session_monitor(
+            inner.clone(),
+            agent_id,
+            session,
+            &record,
+            initial_turn,
+            effective,
+        )
+        .await;
         if notify_failure {
             Box::pin(attention::broadcast(&inner, &record, None)).await;
         }
@@ -2558,6 +2565,20 @@ async fn admit_queued_message(
     .await?;
     match admission {
         QueuedMessageAdmission::Inserted { outcome, claim } => {
+            // Avoid rewriting the record on every send. Recheck under the storage lock.
+            if request.source_agent_id.is_none()
+                && let Some(title) = derive_initial_agent_title(&request.text)
+                && load_agent_record(&inner, agent_id)
+                    .await
+                    .as_ref()
+                    .is_ok_and(needs_provisional_title)
+                && let Some((record, true)) = update_activity(&inner, agent_id, move |record| {
+                    set_provisional_title(record, Some(title))
+                })
+                .await
+            {
+                broadcast_agent_status(inner.clone(), agent_id, record).await;
+            }
             let mut receipt =
                 queued_send_receipt(inner.clone(), agent_id, message_id.clone(), behavior).await;
             let result = hand_queue_to_session(inner.clone(), agent_id, &message_id).await;
@@ -4302,12 +4323,16 @@ async fn resume_agent_session(
         Some(session_id) => ClaudeSessionSelection::Resume(session_id),
         None => ClaudeSessionSelection::New,
     };
-    let (spec, settings) =
-        config::claude_launch_for_record(inner.clone(), &record, session_selection)
-            .await
-            .map_err(|(reason, error)| AgentResumeError::new(reason, error).resuming(resuming))?;
+    let (launch, defaults) = capture_launch_defaults(config::claude_launch_for_record(
+        inner.clone(),
+        &record,
+        session_selection,
+    ))
+    .await;
+    let (spec, settings) = launch
+        .map_err(|(reason, error)| AgentResumeError::new(reason, error).resuming(resuming))?;
     let root = claude_root(&spec.env);
-    let mut session = paseo_mcp::start(&inner, spec, &record, "resume")
+    let mut session = Box::pin(paseo_mcp::start(&inner, spec, &record, "resume"))
         .await
         .map_err(|error| {
             AgentResumeError::new(
@@ -4327,7 +4352,9 @@ async fn resume_agent_session(
             .await
             .map_err(|error| AgentResumeError::new(Reason::Storage, error).resuming(true))?;
     }
-    let commands = spawn_session_monitor(inner, agent_id.to_owned(), session, &record).await;
+    let options = launched_options(&record, &defaults.expect("Claude launch resolved"));
+    let commands =
+        spawn_session_monitor(inner, agent_id.to_owned(), session, &record, options).await;
     eprintln!("agent resumed from persistence: agent_id={agent_id} resume_session={resuming}");
     if commands.is_closed() {
         return Err(AgentResumeError::new(
@@ -4678,7 +4705,7 @@ async fn snapshot_from_record_live(
             state.last_usage.get(&record.id).cloned(),
         )
     };
-    let provider = if record.provider == "claude" {
+    let provider = if live.is_none() && record.provider == "claude" {
         claude_provider(&inner).await.ok()
     } else {
         None
@@ -4694,7 +4721,16 @@ fn snapshot_from_captured_live(
 ) -> AgentSnapshot {
     let mut snapshot = snapshot_from_record_with_live(
         record,
-        provider,
+        live.as_ref()
+            .map(|state| state.effective_options.clone())
+            .or_else(|| {
+                provider.map(|provider| {
+                    config::effective_options(
+                        provider,
+                        Some(&config::stored_provider_options(record)),
+                    )
+                })
+            }),
         live.as_ref().map(|_| claude_live_capabilities()),
         None,
     );
@@ -4737,9 +4773,7 @@ fn parse_claude_permission_mode(mode: &str) -> Result<ClaudePermissionMode, Stri
         "plan" => Ok(ClaudePermissionMode::Plan),
         "dontAsk" => Ok(ClaudePermissionMode::DontAsk),
         "auto" => Ok(ClaudePermissionMode::Auto),
-        "bypassPermissions" => {
-            Err("Claude permission mode bypassPermissions is not supported by paseo-rs MVP".into())
-        }
+        "bypassPermissions" => Ok(ClaudePermissionMode::BypassPermissions),
         other => Err(format!("Unsupported Claude permission mode: {other}")),
     }
 }
@@ -5168,11 +5202,68 @@ impl crate::DaemonIntegrations {
     }
 }
 
+// A refresh can rebuild the command while retiring the previous process. Capture
+// the provider used by the final launch without a second config.json read.
+tokio::task_local! {
+    static LAUNCH_DEFAULTS: std::cell::RefCell<Option<paseo_core::config::ProviderOverride>>;
+}
+
+async fn capture_launch_defaults<T>(
+    launch: impl std::future::Future<Output = T>,
+) -> (T, Option<paseo_core::config::ProviderOverride>) {
+    let launch = Box::pin(launch);
+    LAUNCH_DEFAULTS
+        .scope(Default::default(), async {
+            let result = launch.await;
+            (result, LAUNCH_DEFAULTS.with(|slot| slot.take()))
+        })
+        .await
+}
+
+fn launched_options(
+    record: &StoredAgentRecord,
+    provider: &paseo_core::config::ProviderOverride,
+) -> paseo_protocol::ProviderOptions {
+    let (_, options) = config::normalize_legacy_ultracode(
+        record
+            .config
+            .as_option()
+            .and_then(|config| config.thinking_option_id.as_option())
+            .map(String::as_str),
+        Some(config::stored_provider_options(record)),
+    );
+    config::effective_options(provider, options.as_ref())
+}
+
+async fn relaunch_session(
+    inner: &Arc<AgentServiceInner>,
+    agent_id: &str,
+    session: &mut ClaudeAgentSession,
+    force_missing: Option<bool>,
+) -> Result<(), String> {
+    let (result, defaults) = capture_launch_defaults(async {
+        match force_missing {
+            Some(missing) => config::relaunch(inner.clone(), agent_id, session, missing).await,
+            None => config::relaunch_if_needed(inner.clone(), agent_id, session).await,
+        }
+    })
+    .await;
+    result?;
+    if let Some(provider) = defaults {
+        let record = load_agent_record(inner, agent_id).await?;
+        if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
+            live.effective_options = launched_options(&record, &provider);
+        }
+    }
+    Ok(())
+}
+
 fn resolve_claude_launch(
     inner: &AgentServiceInner,
     provider: &paseo_core::config::ProviderOverride,
     launch_env: Option<&BTreeMap<String, String>>,
 ) -> Result<ClaudeLaunch, String> {
+    let _ = LAUNCH_DEFAULTS.try_with(|slot| slot.replace(Some(provider.clone())));
     let mut executable = inner
         .claude_executable
         .clone()
@@ -5585,7 +5676,7 @@ fn stored_required_string(value: &StoredOptionalNullable<String>) -> RequiredNul
 
 fn snapshot_from_record_with_live(
     record: &StoredAgentRecord,
-    provider: Option<&paseo_core::config::ProviderOverride>,
+    options: Option<paseo_protocol::ProviderOptions>,
     capabilities: Option<AgentCapabilityFlags>,
     live_mode_id: Option<String>,
 ) -> AgentSnapshot {
@@ -5628,13 +5719,11 @@ fn snapshot_from_record_with_live(
             });
     let effective_thinking =
         effective_thinking(None, runtime_info.as_ref(), thinking.as_ref()).map(str::to_owned);
-    let options: Option<paseo_protocol::ProviderOptions> = config
-        .and_then(|config| config.provider_options.as_option())
-        .map(|options| options.clone().into_iter().collect());
-    let options = match provider {
-        Some(provider) => Some(config::effective_options(provider, options.as_ref())),
-        None => options,
-    };
+    let options = options.or_else(|| {
+        config
+            .and_then(|config| config.provider_options.as_option())
+            .map(|options| options.clone().into_iter().collect())
+    });
     // Upstream `toAgentPayload`: the provider's controls, `features` built from them for apps
     // that predate controls, and the provider's modes.
     let controls = config::record_controls(record);
@@ -5737,9 +5826,17 @@ async fn spawn_session_monitor(
     agent_id: String,
     session: ClaudeAgentSession,
     record: &StoredAgentRecord,
+    effective_options: paseo_protocol::ProviderOptions,
 ) -> mpsc::Sender<SessionCommand> {
-    let (commands, monitor) =
-        spawn_held_session_monitor(inner.clone(), agent_id.clone(), session, record, None).await;
+    let (commands, monitor) = spawn_held_session_monitor(
+        inner.clone(),
+        agent_id.clone(),
+        session,
+        record,
+        None,
+        effective_options,
+    )
+    .await;
     // Publish a live snapshot before the monitor can report anything newer.
     resume::publish_idle_session(inner, &agent_id).await;
     monitor.release();
@@ -5754,6 +5851,7 @@ async fn spawn_held_session_monitor(
     session: ClaudeAgentSession,
     record: &StoredAgentRecord,
     initial_turn: Option<String>,
+    effective_options: paseo_protocol::ProviderOptions,
 ) -> (mpsc::Sender<SessionCommand>, SessionMonitorRelease) {
     // The actor owns the live child session, but only weakly references the
     // service. Client disconnects never own agent processes; when the daemon
@@ -5770,6 +5868,7 @@ async fn spawn_held_session_monitor(
         state.live.insert(
             agent_id.clone(),
             LiveAgentState {
+                effective_options,
                 slash_commands: session.list_commands(),
                 internal: record.internal == Some(true),
                 pending_turn_ids: initial_turn.into_iter().collect(),
@@ -6254,7 +6353,7 @@ async fn dispatch_direct_prompt(
             return Err(format!("Agent {agent_id} already has an active run"));
         }
         // This daemon-authored envelope must not be escaped as a user message.
-        config::relaunch_if_needed(inner.clone(), agent_id, session).await?;
+        relaunch_session(&inner, agent_id, session, None).await?;
         let content = paseo_agent::ClaudePromptInput::Text(prompt.text.clone());
         return submit_turn(&inner, agent_id, session, content)
             .await
@@ -6277,7 +6376,7 @@ async fn dispatch_direct_prompt(
     }
     let id = match behavior {
         AgentActiveTurnBehavior::Steer => {
-            config::relaunch_if_needed(inner.clone(), agent_id, session).await?;
+            relaunch_session(&inner, agent_id, session, None).await?;
             submit_turn(&inner, agent_id, session, content).await
         }
         AgentActiveTurnBehavior::Interrupt => {
@@ -6288,7 +6387,7 @@ async fn dispatch_direct_prompt(
                     .map_err(|error| error.to_string())?;
                 relaunch_after_interrupt(inner.clone(), agent_id, session).await?;
             } else {
-                config::relaunch_if_needed(inner.clone(), agent_id, session).await?;
+                relaunch_session(&inner, agent_id, session, None).await?;
             }
             submit_turn(&inner, agent_id, session, content).await
         }
@@ -6336,14 +6435,14 @@ async fn settle_and_relaunch(
                 handle_session_event(inner.clone(), agent_id, event, terminal_provider_in_turn)
                     .await;
                 if missing {
-                    return config::relaunch(inner, agent_id, session, true).await;
+                    return relaunch_session(&inner, agent_id, session, Some(true)).await;
                 }
             }
             // The process is gone or the turn outlasted the wait: the relaunch replaces it.
             Ok(None) | Err(_) => break,
         }
     }
-    config::relaunch(inner, agent_id, session, false).await
+    relaunch_session(&inner, agent_id, session, Some(false)).await
 }
 
 async fn wait_for_dispatch_boundary(boundary: &mut Option<DispatchBoundary>) -> Result<(), String> {
@@ -6371,6 +6470,24 @@ async fn interrupt_active_turn(session: &mut ClaudeAgentSession) -> Result<(), S
         .map_err(|error| error.to_string())
 }
 
+fn needs_provisional_title(record: &StoredAgentRecord) -> bool {
+    record.last_user_message_at.as_option().is_none()
+        && record
+            .title
+            .as_option()
+            .is_none_or(|title| title.trim().is_empty())
+}
+
+fn set_provisional_title(record: &mut StoredAgentRecord, title: Option<String>) -> bool {
+    if needs_provisional_title(record)
+        && let Some(title) = title
+    {
+        record.title = StoredOptionalNullable::Value(title);
+        return true;
+    }
+    false
+}
+
 async fn record_user_message(
     inner: Arc<AgentServiceInner>,
     agent_id: &str,
@@ -6387,15 +6504,7 @@ async fn record_user_message(
             set_attention(record, None, &now);
         }
         if from_user {
-            if record.last_user_message_at.as_option().is_none()
-                && record
-                    .title
-                    .as_option()
-                    .is_none_or(|title| title.trim().is_empty())
-                && let Some(title) = title
-            {
-                record.title = StoredOptionalNullable::Value(title);
-            }
+            set_provisional_title(record, title);
             record.last_user_message_at = StoredOptionalNullable::Value(now.clone());
         }
         record.last_activity_at = Some(now.clone());
@@ -7457,7 +7566,7 @@ async fn flush_agent_queue(
                     Err(error) => Err(error.to_string()),
                 }
             }
-            None => config::relaunch_if_needed(inner.clone(), agent_id, session).await,
+            None => relaunch_session(&inner, agent_id, session, None).await,
         };
         // Keep history reads behind submission and persistence, but never behind
         // an interrupt or process restart.

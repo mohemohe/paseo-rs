@@ -1252,7 +1252,6 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             "sidebar-selection",
             "sidebar-archived",
             "archive-confirm",
-            "commit-dialog",
             "add-project",
             "new-workspace-form",
             "new-workspace-form-ref-picker",

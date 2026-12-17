@@ -1,4 +1,4 @@
-//! Upstream project-icon.ts search order, with a shared traversal budget.
+//! Upstream project-icon.ts search order, with a budget for nested traversal.
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -81,7 +81,15 @@ impl Search {
 
     fn scan(&mut self, dir: &Path, depth: usize) -> Option<Candidate> {
         let entries = self.list(dir);
-        let mut candidates = Vec::new();
+        self.scan_entries(entries, depth)
+    }
+
+    fn scan_entries(
+        &mut self,
+        entries: impl IntoIterator<Item = fs::DirEntry>,
+        depth: usize,
+    ) -> Option<Candidate> {
+        let mut best: Option<(usize, String, Candidate)> = None;
         let mut children = Vec::new();
         for entry in entries {
             let Ok(kind) = entry.file_type() else {
@@ -101,23 +109,24 @@ impl Search {
                             }
                             None => name == *pattern,
                         })
+                && best
+                    .as_ref()
+                    .is_none_or(|(best_rank, best_name, _)| {
+                        (rank, name) < (*best_rank, best_name.as_str())
+                    })
                 && let Ok(target) = entry.path().canonicalize()
                 && self.allowed(&target)
                 && target.is_file()
                 && let Some((_, extension)) = PATTERNS[rank].rsplit_once('.')
             {
-                candidates.push((rank, Candidate { target, extension }));
+                best = Some((rank, name.to_owned(), Candidate { target, extension }));
             }
         }
-        candidates
-            .into_iter()
-            .min_by_key(|(rank, _)| *rank)
-            .map(|(_, candidate)| candidate)
-            .or_else(|| {
-                children
-                    .into_iter()
-                    .find_map(|child| self.scan(&child, depth - 1))
-            })
+        best.map(|(_, _, candidate)| candidate).or_else(|| {
+            children
+                .into_iter()
+                .find_map(|child| self.scan(&child, depth - 1))
+        })
     }
 
     fn priority(&mut self, base: &Path) -> Option<Candidate> {
@@ -162,5 +171,31 @@ pub(super) fn find(home: &Path, root: &Path) -> Option<Candidate> {
             }
         }
     }
-    search.scan(&root, 0)
+    // Stream the entire root independently of the nested traversal budget.
+    search.scan_entries(fs::read_dir(root).ok()?.flatten(), 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_favicon_survives_exhausted_directory_budget() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let public = root.join("public");
+        fs::create_dir(&public).unwrap();
+        for i in 0..256 {
+            fs::create_dir(public.join(i.to_string())).unwrap();
+        }
+        for name in ["logo.svg", "favicon-z.png", "favicon-a.png"] {
+            fs::write(root.join(name), b"icon").unwrap();
+        }
+        let icon = find(home.path(), root).unwrap();
+        assert_eq!(icon.target, root.join("favicon-a.png").canonicalize().unwrap());
+        fs::write(root.join("favicon.svg"), b"<svg/>").unwrap();
+        let icon = find(home.path(), root).unwrap();
+        assert_eq!(icon.target, root.join("favicon.svg").canonicalize().unwrap());
+    }
 }

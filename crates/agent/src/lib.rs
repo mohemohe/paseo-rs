@@ -14,8 +14,7 @@
 //! option resolution.
 //!
 //! Deliberate MVP boundaries are documented in `translator.rs` and returned as
-//! structured errors by `ClaudeError::Unsupported`: bypass permissions are never
-//! enabled, CLI-originated control subtypes other than `can_use_tool` are
+//! structured errors by `ClaudeError::Unsupported`: CLI-originated control subtypes other than `can_use_tool` are
 //! answered as unsupported, and unverified option forms are not guessed.
 
 #![forbid(unsafe_code)]

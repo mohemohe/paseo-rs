@@ -25,7 +25,7 @@ use tokio::time::{Instant, sleep_until};
 use super::describe::apply_git_snapshot;
 use super::{WorkspaceService, WorkspaceServiceInner, fan_out_upsert, project_descriptor};
 use crate::router::{SessionContext, iso8601_utc_now};
-use crate::services::git::GitRuntimeService;
+use crate::services::git::{GIT_SNAPSHOT_TTL, GitRuntimeService};
 use crate::services::git::watch::CheckoutWatch;
 
 /// How long a request waits for git reads of checkouts it describes before
@@ -63,8 +63,7 @@ impl WorkspaceService {
         &self.inner.git
     }
 
-    /// Starts the observer if needed and runs a pass now (a client began
-    /// observing workspaces or checkout status).
+    /// Coalesce listing and subscription requests into a background pass.
     pub(crate) fn kick_observer(&self) {
         kick_observer(&self.inner);
     }
@@ -228,6 +227,11 @@ async fn observer_loop(weak: Weak<WorkspaceServiceInner>, observer: &Observer) {
                 return;
             };
             if !has_observers(&inner) {
+                // A one-shot listing needs stale snapshots refreshed, but no
+                // persistent watches. Notify coalesces requests during the pass.
+                if full {
+                    warm_cwds(&inner.git, active_git_cwds(&inner).await).await;
+                }
                 break;
             }
             observe_once(&inner, &mut watches, &changed, full).await;
@@ -306,6 +310,9 @@ async fn observe_once(
             if dirty {
                 // A nested ref can move without changing the quick fingerprint.
                 git.refresh_git(&cwd, None).await;
+            } else if full && !git.is_fresh(&cwd, GIT_SNAPSHOT_TTL) {
+                // A quick fingerprint can outlive the listing cache TTL.
+                git.refresh_git(&cwd, Some(GIT_SNAPSHOT_TTL)).await;
             } else {
                 git.observe_git(&cwd).await;
             }
@@ -324,7 +331,7 @@ async fn observe_once(
 }
 
 /// Checkout directories of active, non-directory workspaces.
-pub(super) async fn active_git_cwds(inner: &Arc<WorkspaceServiceInner>) -> Vec<String> {
+async fn active_git_cwds(inner: &Arc<WorkspaceServiceInner>) -> Vec<String> {
     let registries = Arc::clone(inner);
     tokio::task::spawn_blocking(move || {
         let archived_projects: BTreeSet<String> = registries
@@ -354,42 +361,29 @@ pub(super) async fn active_git_cwds(inner: &Arc<WorkspaceServiceInner>) -> Vec<S
     .unwrap_or_default()
 }
 
-/// Reads every listed checkout that has no fresh snapshot, within
-/// [`GIT_WARM_BUDGET`] overall, so a listing carries git data. Reads still
-/// running afterwards announce their result.
-pub(super) async fn warm_cwds(git: &GitRuntimeService, cwds: Vec<String>) {
+/// Startup and one-shot listings share the same bounded background reads.
+async fn warm_cwds(git: &GitRuntimeService, cwds: Vec<String>) {
     let stale: Vec<String> = cwds
         .into_iter()
         .filter(|cwd| {
-            let fresh = git.is_fresh(cwd, crate::services::git::GIT_SNAPSHOT_TTL);
+            let fresh = git.is_fresh(cwd, GIT_SNAPSHOT_TTL);
             if fresh {
                 git.spawn_forge_refresh_if_due(cwd);
             }
             !fresh
         })
         .collect();
-    if stale.is_empty() {
-        return;
-    }
-    // At most [`OBSERVER_CONCURRENCY`] reads at once, like the observer; the
-    // budget covers the whole batch and the rest keeps running detached.
-    let reads = tokio::spawn({
-        let git = git.clone();
-        async move {
-            let mut tasks = JoinSet::new();
-            for cwd in stale {
-                while tasks.len() >= OBSERVER_CONCURRENCY {
-                    let _ = tasks.join_next().await;
-                }
-                let git = git.clone();
-                tasks.spawn(async move {
-                    git.warm(&cwd, GIT_WARM_BUDGET).await;
-                });
-            }
-            while tasks.join_next().await.is_some() {}
+    let mut tasks = JoinSet::new();
+    for cwd in stale {
+        while tasks.len() >= OBSERVER_CONCURRENCY {
+            let _ = tasks.join_next().await;
         }
-    });
-    let _ = tokio::time::timeout(GIT_WARM_BUDGET + Duration::from_millis(100), reads).await;
+        let git = git.clone();
+        tasks.spawn(async move {
+            git.warm(&cwd, GIT_WARM_BUDGET).await;
+        });
+    }
+    while tasks.join_next().await.is_some() {}
 }
 
 /// Fills a just-built descriptor with its checkout's snapshot, reading git

@@ -1,4 +1,4 @@
-//! Resolve checkout metadata only. The worktree caller fetches the pull ref.
+//! Resolve checkout metadata only. The worktree caller fetches the change request refs.
 use super::{
     forge::{GhCli, GhError},
     snapshot::GitCli,
@@ -38,8 +38,9 @@ impl super::GitRuntimeService {
         supplied: Option<&str>,
     ) -> Result<ChangeRequestCheckoutTarget, String> {
         use super::forge::{ForgeTarget, forge_target};
+        let remote = "origin";
         let url = GitCli::new(cwd)
-            .stdout(&["remote", "get-url", "origin"])
+            .stdout(&["remote", "get-url", remote])
             .unwrap_or_default();
         let inner = &self.inner;
         let target = inner.resolver.resolve(
@@ -64,6 +65,23 @@ impl super::GitRuntimeService {
             ));
         }
         let forge = resolved.or(forge).unwrap_or("github");
+        if forge == "gitlab" {
+            let location = parse_git_remote_location(&url)
+                .ok_or("Unable to resolve GitLab repository for merge request checkout")?;
+            let host = match &target {
+                ForgeTarget::GitLab { web_host } => web_host.as_str(),
+                _ => &location.host,
+            };
+            return super::gitlab::checkout_target(
+                &inner.glab_program,
+                cwd,
+                host,
+                remote,
+                &location.path,
+                number,
+                supplied,
+            );
+        }
         if forge != "github" {
             return Err(format!(
                 "Checkout from change request is not supported for {forge} yet"

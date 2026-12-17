@@ -140,7 +140,7 @@ cargo run -p paseo-desktop-app -- --scene pending-permission --snap /tmp/paseo-p
 These flags belong to Rune, not to `paseo-desktop`. `cargo run -p paseo-desktop-app -- --help` prints Rune's full tooling flag list (for example `--size`, `--theme`, `--at`, `--script`, `--frames`, `--out`, `--video`, `--strip`, `--tree-at`). The pinned Rune revision enables these flags in debug builds. Desktop tests also enable Rune's `tooling` feature through a dev-dependency. Ordinary release builds exclude that dev-dependency and ship without headless flags.
 
 
-The `commit-dialog` scene shows file selection on a host advertising `checkoutCommitPaths`. Git success captions expire after one second in both headless and live runs.
+Git success captions expire after one second in both headless and live runs.
 Headless runs use the mock scene state only: the live bridge is not installed, so no network connection, daemon, agent, or plugin runtime is started and `PASEO_HOME` is not touched. `plugin-counter` and `live-plugin-panel` are UI fixtures, not evidence of the live plugin RPC path; that path is covered by the desktop integration tests described in [`compatibility.md`](compatibility.md#verified-fixture-behavior).
 
 ### Automated headless tests
@@ -191,7 +191,7 @@ MBX_DISPLAY=plain mbx build -j 3 -p paseo-agent --bin paseo-agent-fake-claude --
 scripts/test_upstream_interop.sh run
 ```
 
-`run` uses a temporary home and a loopback port other than 6767. It disables the other providers and writes `daemon.tools.enabled` as `false` in `config.json`. It sets `PASEO_FAKE_CLAUDE_ALLOW_BYPASS_LAUNCH_FLAG=1` so the fake accepts the upstream launch arguments. The tests modify workspaces, labels and agents. Keep them separate from your usual home and daemon.
+`run` uses a temporary home and a loopback port other than 6767. It disables the other providers and writes `daemon.tools.enabled` as `false` in `config.json`. The fake accepts `--allow-dangerously-skip-permissions` without an environment override. The tests modify workspaces, labels and agents. Keep them separate from your usual home and daemon.
 
 The default run without filters proceeds in this order.
 

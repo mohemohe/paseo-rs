@@ -1,6 +1,6 @@
 use super::*;
 use crate::services::text_match::{
-    MatchClass, TextQuery, parse_cwd_filter, path_matches_cwd_filter,
+    MatchClass, TextQuery, parse_cwd_filter, path_matches_cwd_filter, whitespace,
 };
 
 use crate::services::workspace::iso8601_to_unix_ms;
@@ -803,15 +803,18 @@ fn snapshot_from_record(record: &StoredAgentRecord) -> AgentSnapshot {
     snapshot_from_captured_live(record, None, None, None)
 }
 
-struct HistorySearch(Vec<(String, TextQuery)>);
+struct HistorySearch(Vec<(Vec<u16>, TextQuery)>);
 
 impl HistorySearch {
     fn new(search: &str) -> Self {
         Self(
             search
+                .trim_matches(whitespace)
                 .to_lowercase()
-                .split_whitespace()
-                .filter_map(|token| TextQuery::parse(token).map(|query| (token.to_owned(), query)))
+                .split(whitespace)
+                .filter_map(|token| {
+                    TextQuery::parse(token).map(|query| (token.encode_utf16().collect(), query))
+                })
                 .collect(),
         )
     }
@@ -837,7 +840,7 @@ impl HistorySearch {
             query.match_fields(fields.iter().copied()).is_some()
                 || fields.iter().any(|field| {
                     field
-                        .to_ascii_lowercase()
+                        .to_lowercase()
                         .split(|c: char| !c.is_ascii_alphanumeric())
                         .any(|word| fuzzy_word(token, word))
                 })
@@ -847,24 +850,22 @@ impl HistorySearch {
 
 // Mirror upstream's word and prefix matching. Four-letter queries only
 // tolerate adjacent swaps, so common short names stay distinct.
-fn fuzzy_word(token: &str, word: &str) -> bool {
-    let query = token.as_bytes();
-    let word = word.as_bytes();
+fn fuzzy_word(query: &[u16], word: &str) -> bool {
     let budget = match query.len() {
         0..=3 => return false,
         4..=7 => 1,
         _ => 2,
     };
-    [query.len(), query.len() + budget, word.len()]
-        .into_iter()
-        .any(|len| {
-            word.get(..len)
-                .is_some_and(|candidate| within_edits(query, candidate, budget, query.len() == 4))
-        })
+    // Longer words only contribute prefixes up to the edit budget.
+    let word: Vec<_> = word.encode_utf16().take(query.len() + budget).collect();
+    [query.len(), word.len()].into_iter().any(|len| {
+        word.get(..len)
+            .is_some_and(|candidate| within_edits(query, candidate, budget, query.len() == 4))
+    })
 }
 
 // Only branch at mismatches. Recursion depth is bounded by the two-edit budget.
-fn within_edits(mut query: &[u8], mut word: &[u8], budget: usize, swaps_only: bool) -> bool {
+fn within_edits(mut query: &[u16], mut word: &[u16], budget: usize, swaps_only: bool) -> bool {
     if query.len().abs_diff(word.len()) > budget {
         return false;
     }
@@ -975,6 +976,9 @@ mod tests {
 
     #[test]
     fn history_search_limits_typos_and_scoped_fields() {
+        let fuzzy_word = |token: &str, word: &str| {
+            super::fuzzy_word(&token.encode_utf16().collect::<Vec<_>>(), word)
+        };
         assert!(fuzzy_word("mian", "main"));
         assert!(!fuzzy_word("mail", "main"));
         assert!(!fuzzy_word("cat", "cut"));
@@ -988,6 +992,22 @@ mod tests {
         assert!(directory_rows(&data, &history, false).is_empty());
         history.history = Some(HistorySearch::new("buterfli"));
         assert_eq!(directory_rows(&data, &history, false).len(), 1);
+    }
+
+    #[test]
+    fn history_search_uses_utf16_and_javascript_whitespace() {
+        let data = fixture();
+        let matches = |search| {
+            let mut history = filter(json!({}));
+            history.history = Some(HistorySearch::new(search));
+            !directory_rows(&data, &history, false).is_empty()
+        };
+        assert!(matches("butあer"));
+        assert!(!matches("butあ"));
+        assert!(!matches("but😀er"));
+        assert!(matches("but😀rfly"));
+        assert!(matches("\u{feff}BUTあER\u{feff}gardne\u{feff}"));
+        assert!(!matches("butterfly\u{85}garden"));
     }
 
     fn fixture() -> DirectoryData {

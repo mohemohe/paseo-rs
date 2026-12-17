@@ -3021,7 +3021,8 @@ async fn reply_label(
             // The catalog has already sent the label journal event.
             let publisher = services.workspace.update_publisher();
             for id in ids {
-                publisher.publish_upsert(&id).await;
+                // Label changes only need the cached Git snapshot.
+                publisher.publish_agent_status(&id).await;
             }
             ctx.send_session(response).await;
         }

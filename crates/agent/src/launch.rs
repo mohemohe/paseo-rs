@@ -5,11 +5,6 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// Claude permission modes the provider can launch with or switch to.
-///
-/// `bypassPermissions` is deliberately absent: upstream Paseo launches every
-/// Claude query with `--allow-dangerously-skip-permissions` so a later
-/// `set_permission_mode("bypassPermissions")` works, but paseo-rs keeps its
-/// documented policy of never enabling bypass (see issues #163–#168).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClaudePermissionMode {
     Default,
@@ -17,6 +12,7 @@ pub enum ClaudePermissionMode {
     Plan,
     DontAsk,
     Auto,
+    BypassPermissions,
 }
 
 impl ClaudePermissionMode {
@@ -27,11 +23,11 @@ impl ClaudePermissionMode {
             Self::Plan => "plan",
             Self::DontAsk => "dontAsk",
             Self::Auto => "auto",
+            Self::BypassPermissions => "bypassPermissions",
         }
     }
 
-    /// Parse a wire mode id. `bypassPermissions` is refused with a structured
-    /// error instead of being treated as unknown.
+    /// Parse a wire mode id.
     pub fn parse(mode: &str) -> Result<Self, ClaudeError> {
         match mode {
             "default" => Ok(Self::Default),
@@ -39,12 +35,9 @@ impl ClaudePermissionMode {
             "plan" => Ok(Self::Plan),
             "dontAsk" => Ok(Self::DontAsk),
             "auto" => Ok(Self::Auto),
-            "bypassPermissions" => Err(ClaudeError::Unsupported {
-                feature: "bypassPermissions",
-                reason: "the provider never enables bypassPermissions".to_string(),
-            }),
+            "bypassPermissions" => Ok(Self::BypassPermissions),
             other => Err(ClaudeError::InvalidState {
-                expected: "a Claude permission mode (default, acceptEdits, plan, dontAsk, auto)",
+                expected: "a Claude permission mode (default, acceptEdits, plan, dontAsk, auto, bypassPermissions)",
                 actual: other.to_string(),
             }),
         }
@@ -330,14 +323,6 @@ impl ClaudeSessionOptions {
                 .or_insert(Value::Bool(true));
         }
         if explicit_settings || !settings.is_empty() {
-            if settings
-                .get("permissions")
-                .and_then(|p| p.get("defaultMode"))
-                .and_then(Value::as_str)
-                == Some("bypassPermissions")
-            {
-                ClaudePermissionMode::parse("bypassPermissions")?;
-            }
             push_extra_arg(args, "--settings", &Value::Object(settings).to_string());
         }
         Ok(())
@@ -509,6 +494,8 @@ impl ClaudeCliLauncher {
         if !disallowed.is_empty() {
             args.push(joined_flag("--disallowedTools", &disallowed.join(",")));
         }
+        // Keep live bypass switching available across query restarts.
+        args.push("--allow-dangerously-skip-permissions".to_string());
         if let Some(mode) = options.permission_mode {
             args.push(joined_flag("--permission-mode", mode.as_str()));
         }
@@ -523,18 +510,19 @@ impl ClaudeCliLauncher {
         }
         options.push_extra_args(&mut args)?;
 
-        if args.iter().any(|arg| {
+        if options.command_args.iter().any(|arg| {
             matches!(
                 arg.split('=').next(),
                 Some("--dangerously-skip-permissions" | "--allow-dangerously-skip-permissions")
             ) || arg == "--permission-mode=bypassPermissions"
-        }) || args
+        }) || options
+            .command_args
             .windows(2)
             .any(|pair| pair == ["--permission-mode", "bypassPermissions"])
         {
             return Err(ClaudeError::Unsupported {
                 feature: "bypassPermissions",
-                reason: "the provider never enables bypassPermissions implicitly".to_string(),
+                reason: "use the permission mode instead of bypass command arguments".to_string(),
             });
         }
 
@@ -620,6 +608,7 @@ mod tests {
                 "--model=claude-opus-5-5",
                 "--permission-prompt-tool=stdio",
                 "--resume=session-1",
+                "--allow-dangerously-skip-permissions",
                 "--permission-mode=auto",
                 "--include-partial-messages",
                 "--settings",
@@ -793,18 +782,18 @@ mod tests {
     }
 
     #[test]
-    fn permission_mode_parse_refuses_bypass() {
+    fn permission_mode_launch_supports_bypass() {
         assert_eq!(
             ClaudePermissionMode::parse("auto").expect("auto"),
             ClaudePermissionMode::Auto
         );
-        assert!(matches!(
-            ClaudePermissionMode::parse("bypassPermissions"),
-            Err(ClaudeError::Unsupported {
-                feature: "bypassPermissions",
-                ..
-            })
-        ));
+        let mode = ClaudePermissionMode::parse("bypassPermissions").unwrap();
+        let args = spec(&ClaudeSessionOptions {
+            permission_mode: Some(mode),
+            ..Default::default()
+        });
+        assert!(args.contains(&"--permission-mode=bypassPermissions".into()));
+        assert!(args.contains(&"--allow-dangerously-skip-permissions".into()));
         assert!(matches!(
             ClaudePermissionMode::parse("yolo"),
             Err(ClaudeError::InvalidState { .. })

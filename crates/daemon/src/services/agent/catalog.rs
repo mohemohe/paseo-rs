@@ -336,6 +336,17 @@ fn available_launch(
         .map(|path| (launch, path)))
 }
 
+fn draft_options(provider: &ProviderOverride, draft: &ProviderDraftConfig) -> ProviderOptions {
+    let (_, options) = config::normalize_legacy_ultracode(
+        draft.thinking_option_id.as_deref(),
+        fold_feature_values(
+            draft.feature_values.as_ref(),
+            draft.provider_options.as_ref(),
+        ),
+    );
+    config::effective_options(provider, options.as_ref())
+}
+
 pub(super) struct CatalogTarget {
     pub(super) cwd: Option<String>,
 }
@@ -346,7 +357,14 @@ impl CatalogTarget {
             cwd: cwd
                 .map(str::trim)
                 .filter(|path| !path.is_empty())
-                .map(|path| normalize_path(&expand_tilde(path))),
+                .map(|path| {
+                    if let Some(rest) = path.strip_prefix("~/") {
+                        let path = format!("~/{}", rest.trim_start_matches('/'));
+                        normalize_path(&expand_tilde(&path))
+                    } else {
+                        normalize_path(&expand_tilde(path))
+                    }
+                }),
         }
     }
 
@@ -542,13 +560,9 @@ impl AgentService {
         let launch = resolve_claude_launch(&self.inner, &provider, None)?;
         let version = config::claude_cli_version(&self.inner, &launch).await;
         let independent = supports_independent_claude_ultracode(version.as_deref());
-        let options = fold_feature_values(
-            draft.feature_values.as_ref(),
-            draft.provider_options.as_ref(),
-        );
         Ok((
             claude_option_controls(draft.model.as_deref(), independent),
-            config::effective_options(&provider, options.as_ref()),
+            draft_options(&provider, draft),
         ))
     }
 
@@ -682,6 +696,30 @@ impl AgentService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parity_draft_legacy_ultracode_overrides_disabled_default() {
+        let provider = serde_json::from_value(serde_json::json!({
+            "options":{"ultracode":false}
+        }))
+        .unwrap();
+        let draft = serde_json::from_value(serde_json::json!({
+            "provider":"claude", "cwd":"/tmp", "thinkingOptionId":"ultracode"
+        }))
+        .unwrap();
+        assert_eq!(
+            draft_options(&provider, &draft)["ultracode"],
+            Value::Bool(true)
+        );
+    }
+
+    #[test]
+    fn parity_catalog_preserves_home_with_extra_slashes() {
+        assert_eq!(
+            CatalogTarget::resolve(Some("~//repo")).cwd,
+            Some(normalize_path(&expand_tilde("~/repo")))
+        );
+    }
 
     #[test]
     fn replacement_uses_first_marked_option_or_omits_default() {

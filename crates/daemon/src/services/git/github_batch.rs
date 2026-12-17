@@ -186,10 +186,7 @@ const PR_FIELDS: &str = r#"
 fragment PaseoPollPullRequest on PullRequest {
   number url title state isDraft baseRefName headRefName headRefOid updatedAt mergedAt
   mergeable reviewDecision headRepositoryOwner { login }
-  mergeStateStatus autoMergeRequest { enabledAt mergeMethod enabledBy { login } }
-  viewerCanEnableAutoMerge viewerCanDisableAutoMerge viewerCanMergeAsAdmin
-  viewerCanUpdateBranch isMergeQueueEnabled isInMergeQueue
-}"#;
+"#;
 
 const CHECK_FIELDS: &str = r#"
   __typename
@@ -255,6 +252,7 @@ impl Target<'_> {
             .unwrap_or_else(|| self.canonical_owner(repo));
         let empty = || Outcome::loaded(ForgeAuthState::Authenticated, None, self.parent());
         let Some(pr) = forge::select_batch_pr(
+            repo,
             nodes,
             &self.entry.head_ref,
             self.entry.head_sha.as_deref(),
@@ -318,11 +316,11 @@ fn status_query(targets: &[Target<'_>]) -> String {
         let repo = target.repo();
         writeln!(doc, r#"  t{i}: repository(owner: {}, name: {}) {{
     owner {{ login }} defaultBranchRef {{ name }} isFork parent {{ owner {{ login }} name }}
-    autoMergeAllowed mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed viewerDefaultMergeMethod
+    {policy}
     pullRequests(headRefName: {}, first: {CANDIDATE_LIMIT}, orderBy: {{field: CREATED_AT, direction: DESC}}) {{
       nodes {{ ...PaseoPollPullRequest }}
     }}
-  }}"#, json!(repo.owner), json!(repo.name), json!(target.entry.head_ref)).unwrap();
+  }}"#, json!(repo.owner), json!(repo.name), json!(target.entry.head_ref), policy = forge::POLICY_FIELDS).unwrap();
         if target.redirect.is_some() {
             let origin = &target.entry.origin;
             writeln!(
@@ -336,6 +334,8 @@ fn status_query(targets: &[Target<'_>]) -> String {
     }
     doc.push('}');
     doc.push_str(PR_FIELDS);
+    doc.push_str(forge::MERGE_FIELDS);
+    doc.push_str("\n}");
     doc
 }
 

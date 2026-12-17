@@ -25,7 +25,7 @@ use paseo_protocol::{
 pub(super) const THINKING_APPLIES_NEXT_TURN: &str = "Thinking level applies next turn";
 
 /// The Claude modes paseo-rs offers: upstream's `CLAUDE_MODES` manifest (with its icons and
-/// color tiers) without `bypassPermissions`, which paseo-rs never enables.
+/// color tiers).
 pub(super) fn claude_modes() -> Vec<AgentMode> {
     let mode = |id: &str, label: &str, description: &str, icon: &str, tier: &str| AgentMode {
         id: id.to_owned(),
@@ -64,6 +64,13 @@ pub(super) fn claude_modes() -> Vec<AgentMode> {
             "ShieldCheck",
             "moderate",
         ),
+        mode(
+            "bypassPermissions",
+            "Bypass",
+            "Skip all permission prompts (use with caution)",
+            "ShieldOff",
+            "dangerous",
+        ),
     ]
 }
 
@@ -92,14 +99,14 @@ pub(super) fn claude_default_mode_id(provider_env: &BTreeMap<String, String>) ->
     }
 }
 
-/// Validates a Claude mode change: upstream's `VALID_CLAUDE_MODES`, with `bypassPermissions`
-/// refused by paseo-rs policy.
+/// Validates a Claude mode change: upstream's `VALID_CLAUDE_MODES`.
 pub(super) fn validate_claude_mode(mode_id: &str) -> Result<ClaudePermissionMode, String> {
     match mode_id {
-        "plan" | "default" | "acceptEdits" | "auto" => parse_claude_permission_mode(mode_id),
-        "bypassPermissions" => parse_claude_permission_mode(mode_id),
+        "plan" | "default" | "acceptEdits" | "auto" | "bypassPermissions" => {
+            parse_claude_permission_mode(mode_id)
+        }
         other => Err(format!(
-            "Invalid mode '{other}' for Claude provider. Valid modes: plan, default, acceptEdits, auto"
+            "Invalid mode '{other}' for Claude provider. Valid modes: plan, default, acceptEdits, auto, bypassPermissions"
         )),
     }
 }
@@ -360,7 +367,37 @@ fn option_bool(options: &ProviderOptions, key: &str) -> Option<bool> {
     options.get(key).and_then(Value::as_bool)
 }
 
+/// Legacy Claude thinking selected both effort and a flag, even on older CLIs.
+/// Apply the flag before provider defaults, preserving explicit overrides.
+pub(super) fn normalize_legacy_ultracode(
+    thinking: Option<&str>,
+    mut options: Option<ProviderOptions>,
+) -> (Option<&str>, Option<ProviderOptions>) {
+    if thinking != Some(CLAUDE_ULTRACODE_THINKING_OPTION_ID) {
+        return (thinking, options);
+    }
+    options
+        .get_or_insert_default()
+        .entry("ultracode".to_owned())
+        .or_insert(Value::Bool(true));
+    (Some("xhigh"), options)
+}
+
 pub(super) fn model_settings(
+    model: Option<&str>,
+    thinking_option_id: Option<&str>,
+    options: &ProviderOptions,
+    independent_ultracode: bool,
+) -> ClaudeModelSettings {
+    // Creation passes the original thinking ID alongside already merged options.
+    let thinking = match thinking_option_id {
+        Some(CLAUDE_ULTRACODE_THINKING_OPTION_ID) => Some("xhigh"),
+        other => other,
+    };
+    claude_settings(model, thinking, options, independent_ultracode)
+}
+
+fn claude_settings(
     model: Option<&str>,
     thinking_option_id: Option<&str>,
     options: &ProviderOptions,
@@ -393,14 +430,18 @@ pub(super) fn record_model_settings(
     independent_ultracode: bool,
 ) -> ClaudeModelSettings {
     let config = record.config.as_option();
-    model_settings(
-        config
-            .and_then(|config| config.model.as_option())
-            .map(String::as_str),
+    let (thinking, options) = normalize_legacy_ultracode(
         config
             .and_then(|config| config.thinking_option_id.as_option())
             .map(String::as_str),
-        &effective_options(provider, Some(&stored_provider_options(record))),
+        Some(stored_provider_options(record)),
+    );
+    claude_settings(
+        config
+            .and_then(|config| config.model.as_option())
+            .map(String::as_str),
+        thinking,
+        &effective_options(provider, options.as_ref()),
         independent_ultracode,
     )
 }
@@ -543,16 +584,14 @@ pub(super) fn features_from_controls(
         .collect()
 }
 
-/// The Claude settings of a new agent's config (upstream's Claude agent constructor): fast mode
-/// on a model without it opens off, and legacy `ultracode` thinking turns the independent
-/// Ultracode option on.
+/// Normalize legacy thinking and disable unsupported fast mode before merging defaults.
 pub(super) fn normalize_create_options(
     model: Option<&str>,
     thinking_option_id: Option<&str>,
     options: Option<ProviderOptions>,
-    independent_ultracode: bool,
+    _independent_ultracode: bool,
 ) -> Option<ProviderOptions> {
-    let mut options = options;
+    let (_, mut options) = normalize_legacy_ultracode(thinking_option_id, options);
     if options
         .as_ref()
         .is_some_and(|options| option_bool(options, "fast_mode") == Some(true))
@@ -561,16 +600,6 @@ pub(super) fn normalize_create_options(
         options
             .get_or_insert_default()
             .insert("fast_mode".to_owned(), Value::Bool(false));
-    }
-    if independent_ultracode
-        && thinking_option_id == Some(CLAUDE_ULTRACODE_THINKING_OPTION_ID)
-        && options
-            .as_ref()
-            .is_none_or(|options| !options.contains_key("ultracode"))
-    {
-        options
-            .get_or_insert_default()
-            .insert("ultracode".to_owned(), Value::Bool(true));
     }
     options
 }
@@ -634,6 +663,11 @@ pub(super) async fn configure_live_session(
     change: RecordChange,
 ) -> Result<(), String> {
     let restart_needed = apply_live_config(agent_id, session, actions).await?;
+    if let Some(patch) = &change.accepted_options
+        && let Some(live) = inner.state.lock().await.live.get_mut(agent_id)
+    {
+        live.effective_options = apply_options_patch(&live.effective_options, patch);
+    }
     persist_record_change(inner.clone(), agent_id, change).await?;
     if restart_needed {
         mark_restart_needed(&inner, agent_id).await;
@@ -1000,7 +1034,7 @@ impl WorkingConfig {
     }
 
     fn settings(&self) -> ClaudeModelSettings {
-        model_settings(
+        claude_settings(
             self.model.as_deref(),
             self.thinking.as_deref(),
             &self.effective(),
@@ -1012,11 +1046,26 @@ impl WorkingConfig {
 /// What one step changes in the stored record.
 #[derive(Clone, Default)]
 pub(super) struct RecordChange {
+    accepted_options: Option<ProviderOptions>,
     model: Option<Option<String>>,
     mode: Option<String>,
     thinking: Option<Option<String>>,
     options: Option<ProviderOptions>,
     controls: Option<Vec<AgentOptionControl>>,
+}
+
+impl RecordChange {
+    fn accept_flag(&mut self, key: &str, value: bool) {
+        self.accepted_options
+            .get_or_insert_default()
+            .insert(key.to_owned(), Value::Bool(value));
+    }
+
+    fn store_flag(&mut self, working: &mut WorkingConfig, key: &str, value: bool) {
+        working.options.insert(key.to_owned(), Value::Bool(value));
+        self.accept_flag(key, value);
+        self.options = Some(working.options.clone());
+    }
 }
 
 struct ConfigTarget {
@@ -1166,16 +1215,15 @@ async fn apply_agent_config(
     let Some(resolved_id) = resolution.resolved else {
         return Err(resolution.error);
     };
-    // The loader takes the lifecycle lock itself. Archived records retain their
-    // existing storage-only path and must never be resumed by a settings change.
     if records
         .iter()
-        .any(|record| record.id == resolved_id && record.archived_at.as_option().is_none())
+        .any(|record| record.id == resolved_id && record.archived_at.as_option().is_some())
     {
-        ensure_agent_session(inner.clone(), &resolved_id)
-            .await
-            .map_err(|error| error.message)?;
+        return Err(format!("Agent is archived: {resolved_id}"));
     }
+    ensure_agent_session(inner.clone(), &resolved_id)
+        .await
+        .map_err(|error| error.message)?;
     let lifecycle = agent_lifecycle_lock(inner.clone(), &resolved_id).await;
     let guard = lifecycle.lock().await;
     let result = apply_agent_config_locked(
@@ -1203,6 +1251,10 @@ async fn apply_agent_config_locked(
         .map_err(|error| format!("agent storage task failed: {error}"))?
         .map_err(io_error_message)?
         .ok_or_else(|| format!("Agent not found: {agent_id}"))?;
+    // Loading releases the lifecycle lock, so an archive may have won the race.
+    if record.archived_at.as_option().is_some() {
+        return Err(format!("Agent is archived: {agent_id}"));
+    }
     if let Some(expected) = expected_provider
         && record.provider != expected
     {
@@ -1233,7 +1285,6 @@ async fn apply_agent_config_locked(
     };
     let commands = match live_session(&inner, agent_id).await {
         LiveSession::Open(commands) => Some(commands),
-        _ if record.archived_at.as_option().is_some() => None,
         _ => {
             return Err(format!(
                 "Agent session stopped before applying config: {agent_id}"
@@ -1300,8 +1351,10 @@ async fn set_model(
     }
     let ultracode = working.settings().ultracode_setting();
     if previous_ultracode != ultracode && working.effective().contains_key("ultracode") {
+        let enabled = ultracode.unwrap_or(false);
+        change.accept_flag("ultracode", enabled);
         actions.push(LiveConfigAction::ApplyFlags(ClaudeFlagSettings {
-            ultracode: Some(ultracode.unwrap_or(false)),
+            ultracode: Some(enabled),
             ..ClaudeFlagSettings::default()
         }));
     }
@@ -1313,10 +1366,7 @@ async fn set_model(
         }));
         if !supported {
             // Off rather than removed, so a stored default cannot turn it back on.
-            working
-                .options
-                .insert("fast_mode".to_owned(), Value::Bool(false));
-            change.options = Some(working.options.clone());
+            change.store_flag(working, "fast_mode", false);
         }
     }
     change.controls = Some(claude_option_controls(
@@ -1368,11 +1418,11 @@ async fn set_thinking(
     let thinking = thinking.filter(|thinking| !thinking.trim().is_empty());
     let previous = working.thinking.clone();
     let mut actions = Vec::new();
-    let mut options_changed = false;
+    let mut change = RecordChange::default();
     match thinking.as_deref() {
         None | Some("default") => working.thinking = None,
         Some(option) => {
-            let candidate = model_settings(
+            let candidate = claude_settings(
                 working.model.as_deref(),
                 Some(option),
                 &working.effective(),
@@ -1389,10 +1439,7 @@ async fn set_thinking(
             if option == CLAUDE_ULTRACODE_THINKING_OPTION_ID
                 && option_bool(&working.effective(), "ultracode") != Some(true)
             {
-                working
-                    .options
-                    .insert("ultracode".to_owned(), Value::Bool(true));
-                options_changed = true;
+                change.store_flag(working, "ultracode", true);
             }
         }
     }
@@ -1400,10 +1447,7 @@ async fn set_thinking(
         && thinking.as_deref() != Some(CLAUDE_ULTRACODE_THINKING_OPTION_ID)
         && option_bool(&working.effective(), "ultracode") == Some(true)
     {
-        working
-            .options
-            .insert("ultracode".to_owned(), Value::Bool(false));
-        options_changed = true;
+        change.store_flag(working, "ultracode", false);
         actions.push(LiveConfigAction::RequireRestart);
     }
     match working
@@ -1427,16 +1471,8 @@ async fn set_thinking(
         other => other.map(ToOwned::to_owned),
     };
     working.thinking = stored.clone();
-    target
-        .apply(
-            actions,
-            RecordChange {
-                thinking: Some(stored),
-                options: options_changed.then(|| working.options.clone()),
-                ..RecordChange::default()
-            },
-        )
-        .await?;
+    change.thinking = Some(stored);
+    target.apply(actions, change).await?;
     Ok(in_turn.then(|| AgentProviderNotice::Warning {
         message: THINKING_APPLIES_NEXT_TURN.to_owned(),
     }))
@@ -1485,6 +1521,15 @@ async fn set_options(
         .apply(
             actions,
             RecordChange {
+                accepted_options: running.then(|| {
+                    patch
+                        .into_keys()
+                        .map(|key| {
+                            let value = effective.get(&key).cloned().unwrap_or(Value::Null);
+                            (key, value)
+                        })
+                        .collect()
+                }),
                 options: Some(working.options.clone()),
                 ..RecordChange::default()
             },
@@ -1512,6 +1557,65 @@ impl AgentService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn parity_archived_config_rejected_before_load_and_under_lock() {
+        use super::super::tests::{counting_failed_resumer, test_inner};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let home = tempfile::tempdir().unwrap();
+        let launches = Arc::new(AtomicUsize::new(0));
+        let inner = test_inner(home.path(), counting_failed_resumer(launches.clone()));
+        let id = "agent-archived";
+        let mut record = StoredAgentRecord::minimal(id, "claude", "/tmp", iso8601_utc_now());
+        record.archived_at = StoredOptionalNullable::Value(iso8601_utc_now());
+        inner.storage.upsert(record).unwrap();
+        let change = || ConfigBundle {
+            model: Some(Some("haiku".into())),
+            ..Default::default()
+        };
+        for result in [
+            apply_agent_config(inner.clone(), id, None, change()).await,
+            apply_agent_config_locked(inner.clone(), id, None, change()).await,
+        ] {
+            assert_eq!(result.unwrap_err(), format!("Agent is archived: {id}"));
+        }
+        assert_eq!(launches.load(Ordering::SeqCst), 0);
+        assert!(
+            inner
+                .storage
+                .get(id)
+                .unwrap()
+                .unwrap()
+                .config
+                .as_option()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn parity_legacy_ultracode_respects_explicit_false_on_old_cli() {
+        let provider = serde_json::from_value(serde_json::json!({
+            "options":{"ultracode":true}
+        }))
+        .unwrap();
+        let thinking = Some("ultracode");
+        let explicit = ProviderOptions::from([("ultracode".into(), Value::Bool(false))]);
+        let options = normalize_create_options(None, thinking, Some(explicit.clone()), false);
+        let effective = effective_options(&provider, options.as_ref());
+        let mut record = StoredAgentRecord::minimal("legacy", "claude", "/tmp", iso8601_utc_now());
+        record.config = StoredOptionalNullable::Value(SerializableAgentConfig {
+            thinking_option_id: StoredOptionalNullable::Value("ultracode".into()),
+            provider_options: StoredOptionalNullable::Value(explicit.into_iter().collect()),
+            ..Default::default()
+        });
+        for settings in [
+            model_settings(None, thinking, &effective, false),
+            record_model_settings(&provider, &record, false),
+        ] {
+            assert_eq!(settings.thinking_option_id.as_deref(), Some("xhigh"));
+            assert_eq!(settings.ultracode_setting(), Some(false));
+        }
+    }
 
     #[tokio::test]
     async fn model_change_only_invalidates_the_cached_window_limit() {

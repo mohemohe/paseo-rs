@@ -822,11 +822,6 @@ pub enum BridgeCommand {
     RefreshUsage {
         force: bool,
     },
-    /// Load the uncommitted files for one instance of the commit dialog.
-    CommitDiff {
-        cwd: String,
-        request_id: String,
-    },
     /// Run a git action on a workspace's checkout.
     GitAction {
         workspace_id: String,
@@ -1081,7 +1076,6 @@ impl std::fmt::Debug for BridgeCommand {
                 .debug_struct("RefreshUsage")
                 .field("force", force)
                 .finish(),
-            Self::CommitDiff { .. } => formatter.write_str("CommitDiff"),
             Self::GitAction {
                 workspace_id,
                 request,
@@ -2419,10 +2413,6 @@ pub enum BridgeEvent {
     },
     UsageFailed {
         message: String,
-    },
-    CommitDiff {
-        request_id: String,
-        result: Result<Vec<crate::commit::File>, String>,
     },
     /// The daemon answered a git action; `error` when it failed.
     GitActionFinished {
@@ -4985,7 +4975,6 @@ fn drain_disconnected_commands(
             | Ok(BridgeCommand::FetchHistoryPage(_))
             | Ok(BridgeCommand::RefreshHistoryAgent { .. })
             | Ok(BridgeCommand::RefreshUsage { .. })
-            | Ok(BridgeCommand::CommitDiff { .. })
             | Ok(BridgeCommand::GitAction { .. }) => {}
             Ok(BridgeCommand::Shutdown) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 return true;
@@ -7217,12 +7206,6 @@ async fn run_connected(
                                         connection_lost_reason(lang.get(), error),
                                     );
                                 }
-                            }
-                        }
-                        Ok(BridgeCommand::CommitDiff { cwd, request_id }) => {
-                            let message = sidebar.commit_diff_request(cwd, request_id);
-                            if let Err(error) = events_client.send(message).await {
-                                break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
                             }
                         }
                         Ok(BridgeCommand::GitAction {

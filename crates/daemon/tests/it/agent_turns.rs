@@ -699,7 +699,7 @@ async fn queued_mode_rejection_preserves_the_compatible_batch() {
         json!({
             "type":"send_agent_message_request","agentId":id,"requestId":"invalid",
             "messageId":"invalid","text":"invalid","activeTurnBehavior":"queue",
-            "sessionMode":"bypassPermissions"
+            "sessionMode":"invalidMode"
         }),
     )
     .await;
@@ -709,7 +709,7 @@ async fn queued_mode_rejection_preserves_the_compatible_batch() {
         rejected["payload"]["error"]
             .as_str()
             .unwrap()
-            .contains("bypassPermissions"),
+            .contains("invalidMode"),
         "{rejected}"
     );
     assert!(queue.list_by_recipient(&id).unwrap().is_empty());
