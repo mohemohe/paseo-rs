@@ -126,6 +126,8 @@ pub(crate) struct Attention {
     visibility_changed: String,
     last_activity: String,
     focused: Option<FocusedAgent>,
+    /// Host that currently has a dedicated remote heartbeat connection.
+    remote_heartbeat: Option<String>,
     input_focused: bool,
     pending_focus: bool,
 
@@ -144,6 +146,7 @@ impl Default for Attention {
             visibility_changed: now.clone(),
             last_activity: now,
             focused: None,
+            remote_heartbeat: None,
             input_focused: false,
             pending_focus: false,
 
@@ -170,6 +173,7 @@ impl Attention {
     }
     pub(crate) fn disconnected(&mut self) {
         self.focused = None;
+        self.remote_heartbeat = None;
         self.next = None;
         self.clearing.clear();
         self.clearing_remote.clear();
@@ -296,9 +300,41 @@ pub(crate) fn poll(state: &mut State, tx: &mut rune::Tx) {
             app_visible: a.visible,
             app_visibility_changed_at: Some(a.visibility_changed.clone()),
         };
+        // The displayed remote agent belongs to its own host, which only learns it is on
+        // screen from a heartbeat sent over a persistent connection to that host.
+        let remote = a
+            .focused
+            .as_ref()
+            .filter(|focused| focused.remote)
+            .and_then(|focused| {
+                focused
+                    .server_id
+                    .as_ref()
+                    .map(|server_id| (server_id.clone(), focused.agent_id.clone()))
+            });
+        let previous_remote = a.remote_heartbeat.clone();
         if let Some(commands) = &state.bridge_commands {
-            let _ = commands.send(BridgeCommand::Heartbeat(payload));
+            let _ = commands.send(BridgeCommand::Heartbeat(payload.clone()));
+            if previous_remote.as_ref() != remote.as_ref().map(|(server_id, _)| server_id)
+                && let Some(previous) = &previous_remote
+            {
+                let _ = commands.send(BridgeCommand::RemoteHeartbeat {
+                    server_id: previous.clone(),
+                    payload: None,
+                });
+            }
+            if let Some((server_id, agent_id)) = &remote {
+                let remote_payload = ClientHeartbeatPayload {
+                    focused_agent_id: a.visible.then(|| agent_id.clone()).into(),
+                    ..payload
+                };
+                let _ = commands.send(BridgeCommand::RemoteHeartbeat {
+                    server_id: server_id.clone(),
+                    payload: Some(remote_payload),
+                });
+            }
         }
+        a.remote_heartbeat = remote.map(|(server_id, _)| server_id);
         a.next = Some(now + INTERVAL);
     }
     if let Some(next) = a.next {
@@ -714,6 +750,83 @@ mod tests {
     }
 
     #[test]
+    fn remote_agent_view_heartbeats_the_displayed_host() {
+        let (mut rt, rx) = live();
+        rt.state.remote_agent = Some(remote_view("agent-remote", false));
+        rt.update(poll);
+        let local = heartbeat(&rx);
+        assert_eq!(local.focused_agent_id.0, None);
+        let BridgeCommand::RemoteHeartbeat {
+            server_id,
+            payload: Some(remote),
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("expected remote heartbeat")
+        };
+        assert_eq!(server_id, "remote");
+        assert_eq!(remote.focused_agent_id.0.as_deref(), Some("agent-remote"));
+        assert_eq!(remote.device_type, ClientDeviceType::Web);
+        assert!(remote.app_visible);
+        assert_eq!(remote.last_activity_at, local.last_activity_at);
+        assert!(rx.try_recv().is_err());
+        // An inactive window does not report the remote agent as focused.
+        rt.update(|s, tx| window_focus(s, false, tx));
+        let commands: Vec<_> = rx.try_iter().collect();
+        assert!(matches!(
+            commands.first(),
+            Some(BridgeCommand::Heartbeat(_))
+        ));
+        let Some(BridgeCommand::RemoteHeartbeat {
+            server_id,
+            payload: Some(remote),
+        }) = commands.get(1)
+        else {
+            panic!("expected remote heartbeat: {commands:?}")
+        };
+        assert_eq!(server_id, "remote");
+        assert_eq!(remote.focused_agent_id.0, None);
+        assert!(!remote.app_visible);
+        // Switching to a remote agent on another host ends the previous host's heartbeat.
+        rt.update(|s, tx| window_focus(s, true, tx));
+        while rx.try_recv().is_ok() {}
+        let view = rt.state.remote_agent.as_mut().unwrap();
+        view.server_id = "other".into();
+        view.agent_id = "agent-other".into();
+        rt.update(poll);
+        let commands: Vec<_> = rx.try_iter().collect();
+        assert!(
+            commands.contains(&BridgeCommand::RemoteHeartbeat {
+                server_id: "remote".into(),
+                payload: None,
+            }),
+            "{commands:?}"
+        );
+        assert!(
+            commands.iter().any(|command| matches!(
+                command,
+                BridgeCommand::RemoteHeartbeat {
+                    server_id,
+                    payload: Some(payload),
+                } if server_id == "other"
+                    && payload.focused_agent_id.0.as_deref() == Some("agent-other")
+            )),
+            "{commands:?}"
+        );
+        // Leaving the remote view ends the other host's heartbeat.
+        rt.state.remote_agent = None;
+        rt.update(poll);
+        let commands: Vec<_> = rx.try_iter().collect();
+        assert!(
+            commands.contains(&BridgeCommand::RemoteHeartbeat {
+                server_id: "other".into(),
+                payload: None,
+            }),
+            "{commands:?}"
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn remote_agent_view_suppresses_only_the_shown_remote_agent() {
         use std::sync::Mutex;
         static MESSAGES: Mutex<Vec<(String, String, Option<NotificationTarget>)>> =
@@ -1023,7 +1136,13 @@ mod tests {
         rt.state.remote_agent = Some(view);
         rt.update(poll);
         assert_eq!(heartbeat(&rx).focused_agent_id.0, None);
-        assert!(rx.try_recv().is_err());
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            BridgeCommand::RemoteHeartbeat {
+                payload: Some(_),
+                ..
+            }
+        ));
         rt.state.remote_agent.as_mut().unwrap().loading = false;
         rt.update(poll);
         assert_eq!(

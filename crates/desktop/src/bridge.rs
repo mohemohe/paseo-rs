@@ -86,6 +86,7 @@ pub(crate) mod host_plugins;
 mod host_projects;
 mod host_remote_data;
 mod host_settings;
+mod remote_heartbeat;
 mod schedule_host;
 #[cfg(test)]
 mod tls_endpoints;
@@ -549,6 +550,11 @@ pub enum BridgeCommand {
     },
 
     Heartbeat(paseo_protocol::ClientHeartbeatPayload),
+    /// Keep a dedicated heartbeat connection to the peer that owns the displayed remote agent.
+    RemoteHeartbeat {
+        server_id: String,
+        payload: Option<paseo_protocol::ClientHeartbeatPayload>,
+    },
     ClearAgentAttention(String),
     /// Clear unread attention on the host that owns the displayed remote agent.
     ClearRemoteAgentAttention {
@@ -1170,6 +1176,11 @@ impl std::fmt::Debug for BridgeCommand {
                 .field(request)
                 .finish(),
             Self::Heartbeat(payload) => formatter.debug_tuple("Heartbeat").field(payload).finish(),
+            Self::RemoteHeartbeat { server_id, payload } => formatter
+                .debug_struct("RemoteHeartbeat")
+                .field("server_id", server_id)
+                .field("payload", payload)
+                .finish(),
             Self::ClearAgentAttention(id) => formatter
                 .debug_tuple("ClearAgentAttention")
                 .field(id)
@@ -5281,6 +5292,7 @@ fn drain_disconnected_commands(
                 );
             }
             Ok(BridgeCommand::Heartbeat(_))
+            | Ok(BridgeCommand::RemoteHeartbeat { .. })
             | Ok(BridgeCommand::RefreshPlugins | BridgeCommand::SetPluginApprovals { .. })
             | Ok(BridgeCommand::SyncQueue { .. })
             | Ok(BridgeCommand::WithdrawQueued { .. })
@@ -6046,6 +6058,7 @@ async fn run_connected(
     }
 
     directory.provider_icon_hash = cache.provider_icon_hashes.remove(&directory.server_id);
+    let mut remote_heartbeats = remote_heartbeat::RemoteHeartbeats::new(checkout_connector.clone());
     let mut command_tick = time::interval(UI_COMMAND_POLL);
     command_tick.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     // Wait for capacity without blocking delivery of control replies or directory updates.
@@ -7129,6 +7142,9 @@ async fn run_connected(
                             if let Err(error) = events_client.send_client_heartbeat(payload).await {
                                 break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
                             }
+                        }
+                        Ok(BridgeCommand::RemoteHeartbeat { server_id, payload }) => {
+                            remote_heartbeats.update(server_id, payload);
                         }
                         Ok(BridgeCommand::ClearAgentAttention(id)) => {
                             queue_composer_command(lang.get(), &composer_commands, ComposerCommand::ClearAgentAttention(id), events, waker);
