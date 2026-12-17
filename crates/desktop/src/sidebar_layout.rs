@@ -205,11 +205,11 @@ fn sort_rows(rows: &mut [&Workspace], sort: Sort) {
             rows.sort_by_cached_key(|w| Reverse(status_time(w).or_else(|| activity_time(w))))
         }
         Sort::Status => {
-            // Approximate default localeCompare without numeric sorting.
+            // English localeCompare sorts lexically, with lowercase first on case ties.
             let compare_status_names = |a: &str, b: &str| {
                 a.to_lowercase()
                     .cmp(&b.to_lowercase())
-                    .then_with(|| a.cmp(b))
+                    .then_with(|| b.cmp(a))
             };
             let project = |w: &Workspace| {
                 if w.project_id.is_empty() {
@@ -669,7 +669,8 @@ mod tests {
     #[test]
     fn status_ties_sort_digits_lexically() {
         let entries = [
-            ("project-2", "a"),
+            ("project-2", "repo-A"),
+            ("project-2", "repo-a"),
             ("project-10", "workspace-2"),
             ("project-10", "workspace-10"),
         ]
@@ -683,7 +684,7 @@ mod tests {
         sort_rows(&mut rows, Sort::Status);
         assert_eq!(
             rows.map(|w| w.name.as_str()),
-            ["workspace-10", "workspace-2", "a"]
+            ["workspace-10", "workspace-2", "repo-a", "repo-A"]
         );
     }
 
