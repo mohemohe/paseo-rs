@@ -39,6 +39,20 @@ impl RunStartWaiters {
         }
     }
 
+    pub(super) fn completed(&mut self, turn_id: Option<&str>) {
+        // A completed turn ran its prompt even when the provider never sent TurnStarted.
+        // An unidentified completion belongs to the oldest waiter; a named one must match.
+        let index = match turn_id {
+            Some(id) => self.waiters.iter().position(|(waiter, _)| waiter == id),
+            None => (!self.waiters.is_empty()).then_some(0),
+        };
+        if let Some(index) = index
+            && let Some((_, sender)) = self.waiters.remove(index)
+        {
+            let _ = sender.send(Ok(()));
+        }
+    }
+
     pub(super) fn rejected(&mut self, turn_id: &str, error: String) {
         // A stale turn's rejection must not reject a newer waiter.
         let Some(index) = self.waiters.iter().position(|(id, _)| id == turn_id) else {
@@ -133,6 +147,36 @@ mod tests {
         assert_eq!(
             wait_for_run_start(started, "claude", "a1", Duration::from_secs(1)).await,
             Err("boom".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn completed_only_matches_waiter_id() {
+        let mut waiters = RunStartWaiters::default();
+        let started = waiters.register("turn-1".to_owned());
+        waiters.completed(Some("turn-2"));
+        assert_eq!(waiters.waiters.len(), 1);
+        waiters.completed(Some("turn-1"));
+        assert_eq!(
+            wait_for_run_start(started, "claude", "a1", AGENT_RUN_START_TIMEOUT).await,
+            Ok(())
+        );
+    }
+
+    #[tokio::test]
+    async fn completed_without_id_resolves_oldest_waiter() {
+        let mut waiters = RunStartWaiters::default();
+        let first = waiters.register("turn-1".to_owned());
+        let _second = waiters.register("turn-2".to_owned());
+        waiters.completed(None);
+        assert_eq!(
+            wait_for_run_start(first, "claude", "a1", Duration::from_secs(1)).await,
+            Ok(())
+        );
+        assert_eq!(waiters.waiters.len(), 1);
+        assert_eq!(
+            waiters.waiters.front().map(|(id, _)| id.as_str()),
+            Some("turn-2")
         );
     }
 

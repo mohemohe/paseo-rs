@@ -7138,8 +7138,11 @@ async fn update_live_agent_state(
             }
             live.active_turn = None;
         }
-        AgentStreamEvent::TurnCompleted { .. } => {
+        AgentStreamEvent::TurnCompleted { turn_id, .. } => {
             live.first_turn_canceled.get_or_insert(false);
+            // A completed turn proves the provider accepted and ran the prompt even
+            // when it never sent TurnStarted (a success `result` without init).
+            live.run_start_waiters.completed(turn_id.as_deref());
             live.active_turn = None;
         }
         AgentStreamEvent::PermissionRequested { request, .. } => {
