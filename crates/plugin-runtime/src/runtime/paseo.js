@@ -137,14 +137,15 @@
   }
   function withRequestTimeout(promise, timeout, requestType) {
     const limit = timeout === undefined || timeout === null ? 60000 : timeout;
-    if (typeof limit !== "number" || !Number.isFinite(limit)) return promise;
+    if (typeof limit !== "number" || !Number.isFinite(limit) || limit <= 0)
+      return promise;
     return new Promise((resolve, reject) => {
       let settled = false;
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
         reject(new Error(`No response to ${requestType} after ${limit}ms`));
-      }, Math.max(0, limit));
+      }, limit);
       promise.then(
         (value) => {
           if (settled) return;
@@ -162,14 +163,26 @@
     });
   }
 
-  const handles = new Set();
-  const agentListeners = new Set();
-  const workspaceListeners = new Set();
-  let lifetimeAborted = false;
-  let disposal = null;
+  const shared =
+    globalThis.__paseoApiSharedState ||
+    (globalThis.__paseoApiSharedState = {
+      handles: new Set(),
+      agentListeners: new Set(),
+      workspaceListeners: new Set(),
+      lifetimeAborted: false,
+      disposal: null,
+      disposalWaiters: [],
+    });
+  const handles = shared.handles;
+  const agentListeners = shared.agentListeners;
+  const workspaceListeners = shared.workspaceListeners;
+
+  function disposedError() {
+    return new Error("Paseo API is disposed");
+  }
 
   function assertActive() {
-    if (lifetimeAborted) throw new Error("Paseo API is disposed");
+    if (shared.lifetimeAborted) throw disposedError();
   }
 
   function own(handle) {
@@ -235,6 +248,7 @@
     let snapshot;
     let disposed = false;
     let overflow = false;
+    let generation = 0;
     let teardown = null;
     const observers = new Set();
     const buffered = [];
@@ -247,6 +261,7 @@
     ready.catch(() => {});
 
     const deliverSnapshot = (observer) => {
+      if (snapshot === undefined) return;
       try {
         if (typeof observer.snapshot === "function") observer.snapshot(snapshot);
       } catch (error) {
@@ -283,6 +298,7 @@
     const closed = (error) => {
       if (disposed) return;
       disposed = true;
+      generation++;
       const reason =
         error instanceof Error
           ? error
@@ -296,15 +312,60 @@
     const failSetup = (error) => {
       if (disposed) return;
       disposed = true;
+      generation++;
       const reason = error instanceof Error ? error : new Error(String(error));
       rejectReady(reason);
       for (const observer of observers) deliverError(observer, reason);
-      if (nativeId !== null) {
+      const previous = nativeId;
+      nativeId = null;
+      if (previous !== null) {
         try {
-          releasePaseo(nativeId);
+          releasePaseo(previous);
         } catch (failure) {
           console.error("Event subscription cleanup failed", String(failure));
         }
+      }
+    };
+
+    const startNative = () => {
+      const current = ++generation;
+      try {
+        const started = subscribePaseo(
+          method,
+          payload || {},
+          (message) => {
+            if (current === generation) emit(message);
+          },
+          (error) => {
+            if (current === generation) closed(error);
+          },
+        );
+        nativeId = started.id;
+        started.promise.then(
+          (value) => {
+            if (disposed || current !== generation) return;
+            if (
+              !value ||
+              typeof value.subscriptionId !== "string" ||
+              !value.subscriptionId
+            ) {
+              failSetup(new Error("The host omitted its subscription ID"));
+              return;
+            }
+            hostSubscriptionId = value.subscriptionId;
+            snapshot = transformSnapshot ? transformSnapshot(value) : value;
+            buffered.length = 0;
+            overflow = false;
+            resolveReady(snapshot);
+            for (const observer of observers) deliverSnapshot(observer);
+          },
+          (error) => {
+            if (disposed || current !== generation) return;
+            failSetup(error);
+          },
+        );
+      } catch (error) {
+        failSetup(error);
       }
     };
 
@@ -316,11 +377,26 @@
       subscribe(observer) {
         if (disposed) throw new Error("Subscription released");
         observers.add(observer);
-        if (snapshot !== undefined) {
-          deliverSnapshot(observer);
-          const pending = buffered.splice(0);
-          for (const update of pending) deliverUpdate(observer, update);
+        if (overflow) {
           overflow = false;
+          snapshot = undefined;
+          hostSubscriptionId = null;
+          const previous = nativeId;
+          nativeId = null;
+          if (previous !== null) {
+            try {
+              releasePaseo(previous);
+            } catch (failure) {
+              console.error(
+                "Event subscription cleanup failed",
+                String(failure),
+              );
+            }
+          }
+          startNative();
+        } else {
+          deliverSnapshot(observer);
+          for (const update of buffered) deliverUpdate(observer, update);
         }
         return () => {
           observers.delete(observer);
@@ -329,14 +405,18 @@
       release() {
         if (teardown) return teardown;
         disposed = true;
+        generation++;
         observers.clear();
         buffered.length = 0;
+        overflow = false;
         if (snapshot !== undefined) resolveReady(snapshot);
         else rejectReady(new Error("Subscription released"));
         hostSubscriptionId = null;
-        if (nativeId !== null) {
+        const previous = nativeId;
+        nativeId = null;
+        if (previous !== null) {
           try {
-            releasePaseo(nativeId);
+            releasePaseo(previous);
           } catch (error) {
             console.error("Event subscription cleanup failed", String(error));
           }
@@ -347,38 +427,7 @@
       },
     };
 
-    try {
-      const started = subscribePaseo(method, payload || {}, emit, closed);
-      nativeId = started.id;
-      started.promise.then(
-        (value) => {
-          if (disposed) return;
-          if (
-            !value ||
-            typeof value.subscriptionId !== "string" ||
-            !value.subscriptionId
-          ) {
-            failSetup(new Error("The host omitted its subscription ID"));
-            return;
-          }
-          hostSubscriptionId = value.subscriptionId;
-          snapshot = transformSnapshot ? transformSnapshot(value) : value;
-          resolveReady(snapshot);
-          for (const observer of observers) deliverSnapshot(observer);
-          const pending = buffered.splice(0);
-          if (!overflow) {
-            for (const update of pending)
-              for (const observer of observers) deliverUpdate(observer, update);
-          }
-          overflow = false;
-        },
-        (error) => {
-          failSetup(error);
-        },
-      );
-    } catch (error) {
-      failSetup(error);
-    }
+    startNative();
     return handle;
   }
 
@@ -394,12 +443,122 @@
     };
   }
 
+  function observeCreation(payload, onEvent) {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let released = false;
+      let lastRevision = null;
+      let nativeId = null;
+      let owned = null;
+      const releaseNative = () => {
+        if (released) return;
+        released = true;
+        const id = nativeId;
+        nativeId = null;
+        if (id === null) return;
+        try {
+          releasePaseo(id);
+        } catch (error) {
+          console.error("Event subscription cleanup failed", String(error));
+        }
+      };
+      const finish = () => {
+        if (owned) {
+          void Promise.resolve(owned.release()).catch((error) =>
+            console.error("Event subscription cleanup failed", String(error)),
+          );
+        } else {
+          releaseNative();
+        }
+      };
+      const deliver = (snapshot) => {
+        if (!snapshot || typeof snapshot !== "object") return;
+        if (snapshot.kind !== undefined && snapshot.kind !== "agent") return;
+        const revision =
+          typeof snapshot.revision === "number" ? snapshot.revision : null;
+        if (
+          revision !== null &&
+          lastRevision !== null &&
+          revision <= lastRevision
+        )
+          return;
+        if (revision !== null) lastRevision = revision;
+        try {
+          onEvent(snapshot);
+        } catch (error) {
+          console.error("Paseo API creation listener failed", String(error));
+        }
+      };
+      const emit = (message) => {
+        if (settled) return;
+        if (message && message.type === "agent.create.update")
+          deliver(message.payload);
+      };
+      const closed = (error) => {
+        if (settled) return;
+        settled = true;
+        finish();
+        reject(
+          error instanceof Error
+            ? error
+            : new Error(
+                typeof error === "string" && error
+                  ? error
+                  : "Subscription closed",
+              ),
+        );
+      };
+      let started;
+      try {
+        started = subscribePaseo("agents.create", payload || {}, emit, closed);
+      } catch (error) {
+        settled = true;
+        reject(error instanceof Error ? error : new Error(String(error)));
+        return;
+      }
+      nativeId = started.id;
+      try {
+        owned = own({
+          release: async () => {
+            releaseNative();
+          },
+        });
+      } catch (error) {
+        releaseNative();
+        settled = true;
+        reject(error instanceof Error ? error : new Error(String(error)));
+        return;
+      }
+      started.promise.then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          if (value && value.creation) deliver(value.creation);
+          finish();
+          resolve(value);
+        },
+        (error) => {
+          if (settled) return;
+          settled = true;
+          finish();
+          reject(error instanceof Error ? error : new Error(String(error)));
+        },
+      );
+    });
+  }
+
   async function createAgent(options, placement) {
     const opts = optionsObject(options);
-    if (opts.onEvent !== undefined && opts.onEvent !== null)
-      throw new Error("agents.create onEvent" + UNSUPPORTED);
-    const payload = await toDaemonAgentCreateOptions(opts, undefined, placement);
-    const result = await request("agents.create", payload);
+    const { onEvent, ...agentOptions } = opts;
+    const payload = await toDaemonAgentCreateOptions(
+      agentOptions,
+      undefined,
+      placement,
+    );
+    const result =
+      onEvent !== undefined && onEvent !== null
+        ? await observeCreation(payload, onEvent)
+        : await request("agents.create", payload);
     if (!result || result.error || !result.agent)
       throw new Error((result && result.error) || "Agent creation failed");
     return agentsRef(result.agent);
@@ -435,7 +594,19 @@
             }
           },
         });
-        return { ...(await subscription.ready), subscription };
+        try {
+          const snapshot = await withRequestTimeout(
+            subscription.ready,
+            raw.timeout,
+            "fetch_agents_request",
+          );
+          return { ...snapshot, subscription };
+        } catch (error) {
+          await subscription.release().catch((failure) =>
+            console.error("Event subscription cleanup failed", String(failure)),
+          );
+          throw error;
+        }
       }
       delete opts.subscribe;
       return withRequestTimeout(
@@ -692,6 +863,92 @@
       }),
   };
 
+  function registerDisposalWaiter() {
+    if (shared.lifetimeAborted) throw disposedError();
+    let onDispose;
+    const disposed = new Promise((_, reject) => {
+      onDispose = () => reject(disposedError());
+      shared.disposalWaiters.push(onDispose);
+    });
+    disposed.catch(() => {});
+    return {
+      disposed,
+      release() {
+        const index = shared.disposalWaiters.indexOf(onDispose);
+        if (index !== -1) shared.disposalWaiters.splice(index, 1);
+      },
+    };
+  }
+
+  async function sleepUnlessDisposed(milliseconds, disposed) {
+    let timer;
+    try {
+      await Promise.race([
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, milliseconds);
+        }),
+        disposed,
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function providerTimeoutError(latestEntries) {
+    const loading = latestEntries.filter(
+      (entry) => entry && entry.status === "loading",
+    );
+    const names = loading.map((entry) => entry.provider).join(", ");
+    return new Error(
+      names
+        ? `Timed out waiting for providers: ${names}`
+        : "Timed out waiting for provider discovery",
+    );
+  }
+
+  async function waitForProvidersReady(snapshotOptions, timeoutMs, disposed) {
+    const started = Date.now();
+    let latestEntries = [];
+    for (;;) {
+      if (shared.lifetimeAborted) throw disposedError();
+      const remaining = timeoutMs - (Date.now() - started);
+      if (remaining <= 0) throw providerTimeoutError(latestEntries);
+      let timer;
+      let timedOut = false;
+      const deadline = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          reject(providerTimeoutError(latestEntries));
+        }, remaining);
+      });
+      let snapshot;
+      try {
+        snapshot = await Promise.race([
+          providers.snapshot(snapshotOptions),
+          deadline,
+          disposed,
+        ]);
+      } catch (error) {
+        throw timedOut ? providerTimeoutError(latestEntries) : error;
+      } finally {
+        clearTimeout(timer);
+      }
+      if (shared.lifetimeAborted) throw disposedError();
+      if (Date.now() - started >= timeoutMs)
+        throw providerTimeoutError(latestEntries);
+      const entries = Array.isArray(snapshot.entries) ? snapshot.entries : [];
+      latestEntries = entries;
+      const loading = entries.filter(
+        (entry) => entry && entry.status === "loading",
+      );
+      if (!loading.length) return snapshot;
+      await sleepUnlessDisposed(
+        Math.min(50, Math.max(0, timeoutMs - (Date.now() - started))),
+        disposed,
+      );
+    }
+  }
+
   const providers = {
     async listModels(provider, options) {
       const opts = optionsObject(options);
@@ -742,54 +999,15 @@
     async waitForReady(options) {
       const opts = optionsObject(options);
       const { timeoutMs = 60000, ...snapshotOptions } = opts;
-      const started = Date.now();
-      let latestEntries = [];
-      const timeoutError = () => {
-        const loading = latestEntries.filter(
-          (entry) => entry && entry.status === "loading",
+      const waiter = registerDisposalWaiter();
+      try {
+        return await waitForProvidersReady(
+          snapshotOptions,
+          timeoutMs,
+          waiter.disposed,
         );
-        const names = loading.map((entry) => entry.provider).join(", ");
-        return new Error(
-          names
-            ? `Timed out waiting for providers: ${names}`
-            : "Timed out waiting for provider discovery",
-        );
-      };
-      for (;;) {
-        const remaining = timeoutMs - (Date.now() - started);
-        if (remaining <= 0) throw timeoutError();
-        let timer;
-        let timedOut = false;
-        const deadline = new Promise((_, reject) => {
-          timer = setTimeout(() => {
-            timedOut = true;
-            reject(timeoutError());
-          }, remaining);
-        });
-        let snapshot;
-        try {
-          snapshot = await Promise.race([
-            providers.snapshot(snapshotOptions),
-            deadline,
-          ]);
-        } catch (error) {
-          throw timedOut ? timeoutError() : error;
-        } finally {
-          clearTimeout(timer);
-        }
-        if (Date.now() - started >= timeoutMs) throw timeoutError();
-        const entries = Array.isArray(snapshot.entries) ? snapshot.entries : [];
-        latestEntries = entries;
-        const loading = entries.filter(
-          (entry) => entry && entry.status === "loading",
-        );
-        if (!loading.length) return snapshot;
-        await new Promise((resolve) =>
-          setTimeout(
-            resolve,
-            Math.min(50, Math.max(0, timeoutMs - (Date.now() - started))),
-          ),
-        );
+      } finally {
+        waiter.release();
       }
     },
     async refresh(options) {
@@ -879,13 +1097,22 @@
   }
 
   async function dispose() {
-    if (disposal) return disposal;
-    lifetimeAborted = true;
+    if (shared.disposal) return shared.disposal;
+    shared.lifetimeAborted = true;
+    const waiters = shared.disposalWaiters;
+    shared.disposalWaiters = [];
+    for (const notify of waiters) {
+      try {
+        notify();
+      } catch (error) {
+        console.error("Paseo API dispose listener failed", String(error));
+      }
+    }
     agentListeners.clear();
     workspaceListeners.clear();
     const pending = [...handles];
     handles.clear();
-    disposal = Promise.all(
+    shared.disposal = Promise.all(
       pending.map((handle) =>
         Promise.resolve()
           .then(() => handle.release())
@@ -894,7 +1121,7 @@
           ),
       ),
     ).then(() => undefined);
-    return disposal;
+    return shared.disposal;
   }
 
   return {

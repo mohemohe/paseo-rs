@@ -115,7 +115,7 @@ impl PaseoHost {
             }
         };
         let (disconnect, disconnect_rx) = watch::channel(false);
-        let (outbound, mut frames) = outbound_channel(256, disconnect_rx.clone());
+        let (outbound, frames) = outbound_channel(256, disconnect_rx.clone());
         let ctx = plugin_session_context(
             next_subscription_connection_id(),
             &services,
@@ -129,62 +129,21 @@ impl PaseoHost {
             // handle to the subscription registry; the session context must
             // stay alive for the whole subscription.
             let _session = ctx.clone();
-            crate::router::dispatch(Arc::clone(&services), ctx, request.inbound).await;
-            let (snapshot, early_events) = match read_subscription_snapshot(
-                &mut frames,
-                request.response_type,
-                &request.request_id,
-            )
-            .await
-            {
-                Ok(snapshot) => snapshot,
-                Err(error) => {
-                    deliver(PaseoDelivery::Subscribed {
-                        subscription_id,
-                        result: Err(error),
-                    });
-                    return;
-                }
-            };
-            if !deliver(PaseoDelivery::Subscribed {
+            let BuildSubscription {
+                inbound,
+                response_type,
+                request_id,
+            } = request;
+            let dispatch = crate::router::dispatch(Arc::clone(&services), ctx, inbound);
+            serve_subscription(
+                frames,
+                response_type,
+                request_id,
                 subscription_id,
-                result: Ok(snapshot),
-            }) {
-                return;
-            }
-            for event in early_events {
-                if !deliver(PaseoDelivery::Event {
-                    subscription_id,
-                    event,
-                }) {
-                    return;
-                }
-            }
-            let mut connected = true;
-            while let Some(frame) = frames.recv().await {
-                let OutboundFrame::Text(text) = frame else {
-                    continue;
-                };
-                let Ok(value) = serde_json::from_str::<Value>(&text) else {
-                    continue;
-                };
-                let Some(event) = value.get("message").cloned() else {
-                    continue;
-                };
-                if !deliver(PaseoDelivery::Event {
-                    subscription_id,
-                    event,
-                }) {
-                    connected = false;
-                    break;
-                }
-            }
-            if connected {
-                deliver(PaseoDelivery::Closed {
-                    subscription_id,
-                    error: None,
-                });
-            }
+                deliver,
+                dispatch,
+            )
+            .await;
         });
         let abort = task.abort_handle();
         drop(task);
@@ -469,15 +428,8 @@ async fn agents_list(
     .await
 }
 
-async fn agents_create(
-    services: Arc<DaemonServices>,
-    plugin_id: &str,
-    payload: Value,
-) -> Result<Value, String> {
-    let mut options = object(&payload)?;
-    if options.get("onEvent").is_some_and(|value| !value.is_null()) {
-        return Err("agents.create onEvent is not supported by the paseo-rs plugin runtime".into());
-    }
+fn agents_create_message(payload: &Value, subscribe: bool) -> Result<Map<String, Value>, String> {
+    let mut options = object(payload)?;
     options.remove("onEvent");
     options.remove("workspaceId");
     let workspace_id = payload
@@ -519,12 +471,24 @@ async fn agents_create(
             "subscribe",
         ],
     );
+    if subscribe {
+        message.insert("subscribe".into(), json!(true));
+    }
     if !message.get("config").is_some_and(Value::is_object) {
         return Err("agents.create requires a config object".into());
     }
     if let Some(workspace_id) = workspace_id {
         message.insert("workspaceId".into(), workspace_id);
     }
+    Ok(message)
+}
+
+async fn agents_create(
+    services: Arc<DaemonServices>,
+    plugin_id: &str,
+    payload: Value,
+) -> Result<Value, String> {
+    let message = agents_create_message(&payload, false)?;
     perform(
         services,
         plugin_id,
@@ -1306,6 +1270,10 @@ fn build_subscription(method: &str, payload: Value) -> Result<BuildSubscription,
             message.insert("observe".into(), json!(true));
             subscription_request(message, "hosts.list.response")
         }
+        "agents.create" => {
+            let message = agents_create_message(&payload, true)?;
+            subscription_request(message, "agent.create.response")
+        }
         "agents.list" => {
             let mut options = object(&payload)?;
             let subscribe = options.remove("subscribe").filter(|value| !value.is_null());
@@ -1394,22 +1362,99 @@ fn subscription_request(
     })
 }
 
+enum SnapshotOutcome {
+    Snapshot(Value),
+    Failed(String),
+    Closed,
+}
+
+async fn serve_subscription<F>(
+    mut frames: tokio::sync::mpsc::Receiver<OutboundFrame>,
+    response_type: &'static str,
+    request_id: String,
+    subscription_id: u64,
+    deliver: PaseoDeliver,
+    dispatch: F,
+) where
+    F: std::future::Future<Output = ()>,
+{
+    let frames_task = async move {
+        let snapshot = match read_subscription_snapshot(
+            &mut frames,
+            response_type,
+            &request_id,
+            &deliver,
+            subscription_id,
+        )
+        .await
+        {
+            SnapshotOutcome::Snapshot(snapshot) => snapshot,
+            SnapshotOutcome::Failed(error) => {
+                deliver(PaseoDelivery::Subscribed {
+                    subscription_id,
+                    result: Err(error),
+                });
+                return;
+            }
+            SnapshotOutcome::Closed => return,
+        };
+        if !deliver(PaseoDelivery::Subscribed {
+            subscription_id,
+            result: Ok(snapshot),
+        }) {
+            return;
+        }
+        let mut connected = true;
+        while let Some(frame) = frames.recv().await {
+            let OutboundFrame::Text(text) = frame else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            let Some(event) = value.get("message").cloned() else {
+                continue;
+            };
+            if !deliver(PaseoDelivery::Event {
+                subscription_id,
+                event,
+            }) {
+                connected = false;
+                break;
+            }
+        }
+        if connected {
+            deliver(PaseoDelivery::Closed {
+                subscription_id,
+                error: None,
+            });
+        }
+    };
+    tokio::join!(dispatch, frames_task);
+}
+
 async fn read_subscription_snapshot(
     frames: &mut tokio::sync::mpsc::Receiver<OutboundFrame>,
     response_type: &str,
     request_id: &str,
-) -> Result<(Value, Vec<Value>), String> {
-    let mut early_events = Vec::new();
+    deliver: &PaseoDeliver,
+    subscription_id: u64,
+) -> SnapshotOutcome {
     loop {
-        let frame = frames
-            .recv()
-            .await
-            .ok_or_else(|| "No response from daemon for Paseo API request".to_owned())?;
+        let Some(frame) = frames.recv().await else {
+            return SnapshotOutcome::Failed(
+                "No response from daemon for Paseo API request".to_owned(),
+            );
+        };
         let OutboundFrame::Text(text) = frame else {
             continue;
         };
-        let value: Value = serde_json::from_str(&text)
-            .map_err(|error| format!("Invalid Paseo API response: {error}"))?;
+        let value: Value = match serde_json::from_str(&text) {
+            Ok(value) => value,
+            Err(error) => {
+                return SnapshotOutcome::Failed(format!("Invalid Paseo API response: {error}"));
+            }
+        };
         let message = value.get("message").cloned().unwrap_or(value);
         let kind = message
             .get("type")
@@ -1419,11 +1464,13 @@ async fn read_subscription_snapshot(
         if kind == "rpc_error"
             && payload.get("requestId").and_then(Value::as_str) == Some(request_id)
         {
-            return Err(payload
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("Paseo API request failed")
-                .to_owned());
+            return SnapshotOutcome::Failed(
+                payload
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Paseo API request failed")
+                    .to_owned(),
+            );
         }
         if kind == response_type {
             let matches_id = payload
@@ -1431,9 +1478,97 @@ async fn read_subscription_snapshot(
                 .and_then(Value::as_str)
                 .is_none_or(|id| id == request_id);
             if matches_id {
-                return Ok((payload, early_events));
+                return SnapshotOutcome::Snapshot(payload);
             }
         }
-        early_events.push(message);
+        if !deliver(PaseoDelivery::Event {
+            subscription_id,
+            event: message,
+        }) {
+            return SnapshotOutcome::Closed;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn subscription_reads_frames_while_dispatch_is_running() {
+        let (deliveries_tx, deliveries_rx) = std::sync::mpsc::channel();
+        let deliveries_tx = Mutex::new(deliveries_tx);
+        let deliver: PaseoDeliver = Arc::new(move |delivery| {
+            deliveries_tx
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .send(delivery)
+                .is_ok()
+        });
+        let (_disconnect, disconnect_rx) = watch::channel(false);
+        let (outbound, frames) = outbound_channel(256, disconnect_rx);
+        let dispatch = async move {
+            let response = json!({
+                "message": {
+                    "type": "fetch_agents_response",
+                    "payload": {
+                        "requestId": "req-1",
+                        "entries": [],
+                        "pageInfo": {"hasMore": false, "nextCursor": null}
+                    }
+                }
+            });
+            assert!(outbound.send_text(response.to_string()).await);
+            for revision in 0..300 {
+                let update = json!({
+                    "message": {
+                        "type": "agent_update",
+                        "payload": {"revision": revision}
+                    }
+                });
+                if !outbound.send_text(update.to_string()).await {
+                    break;
+                }
+            }
+        };
+        let started = Instant::now();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_subscription(
+                frames,
+                "fetch_agents_response",
+                "req-1".to_owned(),
+                7,
+                deliver,
+                dispatch,
+            ),
+        )
+        .await
+        .expect("subscription service should finish");
+        assert!(
+            started.elapsed() < Duration::from_millis(800),
+            "subscription frames waited for dispatch: {:?}",
+            started.elapsed()
+        );
+        let deliveries: Vec<PaseoDelivery> = deliveries_rx.try_iter().collect();
+        assert!(
+            matches!(
+                deliveries.first(),
+                Some(PaseoDelivery::Subscribed {
+                    subscription_id: 7,
+                    result: Ok(_)
+                })
+            ),
+            "{deliveries:?}"
+        );
+        assert_eq!(
+            deliveries
+                .iter()
+                .filter(|delivery| matches!(delivery, PaseoDelivery::Event { .. }))
+                .count(),
+            300
+        );
     }
 }

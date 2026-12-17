@@ -569,6 +569,11 @@ const agentCreate = defineRpc({
     input: z.object({ cwd: z.string() }),
     output: z.unknown(),
 });
+const agentCreateEvents = defineRpc({
+    name: "agent_create_events",
+    input: z.object({ cwd: z.string() }),
+    output: z.unknown(),
+});
 const workspaceAgentCreate = defineRpc({
     name: "workspace_agent_create",
     input: z.object({ path: z.string() }),
@@ -649,6 +654,21 @@ export default function contribute(server) {
             config: { provider: "claude/claude-sonnet-4-5" },
         });
         return { id: handle.id };
+    });
+    server.handle(agentCreateEvents, async ({ cwd }, { paseo }) => {
+        const events = [];
+        const handle = await paseo.agents.create({
+            cwd,
+            config: { provider: "claude/claude-sonnet-4-5" },
+            onEvent: (snapshot) => events.push({
+                kind: snapshot.kind,
+                revision: snapshot.revision,
+                phase: snapshot.phase,
+                agentId: snapshot.agentId === undefined ? null : snapshot.agentId,
+                error: snapshot.error === undefined ? null : snapshot.error,
+            }),
+        });
+        return { id: handle.id, events };
     });
     server.handle(workspaceAgentCreate, async ({ path }, { paseo }) => {
         const workspace = await paseo.workspaces.create({
@@ -1347,6 +1367,50 @@ async fn agents_create_and_workspace_agent_create_use_daemon_services() {
         .find(|entry| entry["agent"]["id"] == placed_id)
         .unwrap_or_else(|| panic!("missing placed agent {placed_id}: {listed}"));
     assert_eq!(placed_entry["agent"]["workspaceId"], workspace_id);
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agents_create_on_event_receives_creation_progress() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    write_api_plugin(home.path(), source.path());
+    let daemon = start(home.path()).await;
+    let (mut client, _) = Client::connect_with_options(&daemon, None, false).await;
+    install_plugin(&mut client, source.path()).await;
+
+    let reply = invoke(
+        &mut client,
+        "agent_create_events",
+        json!({"cwd": dir.path().to_string_lossy()}),
+    )
+    .await;
+    let id = reply["id"].as_str().expect("created agent id");
+    assert!(!id.is_empty(), "{reply}");
+    let events = reply["events"].as_array().expect("creation events");
+    assert!(!events.is_empty(), "{reply}");
+    let phases: Vec<&str> = events
+        .iter()
+        .filter_map(|event| event["phase"].as_str())
+        .collect();
+    assert!(phases.contains(&"accepted"), "{reply}");
+    assert!(phases.contains(&"agent_ready"), "{reply}");
+    assert_eq!(phases.last().copied(), Some("completed"), "{reply}");
+    assert!(
+        events.iter().all(|event| event["kind"] == "agent"),
+        "{reply}"
+    );
+    let revisions: Vec<u64> = events
+        .iter()
+        .filter_map(|event| event["revision"].as_u64())
+        .collect();
+    assert_eq!(revisions.len(), events.len(), "{reply}");
+    assert!(
+        revisions.windows(2).all(|pair| pair[0] < pair[1]),
+        "{reply}"
+    );
+    assert_eq!(events.last().unwrap()["agentId"], id, "{reply}");
     daemon.shutdown().await.unwrap();
 }
 
