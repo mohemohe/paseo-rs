@@ -170,12 +170,33 @@ impl HostBrowserProxy {
     }
 
     pub fn start(endpoint: &str, client_home: &Path, identity: ClientIdentity) -> io::Result<Self> {
+        Self::start_with(endpoint, client_home, identity, |handle, connector| {
+            BrowserProxyServer::start(handle, connector)
+        })
+    }
+
+    fn start_with(
+        endpoint: &str,
+        client_home: &Path,
+        identity: ClientIdentity,
+        start_server: impl FnOnce(
+            &tokio::runtime::Handle,
+            Arc<TunnelConnector>,
+        ) -> io::Result<BrowserProxyServer>,
+    ) -> io::Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()?;
         let connector = Arc::new(TunnelConnector::new(endpoint, client_home, identity));
-        let server = BrowserProxyServer::start(runtime.handle(), connector)?;
+        let server = match start_server(runtime.handle(), connector) {
+            Ok(server) => server,
+            Err(error) => {
+                // Dropping a runtime inside an async context panics; shut it down explicitly.
+                runtime.shutdown_background();
+                return Err(error);
+            }
+        };
         let port = server.port();
         Ok(Self {
             port,
@@ -212,5 +233,21 @@ mod tests {
         let debug = format!("{listen:?}");
         assert_eq!(debug, "ConnectListen(<redacted>)");
         assert!(!debug.contains("super-secret"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn browser_proxy_host_tests_start_failure_does_not_panic_in_async_context() {
+        let result = super::HostBrowserProxy::start_with(
+            "http://127.0.0.1:6767",
+            std::path::Path::new("/tmp"),
+            crate::test_support::desktop_identity(),
+            |_handle, _connector| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::AddrInUse,
+                    "bind failed",
+                ))
+            },
+        );
+        assert!(result.is_err());
     }
 }
