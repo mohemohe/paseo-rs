@@ -128,7 +128,7 @@ impl Manager {
         Self::with_main_dual_stack(main, ipv6_wildcard_is_dual_stack())
     }
 
-    fn with_main_dual_stack(main: Option<SocketAddr>, main_dual_stack: bool) -> Self {
+    pub(super) fn with_main_dual_stack(main: Option<SocketAddr>, main_dual_stack: bool) -> Self {
         Self {
             main,
             main_dual_stack,

@@ -22,6 +22,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -1624,26 +1625,24 @@ fn fetch_change_request<'a, R: ProcessRunner>(
     let mut attempted = Vec::new();
     for source in sources {
         let remote = source.remote_name.as_deref().unwrap_or("origin");
-        let refspec = format!("+{}:{destination}", source.remote_ref);
-        if git
-            .runner
-            .run_bounded(
-                "git",
-                &["fetch", "--", remote, &refspec],
-                cwd,
-                Duration::from_secs(120),
-            )
-            .is_ok_and(|status| status.success())
-        {
-            let verified = source.expected_sha.as_deref().is_none_or(|expected| {
-                git.commit_tip_optional(cwd, destination)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|fetched| fetched.eq_ignore_ascii_case(expected))
-            });
-            if verified {
-                return Ok(remote);
+        let fetched = match source.expected_sha.as_deref() {
+            Some(expected) => {
+                fetch_verified_change_request_ref(git, cwd, remote, source, destination, expected)?
             }
+            None => {
+                let refspec = format!("+{}:{destination}", source.remote_ref);
+                git.runner
+                    .run_bounded(
+                        "git",
+                        &["fetch", "--", remote, &refspec],
+                        cwd,
+                        Duration::from_secs(120),
+                    )
+                    .is_ok_and(|status| status.success())
+            }
+        };
+        if fetched {
+            return Ok(remote);
         }
         attempted.push(format!("{remote} {}", source.remote_ref));
     }
@@ -1651,6 +1650,49 @@ fn fetch_change_request<'a, R: ProcessRunner>(
         "Unable to fetch change request refs into {destination}: {}",
         attempted.join(", ")
     )))
+}
+
+/// A candidate with an expected SHA is fetched into a temporary ref first, so a
+/// mismatched commit never reaches the destination ref.
+fn fetch_verified_change_request_ref<R: ProcessRunner>(
+    git: &GitClient<R>,
+    cwd: &Path,
+    remote: &str,
+    source: &CheckoutRef,
+    destination: &str,
+    expected: &str,
+) -> io::Result<bool> {
+    static NEXT_TEMP_REF: AtomicU64 = AtomicU64::new(0);
+    let temp_ref = format!(
+        "refs/paseo/tmp/fetch-{}-{}",
+        std::process::id(),
+        NEXT_TEMP_REF.fetch_add(1, AtomicOrdering::Relaxed)
+    );
+    let refspec = format!("+{}:{temp_ref}", source.remote_ref);
+    let fetched = git
+        .runner
+        .run_bounded(
+            "git",
+            &["fetch", "--", remote, &refspec],
+            cwd,
+            Duration::from_secs(120),
+        )
+        .is_ok_and(|status| status.success());
+    let result: io::Result<bool> = (|| {
+        if !fetched {
+            return Ok(false);
+        }
+        let Some(commit) = git.commit_tip_optional(cwd, &temp_ref)? else {
+            return Ok(false);
+        };
+        if !commit.eq_ignore_ascii_case(expected) {
+            return Ok(false);
+        }
+        git.git(cwd, &["update-ref", destination, &commit])?;
+        Ok(true)
+    })();
+    let _ = git.git(cwd, &["update-ref", "-d", &temp_ref]);
+    result
 }
 
 /// Resolve a PR branch-off to the same immutable start point exposed to hooks.
@@ -2923,6 +2965,13 @@ mod tests {
         impl ProcessRunner for FetchRunner {
             fn run(&self, program: &str, args: &[&str], _cwd: &Path) -> std::io::Result<Output> {
                 assert_eq!(program, "git");
+                if args.first().copied() == Some("update-ref") {
+                    return Ok(Output {
+                        status: ExitStatus::from_raw(0),
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                    });
+                }
                 assert_eq!(args.first().copied(), Some("rev-parse"), "{args:?}");
                 let sha = self.fetched.lock().unwrap().pop_front().flatten();
                 Ok(Output {
@@ -2991,6 +3040,115 @@ mod tests {
                 "refs/paseo/change-requests/42",
             )
             .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fetch_change_request_only_updates_destination_after_sha_matches() -> std::io::Result<()> {
+        use super::{CheckoutRef, GitClient, ProcessRunner};
+        use std::os::unix::process::ExitStatusExt;
+        use std::path::Path;
+        use std::process::{ExitStatus, Output};
+        use std::sync::Mutex;
+        use std::time::Duration;
+
+        struct RecordingRunner {
+            fetched: Mutex<Vec<Option<String>>>,
+            fetches: Mutex<Vec<String>>,
+            ref_updates: Mutex<Vec<String>>,
+        }
+
+        impl ProcessRunner for RecordingRunner {
+            fn run(&self, program: &str, args: &[&str], _cwd: &Path) -> std::io::Result<Output> {
+                assert_eq!(program, "git");
+                match args.first().copied() {
+                    Some("rev-parse") => {
+                        let sha = self.fetched.lock().unwrap().pop().flatten();
+                        Ok(Output {
+                            status: ExitStatus::from_raw(if sha.is_some() { 0 } else { 1 }),
+                            stdout: sha.unwrap_or_default().into_bytes(),
+                            stderr: Vec::new(),
+                        })
+                    }
+                    Some("update-ref") => {
+                        self.ref_updates.lock().unwrap().push(args.join(" "));
+                        Ok(Output {
+                            status: ExitStatus::from_raw(0),
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                        })
+                    }
+                    other => panic!("unexpected git command: {other:?} {args:?}"),
+                }
+            }
+
+            fn run_bounded(
+                &self,
+                program: &str,
+                args: &[&str],
+                _cwd: &Path,
+                _timeout: Duration,
+            ) -> std::io::Result<ExitStatus> {
+                assert_eq!(program, "git");
+                self.fetches.lock().unwrap().push(args.join(" "));
+                Ok(ExitStatus::from_raw(0))
+            }
+        }
+
+        let destination = "refs/heads/feature";
+        let sources = [CheckoutRef {
+            remote_name: Some("origin".into()),
+            remote_ref: "refs/pull/42/head".into(),
+            expected_sha: Some("aaaa".into()),
+        }];
+        let git = GitClient {
+            runner: RecordingRunner {
+                fetched: Mutex::new(vec![Some("bbbb".into())]),
+                fetches: Mutex::new(Vec::new()),
+                ref_updates: Mutex::new(Vec::new()),
+            },
+        };
+        assert!(
+            super::fetch_change_request(&git, Path::new("/repo"), &sources, destination).is_err()
+        );
+        let fetches = git.runner.fetches.lock().unwrap().clone();
+        assert_eq!(fetches.len(), 1);
+        assert!(!fetches[0].contains(destination), "{fetches:?}");
+        assert!(
+            fetches[0].contains("refs/paseo/tmp/"),
+            "fetch must target a temporary ref: {fetches:?}"
+        );
+        let updates = git.runner.ref_updates.lock().unwrap().clone();
+        assert!(
+            updates.iter().all(|update| {
+                let mut fields = update.split(' ');
+                fields.next() == Some("update-ref")
+                    && fields.next() == Some("-d")
+                    && fields
+                        .next()
+                        .is_some_and(|reference| reference.starts_with("refs/paseo/tmp/"))
+            }),
+            "mismatched commit must not update the destination: {updates:?}"
+        );
+
+        let git = GitClient {
+            runner: RecordingRunner {
+                fetched: Mutex::new(vec![Some("AAAA".into())]),
+                fetches: Mutex::new(Vec::new()),
+                ref_updates: Mutex::new(Vec::new()),
+            },
+        };
+        assert_eq!(
+            super::fetch_change_request(&git, Path::new("/repo"), &sources, destination)?,
+            "origin"
+        );
+        let updates = git.runner.ref_updates.lock().unwrap().clone();
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[0], format!("update-ref {destination} AAAA"));
+        assert!(
+            updates[1].starts_with("update-ref -d refs/paseo/tmp/"),
+            "{updates:?}"
         );
         Ok(())
     }
