@@ -30,7 +30,7 @@ fn owns_address(listener: SocketAddr, dest: SocketAddr) -> bool {
     if listener.port() != dest.port() {
         return false;
     }
-    let bind = listener.ip();
+    let bind = listener.ip().to_canonical();
     let dest = dest.ip().to_canonical();
     if bind.is_unspecified() {
         // A wildcard socket serves local addresses of its own family; an IPv6
@@ -41,7 +41,10 @@ fn owns_address(listener: SocketAddr, dest: SocketAddr) -> bool {
         };
         family && is_local_ip(dest)
     } else {
-        bind.to_canonical() == dest
+        // Connecting to an unspecified address of the same family reaches the
+        // loopback socket on Linux and macOS.
+        bind == dest
+            || (bind.is_loopback() && dest.is_unspecified() && bind.is_ipv4() == dest.is_ipv4())
     }
 }
 
@@ -214,12 +217,26 @@ mod tests {
     }
 
     #[test]
+    fn v4_mapped_wildcard_bind_matches_local_destinations() {
+        let manager = Manager::new(Some(addr("::ffff:0.0.0.0", 8080)));
+        assert!(manager.owns_destination(&[addr("127.0.0.1", 8080)]));
+        assert!(manager.owns_destination(&[addr("0.0.0.0", 8080)]));
+        assert!(!manager.owns_destination(&[addr("192.0.2.1", 8080)]));
+    }
+
+    #[test]
     fn specific_bind_matches_only_equivalent_addresses() {
         let manager = Manager::new(Some(addr("127.0.0.1", 8080)));
         assert!(manager.owns_destination(&[addr("127.0.0.1", 8080)]));
         assert!(manager.owns_destination(&[addr("::ffff:127.0.0.1", 8080)]));
+        assert!(manager.owns_destination(&[addr("0.0.0.0", 8080)]));
         assert!(!manager.owns_destination(&[addr("::1", 8080)]));
         assert!(!manager.owns_destination(&[addr("127.0.0.2", 8080)]));
+        assert!(!manager.owns_destination(&[addr("::", 8080)]));
+
+        let manager = Manager::new(Some(addr("::1", 8080)));
+        assert!(manager.owns_destination(&[addr("::1", 8080)]));
+        assert!(manager.owns_destination(&[addr("::", 8080)]));
         assert!(!manager.owns_destination(&[addr("0.0.0.0", 8080)]));
     }
 
