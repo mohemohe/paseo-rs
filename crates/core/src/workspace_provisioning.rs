@@ -1742,7 +1742,10 @@ fn fetch_verified_change_request_ref<R: ProcessRunner>(
     } else {
         "update"
     };
-    let transaction = format!("{update_command} {destination} {commit}\ndelete {temp_ref}\n");
+    // `option no-deref` applies only to the following command, so a symbolic
+    // destination ref is rejected by `create` instead of updating its target.
+    let transaction =
+        format!("option no-deref\n{update_command} {destination} {commit}\ndelete {temp_ref}\n");
     match git.git_with_stdin(cwd, &["update-ref", "--stdin"], transaction.as_bytes()) {
         Ok(_) => Ok(true),
         Err(error) => delete_temp_ref(Some(error)),
@@ -3114,7 +3117,9 @@ mod tests {
             stdin_calls,
             vec![(
                 "update-ref --stdin".to_owned(),
-                format!("update refs/paseo/change-requests/42 CCCC\ndelete {temp_ref}\n"),
+                format!(
+                    "option no-deref\nupdate refs/paseo/change-requests/42 CCCC\ndelete {temp_ref}\n"
+                ),
             )]
         );
 
@@ -3276,7 +3281,7 @@ mod tests {
             stdin_calls,
             vec![(
                 "update-ref --stdin".to_owned(),
-                format!("create {destination} AAAA\ndelete {temp_ref}\n"),
+                format!("option no-deref\ncreate {destination} AAAA\ndelete {temp_ref}\n"),
             )]
         );
         assert!(git.runner.ref_updates.lock().unwrap().is_empty());
@@ -3386,9 +3391,14 @@ mod tests {
         };
         let error = super::fetch_change_request(&git, &local, &sources, "refs/heads/feature")
             .expect_err("an existing branch must not be overwritten");
+        let message = error.to_string();
         assert!(
-            error.to_string().contains("feature"),
-            "the error must include git's stderr: {error}"
+            !message.contains("Unable to fetch change request refs"),
+            "the fetch itself must succeed before the ref update is rejected: {message}"
+        );
+        assert!(
+            message.contains("reference already exists"),
+            "the error must be git's update-ref conflict: {message}"
         );
         assert_eq!(
             run_test_git_ok(&local, &["rev-parse", "refs/heads/feature"])?,
@@ -3407,11 +3417,66 @@ mod tests {
     }
 
     #[test]
+    fn fetch_change_request_does_not_create_symref_target_branch() -> std::io::Result<()> {
+        use super::{CheckoutRef, GitClient, SystemProcessRunner};
+
+        let root = tempfile::tempdir()?;
+        let (remote_path, expected_sha) = init_pull_ref_remote(root.path())?;
+        let local = root.path().join("local");
+        std::fs::create_dir_all(&local)?;
+        run_test_git_ok(&local, &["init", "--quiet"])?;
+        run_test_git_ok(&local, &["remote", "add", "origin", &remote_path])?;
+        std::fs::write(local.join("local.txt"), "local")?;
+        run_test_git_ok(&local, &["add", "local.txt"])?;
+        run_test_git_ok(&local, &["commit", "--quiet", "-m", "local"])?;
+        run_test_git_ok(
+            &local,
+            &["symbolic-ref", "refs/heads/feature", "refs/heads/missing"],
+        )?;
+
+        let sources = [CheckoutRef {
+            remote_name: None,
+            remote_ref: "refs/pull/42/head".into(),
+            expected_sha: Some(expected_sha),
+        }];
+        let git = GitClient {
+            runner: SystemProcessRunner,
+        };
+        assert!(
+            super::fetch_change_request(&git, &local, &sources, "refs/heads/feature").is_err(),
+            "an existing symbolic branch must not be overwritten"
+        );
+        assert!(
+            !run_test_git(
+                &local,
+                &["show-ref", "--verify", "--quiet", "refs/heads/missing"]
+            )?
+            .status
+            .success(),
+            "the symref target must not be created"
+        );
+        assert_eq!(
+            run_test_git_ok(&local, &["symbolic-ref", "refs/heads/feature"])?,
+            "refs/heads/missing",
+            "the symbolic ref must be left intact"
+        );
+        assert_eq!(
+            run_test_git_ok(
+                &local,
+                &["for-each-ref", "--format=%(refname)", "refs/paseo/tmp/"]
+            )?,
+            "",
+            "the temporary ref must be removed"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn fetch_change_request_ignores_configured_refmap_for_verified_fetch() -> std::io::Result<()> {
         use super::{CheckoutRef, GitClient, SystemProcessRunner};
 
         let root = tempfile::tempdir()?;
-        let (remote_path, _) = init_pull_ref_remote(root.path())?;
+        let (remote_path, expected_sha) = init_pull_ref_remote(root.path())?;
         let local = root.path().join("local");
         std::fs::create_dir_all(&local)?;
         run_test_git_ok(&local, &["init", "--quiet"])?;
@@ -3426,15 +3491,35 @@ mod tests {
             ],
         )?;
 
+        let git = GitClient {
+            runner: SystemProcessRunner,
+        };
+        let matching_destination = "refs/paseo/change-requests/43";
+        assert_eq!(
+            super::fetch_change_request(
+                &git,
+                &local,
+                &[CheckoutRef {
+                    remote_name: Some("origin".into()),
+                    remote_ref: "refs/pull/42/head".into(),
+                    expected_sha: Some(expected_sha.clone()),
+                }],
+                matching_destination,
+            )?,
+            "origin",
+            "fetching with a matching SHA must succeed in this repository"
+        );
+        assert_eq!(
+            run_test_git_ok(&local, &["rev-parse", matching_destination])?,
+            expected_sha,
+            "the fetched destination must match the expected SHA"
+        );
         let destination = "refs/paseo/change-requests/42";
         let sources = [CheckoutRef {
             remote_name: Some("origin".into()),
             remote_ref: "refs/pull/42/head".into(),
             expected_sha: Some("0000000000000000000000000000000000000000".into()),
         }];
-        let git = GitClient {
-            runner: SystemProcessRunner,
-        };
         assert!(
             super::fetch_change_request(&git, &local, &sources, destination).is_err(),
             "a mismatched SHA must reject the candidate"
