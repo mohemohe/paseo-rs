@@ -1,5 +1,6 @@
 //! Native `paseo-rs` command-line entry point.
-#![forbid(unsafe_code)]
+#![cfg_attr(not(target_os = "macos"), forbid(unsafe_code))]
+#![cfg_attr(target_os = "macos", deny(unsafe_code))]
 
 mod client;
 mod commands;
