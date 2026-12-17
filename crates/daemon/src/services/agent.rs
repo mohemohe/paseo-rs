@@ -6291,26 +6291,6 @@ enum SessionEventOutcome {
     Exit,
 }
 
-/// Whether a terminal event drains the pending queue. A Stop pre-read suppresses the
-/// flush so undelivered follow-ups stay queued instead of being dispatched and interrupted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TerminalQueueFlush {
-    Flush,
-    Suppress,
-}
-
-impl TerminalQueueFlush {
-    /// Stop suppresses the terminal flush so follow-ups queued behind the stopped turn
-    /// stay queued instead of being dispatched only to be interrupted.
-    fn for_pre_read(command: &SessionCommand) -> Self {
-        if matches!(command, SessionCommand::Interrupt { .. }) {
-            Self::Suppress
-        } else {
-            Self::Flush
-        }
-    }
-}
-
 /// Applies one provider event exactly as the session actor does. Received events are drained
 /// through this before a command that decides from run state, so a start or terminal event
 /// already delivered by the provider is reflected first.
@@ -6321,7 +6301,6 @@ async fn process_session_event(
     event: AgentStreamEvent,
     policy: Option<&paseo_core::agent_storage::SerializableToolPolicy>,
     commands: &mut mpsc::Receiver<SessionCommand>,
-    queue_flush: TerminalQueueFlush,
 ) -> SessionEventOutcome {
     let terminal = is_terminal_turn_event(&event);
     let Some(inner) = inner.upgrade() else {
@@ -6355,9 +6334,7 @@ async fn process_session_event(
             // it releases is dispatched before the lifecycle can publish idle.
             complete_in_flight_queued_dispatch(&inner, agent_id, &settled.completed_waiters).await;
         }
-        if queue_flush == TerminalQueueFlush::Flush {
-            flush_agent_queue(inner.clone(), agent_id, session, &mut None).await;
-        }
+        flush_agent_queue(inner.clone(), agent_id, session, &mut None).await;
     }
     let terminal_provider_in_turn =
         terminal && matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
@@ -6380,23 +6357,13 @@ async fn apply_received_events(
     session: &mut ClaudeAgentSession,
     policy: Option<&paseo_core::agent_storage::SerializableToolPolicy>,
     commands: &mut mpsc::Receiver<SessionCommand>,
-    queue_flush: TerminalQueueFlush,
 ) -> SessionEventOutcome {
     let received = session.received_event_count();
     for _ in 0..received {
         let Some(event) = session.try_next_event() else {
             break;
         };
-        if process_session_event(
-            inner,
-            agent_id,
-            session,
-            event,
-            policy,
-            commands,
-            queue_flush,
-        )
-        .await
+        if process_session_event(inner, agent_id, session, event, policy, commands).await
             == SessionEventOutcome::Exit
         {
             return SessionEventOutcome::Exit;
@@ -6438,20 +6405,15 @@ async fn monitor_session(
         idle.store(false, Ordering::Release);
         let flush_queue = match io {
             SessionIo::Command(Some(command)) => {
-                if matches!(
-                    command,
-                    SessionCommand::Interrupt { .. } | SessionCommand::SendPrompt { .. }
-                ) {
-                    // Events already received (like a run start or an interrupt's cancellation)
-                    // decide the command, so apply them before handling it.
-                    let queue_flush = TerminalQueueFlush::for_pre_read(&command);
+                if matches!(command, SessionCommand::SendPrompt { .. }) {
+                    // Events already received (like a run start) decide the command, so apply
+                    // them before handling it.
                     if apply_received_events(
                         &inner,
                         &agent_id,
                         &mut session,
                         policy.as_ref(),
                         &mut commands,
-                        queue_flush,
                     )
                     .await
                         == SessionEventOutcome::Exit
@@ -6484,7 +6446,6 @@ async fn monitor_session(
                     event,
                     policy.as_ref(),
                     &mut commands,
-                    TerminalQueueFlush::Flush,
                 )
                 .await
                     == SessionEventOutcome::Exit
@@ -6706,19 +6667,38 @@ async fn handle_session_command(
             None
         }
         SessionCommand::Interrupt { respond } => {
-            let running = matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
+            // A completion the actor has not processed yet still leaves its run in the live
+            // state, so Stop sees the run the provider already finished and holds the queue.
+            let live_running = inner
+                .state
+                .lock()
+                .await
+                .live
+                .get(agent_id)
+                .is_some_and(|live| {
+                    live.active_turn.is_some() || !live.pending_turn_ids.is_empty()
+                });
+            let running = live_running
+                || matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
             if running {
                 hold_agent_queue(inner.clone(), agent_id).await;
             }
             let result = interrupt_active_turn(session).await;
-            if result.is_ok() {
-                // A Stop cancels a run the provider has not admitted yet. Settle its start wait
-                // now so the queued rows leave Dispatching and no late timeout re-holds them.
+            if let Ok(Some(receipt)) = &result {
+                // Stop interrupts with cancel_queued=false, so a receipt that lists turns
+                // only cancels the turns it explicitly cancelled; others started and settle
+                // by event (#639/#673). The interrupting send keeps treating a still_queued-
+                // only receipt as withdrawing prompts missing from still_queued.
                 if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
-                    live.run_start_waiters.cancel_all();
+                    if interrupt_receipt_lists_turns(receipt) {
+                        let cancelled = receipt.cancelled.clone().unwrap_or_default();
+                        live.run_start_waiters.cancel_turns(&cancelled);
+                    } else {
+                        live.run_start_waiters.cancel_all();
+                    }
                 }
             }
-            let _ = respond.send(result.map(|()| running));
+            let _ = respond.send(result.map(|_| running));
             None
         }
         SessionCommand::Permission {
@@ -6825,7 +6805,7 @@ async fn note_interrupting_send(
         let replaced = live
             .pending_turn_ids
             .iter()
-            .filter(|turn_id| interrupting_send_replaced(turn_id, receipt))
+            .filter(|turn_id| interrupt_withdrew(turn_id, receipt))
             .cloned()
             .collect::<Vec<_>>();
         live.interrupted_pending_turns
@@ -6839,25 +6819,29 @@ async fn note_interrupting_send(
     }
 }
 
-/// Whether an interrupting send replaced a pending prompt. Claude can leave an unstarted
-/// queued prompt in `still_queued` and start it later; only prompts the provider actually
-/// dropped or cancelled are replaced. Older CLIs return no receipt fields, so keep the
-/// conservative all-pending behavior there.
-fn interrupting_send_replaced(turn_id: &str, receipt: Option<&ClaudeInterruptReceipt>) -> bool {
-    let contains = |ids: &Option<Vec<String>>| {
-        ids.as_ref()
-            .is_some_and(|ids| ids.iter().any(|listed| listed == turn_id))
-    };
+/// Whether a Claude interrupt receipt lists turns (`still_queued` or `cancelled`). Older
+/// CLIs return neither field, so Stop keeps cancelling every pending start there.
+fn interrupt_receipt_lists_turns(receipt: &ClaudeInterruptReceipt) -> bool {
+    receipt.still_queued.is_some() || receipt.cancelled.is_some()
+}
+
+/// Whether an interrupt or interrupting send withdrew the pending prompt. A receipt that
+/// reports `cancelled` withdrew only the turns it explicitly lists: a prompt Claude kept
+/// queued or started before answering appears in neither list. Receipts from CLIs that omit
+/// `cancelled` keep treating a prompt missing from `still_queued` as withdrawn, and a
+/// receipt without either field keeps the conservative all-pending behavior. Stop and the
+/// interrupting send share this judgement.
+fn interrupt_withdrew(turn_id: &str, receipt: Option<&ClaudeInterruptReceipt>) -> bool {
     let Some(receipt) = receipt else {
         return true;
     };
-    if let Some(still_queued) = &receipt.still_queued {
-        !still_queued.iter().any(|listed| listed == turn_id) || contains(&receipt.cancelled)
-    } else if receipt.cancelled.is_some() {
-        contains(&receipt.cancelled)
-    } else {
-        true
+    if let Some(cancelled) = &receipt.cancelled {
+        return cancelled.iter().any(|listed| listed == turn_id);
     }
+    if let Some(still_queued) = &receipt.still_queued {
+        return !still_queued.iter().any(|listed| listed == turn_id);
+    }
+    true
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7017,14 +7001,16 @@ async fn wait_for_dispatch_boundary(boundary: &mut Option<DispatchBoundary>) -> 
     }
 }
 
-async fn interrupt_active_turn(session: &mut ClaudeAgentSession) -> Result<(), String> {
+async fn interrupt_active_turn(
+    session: &mut ClaudeAgentSession,
+) -> Result<Option<ClaudeInterruptReceipt>, String> {
     if !matches!(session.process_state(), ClaudeProcessState::InTurn { .. }) {
-        return Ok(());
+        return Ok(None);
     }
     session
         .interrupt(false)
         .await
-        .map(|_| ())
+        .map(Some)
         .map_err(|error| error.to_string())
 }
 
@@ -8162,7 +8148,17 @@ async fn flush_agent_queue(
                     let _ = done.send(QueueFlushOutcome::Owned);
                 }
                 match session.interrupt(false).await {
-                    Ok(_) => relaunch_after_interrupt(inner.clone(), agent_id, session).await,
+                    Ok(receipt) => {
+                        let relaunch =
+                            relaunch_after_interrupt(inner.clone(), agent_id, session).await;
+                        // A still_queued-only receipt would reject queued rows whose start
+                        // event is still unprocessed and hand them back for double delivery;
+                        // leave those waits to settle by their own events.
+                        if relaunch.is_ok() && receipt.cancelled.is_some() {
+                            note_interrupting_send(&inner, agent_id, Some(&receipt)).await;
+                        }
+                        relaunch
+                    }
                     Err(ClaudeError::Control(ClaudeControlError::Cancelled { .. })) => {
                         // Cancellation is a stop checkpoint, not a failed dispatch.
                         if let Err(error) =
@@ -9303,16 +9299,40 @@ mod tests {
     }
 
     #[test]
-    fn stop_pre_read_suppresses_terminal_queue_flush() {
-        let (respond, _) = oneshot::channel();
-        assert_eq!(
-            TerminalQueueFlush::for_pre_read(&SessionCommand::Interrupt { respond }),
-            TerminalQueueFlush::Suppress
+    fn interrupt_withdrew_requires_an_explicit_cancellation_when_the_receipt_lists_turns() {
+        let receipt = ClaudeInterruptReceipt {
+            still_queued: Some(vec!["still-queued".to_owned()]),
+            cancelled: Some(vec!["cancelled".to_owned()]),
+        };
+        assert!(
+            !interrupt_withdrew("started-before-receipt", Some(&receipt)),
+            "a turn in neither list started before the receipt and was not withdrawn"
         );
-        assert_eq!(
-            TerminalQueueFlush::for_pre_read(&SessionCommand::FlushPersistedQueue),
-            TerminalQueueFlush::Flush
+        assert!(interrupt_withdrew("cancelled", Some(&receipt)));
+        assert!(!interrupt_withdrew("still-queued", Some(&receipt)));
+
+        let still_queued_only = ClaudeInterruptReceipt {
+            still_queued: Some(vec!["still-queued".to_owned()]),
+            cancelled: None,
+        };
+        assert!(
+            interrupt_withdrew("withdrawn", Some(&still_queued_only)),
+            "a receipt without `cancelled` keeps treating a prompt missing from still_queued as withdrawn"
         );
+        assert!(!interrupt_withdrew(
+            "still-queued",
+            Some(&still_queued_only)
+        ));
+
+        let legacy = ClaudeInterruptReceipt {
+            still_queued: None,
+            cancelled: None,
+        };
+        assert!(
+            interrupt_withdrew("pending", Some(&legacy)),
+            "a receipt without fields keeps the conservative all-pending behavior"
+        );
+        assert!(interrupt_withdrew("pending", None));
     }
 
     fn test_fake_claude_binary() -> Option<PathBuf> {
@@ -9339,13 +9359,14 @@ mod tests {
             .collect()
     }
 
-    /// A Stop pre-read settles the received turn but leaves the queued follow-up queued
-    /// instead of dispatching it only for the Stop to interrupt it (#659).
+    /// A Stop acts on the run state the actor sees instead of pre-reading received events:
+    /// with a follow-up queued behind the running turn, it holds the queue so the follow-up
+    /// stays queued instead of being dispatched (#672).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn stop_pre_read_settles_turn_without_dispatching_queued_follow_up() {
+    async fn stop_holds_queued_follow_up_without_pre_reading_received_completion() {
         let Some(fake_claude) = test_fake_claude_binary() else {
             eprintln!(
-                "skipping stop_pre_read_settles_turn_without_dispatching_queued_follow_up: missing paseo-agent-fake-claude; build it with: mbx build -p paseo-agent --bin paseo-agent-fake-claude --locked"
+                "skipping stop_holds_queued_follow_up_without_pre_reading_received_completion: missing paseo-agent-fake-claude; build it with: mbx build -p paseo-agent --bin paseo-agent-fake-claude --locked"
             );
             return;
         };
@@ -9408,30 +9429,30 @@ mod tests {
         );
 
         let (_command_sender, mut commands) = mpsc::channel(4);
-        let outcome = bounded(apply_received_events(
-            &Arc::downgrade(&inner),
+        let (respond, response) = oneshot::channel();
+        handle_session_command(
+            inner.clone(),
             LIFECYCLE_AGENT,
             &mut session,
-            None,
+            SessionCommand::Interrupt { respond },
             &mut commands,
-            TerminalQueueFlush::Suppress,
-        ))
+        )
         .await;
-        assert_eq!(outcome, SessionEventOutcome::Continue);
-        assert_eq!(
-            session.received_event_count(),
-            0,
-            "the pre-read drains the events received when the command was chosen"
-        );
-        {
-            let state = inner.state.lock().await;
-            let live = state.live.get(LIFECYCLE_AGENT).expect("live agent");
-            assert!(live.active_turn.is_none(), "{:?}", live.active_turn);
-            assert!(
-                live.pending_turn_ids.is_empty(),
-                "{:?}",
-                live.pending_turn_ids
-            );
+        bounded(response)
+            .await
+            .expect("interrupt response")
+            .expect("interrupt result");
+        while let Some(event) = session.try_next_event() {
+            let outcome = process_session_event(
+                &Arc::downgrade(&inner),
+                LIFECYCLE_AGENT,
+                &mut session,
+                event,
+                None,
+                &mut commands,
+            )
+            .await;
+            assert_eq!(outcome, SessionEventOutcome::Continue);
         }
         let rows = list_agent_queue(inner.clone(), LIFECYCLE_AGENT)
             .await
@@ -9439,6 +9460,7 @@ mod tests {
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0].id.lossy(), "queued-follow-up");
         assert_eq!(rows[0].state, QueuedMessageState::Queued);
+        assert!(rows[0].held, "the Stop must hold the queued follow-up");
         let user_frames = recorded_stdin_frames(&record_dir)
             .into_iter()
             .filter(|frame| frame.get("type").and_then(Value::as_str) == Some("user"))
@@ -9446,7 +9468,7 @@ mod tests {
         assert_eq!(
             user_frames.len(),
             1,
-            "only the settled turn reached Claude: {user_frames:?}"
+            "the queued follow-up must not reach Claude: {user_frames:?}"
         );
         let _ = session.close().await;
     }

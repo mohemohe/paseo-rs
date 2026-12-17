@@ -3848,3 +3848,87 @@ async fn late_interrupt_keeps_still_queued_prompt_delivered() {
     wait_for_agent_status(&mut client, &id, "idle").await;
     shutdown_cleanly(handle).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_interrupt_keeps_started_prompt_send_successful() {
+    let Some(_) = require_fake_claude("late_interrupt_keeps_started_prompt_send_successful") else {
+        return;
+    };
+    let (_home, workdir, handle) = start_fake_daemon().await;
+    let mut client = connect_with_hello(handle.local_addr()).await;
+    let cwd = workdir.path().to_string_lossy().into_owned();
+    let record = workdir.path().join("fake-claude-record");
+    let mut create = create_agent_message(
+        "create-late-queue-started",
+        &cwd,
+        "interrupt-late-queue-started",
+        None,
+    );
+    create["env"]["PASEO_FAKE_CLAUDE_RECORD_DIR"] = json!(record);
+    let id = create_agent_with_message(&mut client, "create-late-queue-started", create).await;
+
+    send_prompt_with_message_id_and_behavior(
+        &mut client,
+        "send-a",
+        &id,
+        "prompt a",
+        None,
+        Some("interrupt"),
+    )
+    .await;
+    let a_response = receive_send_response(&mut client, "send-a").await;
+    assert_eq!(a_response["payload"]["accepted"], true, "{a_response}");
+    wait_for_recorded_user_frames(&record, 1).await;
+
+    // B is submitted while A runs but stays unstarted, awaiting its run start.
+    send_prompt_with_message_id_and_behavior(
+        &mut client,
+        "send-b",
+        &id,
+        "prompt b",
+        None,
+        Some("interrupt"),
+    )
+    .await;
+    wait_for_recorded_user_frames(&record, 2).await;
+
+    // C interrupts while B is pending. Claude starts B before answering the interrupt
+    // receipt and names it in neither still_queued nor cancelled; B's send must succeed.
+    send_prompt_with_message_id_and_behavior(
+        &mut client,
+        "send-c",
+        &id,
+        "prompt c",
+        None,
+        Some("interrupt"),
+    )
+    .await;
+    wait_for_recorded_user_frames(&record, 3).await;
+
+    let b_response = loop {
+        let message = bounded(receive_session_message(&mut client)).await;
+        if message.get("type").and_then(Value::as_str) == Some("send_agent_message_response")
+            && message
+                .pointer("/payload/requestId")
+                .and_then(Value::as_str)
+                == Some("send-b")
+        {
+            break message;
+        }
+    };
+    assert_eq!(
+        b_response
+            .pointer("/payload/accepted")
+            .and_then(Value::as_bool),
+        Some(true),
+        "the prompt Claude started before the receipt must succeed: {b_response}"
+    );
+    assert!(
+        b_response
+            .pointer("/payload/error")
+            .is_some_and(Value::is_null),
+        "{b_response}"
+    );
+    assert_eq!(recorded_user_prompts(&record, "prompt b"), 1);
+    shutdown_cleanly(handle).await;
+}

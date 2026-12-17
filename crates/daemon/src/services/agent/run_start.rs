@@ -118,6 +118,19 @@ impl RunStartWaiters {
         }
     }
 
+    /// A Stop settles only the pending starts the provider reported as cancelled.
+    pub(super) fn cancel_turns(&mut self, turn_ids: &[String]) {
+        let mut kept = VecDeque::with_capacity(self.waiters.len());
+        while let Some(waiter) = self.waiters.pop_front() {
+            if turn_ids.iter().any(|turn_id| turn_id == &waiter.turn_id) {
+                let _ = waiter.sender.send(RunStartOutcome::Canceled);
+            } else {
+                kept.push_back(waiter);
+            }
+        }
+        self.waiters = kept;
+    }
+
     pub(super) fn clear(&mut self) {
         self.waiters.clear();
     }
@@ -389,5 +402,26 @@ mod tests {
                 Err("Agent a1 run was canceled before starting".to_owned())
             );
         }
+    }
+
+    #[tokio::test]
+    async fn cancel_turns_settles_only_the_named_starts() {
+        let mut waiters = RunStartWaiters::default();
+        let first = waiters.register("turn-1".to_owned());
+        let second = waiters.register("turn-2".to_owned());
+        let third = waiters.register("turn-3".to_owned());
+        waiters.cancel_turns(&["turn-2".to_owned()]);
+        assert_eq!(waiters.pending_turns(), ["turn-1", "turn-3"]);
+        assert_eq!(
+            wait_for_run_start(second, "claude", "a1", AGENT_RUN_START_TIMEOUT).await,
+            Err("Agent a1 run was canceled before starting".to_owned())
+        );
+        waiters.started(Some("turn-1"));
+        assert_eq!(
+            wait_for_run_start(first, "claude", "a1", AGENT_RUN_START_TIMEOUT).await,
+            Ok(())
+        );
+        assert_eq!(waiters.pending_turns(), ["turn-3"]);
+        drop(third);
     }
 }
