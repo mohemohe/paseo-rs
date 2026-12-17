@@ -18,7 +18,7 @@ pub(crate) use profiles::{
 pub use resources::PluginAttachmentItem;
 pub(crate) use resources::{attach_forge, attach_plugin};
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -1364,7 +1364,10 @@ pub(crate) enum Density {
 /// Everything the composer keeps besides its text.
 pub struct ComposerStore {
     pub(crate) profiles: Vec<paseo_core::config::AgentProfile>,
+    /// Whether the active owner's composer is fullscreen.
     pub(crate) fullscreen: bool,
+    /// Inactive owners whose composer was fullscreen when they were switched away from.
+    pub(crate) fullscreen_owners: BTreeSet<ComposerDraftKey>,
     /// An accepted interrupt stays pending until the directory reports the agent stopped.
     pub(crate) cancelling: HashSet<String>,
     /// A remote interrupt stays pending until its host answers or reports the agent stopped.
@@ -1446,6 +1449,7 @@ impl Default for ComposerStore {
             pane_toolbar_press: None,
             picker: Default::default(),
             fullscreen: false,
+            fullscreen_owners: BTreeSet::new(),
             completion: Default::default(),
             attachments: BTreeMap::new(),
             drafts: BTreeMap::new(),
@@ -1558,6 +1562,7 @@ impl ComposerStore {
 
     /// Clears what live mode must not inherit from the mock state.
     pub(crate) fn reset_for_live(&mut self) {
+        self.fullscreen_owners.clear();
         self.completion = Default::default();
         self.attachments.clear();
         self.drafts.clear();

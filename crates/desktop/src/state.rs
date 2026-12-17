@@ -1841,6 +1841,9 @@ pub struct State {
     pub selected_agent: String,
     pub composer: TextEdit,
     composer_drafts: BTreeMap<ComposerDraftKey, String>,
+    /// Editors parked while their owner is not active, keeping caret, selection and undo
+    /// history. The text's source of truth stays `composer_drafts` / `remote_drafts` / prefs.
+    parked_composers: BTreeMap<ComposerDraftKey, TextEdit>,
     composer_owner: Option<ComposerDraftKey>,
     draft_server: Option<String>,
     draft_deadline: Option<std::time::Instant>,
@@ -2292,6 +2295,7 @@ impl Default for State {
             selected_agent: "agent-claude".to_owned(),
             composer: TextEdit::new(""),
             composer_drafts: BTreeMap::new(),
+            parked_composers: BTreeMap::new(),
             draft_server: None,
             draft_deadline: None,
             recalled_prompt: None,
@@ -2558,6 +2562,8 @@ impl State {
         self.selected_agent.clear();
         self.composer.clear();
         self.composer_drafts.clear();
+        self.parked_composers.clear();
+        self.compose.fullscreen_owners.clear();
         self.composer_owner = None;
         self.remote_drafts.clear();
         self.remote_resends.clear();
@@ -5234,6 +5240,8 @@ impl State {
         }
         self.flush_composer();
         self.composer_drafts.retain(|key, _| key.is_draft());
+        self.parked_composers.retain(|key, _| key.is_draft());
+        self.compose.fullscreen_owners.retain(|key| key.is_draft());
         if self
             .composer_owner
             .as_ref()
@@ -5308,6 +5316,8 @@ impl State {
 
     /// Clears a sent composer's text and attachments.
     pub(crate) fn clear_composer_draft(&mut self, key: &ComposerDraftKey) {
+        self.parked_composers.remove(key);
+        self.compose.fullscreen_owners.remove(key);
         if let Some(server_id) = &key.server_id {
             let remote_key = (server_id.clone(), key.agent_id.clone());
             if self.composer_owner.as_ref() == Some(key) {
@@ -5355,6 +5365,8 @@ impl State {
             let remote_key = (server_id.clone(), key.agent_id.clone());
             if self.composer_owner.as_ref() == Some(key) {
                 self.composer.replace_text(text.clone());
+            } else {
+                self.sync_parked_composer_text(key, &text);
             }
             if text.is_empty() {
                 self.remote_drafts.remove(&remote_key);
@@ -5366,10 +5378,22 @@ impl State {
         self.persist_composer_replacement(key, &text);
         if self.composer_owner.as_ref() == Some(key) {
             self.composer.replace_text(text);
-        } else if text.is_empty() {
-            self.composer_drafts.remove(key);
         } else {
-            self.composer_drafts.insert(key.clone(), text);
+            self.sync_parked_composer_text(key, &text);
+            if text.is_empty() {
+                self.composer_drafts.remove(key);
+            } else {
+                self.composer_drafts.insert(key.clone(), text);
+            }
+        }
+    }
+
+    /// Keeps a parked, inactive editor's text beside the draft maps' text.
+    fn sync_parked_composer_text(&mut self, key: &ComposerDraftKey, text: &str) {
+        if text.is_empty() {
+            self.parked_composers.remove(key);
+        } else if let Some(editor) = self.parked_composers.get_mut(key) {
+            editor.replace_text(text);
         }
     }
 
@@ -5393,14 +5417,18 @@ impl State {
                 self.remote_drafts
                     .insert(remote_key, self.composer.text.clone());
             }
-            return;
-        }
-        if self.composer.text.is_empty() {
+        } else if self.composer.text.is_empty() {
             self.composer_drafts.remove(&owner);
         } else {
             self.composer_drafts
-                .insert(owner, self.composer.text.clone());
+                .insert(owner.clone(), self.composer.text.clone());
         }
+        let focused = self.composer.focused;
+        let mut editor = std::mem::take(&mut self.composer);
+        editor.focused = false;
+        editor.cancel_composition();
+        self.composer.focused = focused;
+        self.parked_composers.insert(owner, editor);
     }
 
     pub(crate) fn sync_composer_owner(&mut self) {
@@ -5419,6 +5447,11 @@ impl State {
         self.flush_composer();
         self.recalled_prompt = None;
         self.compose.completion.close();
+        if self.compose.fullscreen
+            && let Some(owner) = &self.composer_owner
+        {
+            self.compose.fullscreen_owners.insert(owner.clone());
+        }
         self.compose.fullscreen = false;
         self.store_active_composer_draft();
         let restored = selected
@@ -5434,8 +5467,26 @@ impl State {
                     .or_else(|| self.prefs.agent_draft(&self.storage_key(key)?))
             })
             .unwrap_or_default();
-        self.composer.replace_text(restored);
+        let parked = selected
+            .as_ref()
+            .and_then(|key| self.parked_composers.remove(key));
+        let focused = self.composer.focused;
+        match parked {
+            Some(mut editor) => {
+                if editor.text != restored {
+                    editor.replace_text(restored);
+                }
+                editor.focused = focused;
+                self.composer = editor;
+            }
+            None => self.composer.replace_text(restored),
+        }
         self.composer_owner = selected;
+        if let Some(owner) = &self.composer_owner
+            && self.compose.fullscreen_owners.remove(owner)
+        {
+            self.compose.fullscreen = true;
+        }
         composer::ensure_draft_controls(self);
     }
 
