@@ -114,17 +114,25 @@ impl Sink {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FocusedAgent {
+    server_id: Option<String>,
+    agent_id: String,
+    remote: bool,
+}
+
 pub(crate) struct Attention {
     visible: bool,
     visibility_changed: String,
     last_activity: String,
-    focused: Option<String>,
+    focused: Option<FocusedAgent>,
     input_focused: bool,
     pending_focus: bool,
 
     next: Option<Instant>,
     clearing: HashSet<String>,
-    notified: HashMap<String, i64>,
+    clearing_remote: HashSet<(String, String)>,
+    notified: HashMap<(Option<String>, String), i64>,
     sink: Sink,
 }
 
@@ -141,6 +149,7 @@ impl Default for Attention {
 
             next: None,
             clearing: HashSet::new(),
+            clearing_remote: HashSet::new(),
             notified: HashMap::new(),
             sink: Sink::Silent,
         }
@@ -163,19 +172,58 @@ impl Attention {
         self.focused = None;
         self.next = None;
         self.clearing.clear();
+        self.clearing_remote.clear();
     }
 }
 
-fn shown(state: &State) -> Option<&str> {
+/// The agent on screen, together with the host that owns it. A remote agent view replaces
+/// the local conversation, so the selected local agent is not on screen while it is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShownAgent<'a> {
+    server_id: Option<&'a str>,
+    agent_id: &'a str,
+    remote: bool,
+}
+
+impl ShownAgent<'_> {
+    fn matches(self, server_id: Option<&str>, agent_id: &str) -> bool {
+        self.server_id == server_id && self.agent_id == agent_id
+    }
+}
+
+fn shown(state: &State) -> Option<ShownAgent<'_>> {
     if state.page != Page::Workspace || state.active_tab != ActiveTab::Agent {
         return None;
     }
-    // A remote agent view replaces the local conversation, so the selected local agent is
-    // not on screen while it is open.
-    if state.remote_agent.is_some() {
-        return None;
+    if let Some(view) = &state.remote_agent {
+        return Some(ShownAgent {
+            server_id: Some(view.server_id.as_str()),
+            agent_id: view.agent_id.as_str(),
+            remote: true,
+        });
     }
-    state.selected_agent().map(|a| a.id.as_str())
+    state.selected_agent().map(|a| ShownAgent {
+        server_id: host_id(state),
+        agent_id: a.id.as_str(),
+        remote: false,
+    })
+}
+
+/// The host an attention event came from. Events reach the desktop through the local
+/// daemon, but a notification can identify the host that produced it.
+fn source_server_id<'a>(
+    state: &'a State,
+    payload: &'a AgentAttentionRequiredPayload,
+) -> Option<&'a str> {
+    let local = host_id(state)?;
+    Some(
+        payload
+            .notification
+            .as_ref()
+            .map(|notification| notification.data.server_id.trim())
+            .filter(|id| !id.is_empty() && *id != local)
+            .unwrap_or(local),
+    )
 }
 
 pub(crate) fn window_focus(state: &mut State, visible: bool, tx: &mut rune::Tx) {
@@ -195,9 +243,14 @@ pub(crate) fn poll(state: &mut State, tx: &mut rune::Tx) {
     if !state.live_mode {
         return;
     }
-    let changed = shown(state) != state.attention.focused.as_deref();
+    let current = shown(state).map(|shown| FocusedAgent {
+        server_id: shown.server_id.map(str::to_owned),
+        agent_id: shown.agent_id.to_owned(),
+        remote: shown.remote,
+    });
+    let changed = current != state.attention.focused;
     if changed {
-        state.attention.focused = shown(state).map(str::to_owned);
+        state.attention.focused = current;
     }
     let input = state.composer.focused;
     let entered = input && !state.attention.input_focused;
@@ -215,9 +268,16 @@ pub(crate) fn poll(state: &mut State, tx: &mut rune::Tx) {
     let now = Instant::now();
     let a = &mut state.attention;
     if changed || a.next.is_none_or(|next| now >= next) {
+        // The heartbeat goes to the local daemon. A remote agent view belongs to its own
+        // host, so the local daemon is not told that a local agent is focused.
+        let focused_agent_id = a
+            .focused
+            .as_ref()
+            .filter(|focused| !focused.remote)
+            .map(|focused| focused.agent_id.clone());
         let payload = ClientHeartbeatPayload {
             device_type: ClientDeviceType::Web,
-            focused_agent_id: a.focused.clone().into(),
+            focused_agent_id: focused_agent_id.into(),
             focused_terminal_id: OptionalNullable::Null,
             last_activity_at: a.last_activity.clone(),
             app_visible: a.visible,
@@ -234,23 +294,68 @@ pub(crate) fn poll(state: &mut State, tx: &mut rune::Tx) {
             next.saturating_duration_since(now),
         );
     }
-    if a.pending_focus
-        && state
-            .timeline_pages
-            .get(&state.selected_agent)
-            .is_some_and(|page| page.history_ready && page.load == crate::state::TimelineLoad::Idle)
-    {
-        a.pending_focus = false;
-        acknowledge(state);
+    if state.attention.pending_focus {
+        let ready = match state.attention.focused.as_ref() {
+            Some(FocusedAgent {
+                server_id,
+                agent_id,
+                remote: true,
+            }) => state.remote_agent.as_ref().is_some_and(|view| {
+                Some(view.server_id.as_str()) == server_id.as_deref()
+                    && view.agent_id == *agent_id
+                    && !view.loading
+                    && view.error.is_none()
+            }),
+            _ => state
+                .timeline_pages
+                .get(&state.selected_agent)
+                .is_some_and(|page| {
+                    page.history_ready && page.load == crate::state::TimelineLoad::Idle
+                }),
+        };
+        if ready {
+            state.attention.pending_focus = false;
+            acknowledge(state);
+        }
     }
 }
 
 pub(crate) fn acknowledge(state: &mut State) {
-    if !state.live_mode
-        || !state.is_connected()
-        || !state.attention.visible
-        || shown(state).is_none()
-    {
+    if !state.live_mode || !state.is_connected() || !state.attention.visible {
+        return;
+    }
+    let Some(shown) = shown(state) else {
+        return;
+    };
+    let remote = shown.remote;
+    let server_id = shown.server_id.map(str::to_owned);
+    let agent_id = shown.agent_id.to_owned();
+    if remote {
+        let Some(server_id) = server_id else {
+            return;
+        };
+        let key = (server_id.clone(), agent_id.clone());
+        let Some(view) = state.remote_agent.as_ref() else {
+            return;
+        };
+        if !view.session.requires_attention
+            || view.session.attention_reason.as_deref() == Some("permission")
+            || view.server_id != server_id
+            || view.agent_id != agent_id
+            || state.attention.clearing_remote.contains(&key)
+        {
+            return;
+        }
+        if state.bridge_commands.as_ref().is_some_and(|commands| {
+            commands
+                .send(BridgeCommand::ClearRemoteAgentAttention {
+                    server_id: key.0.clone(),
+                    agent_id: key.1.clone(),
+                })
+                .is_ok()
+        }) {
+            state.attention.clearing_remote.insert(key);
+        }
         return;
     }
     let Some(agent) = state.selected_agent() else {
@@ -284,6 +389,27 @@ pub(crate) fn cleared(state: &mut State, id: &str, result: Result<AttentionClear
     {
         agent.requires_attention = false;
         agent.attention_reason = None;
+    }
+}
+
+pub(crate) fn remote_cleared(
+    state: &mut State,
+    server_id: &str,
+    agent_id: &str,
+    result: Result<AttentionClear, String>,
+) {
+    state
+        .attention
+        .clearing_remote
+        .remove(&(server_id.to_owned(), agent_id.to_owned()));
+    if result.is_ok()
+        && let Some(view) = state.remote_agent.as_mut()
+        && view.server_id == server_id
+        && view.agent_id == agent_id
+        && view.session.attention_reason.as_deref() != Some("permission")
+    {
+        view.session.requires_attention = false;
+        view.session.attention_reason = None;
     }
 }
 
@@ -325,13 +451,17 @@ pub(crate) fn deliver_plugin(state: &State, payload: &PluginNotificationPayload)
 
 pub(crate) fn deliver(state: &mut State, payload: &AgentAttentionRequiredPayload) {
     let prefs = &state.settings.notifications;
-    if !payload.should_notify
-        || !prefs.enabled
-        || (state.attention.visible && shown(state) == Some(&payload.agent_id))
+    if !payload.should_notify || !prefs.enabled {
+        return;
+    }
+    let source_server = source_server_id(state, payload);
+    if state.attention.visible
+        && shown(state).is_some_and(|shown| shown.matches(source_server, &payload.agent_id))
     {
         return;
     }
-    if !state.sidebar_layout.show_background
+    if source_server == host_id(state)
+        && !state.sidebar_layout.show_background
         && state.workspaces.iter().any(|workspace| {
             workspace.agents.iter().any(|agent| {
                 agent.id == payload.agent_id && (workspace.background || agent.background)
@@ -360,18 +490,16 @@ pub(crate) fn deliver(state: &mut State, payload: &AgentAttentionRequiredPayload
     let Some(time) = crate::sidebar_model::iso_millis(&payload.timestamp) else {
         return;
     };
-    let target = host_id(state).map(|server_id| NotificationTarget {
+    let target = source_server.map(|server_id| NotificationTarget {
         server_id: server_id.to_owned(),
         agent_id: payload.agent_id.clone(),
     });
+    let key = (source_server.map(str::to_owned), payload.agent_id.clone());
     let a = &mut state.attention;
-    if a.notified
-        .get(&payload.agent_id)
-        .is_some_and(|last| *last >= time)
-    {
+    if a.notified.get(&key).is_some_and(|last| *last >= time) {
         return;
     }
-    a.notified.insert(payload.agent_id.clone(), time);
+    a.notified.insert(key, time);
     let (title, body) = payload
         .notification
         .as_ref()
@@ -512,28 +640,166 @@ mod tests {
         assert_eq!(hidden.last_activity_at, first.last_activity_at);
     }
 
-    #[test]
-    fn remote_agent_view_hides_local_agent_from_attention() {
-        let (mut rt, rx) = live();
-        let local = rt.state.selected_agent.clone();
-        assert_eq!(shown(&rt.state), Some(local.as_str()));
-        rt.state.remote_agent = Some(crate::state::RemoteAgentView {
+    fn remote_view(agent_id: &str, loading: bool) -> crate::state::RemoteAgentView {
+        crate::state::RemoteAgentView {
             server_id: "remote".into(),
-            agent_id: "agent-remote".into(),
+            agent_id: agent_id.into(),
             host_label: "Remote".into(),
             request_id: 0,
-            loading: false,
+            loading,
             pending_before: None,
             error: None,
             session: crate::state::AgentSession::default(),
             start_cursor: None,
             has_older: false,
-        });
-        assert_eq!(shown(&rt.state), None);
+        }
+    }
+
+    #[test]
+    fn remote_agent_view_hides_local_agent_from_attention() {
+        let (mut rt, rx) = live();
+        let local = rt.state.selected_agent.clone();
+        assert!(matches!(
+            shown(&rt.state),
+            Some(ShownAgent { server_id: None, agent_id, remote: false }) if agent_id == local
+        ));
+        rt.state.remote_agent = Some(remote_view("agent-remote", false));
+        assert!(matches!(
+            shown(&rt.state),
+            Some(ShownAgent {
+                server_id: Some("remote"),
+                agent_id: "agent-remote",
+                remote: true
+            })
+        ));
         rt.update(poll);
         assert_eq!(heartbeat(&rx).focused_agent_id.0, None);
         rt.state.remote_agent = None;
-        assert_eq!(shown(&rt.state), Some(local.as_str()));
+        assert!(matches!(
+            shown(&rt.state),
+            Some(ShownAgent { server_id: None, agent_id, remote: false }) if agent_id == local
+        ));
+    }
+
+    #[test]
+    fn remote_agent_view_suppresses_only_the_shown_remote_agent() {
+        use std::sync::Mutex;
+        static MESSAGES: Mutex<Vec<(String, String, Option<NotificationTarget>)>> =
+            Mutex::new(Vec::new());
+        let mut state = State::default();
+        state.server_info = Some(crate::state::ServerInfoView {
+            server_id: "here".into(),
+            ..Default::default()
+        });
+        state.settings.notifications.enabled = true;
+        state.settings.notifications.events.agent_finished = true;
+        state.remote_agent = Some(remote_view("agent-remote", false));
+        state.attention.sink = Sink::Targeted(|title, body, target| {
+            MESSAGES
+                .lock()
+                .unwrap()
+                .push((title.into(), body.into(), target.cloned()));
+        });
+        let event =
+            |server_id: &str, agent_id: &str, timestamp: &str| -> AgentAttentionRequiredPayload {
+                serde_json::from_value(serde_json::json!({
+                    "agentId": agent_id, "reason": "finished", "timestamp": timestamp,
+                    "shouldNotify": true,
+                    "notification": {
+                        "title": format!("{server_id}/{agent_id}"), "body": "body",
+                        "data": { "serverId": server_id, "agentId": agent_id, "reason": "finished" }
+                    }
+                }))
+                .unwrap()
+            };
+        // The host that owns the displayed remote agent is suppressed.
+        deliver(
+            &mut state,
+            &event("remote", "agent-remote", "2026-12-14T12:00:00Z"),
+        );
+        // Another agent on the same remote host still notifies.
+        deliver(
+            &mut state,
+            &event("remote", "agent-other", "2026-12-14T12:00:01Z"),
+        );
+        // A local agent is hidden behind the remote view, not shown, so it still notifies
+        // (#465).
+        let local_agent = state.selected_agent.clone();
+        deliver(
+            &mut state,
+            &event("here", &local_agent, "2026-12-14T12:00:02Z"),
+        );
+        assert_eq!(
+            *MESSAGES.lock().unwrap(),
+            [
+                (
+                    "remote/agent-other".into(),
+                    "body".into(),
+                    Some(NotificationTarget {
+                        server_id: "remote".into(),
+                        agent_id: "agent-other".into(),
+                    })
+                ),
+                (
+                    format!("here/{local_agent}"),
+                    "body".into(),
+                    Some(NotificationTarget {
+                        server_id: "here".into(),
+                        agent_id: local_agent,
+                    })
+                )
+            ]
+        );
+    }
+
+    #[test]
+    fn remote_agent_view_clears_displayed_agent_attention_once_ready() {
+        let (mut rt, rx) = live();
+        let mut view = remote_view("agent-remote", true);
+        view.session.requires_attention = true;
+        view.session.attention_reason = Some("finished".into());
+        rt.state.remote_agent = Some(view);
+        rt.update(poll);
+        assert_eq!(heartbeat(&rx).focused_agent_id.0, None);
+        assert!(rx.try_recv().is_err());
+        rt.state.remote_agent.as_mut().unwrap().loading = false;
+        rt.update(poll);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BridgeCommand::ClearRemoteAgentAttention {
+                server_id: "remote".into(),
+                agent_id: "agent-remote".into(),
+            }
+        );
+        rt.update(poll);
+        assert!(rx.try_recv().is_err());
+        remote_cleared(
+            &mut rt.state,
+            "remote",
+            "agent-remote",
+            Ok(AttentionClear::Live),
+        );
+        let view = rt.state.remote_agent.as_ref().unwrap();
+        assert!(!view.session.requires_attention);
+        assert!(view.session.attention_reason.is_none());
+        // A permission prompt is not cleared by viewing.
+        let view = rt.state.remote_agent.as_mut().unwrap();
+        view.session.requires_attention = true;
+        view.session.attention_reason = Some("permission".into());
+        remote_cleared(
+            &mut rt.state,
+            "remote",
+            "agent-remote",
+            Ok(AttentionClear::Live),
+        );
+        assert!(
+            rt.state
+                .remote_agent
+                .as_ref()
+                .unwrap()
+                .session
+                .requires_attention
+        );
     }
 
     #[test]

@@ -3950,6 +3950,7 @@ fn remote_agent_reply_populates_read_only_view_and_loads_older() {
                 entries: vec![remote_entry("remote-1", 1, "Latest reply")],
                 start_cursor: Some(cursor.clone()),
                 has_older: true,
+                ..Default::default()
             }),
         })
         .unwrap();

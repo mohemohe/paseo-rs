@@ -550,6 +550,11 @@ pub enum BridgeCommand {
 
     Heartbeat(paseo_protocol::ClientHeartbeatPayload),
     ClearAgentAttention(String),
+    /// Clear unread attention on the host that owns the displayed remote agent.
+    ClearRemoteAgentAttention {
+        server_id: String,
+        agent_id: String,
+    },
     SyncQueue {
         agent_id: String,
     },
@@ -1149,6 +1154,14 @@ impl std::fmt::Debug for BridgeCommand {
             Self::ClearAgentAttention(id) => formatter
                 .debug_tuple("ClearAgentAttention")
                 .field(id)
+                .finish(),
+            Self::ClearRemoteAgentAttention {
+                server_id,
+                agent_id,
+            } => formatter
+                .debug_struct("ClearRemoteAgentAttention")
+                .field("server_id", server_id)
+                .field("agent_id", agent_id)
                 .finish(),
             Self::Rewind { agent_id, mode, .. } => formatter
                 .debug_struct("Rewind")
@@ -2541,6 +2554,11 @@ pub enum BridgeEvent {
         request_id: u64,
         result: Result<RemoteAgentPage, String>,
     },
+    RemoteAttentionCleared {
+        server_id: String,
+        agent_id: String,
+        result: Result<AttentionClear, String>,
+    },
     /// The agent history, newest first.
     History {
         request_id: String,
@@ -3677,6 +3695,9 @@ pub struct RemoteAgentPage {
     pub provider: Option<String>,
     pub status: Option<crate::state::AgentStatus>,
     pub cwd: Option<String>,
+    /// Set on the read that included the agent snapshot.
+    pub requires_attention: Option<bool>,
+    pub attention_reason: Option<String>,
     pub reset: bool,
     pub entries: Vec<TimelineEntry>,
     pub start_cursor: Option<AgentTimelineCursor>,
@@ -4959,6 +4980,20 @@ fn drain_disconnected_commands(
                         server_id,
                         agent_id,
                         request_id,
+                        result: Err(tr(lang, "デーモンに接続されていません").into()),
+                    },
+                );
+            }
+            Ok(BridgeCommand::ClearRemoteAgentAttention {
+                server_id,
+                agent_id,
+            }) => {
+                let _ = emit(
+                    events,
+                    waker,
+                    BridgeEvent::RemoteAttentionCleared {
+                        server_id,
+                        agent_id,
                         result: Err(tr(lang, "デーモンに接続されていません").into()),
                     },
                 );
@@ -7513,6 +7548,25 @@ async fn run_connected(
                                         server_id,
                                         agent_id,
                                         request_id,
+                                        result,
+                                    },
+                                );
+                            });
+                        }
+                        Ok(BridgeCommand::ClearRemoteAgentAttention { server_id, agent_id }) => {
+                            let connector = checkout_connector.clone();
+                            let events = events.clone();
+                            let waker = waker.clone();
+                            cache.host_tasks.spawn(async move {
+                                let result =
+                                    remote_agent_attention_clear(&connector, &server_id, &agent_id)
+                                        .await;
+                                emit(
+                                    &events,
+                                    &waker,
+                                    BridgeEvent::RemoteAttentionCleared {
+                                        server_id,
+                                        agent_id,
                                         result,
                                     },
                                 );
@@ -12018,6 +12072,19 @@ async fn remote_agent_page(
         .into_iter()
         .map(|row| projected_timeline_entry(&mut directory, agent_id, row))
         .collect();
+    let requires_attention = snapshot
+        .as_ref()
+        .map(|agent| agent.requires_attention.unwrap_or(false));
+    let attention_reason = snapshot.as_ref().and_then(|agent| {
+        agent.attention_reason.as_value().map(|reason| {
+            match reason {
+                paseo_protocol::AttentionReason::Finished => "finished",
+                paseo_protocol::AttentionReason::Error => "error",
+                paseo_protocol::AttentionReason::Permission => "permission",
+            }
+            .to_owned()
+        })
+    });
     Ok(RemoteAgentPage {
         title: snapshot
             .as_ref()
@@ -12027,11 +12094,30 @@ async fn remote_agent_page(
             .map(|agent| provider_label(&agent.provider)),
         status: snapshot.as_deref().map(agent_status),
         cwd: snapshot.as_ref().map(|agent| agent.cwd.clone()),
+        requires_attention,
+        attention_reason,
         reset: history.reset,
         entries,
         start_cursor: history.start_cursor,
         has_older: history.has_older,
     })
+}
+
+async fn remote_agent_attention_clear(
+    connector: &ComposerConnector,
+    server_id: &str,
+    agent_id: &str,
+) -> Result<AttentionClear, String> {
+    let lang = connector.lang.get();
+    let mut client = host_client(connector, server_id).await?;
+    if client.server_info().server_id.as_str() != server_id {
+        return Err(tr(lang, "接続先のホストが変更されました").into());
+    }
+    let response = client
+        .clear_agent_attention(paseo_protocol::AgentIds::One(agent_id.to_owned()))
+        .await
+        .map_err(|error| client_error_parts(lang, error).1)?;
+    attention_clear_result(agent_id, response)
 }
 
 fn agent_status(snapshot: &AgentSnapshot) -> AgentStatus {

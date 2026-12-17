@@ -3412,6 +3412,10 @@ impl State {
                 if let Some(cwd) = page.cwd {
                     view.session.config.cwd = cwd;
                 }
+                if let Some(requires_attention) = page.requires_attention {
+                    view.session.requires_attention = requires_attention;
+                    view.session.attention_reason = page.attention_reason;
+                }
             }
             Err(message) => view.error = Some(message),
         }

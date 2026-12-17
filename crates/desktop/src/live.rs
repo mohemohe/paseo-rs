@@ -244,6 +244,11 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::AttentionCleared { agent_id, result } => {
                 crate::notifications::cleared(state, &agent_id, result)
             }
+            BridgeEvent::RemoteAttentionCleared {
+                server_id,
+                agent_id,
+                result,
+            } => crate::notifications::remote_cleared(state, &server_id, &agent_id, result),
             BridgeEvent::ForgeSupported(supported) => {
                 state.forge_search = supported;
                 if !supported && state.open_menu == Some(crate::state::ShellMenu::ComposerResources)
