@@ -109,7 +109,7 @@ fn collapsed_absolute(value: &str) -> String {
 /// `value` folded lexically below its `\\server\share` root; `None` when it is not a UNC path
 /// with both a server and a share. Accepts both `\\server\share` and the `//server/share` form
 /// `resolve_path` produces, and returns the canonical backslash form `filesystem_root` reads.
-fn collapsed_unc(value: &str) -> Option<String> {
+pub(crate) fn collapsed_unc(value: &str) -> Option<String> {
     let rest = if let Some(rest) = value.strip_prefix("\\\\") {
         rest
     } else if value.starts_with("//") && !value.starts_with("///") {
