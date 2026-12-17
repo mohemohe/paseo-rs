@@ -1316,6 +1316,9 @@ pub struct ComposerStore {
     pub(crate) toolbar_density: Option<Density>,
     /// The composer whose toolbar opened `open_menu`; `None` means the selected composer.
     pub(crate) menu_owner: Option<ComposerDraftKey>,
+    /// The unfocused pane whose toolbar owns the press now starting, so the pane's leaf
+    /// observer leaves focusing to the toolbar button's click.
+    pub(crate) pane_toolbar_press: Option<u64>,
     pub(crate) picker: Picker,
     pub(crate) completion: crate::completion::Store,
     pub attachments: BTreeMap<ComposerDraftKey, Vec<ComposerAttachment>>,
@@ -1384,6 +1387,7 @@ impl Default for ComposerStore {
             profiles: Vec::new(),
             toolbar_density: None,
             menu_owner: None,
+            pane_toolbar_press: None,
             picker: Default::default(),
             fullscreen: false,
             completion: Default::default(),
@@ -2550,6 +2554,7 @@ pub(crate) fn selected_notice(state: &State) -> Option<&str> {
 }
 
 /// Flips a toggle control of the selected composer.
+#[cfg(test)]
 pub(crate) fn toggle_option(state: &mut State, key: &str) {
     let Some(view) = controls_view(state) else {
         return;

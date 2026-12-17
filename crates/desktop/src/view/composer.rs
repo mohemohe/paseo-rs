@@ -1390,6 +1390,14 @@ fn density(view: &ControlsView, available: f32, current: Option<Density>) -> (De
     (Density::IconOnly, slot)
 }
 
+/// Focuses the unfocused pane whose toolbar button was clicked. The active composer's
+/// controls carry no pane id, so this is a no-op for them.
+fn focus_toolbar_pane(state: &mut State, keys: Keys) {
+    if let Some(pane) = keys.pane() {
+        state.focus_pane(pane);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn toolbar(
     state: &State,
@@ -1512,7 +1520,7 @@ fn toolbar(
     }
     // Upstream's pointer toolbar hangs 6 pt into the box's padding (`POINTER_OVERHANG`), which
     // puts each 16 pt glyph on the padding's rail.
-    row()
+    let mut bar = row()
         .key(keys.get("composer-toolbar"))
         .mx(-TOOLBAR_OVERHANG)
         .min_h(metrics::TOOLBAR_BUTTON)
@@ -1520,7 +1528,20 @@ fn toolbar(
         .center_y()
         .justify_between()
         .child(left)
-        .child(right)
+        .child(right);
+    if !live && let Some(pane) = keys.pane() {
+        // Tell the pane's leaf observer that this press belongs to a toolbar button, which
+        // focuses the pane on the click instead of here so the pressed key survives.
+        bar = bar.on_any_press(move |state: &mut State, button, p, _| {
+            if button == rune::PointerButton::Primary
+                && (0.0..p.w).contains(&p.x)
+                && (0.0..p.h).contains(&p.y)
+            {
+                state.compose.pane_toolbar_press = Some(pane);
+            }
+        });
+    }
+    bar
 }
 
 /// A 28 pt round toolbar slot holding a 16 pt glyph.
@@ -1779,6 +1800,7 @@ fn model_menu(
     }
     let owner_press = owner.clone();
     let trigger = trigger.on_press_tx(move |state: &mut State, tx: &mut Tx| {
+        focus_toolbar_pane(state, keys);
         picker::toggle(state, ShellMenu::ComposerModel, &owner_press, tx)
     });
     if !open {
@@ -1820,6 +1842,7 @@ fn thinking_menu(
     }
     let owner_press = owner.clone();
     let trigger = trigger.on_press(move |state: &mut State| {
+        focus_toolbar_pane(state, keys);
         toggle_menu(state, ShellMenu::ComposerThinking, &owner_press)
     });
     let menu = Menu::new(keys.get("composer-thinking-menu"))
@@ -1905,6 +1928,7 @@ fn mode_menu(
     .on_press_tx({
         let owner = owner.clone();
         move |state: &mut State, tx: &mut Tx| {
+            focus_toolbar_pane(state, keys);
             picker::toggle(state, ShellMenu::ComposerMode, &owner, tx)
         }
     });
@@ -1947,6 +1971,7 @@ fn features_menu(
     )
     .expanded(open)
     .on_press(move |state: &mut State| {
+        focus_toolbar_pane(state, keys);
         toggle_menu(state, ShellMenu::ComposerFeatures, &owner_press)
     });
     let menu = Menu::new(keys.get("composer-features-menu"))
@@ -2020,7 +2045,10 @@ fn toggle_button(
         t,
     )
     .checked(toggle.value)
-    .on_press(move |state: &mut State| composer::toggle_option_target(state, &target, &key))
+    .on_press(move |state: &mut State| {
+        focus_toolbar_pane(state, keys);
+        composer::toggle_option_target(state, &target, &key)
+    })
 }
 
 /// Upstream `ContextWindowMeter`: a 16 pt ring on a `surface3` track, muted below 70%, amber
@@ -2486,6 +2514,76 @@ mod tests {
             .unwrap();
         assert_eq!(claude.config.mode_id.as_deref(), Some("auto"));
         assert_eq!(claude.config.thinking_option_id.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn inactive_pane_toolbar_click_survives_a_frame_before_release() {
+        use crate::composer::{ConfigChange, mock_agent_config};
+        use crate::state::PaneDirection::{Left, Right};
+        use crate::state::{MockOutgoingAction, ShellMenu};
+
+        let mut state = State::default();
+        assert!(state.split_pane(Right));
+        assert!(state.focus_adjacent_pane(Left));
+        assert!(state.move_active_tab_to_adjacent_pane(Right));
+        state.agent_by_id_mut("agent-review").unwrap().config =
+            mock_agent_config("high", false, false);
+        assert_eq!(state.selected_agent, "agent-claude");
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+
+        // A real press can span frames, so the pane may focus before the release. The model
+        // button must keep its press and open the pane's own menu.
+        let (x, y) = rt
+            .find("pane-0-composer-model")
+            .expect("inactive model button");
+        rt.pointer_down(x, y);
+        rt.frame(0.0);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.selected_agent, "agent-review");
+        assert_eq!(rt.state.open_menu, Some(ShellMenu::ComposerModel));
+        assert!(rt.find("composer-model-claude-sonnet-5-5").is_some());
+        rt.click("composer-model-claude-sonnet-5-5");
+        rt.settle_all();
+        rt.frame(0.0);
+        let review = rt
+            .state
+            .workspaces
+            .iter()
+            .flat_map(|workspace| workspace.agents.iter())
+            .find(|agent| agent.id == "agent-review")
+            .unwrap();
+        assert_eq!(review.config.model.as_deref(), Some("claude-sonnet-5-5"));
+        assert!(rt.state.outgoing_actions.iter().any(|action| matches!(
+            action,
+            MockOutgoingAction::AgentConfigChanged { agent_id, change }
+                if agent_id == "agent-review"
+                    && *change == ConfigChange::Model(Some("claude-sonnet-5-5".to_owned()))
+        )));
+
+        // The newly unfocused pane's mode button opens its menu across the frame too.
+        let (x, y) = rt
+            .find("pane-1-composer-mode")
+            .expect("inactive mode button");
+        rt.pointer_down(x, y);
+        rt.frame(0.0);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.selected_agent, "agent-claude");
+        assert_eq!(rt.state.open_menu, Some(ShellMenu::ComposerMode));
+        rt.click("composer-mode-plan");
+        rt.settle_all();
+        rt.frame(0.0);
+        let claude = rt
+            .state
+            .workspaces
+            .iter()
+            .flat_map(|workspace| workspace.agents.iter())
+            .find(|agent| agent.id == "agent-claude")
+            .unwrap();
+        assert_eq!(claude.config.mode_id.as_deref(), Some("plan"));
     }
 
     #[test]

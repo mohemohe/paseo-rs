@@ -2341,8 +2341,10 @@ fn remote_user_image_requests_the_displayed_server_and_reads_its_thumbnail() {
         path.clone(),
         Some(include_bytes!("../tests/golden/default.png").to_vec()),
     );
-    let mut session = crate::state::AgentSession::default();
-    session.timeline = vec![entry];
+    let session = crate::state::AgentSession {
+        timeline: vec![entry],
+        ..Default::default()
+    };
     state.remote_agent = Some(crate::state::RemoteAgentView {
         server_id: "peer".into(),
         agent_id: "agent-remote".into(),
