@@ -80,6 +80,8 @@ impl Drop for Reservation {
 #[derive(Clone)]
 struct SearchFs {
     timeout: Duration,
+    // Bound for waiting on another operation for the same path, separate from execution.
+    wait: Duration,
     read: fn(&Path, &AtomicBool) -> Option<Children>,
     cancelled: Arc<AtomicBool>,
 }
@@ -88,6 +90,7 @@ impl Default for SearchFs {
     fn default() -> Self {
         Self {
             timeout: Duration::from_secs(2),
+            wait: Duration::from_secs(2),
             read: read_children,
             cancelled: Arc::default(),
         }
@@ -110,6 +113,7 @@ impl SearchFs {
         operation: impl FnOnce(&Path, &AtomicBool) -> Option<T> + Send + 'static,
     ) -> Option<T> {
         let mut permit = None;
+        let wait_deadline = tokio::time::Instant::now() + self.wait;
         loop {
             if self.cancelled.load(Ordering::Relaxed) {
                 return None;
@@ -161,7 +165,7 @@ impl SearchFs {
             drop(permit.take());
             let Some(waiters) = waiters else {
                 // The worker can keep its sender alive after its own waiters expire.
-                let _ = tokio::time::timeout(self.timeout, rx.changed())
+                let _ = tokio::time::timeout_at(wait_deadline, rx.changed())
                     .await
                     .ok()?;
                 continue;
@@ -584,6 +588,7 @@ async fn search(
         // Git has its own process timeout and remains subject to the overall deadline.
         let git = SearchFs {
             timeout: Duration::from_secs(10),
+            wait: Duration::from_secs(2),
             ..search.fs.clone()
         };
         search.ignored = git.call(&search.root, ignored_paths).await?;
@@ -1200,6 +1205,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn waiting_for_other_operations_shares_one_deadline() {
+        static TEST_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let root = tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap().join("shared");
+        let fs = SearchFs {
+            timeout: Duration::from_millis(400),
+            wait: Duration::from_millis(150),
+            ..SearchFs::default()
+        };
+        let waiters = Arc::new(Waiters {
+            cancelled: Arc::default(),
+            _permit: TEST_SLOTS.acquire().await.unwrap(),
+        });
+        let insert = |kind: TypeId| {
+            let (result, _rx) = tokio::sync::watch::channel(None);
+            IN_FLIGHT.lock().unwrap().insert(
+                path.clone(),
+                Flight {
+                    kind,
+                    result: result.clone(),
+                    waiters: Arc::downgrade(&waiters),
+                },
+            );
+            (Reservation(path.clone()), result)
+        };
+        let start = Instant::now();
+        let mut waiter = tokio::spawn({
+            let fs = fs.clone();
+            let path = path.clone();
+            async move {
+                fs.call_with_slots(&TEST_SLOTS, &path, |_, _| Some(0usize))
+                    .await
+            }
+        });
+        let mut current = insert(TypeId::of::<i32>());
+        for i in 0..4u32 {
+            while current.1.receiver_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+            let _ = current
+                .1
+                .send(Some(Arc::new(i as i32) as Arc<dyn Any + Send + Sync>));
+            drop(current.0);
+            current = insert(if i % 2 == 0 {
+                TypeId::of::<u64>()
+            } else {
+                TypeId::of::<i32>()
+            });
+        }
+        let result = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        let elapsed = start.elapsed();
+        drop(current);
+        assert!(result.is_none());
+        assert!(elapsed >= Duration::from_millis(120), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(300), "{elapsed:?}");
+    }
+
+    #[tokio::test]
     async fn stalled_calls_leave_room_for_healthy_search() {
         let state = tempdir().unwrap();
         let root = tempdir().unwrap();
@@ -1290,6 +1356,7 @@ mod tests {
 
         let filesystem = SearchFs {
             timeout: Duration::from_millis(100),
+            wait: Duration::from_millis(100),
             ..SearchFs::default()
         };
         let result = tokio::time::timeout(
