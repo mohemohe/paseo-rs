@@ -1643,9 +1643,20 @@ mod tests {
         let results = command_results(&state);
         assert_eq!(active_command_index(&state, &results), Some(0));
         choose_active_command(&mut state, &mut tx);
-        assert!(matches!(state.outgoing_actions.last(),
-            Some(crate::state::MockOutgoingAction::OpenFileRequested {path, ..}) if path == "z.rs"
-        ));
+        let tab = crate::state::WorkspaceTab::File {
+            path: "z.rs".into(),
+        };
+        assert_eq!(
+            state.active_tab,
+            crate::state::ActiveTab::Other(tab.clone())
+        );
+        assert!(state.file_tab("z.rs").is_some());
+        assert!(
+            state
+                .selected_workspace_tabs()
+                .contains(&crate::state::WorkspaceTabSlot::Other(tab))
+        );
+        assert!(state.outgoing_actions.is_empty());
     }
 
     #[test]
