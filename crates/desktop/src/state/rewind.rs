@@ -222,18 +222,18 @@ impl State {
             self.rewind_error(message);
             return;
         }
-        let mut stored_draft = None;
+        let key = ComposerDraftKey::remote(server_id, agent_id);
+        if mode != AgentRewindMode::Files && self.composer_text(&key).is_empty() {
+            self.set_composer_text(&key, text);
+            tx.scroll_to_bottom("remote-agent-timeline-scroll");
+            let input_key = self.composer_input_key();
+            tx.focus(&input_key, false);
+        }
         let mut refresh = None;
         {
             let Some(view) = self.remote_agent.as_mut() else {
                 return;
             };
-            if mode != AgentRewindMode::Files && view.draft.text.is_empty() {
-                view.draft.replace_text(text.clone());
-                stored_draft = Some((view.server_id.clone(), view.agent_id.clone(), text));
-                tx.scroll_to_bottom("remote-agent-timeline-scroll");
-                tx.focus("remote-agent-input", false);
-            }
             if mode != AgentRewindMode::Files {
                 if !view.live {
                     refresh = Some(false);
@@ -241,9 +241,6 @@ impl State {
                     refresh = Some(true);
                 }
             }
-        }
-        if let Some((server_id, agent_id, text)) = stored_draft {
-            self.remote_drafts.insert((server_id, agent_id), text);
         }
         match refresh {
             Some(false) => self.refresh_remote_agent(),

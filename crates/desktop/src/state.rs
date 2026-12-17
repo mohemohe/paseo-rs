@@ -841,17 +841,22 @@ pub(crate) struct RemoteAgentView {
     pub rewind_applies_live: bool,
     /// A rewind sent to the host whose reply is still awaited.
     pub pending_rewind: Option<RemotePendingRewind>,
-    /// The message being composed for this remote agent.
-    pub draft: TextEdit,
     pub sending: bool,
     pub send_request_id: u64,
     pub send_error: Option<String>,
+    /// The provider whose model controls were last requested for this remote agent.
+    pub(crate) controls_provider: Option<String>,
+    /// The model the controls request was last sent for.
+    pub(crate) controls_model: Option<Option<String>>,
+    /// The model `session.config.toggles` belong to, once listed.
+    pub(crate) controls_loaded: Option<Option<String>>,
 }
 
 /// A failed remote send: retrying the same content reuses its message id so the daemon
 /// answers from its receipt instead of delivering the prompt twice (#525).
 struct RemoteResend {
     text: String,
+    attachments: Vec<u64>,
     message_id: String,
 }
 
@@ -859,6 +864,7 @@ struct RemoteResend {
 struct RemoteSend {
     request_id: u64,
     text: String,
+    attachments: Vec<u64>,
 }
 
 #[derive(Default)]
@@ -1386,6 +1392,9 @@ pub enum PluginEvent {
 pub struct ComposerDraftKey {
     pub workspace_id: String,
     pub agent_id: String,
+    /// Set for an agent shown from another host; its composer never shares state with a
+    /// local agent of the same id.
+    pub server_id: Option<String>,
 }
 
 impl ComposerDraftKey {
@@ -1395,6 +1404,16 @@ impl ComposerDraftKey {
         Self {
             workspace_id: workspace_id.to_owned(),
             agent_id: agent_id.to_owned(),
+            server_id: None,
+        }
+    }
+
+    /// The composer of an agent on another host.
+    pub fn remote(server_id: &str, agent_id: &str) -> Self {
+        Self {
+            workspace_id: String::new(),
+            agent_id: agent_id.to_owned(),
+            server_id: Some(server_id.to_owned()),
         }
     }
 
@@ -1408,13 +1427,21 @@ impl ComposerDraftKey {
         Self::new(workspace_id, &format!("{}empty", Self::DRAFT_PREFIX))
     }
 
+    /// Whether this composer belongs to an agent on another host.
+    pub fn is_remote(&self) -> bool {
+        self.server_id.is_some()
+    }
+
     /// Whether sending creates an agent rather than messaging one.
     pub fn is_draft(&self) -> bool {
-        self.agent_id.starts_with(Self::DRAFT_PREFIX)
+        self.server_id.is_none() && self.agent_id.starts_with(Self::DRAFT_PREFIX)
     }
 
     /// The draft tab this composer belongs to.
     pub fn draft_tab_id(&self) -> Option<u32> {
+        if self.is_remote() {
+            return None;
+        }
         self.agent_id
             .strip_prefix(Self::DRAFT_PREFIX)
             .and_then(|id| id.parse().ok())
@@ -1533,6 +1560,9 @@ fn apply_remote_agent_live_page(view: &mut RemoteAgentView, page: RemoteAgentPag
     }
     if let Some(status) = page.status {
         view.session.status = status;
+    }
+    if let Some(config) = page.config {
+        view.session.config = config;
     }
     if let Some(cwd) = page.cwd {
         view.session.config.cwd = cwd;
@@ -3432,27 +3462,10 @@ impl State {
             .map(|agent| &mut agent.timeline)
     }
 
-    fn store_remote_draft(&mut self, server_id: &str, agent_id: &str, draft: &TextEdit) {
-        let key = (server_id.to_owned(), agent_id.to_owned());
-        if draft.text.is_empty() {
-            self.remote_drafts.remove(&key);
-        } else {
-            self.remote_drafts.insert(key, draft.text.clone());
-        }
-    }
-
-    /// Opens a read-only view of an agent on another host, keeping the local workspace
-    /// selection and timeline caches untouched. The composer draft of the view being replaced
-    /// is kept for its own `(server_id, agent_id)` and the target's draft is restored (#526).
+    /// Opens a view of an agent on another host, keeping the local workspace selection and
+    /// timeline caches untouched. The composer draft of the view being replaced is kept for its
+    /// own `(server_id, agent_id)` and the target's draft is restored (#526).
     pub(crate) fn open_remote_agent(&mut self, server_id: &str, agent_id: &str) {
-        if let Some(previous) = self.remote_agent.take() {
-            self.store_remote_draft(&previous.server_id, &previous.agent_id, &previous.draft);
-        }
-        let restored_draft = self
-            .remote_drafts
-            .get(&(server_id.to_owned(), agent_id.to_owned()))
-            .cloned()
-            .unwrap_or_default();
         let host_label = self
             .connected_hosts
             .iter()
@@ -3502,22 +3515,25 @@ impl State {
             supports_rewind: false,
             rewind_applies_live: false,
             pending_rewind: None,
-            draft: TextEdit::new(restored_draft),
             sending: false,
             send_request_id: 0,
             send_error: None,
+            controls_provider: None,
+            controls_model: None,
+            controls_loaded: None,
         });
         self.remote_agent_refresh_pending = false;
+        self.sync_composer_owner();
         self.send_watch_remote_agent(server_id, agent_id);
         self.request_remote_agent(None);
     }
 
     pub(crate) fn close_remote_agent(&mut self) {
-        if let Some(view) = self.remote_agent.take() {
-            self.store_remote_draft(&view.server_id, &view.agent_id, &view.draft);
+        if self.remote_agent.take().is_some() {
             self.send_unwatch_remote_agent();
+            self.remote_agent_refresh_pending = false;
+            self.sync_composer_owner();
         }
-        self.remote_agent_refresh_pending = false;
     }
 
     fn send_watch_remote_agent(&self, server_id: &str, agent_id: &str) {
@@ -3554,15 +3570,6 @@ impl State {
         self.fail_remote_rewind();
     }
 
-    /// The remote view's message input, for its text area's edit handler.
-    pub(crate) fn remote_draft_mut(&mut self) -> &mut TextEdit {
-        &mut self
-            .remote_agent
-            .as_mut()
-            .expect("the remote agent view is mounted")
-            .draft
-    }
-
     /// Sends the remote view's input to the displayed agent on its host. The input stays in
     /// place until the host accepts it; a failure keeps it for a retry and shows the error.
     pub(crate) fn send_remote_message(&mut self) {
@@ -3572,12 +3579,20 @@ impl State {
         if view.sending {
             return;
         }
-        let text = view.draft.text.trim().to_owned();
-        if text.is_empty() {
+        let (server_id, agent_id) = (view.server_id.clone(), view.agent_id.clone());
+        let composer_key = ComposerDraftKey::remote(&server_id, &agent_id);
+        let text = self.composer_text(&composer_key).trim().to_owned();
+        let attachments = self
+            .compose
+            .attachments
+            .get(&composer_key)
+            .cloned()
+            .unwrap_or_default();
+        let attachment_ids: Vec<u64> = attachments.iter().map(|item| item.id).collect();
+        let (images, ready) = composer::outgoing_attachments(&attachments);
+        if text.is_empty() && images.is_empty() && ready.is_empty() {
             return;
         }
-        let server_id = view.server_id.clone();
-        let agent_id = view.agent_id.clone();
         let disconnected = tr(self.settings.lang(), "ホストが接続されていません").to_owned();
         if !self.is_connected() {
             if let Some(view) = self.remote_agent.as_mut() {
@@ -3589,13 +3604,16 @@ impl State {
         let request_id = self.next_remote_request;
         let key = (server_id.clone(), agent_id.clone());
         let message_id = match self.remote_resends.get(&key) {
-            Some(resend) if resend.text == text => resend.message_id.clone(),
+            Some(resend) if resend.text == text && resend.attachments == attachment_ids => {
+                resend.message_id.clone()
+            }
             _ => composer::client_message_id(),
         };
         self.remote_resends.insert(
             key.clone(),
             RemoteResend {
                 text: text.clone(),
+                attachments: attachment_ids.clone(),
                 message_id: message_id.clone(),
             },
         );
@@ -3607,6 +3625,8 @@ impl State {
                     text: text.clone(),
                     request_id,
                     message_id,
+                    images,
+                    attachments: ready,
                 })
                 .is_ok()
         });
@@ -3616,6 +3636,7 @@ impl State {
                 RemoteSend {
                     request_id,
                     text: text.clone(),
+                    attachments: attachment_ids,
                 },
             );
         }
@@ -3648,41 +3669,54 @@ impl State {
         if pending.request_id != request_id {
             return;
         }
-        let sent_text = self
+        let sent = self
             .remote_sends
             .remove(&key)
-            .expect("the pending send was found")
-            .text;
+            .expect("the pending send was found");
+        let sent_text = sent.text;
         let showing = self
             .remote_agent
             .as_ref()
             .is_some_and(|view| view.server_id == server_id && view.agent_id == agent_id);
+        let composer_key = ComposerDraftKey::remote(&server_id, &agent_id);
         match result {
             Ok(()) => {
                 // Only an accepted send clears the message id.
                 self.remote_resends.remove(&key);
+                let empty =
+                    if let Some(attachments) = self.compose.attachments.get_mut(&composer_key) {
+                        attachments.retain(|item| !sent.attachments.contains(&item.id));
+                        attachments.is_empty()
+                    } else {
+                        false
+                    };
+                if empty {
+                    self.compose.attachments.remove(&composer_key);
+                }
                 if showing {
-                    let draft = self.remote_agent.as_mut().map(|view| {
-                        if view.send_request_id == request_id {
-                            view.sending = false;
-                            view.send_error = None;
+                    let active = self.composer_owner.as_ref() == Some(&composer_key);
+                    let mut draft = self.remote_drafts.get(&key).cloned().unwrap_or_default();
+                    if active {
+                        if self.composer.text.trim() == sent_text {
+                            self.composer.clear();
+                            draft.clear();
+                        } else {
+                            // An edit made while the send was in flight is newer than the reply.
+                            draft = self.composer.text.clone();
                         }
-                        // An edit made while the send was in flight is newer than the reply.
-                        if view.draft.text.trim() == sent_text {
-                            view.draft.clear();
-                        }
-                        view.draft.text.clone()
-                    });
-                    match draft {
-                        Some(draft) if draft.is_empty() => {
-                            self.remote_drafts.remove(&key);
-                        }
-                        Some(draft) => {
-                            self.remote_drafts.insert(key, draft);
-                        }
-                        None => {
-                            self.remote_drafts.remove(&key);
-                        }
+                    } else if draft.trim() == sent_text {
+                        draft.clear();
+                    }
+                    if let Some(view) = self.remote_agent.as_mut()
+                        && view.send_request_id == request_id
+                    {
+                        view.sending = false;
+                        view.send_error = None;
+                    }
+                    if draft.is_empty() {
+                        self.remote_drafts.remove(&key);
+                    } else {
+                        self.remote_drafts.insert(key, draft);
                     }
                     self.refresh_remote_agent();
                 } else if self
@@ -3705,10 +3739,15 @@ impl State {
                 }
                 view.sending = false;
                 view.send_error = Some(message);
-                if view.draft.text.is_empty() {
+                let draft = if self.composer_owner.as_ref() == Some(&composer_key) {
+                    self.composer.text.clone()
+                } else {
+                    self.remote_drafts.get(&key).cloned().unwrap_or_default()
+                };
+                if draft.is_empty() {
                     self.remote_drafts.remove(&key);
                 } else {
-                    self.remote_drafts.insert(key, view.draft.text.clone());
+                    self.remote_drafts.insert(key, draft);
                 }
             }
         }
@@ -3962,6 +4001,9 @@ impl State {
                 }
                 if let Some(status) = page.status {
                     view.session.status = status;
+                }
+                if let Some(config) = page.config {
+                    view.session.config = config;
                 }
                 if let Some(cwd) = page.cwd {
                     view.session.config.cwd = cwd;
@@ -4832,9 +4874,12 @@ impl State {
         })
     }
 
-    /// The composer the main pane shows: a draft tab's, the selected agent's, or a workspace
-    /// without agents' draft.
+    /// The composer the main pane shows: the remote agent's, a draft tab's, the selected
+    /// agent's, or a workspace without agents' draft.
     pub(crate) fn selected_composer_key(&self) -> Option<ComposerDraftKey> {
+        if let Some(view) = &self.remote_agent {
+            return Some(ComposerDraftKey::remote(&view.server_id, &view.agent_id));
+        }
         let workspace = self.selected_workspace()?;
         if self.compose.pending_selection.is_some() {
             return None;
@@ -4854,6 +4899,23 @@ impl State {
                 Some(ComposerDraftKey::empty_workspace(&workspace.id))
             }
             None => None,
+        }
+    }
+
+    /// The focused composer's text input key. A remote composer includes its host so it never
+    /// shares focus with a local composer.
+    pub(crate) fn composer_input_key(&self) -> String {
+        match &self.remote_agent {
+            Some(view) => format!("remote-composer-{}", view.server_id),
+            None => "composer".to_owned(),
+        }
+    }
+
+    /// A composer element key, prefixed with the remote host while one is shown.
+    pub(crate) fn composer_key(&self, key: &str) -> String {
+        match &self.remote_agent {
+            Some(view) => format!("remote-composer-{}-{}", view.server_id, key),
+            None => key.to_owned(),
         }
     }
 
@@ -4883,7 +4945,7 @@ impl State {
     }
 
     fn storage_key(&self, key: &ComposerDraftKey) -> Option<String> {
-        if key.is_draft() {
+        if key.is_draft() || key.is_remote() {
             return None;
         }
         Some(format!(
@@ -4944,6 +5006,15 @@ impl State {
 
     /// Clears a sent composer's text and attachments.
     pub(crate) fn clear_composer_draft(&mut self, key: &ComposerDraftKey) {
+        if let Some(server_id) = &key.server_id {
+            let remote_key = (server_id.clone(), key.agent_id.clone());
+            if self.composer_owner.as_ref() == Some(key) {
+                self.composer.clear();
+            }
+            self.remote_drafts.remove(&remote_key);
+            self.compose.drop_attachments(key);
+            return;
+        }
         self.persist_composer_replacement(key, "");
         self.composer_drafts.remove(key);
         if self.composer_owner.as_ref() == Some(key) {
@@ -4955,10 +5026,15 @@ impl State {
     /// `key`'s composer text, shown or stored.
     pub(crate) fn composer_text(&self, key: &ComposerDraftKey) -> &str {
         if self.composer_owner.as_ref() == Some(key) {
-            self.composer.text.as_str()
-        } else {
-            self.composer_drafts.get(key).map_or("", String::as_str)
+            return self.composer.text.as_str();
         }
+        if let Some(server_id) = &key.server_id {
+            return self
+                .remote_drafts
+                .get(&(server_id.clone(), key.agent_id.clone()))
+                .map_or("", String::as_str);
+        }
+        self.composer_drafts.get(key).map_or("", String::as_str)
     }
 
     /// Whether `key`'s composer has neither text nor attachments.
@@ -4973,6 +5049,18 @@ impl State {
 
     /// Replaces `key`'s composer text, shown or stored.
     pub(crate) fn set_composer_text(&mut self, key: &ComposerDraftKey, text: String) {
+        if let Some(server_id) = &key.server_id {
+            let remote_key = (server_id.clone(), key.agent_id.clone());
+            if self.composer_owner.as_ref() == Some(key) {
+                self.composer.replace_text(text.clone());
+            }
+            if text.is_empty() {
+                self.remote_drafts.remove(&remote_key);
+            } else {
+                self.remote_drafts.insert(remote_key, text);
+            }
+            return;
+        }
         self.persist_composer_replacement(key, &text);
         if self.composer_owner.as_ref() == Some(key) {
             self.composer.replace_text(text);
@@ -4995,6 +5083,16 @@ impl State {
         let Some(owner) = self.composer_owner.clone() else {
             return;
         };
+        if let Some(server_id) = &owner.server_id {
+            let remote_key = (server_id.clone(), owner.agent_id.clone());
+            if self.composer.text.is_empty() {
+                self.remote_drafts.remove(&remote_key);
+            } else {
+                self.remote_drafts
+                    .insert(remote_key, self.composer.text.clone());
+            }
+            return;
+        }
         if self.composer.text.is_empty() {
             self.composer_drafts.remove(&owner);
         } else {
@@ -5024,6 +5122,11 @@ impl State {
         let restored = selected
             .as_ref()
             .and_then(|key| {
+                if let Some(server_id) = &key.server_id {
+                    return self
+                        .remote_drafts
+                        .remove(&(server_id.clone(), key.agent_id.clone()));
+                }
                 self.composer_drafts
                     .remove(key)
                     .or_else(|| self.prefs.agent_draft(&self.storage_key(key)?))

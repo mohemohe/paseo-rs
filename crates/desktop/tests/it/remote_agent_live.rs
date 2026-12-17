@@ -21,7 +21,7 @@ use paseo_protocol::{
     SessionInboundMessage, SessionOutboundMessage, WorkspaceCreateRequestPayload,
     WorkspaceCreateSource,
 };
-use rune::{Env, Runtime};
+use rune::{Env, Key, KeyEvent, Runtime};
 
 const WAIT: Duration = Duration::from_secs(20);
 
@@ -338,6 +338,32 @@ fn bridge_streams_the_watched_remote_agent_timeline() {
     let view = support::remote_agent(&rt.state).expect("remote view");
     assert_eq!(view.server_id, remote_server_id);
     assert!(view.live);
+
+    // First-run setup can cover the window in a fresh profile; dismiss it before typing.
+    if rt.find("onboarding-skip").is_some() {
+        rt.click("onboarding-skip");
+        pump_until(&mut rt, started, "setup dismissal", |rt| {
+            rt.find("onboarding-skip").is_none()
+        });
+    }
+    // A prompt typed into the remote composer is sent to the peer's agent through its host.
+    let input_key = format!("remote-composer-{remote_server_id}");
+    rt.click(&input_key);
+    pump(&mut rt, started);
+    for ch in "hello from the remote composer".chars() {
+        rt.key(KeyEvent::from(Key::Text(ch.to_string())));
+        pump(&mut rt, started);
+    }
+    rt.key(KeyEvent::from(Key::Enter));
+    pump(&mut rt, started);
+    pump_until(&mut rt, started, "the remote composer's prompt", |rt| {
+        support::remote_agent(&rt.state).is_some_and(|view| {
+            view.timeline.iter().any(|entry| {
+                entry.kind == TimelineKind::User
+                    && entry.body.contains("hello from the remote composer")
+            })
+        })
+    });
 
     handle
         .commands

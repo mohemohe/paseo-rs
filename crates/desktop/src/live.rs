@@ -853,6 +853,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     composer::load_message_thumbnails(state, Some(&server_id), &page.entries);
                 }
                 state.apply_remote_agent(server_id, agent_id, request_id, result);
+                composer::ensure_draft_controls(state);
             }
             BridgeEvent::RemoteMessageSent {
                 server_id,
@@ -900,6 +901,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     }
                 }
                 state.apply_remote_agent_live(&server_id, &agent_id, event);
+                composer::ensure_draft_controls(state);
             }
             BridgeEvent::RemoteAgentLiveEnded {
                 server_id,
@@ -1263,6 +1265,30 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             } => {
                 composer::finish_config_change(state, &agent_id, seq, error, notice);
             }
+            BridgeEvent::RemoteAgentControlsLoaded {
+                server_id,
+                agent_id,
+                provider,
+                model,
+                toggles,
+            } => composer::remote_controls_loaded(
+                state, &server_id, &agent_id, &provider, model, toggles,
+            ),
+            BridgeEvent::RemoteAgentControlsFailed {
+                server_id,
+                agent_id,
+                provider,
+                model,
+            } => composer::remote_controls_failed(state, &server_id, &agent_id, &provider, model),
+            BridgeEvent::RemoteAgentConfigFinished {
+                server_id,
+                agent_id,
+                seq,
+                error,
+                notice,
+            } => composer::finish_remote_config_change(
+                state, &server_id, &agent_id, seq, error, notice,
+            ),
             BridgeEvent::MessageImageLoaded {
                 server_id,
                 path,

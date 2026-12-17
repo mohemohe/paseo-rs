@@ -56,18 +56,55 @@ const TOOLBAR_OVERHANG: f32 = 6.0;
 /// The default maximum rows of the composer input before it scrolls.
 const MAX_INPUT_ROWS: usize = 8;
 
-/// Key prefix for a composer's controls: the active composer keeps its bare keys, and an
-/// unfocused pane's controls carry its pane id.
-#[derive(Clone, Copy)]
-pub(super) struct Keys(Option<u64>);
+/// Key prefix for a composer's controls: the active composer keeps its bare keys, an
+/// unfocused pane's controls carry its pane id, and a remote composer carries its host.
+#[derive(Clone)]
+pub(super) struct Keys {
+    pane: Option<u64>,
+    remote_server: Option<String>,
+}
 
 impl Keys {
-    pub(super) fn get(self, key: &str) -> String {
-        super::pane_key(self.0, key)
+    fn active() -> Self {
+        Self {
+            pane: None,
+            remote_server: None,
+        }
     }
 
-    fn pane(self) -> Option<u64> {
-        self.0
+    fn pane(id: Option<u64>) -> Self {
+        Self {
+            pane: id,
+            remote_server: None,
+        }
+    }
+
+    fn remote(server_id: &str) -> Self {
+        Self {
+            pane: None,
+            remote_server: Some(server_id.to_owned()),
+        }
+    }
+
+    fn for_owner(owner: &ComposerDraftKey) -> Self {
+        match owner.server_id.as_deref() {
+            Some(server_id) => Self::remote(server_id),
+            None => Self::active(),
+        }
+    }
+
+    pub(super) fn get(&self, key: &str) -> String {
+        if let Some(server_id) = &self.remote_server {
+            return format!("remote-composer-{server_id}-{key}");
+        }
+        super::pane_key(self.pane, key)
+    }
+
+    fn pane_id(&self) -> Option<u64> {
+        if self.remote_server.is_some() {
+            return None;
+        }
+        self.pane
     }
 }
 
@@ -77,21 +114,25 @@ pub(crate) fn composer(state: &State, t: &Theme, chrome: super::Chrome, layer: &
     let Some(key) = state.selected_composer_key() else {
         return el();
     };
-    if state.compose.fullscreen {
+    if state.compose.fullscreen && !key.is_remote() {
         return fullscreen::editor(state, t, chrome);
     }
+    let keys = Keys::for_owner(&key);
     let toolbar_width = chrome.composer_toolbar;
     let kit = theme::kit(t.dark);
     let view = composer::controls_view(state);
     let creating = state.compose.creating.contains_key(&key);
-    let mut column = super::content_width(col().key("composer-area")).gap(10.0);
-    // Upstream renders the agent tracks in the agent panel only, not on a draft.
+    let mut column = super::content_width(col().key(keys.get("composer-area"))).gap(10.0);
+    // Upstream renders the agent tracks in the agent panel only, not on a draft or a remote
+    // agent's composer.
     if !key.is_draft()
+        && !key.is_remote()
         && let Some(pills) = pills_row(state, t, layer)
     {
         column.push_child(pills);
     }
     if !key.is_draft()
+        && !key.is_remote()
         && let Some(track) = queue::track(state, &key.agent_id, t)
     {
         column.push_child(track);
@@ -99,7 +140,7 @@ pub(crate) fn composer(state: &State, t: &Theme, chrome: super::Chrome, layer: &
     if let Some(notice) = composer::selected_notice(state) {
         column.push_child(
             text(notice)
-                .key("composer-notice")
+                .key(keys.get("composer-notice"))
                 .role("status")
                 .font(type_scale::sm())
                 .color(t.foreground_muted)
@@ -109,7 +150,7 @@ pub(crate) fn composer(state: &State, t: &Theme, chrome: super::Chrome, layer: &
     }
 
     let mut boxed = col()
-        .key("composer-box")
+        .key(keys.get("composer-box"))
         .role("form")
         .label("Prompt composer and submission controls")
         .w_full()
@@ -133,9 +174,15 @@ pub(crate) fn composer(state: &State, t: &Theme, chrome: super::Chrome, layer: &
     if let Some(attachments) = state.compose.attachments.get(&key)
         && !attachments.is_empty()
     {
-        boxed.push_child(attachment_tray(state, attachments, creating, t, None));
+        boxed.push_child(attachment_tray(
+            state,
+            attachments,
+            creating,
+            t,
+            keys.clone(),
+        ));
     }
-    boxed.push_child(text_surface(state, t, creating, chrome));
+    boxed.push_child(text_surface(state, t, creating, chrome, keys.clone(), &key));
     boxed.push_child(toolbar(
         state,
         view.as_ref(),
@@ -143,7 +190,7 @@ pub(crate) fn composer(state: &State, t: &Theme, chrome: super::Chrome, layer: &
         t,
         &kit,
         layer,
-        Keys(None),
+        keys,
         &key,
         true,
     ));
@@ -215,7 +262,13 @@ pub(crate) fn inactive_composer(
     if let Some(attachments) = state.compose.attachments.get(owner)
         && !attachments.is_empty()
     {
-        boxed.push_child(attachment_tray(state, attachments, creating, t, id));
+        boxed.push_child(attachment_tray(
+            state,
+            attachments,
+            creating,
+            t,
+            Keys::pane(id),
+        ));
     }
     boxed.push_child(
         row()
@@ -244,7 +297,7 @@ pub(crate) fn inactive_composer(
         t,
         &kit,
         layer,
-        Keys(id),
+        Keys::pane(id),
         owner,
         false,
     ));
@@ -265,10 +318,18 @@ fn send_silhouette(t: &Theme) -> El {
 
 /// Upstream AutocompletePopover. Keep the input focused while the list sits above
 /// the box, with the best match at the bottom, nearest the caret.
-pub(super) fn autocomplete(lang: Lang, popup: &Popup, width: f32, compact: bool, t: &Theme) -> El {
+pub(super) fn autocomplete(
+    lang: Lang,
+    popup: &Popup,
+    width: f32,
+    compact: bool,
+    t: &Theme,
+    box_key: &str,
+    prefix: &str,
+) -> El {
     let panel = col()
-        .key("composer-autocomplete")
-        .anchored_fit("composer-box", rune::Side::Top, rune::Align::Start, 12.0)
+        .key(format!("{prefix}composer-autocomplete"))
+        .anchored_fit(box_key, rune::Side::Top, rune::Align::Start, 12.0)
         .w(width)
         .max_h(220.0)
         .radius(12.0)
@@ -311,7 +372,7 @@ pub(super) fn autocomplete(lang: Lang, popup: &Popup, width: f32, compact: bool,
         } else {
             item
         };
-        item.key(format!("composer-autocomplete-{index}"))
+        item.key(format!("{prefix}composer-autocomplete-{index}"))
             .preserve_focus_on_press(true)
             .focus_selected(popup.selected == index)
             .on_press_tx(move |state: &mut State, tx: &mut Tx| completion::accept(state, index, tx))
@@ -323,10 +384,10 @@ pub(super) fn autocomplete(lang: Lang, popup: &Popup, width: f32, compact: bool,
         } else {
             tr(lang, "コマンド")
         })
-        .active_descendant(format!("composer-autocomplete-{}", popup.selected))
+        .active_descendant(format!("{prefix}composer-autocomplete-{}", popup.selected))
         .child(
             col()
-                .key("composer-autocomplete-list")
+                .key(format!("{prefix}composer-autocomplete-list"))
                 .w_full()
                 .shrink()
                 .min_h(0.0)
@@ -631,17 +692,17 @@ fn attachment_tray(
     attachments: &[ComposerAttachment],
     locked: bool,
     t: &Theme,
-    pane_id: Option<u64>,
+    keys: Keys,
 ) -> El {
     row()
-        .key(super::pane_key(pane_id, "composer-attachments"))
+        .key(keys.get("composer-attachments"))
         .w_full()
         .flex_wrap()
         .gap(8.0)
         .children(
             attachments
                 .iter()
-                .map(|attachment| attachment_pill(state, attachment, locked, t, pane_id)),
+                .map(|attachment| attachment_pill(state, attachment, locked, t, keys.clone())),
         )
 }
 
@@ -660,7 +721,7 @@ fn attachment_pill(
     attachment: &ComposerAttachment,
     locked: bool,
     t: &Theme,
-    pane_id: Option<u64>,
+    keys: Keys,
 ) -> El {
     let lang = state.settings.lang();
     let id = attachment.id;
@@ -700,10 +761,7 @@ fn attachment_pill(
     };
     // Upstream shows the remove badge while the pill is hovered (or its badge focused).
     let pill = el()
-        .key(super::pane_key(
-            pane_id,
-            &format!("composer-attachment-{id}"),
-        ))
+        .key(keys.get(&format!("composer-attachment-{id}")))
         .role("group")
         .label(attachment.name.clone())
         .hover_group()
@@ -712,23 +770,20 @@ fn attachment_pill(
         return pill;
     }
     pill.child(
-        el().key(super::pane_key(
-            pane_id,
-            &format!("composer-attachment-{id}-remove"),
-        ))
-        .role("button")
-        .label(remove_label)
-        .help(remove_label)
-        .focusable(true)
-        .pin(Some(-8.0), Some(-8.0), None, None)
-        .size(24.0, 24.0)
-        .center()
-        .radius(12.0)
-        .fill(t.surface2)
-        .border(1.0, t.border)
-        .child(icon(&icons::X, 12.0).color(t.foreground_muted))
-        .group_opacity(0.0, 1.0)
-        .on_press(move |state: &mut State| composer::remove_attachment(state, id)),
+        el().key(keys.get(&format!("composer-attachment-{id}-remove")))
+            .role("button")
+            .label(remove_label)
+            .help(remove_label)
+            .focusable(true)
+            .pin(Some(-8.0), Some(-8.0), None, None)
+            .size(24.0, 24.0)
+            .center()
+            .radius(12.0)
+            .fill(t.surface2)
+            .border(1.0, t.border)
+            .child(icon(&icons::X, 12.0).color(t.foreground_muted))
+            .group_opacity(0.0, 1.0)
+            .on_press(move |state: &mut State| composer::remove_attachment(state, id)),
     )
 }
 
@@ -1139,7 +1194,14 @@ fn placeholder_with_hint(
     }
 }
 
-fn text_surface(state: &State, t: &Theme, creating: bool, chrome: super::Chrome) -> El {
+fn text_surface(
+    state: &State,
+    t: &Theme,
+    creating: bool,
+    chrome: super::Chrome,
+    keys: Keys,
+    owner: &ComposerDraftKey,
+) -> El {
     let lang = state.settings.lang();
     let width = chrome.composer_toolbar;
     let kit = theme::composer_kit(t.dark);
@@ -1176,12 +1238,12 @@ fn text_surface(state: &State, t: &Theme, creating: bool, chrome: super::Chrome)
         .on_key_preview(composer_key_preview)
         .on_input_paste(composer::paste)
         .build(&kit)
-        .key(COMPOSER_INPUT_KEY)
+        .key(state.composer_input_key())
         .grow(1.0)
         .shrink()
         .min_w(0.0);
     let mut surface = row()
-        .key("composer-text")
+        .key(keys.get("composer-text"))
         .w_full()
         .min_h(46.0)
         .items_start()
@@ -1191,6 +1253,7 @@ fn text_surface(state: &State, t: &Theme, creating: bool, chrome: super::Chrome)
         surface = surface.pr(36.0);
     }
     if !state.compose.fullscreen
+        && !owner.is_remote()
         && !state.composer.text.is_empty()
         && composer::can_expand(
             chrome.window_width,
@@ -1207,7 +1270,7 @@ fn text_surface(state: &State, t: &Theme, creating: bool, chrome: super::Chrome)
     if hint {
         surface.push_child(
             text(focus_hint)
-                .key("composer-focus-hint")
+                .key(keys.get("composer-focus-hint"))
                 .font(type_scale::sm())
                 .color(t.foreground_muted)
                 .opacity(0.5)
@@ -1394,8 +1457,8 @@ fn density(view: &ControlsView, available: f32, current: Option<Density>) -> (De
 
 /// Focuses the unfocused pane whose toolbar button was clicked. The active composer's
 /// controls carry no pane id, so this is a no-op for them.
-fn focus_toolbar_pane(state: &mut State, keys: Keys) {
-    if let Some(pane) = keys.pane() {
+fn focus_toolbar_pane(state: &mut State, pane: Option<u64>) {
+    if let Some(pane) = pane {
         state.focus_pane(pane);
     }
 }
@@ -1425,10 +1488,10 @@ fn toolbar(
             })
             .and_then(|view| view.usage);
         if let Some(usage) = ring {
-            right.push_child(context_ring(lang, usage, t, keys));
+            right.push_child(context_ring(lang, usage, t, keys.clone()));
             actions_width += 4.0 + DISC;
         }
-        right.push_child(primary_disc(state, t));
+        right.push_child(primary_disc(state, t, keys.clone()));
     } else {
         right.push_child(send_silhouette(t));
     }
@@ -1442,14 +1505,14 @@ fn toolbar(
         .clip_rounded(0.0);
     // While a draft's agent is being created its controls stay as they were sent.
     let locked = state.compose.creating.contains_key(owner);
-    let mut controls = vec![attach_menu(state, t, kit, layer, keys, owner)];
+    let mut controls = vec![attach_menu(state, t, kit, layer, keys.clone(), owner)];
     if let Some(view) = view {
         // The focused composer keeps its own previous density; each unfocused pane remembers
         // its own, so the focused toolbar's hysteresis cannot move an unfocused one.
         let previous = if live {
             state.compose.toolbar_density
         } else {
-            keys.pane()
+            keys.pane_id()
                 .and_then(|pane| state.pane_toolbar_density(&owner.workspace_id, pane))
         };
         // Before the first layout the full toolbar is assumed; the next frame corrects it.
@@ -1472,7 +1535,7 @@ fn toolbar(
         };
         if commit {
             let key = keys.get(&format!("composer-density-{density:?}-{hidden_menu}"));
-            let pane = keys.pane();
+            let pane = keys.pane_id();
             let workspace = owner.workspace_id.clone();
             left.push_child(
                 el().key(key)
@@ -1501,7 +1564,7 @@ fn toolbar(
             t,
             kit,
             layer,
-            keys,
+            keys.clone(),
             owner,
         );
         // In the 12 pt tolerance band let the model label truncate before clipping
@@ -1513,19 +1576,43 @@ fn toolbar(
         if !density.folded() {
             if view.model_loading || !view.thinking.is_empty() {
                 controls.push(thinking_menu(
-                    state, view, density, t, kit, layer, keys, owner,
+                    state,
+                    view,
+                    density,
+                    t,
+                    kit,
+                    layer,
+                    keys.clone(),
+                    owner,
                 ));
             }
             if !view.modes.is_empty() {
-                controls.push(mode_menu(state, view, density, t, kit, layer, keys, owner));
+                controls.push(mode_menu(
+                    state,
+                    view,
+                    density,
+                    t,
+                    kit,
+                    layer,
+                    keys.clone(),
+                    owner,
+                ));
             }
             if density.aggregate_toggles() {
                 if !view.toggles.is_empty() {
-                    controls.push(features_menu(state, view, t, kit, layer, keys, owner));
+                    controls.push(features_menu(
+                        state,
+                        view,
+                        t,
+                        kit,
+                        layer,
+                        keys.clone(),
+                        owner,
+                    ));
                 }
             } else {
                 for toggle in &view.toggles {
-                    controls.push(toggle_button(lang, &view.target, toggle, t, keys));
+                    controls.push(toggle_button(lang, &view.target, toggle, t, keys.clone()));
                 }
             }
         }
@@ -1548,7 +1635,7 @@ fn toolbar(
         .justify_between()
         .child(left)
         .child(right);
-    if !live && let Some(pane) = keys.pane() {
+    if !live && let Some(pane) = keys.pane_id() {
         // Tell the pane's leaf observer that this press belongs to a toolbar button, which
         // focuses the pane on the click instead of here so the pressed key survives.
         bar = bar.on_any_press(move |state: &mut State, button, p, _| {
@@ -1645,7 +1732,7 @@ fn attach_menu(
     use composer::search::{self, Source};
     let open = menu_is_open(state, ShellMenu::ComposerAttach, owner);
     let searching = menu_is_open(state, ShellMenu::ComposerResources, owner);
-    let pane = keys.pane();
+    let pane = keys.pane_id();
     let owner_press = owner.clone();
     let trigger = toolbar_icon(
         keys.get("composer-attach"),
@@ -1818,8 +1905,9 @@ fn model_menu(
         return trigger.disabled(true);
     }
     let owner_press = owner.clone();
+    let pane = keys.pane_id();
     let trigger = trigger.on_press_tx(move |state: &mut State, tx: &mut Tx| {
-        focus_toolbar_pane(state, keys);
+        focus_toolbar_pane(state, pane);
         picker::toggle(state, ShellMenu::ComposerModel, &owner_press, tx)
     });
     if !open {
@@ -1860,8 +1948,9 @@ fn thinking_menu(
         return trigger.disabled(true);
     }
     let owner_press = owner.clone();
+    let pane = keys.pane_id();
     let trigger = trigger.on_press(move |state: &mut State| {
-        focus_toolbar_pane(state, keys);
+        focus_toolbar_pane(state, pane);
         toggle_menu(state, ShellMenu::ComposerThinking, &owner_press)
     });
     let menu = Menu::new(keys.get("composer-thinking-menu"))
@@ -1946,8 +2035,9 @@ fn mode_menu(
     )
     .on_press_tx({
         let owner = owner.clone();
+        let pane = keys.pane_id();
         move |state: &mut State, tx: &mut Tx| {
-            focus_toolbar_pane(state, keys);
+            focus_toolbar_pane(state, pane);
             picker::toggle(state, ShellMenu::ComposerMode, &owner, tx)
         }
     });
@@ -1977,6 +2067,7 @@ fn features_menu(
     let open = menu_is_open(state, ShellMenu::ComposerFeatures, owner);
     let any_on = view.toggles.iter().any(|toggle| toggle.value);
     let owner_press = owner.clone();
+    let pane = keys.pane_id();
     let trigger = toolbar_icon(
         keys.get("composer-features"),
         &icons::SETTINGS_2,
@@ -1990,7 +2081,7 @@ fn features_menu(
     )
     .expanded(open)
     .on_press(move |state: &mut State| {
-        focus_toolbar_pane(state, keys);
+        focus_toolbar_pane(state, pane);
         toggle_menu(state, ShellMenu::ComposerFeatures, &owner_press)
     });
     let menu = Menu::new(keys.get("composer-features-menu"))
@@ -2052,6 +2143,7 @@ fn toggle_button(
         .unwrap_or_else(|| format!("{}: {state_label}", toggle.label));
     let key = toggle.key.clone();
     let target = target.clone();
+    let pane = keys.pane_id();
     toolbar_icon(
         keys.get(&format!("composer-toggle-{}", toggle.key)),
         glyph,
@@ -2065,7 +2157,7 @@ fn toggle_button(
     )
     .checked(toggle.value)
     .on_press(move |state: &mut State| {
-        focus_toolbar_pane(state, keys);
+        focus_toolbar_pane(state, pane);
         composer::toggle_option_target(state, &target, &key)
     })
 }
@@ -2171,7 +2263,7 @@ fn arc_icon(fraction: f32) -> &'static Icon {
 
 /// Upstream `resolvePrimaryActionKind`: Send with content, Stop while the agent runs, else a
 /// disabled Send (no voice mode here).
-fn primary_disc(state: &State, t: &Theme) -> El {
+fn primary_disc(state: &State, t: &Theme, keys: Keys) -> El {
     let lang = state.settings.lang();
     let has_content = !state.composer.text.trim().is_empty()
         || state
@@ -2201,7 +2293,7 @@ fn primary_disc(state: &State, t: &Theme) -> El {
             )
         };
         return el()
-            .key("interrupt")
+            .key(keys.get("interrupt"))
             .role("button")
             .label(label)
             .help(tr(lang, "中断"))
@@ -2224,7 +2316,7 @@ fn primary_disc(state: &State, t: &Theme) -> El {
         tr(lang, "メッセージを送信")
     };
     let disc = el()
-        .key("send")
+        .key(keys.get("send"))
         .role("button")
         .label(label)
         .help(label)

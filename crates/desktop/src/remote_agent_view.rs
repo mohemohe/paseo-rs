@@ -1,9 +1,9 @@
 //! Detail view for an agent on another connected host (upstream's
-//! `/h/{serverId}/agent/{agentId}` route). It shows the fetched timeline with a plain-text
-//! message box, permission cards and rewinds; Back returns to the previous workspace view.
+//! `/h/{serverId}/agent/{agentId}` route). It shows the fetched timeline with the ordinary
+//! composer for that host, permission cards and rewinds; Back returns to the previous workspace
+//! view.
 
-use rune::{El, Key, KeyEvent, Tx, col, icon, row, spacer, text};
-use rune_kit::TextArea;
+use rune::{El, col, icon, row, spacer, text};
 
 use crate::i18n::{Lang, tr, trf};
 use crate::state::{RemoteAgentView, State};
@@ -164,8 +164,29 @@ pub(crate) fn panel(
         }
     }
     body.push_child(content);
-    body.push_child(remote_composer(state, view, t));
-    col()
+    let mut composer_column = col().w_full().gap(6.0);
+    if let Some(error) = &view.send_error {
+        composer_column.push_child(content_width(
+            text(error.clone())
+                .key("remote-agent-send-error")
+                .role("alert")
+                .label(error.clone())
+                .font(type_scale::sm())
+                .color(t.status_danger)
+                .wrap()
+                .px(4.0),
+        ));
+    }
+    composer_column.push_child(crate::view::composer::composer(state, t, chrome, layer));
+    body.push_child(
+        col()
+            .w_full()
+            .px(16.0)
+            .pb(16.0)
+            .pt(8.0)
+            .child(composer_column),
+    );
+    let pane = col()
         .key("remote-agent-view")
         .role("region")
         .label(title)
@@ -177,78 +198,8 @@ pub(crate) fn panel(
         .fill(t.surface0)
         .child(header)
         .child(body)
-        .on_escape(|state: &mut State, _| state.close_remote_agent())
-}
-
-/// Intercept Mod+Enter before TextArea handles plain Enter, as the main composer does.
-fn remote_composer_key_preview(state: &mut State, event: &KeyEvent, _tx: &mut Tx) -> bool {
-    if matches!(event.key, Key::Enter) && (event.mods.cmd || event.mods.ctrl) && !event.mods.shift {
-        state.send_remote_message();
-        return true;
-    }
-    false
-}
-
-fn remote_composer(state: &State, view: &RemoteAgentView, t: &Theme) -> El {
-    let lang = state.settings.lang();
-    let kit = crate::theme::composer_kit(t.dark);
-    let placeholder = tr(lang, "リモートエージェントにメッセージを入力");
-    let send_label = tr(lang, "送信する");
-    let input = TextArea::new(&view.draft)
-        .plain()
-        .auto_grow(1, 6)
-        .width(None)
-        .placeholder(placeholder)
-        .label(placeholder)
-        .read_only(view.sending)
-        .return_inserts_newline(
-            state.settings.send_shortcut == crate::preferences::SendShortcut::ModEnter,
-        )
-        .on_key_preview(remote_composer_key_preview)
-        .on_edit(|state: &mut State| state.remote_draft_mut())
-        .on_submit(|state: &mut State, _tx| state.send_remote_message())
-        .build(&kit)
-        .key("remote-agent-input")
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0);
-    let can_send = !view.sending && !view.draft.text.trim().is_empty();
-    let mut column = col().w_full().gap(6.0);
-    if let Some(error) = &view.send_error {
-        column.push_child(
-            text(error.clone())
-                .key("remote-agent-send-error")
-                .role("alert")
-                .label(error.clone())
-                .font(type_scale::sm())
-                .color(t.status_danger)
-                .wrap(),
-        );
-    }
-    column.push_child(content_width(
-        row()
-            .key("remote-agent-composer")
-            .role("form")
-            .label(placeholder)
-            .w_full()
-            .items_end()
-            .gap(8.0)
-            .padding(8.0)
-            .fill(t.surface1)
-            .border(1.0, t.border)
-            .radius(16.0)
-            .child(input)
-            .child(action_button(
-                "remote-agent-send",
-                send_label,
-                send_label,
-                can_send,
-                t.surface3,
-                t.foreground,
-                |state, _| state.send_remote_message(),
-            )),
-    ));
-    col().w_full().px(16.0).pb(16.0).pt(8.0).child(column)
+        .on_escape(|state: &mut State, _| state.close_remote_agent());
+    crate::view::composer::file_drop_zone(pane, state, t)
 }
 
 fn remote_error(lang: Lang, message: &str, t: &Theme) -> El {
@@ -326,16 +277,31 @@ mod tests {
             supports_rewind: false,
             rewind_applies_live: false,
             pending_rewind: None,
-            draft: rune::TextEdit::new(""),
             sending: false,
             send_request_id: 0,
             send_error: None,
+            controls_provider: None,
+            controls_model: None,
+            controls_loaded: None,
         });
+        state.sync_composer_owner();
         (state, received, events)
     }
 
     fn runtime(state: State) -> Runtime<State> {
         Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0))
+    }
+
+    fn remote_key(agent_id: &str) -> crate::state::ComposerDraftKey {
+        crate::state::ComposerDraftKey::remote("remote", agent_id)
+    }
+
+    fn remote_draft_text(state: &State, agent_id: &str) -> String {
+        state.composer_text(&remote_key(agent_id)).to_owned()
+    }
+
+    fn set_remote_draft(state: &mut State, agent_id: &str, text: &str) {
+        state.set_composer_text(&remote_key(agent_id), text.to_owned());
     }
 
     fn remote_sends(
@@ -350,6 +316,7 @@ mod tests {
                     text,
                     request_id,
                     message_id,
+                    ..
                 } => Some((server_id, agent_id, text, request_id, message_id)),
                 _ => None,
             })
@@ -368,7 +335,7 @@ mod tests {
         let (state, received, events) = remote_state(false);
         let mut rt = runtime(state);
         rt.frame(0.0);
-        rt.update(|_, tx| tx.focus("remote-agent-input", false));
+        rt.update(|_, tx| tx.focus("remote-composer-remote", false));
         rt.frame(0.01);
         rt.key(KeyEvent::from(Key::Text("hello".into())));
         rt.frame(0.02);
@@ -391,9 +358,8 @@ mod tests {
         assert_eq!(sends[0].0, "remote");
         assert_eq!(sends[0].1, "agent-review");
         assert_eq!(sends[0].2, "hello\nworld");
-        let view = rt.state.remote_agent.as_ref().unwrap();
-        assert!(view.sending);
-        assert_eq!(view.draft.text, "hello\nworld");
+        assert!(rt.state.remote_agent.as_ref().unwrap().sending);
+        assert_eq!(rt.state.composer.text, "hello\nworld");
         // Enter while the send is in flight does not send twice.
         rt.key(KeyEvent::from(Key::Enter));
         rt.frame(0.06);
@@ -409,8 +375,9 @@ mod tests {
         poll(&mut rt);
         let view = rt.state.remote_agent.as_ref().unwrap();
         assert!(!view.sending);
-        assert!(view.draft.text.is_empty());
         assert!(view.send_error.is_none());
+        assert!(rt.state.composer.text.is_empty());
+        assert!(remote_draft_text(&rt.state, "agent-review").is_empty());
         let commands: Vec<_> = received.try_iter().collect();
         assert!(
             commands.iter().any(|command| matches!(
@@ -432,17 +399,14 @@ mod tests {
         state.settings.send_shortcut = crate::preferences::SendShortcut::ModEnter;
         let mut rt = runtime(state);
         rt.frame(0.0);
-        rt.update(|_, tx| tx.focus("remote-agent-input", false));
+        rt.update(|_, tx| tx.focus("remote-composer-remote", false));
         rt.frame(0.01);
         rt.key(KeyEvent::from(Key::Text("hello".into())));
         rt.frame(0.02);
         rt.key(KeyEvent::from(Key::Enter));
         rt.frame(0.03);
         assert!(remote_sends(&received).is_empty());
-        assert_eq!(
-            rt.state.remote_agent.as_ref().unwrap().draft.text,
-            "hello\n"
-        );
+        assert_eq!(rt.state.composer.text, "hello\n");
         rt.key(KeyEvent {
             key: Key::Enter,
             mods: Mods {
@@ -459,42 +423,24 @@ mod tests {
     #[test]
     fn remote_agent_composer_drafts_survive_view_changes_and_clear_only_on_success() {
         let (mut state, received, _events) = remote_state(false);
-        state
-            .remote_agent
-            .as_mut()
-            .unwrap()
-            .draft
-            .replace_text("draft-review");
+        set_remote_draft(&mut state, "agent-review", "draft-review");
 
         // Switching to another remote agent starts empty and keeps the old draft.
         state.open_remote_agent("remote", "agent-other");
-        assert!(state.remote_agent.as_ref().unwrap().draft.text.is_empty());
-        state
-            .remote_agent
-            .as_mut()
-            .unwrap()
-            .draft
-            .replace_text("draft-other");
+        assert!(remote_draft_text(&state, "agent-other").is_empty());
+        set_remote_draft(&mut state, "agent-other", "draft-other");
 
         // Reopening the same remote agent (e.g. from its notification) restores its draft.
         state.open_remote_agent("remote", "agent-review");
-        assert_eq!(
-            state.remote_agent.as_ref().unwrap().draft.text,
-            "draft-review"
-        );
+        assert_eq!(remote_draft_text(&state, "agent-review"), "draft-review");
+        assert_eq!(state.composer.text, "draft-review");
         state.open_remote_agent("remote", "agent-other");
-        assert_eq!(
-            state.remote_agent.as_ref().unwrap().draft.text,
-            "draft-other"
-        );
+        assert_eq!(remote_draft_text(&state, "agent-other"), "draft-other");
 
         // Leaving the remote view for a local agent keeps the draft too.
         state.close_remote_agent();
         state.open_remote_agent("remote", "agent-other");
-        assert_eq!(
-            state.remote_agent.as_ref().unwrap().draft.text,
-            "draft-other"
-        );
+        assert_eq!(remote_draft_text(&state, "agent-other"), "draft-other");
 
         // A failed send keeps the draft, even after leaving and returning.
         state.send_remote_message();
@@ -506,41 +452,27 @@ mod tests {
             sends[0].3,
             Err("offline".into()),
         );
-        assert_eq!(
-            state.remote_agent.as_ref().unwrap().draft.text,
-            "draft-other"
-        );
+        assert_eq!(remote_draft_text(&state, "agent-other"), "draft-other");
         state.open_remote_agent("remote", "agent-review");
         state.open_remote_agent("remote", "agent-other");
-        assert_eq!(
-            state.remote_agent.as_ref().unwrap().draft.text,
-            "draft-other"
-        );
+        assert_eq!(remote_draft_text(&state, "agent-other"), "draft-other");
 
         // A successful send clears only the sent agent's draft.
         state.send_remote_message();
         let sends = remote_sends(&received);
         assert_eq!(sends.len(), 1, "{sends:?}");
         state.apply_remote_message_sent("remote".into(), "agent-other".into(), sends[0].3, Ok(()));
-        assert!(state.remote_agent.as_ref().unwrap().draft.text.is_empty());
+        assert!(remote_draft_text(&state, "agent-other").is_empty());
         state.open_remote_agent("remote", "agent-review");
-        assert_eq!(
-            state.remote_agent.as_ref().unwrap().draft.text,
-            "draft-review"
-        );
+        assert_eq!(remote_draft_text(&state, "agent-review"), "draft-review");
         state.open_remote_agent("remote", "agent-other");
-        assert!(state.remote_agent.as_ref().unwrap().draft.text.is_empty());
+        assert!(remote_draft_text(&state, "agent-other").is_empty());
     }
 
     #[test]
     fn remote_agent_accepted_send_clears_draft_after_switching_away() {
         let (mut state, received, _events) = remote_state(false);
-        state
-            .remote_agent
-            .as_mut()
-            .unwrap()
-            .draft
-            .replace_text("first");
+        set_remote_draft(&mut state, "agent-review", "first");
         state.send_remote_message();
         let first = remote_sends(&received);
         assert_eq!(first.len(), 1, "{first:?}");
@@ -554,15 +486,10 @@ mod tests {
         // Returning to the sent agent finds no draft, and sending the same text again is a
         // fresh message rather than a resend of the accepted one (#544).
         state.open_remote_agent("remote", "agent-review");
-        let view = state.remote_agent.as_ref().unwrap();
-        assert!(view.draft.text.is_empty());
-        assert!(!view.sending);
-        state
-            .remote_agent
-            .as_mut()
-            .unwrap()
-            .draft
-            .replace_text("first");
+        assert!(!state.remote_agent.as_ref().unwrap().sending);
+        assert!(remote_draft_text(&state, "agent-review").is_empty());
+        assert!(state.composer.text.is_empty());
+        set_remote_draft(&mut state, "agent-review", "first");
         state.send_remote_message();
         let second = remote_sends(&received);
         assert_eq!(second.len(), 1, "{second:?}");
@@ -572,12 +499,7 @@ mod tests {
     #[test]
     fn remote_agent_composer_retry_reuses_message_id_only_for_unchanged_content() {
         let (mut state, received, _events) = remote_state(false);
-        state
-            .remote_agent
-            .as_mut()
-            .unwrap()
-            .draft
-            .replace_text("hello");
+        set_remote_draft(&mut state, "agent-review", "hello");
 
         // A failed send keeps its message id for an unchanged retry.
         state.send_remote_message();
@@ -603,12 +525,7 @@ mod tests {
         );
 
         // Changed content gets a new message id, which a retry of that content reuses.
-        state
-            .remote_agent
-            .as_mut()
-            .unwrap()
-            .draft
-            .replace_text("hello again");
+        set_remote_draft(&mut state, "agent-review", "hello again");
         state.send_remote_message();
         let third = remote_sends(&received);
         assert_eq!(third.len(), 1, "{third:?}");
@@ -632,12 +549,7 @@ mod tests {
             fourth[0].3,
             Ok(()),
         );
-        state
-            .remote_agent
-            .as_mut()
-            .unwrap()
-            .draft
-            .replace_text("hello again");
+        set_remote_draft(&mut state, "agent-review", "hello again");
         state.send_remote_message();
         let fifth = remote_sends(&received);
         assert_eq!(fifth.len(), 1, "{fifth:?}");
@@ -648,12 +560,7 @@ mod tests {
     #[test]
     fn remote_agent_message_ids_are_per_agent() {
         let (mut state, received, _events) = remote_state(false);
-        state
-            .remote_agent
-            .as_mut()
-            .unwrap()
-            .draft
-            .replace_text("hello");
+        set_remote_draft(&mut state, "agent-review", "hello");
         state.send_remote_message();
         let first = remote_sends(&received);
         assert_eq!(first.len(), 1, "{first:?}");
@@ -666,12 +573,7 @@ mod tests {
         );
 
         state.open_remote_agent("remote", "agent-other");
-        state
-            .remote_agent
-            .as_mut()
-            .unwrap()
-            .draft
-            .replace_text("hello");
+        set_remote_draft(&mut state, "agent-other", "hello");
         state.send_remote_message();
         let other = remote_sends(&received);
         assert_eq!(other.len(), 1, "{other:?}");
@@ -683,14 +585,9 @@ mod tests {
         let (state, received, events) = remote_state(false);
         let mut rt = runtime(state);
         rt.frame(0.0);
-        rt.state
-            .remote_agent
-            .as_mut()
-            .unwrap()
-            .draft
-            .replace_text("hello");
+        set_remote_draft(&mut rt.state, "agent-review", "hello");
         rt.frame(0.01);
-        rt.click("remote-agent-send");
+        rt.click("remote-composer-remote-send");
         let sends = remote_sends(&received);
         assert_eq!(sends.len(), 1, "{sends:?}");
         assert_eq!(sends[0].0, "remote");
@@ -707,8 +604,9 @@ mod tests {
         poll(&mut rt);
         let view = rt.state.remote_agent.as_ref().unwrap();
         assert!(!view.sending);
-        assert_eq!(view.draft.text, "hello");
         assert_eq!(view.send_error.as_deref(), Some("offline"));
+        assert_eq!(rt.state.composer.text, "hello");
+        assert_eq!(remote_draft_text(&rt.state, "agent-review"), "hello");
         assert!(rt.find("remote-agent-send-error").is_some());
         assert!(remote_sends(&received).is_empty());
     }
@@ -1140,6 +1038,129 @@ mod tests {
                 .unwrap()
                 .pending_permissions
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn remote_agent_composer_is_the_ordinary_composer_and_sends_attachments() {
+        let (mut state, received, _events) = remote_state(false);
+        state.compose.attachments.insert(
+            remote_key("agent-review"),
+            vec![crate::composer::ComposerAttachment {
+                id: 1,
+                name: "notes.txt".into(),
+                size: 5,
+                mime_type: "text/plain".into(),
+                kind: crate::composer::AttachmentKind::Restored {
+                    value: Box::new(paseo_protocol::AgentAttachment::UploadedFile {
+                        id: "file-1".into(),
+                        file_name: "notes.txt".into(),
+                        mime_type: "text/plain".into(),
+                        size: 5,
+                        path: "/mock/uploads/file-1/notes.txt".into(),
+                        role: None,
+                    }),
+                    source_id: None,
+                },
+            }],
+        );
+        set_remote_draft(&mut state, "agent-review", "see attached");
+        let mut rt = runtime(state);
+        rt.frame(0.0);
+        assert!(rt.find("remote-composer-remote-composer-box").is_some());
+        assert!(rt.find("remote-composer-remote-composer-attach").is_some());
+        assert!(rt.find("remote-composer-remote-composer-model").is_some());
+        assert!(
+            rt.find("remote-composer-remote-composer-attachments")
+                .is_some()
+        );
+        assert!(rt.find("remote-composer-remote-send").is_some());
+        assert!(rt.find("remote-agent-input").is_none());
+        rt.click("remote-composer-remote-send");
+        let send = received
+            .try_iter()
+            .find(|command| matches!(command, BridgeCommand::SendRemoteMessage { .. }))
+            .expect("remote send");
+        let BridgeCommand::SendRemoteMessage {
+            server_id,
+            agent_id,
+            text,
+            images,
+            attachments,
+            ..
+        } = send
+        else {
+            unreachable!()
+        };
+        assert_eq!(server_id, "remote");
+        assert_eq!(agent_id, "agent-review");
+        assert_eq!(text, "see attached");
+        assert!(images.is_empty());
+        assert_eq!(attachments.len(), 1);
+        match &attachments[0] {
+            paseo_protocol::AgentAttachment::UploadedFile { file_name, .. } => {
+                assert_eq!(file_name, "notes.txt");
+            }
+            other => panic!("unexpected attachment: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn remote_agent_model_change_is_sent_to_the_displayed_host() {
+        let (mut state, received, events) = remote_state(false);
+        state.compose = crate::composer::ComposerStore::mock();
+        {
+            let view = state.remote_agent.as_mut().unwrap();
+            view.session.config.provider = "claude".into();
+            view.session.config.model = Some("claude-opus-5-5".into());
+        }
+        let mut rt = runtime(state);
+        rt.frame(0.0);
+        rt.click("remote-composer-remote-composer-model");
+        let option = "remote-composer-remote-composer-model-claude-fable-5-2";
+        assert!(rt.find(option).is_some(), "model menu option");
+        rt.click(option);
+        let command = received
+            .try_iter()
+            .find(|command| matches!(command, BridgeCommand::SetRemoteAgentConfig { .. }))
+            .expect("remote config change");
+        let BridgeCommand::SetRemoteAgentConfig {
+            server_id,
+            agent_id,
+            provider,
+            seq,
+            change,
+        } = command
+        else {
+            unreachable!()
+        };
+        assert_eq!(server_id, "remote");
+        assert_eq!(agent_id, "agent-review");
+        assert_eq!(provider, "claude");
+        assert_eq!(
+            change,
+            crate::composer::ConfigChange::Model(Some("claude-fable-5-2".into()))
+        );
+        events
+            .send(BridgeEvent::RemoteAgentConfigFinished {
+                server_id: "remote".into(),
+                agent_id: "agent-review".into(),
+                seq,
+                error: None,
+                notice: None,
+            })
+            .unwrap();
+        poll(&mut rt);
+        assert_eq!(
+            rt.state
+                .remote_agent
+                .as_ref()
+                .unwrap()
+                .session
+                .config
+                .model
+                .as_deref(),
+            Some("claude-fable-5-2")
         );
     }
 }
