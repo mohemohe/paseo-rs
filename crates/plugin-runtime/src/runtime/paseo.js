@@ -58,7 +58,46 @@
       ? { callerAgentId: address.agentId, labels: parentAddressLabels(address) }
       : { labels: parentAddressLabels(address) };
   }
-  let serverIdPromise = null;
+  function disposedError() {
+    return new Error("Paseo API is disposed");
+  }
+
+  function createLifetime() {
+    const disposalWaiters = [];
+    let aborted = false;
+    return {
+      get aborted() {
+        return aborted;
+      },
+      assertActive() {
+        if (aborted) throw disposedError();
+      },
+      addDisposeWaiter(notify) {
+        if (aborted) throw disposedError();
+        disposalWaiters.push(notify);
+      },
+      removeDisposeWaiter(notify) {
+        const index = disposalWaiters.indexOf(notify);
+        if (index !== -1) disposalWaiters.splice(index, 1);
+      },
+      abort() {
+        if (aborted) return;
+        aborted = true;
+        const waiters = disposalWaiters.splice(0);
+        for (const notify of waiters) {
+          try {
+            notify();
+          } catch (error) {
+            console.error("Paseo API dispose listener failed", String(error));
+          }
+        }
+      },
+    };
+  }
+
+  function buildApi(native, lifetime) {
+    const { agentsRef, request, subscribePaseo, releasePaseo } = native;
+    let serverIdPromise = null;
   function currentServerId() {
     if (!serverIdPromise) {
       serverIdPromise = request("hosts.list", {}).then((result) => {
@@ -163,26 +202,13 @@
     });
   }
 
-  const shared =
-    globalThis.__paseoApiSharedState ||
-    (globalThis.__paseoApiSharedState = {
-      handles: new Set(),
-      agentListeners: new Set(),
-      workspaceListeners: new Set(),
-      lifetimeAborted: false,
-      disposal: null,
-      disposalWaiters: [],
-    });
-  const handles = shared.handles;
-  const agentListeners = shared.agentListeners;
-  const workspaceListeners = shared.workspaceListeners;
-
-  function disposedError() {
-    return new Error("Paseo API is disposed");
-  }
+  const handles = new Set();
+  const agentListeners = new Set();
+  const workspaceListeners = new Set();
+  let disposal = null;
 
   function assertActive() {
-    if (shared.lifetimeAborted) throw disposedError();
+    lifetime.assertActive();
   }
 
   function own(handle) {
@@ -879,18 +905,17 @@
   };
 
   function registerDisposalWaiter() {
-    if (shared.lifetimeAborted) throw disposedError();
+    lifetime.assertActive();
     let onDispose;
     const disposed = new Promise((_, reject) => {
       onDispose = () => reject(disposedError());
-      shared.disposalWaiters.push(onDispose);
+      lifetime.addDisposeWaiter(onDispose);
     });
     disposed.catch(() => {});
     return {
       disposed,
       release() {
-        const index = shared.disposalWaiters.indexOf(onDispose);
-        if (index !== -1) shared.disposalWaiters.splice(index, 1);
+        lifetime.removeDisposeWaiter(onDispose);
       },
     };
   }
@@ -925,7 +950,7 @@
     const started = Date.now();
     let latestEntries = [];
     for (;;) {
-      if (shared.lifetimeAborted) throw disposedError();
+      if (lifetime.aborted) throw disposedError();
       const remaining = timeoutMs - (Date.now() - started);
       if (remaining <= 0) throw providerTimeoutError(latestEntries);
       let timer;
@@ -948,7 +973,7 @@
       } finally {
         clearTimeout(timer);
       }
-      if (shared.lifetimeAborted) throw disposedError();
+      if (lifetime.aborted) throw disposedError();
       if (Date.now() - started >= timeoutMs)
         throw providerTimeoutError(latestEntries);
       const entries = Array.isArray(snapshot.entries) ? snapshot.entries : [];
@@ -1111,23 +1136,14 @@
     );
   }
 
-  async function dispose() {
-    if (shared.disposal) return shared.disposal;
-    shared.lifetimeAborted = true;
-    const waiters = shared.disposalWaiters;
-    shared.disposalWaiters = [];
-    for (const notify of waiters) {
-      try {
-        notify();
-      } catch (error) {
-        console.error("Paseo API dispose listener failed", String(error));
-      }
-    }
+  function dispose() {
+    if (disposal) return disposal;
+    lifetime.abort();
     agentListeners.clear();
     workspaceListeners.clear();
     const pending = [...handles];
     handles.clear();
-    shared.disposal = Promise.all(
+    disposal = Promise.all(
       pending.map((handle) =>
         Promise.resolve()
           .then(() => handle.release())
@@ -1136,7 +1152,7 @@
           ),
       ),
     ).then(() => undefined);
-    return shared.disposal;
+    return disposal;
   }
 
   return {
@@ -1149,4 +1165,10 @@
     dispose,
     observeEvents,
   };
+  }
+
+  return buildApi(
+    { agentsRef, request, subscribePaseo, releasePaseo },
+    createLifetime(),
+  );
 })

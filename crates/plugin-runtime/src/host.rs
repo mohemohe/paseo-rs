@@ -56,6 +56,9 @@ pub(crate) struct PluginHostState {
     pub paseo_pending: BTreeMap<u64, boa_engine::builtins::promise::ResolvingFunctions>,
     pub paseo_subscriptions: BTreeMap<u64, PaseoSubscriptionCallbacks>,
     next_paseo_subscription: u64,
+    /// The plugin's single `PaseoApi` instance, shared by every RPC and
+    /// subscription handler invocation on this Boa context.
+    pub paseo_api: Option<JsObject>,
     pub log_sink: PluginLogSink,
 }
 
@@ -77,6 +80,7 @@ impl PluginHostState {
             paseo_pending: BTreeMap::new(),
             paseo_subscriptions: BTreeMap::new(),
             next_paseo_subscription: 0,
+            paseo_api: None,
             cleanup_invoked: false,
             log_sink,
         }
@@ -846,7 +850,7 @@ pub(crate) fn create_server_context(context: &mut Context) -> JsObject {
     server.build()
 }
 
-pub(crate) fn create_handler_context(context: &mut Context) -> JsObject {
+fn create_paseo_api(context: &mut Context) -> JsObject {
     let agents_ref = NativeFunction::from_copy_closure(agent_ref).to_js_function(context.realm());
     let request = NativeFunction::from_copy_closure(paseo_request).to_js_function(context.realm());
     let subscribe =
@@ -871,6 +875,22 @@ pub(crate) fn create_handler_context(context: &mut Context) -> JsObject {
             context,
         )
         .expect("paseo API factory succeeds");
+    paseo
+        .as_object()
+        .expect("paseo API factory returns an object")
+}
+
+pub(crate) fn create_handler_context(context: &mut Context) -> JsObject {
+    let state = HostStateHandle::get(context).expect("plugin host state is installed");
+    let cached = state.0.borrow().paseo_api.clone();
+    let paseo = match cached {
+        Some(paseo) => paseo,
+        None => {
+            let paseo = create_paseo_api(context);
+            state.0.borrow_mut().paseo_api = Some(paseo.clone());
+            paseo
+        }
+    };
     ObjectInitializer::new(context)
         .property(js_string!("paseo"), paseo, Attribute::all())
         .build()

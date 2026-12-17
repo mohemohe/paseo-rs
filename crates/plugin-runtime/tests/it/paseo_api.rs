@@ -78,7 +78,25 @@ const disposeThenCreate = defineRpc({
   input: z.object({}),
   output: z.unknown(),
 });
+const identitySave = defineRpc({
+  name: "identity_save",
+  input: z.object({}),
+  output: z.unknown(),
+});
+const identityCheck = defineRpc({
+  name: "identity_check",
+  input: z.object({}),
+  output: z.unknown(),
+});
+const sharedGlobalState = defineRpc({
+  name: "shared_global_state",
+  input: z.object({}),
+  output: z.unknown(),
+});
 export default function contribute(server) {
+  const pluginGlobal = { handles: "plugin-owned", sentinel: true };
+  globalThis.__paseoApiSharedState = pluginGlobal;
+  let savedPaseo = null;
   let observation = null;
   let first = [];
   let second = [];
@@ -88,6 +106,21 @@ export default function contribute(server) {
   let failureCapture = null;
   let failureRemoved = false;
   let failureErrors = [];
+  server.handle(identitySave, (_, { paseo }) => {
+    savedPaseo = paseo;
+    return { saved: true };
+  });
+  server.handle(identityCheck, (_, { paseo }) => ({
+    same: paseo === savedPaseo,
+  }));
+  server.handle(sharedGlobalState, () => {
+    const current = globalThis.__paseoApiSharedState;
+    return {
+      same: current === pluginGlobal,
+      sentinel: current && current.sentinel === true,
+      handlesType: current && typeof current.handles,
+    };
+  });
   server.handle(list, ({ timeout }, { paseo }) =>
     paseo.agents.list({ timeout }).then(
       (value) => ({ value }),
@@ -172,9 +205,6 @@ export default function contribute(server) {
       subscriptionId: failureObservation.subscriptionId,
       label: snapshot.label,
       attached: typeof failureCapture === "function",
-      handles: globalThis.__paseoApiSharedState
-        ? globalThis.__paseoApiSharedState.handles.size
-        : -1,
     };
   });
   server.handle(triggerResubscribe, () => {
@@ -189,9 +219,6 @@ export default function contribute(server) {
     errors: failureErrors,
     captured: typeof failureCapture === "function",
     removed: failureRemoved,
-    handles: globalThis.__paseoApiSharedState
-      ? globalThis.__paseoApiSharedState.handles.size
-      : -1,
   }));
   server.handle(disposeThenCreate, async (_, { paseo }) => {
     await paseo.dispose();
@@ -253,6 +280,40 @@ fn next_paseo_subscribe(
         } = event
         {
             return (request_id, method, payload);
+        }
+    }
+}
+
+fn next_paseo_subscribe_collecting_releases(
+    rx: &std::sync::mpsc::Receiver<PluginHostEvent>,
+    timeout: Duration,
+    releases: &mut Vec<u64>,
+) -> (u64, String, Value) {
+    loop {
+        let event = rx
+            .recv_timeout(timeout)
+            .expect("expected a Paseo API subscription");
+        match event {
+            PluginHostEvent::PaseoSubscribe {
+                request_id,
+                method,
+                payload,
+            } => return (request_id, method, payload),
+            PluginHostEvent::PaseoRelease { subscription_id } => {
+                releases.push(subscription_id);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_paseo_releases(
+    rx: &std::sync::mpsc::Receiver<PluginHostEvent>,
+    releases: &mut Vec<u64>,
+) {
+    while let Ok(event) = rx.try_recv() {
+        if let PluginHostEvent::PaseoRelease { subscription_id } = event {
+            releases.push(subscription_id);
         }
     }
 }
@@ -529,7 +590,6 @@ fn failed_resubscribe_after_overflow_cleans_up_handle_and_signal() {
     );
     assert_eq!(opened["subscriptionId"], "sub-fail-1", "{opened}");
     assert_eq!(opened["attached"], true, "{opened}");
-    assert_eq!(opened["handles"], 1, "{opened}");
 
     for index in 0..130 {
         runtime
@@ -544,9 +604,16 @@ fn failed_resubscribe_after_overflow_cleans_up_handle_and_signal() {
         .expect("trigger invocation")
         .expect("trigger output");
     assert_eq!(triggered["triggered"], true, "{triggered}");
-    let (resubscribed, method, _) = next_paseo_subscribe(&rx, Duration::from_secs(2));
+    let mut releases = Vec::new();
+    let (resubscribed, method, _) =
+        next_paseo_subscribe_collecting_releases(&rx, Duration::from_secs(2), &mut releases);
     assert_ne!(resubscribed, subscription_id);
     assert_eq!(method, "events.observe");
+    assert_eq!(
+        releases,
+        vec![subscription_id],
+        "overflow should release the old native id"
+    );
     runtime
         .paseo_subscribe_result(resubscribed, Err("resubscribe failed".into()))
         .expect("fail resubscription");
@@ -558,7 +625,50 @@ fn failed_resubscribe_after_overflow_cleans_up_handle_and_signal() {
     assert_eq!(state["errors"], json!(["resubscribe failed"]), "{state}");
     assert_eq!(state["captured"], false, "{state}");
     assert_eq!(state["removed"], true, "{state}");
-    assert_eq!(state["handles"], 0, "{state}");
+    collect_paseo_releases(&rx, &mut releases);
+    assert_eq!(
+        releases,
+        vec![subscription_id, resubscribed],
+        "failed resubscription should release its native id"
+    );
+    // The failed handle was removed from the owned set, so disposing the API
+    // must not release it a second time.
+    let disposed = runtime
+        .invoke("dispose_now", json!({}))
+        .expect("dispose invocation")
+        .expect("dispose output");
+    assert_eq!(disposed["disposed"], true, "{disposed}");
+    collect_paseo_releases(&rx, &mut releases);
+    assert_eq!(
+        releases,
+        vec![subscription_id, resubscribed],
+        "dispose should not release the already-failed handle again"
+    );
+    runtime.shutdown().expect("shutdown runtime");
+}
+
+#[test]
+fn paseo_api_is_single_instance_and_ignores_plugin_shared_state_global() {
+    let (runtime, _rx) = start_runtime();
+
+    let saved = runtime
+        .invoke("identity_save", json!({}))
+        .expect("identity_save invocation")
+        .expect("identity_save output");
+    assert_eq!(saved["saved"], true, "{saved}");
+    let checked = runtime
+        .invoke("identity_check", json!({}))
+        .expect("identity_check invocation")
+        .expect("identity_check output");
+    assert_eq!(checked["same"], true, "{checked}");
+
+    let global = runtime
+        .invoke("shared_global_state", json!({}))
+        .expect("shared_global_state invocation")
+        .expect("shared_global_state output");
+    assert_eq!(global["same"], true, "{global}");
+    assert_eq!(global["sentinel"], true, "{global}");
+    assert_eq!(global["handlesType"], "string", "{global}");
     runtime.shutdown().expect("shutdown runtime");
 }
 
