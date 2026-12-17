@@ -668,17 +668,17 @@ pub(crate) fn collapse_path(path: &Path) -> PathBuf {
     collapsed
 }
 
-/// Collapses `.` and `..` in a `/`-separated Windows absolute path, keeping its root
-/// (`C:/` or `//server/share`) intact.
-fn collapse_windows_path(value: &str) -> Option<String> {
-    let (root, rest) = if value.starts_with("//") {
+/// Splits a normalized (`/`-separated) Windows absolute path into its root (`C:/` or
+/// `//server/share`) and the remaining `/`-separated path.
+fn split_windows_root(value: &str) -> Option<(String, &str)> {
+    if value.starts_with("//") {
         let mut parts = value[2..].splitn(3, '/');
         let server = parts.next().filter(|part| !part.is_empty())?;
         let share = parts.next().filter(|part| !part.is_empty())?;
         let prefix_len = 2 + server.len() + 1 + share.len();
         let rest = value.get(prefix_len..).unwrap_or("");
         let rest = rest.strip_prefix('/').unwrap_or(rest);
-        (format!("//{server}/{share}"), rest)
+        Some((format!("//{server}/{share}"), rest))
     } else {
         let bytes = value.as_bytes();
         if bytes.len() >= 3
@@ -686,11 +686,17 @@ fn collapse_windows_path(value: &str) -> Option<String> {
             && bytes[1] == b':'
             && bytes[2] == b'/'
         {
-            (format!("{}/", &value[..2]), &value[3..])
+            Some((format!("{}/", &value[..2]), &value[3..]))
         } else {
-            return None;
+            None
         }
-    };
+    }
+}
+
+/// Collapses `.` and `..` in a `/`-separated Windows absolute path, keeping its root
+/// (`C:/` or `//server/share`) intact.
+fn collapse_windows_path(value: &str) -> Option<String> {
+    let (root, rest) = split_windows_root(value)?;
     let mut segments: Vec<&str> = Vec::new();
     for segment in rest.split('/') {
         match segment {
@@ -727,11 +733,25 @@ fn resolve_windows_path(workspace: Option<&str>, path: &str) -> Option<PathBuf> 
         let normalized = trimmed.replace('\\', "/");
         return collapse_windows_path(&normalized).map(PathBuf::from);
     }
+    let workspace = workspace?.replace('\\', "/");
+    // A Windows root-relative path (`\repo\...`, or `/repo/...` for a Windows cwd) resolves from
+    // the cwd's drive or share root rather than joining the cwd itself.
+    if (trimmed.starts_with('\\') && !trimmed.starts_with("\\\\"))
+        || (trimmed.starts_with('/') && !trimmed.starts_with("//"))
+    {
+        let (root, _) = split_windows_root(&workspace)?;
+        let rest = trimmed[1..].replace('\\', "/");
+        let combined = if root.ends_with('/') {
+            format!("{root}{rest}")
+        } else {
+            format!("{root}/{rest}")
+        };
+        return collapse_windows_path(&combined).map(PathBuf::from);
+    }
     if trimmed.starts_with('/') {
         // A POSIX absolute path stays under POSIX rules.
         return None;
     }
-    let workspace = workspace?.replace('\\', "/");
     let combined = format!(
         "{}/{}",
         workspace.trim_end_matches('/'),
@@ -1105,6 +1125,27 @@ mod tests {
         assert_eq!(
             relative_path_to_workspace("C:\\repo", Some("C:\\repo\\pkg"), "src/main.rs"),
             Some("pkg/src/main.rs".into())
+        );
+    }
+
+    #[test]
+    fn windows_root_relative_paths_resolve_from_the_cwd_drive_root() {
+        assert_eq!(
+            resolve_path(Some("C:/repo/pkg"), r"\repo\docs\notes.md"),
+            Some(PathBuf::from("C:/repo/docs/notes.md"))
+        );
+        assert_eq!(
+            resolve_path(Some("C:/repo/pkg"), "/repo/docs/notes.md"),
+            Some(PathBuf::from("C:/repo/docs/notes.md"))
+        );
+        assert_eq!(
+            resolve_path(Some(r"\\nas\share\repo\pkg"), r"\repo\docs\notes.md"),
+            Some(PathBuf::from("//nas/share/repo/docs/notes.md"))
+        );
+        // A POSIX cwd keeps `/...` as a POSIX absolute path.
+        assert_eq!(
+            resolve_path(Some("/repo/pkg"), "/repo/docs/notes.md"),
+            Some(PathBuf::from("/repo/docs/notes.md"))
         );
     }
 
