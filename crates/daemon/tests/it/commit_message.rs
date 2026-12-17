@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -381,15 +381,27 @@ fn worker_progressed(handle: &tokio::runtime::Handle) -> bool {
 
 struct SettingsFifo {
     path: PathBuf,
-    /// Set when a task on the async runtime ran while the settings read was
-    /// blocked in the FIFO, proving the read is off the async worker thread.
-    worker_free: Arc<AtomicBool>,
+    contents: &'static str,
+    /// Number of settings reads served so far.
+    reads: Arc<AtomicUsize>,
+    /// Starts true and becomes false if any served read failed the probe, so a
+    /// later successful read cannot hide an earlier one that blocked the worker.
+    all_worker_free: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     writer: Option<std::thread::JoinHandle<()>>,
 }
 
 impl SettingsFifo {
+    fn assert_read_off_worker(&self, message: &str) {
+        assert!(
+            self.reads.load(Ordering::SeqCst) >= 1,
+            "{message}: settings file was never read"
+        );
+        assert!(self.all_worker_free.load(Ordering::SeqCst), "{message}");
+    }
+
     fn stop(&mut self) {
+        use std::io::Write;
         self.stop.store(true, Ordering::SeqCst);
         // Open both ends so a writer blocked in open(2) observes the stop flag.
         // The handle stays open until the writer exits so it cannot block on a
@@ -402,6 +414,24 @@ impl SettingsFifo {
         if let Some(writer) = self.writer.take() {
             let _ = writer.join();
         }
+        // The writer may have swapped in a fresh FIFO right before stopping.
+        // Release any reader already blocked in open(2) by opening both ends
+        // without blocking and feeding it the settings contents, then replace
+        // the FIFO with a regular file so later opens cannot block either.
+        // Both handles stay open until the rename so a released reader sees
+        // the contents before EOF.
+        let mut rescue = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.path)
+            .expect("reopen settings FIFO to release reader");
+        let _ = rescue.write_all(self.contents.as_bytes());
+        let _ = rescue.flush();
+        let final_path = self.path.with_file_name("settings-final.json");
+        if fs::write(&final_path, self.contents).is_ok() {
+            let _ = fs::rename(&final_path, &self.path);
+        }
+        drop(rescue);
         drop(unblock);
     }
 }
@@ -429,9 +459,11 @@ fn create_fifo(path: &Path) -> bool {
 fn settings_fifo(dir: &Path, contents: &'static str) -> SettingsFifo {
     let path = dir.join("settings.json");
     assert!(create_fifo(&path), "mkfifo failed");
-    let worker_free = Arc::new(AtomicBool::new(false));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let all_worker_free = Arc::new(AtomicBool::new(true));
     let stop = Arc::new(AtomicBool::new(false));
-    let flag = worker_free.clone();
+    let reads_flag = reads.clone();
+    let flag = all_worker_free.clone();
     let stop_flag = stop.clone();
     let handle = tokio::runtime::Handle::current();
     let fifo = path.clone();
@@ -446,8 +478,11 @@ fn settings_fifo(dir: &Path, contents: &'static str) -> SettingsFifo {
             if stop_flag.load(Ordering::SeqCst) {
                 return;
             }
+            reads_flag.fetch_add(1, Ordering::SeqCst);
             let progressed = worker_progressed(&handle);
-            flag.store(progressed, Ordering::SeqCst);
+            if !progressed {
+                flag.store(false, Ordering::SeqCst);
+            }
             // Always release the reader so a regression fails the assertion
             // rather than hanging the request.
             let _ = file.write_all(contents.as_bytes());
@@ -463,15 +498,115 @@ fn settings_fifo(dir: &Path, contents: &'static str) -> SettingsFifo {
     });
     SettingsFifo {
         path,
-        worker_free,
+        contents,
+        reads,
+        all_worker_free,
         stop,
         writer: Some(writer),
     }
 }
 
+#[tokio::test]
+async fn settings_fifo_keeps_failed_worker_probe_after_a_later_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let contents = r#"{"marker":"probe"}"#;
+    let mut fifo = settings_fifo(dir.path(), contents);
+    // Read on the runtime thread itself so the probe cannot run and fails.
+    assert_eq!(fs::read_to_string(&fifo.path).unwrap(), contents);
+    assert!(!fifo.all_worker_free.load(Ordering::SeqCst));
+    assert_eq!(fifo.reads.load(Ordering::SeqCst), 1);
+    // A later read from a blocking thread succeeds, but must not clear the
+    // earlier failure.
+    let path = fifo.path.clone();
+    let later = tokio::task::spawn_blocking(move || fs::read_to_string(&path).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(later, contents);
+    assert_eq!(fifo.reads.load(Ordering::SeqCst), 2);
+    assert!(
+        !fifo.all_worker_free.load(Ordering::SeqCst),
+        "a later successful read hid the earlier blocked read"
+    );
+    fifo.stop();
+}
+
+#[tokio::test]
+async fn settings_fifo_stop_while_writer_blocks_in_open_leaves_regular_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let contents = r#"{"marker":"stopped"}"#;
+    let fifo = settings_fifo(dir.path(), contents);
+    let path = fifo.path.clone();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let stopper = std::thread::spawn(move || {
+        let mut fifo = fifo;
+        fifo.stop();
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("settings FIFO stop hung with the writer blocked in open(2)");
+    stopper.join().unwrap();
+    let metadata = fs::metadata(&path).unwrap();
+    assert!(
+        metadata.file_type().is_file(),
+        "settings FIFO was not replaced with a regular file"
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+}
+
+#[tokio::test]
+async fn settings_fifo_stop_releases_reader_blocked_in_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let contents = r#"{"marker":"rescued"}"#;
+    let path = dir.path().join("settings.json");
+    assert!(create_fifo(&path), "mkfifo failed");
+    let mut fifo = SettingsFifo {
+        path: path.clone(),
+        contents,
+        reads: Arc::new(AtomicUsize::new(0)),
+        all_worker_free: Arc::new(AtomicBool::new(true)),
+        stop: Arc::new(AtomicBool::new(false)),
+        writer: None,
+    };
+    let reader_path = path.clone();
+    let (read_tx, read_rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let text = fs::read_to_string(&reader_path).unwrap();
+        let _ = read_tx.send(text);
+    });
+    // Give the reader time to block in open(2) on the writer-less FIFO.
+    std::thread::sleep(Duration::from_millis(200));
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let stopper = std::thread::spawn(move || {
+        fifo.stop();
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("settings FIFO stop hung");
+    stopper.join().unwrap();
+    let text = read_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("reader stayed blocked after the settings FIFO stopped");
+    reader.join().unwrap();
+    assert_eq!(text, contents);
+    let metadata = fs::metadata(&path).unwrap();
+    assert!(
+        metadata.file_type().is_file(),
+        "settings FIFO was not replaced with a regular file"
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+}
+
 struct GenerationGate {
     started: PathBuf,
     release: PathBuf,
+    /// Written by the fake Claude CLI only after it observed the release file,
+    /// proving the probe ran while the CLI was still waiting.
+    released: PathBuf,
+    /// Written by the fake Claude CLI if it gave up waiting for the release,
+    /// so a timed-out wait cannot pass as a working gate.
+    timed_out: PathBuf,
     /// Set when a task on the async runtime ran while the fake Claude CLI was
     /// blocked waiting for the release signal, proving the CLI run is off the
     /// async worker thread.
@@ -481,9 +616,23 @@ struct GenerationGate {
 }
 
 impl GenerationGate {
+    fn assert_cli_off_worker(&self, message: &str) {
+        assert!(
+            self.released.exists(),
+            "{message}: fake CLI never observed the release signal"
+        );
+        assert!(
+            !self.timed_out.exists(),
+            "{message}: fake CLI timed out waiting for the release signal"
+        );
+        assert!(self.worker_free.load(Ordering::SeqCst), "{message}");
+    }
+
     fn start(dir: &Path) -> Self {
         let started = dir.join("claude-started");
         let release = dir.join("claude-release");
+        let released = dir.join("claude-released");
+        let timed_out = dir.join("claude-timed-out");
         let worker_free = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let handle = tokio::runtime::Handle::current();
@@ -515,6 +664,8 @@ impl GenerationGate {
         Self {
             started,
             release,
+            released,
+            timed_out,
             worker_free,
             stop,
             controller: Some(controller),
@@ -556,15 +707,21 @@ done
 i=0
 while [ ! -e "{release}" ]; do
   i=$((i + 1))
-  if [ "$i" -ge 200 ]; then break; fi
+  if [ "$i" -ge 200 ]; then
+    : > "{timed_out}"
+    exit 3
+  fi
   sleep 0.05
 done
+: > "{released}"
 cp "$settings" "{copy}"
 printf '%s' '{result}'
 "#,
         copy = copy.display(),
         started = gate.started.display(),
         release = gate.release.display(),
+        released = gate.released.display(),
+        timed_out = gate.timed_out.display(),
     )
 }
 
@@ -616,14 +773,8 @@ async fn commit_settings_file_read_and_generation_run_off_the_async_worker_threa
             Ok("Write from settings"),
         )
         .await;
-        assert!(
-            fifo.worker_free.load(Ordering::SeqCst),
-            "commit settings read blocked the async worker thread"
-        );
-        assert!(
-            gate.worker_free.load(Ordering::SeqCst),
-            "commit generation CLI blocked the async worker thread"
-        );
+        fifo.assert_read_off_worker("commit settings read blocked the async worker thread");
+        gate.assert_cli_off_worker("commit generation CLI blocked the async worker thread");
         let merged: Value = serde_json::from_str(&fs::read_to_string(&copy).unwrap()).unwrap();
         assert_eq!(merged["marker"], "commit-settings");
         assert_eq!(merged["fastMode"], false);
@@ -720,14 +871,8 @@ async fn pr_settings_file_read_and_generation_run_off_the_async_worker_thread() 
         assert_eq!(reply.get("error"), Some(&Value::Null), "{reply}");
         assert_eq!(reply["url"], "https://github.com/acme/widgets/pull/7");
         assert!(reply.get("success").is_none());
-        assert!(
-            fifo.worker_free.load(Ordering::SeqCst),
-            "PR settings read blocked the async worker thread"
-        );
-        assert!(
-            gate.worker_free.load(Ordering::SeqCst),
-            "PR generation CLI blocked the async worker thread"
-        );
+        fifo.assert_read_off_worker("PR settings read blocked the async worker thread");
+        gate.assert_cli_off_worker("PR generation CLI blocked the async worker thread");
         let merged: Value = serde_json::from_str(&fs::read_to_string(&copy).unwrap()).unwrap();
         assert_eq!(merged["marker"], "pr-settings");
         assert_eq!(merged["fastMode"], false);

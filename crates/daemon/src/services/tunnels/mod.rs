@@ -265,8 +265,19 @@ impl TunnelService {
                     check.resolve(host, input.port).await
                 })
                 .await
-                .map_err(|_| TunnelError::new("open_timeout", "Timed out resolving tunnel target"))?
                 .map_err(|_| {
+                    TunnelError::new("open_timeout", "Timed out resolving tunnel target")
+                })?;
+                // `timeout_at` polls the inner future before the deadline, so a
+                // resolution that finishes at or after the deadline would still
+                // be adopted; reject it explicitly.
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(TunnelError::new(
+                        "open_timeout",
+                        "Timed out resolving tunnel target",
+                    ));
+                }
+                let resolution = resolution.map_err(|_| {
                     TunnelError::new("invalid_target", "Could not resolve tunnel target")
                 })?;
                 match resolution {
@@ -557,6 +568,34 @@ mod tests {
             .open_with_timeout(
                 request,
                 Duration::from_millis(25),
+                Some(&[DaemonPermission::TunnelManage]),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "open_timeout");
+        assert_eq!(err.message, "Timed out resolving tunnel target");
+        assert!(service.list().is_empty());
+        assert!(fake.opens().is_empty());
+    }
+
+    #[tokio::test]
+    async fn resolution_completing_at_deadline_times_out() {
+        let (service, fake, request) = setup(vec![TunnelEvent::Ready {
+            url: "https://demo.example".into(),
+            stability: None,
+            detail: None,
+        }]);
+        service.set_test_resolve_delay(Some(Duration::from_millis(5)));
+        // Stall this single-threaded runtime past the deadline so the
+        // resolution future is ready when the runtime next polls the timeout,
+        // which `timeout_at` observes as the inner future winning the race.
+        tokio::spawn(async {
+            std::thread::sleep(Duration::from_millis(150));
+        });
+        let err = service
+            .open_with_timeout(
+                request,
+                Duration::from_millis(50),
                 Some(&[DaemonPermission::TunnelManage]),
             )
             .await

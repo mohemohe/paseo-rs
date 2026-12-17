@@ -23,6 +23,7 @@ mod recent;
 mod restart_recovery;
 mod resume;
 mod rewind;
+pub(super) mod run_start;
 mod timeline_search;
 mod tool_actions;
 mod turn_metrics;
@@ -212,6 +213,7 @@ fn default_agent_resumer() -> AgentResumer {
 pub(super) struct AgentLaunch {
     pub(super) snapshot: AgentSnapshot,
     pub(super) prompt_started: bool,
+    pub(super) run_start: Option<run_start::RunStart>,
 }
 
 pub(super) struct AgentLaunchError {
@@ -381,7 +383,7 @@ enum SessionCommand {
         session_mode: Option<String>,
         queue_stop_generation: u64,
         before_dispatch: Option<DispatchBoundary>,
-        respond: oneshot::Sender<Result<(), String>>,
+        respond: oneshot::Sender<Result<Option<run_start::RunStart>, String>>,
     },
     /// Dispatch what the queue holds; the actor answers once it has taken the queue.
     FlushPersistedQueue,
@@ -530,7 +532,7 @@ struct AgentEventConnection {
     permission_access: AgentPermissionEventAccess,
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct LiveAgentState {
     effective_options: paseo_protocol::ProviderOptions,
     // A provider can observe a queued prompt before its timeline row is committed.
@@ -543,6 +545,8 @@ struct LiveAgentState {
     // The Claude init frame can omit the prompt id even when the result includes it.
     // Keep submission order when a successor is dispatched before the previous result.
     pending_turn_ids: VecDeque<String>,
+    // Waiters for the run a direct prompt opens (upstream `waitForAgentRunStart`).
+    run_start_waiters: run_start::RunStartWaiters,
     // Claude can name a steer as the primary ID of a merged result.
     steer_origins: HashMap<String, String>,
     // Distinct assistant turn IDs in order of their latest timeline event.
@@ -560,6 +564,33 @@ struct LiveAgentState {
     background: background::Inventory,
     mode: Option<RequiredNullable<String>>,
     modes: Vec<paseo_protocol::AgentMode>,
+}
+
+impl Clone for LiveAgentState {
+    fn clone(&self) -> Self {
+        Self {
+            effective_options: self.effective_options.clone(),
+            queue_publication: self.queue_publication.clone(),
+            slash_commands: self.slash_commands.clone(),
+            active_turn: self.active_turn.clone(),
+            first_turn_canceled: self.first_turn_canceled,
+            pending_turn_ids: self.pending_turn_ids.clone(),
+            // Snapshots never carry live waiters.
+            run_start_waiters: run_start::RunStartWaiters::default(),
+            steer_origins: self.steer_origins.clone(),
+            reply_turns: self.reply_turns.clone(),
+            pending_permissions: self.pending_permissions.clone(),
+            internal: self.internal,
+            reopen_queue_on_turn_started: self.reopen_queue_on_turn_started,
+            queued_successor_turns: self.queued_successor_turns.clone(),
+            session_generation: self.session_generation,
+            runtime_opened_at: self.runtime_opened_at,
+            restart_needed: self.restart_needed,
+            background: self.background.clone(),
+            mode: self.mode.clone(),
+            modes: self.modes.clone(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1200,13 +1231,30 @@ impl AgentService {
         connection: Option<SessionContext>,
     ) -> Result<AgentLaunch, String> {
         let service = self.clone();
-        self.run_creation_task(async move {
-            service
-                .launch_agent(request, workspace_prompt, None, None, connection)
-                .await
-                .map_err(|error| error.message)
-        })
-        .await
+        let mut launch = self
+            .run_creation_task(async move {
+                service
+                    .launch_agent(request, workspace_prompt, None, None, connection)
+                    .await
+                    .map_err(|error| error.message)
+            })
+            .await?;
+        // The session monitor is released before its launch returns, so the
+        // initial turn can open while the creation response is still pending.
+        if let Some(started) = launch.run_start.take() {
+            let agent_id = launch.snapshot.id.clone();
+            if let Err(error) = run_start::wait_for_run_start(
+                started,
+                "claude",
+                &agent_id,
+                run_start::AGENT_RUN_START_TIMEOUT,
+            )
+            .await
+            {
+                eprintln!("Failed to run initial prompt: agent_id={agent_id} error={error}");
+            }
+        }
+        Ok(launch)
     }
 
     pub(super) fn set_schedule_service(&self, schedules: Weak<ScheduleService>) {
@@ -1267,6 +1315,7 @@ impl AgentService {
         prompt.text = text;
         send_direct_prompt(
             &commands,
+            id,
             prompt,
             delivery,
             None,
@@ -1365,7 +1414,11 @@ impl AgentService {
             prompt.set_caller(NonEmptyString::new(id.clone())?);
         }
         let prepared = workspace_create::WorkspacePrompt { prompt, receipt };
-        let agent = self
+        // Standalone creations from a client connection keep the created agent
+        // when its initial prompt does not start; tool and schedule creations
+        // report the start failure (upstream "throw" / "return-error").
+        let client_creation = connection.is_some();
+        let mut agent = self
             .launch_agent(
                 request,
                 Some(prepared),
@@ -1378,6 +1431,25 @@ impl AgentService {
         // stays at the prompt boundary so it cannot be sent again on retry.
         if let Some(error) = &agent.snapshot.last_error {
             return Err(error.clone().into());
+        }
+        if let Some(started) = agent.run_start.take() {
+            let wait = run_start::wait_for_run_start(
+                started,
+                "claude",
+                &agent.snapshot.id,
+                run_start::AGENT_RUN_START_TIMEOUT,
+            )
+            .await;
+            if let Err(error) = wait {
+                if client_creation {
+                    eprintln!(
+                        "Failed to run initial prompt: agent_id={} error={error}",
+                        agent.snapshot.id
+                    );
+                } else {
+                    return Err(error.into());
+                }
+            }
         }
         Ok(agent)
     }
@@ -1861,7 +1933,7 @@ impl AgentService {
             request.fields.config.mode_id.clone(),
         );
         let prompt_started = initial_turn.is_some();
-        let (_, monitor) = spawn_held_session_monitor(
+        let (_, monitor, run_start) = spawn_held_session_monitor(
             inner.clone(),
             agent_id,
             session,
@@ -1878,6 +1950,7 @@ impl AgentService {
             AgentLaunch {
                 snapshot,
                 prompt_started,
+                run_start,
             },
             monitor,
         ))
@@ -2748,6 +2821,7 @@ async fn send_direct_message(
     let queue_stop_generation = current_queue_stop_generation(inner, agent_id).await;
     send_direct_prompt(
         &commands,
+        agent_id,
         prompt,
         DirectDelivery::Client(behavior),
         request.session_mode.clone(),
@@ -3380,6 +3454,7 @@ async fn register_delivery_connection(inner: Arc<AgentServiceInner>, ctx: &Sessi
 
 async fn send_direct_prompt(
     commands: &mpsc::Sender<SessionCommand>,
+    agent_id: &str,
     prompt: prompt::AgentPrompt,
     delivery: DirectDelivery,
     session_mode: Option<String>,
@@ -3409,7 +3484,23 @@ async fn send_direct_prompt(
             .ok_or("Requester disconnected")?,
         None => response.await,
     };
-    result.unwrap_or_else(|_| Err(agent_session_stopped_message()))
+    let dispatched = result.unwrap_or_else(|_| Err(agent_session_stopped_message()))?;
+    let Some(started) = dispatched else {
+        return Ok(());
+    };
+    let wait = run_start::wait_for_run_start(
+        started,
+        "claude",
+        agent_id,
+        run_start::AGENT_RUN_START_TIMEOUT,
+    );
+    match requester {
+        Some(ctx) => ctx
+            .until_disconnect(wait)
+            .await
+            .ok_or("Requester disconnected")?,
+        None => wait.await,
+    }
 }
 
 fn agent_session_stopped_message() -> String {
@@ -3434,7 +3525,7 @@ struct DirectMessageReceipt {
 enum DirectPromptWait {
     BoundaryReady,
     BoundaryClosed,
-    Finished(Result<(), String>),
+    Finished(Result<Option<run_start::RunStart>, String>),
     ResponseClosed,
 }
 
@@ -3715,12 +3806,12 @@ async fn dispatch_direct_with_receipt(
             }
         },
     };
-    match wait {
+    let dispatched = match wait {
         DirectPromptWait::Finished(result) => result,
-        DirectPromptWait::ResponseClosed => Err(agent_session_stopped_message()),
+        DirectPromptWait::ResponseClosed => return Err(agent_session_stopped_message()),
         DirectPromptWait::BoundaryClosed => match response.as_mut().await {
             Ok(result) => result,
-            Err(_) => Err(agent_session_stopped_message()),
+            Err(_) => return Err(agent_session_stopped_message()),
         },
         DirectPromptWait::BoundaryReady => {
             let pending = DirectMessageReceipt {
@@ -3735,9 +3826,22 @@ async fn dispatch_direct_with_receipt(
             }
             match response.as_mut().await {
                 Ok(result) => result,
-                Err(_) => Err(agent_session_stopped_message()),
+                Err(_) => return Err(agent_session_stopped_message()),
             }
         }
+    };
+    match dispatched {
+        Ok(Some(started)) => {
+            run_start::wait_for_run_start(
+                started,
+                "claude",
+                agent_id,
+                run_start::AGENT_RUN_START_TIMEOUT,
+            )
+            .await
+        }
+        Ok(None) => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
@@ -4538,6 +4642,7 @@ async fn invalidate_missing_resumed_conversation(
         if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
             live.queued_successor_turns.clear();
             live.pending_turn_ids.clear();
+            live.run_start_waiters.clear();
             live.steer_origins.clear();
             live.reply_turns.clear();
         }
@@ -5963,7 +6068,7 @@ async fn spawn_session_monitor(
     record: &StoredAgentRecord,
     effective_options: paseo_protocol::ProviderOptions,
 ) -> mpsc::Sender<SessionCommand> {
-    let (commands, monitor) = spawn_held_session_monitor(
+    let (commands, monitor, _) = spawn_held_session_monitor(
         inner.clone(),
         agent_id.clone(),
         session,
@@ -5987,7 +6092,11 @@ async fn spawn_held_session_monitor(
     record: &StoredAgentRecord,
     initial_turn: Option<String>,
     effective_options: paseo_protocol::ProviderOptions,
-) -> (mpsc::Sender<SessionCommand>, SessionMonitorRelease) {
+) -> (
+    mpsc::Sender<SessionCommand>,
+    SessionMonitorRelease,
+    Option<run_start::RunStart>,
+) {
     // The actor owns the live child session, but only weakly references the
     // service. Client disconnects never own agent processes; when the daemon
     // drops the service, `AgentServiceInner::drop` aborts these actors and
@@ -5998,21 +6107,24 @@ async fn spawn_held_session_monitor(
         .fetch_add(1, Ordering::Relaxed);
     let (torn_down, torn_down_receiver) = watch::channel(false);
     let (registered, registration) = oneshot::channel::<()>();
-    {
+    let run_start = {
         let mut state = inner.state.lock().await;
-        state.live.insert(
-            agent_id.clone(),
-            LiveAgentState {
-                effective_options,
-                slash_commands: session.list_commands(),
-                internal: record.internal == Some(true),
-                pending_turn_ids: initial_turn.into_iter().collect(),
-                session_generation: generation,
-                runtime_opened_at: crate::router::unix_time_ms(),
-                ..LiveAgentState::default()
-            },
-        );
-    }
+        let mut live = LiveAgentState {
+            effective_options,
+            slash_commands: session.list_commands(),
+            internal: record.internal == Some(true),
+            pending_turn_ids: initial_turn.iter().cloned().collect(),
+            session_generation: generation,
+            runtime_opened_at: crate::router::unix_time_ms(),
+            ..LiveAgentState::default()
+        };
+        // Register before the monitor can process the initial turn's start.
+        let run_start = initial_turn
+            .as_ref()
+            .map(|turn_id| live.run_start_waiters.register(turn_id.clone()));
+        state.live.insert(agent_id.clone(), live);
+        run_start
+    };
     let policy = record
         .config
         .as_option()
@@ -6052,7 +6164,7 @@ async fn spawn_held_session_monitor(
             torn_down: torn_down_receiver,
         },
     );
-    (commands, SessionMonitorRelease(registered))
+    (commands, SessionMonitorRelease(registered), run_start)
 }
 
 fn is_terminal_turn_event(event: &AgentStreamEvent) -> bool {
@@ -6324,6 +6436,8 @@ async fn handle_session_command(
             };
             let reopens_held_queue = !matches!(delivery, DirectDelivery::RestartRecovery)
                 && !is_command_prompt(&prompt.text);
+            let awaits_run_start =
+                opens_turn && !matches!(delivery, DirectDelivery::RestartRecovery);
             let result = dispatch_direct_prompt(
                 inner.clone(),
                 agent_id,
@@ -6334,30 +6448,43 @@ async fn handle_session_command(
                 before_dispatch,
             )
             .await;
-            if let Ok((message_id, steered_turn)) = &result {
-                record_submitted_prompt(
-                    inner.clone(),
-                    agent_id,
-                    &prompt,
-                    message_id,
-                    steered_turn.as_deref(),
-                )
-                .await;
-                let current_stop_generation =
-                    current_queue_stop_generation(inner.clone(), agent_id).await;
-                let stop_intervened = current_stop_generation != queue_stop_generation;
-                if reopens_held_queue && !stop_intervened {
-                    if opens_turn {
-                        mark_queue_reopen_on_turn_started(inner.clone(), agent_id).await;
-                    } else {
-                        let _ = clear_agent_queue_held(inner.clone(), agent_id).await;
+            let response = match result {
+                Ok((message_id, steered_turn)) => {
+                    record_submitted_prompt(
+                        inner.clone(),
+                        agent_id,
+                        &prompt,
+                        &message_id,
+                        steered_turn.as_deref(),
+                    )
+                    .await;
+                    let current_stop_generation =
+                        current_queue_stop_generation(inner.clone(), agent_id).await;
+                    let stop_intervened = current_stop_generation != queue_stop_generation;
+                    if reopens_held_queue && !stop_intervened {
+                        if opens_turn {
+                            mark_queue_reopen_on_turn_started(inner.clone(), agent_id).await;
+                        } else {
+                            let _ = clear_agent_queue_held(inner.clone(), agent_id).await;
+                        }
                     }
+                    // Register before the actor takes any event or answers, so the TurnStarted
+                    // this dispatch triggers cannot be missed.
+                    let started = if awaits_run_start && steered_turn.is_none() {
+                        let mut state = inner.state.lock().await;
+                        let live = state.live.entry(agent_id.to_owned()).or_default();
+                        Some(live.run_start_waiters.register(message_id))
+                    } else {
+                        None
+                    };
+                    let user_text = matches!(delivery, DirectDelivery::Client(_))
+                        .then_some(prompt.text.as_str());
+                    record_user_message(inner, agent_id, user_text).await;
+                    Ok(started)
                 }
-                let user_text =
-                    matches!(delivery, DirectDelivery::Client(_)).then_some(prompt.text.as_str());
-                record_user_message(inner, agent_id, user_text).await;
-            }
-            let _ = respond.send(result.map(drop));
+                Err(error) => Err(error),
+            };
+            let _ = respond.send(response);
             None
         }
         SessionCommand::FlushPersistedQueue => {
@@ -6986,6 +7113,7 @@ async fn update_live_agent_state(
                 turn_id: id.clone(),
                 started_at: RequiredNullable::value(timestamp.to_owned()),
             });
+            live.run_start_waiters.started(id);
         }
         AgentStreamEvent::Timeline {
             turn_id: Some(id),
@@ -6995,11 +7123,26 @@ async fn update_live_agent_state(
             live.reply_turns.retain(|turn| turn != id);
             live.reply_turns.push(id.clone());
         }
-        AgentStreamEvent::TurnCompleted { .. }
-        | AgentStreamEvent::TurnFailed { .. }
-        | AgentStreamEvent::TurnCanceled { .. } => {
-            live.first_turn_canceled
-                .get_or_insert(matches!(event, AgentStreamEvent::TurnCanceled { .. }));
+        AgentStreamEvent::TurnFailed { turn_id, error, .. } => {
+            live.first_turn_canceled.get_or_insert(false);
+            if let Some(id) = turn_id.as_deref() {
+                live.run_start_waiters.rejected(id, error.clone());
+            }
+            live.active_turn = None;
+        }
+        AgentStreamEvent::TurnCanceled { turn_id, .. } => {
+            live.first_turn_canceled.get_or_insert(true);
+            if let Some(id) = turn_id.as_deref() {
+                live.run_start_waiters
+                    .rejected(id, format!("Agent {agent_id} run finished before starting"));
+            }
+            live.active_turn = None;
+        }
+        AgentStreamEvent::TurnCompleted { turn_id, .. } => {
+            live.first_turn_canceled.get_or_insert(false);
+            // A completed turn proves the provider accepted and ran the prompt even
+            // when it never sent TurnStarted (a success `result` without init).
+            live.run_start_waiters.completed(turn_id.as_deref());
             live.active_turn = None;
         }
         AgentStreamEvent::PermissionRequested { request, .. } => {
@@ -7737,6 +7880,15 @@ async fn flush_agent_queue(
                 } else {
                     PromptDisposition::TurnStarted
                 };
+                let started = if matches!(disposition, PromptDisposition::TurnStarted) {
+                    let mut state = inner.state.lock().await;
+                    state
+                        .live
+                        .get_mut(agent_id)
+                        .map(|live| live.run_start_waiters.register(turn_id.clone()))
+                } else {
+                    None
+                };
                 for item in &items {
                     note_queued_message_delivered(
                         &inner,
@@ -7766,6 +7918,29 @@ async fn flush_agent_queue(
                     .map(|(_, prompt)| prompt.text.as_str());
                 record_user_message(inner.clone(), agent_id, user_text).await;
                 finish_queue_rows(&inner, agent_id, ids, receipt_failed).await;
+                if let Some(started) = started {
+                    let agent_id = agent_id.to_owned();
+                    // The actor must keep processing events; a refused start is a delivery
+                    // failure, while a timeout stays an abort (the provider may still run).
+                    tokio::spawn(async move {
+                        match run_start::wait_for_run_start_detailed(
+                            started,
+                            "claude",
+                            &agent_id,
+                            run_start::AGENT_RUN_START_TIMEOUT,
+                        )
+                        .await
+                        {
+                            Ok(()) => {}
+                            Err(run_start::RunStartFailure::Rejected(error)) => {
+                                eprintln!(
+                                    "Agent message delivery failed: agent_id={agent_id} error={error}"
+                                );
+                            }
+                            Err(run_start::RunStartFailure::TimedOut(_)) => {}
+                        }
+                    });
+                }
                 QueueFlushOutcome::Owned
             }
             Err(error) if ack.is_some() && !provider_session_live(session) => {

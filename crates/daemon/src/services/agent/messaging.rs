@@ -486,6 +486,7 @@ impl AgentService {
             let previous = steering_turn(&self.inner, target).await;
             send_direct_prompt(
                 &commands,
+                target,
                 prompt,
                 DirectDelivery::Client(behavior),
                 request.session_mode,
