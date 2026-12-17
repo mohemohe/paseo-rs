@@ -1937,7 +1937,11 @@ pub(crate) fn open_timeline_file_at(
     let workspace = cwd
         .and_then(std::path::Path::to_str)
         .or_else(|| state.selected_workspace().map(|w| w.path.as_str()));
-    let expanded = file_links::expand_path(workspace, &path);
+    let expanded = if state.live_mode || cwd.is_some() {
+        file_links::expand_path(workspace, &path)
+    } else {
+        None
+    };
     // Leave existence checks and resolution errors to the editor.
     let target = expanded
         .as_deref()
