@@ -404,6 +404,35 @@ async fn workspace_descriptors_carry_branch_dirty_ahead_and_diff_stat() {
     shutdown(handle).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unsubscribed_listings_refresh_after_external_branch_switch() {
+    let home = tempfile::tempdir().expect("home");
+    let root = tempfile::tempdir().expect("root");
+    let repo = feature_repo(root.path());
+    let handle = start(&home, integrations(home.path().join("no-gh"), no_claude())).await;
+    let mut client = connect(&handle).await;
+    create_workspace(&mut client, "create", &repo).await;
+    let initial = fetch_workspaces(&mut client, "initial", false).await;
+    assert_eq!(initial["entries"][0]["branch"], "feature");
+
+    git(&repo, &["switch", "-c", "switched"]);
+    // Allow the 15-second snapshot TTL plus time for the background read.
+    timeout(Duration::from_secs(25), async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let listing = fetch_workspaces(&mut client, "poll", false).await;
+            let entry = &listing["entries"][0];
+            if entry["branch"] == "switched" {
+                assert_eq!(entry["gitRuntime"]["currentBranch"], "switched");
+                break;
+            }
+        }
+    })
+    .await
+    .expect("unsubscribed listings kept returning the old branch");
+    shutdown(handle).await;
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cold_listing_returns_before_git_and_then_receives_upsert() {

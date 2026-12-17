@@ -442,7 +442,6 @@ impl WorkspaceService {
             for release in displaced {
                 release().await;
             }
-            self.kick_observer();
 
             let disconnect = ctx.disconnect_watch();
             let watcher_registration_id = registration_id.clone();
@@ -477,6 +476,7 @@ impl WorkspaceService {
 
         match listing {
             Ok(page) => {
+                self.kick_observer();
                 if let Some(registration_id) = subscription_id.as_deref()
                     && let Some(subscriber) = self
                         .inner
