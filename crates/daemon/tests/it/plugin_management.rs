@@ -1799,3 +1799,81 @@ async fn managed_source_mutations_complete_while_plugins_toggle() {
 
     shutdown_cleanly(handle).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remove_with_corrupt_managed_sources_leaves_config_for_retry() {
+    let home = tempfile::tempdir().expect("temp PASEO_HOME");
+    let plugin_root = tempfile::tempdir().expect("temp plugin root");
+    let plugin_path = plugin_root.path().join("configured-plugin");
+    fs::create_dir(&plugin_path).expect("create configured plugin directory");
+    write_config(
+        &home,
+        json!({
+            "version": 1,
+            "pluginsEnabled": false,
+            "plugins": {
+                "local-example": {
+                    "source": "directory",
+                    "path": plugin_path,
+                    "enabled": true,
+                },
+            },
+        }),
+    );
+    fs::create_dir_all(home.path().join("plugins")).expect("create plugins directory");
+    fs::write(home.path().join("plugins/sources.json"), "{not json")
+        .expect("write corrupt sources.json");
+
+    let handle = start_test_daemon(&home).await;
+    let mut client = connect_client(&handle).await;
+    send_session_message(
+        &mut client,
+        plugin_id_request(
+            "plugin.remove.request",
+            "remove-corrupt-sources-1",
+            "local-example",
+        ),
+    )
+    .await;
+    let error = receive_rpc_error_and_activity(&mut client).await;
+    assert_eq!(error.request_id, "remove-corrupt-sources-1");
+    assert_eq!(error.request_type.as_deref(), Some("plugin.remove.request"));
+    assert_eq!(error.code.as_deref(), Some("handler_error"));
+    assert!(
+        error.error.contains("Invalid plugin sources.json"),
+        "remove should report the corrupt sources.json: {}",
+        error.error
+    );
+    let config = read_config(&home);
+    assert_eq!(
+        config["plugins"]["local-example"]["path"],
+        json!(plugin_path),
+        "failed remove must leave the plugin configured for retry: {config}"
+    );
+
+    fs::write(home.path().join("plugins/sources.json"), "{}\n").expect("repair sources.json");
+    send_session_message(
+        &mut client,
+        plugin_id_request(
+            "plugin.remove.request",
+            "remove-corrupt-sources-retry",
+            "local-example",
+        ),
+    )
+    .await;
+    match receive_session_message(&mut client).await {
+        SessionOutboundMessage::PluginRemoveResponse { payload } => {
+            assert_eq!(payload.request_id, "remove-corrupt-sources-retry");
+        }
+        other => panic!("expected plugin remove response, received {other:?}"),
+    }
+    let config = read_config(&home);
+    assert!(
+        config["plugins"]
+            .as_object()
+            .is_some_and(|plugins| !plugins.contains_key("local-example")),
+        "retried remove should delete the plugin config entry: {config}"
+    );
+
+    shutdown_cleanly(handle).await;
+}

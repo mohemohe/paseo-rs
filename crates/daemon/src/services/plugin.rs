@@ -1333,6 +1333,9 @@ impl PluginService {
         let gate = self.daemon_config.plugin_read_guard().await;
         let lifecycle = self.plugin_lifecycle(plugin_id);
         let _operation = lifecycle.lock().await;
+        let _managed = self.managed_source_lifecycle.lock().await;
+        let sources = ManagedPluginSources::load(&self.paseo_home, ManagedSourceOptions::default())
+            .map_err(OperationError::upstream)?;
         {
             let _config_write = self.config_lifecycle.lock().await;
             let mut config = self.read_config().await?;
@@ -1350,16 +1353,10 @@ impl PluginService {
             .map_err(OperationError::upstream)?;
         self.runtime.clear_failure(plugin_id);
         self.runtime.clear_logs(plugin_id);
-        {
-            let _managed = self.managed_source_lifecycle.lock().await;
-            let sources =
-                ManagedPluginSources::load(&self.paseo_home, ManagedSourceOptions::default())
-                    .map_err(OperationError::upstream)?;
-            sources
-                .remove(plugin_id)
-                .await
-                .map_err(OperationError::upstream)?;
-        }
+        sources
+            .remove(plugin_id)
+            .await
+            .map_err(OperationError::upstream)?;
         self.remove_plugin_settings(plugin_id).await?;
         self.daemon_config.plugin_applied(plugin_id, None).await;
         Ok(())
