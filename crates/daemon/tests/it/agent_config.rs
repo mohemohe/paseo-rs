@@ -1920,7 +1920,12 @@ fn assert_claude_launch_options(argv: &[String], prompt: &str) {
         1
     );
     let index = argv.iter().position(|arg| arg == "--settings").unwrap();
-    let settings: Value = serde_json::from_str(&argv[index + 1]).unwrap();
+    let raw = argv[index + 1].trim();
+    let settings: Value = if raw.starts_with('{') {
+        serde_json::from_str(raw).unwrap()
+    } else {
+        serde_json::from_str(&std::fs::read_to_string(raw).unwrap()).unwrap()
+    };
     assert_eq!(settings["fastMode"], true);
     assert_eq!(settings["env"]["EXAMPLE"], "from file");
     assert_eq!(settings["permissions"], json!({"ask": ["WebFetch"]}));
