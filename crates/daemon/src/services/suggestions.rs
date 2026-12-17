@@ -44,8 +44,9 @@ const SKIP: &[&str] = &[
 
 type Children = Vec<(String, fs::FileType)>;
 
-const MAX_CALLS: usize = 16;
-const MAX_WORKERS: usize = 64;
+const MAX_CALLS: usize = 2;
+const MAX_WORKERS: usize = 32;
+static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_CALLS);
 type CallResult = Option<Arc<dyn Any + Send + Sync>>;
 static IN_FLIGHT: LazyLock<Mutex<HashMap<PathBuf, Flight>>> = LazyLock::new(Default::default);
 
@@ -56,11 +57,14 @@ struct Flight {
 }
 
 // A search can expire while another search still needs the same operation.
-struct Waiters(Arc<AtomicBool>);
+struct Waiters {
+    cancelled: Arc<AtomicBool>,
+    _permit: tokio::sync::SemaphorePermit<'static>,
+}
 
 impl Drop for Waiters {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.cancelled.store(true, Ordering::Relaxed);
     }
 }
 
@@ -97,34 +101,32 @@ impl SearchFs {
         operation: impl FnOnce(&Path, &AtomicBool) -> Option<T> + Send + 'static,
     ) -> Option<T> {
         tokio::time::timeout(self.timeout, async {
+            let mut permit = None;
             loop {
                 if self.cancelled.load(Ordering::Relaxed) {
                     return None;
                 }
                 // Each filesystem operation has a distinct result type.
                 let kind = TypeId::of::<T>();
-                let (mut rx, waiters, start) = {
+                let flight = {
                     let mut paths = IN_FLIGHT.lock().unwrap();
                     if let Some(active) = paths.get(path) {
                         // No remaining waiters means this path already stalled.
                         let live = active.waiters.upgrade()?;
-                        (
+                        Some((
                             active.result.subscribe(),
                             (active.kind == kind).then_some(live),
                             None,
-                        )
-                    } else {
-                        // Stalled calls retain their path and worker, but no active slot.
-                        if paths.len() >= MAX_WORKERS
-                            || paths
-                                .values()
-                                .filter(|f| f.waiters.strong_count() > 0)
-                                .count()
-                                >= MAX_CALLS
-                        {
+                        ))
+                    } else if let Some(slot) = permit.take() {
+                        // Stalled calls retain their worker after releasing their slot.
+                        if paths.len() >= MAX_WORKERS {
                             return None;
                         }
-                        let waiters = Arc::new(Waiters(Arc::default()));
+                        let waiters = Arc::new(Waiters {
+                            cancelled: Arc::default(),
+                            _permit: slot,
+                        });
                         let (result, rx) = tokio::sync::watch::channel(None);
                         paths.insert(
                             path.to_owned(),
@@ -134,20 +136,28 @@ impl SearchFs {
                                 waiters: Arc::downgrade(&waiters),
                             },
                         );
-                        (
+                        Some((
                             rx,
                             Some(waiters),
                             Some((Reservation(path.to_owned()), result)),
-                        )
+                        ))
+                    } else {
+                        None
                     }
                 };
+                let Some((mut rx, waiters, start)) = flight else {
+                    // Recheck the path after queuing in case another caller started it.
+                    permit = Some(SLOTS.acquire().await.ok()?);
+                    continue;
+                };
+                drop(permit.take());
                 let Some(waiters) = waiters else {
                     // A different operation holds the path. Retry within our original budget.
                     let _ = rx.changed().await;
                     continue;
                 };
                 if let Some((slot, result)) = start {
-                    let cancelled = waiters.0.clone();
+                    let cancelled = waiters.cancelled.clone();
                     tokio::task::spawn_blocking(move || {
                         let value = if cancelled.load(Ordering::Relaxed) {
                             None
@@ -1118,6 +1128,11 @@ mod tests {
                     .success()
             );
         });
+    }
+
+    #[test]
+    fn upstream_filesystem_limits() {
+        assert_eq!((MAX_CALLS, MAX_WORKERS), (2, 32));
     }
 
     #[tokio::test]
