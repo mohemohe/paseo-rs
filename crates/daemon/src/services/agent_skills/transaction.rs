@@ -259,33 +259,6 @@ fn move_noreplace(stage: &Path, live: &Path) -> io::Result<()> {
     fs::rename(stage, live)
 }
 
-fn same_root(left: &Path, right: &Path) -> bool {
-    if left == right {
-        return true;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let (Ok(a), Ok(b)) = (left.metadata(), right.metadata()) {
-            return (a.dev(), a.ino()) == (b.dev(), b.ino());
-        }
-    }
-    if let (Ok(a), Ok(b)) = (left.canonicalize(), right.canonicalize()) {
-        return a == b;
-    }
-    matches!(
-        (root_lock_key(left), root_lock_key(right)),
-        (Ok(a), Ok(b)) if a == b
-    )
-}
-
-fn same_live_path(root: &Path, name: &str, live_path: &Path) -> bool {
-    live_path.file_name() == Some(std::ffi::OsStr::new(name))
-        && live_path
-            .parent()
-            .is_some_and(|parent| same_root(root, parent))
-}
-
 // A crash between create_dir(live) and rename in move_noreplace leaves an
 // empty directory at live. Only that leftover is cleared; any non-empty live
 // stays as an existing entry.
@@ -402,7 +375,7 @@ impl Targets {
                     names.iter().any(|name| {
                         self.roots()
                             .iter()
-                            .any(|root| same_live_path(root, name, &entry.live_path))
+                            .any(|root| root.join(name) == entry.live_path)
                     })
                 })
             {
@@ -548,14 +521,14 @@ impl Transaction {
         let names = catalog();
         for entry in &self.journal.entries {
             let live = &entry.live_path;
-            let Some(name) = live.file_name().and_then(|s| s.to_str()) else {
-                return false;
-            };
             let Some(index) = targets
                 .roots()
                 .iter()
-                .position(|root| same_live_path(root, name, live))
+                .position(|root| live.parent() == Some(*root))
             else {
+                return false;
+            };
+            let Some(name) = live.file_name().and_then(|s| s.to_str()) else {
                 return false;
             };
             if !names.contains_key(name) {
@@ -564,12 +537,7 @@ impl Transaction {
             if let Some(backup) = &entry.backup_path {
                 let root = targets.roots()[index];
                 let stage = root.join(self.dir.file_name().unwrap());
-                if entry.kind == Kind::Delete
-                    && backup.file_name() == Some(std::ffi::OsStr::new(name))
-                    && backup
-                        .parent()
-                        .is_some_and(|parent| same_root(&stage, parent))
-                {
+                if entry.kind == Kind::Delete && *backup == stage.join(name) {
                     if stage.is_symlink() {
                         return false;
                     }
@@ -974,33 +942,6 @@ mod tests {
         assert_eq!(fs::read(live.join(SKILL)).unwrap(), b"old");
         assert!(!stage.exists());
         assert!(dir.join("transaction.v1-recovered.json").is_file());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn foreign_staged_delete_blocks_save_through_aliased_home() {
-        let outer = tempfile::tempdir().unwrap();
-        let home = outer.path().join("home");
-        fs::create_dir(&home).unwrap();
-        let alias = outer.path().join("alias");
-        std::os::unix::fs::symlink(&home, &alias).unwrap();
-        let targets = Targets::new(&home, &home.join("config")).unwrap();
-        let aliased = Targets::new(&alias, &home.join("other")).unwrap();
-        let live = targets.active[0].join("paseo");
-        seed(&live, "old");
-        let empty = Selection::Custom { skills: vec![] };
-        let plan = targets.scan(String::new(), empty.clone()).unwrap();
-        let mut tx = Transaction::capture(&targets, &Selection::All, &plan).unwrap();
-        tx.write(Phase::Converging).unwrap();
-        tx.stage_deletes().unwrap();
-        assert!(!live.exists());
-
-        let idle = aliased.plan(String::new(), empty).unwrap();
-        assert!(idle.status.ops.is_empty());
-        let err = aliased
-            .save(Selection::All, idle, &[], |_| panic!("unexpected persist"))
-            .unwrap_err();
-        assert!(err.to_string().contains("unfinished skills change"));
     }
 
     #[test]
