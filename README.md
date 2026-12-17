@@ -94,7 +94,7 @@ After editing the file yourself, run `daemon reload --json`:
 - `restartRequiredPaths` repeats pending changes, including main listener changes and direct edits to individual plugin entries, until reverted or restarted. Plugin install, enable and disable operations apply their own changes without leaving restart warnings.
 - `overrideControlledPaths` reports a change to `daemon.listen` when `PASEO_LISTEN` controls the listener. Start without the override to use the saved address.
 
-Config edit hints suggest `paseo-rs daemon restart`. It sends the restart RPC and waits up to 600 seconds for readiness. The Rust daemon restarts in process, keeping its PID, main listener and any `PASEO_LISTEN` override. To change the main listener, stop and start the process or quit and reopen the app for a desktop-managed daemon.
+Config edit hints suggest `paseo-rs daemon restart`. It sends the restart RPC and waits up to 600 seconds for readiness. The daemon restarts in process with the same PID and applies the saved `daemon.listen` unless a foreground launch set a `PASEO_LISTEN` override. Restart hints preserve routing options such as `daemonPort` and `ssl` and redact credentials.
 
 ### 4. Use the CLI
 
