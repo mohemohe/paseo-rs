@@ -138,6 +138,10 @@ pub enum PluginHostCommand {
         request_id: u64,
         result: Result<(), String>,
     },
+    PaseoCallResult {
+        request_id: u64,
+        result: Result<Value, String>,
+    },
     Release {
         subscription_id: u64,
     },
@@ -279,6 +283,11 @@ pub enum PluginHostEvent {
         agent_id: String,
         permission_request_id: String,
         response: paseo_protocol::AgentPermissionResponse,
+    },
+    PaseoCall {
+        request_id: u64,
+        method: String,
+        payload: Value,
     },
     SubscriptionEvent {
         subscription_id: u64,

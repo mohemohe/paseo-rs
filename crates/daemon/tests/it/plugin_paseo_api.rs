@@ -383,3 +383,318 @@ async fn respond_to_permission_rejects_an_unknown_agent() {
     assert_eq!(reply, json!({"error":"Unknown agent 'missing'"}), "{reply}");
     daemon.shutdown().await.unwrap();
 }
+
+const REST_SOURCE: &str = r#"import { defineRpc } from "@getpaseo/plugin";
+import { z } from "zod";
+const lists = defineRpc({
+    name: "lists",
+    input: z.object({}),
+    output: z.unknown(),
+});
+const create = defineRpc({
+    name: "create",
+    input: z.object({ path: z.string() }),
+    output: z.unknown(),
+});
+const patch = defineRpc({
+    name: "patch",
+    input: z.object({}),
+    output: z.unknown(),
+});
+const unsupported = defineRpc({
+    name: "unsupported",
+    input: z.object({}),
+    output: z.unknown(),
+});
+const hostsCrud = defineRpc({
+    name: "hosts_crud",
+    input: z.object({ connection: z.string() }),
+    output: z.unknown(),
+});
+export default function contribute(server) {
+    server.handle(lists, async (_input, { paseo }) => {
+        const agents = await paseo.agents.list({});
+        const workspaces = await paseo.workspaces.list({});
+        const projects = await paseo.projects.list();
+        const providers = await paseo.providers.listAvailable();
+        const config = await paseo.config.get("cfg-1");
+        const hosts = await paseo.hosts.list();
+        return {
+            agents: {
+                requestId: agents.requestId,
+                ids: agents.entries.map(entry => entry.agent.id),
+                hasMore: agents.pageInfo.hasMore,
+            },
+            workspaces: {
+                requestId: workspaces.requestId,
+                ids: workspaces.entries.map(entry => entry.id),
+                hasMore: workspaces.pageInfo.hasMore,
+            },
+            projects: {
+                requestId: projects.requestId,
+                projectIds: projects.projects.map(project => project.projectId),
+            },
+            providers: {
+                requestId: providers.requestId,
+                error: providers.error === undefined ? null : providers.error,
+                providers: providers.providers,
+            },
+            config: {
+                requestId: config.requestId,
+                pluginsEnabled: config.config.pluginsEnabled,
+            },
+            hosts: {
+                self: hosts.self,
+                count: hosts.hosts.length,
+            },
+        };
+    });
+    server.handle(create, async ({ path }, { paseo }) => {
+        const handle = await paseo.workspaces.create({
+            source: { kind: "directory", path },
+        });
+        const snapshot = handle.current();
+        const created = {
+            id: handle.id,
+            directory: handle.directory,
+            name: handle.name,
+            status: handle.status,
+            projectId: handle.projectId,
+            currentId: snapshot === null ? null : snapshot.id,
+        };
+        const refreshed = await handle.refresh();
+        const other = paseo.workspaces.ref(handle.id);
+        const found = await other.refresh();
+        return {
+            created,
+            refreshedId: refreshed === null ? null : refreshed.id,
+            foundId: found === null ? null : found.id,
+            refDirectory: other.directory,
+            refCurrentId: other.current() === null ? null : other.current().id,
+        };
+    });
+    server.handle(patch, async (_input, { paseo }) => {
+        const result = await paseo.config.patch(
+            { autoArchiveAfterMerge: true },
+            "cfg-patch",
+        );
+        return {
+            requestId: result.requestId,
+            autoArchiveAfterMerge: result.config.autoArchiveAfterMerge,
+        };
+    });
+    server.handle(unsupported, async (_input, { paseo }) => {
+        const errors = {};
+        for (const [name, call] of [
+            ["listUsage", () => paseo.providers.listUsage()],
+            ["hostsClient", () => paseo.hosts.client("server")],
+        ]) {
+            try {
+                await call();
+                errors[name] = null;
+            } catch (error) {
+                errors[name] = error instanceof Error ? error.message : String(error);
+            }
+        }
+        return errors;
+    });
+    server.handle(hostsCrud, async ({ connection }, { paseo }) => {
+        const added = await paseo.hosts.add({ connection, label: "plugin-host" });
+        const updated = await paseo.hosts.update(added.registrationId, {
+            label: "plugin-host-updated",
+            enabled: false,
+        });
+        await paseo.hosts.remove(added.registrationId);
+        const directory = await paseo.hosts.list();
+        return {
+            added: {
+                id: added.registrationId,
+                label: added.label,
+                source: added.source.id,
+                status: added.status,
+            },
+            updated: {
+                id: updated.registrationId,
+                label: updated.label,
+                enabled: updated.enabled,
+                status: updated.status,
+            },
+            remaining: directory.hosts.length,
+        };
+    });
+    return () => {};
+}"#;
+
+fn write_rest_plugin(home: &Path, source: &Path) {
+    std::fs::write(
+        home.join("config.json"),
+        json!({
+            "version": 1,
+            "pluginsEnabled": true,
+            "agents": {"providers": {"claude": {"command": ["/bin/sh"]}}},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        source.join("paseo-plugin.json"),
+        r#"{"id":"paseo-api","requirements":{"paseo":">=0.8.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(source.join("index.server.ts"), REST_SOURCE).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_apis_return_upstream_shaped_results() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    write_rest_plugin(home.path(), source.path());
+    let daemon = start(home.path()).await;
+    let (mut client, _) = Client::connect_with_options(&daemon, None, false).await;
+    let created = client
+        .request(
+            json!({
+                "type": "workspace.create.request",
+                "source": {"kind": "directory", "path": dir.path()},
+            }),
+            "workspace.create.response",
+        )
+        .await;
+    let workspace_id = created["workspace"]["id"].as_str().unwrap().to_owned();
+    let project_id = created["workspace"]["projectId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    install_plugin(&mut client, source.path()).await;
+
+    let reply = invoke(&mut client, "lists", json!({})).await;
+    assert!(reply["agents"]["requestId"].is_string(), "{reply}");
+    assert!(reply["agents"]["ids"].is_array(), "{reply}");
+    assert!(reply["agents"]["hasMore"].is_boolean(), "{reply}");
+    assert!(reply["workspaces"]["requestId"].is_string(), "{reply}");
+    let workspace_ids: Vec<&str> = reply["workspaces"]["ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(workspace_ids.contains(&workspace_id.as_str()), "{reply}");
+    assert!(reply["workspaces"]["hasMore"].is_boolean(), "{reply}");
+    assert!(reply["projects"]["requestId"].is_string(), "{reply}");
+    let project_ids: Vec<&str> = reply["projects"]["projectIds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(project_ids.contains(&project_id.as_str()), "{reply}");
+    assert!(reply["providers"]["requestId"].is_string(), "{reply}");
+    assert!(reply["providers"]["error"].is_null(), "{reply}");
+    assert_eq!(
+        reply["providers"]["providers"][0]["provider"], "claude",
+        "{reply}"
+    );
+    assert_eq!(
+        reply["providers"]["providers"][0]["available"], true,
+        "{reply}"
+    );
+    assert_eq!(reply["config"]["requestId"], "cfg-1", "{reply}");
+    assert_eq!(reply["config"]["pluginsEnabled"], true, "{reply}");
+    assert!(reply["hosts"]["self"]["serverId"].is_string(), "{reply}");
+    assert_eq!(reply["hosts"]["count"], 0, "{reply}");
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspaces_create_and_ref_read_methods_return_workspace_shape() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    write_rest_plugin(home.path(), source.path());
+    let daemon = start(home.path()).await;
+    let (mut client, _) = Client::connect_with_options(&daemon, None, false).await;
+    install_plugin(&mut client, source.path()).await;
+
+    let reply = invoke(
+        &mut client,
+        "create",
+        json!({"path": dir.path().to_string_lossy()}),
+    )
+    .await;
+    let id = reply["created"]["id"].as_str().expect("workspace id");
+    assert!(id.starts_with("wks_"), "{reply}");
+    assert!(reply["created"]["projectId"].is_string(), "{reply}");
+    assert!(
+        reply["created"]["directory"].as_str().is_some_and(
+            |directory| directory.ends_with(dir.path().file_name().unwrap().to_str().unwrap())
+        ),
+        "{reply}"
+    );
+    assert!(reply["created"]["name"].is_string(), "{reply}");
+    assert!(reply["created"]["status"].is_string(), "{reply}");
+    assert_eq!(reply["created"]["currentId"], id, "{reply}");
+    assert_eq!(reply["refreshedId"], id, "{reply}");
+    assert_eq!(reply["foundId"], id, "{reply}");
+    assert_eq!(
+        reply["refDirectory"], reply["created"]["directory"],
+        "{reply}"
+    );
+    assert_eq!(reply["refCurrentId"], id, "{reply}");
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn config_patch_and_unsupported_methods_match_upstream_contracts() {
+    let home = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    write_rest_plugin(home.path(), source.path());
+    let daemon = start(home.path()).await;
+    let (mut client, _) = Client::connect_with_options(&daemon, None, false).await;
+    install_plugin(&mut client, source.path()).await;
+
+    let patched = invoke(&mut client, "patch", json!({})).await;
+    assert_eq!(patched["requestId"], "cfg-patch", "{patched}");
+    assert_eq!(patched["autoArchiveAfterMerge"], true, "{patched}");
+
+    let errors = invoke(&mut client, "unsupported", json!({})).await;
+    for key in ["listUsage", "hostsClient"] {
+        let message = errors[key].as_str().unwrap_or_default();
+        assert!(message.contains("not supported"), "{key}: {errors}");
+    }
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosts_add_update_remove_round_trip_through_plugin_api() {
+    let home = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    write_rest_plugin(home.path(), source.path());
+    let daemon = start(home.path()).await;
+    let target = tempfile::tempdir().unwrap();
+    let remote = start(target.path()).await;
+    let (mut client, _) = Client::connect_with_options(&daemon, None, false).await;
+    install_plugin(&mut client, source.path()).await;
+
+    let reply = invoke(
+        &mut client,
+        "hosts_crud",
+        json!({"connection": remote.local_addr().to_string()}),
+    )
+    .await;
+    assert!(
+        reply["added"]["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("hst_")),
+        "{reply}"
+    );
+    assert_eq!(reply["added"]["label"], "plugin-host", "{reply}");
+    assert!(reply["added"]["source"].is_string(), "{reply}");
+    assert_eq!(reply["updated"]["id"], reply["added"]["id"], "{reply}");
+    assert_eq!(reply["updated"]["label"], "plugin-host-updated", "{reply}");
+    assert_eq!(reply["updated"]["enabled"], false, "{reply}");
+    assert_eq!(reply["updated"]["status"], "disabled", "{reply}");
+    assert_eq!(reply["remaining"], 0, "{reply}");
+    daemon.shutdown().await.unwrap();
+    remote.shutdown().await.unwrap();
+}

@@ -212,6 +212,7 @@ impl Process {
         log: PluginLogSink,
         shutting_down: watch::Receiver<bool>,
         agent: Option<AgentService>,
+        services: super::paseo::ServicesCell,
     ) -> Result<Self, String> {
         let (phase_tx, phase) = watch::channel(Phase::Starting);
         let (calls, requests) = mpsc::unbounded_channel();
@@ -219,6 +220,7 @@ impl Process {
         let (ready, started) = oneshot::channel();
         let supervisor = Supervisor {
             agent,
+            services,
             notifications: Default::default(),
             path,
             bundle,
@@ -538,6 +540,7 @@ impl Process {
 struct Supervisor {
     notifications: super::notifications::Dispatcher,
     agent: Option<AgentService>,
+    services: super::paseo::ServicesCell,
     path: PathBuf,
     bundle: RuntimePluginBundle,
     log: PluginLogSink,
@@ -983,6 +986,14 @@ impl Supervisor {
                             host_calls.spawn(async move {
                                 let result = respond.await;
                                 PluginHostCommand::RespondPermissionResult { request_id, result }
+                            });
+                        }
+                        Some(PluginHostEvent::PaseoCall { request_id, method, payload })
+                            if initialized && stopping.is_none() => {
+                            let services = Arc::clone(&self.services);
+                            host_calls.spawn(async move {
+                                let result = super::paseo::call(services, method, payload).await;
+                                PluginHostCommand::PaseoCallResult { request_id, result }
                             });
                         }
                         Some(PluginHostEvent::Log { entry }) => self.log.emit(entry.stream, entry.message),
