@@ -19,6 +19,41 @@ use crate::output::{CliError, QuietId, print_output};
 
 const POLL: Duration = Duration::from_millis(100);
 
+fn remaining_until(deadline: Instant, now: Instant) -> Duration {
+    deadline.saturating_duration_since(now)
+}
+
+/// RPC timeouts share one deadline and never go below 1 ms, like upstream `remaining()`.
+fn rpc_remaining(deadline: Instant, now: Instant) -> Duration {
+    remaining_until(deadline, now).max(Duration::from_millis(1))
+}
+
+fn deadline_after(limit: Duration) -> Result<Instant, CliError> {
+    Instant::now()
+        .checked_add(limit)
+        .ok_or_else(|| CliError::new("INVALID_TIMEOUT", "Timeout is too large."))
+}
+
+fn supervisor_changed_message(home: &Path) -> String {
+    format!("Supervisor exited or was replaced for {}.", home.display())
+}
+
+fn supervisor_matches(original: &PidLockInfo, current: Option<&PidLockInfo>) -> bool {
+    current.is_some_and(|lock| is_same_pid_lock(original, lock))
+}
+
+fn ensure_same_supervisor(home: &Path, original: &PidLockInfo) -> Result<(), CliError> {
+    let current = live_lock(home)?;
+    if supervisor_matches(original, current.as_ref()) {
+        Ok(())
+    } else {
+        Err(CliError::new(
+            "DAEMON_REPLACED",
+            supervisor_changed_message(home),
+        ))
+    }
+}
+
 fn seconds(name: &'static str, default: &'static str) -> Arg {
     Arg::new(name)
         .long(name)
@@ -318,8 +353,7 @@ pub(super) async fn restart(args: &ArgMatches, global: &GlobalOptions) -> Result
     let supervisor_pid = supervisor.as_ref().map(|(_, lock)| lock.pid);
     let supervisor_start = supervisor_pid.and_then(process_start);
     let kill_terminals = args.get_flag("kill-terminals");
-    let supervisor_changed =
-        |home: &Path| format!("Supervisor exited or was replaced for {}.", home.display());
+    let supervisor_changed = |home: &Path| supervisor_changed_message(home);
     let peer = resolve_connection_target(&target)?;
     let mut acknowledged = false;
     let mut last = "No replacement worker observed".to_owned();
@@ -338,10 +372,8 @@ pub(super) async fn restart(args: &ArgMatches, global: &GlobalOptions) -> Result
         let server_id = client.server_info().server_id.clone();
         let previous = worker_status(&mut client, limit).await?;
         let id = paseo_client::new_request_id();
-        if let Some((home, original)) = &supervisor
-            && !live_lock(home)?.is_some_and(|lock| is_same_pid_lock(original, &lock))
-        {
-            return Err(CliError::new("DAEMON_REPLACED", supervisor_changed(home)));
+        if let Some((home, original)) = &supervisor {
+            ensure_same_supervisor(home, original)?;
         }
         let request = paseo_client::restart_server_request(
             &id,
@@ -470,21 +502,27 @@ pub(super) async fn restart(args: &ArgMatches, global: &GlobalOptions) -> Result
     })
 }
 
+fn terminal_keep_unsupported_error(target: &str, version: Option<&str>) -> CliError {
+    let label = version
+        .filter(|version| !version.is_empty())
+        .map_or_else(String::new, |version| format!(" (v{version})"));
+    CliError::new(
+        "TERMINALS_KEEP_UNSUPPORTED",
+        format!(
+            "The daemon at {target}{label} closes terminals when it stops. Update it first, or run `paseo daemon stop` to stop it and close them."
+        ),
+    )
+    .with_json_field("version", json!(version))
+}
+
 fn require_terminal_keep_capability(client: &DaemonClient, target: &str) -> Result<(), CliError> {
     let server_info = client.server_info();
     if paseo_client::supports_terminal_keep(server_info) {
         return Ok(());
     }
-    let version = server_info
-        .version
-        .as_deref()
-        .filter(|version| !version.is_empty())
-        .map_or_else(String::new, |version| format!(" (v{version})"));
-    Err(CliError::new(
-        "TERMINALS_KEEP_UNSUPPORTED",
-        format!(
-            "The daemon at {target}{version} closes terminals when it stops. Update it first, or run `paseo daemon stop` to stop it and close them."
-        ),
+    Err(terminal_keep_unsupported_error(
+        target,
+        server_info.version.as_deref(),
     ))
 }
 
@@ -493,13 +531,21 @@ async fn request_shutdown(
     client_home: &Path,
     target: &str,
     keep_terminals: bool,
-    limit: Duration,
+    deadline: Instant,
+    expected_supervisor: Option<(&Path, &PidLockInfo)>,
 ) -> Result<(), CliError> {
     let id = paseo_client::new_request_id();
-    let response = tokio::time::timeout(limit, async {
-        let mut client = DaemonClient::connect(listen, client_home, limit)
-            .await
-            .map_err(ClientError::into_cli_error)?;
+    let response = tokio::time::timeout(rpc_remaining(deadline, Instant::now()), async {
+        let mut client =
+            DaemonClient::connect(listen, client_home, rpc_remaining(deadline, Instant::now()))
+                .await
+                .map_err(ClientError::into_cli_error)?;
+        if let Some((home, original)) = expected_supervisor
+            && let Err(error) = ensure_same_supervisor(home, original)
+        {
+            client.close().await;
+            return Err(error);
+        }
         if keep_terminals && let Err(error) = require_terminal_keep_capability(&client, target) {
             client.close().await;
             return Err(error);
@@ -525,7 +571,7 @@ async fn request_shutdown(
 
 pub(super) async fn stop(args: &ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
     let target = select_daemon_target(global, false)?;
-    let limit = timeout(args, "timeout")?;
+    let deadline = deadline_after(timeout(args, "timeout")?)?;
     let force = args.get_flag("force");
     let keep_terminals = args.get_flag("keep-terminals");
     let home = match &target {
@@ -543,7 +589,8 @@ pub(super) async fn stop(args: &ArgMatches, global: &GlobalOptions) -> Result<()
                 &connection.client_home,
                 crate::home::display_host(host),
                 keep_terminals,
-                limit,
+                deadline,
+                None,
             )
             .await?;
             return print_output(
@@ -596,11 +643,12 @@ pub(super) async fn stop(args: &ArgMatches, global: &GlobalOptions) -> Result<()
                 &home,
                 &format!("home {}", home.display()),
                 true,
-                limit,
+                deadline,
+                Some((home.as_path(), record)),
             )
             .await?;
             used_lifecycle_rpc = true;
-            if !wait_exit(&home, record, pid, limit).await? {
+            if !wait_exit(&home, record, pid, deadline).await? {
                 return Err(CliError::new(
                     "STOP_NOT_CONFIRMED",
                     format!(
@@ -611,10 +659,14 @@ pub(super) async fn stop(args: &ArgMatches, global: &GlobalOptions) -> Result<()
             }
         } else {
             loop {
-                let limit = if forced { kill_limit } else { limit };
+                let wait_deadline = if forced {
+                    deadline_after(kill_limit)?
+                } else {
+                    deadline
+                };
                 if !signal_process(pid, forced)
                     .map_err(|e| CliError::new("STOP_NOT_CONFIRMED", e.to_string()))?
-                    || wait_exit(&home, record, pid, limit).await?
+                    || wait_exit(&home, record, pid, wait_deadline).await?
                 {
                     break;
                 }
@@ -652,9 +704,8 @@ async fn wait_exit(
     home: &Path,
     record: &PidLockInfo,
     pid: u32,
-    limit: Duration,
+    deadline: Instant,
 ) -> Result<bool, CliError> {
-    let started = Instant::now();
     while process_exists(pid) {
         let current = get_pid_lock_info(home)
             .map_err(|e| CliError::new("DAEMON_STATE_READ_FAILED", e.to_string()))?;
@@ -667,10 +718,69 @@ async fn wait_exit(
                 ),
             ));
         }
-        if started.elapsed() >= limit {
+        let remaining = remaining_until(deadline, Instant::now());
+        if remaining.is_zero() {
             return Ok(false);
         }
-        sleep(POLL).await;
+        sleep(POLL.min(remaining)).await;
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lock(pid: u64, started_at: &str) -> PidLockInfo {
+        PidLockInfo {
+            pid,
+            started_at: started_at.to_owned(),
+            hostname: "localhost".into(),
+            uid: 501.0,
+            listen: Some("127.0.0.1:1".into()),
+            server_id: None,
+            desktop_managed: None,
+            heartbeat: None,
+            boot_id: None,
+        }
+    }
+
+    #[test]
+    fn stop_timeout_is_shared_between_rpc_and_wait_exit() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(15);
+        assert_eq!(remaining_until(deadline, start), Duration::from_secs(15));
+        // The RPC consumes 10s; wait_exit only gets the remaining 5s.
+        let after_rpc = start + Duration::from_secs(10);
+        assert_eq!(remaining_until(deadline, after_rpc), Duration::from_secs(5));
+        assert_eq!(rpc_remaining(deadline, after_rpc), Duration::from_secs(5));
+        // Past the deadline the wait sees zero and the RPC clamps to 1 ms.
+        let expired = deadline + Duration::from_secs(1);
+        assert_eq!(remaining_until(deadline, expired), Duration::ZERO);
+        assert_eq!(rpc_remaining(deadline, expired), Duration::from_millis(1));
+    }
+
+    #[test]
+    fn supervisor_match_rejects_replaced_or_missing_lock() {
+        let original = lock(10, "started-a");
+        assert!(supervisor_matches(&original, Some(&lock(10, "started-a"))));
+        assert!(!supervisor_matches(&original, Some(&lock(11, "started-a"))));
+        assert!(!supervisor_matches(&original, Some(&lock(10, "started-b"))));
+        assert!(!supervisor_matches(&original, None));
+    }
+
+    #[test]
+    fn terminal_keep_unsupported_json_carries_version() {
+        let error = terminal_keep_unsupported_error("home /tmp/h", Some("0.11.0"));
+        assert_eq!(error.code, "TERMINALS_KEEP_UNSUPPORTED");
+        assert!(error.message.contains("(v0.11.0)"));
+        assert_eq!(error.extra.as_ref().unwrap()["version"], json!("0.11.0"));
+
+        let error = terminal_keep_unsupported_error("home /tmp/h", None);
+        assert!(!error.message.contains("(v"));
+        assert_eq!(
+            error.extra.as_ref().unwrap()["version"],
+            serde_json::Value::Null
+        );
+    }
 }
