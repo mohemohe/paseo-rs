@@ -198,13 +198,24 @@ pub struct OutputOptions {
     pub no_color: bool,
 }
 
+fn color_enabled(force_color: Option<&str>, is_terminal: bool, no_color: bool) -> bool {
+    match force_color {
+        Some("0" | "false") => false,
+        Some(_) => true,
+        None => is_terminal && !no_color,
+    }
+}
+
 impl OutputOptions {
     fn color(self) -> bool {
         !self.no_color
             && !self.quiet
             && !self.structured()
-            && (std::env::var_os("FORCE_COLOR").is_some_and(|v| v != "0")
-                || (std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()))
+            && color_enabled(
+                std::env::var("FORCE_COLOR").ok().as_deref(),
+                std::io::stdout().is_terminal(),
+                std::env::var_os("NO_COLOR").is_some(),
+            )
     }
 
     pub fn structured(&self) -> bool {
@@ -334,9 +345,9 @@ pub fn print_error(error: &CliError, format: OutputFormat) {
     if format == OutputFormat::Table && output_options().color() {
         eprintln!("\x1b[31mError: \x1b[39m{}", error.message);
     } else {
-        eprintln!("Error [{}]: {}", error.code, error.message);
+        eprintln!("Error: {}", error.message);
     }
-    if let Some(details) = &error.details {
+    if let Some(details) = error.details.as_deref().filter(|s| !s.is_empty()) {
         eprintln!("{details}");
     }
 }
@@ -344,6 +355,15 @@ pub fn print_error(error: &CliError, format: OutputFormat) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn force_color_zero_or_false_disables_terminal_color() {
+        assert!(color_enabled(None, true, false));
+        for value in ["0", "false"] {
+            assert!(!color_enabled(Some(value), true, false));
+        }
+        assert!(color_enabled(Some("1"), false, false));
+    }
 
     #[test]
     fn status_colors_preserve_padding() {
