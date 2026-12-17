@@ -6,6 +6,7 @@ use crate::home::{GlobalOptions, resolve_connection_target, select_daemon_target
 use crate::output::CliError;
 
 pub mod agent;
+mod agent_activity;
 pub mod agent_support;
 pub mod daemon;
 mod daemon_config;
