@@ -2677,7 +2677,12 @@ fn header_commit_immediately_sends_all_changes_and_blocks_repeats() {
         });
         if let Some(message) = error {
             assert!(!rt.state.git_actions.contains_key(&workspace_id));
-            assert_eq!(rt.state.visible_error.as_ref().unwrap().message, message);
+            assert!(rt.state.visible_error.is_none());
+            rt.frame(0.1);
+            assert!(rt.accessibility_tree().nodes.iter().any(|(_, node)| {
+                node.author_id() == Some("sidebar-toast")
+                    && node.label().is_some_and(|label| label.contains(&message))
+            }));
         } else {
             assert_eq!(
                 rt.state.git_actions[&workspace_id].status,
