@@ -84,15 +84,6 @@ pub enum WorkspaceActionEvent {
     },
 }
 
-fn loopback(endpoint: &str) -> bool {
-    endpoint
-        .parse::<std::net::SocketAddr>()
-        .is_ok_and(|addr| addr.ip().is_loopback())
-        || endpoint.split_once(':').is_some_and(|(host, port)| {
-            host.eq_ignore_ascii_case("localhost") && port.parse::<u16>().is_ok()
-        })
-}
-
 pub(super) fn supports_pinning(client: &DaemonClient) -> bool {
     client
         .server_info()
@@ -103,13 +94,13 @@ pub(super) fn supports_pinning(client: &DaemonClient) -> bool {
         == Some(true)
 }
 
-pub(super) fn features(client: &DaemonClient, endpoint: &str) -> BridgeEvent {
+pub(super) fn features(client: &DaemonClient, local: bool) -> BridgeEvent {
     BridgeEvent::WorkspaceAction(WorkspaceActionEvent::Features {
         labels: client.supports_workspace_labels(),
         pinning: supports_pinning(client),
         mark_unread: client.supports_workspace_mark_unread(),
         undo: client.supports_workspace_archive_undo(),
-        local: loopback(endpoint),
+        local,
     })
 }
 
@@ -328,12 +319,24 @@ impl WorkspaceAction {
 }
 
 #[test]
-fn file_manager_requires_a_loopback_endpoint() {
-    for host in ["127.0.0.1:1234", "[::1]:1234", "localhost:1234"] {
-        assert!(loopback(host));
+fn file_manager_requires_a_local_endpoint() {
+    use super::local_workspace_endpoint;
+
+    #[cfg(unix)]
+    for socket in ["/tmp/paseo.sock", "unix:///tmp/paseo.sock"] {
+        assert!(local_workspace_endpoint(socket));
     }
-    for host in ["192.168.0.5:1234", "localhost.example:1234", "0.0.0.0:1234"] {
-        assert!(!loopback(host));
+    for host in ["127.0.0.1:1234", "[::1]:1234", "localhost:1234"] {
+        assert!(local_workspace_endpoint(host));
+    }
+    for host in [
+        "192.168.0.5:1234",
+        "localhost.example:1234",
+        "0.0.0.0:1234",
+        "ssh://localhost",
+        "invalid://localhost",
+    ] {
+        assert!(!local_workspace_endpoint(host));
     }
 }
 

@@ -817,28 +817,34 @@ mod tests {
         req.workspace_id = ws;
         req.command.args = json!({"browserId":id,"ref":"@e1","filePaths":["a.txt"]});
         fake.take_calls();
-        state.row_actions.local = false;
+        state.row_actions.local = crate::bridge::local_workspace_endpoint("192.168.0.5:1234");
         state.start_browser_automation(req.clone());
         assert_eq!(
             reply().outcome.unwrap_err().message,
             "browser_upload is only supported for local workspaces."
         );
         assert!(fake.calls().is_empty());
-        state.row_actions.local = true;
-        state.start_browser_automation(req);
-        assert!(
-            matches!(fake.take_calls().as_slice(), [(_,FakeCall::Evaluate(script))] if script.contains("YWJj") && !script.contains(root.to_str().unwrap()))
-        );
-        state.apply_browser_event(
-            &id,
-            WebviewEvent::Ipc(
-                json!({"paseoAutomation":1,"callId":"upload","ok":true,"result":{}}).to_string(),
-            ),
-        );
-        assert_eq!(
-            reply().outcome.unwrap(),
-            json!({"command":"upload","browserId":id,"ref":"@e1","filePaths":[root.join("a.txt")]})
-        );
+        for endpoint in [
+            "127.0.0.1:1234",
+            #[cfg(unix)]
+            "unix:///tmp/paseo.sock",
+        ] {
+            state.row_actions.local = crate::bridge::local_workspace_endpoint(endpoint);
+            state.start_browser_automation(req.clone());
+            assert!(
+                matches!(fake.take_calls().as_slice(), [(_,FakeCall::Evaluate(script))] if script.contains("YWJj") && !script.contains(root.to_str().unwrap()))
+            );
+            state.apply_browser_event(
+                &id,
+                WebviewEvent::Ipc(
+                    json!({"paseoAutomation":1,"callId":"upload","ok":true,"result":{}}).to_string(),
+                ),
+            );
+            assert_eq!(
+                reply().outcome.unwrap(),
+                json!({"command":"upload","browserId":id,"ref":"@e1","filePaths":[root.join("a.txt")]})
+            );
+        }
         Ok(())
     }
 

@@ -1452,6 +1452,26 @@ fn download_transport(endpoint: &str) -> Option<paseo_client::DaemonTransport> {
     }
 }
 
+pub(crate) fn local_workspace_endpoint(endpoint: &str) -> bool {
+    use paseo_client::DaemonTransport;
+    match download_transport(endpoint) {
+        Some(DaemonTransport::Unix { .. }) => true,
+        Some(DaemonTransport::Tcp { authority, .. }) => {
+            // Only trust literal loopback addresses and the exact localhost name.
+            authority == "localhost"
+                || authority == "[::1]"
+                || authority
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+                || authority
+                    .parse::<std::net::SocketAddr>()
+                    .is_ok_and(|addr| addr.ip().is_loopback())
+                || authority.starts_with("localhost:")
+        }
+        _ => false,
+    }
+}
+
 const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 async fn http_download(
@@ -5454,6 +5474,7 @@ async fn run_connected(
     let (control_commands, control_command_receiver) = tokio_mpsc::channel(16);
     let (control_events, mut control_event_receiver) = tokio_mpsc::channel(16);
     let (composer_commands, composer_command_receiver) = tokio_mpsc::unbounded_channel();
+    let local = local_workspace_endpoint(&composer_connector.endpoint);
     let checkout_connector = composer_connector.clone();
     let lang = &checkout_connector.lang;
     let mut import_listings = JoinSet::new();
@@ -5574,7 +5595,7 @@ async fn run_connected(
     let _ = emit(
         events,
         waker,
-        workspace_actions::features(&events_client, &endpoint),
+        workspace_actions::features(&events_client, local),
     );
     let _ = emit(
         events,
