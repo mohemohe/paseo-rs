@@ -988,6 +988,13 @@ impl ClaudeAgentSession {
         self.control.interrupt(cancel_queued).await
     }
 
+    /// Called by the daemon after its interrupt wait times out, so a Claude that
+    /// never answers the interrupt cannot keep the turn's result deferred or the
+    /// runtime busy.
+    pub fn expire_pending_interrupts(&mut self) {
+        self.control.expire_pending_interrupts();
+    }
+
     pub async fn cancel_message(
         &mut self,
         message_uuid: impl Into<String>,
@@ -2944,6 +2951,118 @@ mod tests {
             drop(input);
             actor.await.unwrap();
         });
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn expired_interrupt_releases_deferred_result_and_pending_work() {
+        let shared = test_shared();
+        shared.set_session_id("session-test");
+        shared.set_state(ClaudeProcessState::Ready {
+            session_id: Some("session-test".to_string()),
+        });
+        let (input, actor_receiver) = unbounded_channel();
+        let (events_sender, events_receiver) = unbounded_channel();
+        let (usage_sender, usage_receiver) = unbounded_channel();
+        let (process_command, _process_command_receiver) = unbounded_channel();
+        let control = test_control(&shared)
+            .with_lifecycle_listener(control_lifecycle_listener(shared.clone(), input.clone()));
+        let actor = tokio::spawn(run_actor(
+            actor_receiver,
+            input.downgrade(),
+            shared.clone(),
+            control.clone(),
+            events_sender,
+            usage_sender,
+            process_command.clone(),
+        ));
+        let mut session = ClaudeAgentSession {
+            launch: test_launch(),
+            control,
+            shared: shared.clone(),
+            events: events_receiver,
+            usage_observations: Some(usage_receiver),
+            uses_daemon_login: false,
+            actor_input: input.clone(),
+            process_command,
+            tasks: vec![actor],
+            closed: false,
+            control_request_timeout: DEFAULT_CONTROL_REQUEST_TIMEOUT,
+        };
+
+        let turn_id = session.send_prompt("work").await.expect("prompt");
+        assert!(matches!(
+            session.process_state(),
+            ClaudeProcessState::InTurn { .. }
+        ));
+        // Claude never answers the interrupt control request.
+        let timed_out =
+            tokio::time::timeout(Duration::from_millis(50), session.interrupt(false)).await;
+        assert!(timed_out.is_err(), "the unanswered interrupt must time out");
+        assert!(shared.has_pending_work());
+
+        // The failed result arriving while the interrupt is pending is deferred.
+        input
+            .send(ActorInput::Frame(error_result_frame(&turn_id)))
+            .unwrap();
+        let mut deferred_events = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !deferred_events
+                .iter()
+                .any(|event| matches!(event, AgentStreamEvent::ThreadStarted { .. }))
+            {
+                deferred_events.push(session.next_event().await.expect("event stream closed"));
+            }
+        })
+        .await
+        .expect("timed out waiting for the deferred result to be translated");
+        while let Some(event) = session.try_next_event() {
+            deferred_events.push(event);
+        }
+        assert!(
+            !deferred_events.iter().any(|event| matches!(
+                event,
+                AgentStreamEvent::TurnCompleted { .. }
+                    | AgentStreamEvent::TurnFailed { .. }
+                    | AgentStreamEvent::TurnCanceled { .. }
+            )),
+            "the terminal result must stay deferred while the interrupt is pending: {deferred_events:?}"
+        );
+        assert_eq!(shared.user_turn_ids(), vec![turn_id.clone()]);
+        assert!(shared.has_pending_work());
+
+        // The daemon's interrupt wait timed out: expire the pending interrupt without
+        // writing anything, releasing the deferred terminal result.
+        session.expire_pending_interrupts();
+        let mut released_events = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let event = session.next_event().await.expect("event stream closed");
+                let terminal = matches!(event, AgentStreamEvent::TurnFailed { .. });
+                released_events.push(event);
+                if terminal {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for the released terminal result");
+        assert!(
+            released_events.iter().any(|event| matches!(
+                event,
+                AgentStreamEvent::TurnFailed { turn_id: Some(id), .. } if *id == turn_id
+            )),
+            "the deferred failure must be released for the turn: {released_events:?}"
+        );
+        assert!(
+            !shared.has_pending_work(),
+            "the expired interrupt must no longer count as pending control work"
+        );
+        assert!(shared.user_turn_ids().is_empty());
+        assert!(matches!(
+            session.process_state(),
+            ClaudeProcessState::Ready { .. }
+        ));
+        drop(input);
     }
 
     #[tokio::test(flavor = "current_thread")]
