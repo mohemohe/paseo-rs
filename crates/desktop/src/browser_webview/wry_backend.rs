@@ -4,8 +4,8 @@ use super::{
 };
 use objc2::rc::Retained;
 use wry::{
-    NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder, WebViewBuilderExtDarwin,
-    WebViewExtMacOS,
+    NewWindowResponse, PageLoadEvent, ProxyConfig, ProxyEndpoint, Rect, WebView, WebViewBuilder,
+    WebViewBuilderExtDarwin, WebViewExtMacOS,
     dpi::{LogicalPosition, LogicalSize},
 };
 
@@ -17,6 +17,18 @@ impl WryWebviewFactory {
     pub fn new(window: rune::WindowHandle) -> Self {
         Self { window }
     }
+}
+
+/// Per-webview proxy configuration requires macOS 14.
+fn proxy_config_supported() -> bool {
+    use objc2_foundation::NSProcessInfo;
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        NSProcessInfo::processInfo()
+            .operatingSystemVersion()
+            .majorVersion
+            >= 14
+    })
 }
 
 fn bounds([x, y, width, height]: [f32; 4]) -> Rect {
@@ -50,6 +62,14 @@ impl BrowserWebviewFactory for WryWebviewFactory {
                 let mut builder = WebViewBuilder::new();
                 if let Some(id) = spec.data_store_identifier {
                     builder = builder.with_data_store_identifier(id);
+                }
+                if let Some(port) = spec.proxy_port
+                    && proxy_config_supported()
+                {
+                    builder = builder.with_proxy_config(ProxyConfig::Socks5(ProxyEndpoint {
+                        host: "127.0.0.1".into(),
+                        port: port.to_string(),
+                    }));
                 }
                 builder
                     .with_url(spec.url.as_deref().unwrap_or("about:blank"))
