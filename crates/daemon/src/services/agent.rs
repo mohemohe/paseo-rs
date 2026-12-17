@@ -450,6 +450,10 @@ struct AgentServiceState {
     /// recipient's inbox, delivery.ts:1134). It outlives the agent's provider sessions, so a
     /// replacement session does not reset it.
     queue_stop_generations: HashMap<String, u64>,
+    /// Agents whose submitted queue batch is awaiting the provider's run start. Upstream
+    /// `delivery.ts` serializes dispatches per recipient: the next flush waits until the
+    /// outcome of the in-flight batch is known.
+    queued_dispatches_in_flight: HashSet<String>,
 }
 
 /// What a queued message's hand-off settled as: accepted once a live session took the queue.
@@ -6538,6 +6542,11 @@ async fn handle_session_command(
             if running {
                 hold_agent_queue(inner.clone(), agent_id).await;
             }
+            // A Stop cancels a run the provider has not admitted yet. Settle its start wait
+            // now so the queued rows leave Dispatching and no late timeout re-holds them.
+            if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
+                live.run_start_waiters.cancel_all();
+            }
             let result = interrupt_active_turn(session).await;
             let _ = respond.send(result.map(|()| running));
             None
@@ -7811,6 +7820,18 @@ async fn flush_agent_queue(
     session: &mut ClaudeAgentSession,
     ack: &mut Option<oneshot::Sender<QueueFlushOutcome>>,
 ) -> QueueFlushOutcome {
+    // A queued batch that was submitted still owns the recipient's dispatch until the
+    // provider admits or rejects its run start. A later flush must not release the next
+    // batch before that outcome is known (upstream delivery.ts serializes per recipient).
+    if inner
+        .state
+        .lock()
+        .await
+        .queued_dispatches_in_flight
+        .contains(agent_id)
+    {
+        return QueueFlushOutcome::Owned;
+    }
     'prepare: loop {
         let running = matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
         let items = match peer_window::ready_rows(&inner, agent_id, running).await {
@@ -7897,6 +7918,7 @@ async fn flush_agent_queue(
         };
         // Keep history reads behind submission and persistence, but never behind
         // an interrupt or process restart.
+        let stop_generation = current_queue_stop_generation(inner.clone(), agent_id).await;
         let mut steered_turn = None;
         let result = if let Err(error) = ready {
             Err(error)
@@ -7932,10 +7954,16 @@ async fn flush_agent_queue(
                 };
                 let started = if matches!(disposition, PromptDisposition::TurnStarted) {
                     let mut state = inner.state.lock().await;
-                    state
-                        .live
-                        .get_mut(agent_id)
-                        .map(|live| live.run_start_waiters.register(turn_id.clone()))
+                    let started = state.live.get_mut(agent_id).map(|live| {
+                        live.run_start_waiters
+                            .register_queued(turn_id.clone(), stop_generation)
+                    });
+                    if started.is_some() {
+                        state
+                            .queued_dispatches_in_flight
+                            .insert(agent_id.to_owned());
+                    }
+                    started
                 } else {
                     None
                 };
@@ -7954,7 +7982,11 @@ async fn flush_agent_queue(
                     .find(|(item, _)| item.source.is_none())
                     .map(|(_, prompt)| prompt.text.as_str());
                 record_user_message(inner.clone(), agent_id, user_text).await;
-                let batch = QueuedDispatchDelivery { items, disposition };
+                let batch = QueuedDispatchDelivery {
+                    items,
+                    disposition,
+                    stop_generation,
+                };
                 match started {
                     Some(started) => {
                         // The actor must keep processing events for the start wait to settle;
@@ -7992,6 +8024,9 @@ async fn flush_agent_queue(
 struct QueuedDispatchDelivery {
     items: Vec<PersistedQueuedMessage>,
     disposition: PromptDisposition,
+    /// Queue stop generation captured before the batch was submitted, so an explicit
+    /// Stop that canceled the start is handed back without reporting a delivery failure.
+    stop_generation: u64,
 }
 
 /// Activates the queued finish watch when the provider accepts the prompt (upstream
@@ -8026,7 +8061,9 @@ async fn complete_queued_dispatch(
     agent_id: &str,
     batch: QueuedDispatchDelivery,
 ) {
-    let QueuedDispatchDelivery { items, disposition } = batch;
+    let QueuedDispatchDelivery {
+        items, disposition, ..
+    } = batch;
     let mut receipt_failed = false;
     for item in &items {
         note_queued_message_delivered(&inner, agent_id, item.id.lossy(), disposition).await;
@@ -8065,14 +8102,40 @@ async fn settle_queued_dispatch_start(
     let Some(inner) = inner.upgrade() else {
         return;
     };
+    let canceled_by_stop = matches!(failure, Err(run_start::RunStartFailure::Canceled))
+        && current_queue_stop_generation(inner.clone(), agent_id).await != batch.stop_generation;
     match failure {
-        Ok(()) => complete_queued_dispatch(inner, agent_id, batch).await,
+        Ok(()) => complete_queued_dispatch(inner.clone(), agent_id, batch).await,
+        Err(run_start::RunStartFailure::Canceled) if canceled_by_stop => {
+            // Upstream `handleDispatchError` when a Stop reached the recipient first: the
+            // Stop already held the queue, so only hand the rows back to queued.
+            let ids = batch.items.iter().map(|item| item.id.clone()).collect();
+            if let Err(error) = revert_agent_queue_dispatching(inner.clone(), agent_id, ids).await {
+                eprintln!("queued message hand-back failed: agent_id={agent_id} error={error}");
+            }
+        }
+        Err(run_start::RunStartFailure::Canceled) => {
+            eprintln!("Agent message delivery canceled: agent_id={agent_id}");
+            let ids = batch.items.iter().map(|item| item.id.clone()).collect();
+            settle_unanswered_queue_dispatch_failure(inner.clone(), agent_id, ids).await;
+        }
         Err(run_start::RunStartFailure::Rejected(error))
         | Err(run_start::RunStartFailure::TimedOut(error)) => {
             eprintln!("Agent message delivery failed: agent_id={agent_id} error={error}");
             let ids = batch.items.iter().map(|item| item.id.clone()).collect();
-            settle_unanswered_queue_dispatch_failure(inner, agent_id, ids).await;
+            settle_unanswered_queue_dispatch_failure(inner.clone(), agent_id, ids).await;
         }
+    }
+    // The outcome is settled: release the recipient's dispatch and let a waiting batch
+    // proceed now that a failure has already held the queue (upstream clears `releasing`).
+    inner
+        .state
+        .lock()
+        .await
+        .queued_dispatches_in_flight
+        .remove(agent_id);
+    if let Some(commands) = session_command_sender(inner, agent_id).await {
+        let _ = commands.send(SessionCommand::FlushPersistedQueue).await;
     }
 }
 
@@ -9700,6 +9763,7 @@ mod tests {
             QueuedDispatchDelivery {
                 items,
                 disposition: PromptDisposition::TurnStarted,
+                stop_generation: 0,
             },
             started,
         )

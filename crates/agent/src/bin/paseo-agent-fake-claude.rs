@@ -750,6 +750,25 @@ fn run() -> Result<(), String> {
                         emit_system_init(user_uuid, true)?;
                     }
                     "result-only" => emit_result(user_uuid, true, false)?,
+                    "reject-first-turn" => {
+                        if first_user_uuid.as_deref() == Some(user_uuid) {
+                            // Refuse the run before it starts (no system init / TurnStarted).
+                            emit_result(user_uuid, false, true)?;
+                        } else {
+                            emit_system_init(user_uuid, true)?;
+                            emit_stream_reply(user_uuid, true, turn_sequence)?;
+                            emit_result(user_uuid, true, false)?;
+                        }
+                    }
+                    "interrupt-before-start" => {
+                        if !interrupted_once && first_user_uuid.as_deref() == Some(user_uuid) {
+                            // Hold the run before its TurnStarted until a Stop interrupts it.
+                        } else {
+                            emit_system_init(user_uuid, true)?;
+                            emit_stream_reply(user_uuid, true, turn_sequence)?;
+                            emit_result(user_uuid, true, false)?;
+                        }
+                    }
                     "metrics" => {
                         emit_stream_reply(user_uuid, true, turn_sequence)?;
                         emit(

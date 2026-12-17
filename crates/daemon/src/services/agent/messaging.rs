@@ -653,10 +653,22 @@ pub(super) async fn settle_turn(
         AgentStreamEvent::TurnCanceled { turn_id, .. } => (turn_id, Notice::Canceled),
         _ => return,
     };
+    // Claude's explicit Stop reports an unidentified cancellation. The pending turn it
+    // names is still waiting for its run start; settle that wait as canceled so the
+    // queued rows leave Dispatching now instead of waiting for the start timeout.
+    let unidentified_cancel = matches!(event, AgentStreamEvent::TurnCanceled { turn_id: None, .. });
     let turn = match turn {
         Some(id) => Some(id.clone()),
         None => steering_turn(inner, id).await,
     };
+    if unidentified_cancel {
+        let stop_generation = current_queue_stop_generation(inner.clone(), id).await;
+        let mut state = inner.state.lock().await;
+        if let Some(live) = state.live.get_mut(id) {
+            live.run_start_waiters
+                .canceled_by_stop(turn.as_deref(), stop_generation);
+        }
+    }
     let turn = if let Some(primary) = turn {
         let mut state = inner.state.lock().await;
         Some(

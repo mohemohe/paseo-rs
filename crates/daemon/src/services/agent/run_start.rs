@@ -10,55 +10,111 @@ use tokio::sync::oneshot;
 /// Upstream `AGENT_RUN_START_TIMEOUT_MS`.
 pub(super) const AGENT_RUN_START_TIMEOUT: Duration = Duration::from_secs(120);
 
-pub(crate) type RunStart = oneshot::Receiver<Result<(), String>>;
+/// How a pending run start settled.
+#[derive(Debug)]
+pub(crate) enum RunStartOutcome {
+    /// The provider started the turn (or completed it without a start event).
+    Started,
+    /// An explicit Stop canceled the run before the provider admitted it.
+    Canceled,
+    /// The provider refused the start.
+    Rejected(String),
+}
+
+pub(crate) type RunStart = oneshot::Receiver<RunStartOutcome>;
+
+struct RunStartWaiter {
+    turn_id: String,
+    /// Stop generation captured when a queued dispatch registered: a Stop that
+    /// increments the agent's generation cancels this start even before its event.
+    stop_generation: Option<u64>,
+    sender: oneshot::Sender<RunStartOutcome>,
+}
 
 #[derive(Default)]
 pub(super) struct RunStartWaiters {
-    waiters: VecDeque<(String, oneshot::Sender<Result<(), String>>)>,
+    waiters: VecDeque<RunStartWaiter>,
 }
 
 impl RunStartWaiters {
     pub(super) fn register(&mut self, turn_id: String) -> RunStart {
         let (sender, receiver) = oneshot::channel();
-        self.waiters.push_back((turn_id, sender));
+        self.waiters.push_back(RunStartWaiter {
+            turn_id,
+            stop_generation: None,
+            sender,
+        });
         receiver
+    }
+
+    pub(super) fn register_queued(&mut self, turn_id: String, stop_generation: u64) -> RunStart {
+        let (sender, receiver) = oneshot::channel();
+        self.waiters.push_back(RunStartWaiter {
+            turn_id,
+            stop_generation: Some(stop_generation),
+            sender,
+        });
+        receiver
+    }
+
+    fn position(&self, turn_id: Option<&str>) -> Option<usize> {
+        match turn_id {
+            Some(id) => self.waiters.iter().position(|waiter| waiter.turn_id == id),
+            None => (!self.waiters.is_empty()).then_some(0),
+        }
     }
 
     pub(super) fn started(&mut self, turn_id: Option<&str>) {
         // A start that names its turn owns only that turn's waiter: a different turn's
         // event must not settle a later waiter. An unnamed start belongs to the oldest waiter.
-        let index = match turn_id {
-            Some(id) => self.waiters.iter().position(|(waiter, _)| waiter == id),
-            None => (!self.waiters.is_empty()).then_some(0),
-        };
-        if let Some(index) = index
-            && let Some((_, sender)) = self.waiters.remove(index)
+        if let Some(index) = self.position(turn_id)
+            && let Some(waiter) = self.waiters.remove(index)
         {
-            let _ = sender.send(Ok(()));
+            let _ = waiter.sender.send(RunStartOutcome::Started);
         }
     }
 
     pub(super) fn completed(&mut self, turn_id: Option<&str>) {
         // A completed turn ran its prompt even when the provider never sent TurnStarted.
         // An unidentified completion belongs to the oldest waiter; a named one must match.
-        let index = match turn_id {
-            Some(id) => self.waiters.iter().position(|(waiter, _)| waiter == id),
-            None => (!self.waiters.is_empty()).then_some(0),
-        };
-        if let Some(index) = index
-            && let Some((_, sender)) = self.waiters.remove(index)
+        if let Some(index) = self.position(turn_id)
+            && let Some(waiter) = self.waiters.remove(index)
         {
-            let _ = sender.send(Ok(()));
+            let _ = waiter.sender.send(RunStartOutcome::Started);
         }
     }
 
     pub(super) fn rejected(&mut self, turn_id: &str, error: String) {
         // A stale turn's rejection must not reject a newer waiter.
-        let Some(index) = self.waiters.iter().position(|(id, _)| id == turn_id) else {
+        let Some(index) = self.position(Some(turn_id)) else {
             return;
         };
-        if let Some((_, sender)) = self.waiters.remove(index) {
-            let _ = sender.send(Err(error));
+        if let Some(waiter) = self.waiters.remove(index) {
+            let _ = waiter.sender.send(RunStartOutcome::Rejected(error));
+        }
+    }
+
+    /// An unidentified cancellation settles a queued start only when a Stop reached the
+    /// agent since that batch was submitted; a stale cancellation must not cancel a newer run.
+    pub(super) fn canceled_by_stop(&mut self, turn_id: Option<&str>, stop_generation: u64) {
+        let Some(index) = self.position(turn_id) else {
+            return;
+        };
+        if !self.waiters[index]
+            .stop_generation
+            .is_some_and(|dispatched| dispatched != stop_generation)
+        {
+            return;
+        }
+        if let Some(waiter) = self.waiters.remove(index) {
+            let _ = waiter.sender.send(RunStartOutcome::Canceled);
+        }
+    }
+
+    /// A Stop cancels the run before the provider admits it, settling every pending start.
+    pub(super) fn cancel_all(&mut self) {
+        for waiter in self.waiters.drain(..) {
+            let _ = waiter.sender.send(RunStartOutcome::Canceled);
         }
     }
 
@@ -76,6 +132,7 @@ impl RunStartWaiters {
 }
 
 pub(super) enum RunStartFailure {
+    Canceled,
     Rejected(String),
     TimedOut(String),
 }
@@ -87,8 +144,9 @@ pub(super) async fn wait_for_run_start_detailed(
     timeout: Duration,
 ) -> Result<(), RunStartFailure> {
     match tokio::time::timeout(timeout, started).await {
-        Ok(Ok(Ok(()))) => Ok(()),
-        Ok(Ok(Err(error))) => Err(RunStartFailure::Rejected(error)),
+        Ok(Ok(RunStartOutcome::Started)) => Ok(()),
+        Ok(Ok(RunStartOutcome::Canceled)) => Err(RunStartFailure::Canceled),
+        Ok(Ok(RunStartOutcome::Rejected(error))) => Err(RunStartFailure::Rejected(error)),
         Ok(Err(_)) => Err(RunStartFailure::Rejected(format!(
             "Agent {agent_id} run finished before starting"
         ))),
@@ -108,6 +166,9 @@ pub(super) async fn wait_for_run_start(
     wait_for_run_start_detailed(started, provider, agent_id, timeout)
         .await
         .map_err(|failure| match failure {
+            RunStartFailure::Canceled => {
+                format!("Agent {agent_id} run was canceled before starting")
+            }
             RunStartFailure::Rejected(error) | RunStartFailure::TimedOut(error) => error,
         })
 }
@@ -134,7 +195,10 @@ mod tests {
         waiters.started(Some("turn-1"));
         assert_eq!(waiters.waiters.len(), 1);
         assert_eq!(
-            waiters.waiters.front().map(|(id, _)| id.as_str()),
+            waiters
+                .waiters
+                .front()
+                .map(|waiter| waiter.turn_id.as_str()),
             Some("turn-2")
         );
         waiters.started(Some("turn-2"));
@@ -156,7 +220,10 @@ mod tests {
         );
         assert_eq!(waiters.waiters.len(), 1);
         assert_eq!(
-            waiters.waiters.front().map(|(id, _)| id.as_str()),
+            waiters
+                .waiters
+                .front()
+                .map(|waiter| waiter.turn_id.as_str()),
             Some("turn-2")
         );
     }
@@ -199,7 +266,10 @@ mod tests {
         );
         assert_eq!(waiters.waiters.len(), 1);
         assert_eq!(
-            waiters.waiters.front().map(|(id, _)| id.as_str()),
+            waiters
+                .waiters
+                .front()
+                .map(|waiter| waiter.turn_id.as_str()),
             Some("turn-2")
         );
     }
@@ -249,6 +319,7 @@ mod tests {
         waiters.rejected("turn-1", "boom".to_owned());
         match wait_for_run_start_detailed(started, "claude", "a1", Duration::from_secs(1)).await {
             Err(RunStartFailure::Rejected(error)) => assert_eq!(error, "boom"),
+            Err(RunStartFailure::Canceled) => panic!("unexpected cancellation"),
             Err(RunStartFailure::TimedOut(error)) => panic!("unexpected timeout: {error}"),
             Ok(()) => panic!("expected rejection"),
         }
@@ -264,7 +335,51 @@ mod tests {
                 "claude run did not start within 1 seconds (phase: run start)"
             ),
             Err(RunStartFailure::Rejected(error)) => panic!("unexpected rejection: {error}"),
+            Err(RunStartFailure::Canceled) => panic!("unexpected cancellation"),
             Ok(()) => panic!("expected timeout"),
+        }
+    }
+
+    #[tokio::test]
+    async fn canceled_without_id_resolves_oldest_stopped_waiter() {
+        let mut waiters = RunStartWaiters::default();
+        let first = waiters.register_queued("turn-1".to_owned(), 0);
+        let second = waiters.register_queued("turn-2".to_owned(), 1);
+        waiters.canceled_by_stop(None, 1);
+        match wait_for_run_start_detailed(first, "claude", "a1", Duration::from_secs(1)).await {
+            Err(RunStartFailure::Canceled) => {}
+            Err(RunStartFailure::Rejected(error)) => panic!("unexpected rejection: {error}"),
+            Err(RunStartFailure::TimedOut(error)) => panic!("unexpected timeout: {error}"),
+            Ok(()) => panic!("expected cancellation"),
+        }
+        // A batch submitted after the Stop is not canceled by its stale cancellation.
+        waiters.canceled_by_stop(None, 1);
+        assert_eq!(
+            waiters
+                .waiters
+                .front()
+                .map(|waiter| waiter.turn_id.as_str()),
+            Some("turn-2")
+        );
+        waiters.cancel_all();
+        assert_eq!(
+            wait_for_run_start(second, "claude", "a1", AGENT_RUN_START_TIMEOUT).await,
+            Err("Agent a1 run was canceled before starting".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_cancels_every_pending_start() {
+        let mut waiters = RunStartWaiters::default();
+        let first = waiters.register("turn-1".to_owned());
+        let second = waiters.register("turn-2".to_owned());
+        waiters.cancel_all();
+        assert!(waiters.waiters.is_empty());
+        for started in [first, second] {
+            assert_eq!(
+                wait_for_run_start(started, "claude", "a1", AGENT_RUN_START_TIMEOUT).await,
+                Err("Agent a1 run was canceled before starting".to_owned())
+            );
         }
     }
 }
