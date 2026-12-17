@@ -3214,14 +3214,15 @@ fn plugin_sidebar_navigation_tracks_page_and_handles_removal() {
 fn plugin_panel_location_prefers_supported_request_then_workspace_then_first() {
     use crate::plugin_panel::resolve_panel_location;
     let both = ["explorer".to_owned(), "workspace".to_owned()];
-    assert_eq!(resolve_panel_location(&both, Some("explorer")), "explorer");
-    assert_eq!(resolve_panel_location(&both, None), "workspace");
-    assert_eq!(resolve_panel_location(&both, Some("unknown")), "workspace");
     assert_eq!(
-        resolve_panel_location(&both[..1], Some("workspace")),
-        "explorer"
+        resolve_panel_location(&both, Some("explorer")),
+        Some("explorer")
     );
-    assert_eq!(resolve_panel_location(&[], None), "workspace");
+    assert_eq!(resolve_panel_location(&both, None), Some("workspace"));
+    assert_eq!(resolve_panel_location(&both, Some("unknown")), None);
+    assert_eq!(resolve_panel_location(&both[..1], Some("workspace")), None);
+    assert_eq!(resolve_panel_location(&both[..1], None), Some("explorer"));
+    assert_eq!(resolve_panel_location(&[], None), Some("workspace"));
 }
 
 #[test]

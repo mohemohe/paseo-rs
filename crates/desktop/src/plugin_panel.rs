@@ -108,18 +108,21 @@ fn check_app_requirements(
 pub(crate) fn resolve_panel_location<'a>(
     locations: &'a [String],
     requested: Option<&str>,
-) -> &'a str {
-    locations
-        .iter()
-        .find(|location| Some(location.as_str()) == requested)
-        .or_else(|| {
-            locations
-                .iter()
-                .find(|location| location.as_str() == "workspace")
-        })
-        .or_else(|| locations.first())
-        .map(String::as_str)
-        .unwrap_or("workspace")
+) -> Option<&'a str> {
+    if let Some(requested) = requested {
+        return locations
+            .iter()
+            .map(String::as_str)
+            .find(|&location| location == requested);
+    }
+    Some(
+        locations
+            .iter()
+            .find(|location| location.as_str() == "workspace")
+            .or_else(|| locations.first())
+            .map(String::as_str)
+            .unwrap_or("workspace"),
+    )
 }
 
 const EVENT_POLL: Duration = Duration::from_millis(20);
@@ -1311,9 +1314,15 @@ impl SupervisorState {
                         else {
                             continue;
                         };
-                        let location =
+                        let Some(resolved) =
                             resolve_panel_location(&panel.locations, location.as_deref())
-                                .to_owned();
+                        else {
+                            eprintln!(
+                                "Workspace panel {panel_id} does not support {} location",
+                                location.as_deref().unwrap_or("any")
+                            );
+                            continue;
+                        };
                         let _ = emit(
                             &self.events,
                             &self.waker,
@@ -1323,7 +1332,7 @@ impl SupervisorState {
                                 workspace_id,
                                 agent_id,
                                 agent_panel: panel.context == "agent",
-                                location,
+                                location: resolved.to_owned(),
                             },
                         );
                     }

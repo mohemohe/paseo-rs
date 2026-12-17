@@ -3767,20 +3767,33 @@ fn open_panel(args: &[JsValue], action: PanelAction, context: &mut Context) -> J
         // Command callbacks use the selected workspace and only accept a location.
         PanelAction::WorkspaceCommand => (None, None),
     };
-    let location =
-        option("location")?.filter(|value| matches!(value.as_str(), "workspace" | "explorer"));
-    let state = HostStateHandle::get(context)?;
-    let (known, shared) = {
-        let state = state.0.borrow();
-        (
-            state.workspace_panels.contains_key(&panel_id),
-            state.shared.clone(),
-        )
+    let requested = match args.get(1).and_then(|value| value.as_object()) {
+        Some(options) => options.get(js_string!("location"), context)?,
+        None => JsValue::undefined(),
     };
-    if !known {
-        eprintln!("Ignoring openPanel for unknown workspace panel {panel_id:?}");
-        return Ok(JsValue::undefined());
-    }
+    let location = if requested.is_null_or_undefined() {
+        None
+    } else {
+        Some(requested.to_string(context)?.to_std_string_escaped())
+    };
+    let state = HostStateHandle::get(context)?;
+    let shared = {
+        let state = state.0.borrow();
+        let Some(panel) = state.workspace_panels.get(&panel_id) else {
+            eprintln!("Ignoring openPanel for unknown workspace panel {panel_id:?}");
+            return Ok(JsValue::undefined());
+        };
+        if let Some(location) = &location
+            && (!requested.is_string() || !panel.metadata.locations.contains(location))
+        {
+            return Err(JsNativeError::error()
+                .with_message(format!(
+                    "Workspace panel {panel_id} does not support {location} location"
+                ))
+                .into());
+        }
+        state.shared.clone()
+    };
     emit_event(
         &shared,
         PluginUiEvent::OpenPanelRequested {
