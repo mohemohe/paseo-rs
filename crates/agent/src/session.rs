@@ -746,6 +746,11 @@ impl ClaudeAgentSession {
         self.events.try_recv().ok()
     }
 
+    /// How many provider events are already received and waiting to be drained.
+    pub fn received_event_count(&self) -> usize {
+        self.events.len()
+    }
+
     /// Send a prompt. Text, base64 images and rendered attachments are sent
     /// as `message.content` blocks like upstream's `toSdkUserMessage`.
     /// Store the returned provider user UUID with the submitted prompt for rewind.
@@ -3070,6 +3075,44 @@ mod tests {
                 session_id: Some(ref session_id)
             } if session_id.as_str() == "session-test"
         ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn received_event_count_tracks_buffered_events() {
+        let shared = test_shared();
+        let control = test_control(&shared);
+        let (actor_input, actor_receiver) = unbounded_channel();
+        drop(actor_receiver);
+        let (event_sender, events) = unbounded_channel();
+        let (process_command, _process_receiver) = unbounded_channel();
+        let mut session = ClaudeAgentSession {
+            launch: test_launch(),
+            control,
+            shared,
+            events,
+            usage_observations: None,
+            uses_daemon_login: false,
+            actor_input,
+            process_command,
+            tasks: Vec::new(),
+            closed: false,
+            control_request_timeout: DEFAULT_CONTROL_REQUEST_TIMEOUT,
+        };
+        assert_eq!(session.received_event_count(), 0);
+        for turn in ["turn-1", "turn-2"] {
+            event_sender
+                .send(AgentStreamEvent::TurnStarted {
+                    provider: "claude".to_owned(),
+                    turn_id: Some(turn.to_owned()),
+                })
+                .unwrap();
+        }
+        assert_eq!(session.received_event_count(), 2);
+        assert!(session.try_next_event().is_some());
+        assert_eq!(session.received_event_count(), 1);
+        assert!(session.try_next_event().is_some());
+        assert!(session.try_next_event().is_none());
+        assert_eq!(session.received_event_count(), 0);
     }
 
     #[tokio::test(flavor = "current_thread")]

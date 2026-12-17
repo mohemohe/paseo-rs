@@ -3749,3 +3749,102 @@ async fn steer_after_interrupt_joins_replacement_not_canceled_prompt() {
     wait_for_agent_status(&mut client, &id, "idle").await;
     shutdown_cleanly(handle).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_interrupt_keeps_still_queued_prompt_delivered() {
+    let Some(_) = require_fake_claude("late_interrupt_keeps_still_queued_prompt_delivered") else {
+        return;
+    };
+    let (_home, workdir, handle) = start_fake_daemon().await;
+    let mut client = connect_with_hello(handle.local_addr()).await;
+    let cwd = workdir.path().to_string_lossy().into_owned();
+    let record = workdir.path().join("fake-claude-record");
+    let mut create = create_agent_message(
+        "create-late-still-queued",
+        &cwd,
+        "interrupt-late-queued-starts",
+        None,
+    );
+    create["env"]["PASEO_FAKE_CLAUDE_RECORD_DIR"] = json!(record);
+    let id = create_agent_with_message(&mut client, "create-late-still-queued", create).await;
+
+    send_prompt_with_message_id_and_behavior(
+        &mut client,
+        "send-x",
+        &id,
+        "prompt x",
+        None,
+        Some("interrupt"),
+    )
+    .await;
+    let x_response = receive_send_response(&mut client, "send-x").await;
+    assert_eq!(x_response["payload"]["accepted"], true, "{x_response}");
+    wait_for_recorded_user_frames(&record, 1).await;
+
+    // A is submitted while X runs but stays unstarted; C interrupts and Claude reports A as
+    // still queued. A must keep its start wait and run later instead of being reported failed.
+    send_prompt_with_message_id_and_behavior(
+        &mut client,
+        "send-a",
+        &id,
+        "prompt a",
+        None,
+        Some("interrupt"),
+    )
+    .await;
+    wait_for_recorded_user_frames(&record, 2).await;
+    send_prompt_with_message_id_and_behavior(
+        &mut client,
+        "send-c",
+        &id,
+        "prompt c",
+        None,
+        Some("interrupt"),
+    )
+    .await;
+    wait_for_recorded_user_frames(&record, 3).await;
+
+    let mut responses = std::collections::HashMap::new();
+    while !(responses.contains_key("send-a") && responses.contains_key("send-c")) {
+        let message = bounded(receive_session_message(&mut client)).await;
+        if message.get("type").and_then(Value::as_str) == Some("send_agent_message_response")
+            && let Some(request_id) = message
+                .pointer("/payload/requestId")
+                .and_then(Value::as_str)
+        {
+            responses.insert(request_id.to_owned(), message.clone());
+        }
+    }
+    let a_response = &responses["send-a"];
+    assert_eq!(
+        a_response
+            .pointer("/payload/accepted")
+            .and_then(Value::as_bool),
+        Some(true),
+        "the still queued prompt started later and must succeed: {a_response}"
+    );
+    assert!(
+        a_response
+            .pointer("/payload/error")
+            .is_some_and(Value::is_null),
+        "{a_response}"
+    );
+    let c_response = &responses["send-c"];
+    assert_eq!(
+        c_response
+            .pointer("/payload/accepted")
+            .and_then(Value::as_bool),
+        Some(true),
+        "{c_response}"
+    );
+    assert!(
+        c_response
+            .pointer("/payload/error")
+            .is_some_and(Value::is_null),
+        "{c_response}"
+    );
+    assert_eq!(recorded_user_prompts(&record, "prompt a"), 1);
+    assert_eq!(recorded_user_prompts(&record, "prompt c"), 1);
+    wait_for_agent_status(&mut client, &id, "idle").await;
+    shutdown_cleanly(handle).await;
+}
