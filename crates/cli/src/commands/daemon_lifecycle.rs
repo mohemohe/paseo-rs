@@ -11,7 +11,10 @@ use serde_json::json;
 use tokio::time::sleep;
 
 use super::daemon::live_lock;
-use crate::home::{DaemonTarget, GlobalOptions, select_daemon_target};
+use crate::client::{ClientError, DaemonClient};
+use crate::home::{
+    DaemonTarget, GlobalOptions, display_host, resolve_connection_target, select_daemon_target,
+};
 use crate::output::{CliError, QuietId, print_output};
 
 const POLL: Duration = Duration::from_millis(100);
@@ -28,6 +31,12 @@ pub(super) fn start_command() -> Command {
     Command::new("start")
         .about("Start the local daemon from persistent configuration")
         .arg(seconds("timeout", "600"))
+}
+
+pub(super) fn restart_command() -> Command {
+    Command::new("restart")
+        .about("Restart the selected daemon worker, retaining its supervisor launch")
+        .arg(seconds("timeout", "600").help("Replacement readiness deadline"))
 }
 
 pub(super) fn stop_command() -> Command {
@@ -160,6 +169,120 @@ pub(super) async fn start(args: &ArgMatches, global: &GlobalOptions) -> Result<(
             lock.pid,
             path.display()
         );
+    })
+}
+
+async fn worker_status(
+    client: &mut DaemonClient,
+    limit: Duration,
+) -> Result<(u32, Option<String>), CliError> {
+    let id = paseo_client::new_request_id();
+    match client
+        .request_with_timeout(paseo_client::daemon_status_request(&id, true), &id, limit)
+        .await
+        .map_err(ClientError::into_cli_error)?
+    {
+        SessionOutboundMessage::DaemonGetStatusResponse { payload } => {
+            Ok((payload.pid, payload.started_at.as_value().cloned()))
+        }
+        _ => Err(CliError::unknown("Unexpected daemon status response")),
+    }
+}
+
+pub(super) async fn restart(args: &ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
+    let target = select_daemon_target(global, false)?;
+    let limit = timeout(args, "timeout")?;
+    let (label, supervisor_pid) = match &target {
+        DaemonTarget::Instance { home } => {
+            let lock = live_lock(home)?.ok_or_else(|| {
+                CliError::new(
+                    "DAEMON_NOT_RUNNING",
+                    format!("Daemon is not running for {}.", home.display()),
+                )
+            })?;
+            (format!("home {}", home.display()), Some(lock.pid))
+        }
+        DaemonTarget::Endpoint { host } => (display_host(host).to_owned(), None),
+    };
+    let peer = resolve_connection_target(&target)?;
+    let mut acknowledged = false;
+    let mut last = "No replacement worker observed".to_owned();
+    let restart_worker = async {
+        let mut client = DaemonClient::connect(&peer.listen, &peer.client_home, limit)
+            .await
+            .map_err(ClientError::into_cli_error)?;
+        let server_id = client.server_info().server_id.clone();
+        let previous = worker_status(&mut client, limit).await?;
+        let id = paseo_client::new_request_id();
+        let request = paseo_client::restart_server_request(&id, Some("cli_restart".into()), None);
+        match client
+            .request_with_timeout(request, &id, limit)
+            .await
+            .map_err(ClientError::into_cli_error)
+        {
+            Ok(SessionOutboundMessage::OtherStatus { payload })
+                if matches!(payload.restart_requested(), Some(Ok(_))) =>
+            {
+                acknowledged = true
+            }
+            Ok(_) => return Err(CliError::unknown("Unexpected daemon restart response")),
+            Err(e) if e.code == "DAEMON_UNREACHABLE" => last = e.message,
+            Err(e) => return Err(e),
+        }
+        client.close().await;
+        loop {
+            // Shutdown removes the lock before startup republishes the listener.
+            let listen = match &target {
+                DaemonTarget::Instance { home } => {
+                    let Some(address) = live_lock(home)?.and_then(|lock| lock.listen) else {
+                        sleep(POLL).await;
+                        continue;
+                    };
+                    crate::home::normalize_host_target(&address)?
+                }
+                DaemonTarget::Endpoint { .. } => peer.listen.clone(),
+            };
+            let probe = async {
+                let mut client =
+                    DaemonClient::connect(&listen, &peer.client_home, Duration::from_secs(1))
+                        .await
+                        .map_err(ClientError::into_cli_error)?;
+                if client.server_info().server_id != server_id {
+                    return Err(CliError::new(
+                        "DAEMON_REPLACED",
+                        "Connected peer identity changed",
+                    ));
+                }
+                let status = worker_status(&mut client, limit).await;
+                client.close().await;
+                status
+            };
+            match probe.await {
+                // In-process restarts retain the PID. Reject a probe racing the old worker.
+                Ok(current) if current != previous || previous.1.is_none() => {
+                    return Ok((previous.0, current.0));
+                }
+                Ok(_) => (),
+                Err(e)
+                    if matches!(
+                        e.code.as_str(),
+                        "DAEMON_UNREACHABLE" | "DAEMON_REQUEST_TIMEOUT" | "DAEMON_CONNECTION_LOST"
+                    ) =>
+                {
+                    last = e.message
+                }
+                Err(e) => return Err(e),
+            }
+            sleep(POLL).await;
+        }
+    };
+    let (previous, current) = tokio::time::timeout(limit, restart_worker).await.map_err(|_| CliError::new("RESTART_NOT_CONFIRMED", format!(
+        "Replacement was not confirmed for {label}. Restart acknowledged: {acknowledged}. Last observation: {last}"
+    )))??;
+    let data = json!({"action":"restarted","target":label,"supervisorPid":supervisor_pid,
+        "previousWorkerPid":previous,"workerPid":current,"acknowledged":acknowledged});
+    print_output(&data, QuietId::Field("action"), || {
+        println!("Restarted worker {previous} → {current} at {label}. Supervisor launch retained.");
     })
 }
 

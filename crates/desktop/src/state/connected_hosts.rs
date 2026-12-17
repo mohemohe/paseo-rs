@@ -399,9 +399,59 @@ pub(crate) fn open_add_host(state: &mut State) {
     }
 }
 
+fn normalize_connected_host(input: &str) -> String {
+    let Some((scheme, rest)) = input.trim().split_once("://") else {
+        return input.to_owned();
+    };
+    let (scheme, port) = if scheme.eq_ignore_ascii_case("https") {
+        ("wss", 443)
+    } else if scheme.eq_ignore_ascii_case("http") {
+        ("ws", 80)
+    } else {
+        return input.to_owned();
+    };
+    if rest.contains(['\r', '\n', '\0']) || rest.contains("#connect=") || rest.contains("#offer=") {
+        return input.to_owned();
+    }
+
+    // The direct form extracts host fields, not a custom WebSocket path.
+    let rest = rest.split_once('#').map_or(rest, |(head, _)| head);
+    let (address, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let authority = address.split_once('/').map_or(address, |(host, _)| host);
+    let (userinfo, host) = authority.rsplit_once('@').unwrap_or(("", authority));
+    let mut target = format!("{scheme}://{host}");
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        target = format!("{scheme}://[{host}]:{port}");
+    } else if host.ends_with(']') || !host.contains(':') {
+        target.push_str(&format!(":{port}"));
+    }
+
+    // Leave percent escapes for the client to decode once. In userinfo, + and &
+    // are literal characters, whereas in the query they have special meaning.
+    let password = query
+        .split('&')
+        .map(|pair| pair.split_once('=').unwrap_or((pair, "")))
+        .find(|(key, _)| *key == "password")
+        .map(|(_, value)| value)
+        .filter(|value| !value.is_empty());
+    if let Some(value) = password {
+        target.push_str("?password=");
+        target.push_str(value);
+    } else if let Some((_, value)) = userinfo.split_once(':').filter(|(_, v)| !v.is_empty()) {
+        target.push_str("?password=");
+        target.push_str(
+            &value
+                .replace('+', "%2B")
+                .replace('&', "%26")
+                .replace(' ', "%20"),
+        );
+    }
+    target
+}
+
 pub(crate) fn submit_connected_host(state: &mut State) {
     let form = &state.host_management;
-    let connection = form.connection.text.trim().to_owned();
+    let connection = normalize_connected_host(form.connection.text.trim());
     if connection.is_empty() {
         return;
     }
@@ -473,4 +523,53 @@ pub(crate) fn sample_connected_hosts() -> Vec<ConnectedHost> {
         },
     )
     .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_connected_host;
+    use paseo_client::parse_daemon_endpoint;
+
+    #[test]
+    fn direct_urls_use_scheme_defaults_and_ignore_paths() {
+        for (input, expected) in [
+            ("https://host", "wss://host:443"),
+            ("http://host///", "ws://host:80"),
+            ("HTTPS://host:8443/path?ssl=false#frag", "wss://host:8443"),
+            ("http://[::1]:443/?ssl=true", "ws://[::1]:443"),
+            ("https://[::1]/", "wss://[::1]:443"),
+        ] {
+            let target = normalize_connected_host(input);
+            assert_eq!(target, expected);
+            assert!(parse_daemon_endpoint(&target).is_ok());
+        }
+    }
+
+    #[test]
+    fn direct_password_round_trips_through_client() {
+        for (input, expected) in [
+            ("https://user:p%40ss+&:word@host/", Some("p@ss+&:word")),
+            (
+                "http://u:old@host/path?password=new+%26%2520",
+                Some("new &%20"),
+            ),
+            ("https://u:fallback@host?password=", Some("fallback")),
+            ("https://user@host", None),
+        ] {
+            let endpoint = parse_daemon_endpoint(&normalize_connected_host(input)).unwrap();
+            assert_eq!(endpoint.password.as_deref(), expected);
+        }
+    }
+
+    #[test]
+    fn other_targets_pass_through() {
+        for input in [
+            "host:6767",
+            "tcp://host:443?ssl=true",
+            "ws://host/path",
+            "https://host/#offer=x",
+        ] {
+            assert_eq!(normalize_connected_host(input), input);
+        }
+    }
 }

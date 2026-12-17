@@ -31,34 +31,34 @@ pub(super) fn live_lock(home: &Path) -> Result<Option<PidLockInfo>, CliError> {
     }
 }
 
+const REMOVED_FLAGS: [&str; 2] = ["port", "listen"];
+
+fn launch_command(command: Command) -> Command {
+    command.args(REMOVED_FLAGS.map(|name| {
+        Arg::new(name)
+            .long(name)
+            .hide(true)
+            .allow_negative_numbers(true)
+    }))
+}
+
 pub fn command() -> Command {
     Command::new("daemon")
         .about("Manage the Paseo daemon")
         .subcommand_required(true)
         .arg_required_else_help(true)
-        .subcommand(
+        .subcommand(launch_command(
             Command::new("run")
                 .about("Run a local daemon in the foreground")
                 .arg(
                     Arg::new("managed")
                         .long("managed")
                         .hide(true)
-                        .conflicts_with("listen")
                         .action(ArgAction::SetTrue),
-                )
-                .arg(
-                    Arg::new("listen")
-                        .long("listen")
-                        .value_name("listen")
-                        .help(
-                            "TCP listener list or Unix socket path; overrides PASEO_LISTEN, \
-                             config.json daemon.listen, and 127.0.0.1:${PORT:-6767}",
-                        )
-                        .num_args(1)
-                        .action(ArgAction::Set),
                 ),
-        )
-        .subcommand(super::daemon_lifecycle::start_command())
+        ))
+        .subcommand(launch_command(super::daemon_lifecycle::start_command()))
+        .subcommand(launch_command(super::daemon_lifecycle::restart_command()))
         .subcommand(super::daemon_lifecycle::stop_command())
         .subcommand(Command::new("status").about("Observe the selected daemon"))
         .subcommand(super::daemon_config::command())
@@ -76,7 +76,20 @@ pub fn command() -> Command {
 }
 
 pub async fn run(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
+    if let Some(("run" | "start" | "restart", args)) = matches.subcommand() {
+        for flag in REMOVED_FLAGS {
+            if args.contains_id(flag) {
+                return Err(CliError::new(
+                    "REMOVED_LAUNCH_OPTION",
+                    format!(
+                        "--{flag} was removed. Use paseo daemon config set daemon.listen <value> --home <path>, then start or restart. Deployment environment overrides belong to paseo daemon run."
+                    ),
+                ));
+            }
+        }
+    }
     match matches.subcommand() {
+        Some(("restart", args)) => super::daemon_lifecycle::restart(args, global).await,
         Some(("run", submatches)) => run_foreground(submatches, global).await,
         Some(("start", args)) => super::daemon_lifecycle::start(args, global).await,
         Some(("stop", args)) => super::daemon_lifecycle::stop(args, global).await,
@@ -90,16 +103,12 @@ pub async fn run(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(
     }
 }
 
-fn launch_options(
-    managed: bool,
-    cli_listen: Option<&str>,
-    env: impl Fn(&str) -> Option<String>,
-) -> DaemonLaunchOptions {
+fn launch_options(managed: bool, env: impl Fn(&str) -> Option<String>) -> DaemonLaunchOptions {
     if managed {
         return DaemonLaunchOptions::default();
     }
     DaemonLaunchOptions {
-        listen_override: cli_listen.is_some() || env("PASEO_LISTEN").is_some(),
+        listen_override: env("PASEO_LISTEN").is_some(),
         password_env: env("PASEO_PASSWORD"),
         request_policy_env: RequestPolicyEnv {
             hostnames: env("PASEO_HOSTNAMES").or_else(|| env("PASEO_ALLOWED_HOSTS")),
@@ -121,16 +130,21 @@ async fn run_foreground(
         ));
     };
     let managed = matches.get_flag("managed");
-    let cli_listen = matches.get_one::<String>("listen").map(String::as_str);
-    let mut listen = if managed {
-        configured_listen(&home)?
-    } else {
-        resolve_run_listen(&home, cli_listen, env_var_raw)?
-    };
-    let options = launch_options(managed, cli_listen, env_var_raw);
+    let mut previous = None;
+    let options = launch_options(managed, env_var_raw);
     let shutdown = wait_for_shutdown_signal();
     tokio::pin!(shutdown);
     loop {
+        let resolved = if managed {
+            configured_listen(&home)?
+        } else {
+            resolve_run_listen(&home, env_var_raw)?
+        };
+        // Keep allocated ports and live extra listeners only for an unchanged launch.
+        let listen = match previous {
+            Some((prior, bound)) if prior == resolved => bound,
+            _ => resolved.clone(),
+        };
         let handle = start_daemon_with_options(
             RuntimeDaemonConfig {
                 paseo_home: home.clone(),
@@ -153,8 +167,7 @@ async fn run_foreground(
                 true
             }
         };
-        // Preserve the allocated port and any live Tailscale changes made since startup.
-        listen = handle.restart_listen();
+        previous = Some((resolved, handle.restart_listen()));
         handle.shutdown().await.map_err(|error| {
             CliError::unknown(format!("failed to stop daemon cleanly: {error}"))
         })?;
@@ -166,7 +179,7 @@ async fn run_foreground(
 }
 
 /// Resolve the `daemon run` listen string with upstream precedence
-/// (`packages/server/src/server/config.ts:467-483`): `--listen`, then
+/// (`packages/server/src/server/config.ts:467-483`):
 /// `PASEO_LISTEN`, then `config.json` `daemon.listen`, then
 /// `127.0.0.1:${PORT ?? 6767}`. `daemon run` is upstream's foreground
 /// "deployment" launch, which keeps `PASEO_LISTEN`/`PORT` in the daemon
@@ -175,11 +188,10 @@ async fn run_foreground(
 /// file fails startup even when a higher-precedence override is present.
 fn resolve_run_listen(
     home: &Path,
-    cli_listen: Option<&str>,
     env_var: impl Fn(&str) -> Option<String>,
 ) -> Result<String, CliError> {
     let config = read_config(home)?;
-    Ok(resolve_listen_address(cli_listen, env_var, &config))
+    Ok(resolve_listen_address(None, env_var, &config))
 }
 
 fn configured_listen(home: &Path) -> Result<String, CliError> {
@@ -301,8 +313,8 @@ async fn status(global: &GlobalOptions) -> Result<(), CliError> {
                 "pid",
                 "startedAt",
                 "listen",
-                "hostname",
                 "serverId",
+                "hostname",
                 "configuredListen",
                 "localDaemon",
                 "desktopManaged",
@@ -314,6 +326,8 @@ async fn status(global: &GlobalOptions) -> Result<(), CliError> {
             "workerPid",
             "daemonNode",
             "providers",
+            "tailscale",
+            "extraListeners",
             "connectedDaemon",
             "note",
         ]) {
@@ -360,6 +374,12 @@ async fn probe(listen: &str, home: &Path, data: &mut Value) -> Result<(), CliErr
             data["workerPid"] = json!(payload.pid);
             data["daemonNode"] = json!(payload.node_path);
             data["providers"] = json!(payload.providers);
+            if let Some(tailscale) = payload.tailscale {
+                data["tailscale"] = tailscale;
+            }
+            if let Some(listeners) = payload.extra_listeners {
+                data["extraListeners"] = listeners;
+            }
         }
         result => {
             let failure = match result {
@@ -409,17 +429,13 @@ mod tests {
             ("PASEO_ALLOWED_HOSTS", "fallback.example"),
             ("PASEO_CORS_ORIGINS", "*"),
         ]);
-        let managed = launch_options(true, None, &vars).request_policy_env;
+        let managed = launch_options(true, &vars).request_policy_env;
         assert!(managed.hostnames.is_none());
         assert!(managed.cors_origins.is_none());
-        let run = launch_options(false, None, vars).request_policy_env;
+        let run = launch_options(false, vars).request_policy_env;
         assert_eq!(run.hostnames.as_deref(), Some("primary.example"));
         assert_eq!(run.cors_origins.as_deref(), Some("*"));
-        let fallback = launch_options(
-            false,
-            None,
-            env(&[("PASEO_ALLOWED_HOSTS", "fallback.example")]),
-        );
+        let fallback = launch_options(false, env(&[("PASEO_ALLOWED_HOSTS", "fallback.example")]));
         assert_eq!(
             fallback.request_policy_env.hostnames.as_deref(),
             Some("fallback.example")
@@ -427,54 +443,46 @@ mod tests {
     }
 
     #[test]
-    fn listen_flag_has_highest_precedence() {
-        let home = home_with_config(Some(CONFIG_WITH_LISTEN));
-        let listen = resolve_run_listen(home.path(), Some("127.0.0.1:7000"), env(ALL_ENV))
-            .expect("resolve listen");
-        assert_eq!(listen, "127.0.0.1:7000");
-    }
-
-    #[test]
     fn paseo_listen_env_overrides_config_and_port() {
         let home = home_with_config(Some(CONFIG_WITH_LISTEN));
-        let listen = resolve_run_listen(home.path(), None, env(ALL_ENV)).expect("resolve listen");
+        let listen = resolve_run_listen(home.path(), env(ALL_ENV)).expect("resolve listen");
         assert_eq!(listen, "127.0.0.1:7001");
     }
 
     #[test]
     fn config_listen_overrides_port() {
         let home = home_with_config(Some(CONFIG_WITH_LISTEN));
-        let listen = resolve_run_listen(home.path(), None, env(&[("PORT", "7002")]))
-            .expect("resolve listen");
+        let listen =
+            resolve_run_listen(home.path(), env(&[("PORT", "7002")])).expect("resolve listen");
         assert_eq!(listen, "127.0.0.1:7003");
     }
 
     #[test]
     fn port_env_applies_when_config_has_no_listen() {
         let home = home_with_config(Some(CONFIG_WITHOUT_LISTEN));
-        let listen = resolve_run_listen(home.path(), None, env(&[("PORT", "7002")]))
-            .expect("resolve listen");
+        let listen =
+            resolve_run_listen(home.path(), env(&[("PORT", "7002")])).expect("resolve listen");
         assert_eq!(listen, "127.0.0.1:7002");
     }
 
     #[test]
     fn missing_config_uses_upstream_default_listen_and_writes_nothing() {
         let home = home_with_config(None);
-        let listen = resolve_run_listen(home.path(), None, env(&[("PORT", "7002")]))
-            .expect("resolve listen");
+        let listen =
+            resolve_run_listen(home.path(), env(&[("PORT", "7002")])).expect("resolve listen");
         // Upstream initializes a missing config.json with daemon.listen
         // 127.0.0.1:6767, which outranks PORT.
         assert_eq!(listen, "127.0.0.1:6767");
         assert!(!home.path().join("config.json").exists());
 
-        let listen = resolve_run_listen(home.path(), None, env(&[])).expect("resolve listen");
+        let listen = resolve_run_listen(home.path(), env(&[])).expect("resolve listen");
         assert_eq!(listen, "127.0.0.1:6767");
     }
 
     #[test]
     fn invalid_config_fails_even_with_higher_precedence_overrides() {
         let home = home_with_config(Some("{not json"));
-        let error = resolve_run_listen(home.path(), Some("127.0.0.1:0"), env(ALL_ENV))
+        let error = resolve_run_listen(home.path(), env(ALL_ENV))
             .expect_err("invalid config.json must fail startup");
         assert_eq!(error.code, "CONFIG_INVALID");
     }

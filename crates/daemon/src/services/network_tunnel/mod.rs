@@ -57,7 +57,7 @@ impl ListenerReload<'_> {
         };
         let before = self.manager.status();
         // split_listen deduplicates extras, and retained listeners keep their order.
-        if before.len() == desired.len() && before.iter().all(|l| desired.contains(&l.address)) {
+        if before.iter().map(|l| &l.address).eq(desired) {
             return (Vec::new(), false);
         }
         let disconnect = endpoint.is_some_and(|addr| self.manager.removing_endpoint(addr, desired));

@@ -189,8 +189,14 @@ pub async fn reload(global: &GlobalOptions) -> Result<(), CliError> {
     let mut data = paths(&payload);
     if !payload.restart_required_paths.is_empty() {
         match target {
-            DaemonTarget::Endpoint { .. } => {
-                data["message"] = json!("The daemon must be restarted by its owner.");
+            DaemonTarget::Endpoint { host } => {
+                // Target normalization can shorten tcp://...?ssl=false to host:port.
+                let input = global
+                    .host
+                    .clone()
+                    .or_else(|| crate::home::env_var_raw("PASEO_HOST"));
+                let host = json!(restart_hint_host(input.as_deref().unwrap_or(&host)));
+                data["restartCommand"] = json!(format!("paseo-rs daemon restart --host {host}"));
             }
             DaemonTarget::Instance { home } => {
                 if read_running_lock(&home)?.desktop_managed == Some(true) {
@@ -198,9 +204,8 @@ pub async fn reload(global: &GlobalOptions) -> Result<(), CliError> {
                         json!("Quit and reopen the Paseo.rs app to restart the daemon.");
                 } else {
                     let home = json!(home.to_string_lossy());
-                    data["restartCommand"] = json!(format!(
-                        "paseo-rs daemon stop --home {home} && paseo-rs daemon start --home {home}"
-                    ));
+                    data["restartCommand"] =
+                        json!(format!("paseo-rs daemon restart --home {home}"));
                 }
             }
         }
@@ -225,4 +230,66 @@ pub async fn reload(global: &GlobalOptions) -> Result<(), CliError> {
             }
         }
     })
+}
+
+// Match describeDaemonTarget for validated endpoints. Only routing values are public.
+fn restart_hint_host(host: &str) -> String {
+    let host = host.trim();
+    if host.starts_with('/') || host.starts_with("~/") || host.starts_with("unix://") {
+        return host.to_owned();
+    }
+    let (address, query) = host.split_once('?').unwrap_or((host, ""));
+    let mut hint = address.to_owned();
+    let ssh = address.starts_with("ssh://");
+    if let Some((user, server)) = address
+        .strip_prefix("ssh://")
+        .and_then(|s| s.split_once('@'))
+        && user.to_ascii_lowercase().contains("%3a")
+    {
+        hint = format!("ssh://REDACTED@{server}");
+    }
+    let pairs: Vec<_> = query
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .map(|p| p.split_once('=').unwrap_or((p, "")))
+        .collect();
+    let valid_ssl = pairs
+        .iter()
+        .all(|&(key, value)| key != "ssl" || matches!(value, "true" | "false"));
+    for (i, (key, value)) in pairs.into_iter().enumerate() {
+        hint.push(if i == 0 { '?' } else { '&' });
+        hint.push_str(key);
+        hint.push('=');
+        if (ssh && key == "daemonPort") || (key == "ssl" && valid_ssl) {
+            hint.push_str(value);
+        } else {
+            hint.push_str("REDACTED");
+        }
+    }
+    hint
+}
+
+#[cfg(test)]
+mod tests {
+    use super::restart_hint_host;
+
+    #[test]
+    fn restart_hint_preserves_only_routing_values() {
+        assert_eq!(
+            restart_hint_host("ssh://alice@host?daemonPort=6768&password=secret"),
+            "ssh://alice@host?daemonPort=6768&password=REDACTED"
+        );
+        assert_eq!(
+            restart_hint_host("tcp://host:443?ssl=true&token=secret"),
+            "tcp://host:443?ssl=true&token=REDACTED"
+        );
+        assert_eq!(
+            restart_hint_host("ssh://alice%3Asecret@host?daemonPort=6768"),
+            "ssh://REDACTED@host?daemonPort=6768"
+        );
+        assert_eq!(
+            restart_hint_host("ws://host?ssl=secret"),
+            "ws://host?ssl=REDACTED"
+        );
+    }
 }

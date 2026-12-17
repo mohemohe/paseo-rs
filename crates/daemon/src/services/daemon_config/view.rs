@@ -15,10 +15,8 @@ impl super::DaemonConfigStore {
     }
 
     /// Use the same resolved settings (including legacy aliases) as config.get.
-    pub(crate) async fn should_start_claude_paseo_mcp(&self, attached: bool) -> bool {
-        let (builtins, allowed) = self.catalog(false).await;
-        allowed.is_some()
-            && (!builtins.is_empty() || attached || self.state.lock().await.plugins_enabled)
+    pub(crate) async fn should_start_claude_paseo_mcp(&self) -> bool {
+        self.catalog(false).await.1.is_some()
     }
 
     #[cfg(test)]
@@ -176,17 +174,17 @@ mod paseo_tools_tests {
     use super::*;
 
     #[tokio::test]
-    async fn attached_plugins_respect_agent_policy() {
+    async fn empty_catalog_respects_agent_policy() {
         let ctx = paseo_tools::mcp::test_context();
         let config = ctx.config();
         config.state.lock().await.view["tools"]["groups"] = json!({});
-        assert!(config.should_start_claude_paseo_mcp(true).await);
+        assert!(config.should_start_claude_paseo_mcp().await);
         config.state.lock().await.view["providers"]["claude"]["paseoTools"] =
             json!({"enabled":false});
-        assert!(!config.should_start_claude_paseo_mcp(true).await);
+        assert!(!config.should_start_claude_paseo_mcp().await);
         config.state.lock().await.view["providers"]["claude"]["paseoTools"] = Value::Null;
         config.state.lock().await.view["tools"]["enabled"] = json!(false);
-        assert!(!config.should_start_claude_paseo_mcp(true).await);
+        assert!(!config.should_start_claude_paseo_mcp().await);
     }
 
     #[tokio::test]

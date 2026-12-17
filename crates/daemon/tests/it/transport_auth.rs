@@ -770,3 +770,67 @@ async fn deployment_allowlists_survive_config_reload() {
     check("saved.example").await;
     shutdown_cleanly(handle).await;
 }
+
+async fn http_status(addr: std::net::SocketAddr, bearer: Option<&str>, code: u16) -> Value {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut stream = bounded(tokio::net::TcpStream::connect(addr)).await.unwrap();
+    let auth = bearer
+        .map(|token| format!("Authorization: Bearer {token}\r\n"))
+        .unwrap_or_default();
+    let request = format!("GET /api/status HTTP/1.1\r\nHost: {addr}\r\n{auth}\r\n");
+    bounded(stream.write_all(request.as_bytes())).await.unwrap();
+    let mut response = String::new();
+    bounded(stream.read_to_string(&mut response)).await.unwrap();
+    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(
+        headers.starts_with(&format!("HTTP/1.1 {code} ")),
+        "{headers}"
+    );
+    assert!(headers.contains("Content-Type: application/json"));
+    serde_json::from_str(body).unwrap()
+}
+
+#[tokio::test]
+async fn http_status_matches_open_websocket_server_info() {
+    let home = tempfile::tempdir().unwrap();
+    let handle = start_test_daemon(&home).await;
+    let addr = handle.local_addr();
+    let mut client = connect_with_hello(addr).await;
+    let greeting: Value = serde_json::from_str(&receive_text(&mut client).await).unwrap();
+    let info = &greeting["message"]["payload"];
+    let mut expected = json!({
+        "status":"server_info",
+        "serverId":info["serverId"],
+        "hostname":info["hostname"],
+        "version":info["version"],
+        "listen":handle.listen_address(),
+        "passwordConfigured":false,
+        "passwordManagedByEnv":false,
+    });
+    if let Some(kind) = info.get("machineKind") {
+        expected["machineKind"] = kind.clone();
+    }
+    assert_eq!(http_status(addr, None, 200).await, expected);
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test]
+async fn http_status_accepts_password_or_local_credential() {
+    let home = protected_home();
+    let handle = start_test_daemon(&home).await;
+    let addr = handle.local_addr();
+    for bearer in [None, Some("wrong")] {
+        assert_eq!(
+            http_status(addr, bearer, 401).await,
+            json!({"error":"Unauthorized"})
+        );
+    }
+    let status = http_status(addr, Some(PASSWORD), 200).await;
+    assert_eq!(status["status"], "server_info");
+    assert_eq!(status["passwordConfigured"], true);
+    assert_eq!(status["passwordManagedByEnv"], false);
+    let local = read_local_credential(home.path()).unwrap();
+    assert_eq!(http_status(addr, Some(&local), 200).await, status);
+    shutdown_cleanly(handle).await;
+}

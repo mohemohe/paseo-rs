@@ -598,7 +598,6 @@ impl Snapshots {
                 continue;
             }
             let owner = [
-                "agents.providers",
                 "agents.metadataGeneration",
                 "features.dictation",
                 "features.voiceMode",
@@ -640,29 +639,9 @@ fn live_owner(path: &str) -> Option<&str> {
         | "agents.resumePrompt"
         | "worktrees.root" => Some(path),
         _ if belongs(path, "agents.skills.selection") => Some("agents.skills.selection"),
-        _ if live_provider_field(path) => Some("agents.providers"),
+        _ if belongs(path, "agents.providers") => Some("agents.providers"),
         _ => None,
     }
-}
-
-fn live_provider_field(path: &str) -> bool {
-    matches!(
-        path.strip_prefix("agents.providers.claude.")
-            .and_then(|s| s.split('.').next()),
-        Some(
-            "command"
-                | "enabled"
-                | "env"
-                | "options"
-                | "params"
-                | "disallowedTools"
-                | "models"
-                | "additionalModels"
-                | "shownModels"
-                | "label"
-                | "description"
-        )
-    )
 }
 
 fn belongs(path: &str, owner: &str) -> bool {

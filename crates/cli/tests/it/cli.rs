@@ -298,6 +298,17 @@ async fn status_and_plugin_commands_use_the_running_daemon() {
     let status_json: Value = serde_json::from_str(&stdout_text(&json_status_output))
         .expect("daemon status --json should be valid JSON");
     assert_eq!(status_json["running"], json!(true));
+    assert!(status_json["tailscale"].is_object(), "{status_json}");
+    assert!(status_json["extraListeners"].is_array(), "{status_json}");
+    let mut rows = stdout.lines();
+    for key in [
+        "providers:",
+        "tailscale:",
+        "extraListeners:",
+        "connectedDaemon:",
+    ] {
+        assert!(rows.any(|row| row.starts_with(key)), "{stdout}");
+    }
     assert_eq!(status_json["listen"], json!(listen));
     assert!(
         status_json["serverInfo"]["serverId"].is_string(),

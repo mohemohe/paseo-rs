@@ -16,7 +16,7 @@ The MVP vertical slice for macOS contains:
 - a Claude Code CLI provider that builds its model list from the manifest, CLI discovery, Claude settings and provider overrides, spawns the configured executable directly and speaks the stream-json/control protocol verified for Claude Agent SDK `0.3.326` / Claude Code `2.1.326`;
 - an in-memory Oxc compiler that emits CommonJS client factories, a desktop Boa runtime, and a supervised `paseo-plugin-host` process per server plugin. Plugin RPCs support subscriptions and binary results and events.
 
-Not implemented: arbitrary npm packages, general Node.js/CommonJS support, general React/React Native compatibility, community plugins, remote plugin sources, relay/Hub/pairing, E2EE, TLS (`wss://`, `?ssl=true`), Windows named pipes, plugin-registered tunnel providers, and non-Claude providers.
+Not implemented: arbitrary npm packages, general Node.js/CommonJS support, general React/React Native compatibility, community plugins, remote plugin sources, relay/Hub/pairing, E2EE, daemon-side TLS, Windows named pipes, plugin-registered tunnel providers, and non-Claude providers.
 
 ## Dependency pins
 
@@ -62,14 +62,13 @@ export PASEO_HOME=/tmp/paseo-rs-demo
 target/debug/paseo-rs daemon run
 ```
 
-`daemon run` stays in the foreground until Ctrl-C, SIGTERM or a shutdown request. It picks its listen address with upstream's precedence:
+`daemon run` stays in the foreground until Ctrl-C, SIGTERM or a shutdown request. `daemon run`, `daemon start` and `daemon restart` reject `--listen` and `--port` with `REMOVED_LAUNCH_OPTION`. Save an address with `target/debug/paseo-rs daemon config set daemon.listen 127.0.0.1:6768`. Foreground `daemon run` uses this precedence:
 
-1. `--listen`, for example `target/debug/paseo-rs daemon run --listen 127.0.0.1:6768`;
-2. the `PASEO_LISTEN` environment variable;
-3. `daemon.listen` in `config.json`;
-4. `127.0.0.1:${PORT:-6767}`.
+1. the `PASEO_LISTEN` environment variable;
+2. `daemon.listen` in `config.json`;
+3. `127.0.0.1:${PORT:-6767}`.
 
-`PORT` therefore only matters when `config.json` exists but has no `daemon.listen`; a missing `config.json` resolves to `127.0.0.1:6767`. An empty `PASEO_LISTEN` or `PORT` is not treated as unset and is rejected. `config.json` is always read, so an invalid file fails with `CONFIG_INVALID` even when `--listen` or `PASEO_LISTEN` is set.
+`PORT` therefore only matters when `config.json` exists but has no `daemon.listen`; a missing `config.json` resolves to `127.0.0.1:6767`. An empty `PASEO_LISTEN` or `PORT` is not treated as unset and is rejected. `config.json` is always read, so an invalid file fails with `CONFIG_INVALID` even when `PASEO_LISTEN` is set.
 
 Listen on TCP (including non-loopback addresses) or a Unix socket (`/path`, `~/path`, `unix:///path`). Use a dedicated socket path because the daemon removes any existing file there before binding. For multiple TCP listeners, separate addresses with commas, for example `127.0.0.1:6768,[::1]:6768`. The first address goes in `paseo.pid`. Port `0` asks the OS to choose the main TCP port. You can enable or disable a Tailscale listener at runtime through the daemon API. All TCP listeners apply the same Host, Origin and authentication checks.
 
@@ -77,25 +76,25 @@ Use `target/debug/paseo-rs daemon set-password` to protect the selected home, or
 
 Direct TCP connections are unencrypted and the daemon does not throttle password attempts. For remote access, keep the listener on loopback and use SSH, for example `target/debug/paseo-rs --host 'ssh://user@host?daemonPort=6768' daemon status`.
 
-To run in the background, use `target/debug/paseo-rs daemon start`. It appends output to `<home>/daemon.log` and waits up to 600 seconds for the child to publish its listener. Managed launches use `daemon.listen` or `127.0.0.1:6767` and ignore `PASEO_LISTEN` and `PORT`. Only `daemon run` accepts `--listen`.
+To run in the background, use `target/debug/paseo-rs daemon start`. It appends output to `<home>/daemon.log` and waits up to 600 seconds for the child to publish its listener. Managed launches use `daemon.listen` or `127.0.0.1:6767` and ignore `PASEO_LISTEN` and `PORT`.
 
-Use `target/debug/paseo-rs daemon status` to compare `configuredListen` with the published `listen` and check provider availability. Local process state (`stopped`, `not_ready` or `running`) is separate from connectivity. A stopped daemon is a successful observation. If the status RPC fails after the handshake, status keeps the handshake details and adds a `note`.
+Use `target/debug/paseo-rs daemon status` to compare `configuredListen` with the published `listen`, inspect `tailscale` and `extraListeners`, and check provider availability. Local process state (`stopped`, `not_ready` or `running`) is separate from connectivity. A stopped daemon is a successful observation. If the status RPC fails after the handshake, status keeps the handshake details and adds a `note`.
 
 `target/debug/paseo-rs daemon stop` waits up to 15 seconds after SIGTERM. With `--force`, it then sends SIGKILL and waits another 3 seconds by default. Stopping an already stopped home succeeds. With `--host`, stop waits only for the shutdown acknowledgement. For an in-process desktop daemon, local stop returns `DESKTOP_MANAGED_DAEMON` and the daemon rejects `shutdown_server_request`. Quit the app to stop it.
 
 #### Daemon configuration
 
-`daemon config get [path]` prints only the redacted local value. Add `--json` for `source`, `path`, `set` and `value`. Use dot paths such as `daemon config set daemon.usage.enabled false` or `daemon config unset daemon.usage.enabled`. Values parse as JSON or fall back to text (`--string` forces text). Edits cannot change `daemon.auth`.
+`daemon config get [path]` prints only the redacted local value. Add `--json` for `source`, `path`, `set` and `value`. Use canonical paths for legacy keys in `daemon config get/set/unset` (for example, `daemon.hostnames` for stored `daemon.allowedHosts`). Use dot paths such as `daemon config set daemon.usage.enabled false` or `daemon config unset daemon.usage.enabled`. Values parse as JSON or fall back to text (`--string` forces text). Edits cannot change `daemon.auth`.
 
-Both edits save atomically and request a reload if the local daemon is reachable. Otherwise check `nextCommand` in the saved result. The first save in a fresh home seeds defaults without restart warnings for those defaults. Both `daemon config set` and reload reject malformed `daemon.listen` values. Stop and start the daemon to apply manual edits to the listener list.
+Both edits save atomically and request a reload if the local daemon is reachable. Otherwise check `nextCommand` in the saved result. The first save in a fresh home seeds defaults without restart warnings for those defaults. Both `daemon config set` and reload reject malformed `daemon.listen` values. After manual edits, run `daemon reload`.
 
 After editing the file yourself, run `daemon reload --json`:
 
-- `appliedPaths` includes live changes to usage, skills, selected Claude settings, the worktree root and the global `pluginsEnabled` switch.
-- `restartRequiredPaths` repeats pending changes, including direct edits to individual plugin entries, until reverted or restarted. Plugin install, enable and disable operations apply their own changes without leaving restart warnings.
-- `overrideControlledPaths` reports a change to `daemon.listen` when `--listen` or `PASEO_LISTEN` controls the listener. Start without the override to use the saved address.
+- `appliedPaths` includes live changes to usage, skills, the worktree root and the global `pluginsEnabled` switch. All provider edits, including mixed changes, appear under `agents.providers`. Changes to extra TCP listeners, including reordering alone, appear under `daemon.listen`.
+- `restartRequiredPaths` repeats pending changes, including main listener changes and direct edits to individual plugin entries, until reverted or restarted. Plugin install, enable and disable operations apply their own changes without leaving restart warnings.
+- `overrideControlledPaths` reports a change to `daemon.listen` when `PASEO_LISTEN` controls the listener. Start without the override to use the saved address.
 
-For a local standalone daemon, use `paseo-rs daemon stop --home "$PASEO_HOME" && paseo-rs daemon start --home "$PASEO_HOME"` with the selected home. There is no `daemon restart` command. For a desktop-managed daemon, quit and reopen the app.
+Config edit hints suggest `paseo-rs daemon restart`. It sends the restart RPC and waits up to 600 seconds for readiness. The daemon restarts in process with the same PID and applies the saved `daemon.listen` unless a foreground launch set a `PASEO_LISTEN` override. Restart hints preserve routing options such as `daemonPort` and `ssl` and redact credentials.
 
 ### 4. Use the CLI
 
@@ -214,7 +213,7 @@ Global options (accepted at any subcommand level):
 Subcommands (you can omit `agent` before `ls`, `run`, `send`, `wait`, `stop`, `inspect`, `logs` and `attach`):
 
 - `daemon start [--timeout <seconds>]`, `daemon stop [--timeout <seconds>] [--force] [--kill-timeout <seconds>]`
-- `daemon run [--listen <address>]` (`--listen` overrides `PASEO_LISTEN`, `config.json` `daemon.listen`, and `127.0.0.1:${PORT:-6767}`), `daemon status`
+- `daemon run`, `daemon restart [--timeout <seconds>]`, `daemon status`
 - `daemon set-password [--remove]` (local home only, rejects `--host`)
 - `daemon config get [path]`, `daemon config set <path> <value> [--string]`, `daemon config unset <path>`, `daemon reload`
 - `project ls`
