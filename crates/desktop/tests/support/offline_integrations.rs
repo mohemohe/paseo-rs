@@ -31,6 +31,7 @@ pub fn integrations() -> DaemonIntegrations {
         gh_program: PathBuf::from("/nonexistent/paseo-desktop-tests/gh"),
         commit_message_generator: Arc::new(OfflineCommitMessageGenerator),
         ssh_program: PathBuf::from("/nonexistent/paseo-desktop-tests/ssh"),
+        tea_program: "/nonexistent/paseo-tests/tea".into(),
         glab_program: PathBuf::from("/nonexistent/paseo-desktop-tests/glab"),
         claude_usage: Arc::new(NoClaudeLogin),
         ..DaemonIntegrations::default()

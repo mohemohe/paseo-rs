@@ -32,6 +32,7 @@ fn offline_integrations(home: &TempDir) -> DaemonIntegrations {
         tunnels: Vec::new(),
         gh_program: home.path().join("missing-gh"),
         ssh_program: "/nonexistent/paseo-tests/ssh".into(),
+        tea_program: "/nonexistent/paseo-tests/tea".into(),
         glab_program: "/nonexistent/paseo-tests/glab".into(),
         git_poll_interval: Duration::from_secs(60),
         commit_message_generator: std::sync::Arc::new(OfflineCommitMessageGenerator),

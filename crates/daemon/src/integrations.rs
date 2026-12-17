@@ -352,6 +352,8 @@ pub struct DaemonIntegrations {
     pub ssh_program: PathBuf,
     /// GitLab CLI used to probe authentication.
     pub glab_program: PathBuf,
+    /// Gitea, Forgejo and Codeberg CLI for status and checkout.
+    pub tea_program: PathBuf,
     /// How often observed workspaces re-check their git state (branch, dirty,
     /// ahead/behind, diff stat) while a client subscribes to workspaces or to
     /// `checkout_status_update`.
@@ -370,6 +372,7 @@ impl Default for DaemonIntegrations {
             gh_program: PathBuf::from("gh"),
             ssh_program: PathBuf::from("ssh"),
             glab_program: PathBuf::from("glab"),
+            tea_program: PathBuf::from("tea"),
             git_poll_interval: DEFAULT_GIT_POLL_INTERVAL,
             commit_message_generator: Arc::new(ClaudeCliCommitMessageGenerator),
             claude_usage: Arc::new(SystemClaudeUsageBackend),
@@ -384,6 +387,7 @@ impl fmt::Debug for DaemonIntegrations {
             .field("gh_program", &self.gh_program)
             .field("ssh_program", &self.ssh_program)
             .field("glab_program", &self.glab_program)
+            .field("tea_program", &self.tea_program)
             .field("git_poll_interval", &self.git_poll_interval)
             .finish_non_exhaustive()
     }

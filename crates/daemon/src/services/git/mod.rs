@@ -22,6 +22,7 @@ pub(crate) mod checkout_target;
 mod commit_message;
 mod diff;
 pub(crate) mod forge;
+mod gitea;
 mod github_batch;
 mod gitlab;
 pub(crate) mod mutation;
@@ -178,6 +179,7 @@ impl WorkspaceGitSnapshot {
         match &self.target {
             ForgeTarget::GitHub { .. } => Some("github".to_owned()),
             ForgeTarget::GitLab { .. } => Some("gitlab".to_owned()),
+            ForgeTarget::Gitea { brand, .. } => Some((*brand).into()),
             ForgeTarget::Unresolved { host } => Some(host.clone()),
             _ => self.forge.as_ref().and_then(|forge| forge.forge.clone()),
         }
@@ -186,7 +188,9 @@ impl WorkspaceGitSnapshot {
     /// Descriptor and checkout status `forgeWeb`.
     pub(crate) fn forge_web(&self) -> Option<ForgeWeb> {
         match &self.target {
-            ForgeTarget::GitHub { web_host } | ForgeTarget::GitLab { web_host } => Some(ForgeWeb {
+            ForgeTarget::GitHub { web_host }
+            | ForgeTarget::GitLab { web_host }
+            | ForgeTarget::Gitea { web_host, .. } => Some(ForgeWeb {
                 host: web_host.clone(),
                 reference_repository: self.reference_repository.clone(),
             }),
@@ -512,6 +516,7 @@ struct GitInner {
     github: github_batch::Poller,
     ssh_program: PathBuf,
     glab_program: PathBuf,
+    tea_program: PathBuf,
     events: Arc<EventSources>,
     /// Shared limits on concurrent `gh` polls and full git reads.
     forge_permits: Semaphore,
@@ -541,6 +546,7 @@ impl GitRuntimeService {
             gh_program,
             "/nonexistent/paseo-tests/ssh".into(),
             "/nonexistent/paseo-tests/glab".into(),
+            "/nonexistent/paseo-tests/tea".into(),
             poll_interval,
             events,
             Arc::new(crate::integrations::OfflineCommitMessageGenerator),
@@ -552,6 +558,7 @@ impl GitRuntimeService {
         gh_program: PathBuf,
         ssh_program: PathBuf,
         glab_program: PathBuf,
+        tea_program: PathBuf,
         poll_interval: Duration,
         events: Arc<EventSources>,
         generator: Arc<dyn crate::integrations::CommitMessageGenerator>,
@@ -569,6 +576,7 @@ impl GitRuntimeService {
                 github: github_batch::Poller::default(),
                 ssh_program,
                 glab_program,
+                tea_program,
                 events,
                 forge_permits: Semaphore::new(FORGE_CONCURRENCY),
                 git_permits: Semaphore::new(GIT_READ_CONCURRENCY),
@@ -922,6 +930,7 @@ impl GitRuntimeService {
                     target,
                     &inner.gh_program,
                     &inner.glab_program,
+                    &inner.tea_program,
                     &inner.ssh_program,
                     &path,
                 )
@@ -1040,6 +1049,9 @@ impl GitRuntimeService {
                 ForgeSnapshot::new(ForgeAuthState::Unauthenticated, Some(host)),
                 None,
             ),
+            ForgeTarget::Gitea { web_host, brand } => {
+                gitea::poll_status(&inner.tea_program, &cwd_path, &web_host, brand, &facts)
+            }
             ForgeTarget::GitLab { web_host } => {
                 gitlab::poll_gitlab_status(&inner.glab_program, &cwd_path, &web_host, &facts)
             }

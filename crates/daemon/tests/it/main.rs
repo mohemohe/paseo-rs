@@ -54,6 +54,7 @@ mod file_explorer;
 mod forge_resolution;
 mod fs_entries;
 mod fs_watch;
+mod gitea_status;
 mod github_batch;
 mod gitlab_status;
 mod hosts_interop;

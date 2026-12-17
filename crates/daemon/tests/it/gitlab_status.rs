@@ -115,6 +115,7 @@ async fn checkout(host: &str, mode: &str) -> (Value, Value, String) {
             tunnels: Vec::new(),
             gh_program: root.path().join("missing-gh"),
             ssh_program: root.path().join("missing-ssh"),
+            tea_program: "/nonexistent/paseo-tests/tea".into(),
             glab_program: glab,
             git_poll_interval: Duration::from_secs(60),
             commit_message_generator: Arc::new(OfflineCommitMessageGenerator),

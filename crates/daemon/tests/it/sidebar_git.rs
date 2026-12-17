@@ -111,6 +111,7 @@ fn integrations(gh_program: PathBuf, claude: Arc<dyn ClaudeUsageBackend>) -> Dae
         tunnels: Vec::new(),
         gh_program,
         ssh_program: "/nonexistent/paseo-tests/ssh".into(),
+        tea_program: "/nonexistent/paseo-tests/tea".into(),
         glab_program: "/nonexistent/paseo-tests/glab".into(),
         git_poll_interval: Duration::from_millis(200),
         commit_message_generator: Arc::new(OfflineCommitMessageGenerator),

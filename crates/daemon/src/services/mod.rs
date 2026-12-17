@@ -162,6 +162,7 @@ impl DaemonServices {
             integrations.gh_program.clone(),
             integrations.ssh_program.clone(),
             integrations.glab_program.clone(),
+            integrations.tea_program.clone(),
             integrations.git_poll_interval,
             Arc::clone(&events),
             integrations.commit_message_generator,

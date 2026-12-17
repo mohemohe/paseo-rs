@@ -98,6 +98,10 @@ pub(crate) enum ForgeTarget {
     Unresolved {
         host: String,
     },
+    Gitea {
+        web_host: String,
+        brand: &'static str,
+    },
     GitLab {
         web_host: String,
     },
@@ -115,7 +119,16 @@ pub(crate) fn forge_target(remote_url: Option<&str>) -> ForgeTarget {
 }
 
 pub(super) fn direct_target(host: String) -> ForgeTarget {
-    if host == "gitlab.com" {
+    if host == "gitea.com" || host == "codeberg.org" {
+        ForgeTarget::Gitea {
+            brand: if host == "codeberg.org" {
+                "codeberg"
+            } else {
+                "gitea"
+            },
+            web_host: host,
+        }
+    } else if host == "gitlab.com" {
         ForgeTarget::GitLab { web_host: host }
     } else if GITHUB_CLOUD_HOSTS.contains(&host.as_str()) {
         // Upstream `forgeWebHost`: a cloud SSH alias maps to the web host.

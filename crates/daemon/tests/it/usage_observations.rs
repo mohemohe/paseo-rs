@@ -147,6 +147,7 @@ async fn exercise_usage() {
             ),
             tunnels: Vec::new(),
             gh_program: home.path().join("missing-gh"),
+            tea_program: "/nonexistent/paseo-tests/tea".into(),
             glab_program: home.path().join("missing-glab"),
             ssh_program: home.path().join("missing-ssh"),
             commit_message_generator: Arc::new(OfflineCommitMessageGenerator),
