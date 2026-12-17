@@ -6250,9 +6250,7 @@ async fn handle_session_command(
             stop_token,
             respond,
         } => {
-            let _ = respond.send(
-                background::stop_task(&inner, agent_id, session, &item_id, &stop_token).await,
-            );
+            background::stop_task(&inner, agent_id, session, &item_id, &stop_token, respond).await;
             None
         }
         SessionCommand::Interrupt { respond } => {

@@ -77,17 +77,12 @@ impl Target {
                 .ok_or("Could not match this prompt to the Claude transcript")?,
             None => id,
         };
+        // All prompts in a submission rewind from its first row.
         let seq = prompts
             .iter()
             .find(|p| p.row.provider_message_id.as_deref() == Some(provider_id))
             .ok_or("Prompt is not active in the current provider segment")?
             .seq_start;
-        if selected.is_some_and(|p| p.seq_start != seq) {
-            return Err(
-                "These prompts were submitted together. Rewind from the first prompt in the batch."
-                    .into(),
-            );
-        }
         Ok(Self {
             provider_id: provider_id.to_owned(),
             seq,

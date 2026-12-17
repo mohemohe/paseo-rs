@@ -242,6 +242,7 @@ pub(crate) struct ControlState {
     pub(crate) current_mode: Option<String>,
     pub(crate) plan_resume_mode: Option<&'static str>,
     next_ids: HashMap<&'static str, u64>,
+    pending_stops: HashMap<String, Option<oneshot::Sender<String>>>,
     pending_host: HashMap<String, PendingHostControl>,
     permissions_by_control_id: HashMap<String, PermissionReservation>,
     control_id_by_public_id: HashMap<String, String>,
@@ -251,7 +252,9 @@ pub(crate) struct ControlState {
 
 impl ControlState {
     pub(crate) fn has_pending_work(&self) -> bool {
-        !self.pending_host.is_empty() || !self.permissions_by_control_id.is_empty()
+        !self.pending_stops.is_empty()
+            || !self.pending_host.is_empty()
+            || !self.permissions_by_control_id.is_empty()
     }
 
     pub(crate) fn observe_mode(&mut self, mode: &str) {
@@ -571,8 +574,16 @@ impl ControlState {
         permissions
     }
 
+    pub(crate) fn notify_stop(&mut self, task_id: &str, status: &str) {
+        // Keep the reservation until the acknowledgement also arrives.
+        if let Some(sender) = self.pending_stops.get_mut(task_id).and_then(Option::take) {
+            let _ = sender.send(status.to_owned());
+        }
+    }
+
     pub(crate) fn fail_all(&mut self, reason: &str) -> Vec<PendingPermission> {
         self.failure = Some(reason.to_string());
+        self.pending_stops.clear();
         let pending = std::mem::take(&mut self.pending_host);
         for (request_id, control) in pending {
             let _ = control.sender.send(Err(ClaudeControlError::ChannelClosed {
@@ -606,6 +617,30 @@ pub struct ClaudeControlClient {
     state: Arc<Mutex<ControlState>>,
     stdin: SharedStdin,
     lifecycle_listener: Option<ControlLifecycleListener>,
+}
+
+const CONNECTION_LOST: &str = "Background work stop: connection lost";
+
+struct StopReservation {
+    client: ClaudeControlClient,
+    task_id: String,
+    request_id: String,
+}
+
+impl Drop for StopReservation {
+    fn drop(&mut self) {
+        let mut state = lock_control(&self.client.state);
+        state.pending_stops.remove(&self.task_id);
+        let pending = state.cancel_host(&self.request_id).is_some();
+        drop(state);
+        if pending {
+            let _ = self
+                .client
+                .enqueue_frame(&ClaudeOutboundFrame::ControlCancelRequest {
+                    request_id: self.request_id.clone(),
+                });
+        }
+    }
 }
 
 impl ClaudeControlClient {
@@ -782,18 +817,68 @@ impl ClaudeControlClient {
         .await
     }
 
-    /// Wait for Claude to acknowledge a provider background task stop.
-    pub async fn stop_task(&self, task_id: &str) -> Result<(), ClaudeError> {
-        self.send_request_with_timeout(
-            PendingControlKind::StopTask,
-            ClaudeControlRequestInner::Unknown {
-                subtype: "stop_task".into(),
-                raw: Map::from_iter([("task_id".into(), Value::String(task_id.into()))]),
-            },
-            Duration::from_secs(15),
-        )
-        .await?;
-        Ok(())
+    /// Reserve and enqueue in actor order, then wait independently of the actor.
+    pub fn stop_task(&self, task_id: &str) -> impl Future<Output = Result<(), String>> + use<> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let started = (|| {
+            let (sender, outcome) = oneshot::channel();
+            let (request_id, ack) = {
+                let mut state = lock_control(&self.state);
+                if state.pending_stops.contains_key(task_id) {
+                    return Err("Stop is already pending");
+                }
+                let request = state
+                    .register_host(PendingControlKind::StopTask, None)
+                    .map_err(|_| "Background work is no longer available")?;
+                state.pending_stops.insert(task_id.to_owned(), Some(sender));
+                request
+            };
+            let reservation = StopReservation {
+                client: self.clone(),
+                task_id: task_id.to_owned(),
+                request_id: request_id.clone(),
+            };
+            let write = self
+                .enqueue_frame(&ClaudeOutboundFrame::ControlRequest(ClaudeControlRequest {
+                    request_id,
+                    request: ClaudeControlRequestInner::Unknown {
+                        subtype: "stop_task".into(),
+                        raw: Map::from_iter([("task_id".into(), Value::String(task_id.into()))]),
+                    },
+                }))
+                .map_err(|_| CONNECTION_LOST)?;
+            Ok((reservation, write, ack, outcome))
+        })();
+        async move {
+            let (reservation, write, ack, outcome) = started?;
+            let acknowledged = async {
+                write
+                    .await
+                    .map_err(|_| CONNECTION_LOST)?
+                    .map_err(|_| CONNECTION_LOST)?;
+                ack.await
+                    .map_err(|_| CONNECTION_LOST)?
+                    .map_err(|error| match error {
+                        ClaudeControlError::ChannelClosed { .. } => CONNECTION_LOST.to_owned(),
+                        ClaudeControlError::Remote { error, .. } => error,
+                        other => other.to_string(),
+                    })
+            };
+            let stopped = async {
+                let status = outcome.await.map_err(|_| CONNECTION_LOST)?;
+                if status != "stopped" {
+                    return Err(format!("Background work stop: {status}"));
+                }
+                Ok(())
+            };
+            tokio::time::timeout_at(deadline, async { tokio::try_join!(acknowledged, stopped) })
+                .await
+                .map_err(|_| "Background work stop: timeout")??;
+            if lock_control(&reservation.client.state).failure.is_some() {
+                return Err("Background work connection changed".into());
+            }
+            Ok(())
+        }
     }
 
     /// `Query.setPermissionMode(mode)`. Live: no restart.

@@ -641,3 +641,96 @@ async fn concurrent_imports_into_existing_workspace_claim_the_session_once() {
     assert_eq!(failure["status"], "agent_create_failed", "{failure}");
     f.daemon.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn directory_import_restores_only_workspace_archived_agents() {
+    let mut f = Fixture::new().await;
+    let first = f.import().await;
+    let workspace = &first["agent"]["workspaceId"];
+    let dir = claude_project_dir(&f.home.path().join("claude"), &f.cwd);
+    let contents = fs::read_to_string(dir.join(format!("{SESSION}.jsonl"))).unwrap();
+    let separate = "bb7fe0ac-e4f1-4134-b346-a55767090013";
+    let fresh = "bb7fe0ac-e4f1-4134-b346-a55767090014";
+    for handle in [separate, fresh] {
+        fs::write(
+            dir.join(format!("{handle}.jsonl")),
+            contents.replace(SESSION, handle),
+        )
+        .unwrap();
+    }
+    let request = |handle: &str| {
+        json!({"type":"import_agent_request","providerId":"claude",
+        "providerHandleId":handle,"cwd":f.cwd})
+    };
+    let other = f.client.request(request(separate), "status").await;
+    assert_eq!(other["agent"]["workspaceId"], *workspace);
+    let independent = f
+        .client
+        .request(
+            json!({"type":"archive_agent_request","agentId":other["agentId"]}),
+            "agent_archived",
+        )
+        .await;
+    let archive = json!({"type":"archive_workspace_request","workspaceId":workspace});
+    let archived = f
+        .client
+        .request(archive.clone(), "archive_workspace_response")
+        .await;
+    assert!(archived["archivedAt"].is_string(), "{archived}");
+    assert_ne!(archived["archivedAt"], independent["archivedAt"]);
+    let mut explicit = request(fresh);
+    explicit["workspaceId"] = workspace.clone();
+    let rejected = f.client.request(explicit, "status").await;
+    assert_eq!(rejected["status"], "agent_create_failed", "{rejected}");
+    let imported = f.client.request(request(fresh), "status").await;
+    assert_eq!(imported["agent"]["workspaceId"], *workspace, "{imported}");
+    let page = f
+        .client
+        .request(
+            json!({"type":"fetch_workspaces_request"}),
+            "fetch_workspaces_response",
+        )
+        .await;
+    assert_eq!(page["pageInfo"]["totalCount"], 1, "{page}");
+    assert_eq!(page["entries"][0]["id"], *workspace, "{page}");
+    assert!(page["entries"][0]["archivedAt"].is_null(), "{page}");
+    let history = f
+        .client
+        .request(
+            json!({"type":"fetch_agent_history_request","filter":{"archivedOnly":true}}),
+            "fetch_agent_history_response",
+        )
+        .await;
+    assert_eq!(history["pageInfo"]["totalCount"], 1, "{history}");
+    assert_eq!(history["entries"][0]["agent"]["id"], other["agentId"]);
+    for retry in [false, true] {
+        if retry {
+            let archived = f
+                .client
+                .request(archive.clone(), "archive_workspace_response")
+                .await;
+            assert!(archived["archivedAt"].is_string());
+            let resumed = f.import().await;
+            assert_eq!(resumed["agentId"], first["agentId"], "{resumed}");
+        }
+        let agents = f
+            .client
+            .request(
+                json!({"type":"fetch_agents_request","scope":"active"}),
+                "fetch_agents_response",
+            )
+            .await;
+        let entries = agents["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2, "{agents}");
+        for expected in [&first, &imported] {
+            assert!(
+                entries
+                    .iter()
+                    .any(|e| e["agent"]["id"] == expected["agentId"]
+                        && e["agent"]["archivedAt"].is_null()),
+                "{agents}"
+            );
+        }
+    }
+    f.daemon.shutdown().await.unwrap();
+}

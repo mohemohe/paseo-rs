@@ -846,6 +846,30 @@ fn run() -> Result<(), String> {
                         }}),
                         false,
                     )?;
+                } else if subtype == "stop_task" && script == "stop-gated" {
+                    let task = &frame["request"]["task_id"];
+                    emit_many_one_write(&[
+                        json!({"type":"control_response","response":{"subtype":"success","request_id":request_id,"response":{}}}),
+                        json!({"type":"system","subtype":"task_notification","task_id":"other","status":"stopped"}),
+                        json!({"type":"system","subtype":"background_tasks_changed","session_id":SESSION_ID,"tasks":[]}),
+                    ])?;
+                    let gate = record_dir
+                        .as_ref()
+                        .ok_or("missing record dir")?
+                        .join("release");
+                    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+                    while !gate.exists() {
+                        if std::time::Instant::now() >= deadline {
+                            return Err("stop gate timed out".into());
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    let status = std::fs::read_to_string(gate).map_err(|e| e.to_string())?;
+                    emit(
+                        json!({"type":"system","subtype":"task_notification","session_id":SESSION_ID,
+                        "task_id":task,"status":status}),
+                        false,
+                    )?;
                 } else if subtype == "stop_task" && script == "subagents" {
                     emit_many_one_write(&[
                         json!({"type":"control_response","response":{"subtype":"success","request_id":request_id,"response":{}}}),

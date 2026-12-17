@@ -173,21 +173,27 @@ pub(super) async fn stop_task(
     session: &mut ClaudeAgentSession,
     item_id: &str,
     stop_token: &str,
-) -> Result<(), String> {
-    let task_id = inner
+    respond: oneshot::Sender<Result<(), String>>,
+) {
+    let authorized = inner
         .state
         .lock()
         .await
         .live
         .get(agent_id)
-        .ok_or(STALE)?
-        .background
-        .authorize_stop(item_id, stop_token)?;
-    session
-        .control()
-        .stop_task(task_id)
-        .await
-        .map_err(|error| error.to_string())
+        .ok_or(STALE)
+        .and_then(|live| live.background.authorize_stop(item_id, stop_token));
+    match authorized {
+        Ok(task_id) => {
+            let stop = session.control().stop_task(task_id);
+            tokio::spawn(async move {
+                let _ = respond.send(stop.await);
+            });
+        }
+        Err(error) => {
+            let _ = respond.send(Err(error.into()));
+        }
+    }
 }
 
 #[cfg(test)]
