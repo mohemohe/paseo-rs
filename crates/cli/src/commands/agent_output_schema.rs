@@ -102,69 +102,221 @@ async fn message(
     Err(failed("Agent finished without a structured output message"))
 }
 
-// Metadata generation only needs required keys and string constraints. Run schemas
-// can also describe typed fields, nested objects and arrays.
 fn validate_output(schema: &Value, value: &Value) -> Vec<String> {
     let mut errors = Vec::new();
-    validate_at(schema, value, "", &mut errors);
+    Validator {
+        root: schema,
+        active: Vec::new(),
+    }
+    .check(schema, value, "", &mut errors);
     errors
 }
 
-fn validate_at(schema: &Value, value: &Value, path: &str, errors: &mut Vec<String>) {
-    let label = if path.is_empty() { "(root)" } else { path };
-    if let Some(kind) = schema["type"].as_str() {
-        let valid = match kind {
-            "object" => value.is_object(),
-            "array" => value.is_array(),
-            "boolean" => value.is_boolean(),
-            "integer" => value.as_f64().is_some_and(|n| n.fract() == 0.0),
-            "number" => value.is_number(),
-            "null" => value.is_null(),
-            "string" => value.is_string(),
-            _ => true,
-        };
-        if !valid {
-            errors.push(format!("{label}: must be {kind}"));
+fn matches_type(kind: &str, value: &Value) -> bool {
+    match kind {
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "boolean" => value.is_boolean(),
+        "integer" => value.as_f64().is_some_and(|n| n.fract() == 0.0),
+        "number" => value.is_number(),
+        "null" => value.is_null(),
+        "string" => value.is_string(),
+        _ => true,
+    }
+}
+
+// JSON Schema treats 1 and 1.0 as equal even inside arrays and objects.
+fn equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => x.as_f64() == y.as_f64(),
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(a, b)| equal(a, b))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| equal(v, w)))
+        }
+        _ => a == b,
+    }
+}
+
+struct Validator<'a> {
+    root: &'a Value,
+    active: Vec<(&'a Value, &'a Value)>,
+}
+
+impl<'a> Validator<'a> {
+    fn check(&mut self, schema: &'a Value, value: &'a Value, path: &str, errors: &mut Vec<String>) {
+        // A recursive reference may revisit the schema on a different instance.
+        if self
+            .active
+            .iter()
+            .any(|&(s, v)| std::ptr::eq(s, schema) && std::ptr::eq(v, value))
+        {
             return;
         }
-    }
-    if schema
-        .get("const")
-        .is_some_and(|expected| expected != value)
-    {
-        errors.push(format!("{label}: must be equal to constant"));
-    }
-    if schema["enum"]
-        .as_array()
-        .is_some_and(|choices| !choices.contains(value))
-    {
-        errors.push(format!(
-            "{label}: must be equal to one of the allowed values"
-        ));
-    }
-    if let Some(object) = value.as_object() {
-        for error in response::validate(schema, value) {
-            if let Some(reason) = error.strip_prefix("(root)") {
-                errors.push(format!("{label}{reason}"));
-            } else {
-                errors.push(format!("{path}{error}"));
+        self.active.push((schema, value));
+        let label = if path.is_empty() { "(root)" } else { path };
+        if schema == false {
+            errors.push(format!("{label}: boolean schema is false"));
+        }
+        if let Some(pointer) = schema["$ref"].as_str().and_then(|r| r.strip_prefix('#'))
+            && (pointer.starts_with("/definitions/") || pointer.starts_with("/$defs/"))
+            && let Some(target) = self.root.pointer(pointer)
+        {
+            self.check(target, value, path, errors);
+        }
+        let kinds = &schema["type"];
+        if let Some(kind) = kinds.as_str() {
+            if !matches_type(kind, value) {
+                errors.push(format!("{label}: must be {kind}"));
+            }
+        } else if let Some(types) = kinds.as_array() {
+            let names: Vec<_> = types.iter().filter_map(Value::as_str).collect();
+            if !names.iter().any(|kind| matches_type(kind, value)) {
+                errors.push(format!("{label}: must be {}", names.join(",")));
             }
         }
-        for (key, field) in object {
-            if let Some(rule) = schema["properties"].get(key) {
-                // String type and length were already checked by the shared validator.
-                if rule["type"] != "string" || field.is_string() {
-                    validate_at(rule, field, &format!("{path}/{key}"), errors);
+        if schema
+            .get("const")
+            .is_some_and(|expected| !equal(expected, value))
+        {
+            errors.push(format!("{label}: must be equal to constant"));
+        }
+        if schema["enum"]
+            .as_array()
+            .is_some_and(|choices| !choices.iter().any(|c| equal(c, value)))
+        {
+            errors.push(format!(
+                "{label}: must be equal to one of the allowed values"
+            ));
+        }
+        if let Some(object) = value.as_object() {
+            for key in schema["required"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                if !object.contains_key(key) {
+                    errors.push(format!("{label}: must have required property '{key}'"));
                 }
-            } else if schema["additionalProperties"] == false {
-                errors.push(format!("{label}: must NOT have additional properties"));
+            }
+            for (key, field) in object {
+                let rule = schema["properties"].get(key);
+                if rule.is_none() && schema["additionalProperties"] == false {
+                    errors.push(format!("{label}: must NOT have additional properties"));
+                } else if let Some(rule) = rule.or_else(|| schema.get("additionalProperties")) {
+                    let escaped = key.replace('~', "~0").replace('/', "~1");
+                    self.check(rule, field, &format!("{path}/{escaped}"), errors);
+                }
             }
         }
-    } else if let Some(items) = value.as_array()
-        && let Some(rule) = schema.get("items")
-    {
-        for (index, item) in items.iter().enumerate() {
-            validate_at(rule, item, &format!("{path}/{index}"), errors);
+        if let Some(items) = value.as_array() {
+            check_size(schema, items.len(), "Items", "items", label, errors);
+            if schema["uniqueItems"] == true
+                && items
+                    .iter()
+                    .enumerate()
+                    .any(|(i, v)| items[..i].iter().any(|w| equal(v, w)))
+            {
+                errors.push(format!("{label}: must NOT have duplicate items"));
+            }
+            if let Some(rule) = schema.get("items") {
+                for (index, item) in items.iter().enumerate() {
+                    self.check(rule, item, &format!("{path}/{index}"), errors);
+                }
+            }
+        }
+        if let Some(text) = value.as_str() {
+            check_size(
+                schema,
+                text.chars().count(),
+                "Length",
+                "characters",
+                label,
+                errors,
+            );
+        }
+        if let Some(n) = value.as_f64() {
+            for (key, op) in [
+                ("minimum", ">="),
+                ("maximum", "<="),
+                ("exclusiveMinimum", ">"),
+                ("exclusiveMaximum", "<"),
+            ] {
+                let Some(limit) = schema[key].as_f64() else {
+                    continue;
+                };
+                let valid = match op {
+                    ">=" => n >= limit,
+                    "<=" => n <= limit,
+                    ">" => n > limit,
+                    _ => n < limit,
+                };
+                if !valid {
+                    errors.push(format!("{label}: must be {op} {limit}"));
+                }
+            }
+            if let Some(step) = schema["multipleOf"].as_f64()
+                && step > 0.0
+                && (n / step).fract() != 0.0
+            {
+                errors.push(format!("{label}: must be multiple of {step}"));
+            }
+        }
+        if let Some(rules) = schema["allOf"].as_array() {
+            for rule in rules {
+                self.check(rule, value, path, errors);
+            }
+        }
+        for (key, requirement) in [("anyOf", "a"), ("oneOf", "exactly one")] {
+            if let Some(rules) = schema[key].as_array() {
+                let start = errors.len();
+                let mut matches = 0;
+                for rule in rules {
+                    let before = errors.len();
+                    self.check(rule, value, path, errors);
+                    if errors.len() == before {
+                        matches += 1;
+                        if key == "anyOf" || matches > 1 {
+                            break;
+                        }
+                    }
+                }
+                if matches == 1 {
+                    errors.truncate(start);
+                } else {
+                    errors.push(format!("{label}: must match {requirement} schema in {key}"));
+                }
+            }
+        }
+        if let Some(rule) = schema.get("not") {
+            let mut rejected = Vec::new();
+            self.check(rule, value, path, &mut rejected);
+            if rejected.is_empty() {
+                errors.push(format!("{label}: must NOT be valid"));
+            }
+        }
+        self.active.pop();
+    }
+}
+
+fn check_size(
+    schema: &Value,
+    size: usize,
+    suffix: &str,
+    unit: &str,
+    label: &str,
+    errors: &mut Vec<String>,
+) {
+    for (prefix, comparison) in [("min", "fewer"), ("max", "more")] {
+        if let Some(limit) = schema[format!("{prefix}{suffix}")].as_f64()
+            && ((prefix == "min" && (size as f64) < limit)
+                || (prefix == "max" && size as f64 > limit))
+        {
+            errors.push(format!(
+                "{label}: must NOT have {comparison} than {limit} {unit}"
+            ));
         }
     }
 }
@@ -236,5 +388,48 @@ mod tests {
                 "/rows/1: must have required property 'id'"
             ]
         );
+    }
+
+    #[test]
+    fn numeric_constraints_collect_errors() {
+        let schema = json!({"type":"object","properties":{"n":{"type":"integer","minimum":1}}});
+        assert_eq!(
+            validate_output(&schema, &json!({"n":0})),
+            ["/n: must be >= 1"]
+        );
+        let rule = json!({"type":["integer","null"],"exclusiveMinimum":1,"exclusiveMaximum":5,"multipleOf":2,"maximum":4});
+        assert!(validate_output(&rule, &json!(null)).is_empty());
+        assert!(validate_output(&rule, &json!(4.0)).is_empty());
+        assert_eq!(validate_output(&rule, &json!(5)).len(), 3);
+        assert_eq!(validate_output(&rule, &json!(0.5)).len(), 3);
+    }
+
+    #[test]
+    fn arrays_and_additional_fields() {
+        let schema = json!({"additionalProperties":{"minItems":1,"maxItems":1,"uniqueItems":true,
+            "items":{"type":"string","minLength":2,"maxLength":2}}});
+        assert_eq!(validate_output(&schema, &json!({"x":["😀"]})).len(), 1);
+        assert!(validate_output(&schema, &json!({"x":["😀a"]})).is_empty());
+        let errors = validate_output(&schema, &json!({"a/b~":["a","a","abc"],"b":[]}));
+        assert_eq!(errors.len(), 6);
+        assert!(errors.iter().any(|e| e.starts_with("/a~1b~0/0:")));
+        assert_eq!(
+            validate_output(&json!({"additionalProperties":false}), &json!({"x":1})).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn alternatives_and_references() {
+        let schema = json!({"definitions":{"n":{"type":"number"}},"$defs":{"x":{"enum":[1,2]}},
+            "allOf":[{"anyOf":[{"const":"ok"},{"$ref":"#/definitions/n"}]},
+                     {"oneOf":[{"$ref":"#/$defs/x"},{"const":"ok"},{"const":2}]},
+                     {"not":{"const":0}}], "unknown":false});
+        for v in [json!("ok"), json!(1.0)] {
+            assert!(validate_output(&schema, &v).is_empty());
+        }
+        assert_eq!(validate_output(&schema, &json!(2)).len(), 2);
+        assert_eq!(validate_output(&schema, &json!(0)).len(), 5);
+        assert_eq!(validate_output(&schema, &json!(false)).len(), 7);
     }
 }

@@ -83,6 +83,35 @@ impl Host {
     }
 }
 
+#[cfg(all(test, unix))]
+pub(super) fn test_host(test_name: &str) -> Option<PathBuf> {
+    let discovered = Host::discover().binary();
+    if let Some(path) = std::env::var_os("PASEO_PLUGIN_HOST_BIN") {
+        assert!(!path.is_empty(), "PASEO_PLUGIN_HOST_BIN is empty");
+        return discovered.expect("invalid PASEO_PLUGIN_HOST_BIN");
+    }
+    if let Ok(Some(path)) = discovered {
+        return Some(path);
+    }
+
+    let name = format!("paseo-plugin-host{}", std::env::consts::EXE_SUFFIX);
+    let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from);
+    let workspace = std::env::var("CARGO_MANIFEST_DIR")
+        .ok()
+        .map(|dir| PathBuf::from(dir).join("../../target"));
+    let host = target
+        .into_iter()
+        .chain(workspace)
+        .map(|dir| dir.join("debug").join(&name))
+        .find(|path| path.is_file());
+    if host.is_none() {
+        eprintln!(
+            "skipping {test_name}: paseo-plugin-host not built (run: MBX_DISPLAY=plain mbx build -j 3 -p paseo-plugin-runtime --bin paseo-plugin-host --locked)"
+        );
+    }
+    host
+}
+
 // Shared across fresh supervisors (reload/enable).
 pub(super) fn next_instance() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);

@@ -99,7 +99,12 @@ impl PluginRuntimeController {
 #[cfg(all(test, unix))]
 #[tokio::test]
 async fn expired_tool_call_keeps_the_same_child() {
+    use crate::services::plugin::supervisor::test_host;
     use serde_json::json;
+
+    let Some(host) = test_host("expired_tool_call_keeps_the_same_child") else {
+        return;
+    };
     let source = tempfile::tempdir().unwrap();
     let id = "slow-tool";
     std::fs::write(
@@ -123,7 +128,7 @@ async fn expired_tool_call_keeps_the_same_child() {
     "#,
     )
     .unwrap();
-    let controller = PluginRuntimeController::default();
+    let controller = PluginRuntimeController::with_test_host(host);
     controller.start(id, source.path()).await.unwrap();
     let instance = controller.agent_instances(true)[0].1;
     controller

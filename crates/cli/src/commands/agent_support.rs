@@ -2,13 +2,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
-use base64::{Engine, engine::general_purpose::STANDARD};
-use paseo_protocol::{
-    AgentMessageEvent, AgentTimelineEntry, AgentTimelineItem, CompactionStatus, ImageAttachment,
-    ToolCallDetail,
-};
-
 use crate::output::CliError;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use paseo_protocol::{AgentTimelineEntry, ImageAttachment};
 
 pub fn parse_duration_ms(input: &str) -> Result<u64, String> {
     match duration_ms_allow_zero(input)? {
@@ -292,163 +288,8 @@ pub fn read_send_images(paths: &[String], base: &Path) -> Result<Vec<ImageAttach
     read_images(paths, base, ImageCommand::Send)
 }
 
-fn truncate(text: &str, limit: usize, keep: usize) -> String {
-    if text.chars().nth(limit).is_some() {
-        text.chars().take(keep).chain("...".chars()).collect()
-    } else {
-        text.to_owned()
-    }
-}
-
-// Upstream's isLikelyExternalToolName. Timeline items don't expose item.mcp.
-fn external_tool_display(name: &str) -> Option<String> {
-    let name = name.trim();
-    let speak = name
-        .rsplit(|c: char| !c.is_ascii_alphanumeric())
-        .find(|token| !token.is_empty())
-        .is_some_and(|token| token.eq_ignore_ascii_case("speak"));
-    if name.contains(['.', ':', '/']) || (speak && name.contains("__")) {
-        return Some(name.to_owned());
-    }
-    if speak {
-        let mut label = name
-            .split(['_', '-', ' '])
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_lowercase();
-        if let Some(first) = label.get_mut(..1) {
-            first.make_ascii_uppercase();
-        }
-        return Some(label);
-    }
-    // A two-part custom name only qualifies if its suffix contains an underscore.
-    let mut parts = name.split("__").filter(|s| !s.is_empty());
-    let second = parts.nth(1)?;
-    (second.contains('_') || parts.next().is_some()).then(|| name.to_owned())
-}
-
-// Approximate upstream display from typed details, without provider metadata
-// overrides or cwd shortening. Unknown tools use common input keys or JSON.
-fn tool_line(name: &str, detail: &ToolCallDetail) -> String {
-    use ToolCallDetail::*;
-    let fallback;
-    let (display, summary): (&str, &str) = match detail {
-        Shell { command, .. } => ("Shell", command),
-        Read { file_path, .. } => ("Read", file_path),
-        Edit { file_path, .. } => ("Edit", file_path),
-        Write { file_path, .. } => ("Write", file_path),
-        Search(search) => ("Search", &search.query),
-        Fetch(fetch) => ("Fetch", &fetch.url),
-        WorktreeSetup { branch_name, .. } => ("Worktree setup", branch_name),
-        SubAgent {
-            sub_agent_type,
-            description,
-            ..
-        } => (
-            sub_agent_type.as_deref().unwrap_or("Task"),
-            description.as_deref().unwrap_or_default(),
-        ),
-        PlainText { label, .. } => (name, label.as_deref().unwrap_or_default()),
-        Plan { .. } => ("Plan", ""),
-        Unknown { input, .. } => {
-            if let Some(display) = external_tool_display(name) {
-                return format!("[{display}] {}", truncate(&input.to_string(), 400, 400));
-            }
-            let hint = [
-                "command",
-                "file_path",
-                "filePath",
-                "path",
-                "pattern",
-                "query",
-                "url",
-                "description",
-            ]
-            .iter()
-            .find_map(|key| input.get(*key)?.as_str().filter(|s| !s.trim().is_empty()));
-            if let Some(text) = hint {
-                (name, text)
-            } else if input.is_null() {
-                (name, "")
-            } else {
-                fallback = input.to_string();
-                (name, &fallback)
-            }
-        }
-    };
-    let summary = summary.split_whitespace().collect::<Vec<_>>().join(" ");
-    if summary.is_empty() {
-        format!("[{display}]")
-    } else {
-        format!("[{display}] {}", truncate(&summary, 200, 197))
-    }
-}
-
-pub fn format_recent_activity(entries: &[AgentTimelineEntry]) -> Option<String> {
-    format_activity(
-        entries[entries.len().saturating_sub(5)..]
-            .iter()
-            .map(|entry| &entry.item),
-    )
-}
-
-pub fn format_activity<'a>(
-    items: impl IntoIterator<Item = &'a AgentTimelineItem>,
-) -> Option<String> {
-    use AgentTimelineItem::*;
-    let mut lines = Vec::new();
-    for item in items {
-        match item {
-            UserMessage { text, .. } if !text.trim().is_empty() => {
-                lines.push(format!("[User] {}", text.trim()))
-            }
-            AssistantMessage { text, .. } if !text.trim().is_empty() => {
-                lines.push(text.trim().into())
-            }
-            Reasoning { text } if !text.trim().is_empty() => {
-                lines.push(format!("[Thought] {}", text.trim()))
-            }
-            ToolCall {
-                agent_message: Some(msg),
-                ..
-            } if msg.event == AgentMessageEvent::Message => {
-                let sender = msg
-                    .sender
-                    .title
-                    .as_deref()
-                    .unwrap_or(msg.sender.id.as_str());
-                lines.push(format!("[Message received] {sender}"));
-                if !msg.text.trim().is_empty() {
-                    lines.push(msg.text.trim().to_owned());
-                }
-            }
-            ToolCall { name, detail, .. } => lines.push(tool_line(name, detail)),
-            Todo { items } => {
-                lines.push("[Tasks]".into());
-                for item in items {
-                    let check = if item.completed { "x" } else { " " };
-                    lines.push(format!("- [{check}] {}", item.text));
-                }
-            }
-            Error { message } if !message.trim().is_empty() => {
-                lines.push(format!("[Error] {message}"))
-            }
-            Compaction {
-                status: CompactionStatus::Completed,
-                ..
-            } => lines.push("[Compacted]".into()),
-            ProviderSwitch {
-                from_provider,
-                to_provider,
-                ..
-            } => lines.push(format!(
-                "[Switched provider: {from_provider} -> {to_provider}]"
-            )),
-            _ => {}
-        }
-    }
-    (!lines.is_empty()).then(|| lines.join("\n"))
+pub fn format_recent_activity(entries: Vec<AgentTimelineEntry>) -> String {
+    super::agent_activity::preview(entries.into_iter().map(|entry| entry.item).collect())
 }
 
 pub fn wait_timeout_message(agent_id: &str, timeout: Option<Duration>) -> String {
@@ -717,83 +558,14 @@ mod tests {
             entry(json!({"type":"assistant_message","text":"  "})),
         ];
         assert_eq!(
-            format_recent_activity(&entries).as_deref(),
-            Some("[User] hi\n[Thought] hmm\nok\n[Tasks]\n- [x] one\n- [ ] two")
-        );
-        assert_eq!(format_recent_activity(&entries[5..]), None);
-        assert_eq!(format_recent_activity(&[]), None);
-    }
-
-    #[test]
-    fn external_preview_preserves_input_before_summary_rules() {
-        let input = json!({"query":"two  words", "filters":["open"]});
-        let detail = ToolCallDetail::Unknown {
-            input: input.clone(),
-            output: json!(null),
-        };
-        for name in [
-            "mcp__docs__search",
-            "docs.search",
-            "docs:search",
-            "docs/search",
-            "docs__search_all",
-        ] {
-            assert_eq!(tool_line(name, &detail), format!("[{name}] {input}"));
-        }
-        assert_eq!(tool_line("speak", &detail), format!("[Speak] {input}"));
-        assert_eq!(
-            tool_line("custom__search", &detail),
-            "[custom__search] two words"
-        );
-    }
-
-    #[test]
-    fn external_json_and_known_summary_have_separate_limits() {
-        for len in [400, 401] {
-            let input = json!("界".repeat(len - 2));
-            let expected = if len == 400 {
-                input.to_string()
-            } else {
-                format!("\"{}...", "界".repeat(399))
-            };
-            let detail = ToolCallDetail::Unknown {
-                input,
-                output: json!(null),
-            };
-            assert_eq!(
-                tool_line("docs.search", &detail),
-                format!("[docs.search] {expected}")
-            );
-        }
-        let known = ToolCallDetail::PlainText {
-            label: Some("x".repeat(201)),
-            text: None,
-            icon: None,
-        };
-        assert_eq!(
-            tool_line("docs.search", &known),
-            format!("[docs.search] {}...", "x".repeat(197))
-        );
-    }
-
-    #[test]
-    fn tool_summaries() {
-        let unknown = |input| ToolCallDetail::Unknown {
-            input,
-            output: serde_json::Value::Null,
-        };
-        assert_eq!(
-            tool_line("Bash", &unknown(json!({"command":" echo\n   hello "}))),
-            "[Bash] echo hello"
+            format_recent_activity(entries.to_vec()),
+            "[User] hi\n[Thought] hmm\nok\n[Tasks]\n- [x] one\n- [ ] two"
         );
         assert_eq!(
-            tool_line("Custom", &unknown(json!({"a":1}))),
-            r#"[Custom] {"a":1}"#
+            format_recent_activity(entries[5..].to_vec()),
+            "No activity to display."
         );
-        assert_eq!(
-            tool_line("Read", &unknown(json!({"file_path":"界".repeat(201)}))),
-            format!("[Read] {}...", "界".repeat(197))
-        );
+        assert_eq!(format_recent_activity(vec![]), "No activity to display.");
     }
 
     #[test]
