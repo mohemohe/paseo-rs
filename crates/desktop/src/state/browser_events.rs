@@ -40,6 +40,7 @@ impl State {
         self.browser_ipc_inbox.clear();
         self.browser_page_loads.clear();
         self.pending_browser_proxy_hosts.clear();
+        self.pending_browser_proxy_feature_requests.clear();
     }
 
     pub(crate) fn browser_webviews_obscured(&self) -> bool {

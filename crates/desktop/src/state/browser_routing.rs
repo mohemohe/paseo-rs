@@ -146,6 +146,7 @@ impl State {
         match self.host_browser_routing(&host) {
             HostBrowserRouting::Local => {
                 self.pending_browser_proxy_hosts.remove(&host);
+                self.pending_browser_proxy_feature_requests.remove(&host);
                 true
             }
             routing if !routing.is_remote_supported() => false,
@@ -171,6 +172,7 @@ impl State {
                         self.browser_proxies.insert(host.clone(), proxy);
                         self.browser_tabs.borrow_mut().set_proxy(&host, Some(route));
                         self.pending_browser_proxy_hosts.remove(&host);
+                        self.pending_browser_proxy_feature_requests.remove(&host);
                         true
                     }
                     Err(_) => {
@@ -188,6 +190,7 @@ impl State {
     /// so their tabs keep waiting instead of loading against this Mac's loopback.
     pub(crate) fn retry_pending_browser_proxies(&mut self) {
         if self.pending_browser_proxy_hosts.is_empty() {
+            self.pending_browser_proxy_feature_requests.clear();
             return;
         }
         let hosts = std::mem::take(&mut self.pending_browser_proxy_hosts);
@@ -199,9 +202,44 @@ impl State {
             {
                 continue;
             }
-            if !self.ensure_browser_proxy_for_host(&host) {
-                self.pending_browser_proxy_hosts.insert(host);
+            if self.ensure_browser_proxy_for_host(&host) {
+                continue;
             }
+            self.pending_browser_proxy_hosts.insert(host.clone());
+            self.request_pending_browser_proxy_features(&host);
+        }
+        let pending = &self.pending_browser_proxy_hosts;
+        self.pending_browser_proxy_feature_requests
+            .retain(|host| pending.contains(host));
+    }
+
+    /// Asks the bridge for a pending host's handshake so its daemon features are known before
+    /// its restored browser tabs establish a proxy (#652). A request is not repeated while one
+    /// is in flight, for a host that is offline, or once its features are known.
+    fn request_pending_browser_proxy_features(&mut self, host: &str) {
+        let online = self.connected_hosts.iter().any(|connected| {
+            connected.enabled
+                && connected.status == paseo_protocol::HostStatus::Online
+                && connected.server_id.as_option().is_some_and(|id| id == host)
+        });
+        if !online {
+            // A host that went offline may need a fresh handshake when it returns.
+            self.pending_browser_proxy_feature_requests.remove(host);
+            return;
+        }
+        if self.host_daemon_features(host).is_some()
+            || self.pending_browser_proxy_feature_requests.contains(host)
+        {
+            return;
+        }
+        if send_host_command(
+            self,
+            BridgeCommand::FetchRemoteSettings {
+                server_id: host.to_owned(),
+            },
+        ) {
+            self.pending_browser_proxy_feature_requests
+                .insert(host.to_owned());
         }
     }
 }
@@ -209,7 +247,7 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bridge::ConnectListen;
+    use crate::bridge::{BridgeEvent, ConnectListen};
     use crate::sidebar_actions::open_timeline_link;
     use crate::state::{
         MockOutgoingAction, ServerInfoRole, ServerInfoView, Workspace, apply_server_info,
@@ -288,6 +326,115 @@ mod tests {
             HostBrowserRouting::Remote {
                 support: crate::browser_proxy::classify::RemoteBrowserSupport::DaemonUpdateRequired
             }
+        );
+    }
+
+    #[test]
+    fn pending_browser_proxy_fetches_host_features_once_and_retries_when_reply_arrives() {
+        let capable: BTreeSet<String> =
+            ["networkTunnel".into(), "routedNetworkTunnel".into()].into();
+        let mut manager_features = capable.clone();
+        manager_features.insert("connectedHosts".into());
+        let (commands, received) = std::sync::mpsc::channel();
+        let (events, incoming) = std::sync::mpsc::channel();
+        let mut state = State::default();
+        state.live_mode = true;
+        state.bridge_commands = Some(commands);
+        state.bridge_events = Some(incoming);
+        state.connection = ConnectionStatus::Connected {
+            endpoint: "manager".into(),
+        };
+        state.browser_proxy_connect_listen = Some(ConnectListen::new("http://127.0.0.1:6767"));
+        state.browser_proxy_home = Some(std::env::temp_dir());
+        apply_server_info(
+            &mut state,
+            ServerInfoView {
+                server_id: "manager".into(),
+                features: manager_features,
+                ..Default::default()
+            },
+            ServerInfoRole::Manager,
+        );
+        state.workspaces = vec![Workspace {
+            id: "ws-remote".into(),
+            server_id: "manager".into(),
+            ..Default::default()
+        }];
+        state.directory_loaded = true;
+        state.selected_workspace = "ws-remote".into();
+        assert!(state.open_browser_tab_for_host("peer", Some("http://127.0.0.1:8080/".into())));
+        state.pending_browser_proxy_hosts.insert("peer".into());
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::view,
+            (1280.0, 800.0),
+            rune::Env::new(true, 1.0),
+        );
+        let connected_hosts = || BridgeEvent::ConnectedHosts {
+            server_id: "manager".into(),
+            result: Ok(paseo_protocol::HostDirectory {
+                self_host: paseo_protocol::HostDirectorySelf {
+                    server_id: "manager".into(),
+                    label: "Manager".into(),
+                },
+                hosts: vec![
+                    serde_json::from_value(serde_json::json!({
+                        "registrationId": "reg-peer", "serverId": "peer", "label": "peer",
+                        "source": {"id": "test", "key": "test"}, "metadata": {}, "enabled": true,
+                        "status": "online", "targetDescription": "remote",
+                        "lastOnlineAt": null, "nextRetryAt": null, "error": null
+                    }))
+                    .unwrap(),
+                ],
+            }),
+        };
+        let fetch_settings = |received: &std::sync::mpsc::Receiver<BridgeCommand>| {
+            received
+                .try_iter()
+                .filter_map(|command| match command {
+                    BridgeCommand::FetchRemoteSettings { server_id } => Some(server_id),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // The host's connection event requests its handshake so its features become known.
+        events.send(connected_hosts()).unwrap();
+        rt.update(|state, tx| {
+            crate::live::poll(state, 0.0, tx);
+        });
+        assert_eq!(fetch_settings(&received), ["peer"]);
+        assert!(!rt.state.browser_proxies.contains_key("peer"));
+
+        // While the request is unanswered, another directory update does not repeat it.
+        events.send(connected_hosts()).unwrap();
+        rt.update(|state, tx| {
+            crate::live::poll(state, 0.0, tx);
+        });
+        assert!(fetch_settings(&received).is_empty());
+
+        // The handshake reply brings the features; the proxy is established from them.
+        events
+            .send(BridgeEvent::RemoteSettings {
+                server_id: "peer".into(),
+                info: Some(ServerInfoView {
+                    server_id: "peer".into(),
+                    features: capable.clone(),
+                    ..Default::default()
+                }),
+                config: Ok(serde_json::json!({})),
+            })
+            .unwrap();
+        rt.update(|state, tx| {
+            crate::live::poll(state, 0.0, tx);
+        });
+        assert_eq!(rt.state.remote_host_features.get("peer"), Some(&capable));
+        assert!(rt.state.browser_proxies.contains_key("peer"));
+        assert!(!rt.state.pending_browser_proxy_hosts.contains("peer"));
+        assert!(
+            !rt.state
+                .pending_browser_proxy_feature_requests
+                .contains("peer")
         );
     }
 

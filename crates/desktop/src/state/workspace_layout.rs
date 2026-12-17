@@ -437,6 +437,8 @@ impl State {
                 self.pending_browser_proxy_hosts.insert(host);
             }
         }
+        // A pending host that is already online still needs its features fetched.
+        self.retry_pending_browser_proxies();
         !self.layout.explicit
     }
 
@@ -1020,12 +1022,14 @@ mod tests {
     fn browser_restore_retries_proxy_when_host_features_arrive() {
         let capable: BTreeSet<String> =
             ["networkTunnel".into(), "routedNetworkTunnel".into()].into();
+        let mut manager_features = capable.clone();
+        manager_features.insert("connectedHosts".into());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("desktop-layout.json");
         let restart = |ready: bool| {
             let mut s = State::default();
             let mut rows = s.workspaces.clone();
-            let (commands, _received) = std::sync::mpsc::channel();
+            let (commands, received) = std::sync::mpsc::channel();
             s.live_mode = true;
             s.bridge_commands = Some(commands);
             s.connection = ConnectionStatus::Connected {
@@ -1038,7 +1042,7 @@ mod tests {
                 &mut s,
                 ServerInfoView {
                     server_id: "manager".into(),
-                    features: capable.clone(),
+                    features: manager_features.clone(),
                     ..Default::default()
                 },
                 ServerInfoRole::Manager,
@@ -1060,9 +1064,9 @@ mod tests {
             s.connect_layout("manager", "local mock endpoint");
             rows[0].server_id = "manager".into();
             s.replace_live_workspaces(rows);
-            s
+            (s, received)
         };
-        let mut s = restart(true);
+        let (mut s, _received) = restart(true);
         assert!(s.open_browser_tab_for_host("peer", Some("http://127.0.0.1:8080/".into())));
         let ActiveTab::Other(WorkspaceTab::Browser { browser_id }) = s.active_tab.clone() else {
             panic!("expected active browser");
@@ -1070,7 +1074,9 @@ mod tests {
         s.flush_layout();
 
         // Restoring before the host's features and connection state arrive cannot proxy it yet.
-        let mut restored = restart(false);
+        let (mut restored, received) = restart(false);
+        let (events, incoming) = std::sync::mpsc::channel();
+        restored.bridge_events = Some(incoming);
         restored.browser_webview_available = true;
         assert_eq!(restored.browsers[&browser_id].server_id, "peer");
         assert!(!restored.browser_proxies.contains_key("peer"));
@@ -1089,21 +1095,53 @@ mod tests {
             "the pending tab does not get a live viewport that would load locally"
         );
 
-        // Once they arrive, the retry establishes the proxy and clears the pending entry.
-        rt.update(|state, _| {
-            state
-                .remote_host_features
-                .insert("peer".into(), capable.clone());
-            state.connected_hosts = vec![
-                serde_json::from_value(serde_json::json!({
-                    "registrationId": "reg-peer", "serverId": "peer", "label": "peer",
-                    "source": {"id": "test", "key": "test"}, "metadata": {}, "enabled": true,
-                    "status": "online", "targetDescription": "remote",
-                    "lastOnlineAt": null, "nextRetryAt": null, "error": null
-                }))
-                .unwrap(),
-            ];
-            state.retry_pending_browser_proxies();
+        // Once the host comes online the window asks for its handshake, and the reply's
+        // features let the retry establish the proxy.
+        events
+            .send(crate::bridge::BridgeEvent::ConnectedHosts {
+                server_id: "manager".into(),
+                result: Ok(paseo_protocol::HostDirectory {
+                    self_host: paseo_protocol::HostDirectorySelf {
+                        server_id: "manager".into(),
+                        label: "Manager".into(),
+                    },
+                    hosts: vec![
+                        serde_json::from_value(serde_json::json!({
+                            "registrationId": "reg-peer", "serverId": "peer", "label": "peer",
+                            "source": {"id": "test", "key": "test"}, "metadata": {}, "enabled": true,
+                            "status": "online", "targetDescription": "remote",
+                            "lastOnlineAt": null, "nextRetryAt": null, "error": null
+                        }))
+                        .unwrap(),
+                    ],
+                }),
+            })
+            .unwrap();
+        rt.update(|state, tx| {
+            crate::live::poll(state, 0.0, tx);
+        });
+        let requested: Vec<_> = received
+            .try_iter()
+            .filter_map(|command| match command {
+                crate::bridge::BridgeCommand::FetchRemoteSettings { server_id } => Some(server_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(requested, ["peer"]);
+        assert!(!rt.state.browser_proxies.contains_key("peer"));
+        events
+            .send(crate::bridge::BridgeEvent::RemoteSettings {
+                server_id: "peer".into(),
+                info: Some(ServerInfoView {
+                    server_id: "peer".into(),
+                    features: capable.clone(),
+                    ..Default::default()
+                }),
+                config: Ok(serde_json::json!({})),
+            })
+            .unwrap();
+        rt.update(|state, tx| {
+            crate::live::poll(state, 0.0, tx);
         });
         rt.frame(1.0 / 60.0);
         rt.settle_all();
