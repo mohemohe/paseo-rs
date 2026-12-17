@@ -3829,6 +3829,14 @@ fn send_message(
         let reused_id = reused.is_some();
         let message_id = reused.unwrap_or_else(client_message_id);
         let dispatch = SendDispatch::default();
+        if behavior == SendBehavior::Queue {
+            state.queues.entry(agent_id.clone()).or_default().enqueue(
+                &message_id,
+                &text,
+                &images,
+                &attachments,
+            );
+        }
         let sent = state.bridge_commands.as_ref().is_some_and(|commands| {
             commands
                 .send(BridgeCommand::SendMessage(Box::new(OutgoingMessage {
@@ -3868,6 +3876,11 @@ fn send_message(
                 tx.scroll_to_bottom(state.timeline_scroll_key());
             }
         } else {
+            if behavior == SendBehavior::Queue
+                && let Some(queue) = state.queues.get_mut(&agent_id)
+            {
+                queue.rollback_enqueue(&message_id);
+            }
             state.visible_error = Some(VisibleError {
                 title: tr(state.settings.lang(), FAILED_TO_SEND).to_owned(),
                 message: tr(state.settings.lang(), "デーモンブリッジを利用できません").to_owned(),
@@ -4365,9 +4378,9 @@ pub(crate) fn forget_recorded_sends(state: &mut State) {
             if pending.queued {
                 pending.accepted
                     || state
-                        .queued_items(&pending.agent_id)
-                        .iter()
-                        .any(|i| i.id == pending.sent_id)
+                        .queues
+                        .get(&pending.agent_id)
+                        .is_some_and(|q| q.contains(&pending.sent_id))
             } else {
                 pending.accepted && is_recorded(state, &pending.agent_id, &pending.sent_id)
             }
@@ -4562,6 +4575,11 @@ fn restore_pending_send(state: &mut State, send_id: u64) {
     let Some(pending) = state.compose.pending_sends.remove(&send_id) else {
         return;
     };
+    if pending.queued
+        && let Some(queue) = state.queues.get_mut(&pending.agent_id)
+    {
+        queue.rollback_enqueue(&pending.sent_id);
+    }
     // A send the timeline already shows reached the agent, whatever its answer said (upstream
     // `rejectMessageSubmission` keeps a provider-acknowledged submission accepted): it is
     // never put back, so it is never sent twice.

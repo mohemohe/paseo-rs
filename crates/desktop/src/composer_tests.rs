@@ -3577,6 +3577,8 @@ fn mode_labels_are_sentence_cased_like_upstream() {
         id: id.to_owned(),
         label: label.to_owned(),
         description: None,
+        color_tier: None,
+        is_unattended: None,
     };
     assert_eq!(mode_label(&mode("plan", "Plan Mode")), "Plan mode");
     assert_eq!(mode_label(&mode("default", "Always Ask")), "Always ask");
@@ -5332,7 +5334,7 @@ fn missed_withdrawals_show_a_composer_notice() {
 }
 
 #[test]
-fn queue_actions_wait_for_withdrawal_and_merge_the_returned_message() {
+fn t2_queue_actions_wait_for_edit_and_merge_the_returned_message() {
     let (mut state, received) = live_state();
     let agent = state.selected_agent.clone();
     state.mock_queue(agent.clone(), vec![queue_item(1)]);
@@ -5341,11 +5343,9 @@ fn queue_actions_wait_for_withdrawal_and_merge_the_returned_message() {
     rt.frame(0.);
     drain(&received);
     rt.click("queue-send-q1");
-    rt.click("queue-cancel-q1");
     rt.click("queue-edit-q1");
     assert!(matches!(drain(&received).as_slice(),[
         BridgeCommand::PromoteQueued{agent_id,message_id,behavior:paseo_protocol::ActiveTurnBehavior::Steer},
-        BridgeCommand::WithdrawQueued{edit:false,..},
         BridgeCommand::WithdrawQueued{edit:true,..}
     ] if agent_id==&agent && message_id=="q1"));
     assert!(rt.state.composer.text.is_empty());
@@ -5924,4 +5924,109 @@ fn t6_plugin_chip_survives_draft_creation() {
             .map(Vec::as_slice),
         Some(std::slice::from_ref(&attachment))
     );
+}
+
+#[test]
+fn t2_unattended_picker_warning_respects_explicit_flag_and_legacy_tier() {
+    let mut mode = crate::bridge_composer::mode_choice(
+        serde_json::from_value(serde_json::json!({
+            "id":"custom","label":"Custom","colorTier":"dangerous","isUnattended":false
+        }))
+        .unwrap(),
+    );
+    assert!(!mode.unattended());
+    mode.is_unattended = None;
+    assert!(mode.unattended());
+    let mut state = State::default();
+    state.sidebar_open = false;
+    let mut rt = Runtime::new(state, view, (212., 900.), Env::new(true, 1.));
+    rt.frame(0.);
+    rt.frame(1. / 60.);
+    rt.click("composer-model");
+    rt.paste("Bypass");
+    rt.frame(0.);
+    assert!(rt.find("composer-mode-bypassPermissions-warning").is_some());
+}
+
+#[test]
+fn t2_plugin_chip_is_session_local() {
+    let (mut state, received) = live_state();
+    pick_plugin_task(&mut state, &received, "tasks", "Tasks");
+    let key = state.selected_composer_key().unwrap();
+    let chips = state.compose.attachments.remove(&key).unwrap();
+    state.compose.record_attachments("sent".into(), chips);
+    assert!(state.compose.recorded_attachments.contains_key("sent"));
+    state.compose.reset_for_live();
+    assert!(state.compose.recorded_attachments.is_empty());
+}
+
+#[test]
+fn t2_optimistic_queue_until_sync_and_rollback() {
+    let (mut state, received) = live_state();
+    let agent = state.selected_agent.clone();
+    state.mock_queue(agent.clone(), vec![queue_item(1)]);
+    state.settings.send_behavior = crate::preferences::SendBehavior::Queue;
+    stream_selected(&mut state);
+    let (feed, events) = channel();
+    state.bridge_events = Some(events);
+    let mut rt = runtime(state);
+    drain(&received);
+    rt.update(|s, tx| {
+        add_image_bytes(s, Arc::from(tiny_png()));
+        s.selected_composer_mut().replace_text("next");
+        submit(s, tx);
+    });
+    let commands = drain(&received);
+    let [BridgeCommand::SendMessage(message)] = commands.as_slice() else {
+        panic!("{commands:?}")
+    };
+    let row = &rt.state.queued_items(&agent)[1];
+    assert_eq!(row.id, message.message_id);
+    assert_eq!(row.attachments.as_ref().unwrap().len(), 1);
+    let send_id = message.send_id.unwrap();
+    rt.update(move |s, _| message_send_finished(s, send_id, false));
+    assert_eq!(rt.state.queued_items(&agent), [queue_item(1)]);
+    rt.update(submit);
+    let commands = drain(&received);
+    let [BridgeCommand::SendMessage(message)] = commands.as_slice() else {
+        panic!("{commands:?}")
+    };
+    let mut canonical = queue_item(7);
+    canonical.id = message.message_id.clone();
+    let send_id = message.send_id.unwrap();
+    rt.update(move |s, _| message_send_finished(s, send_id, true));
+    assert_eq!(rt.state.queued_items(&agent).len(), 2);
+    rt.state.queue_snapshot(
+        agent.clone(),
+        paseo_protocol::AgentQueueSnapshot {
+            items: vec![paseo_protocol::VersionedQueuedItem {
+                seq: 1,
+                value: canonical.clone(),
+            }],
+            ..Default::default()
+        },
+        paseo_protocol::SyncCursor {
+            epoch: "a".into(),
+            after_seq: 1,
+        },
+    );
+    assert_eq!(
+        rt.state.queued_items(&agent),
+        std::slice::from_ref(&canonical)
+    );
+    rt.state.withdraw_queued(&agent, &canonical.id, false);
+    assert!(rt.state.queued_items(&agent).is_empty());
+    let reply = paseo_protocol::SessionOutboundMessage::AgentQueueWithdrawResponse {
+        payload: serde_json::from_value(serde_json::json!({
+            "requestId":"r","agentId":agent,"messageId":canonical.id,
+            "withdrawn":false,"item":null,"reason":"already_dispatching","error":null
+        }))
+        .unwrap(),
+    };
+    feed.send(crate::bridge::queue_reply_for_test(&reply).unwrap())
+        .unwrap();
+    rt.update(|s, tx| {
+        crate::live::poll(s, 0., tx);
+    });
+    assert_eq!(rt.state.queued_items(&agent), [canonical]);
 }

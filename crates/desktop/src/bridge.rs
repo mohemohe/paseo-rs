@@ -2126,8 +2126,10 @@ pub enum BridgeEvent {
         agent_id: String,
         update: paseo_protocol::AgentQueueUpdatePayload,
     },
-    QueueWithdrawalMissed {
+    QueueWithdrawalFailed {
         agent_id: String,
+        message_id: String,
+        error: Option<String>,
     },
     QueueEdit {
         agent_id: String,
@@ -6006,7 +6008,11 @@ async fn run_connected(
                                     emit_directory(&mut directory, events, waker);
                                 }
                             }
-                            queue.reject(request_id);
+                            if let Some((agent_id, message_id)) = queue.reject(request_id) {
+                                return Ok(BridgeEvent::QueueWithdrawalFailed {
+                                    agent_id, message_id, error: Some(error.to_string()),
+                                });
+                            }
                         }
                         sidebar_rejection(lang.get(), &mut sidebar, error)
                     }) {
