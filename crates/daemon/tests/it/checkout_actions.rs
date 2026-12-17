@@ -166,7 +166,9 @@ impl Fixture {
         let daemon = start(
             &root,
             DaemonIntegrations {
-                network_interfaces: std::sync::Arc::new(paseo_daemon::integrations::OfflineNetworkInterfaces::default()),
+                network_interfaces: std::sync::Arc::new(
+                    paseo_daemon::integrations::OfflineNetworkInterfaces::default(),
+                ),
                 tunnels: Vec::new(),
                 gh_program,
                 ssh_program: "/nonexistent/paseo-tests/ssh".into(),
@@ -690,7 +692,7 @@ async fn commit_only_selected_paths_and_reject_escapes_before_staging() {
 }
 
 #[tokio::test]
-async fn aggregate_diff_limit_returns_summaries_for_individually_small_files() {
+async fn aggregate_diff_limit_keeps_fitting_patches_in_path_order() {
     let mut f = Fixture::new().await;
     f.git(&["mv", "old name", "new name"]);
     f.git(&["rm", "remove"]);
@@ -698,6 +700,7 @@ async fn aggregate_diff_limit_returns_summaries_for_individually_small_files() {
     for i in 0..9 {
         f.write(&format!("part-{i}"), &content);
     }
+    f.git(&["add", "part-8"]);
     let changes = f
         .action(
             "checkout.diff.get.request",
@@ -705,17 +708,36 @@ async fn aggregate_diff_limit_returns_summaries_for_individually_small_files() {
         )
         .await;
     assert_eq!(changes["error"], Value::Null);
-    assert_eq!(changes["diffTooLarge"], true);
+    assert!(changes.get("diffTooLarge").is_none());
     let files = changes["files"].as_array().unwrap();
     assert_eq!(files.len(), 11);
-    assert!(
-        files
-            .iter()
-            .all(|f| f["status"] == "too_large" && f["hunks"] == json!([]))
-    );
+    for i in 0..9 {
+        let part = file(&changes, &format!("part-{i}"));
+        assert_eq!(part["status"], if i < 2 { "ok" } else { "too_large" });
+        assert_eq!(part["hunks"] == json!([]), i >= 2);
+    }
+    assert_eq!(file(&changes, "remove")["status"], "ok");
     assert_eq!(file(&changes, "new name")["oldPath"], "old name");
     assert_eq!(file(&changes, "remove")["isDeleted"], true);
     assert_eq!(file(&changes, "part-8")["isNew"], true);
     assert_eq!(file(&changes, "part-8")["additions"].as_f64(), Some(1.0));
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn structured_diff_overflow_returns_error_and_flag() {
+    let mut f = Fixture::new().await;
+    for name in ["many-a", "many-b"] {
+        f.write(name, &"\n".repeat(480_000));
+    }
+    let changes = f
+        .action(
+            "checkout.diff.get.request",
+            json!({"compare":{"mode":"uncommitted"}}),
+        )
+        .await;
+    assert_eq!(changes["diffTooLarge"], true);
+    assert_eq!(changes["error"]["message"], "Diff too large to display");
+    assert_eq!(changes["files"], json!([]));
     f.finish().await;
 }

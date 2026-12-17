@@ -941,6 +941,50 @@ async fn embedded_agent_publishes_settled_status_after_failed_and_idle_launch() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steering_running_agent_publishes_newer_workspace_message_time() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    configure_claude(home.path(), &fake_claude::find().unwrap());
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    let id = client.directory(dir.path()).await;
+    let created = client
+        .request(
+            json!({
+                "type":"agent.create.request","workspaceId":id,
+                "config":{"provider":"claude","cwd":dir.path()},
+                "env":{"PASEO_FAKE_CLAUDE_SCRIPT":"interrupt"}
+            }),
+            "agent.create.response",
+        )
+        .await;
+    assert!(created["error"].is_null(), "{created}");
+    let mut observer = Client::connect(&daemon, None).await;
+    let subscription = observer.subscribe().await;
+    let mut previous = String::new();
+    for text in ["start a turn", "steer this turn"] {
+        let response = client
+            .request(
+                json!({
+                    "type":"send_agent_message_request","agentId":created["agent"]["id"],
+                    "text":text,"activeTurnBehavior":"steer"
+                }),
+                "send_agent_message_response",
+            )
+            .await;
+        assert_eq!(response["accepted"], true, "{response}");
+        let update = observer.event("workspace_update").await;
+        assert_eq!(update["subscriptionId"], subscription["subscriptionId"]);
+        assert_eq!(update["workspace"]["id"], id);
+        assert_eq!(update["workspace"]["status"], "running", "{update}");
+        let timestamp = update["workspace"]["lastUserMessageAt"].as_str().unwrap();
+        assert!(timestamp > previous.as_str(), "{previous} -> {timestamp}");
+        previous = timestamp.to_owned();
+    }
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn archive_stops_live_fake_agent_and_undo_restores_it() {
     let home = tempfile::tempdir().unwrap();
     let dir = tempfile::tempdir().unwrap();

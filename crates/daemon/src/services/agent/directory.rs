@@ -1,4 +1,5 @@
 use super::*;
+use crate::services::collation::compare_strings;
 use crate::services::text_match::{
     MatchClass, TextQuery, parse_cwd_filter, path_matches_cwd_filter, whitespace,
 };
@@ -359,6 +360,7 @@ impl Cursor {
                             (SortValue::Null, SortValue::Null) => Ordering::Equal,
                             (SortValue::Null, _) => return Ordering::Greater,
                             (_, SortValue::Null) => return Ordering::Less,
+                            (SortValue::Text(a), SortValue::Text(b)) => compare_strings(a, b),
                             (a, b) => a.cmp(b),
                         };
                         match spec.direction {
@@ -371,7 +373,7 @@ impl Cursor {
             }
             _ => unreachable!("cursor mode validated against listing order"),
         };
-        order.then_with(|| self.id.cmp(&other.id))
+        order.then_with(|| compare_strings(&self.id, &other.id))
     }
 
     fn encode(&self) -> String {
@@ -1055,6 +1057,55 @@ mod tests {
         let rows = directory_rows(data, &DirectoryFilter::new(&request, false), false);
         let (rows, info) = page(&request, rows)?;
         Ok((rows.into_iter().map(|row| row.record.id).collect(), info))
+    }
+
+    fn assert_pages(data: &DirectoryData, mut request: Value, expected: &[&str]) {
+        request["requestId"] = json!("r");
+        request["page"] = json!({"limit":1});
+        for (index, id) in expected.iter().enumerate() {
+            let (ids, info) = listing(data, request.clone()).unwrap();
+            assert_eq!(ids, [*id]);
+            assert_eq!(info.has_more, index + 1 < expected.len());
+            request["page"]["cursor"] = json!(info.next_cursor.as_option());
+        }
+    }
+
+    #[test]
+    fn title_pages_use_locale_order_in_both_directions() {
+        let mut data = fixture();
+        let template = data.records.pop().unwrap();
+        for (id, title) in [("a", "Zebra"), ("b", "éclair"), ("c", "apple")] {
+            let mut record = template.clone();
+            record.id = id.into();
+            record.title = StoredOptionalNullable::Value(title.into());
+            data.records.push(record);
+        }
+        let request = |direction: &str| json!({"sort":[{"key":"title","direction":direction}]});
+        assert_pages(&data, request("asc"), &["c", "b", "a"]);
+        assert_pages(&data, request("desc"), &["a", "b", "c"]);
+    }
+
+    #[test]
+    fn tied_pages_use_case_sensitive_locale_ids_in_every_mode() {
+        let mut data = fixture();
+        let template = data.records.pop().unwrap();
+        for id in ["Z", "é", "A", "a"] {
+            let mut record = template.clone();
+            record.id = id.into();
+            data.records.push(record);
+        }
+        let mut expected = ["a", "A", "é", "Z"];
+        if compare_strings("A", "a").is_lt() {
+            expected.swap(0, 1);
+        }
+        for request in [
+            json!({}),
+            json!({"order":"attention"}),
+            json!({"filter":{"query":"Butter"}}),
+            json!({"sort":[{"key":"title","direction":"desc"}]}),
+        ] {
+            assert_pages(&data, request, &expected);
+        }
     }
 
     #[test]
