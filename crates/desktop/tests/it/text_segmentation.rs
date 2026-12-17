@@ -17,6 +17,14 @@ fn japanese_dictionary_keeps_bunshou_as_one_word() {
 /// the non-complex rule segmenter, so every CJK grapheme starts a word and ICU4X logs a missing
 /// segmentation model. Run in a child process so no host dictionary segmenter installed by other
 /// tests can mask the missing feature.
+///
+/// feature の退行検出として意味があるのは macOS と Windows。Linux では rune-text が常に
+/// `parley/complex-scripts` をリンクするため、`segmenter-dictionaries` をワークスペースから
+/// 外してもこのテストは通り、分割動作の確認にとどまる。
+///
+/// このレイアウトはホストのシステムフォントに依存する。rune と依存 crate に同梱されたフォントの
+/// うち日本語のグリフを含むものを公開 API で取り出せないため、テスト用フォントは登録せず、
+/// システムフォントのフォールバックに日本語フォントがある環境でだけグリフが組める。
 #[test]
 fn parley_layout_uses_dictionary_segmentation() {
     const CHILD: &str = "PASEO_TEXT_SEGMENTATION_CHILD";
@@ -24,7 +32,8 @@ fn parley_layout_uses_dictionary_segmentation() {
     if std::env::var_os(CHILD).is_some() {
         let text = "日本語の文章を分割します";
         // Lay out through parley directly, before anything installs a host dictionary segmenter,
-        // so the word boundaries come from ICU4X alone.
+        // so the word boundaries come from ICU4X alone. No test font is registered: Japanese
+        // glyphs therefore come from the host's system fonts.
         let mut font_cx = rune::text::parley::FontContext::new();
         let mut layout_cx = rune::text::parley::LayoutContext::new();
         let mut builder = layout_cx.ranged_builder(&mut font_cx, text, 1.0, true);
