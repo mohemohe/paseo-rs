@@ -1464,9 +1464,25 @@ mod tests {
         }
         assert_eq!(
             state.selected_workspace_layout().unwrap().panes().count(),
+            2
+        );
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::spec().view,
+            (1280., 800.),
+            rune::Env::default(),
+        );
+        rt.frame(0.);
+        rt.click("tab-archive");
+        assert_eq!(
+            rt.state
+                .selected_workspace_layout()
+                .unwrap()
+                .panes()
+                .count(),
             1
         );
-        assert_eq!(state.selected_workspace_tabs().len(), 2);
+        assert_eq!(rt.state.selected_workspace_tabs().len(), 1);
     }
 
     #[test]

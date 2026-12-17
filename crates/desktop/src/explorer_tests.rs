@@ -788,3 +788,35 @@ fn live_poll_routes_to_original_workspace_and_prunes_removed_trees() {
         assert!(!state.explorers.contains_key(&first));
     });
 }
+
+#[test]
+fn explorer_overlay_and_dock_at_compact_breakpoint() {
+    use rune::{Env, Runtime};
+
+    let mut state = State::default();
+    crate::scenes::explorer_files(&mut state);
+    state.sidebar_open = false;
+    let mut rt = Runtime::new(state, crate::spec().view, (599., 720.), Env::new(true, 1.));
+    for width in [599., 600.] {
+        rt.set_viewport((width, 720.), 1.);
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.016);
+        let [left, _, available, _] = rt.presented("main-pane").unwrap().0;
+        let [x, _, panel, _] = rt.presented("explorer").unwrap().0;
+        let content = rt.presented("workspace-content").unwrap().0[2];
+        if width == 599. {
+            assert_eq!((x, panel, content), (left, available, available));
+        } else {
+            assert_eq!(
+                (x, panel, content),
+                (left + available - 320., 320., available - 320.)
+            );
+        }
+        rt.click("explorer-toggle");
+        rt.frame(0.016);
+        assert!(!rt.state.explorer_open);
+        assert!(rt.find("explorer").is_none());
+        rt.click("explorer-toggle");
+    }
+}

@@ -1,6 +1,6 @@
 //! File paths in assistant replies, linked as upstream links them
 //! (`components/markdown/source.ts` `PROSE_PATH` and `assistant-file-links/parse.ts`): a path
-//! in prose or an inline-code span that is a whole path opens the file, and `https` links open
+//! in prose or an inline-code span that is a whole path opens the file, and HTTP(S) links open
 //! in the browser.
 
 use std::ops::Range;
@@ -192,15 +192,14 @@ pub(crate) fn prose_links(run: &str) -> Vec<TextLink> {
         .collect()
 }
 
-/// The link an inline-code span is: an `https` URL, or a path upstream classifies as a file.
-/// Plain `http` stays code, as the desktop only opens `https` links.
+/// Recognize HTTP(S) URLs and file paths in inline code.
 pub(crate) fn inline_code_target(code: &str) -> Option<String> {
     let code = code.trim();
     if code.is_empty() || code.chars().any(char::is_whitespace) {
         return None;
     }
-    if code.starts_with("https://") {
-        return Some(code.to_owned());
+    if is_web_link(code) {
+        return crate::browser::validated_url(code);
     }
     is_path(code).then(|| raw_path_target(code))
 }
@@ -278,6 +277,11 @@ fn file_location(target: &str) -> Option<(String, &str)> {
         return (!path.is_empty()).then(|| (path.to_owned(), suffix));
     }
     let target = target.trim();
+    let target = if target.starts_with("file:") {
+        target.split_once('?').map_or(target, |(path, _)| path)
+    } else {
+        target
+    };
     let target = match target.strip_prefix("file://") {
         // A `file://` URL names a local path only with an empty or `localhost` authority; a
         // path under another host is not this machine's.
@@ -288,13 +292,17 @@ fn file_location(target: &str) -> Option<(String, &str)> {
         None => target.strip_prefix("file:").unwrap_or(target),
     };
     let (target, fragment) = target.split_once('#').unwrap_or((target, ""));
-    let scheme = target.split_once(':').is_some_and(|(scheme, _)| {
-        scheme.len() > 1 && scheme.chars().all(|c| c.is_ascii_alphabetic())
+    let (path, suffix) = split_line_suffix(target);
+    let scheme = path.split_once(':').is_some_and(|(scheme, _)| {
+        scheme.len() > 1
+            && scheme.as_bytes()[0].is_ascii_alphabetic()
+            && scheme
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"+.-".contains(&c))
     });
-    if target.is_empty() || (scheme && !target.contains("/")) || target.contains("://") {
+    if scheme || path.contains("://") {
         return None;
     }
-    let (path, suffix) = split_line_suffix(target);
     (!path.is_empty()).then(|| {
         (
             percent_decode(path),
@@ -425,16 +433,21 @@ mod tests {
             inline_code_target("src/query/filter.rs").as_deref(),
             Some("paseo-path:src/query/filter.rs")
         );
-        assert_eq!(
-            inline_code_target("https://example.com").as_deref(),
-            Some("https://example.com")
-        );
+        for url in [
+            "http://example.com",
+            "hTtP://example.com",
+            "HtTpS://example.com",
+        ] {
+            assert_eq!(inline_code_target(url).as_deref(), Some(url));
+        }
         for code in [
             "normalize_acct()",
             "author.acct",
             "WHERE",
             "cargo test -p x",
-            "http://example.com",
+            "ftp://example.com",
+            "javascript:alert(1)",
+            "http://",
         ] {
             assert_eq!(inline_code_target(code), None, "{code}");
         }
@@ -474,6 +487,11 @@ mod tests {
         );
         assert_eq!(file_link_path("mailto:someone@example.com"), None);
         assert_eq!(file_link_path("ssh://host/x"), None);
+        assert_eq!(file_link_path("javascript:foo/bar"), None);
+        assert_eq!(
+            file_link_path("file:///tmp/a%3Fb.png?v=2#x").as_deref(),
+            Some("/tmp/a?b.png")
+        );
         // Only an empty or `localhost` authority names a local path.
         assert_eq!(
             file_link_path("file://localhost/tmp/a.rs").as_deref(),

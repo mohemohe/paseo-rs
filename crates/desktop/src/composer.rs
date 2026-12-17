@@ -116,6 +116,7 @@ pub struct NewWorkspaceForm {
 pub struct WorktreeChoices {
     pub checkout: bool,
     pub selected_ref: Option<String>,
+    pub default_ref: Option<String>,
     pub pull_request: Option<(u64, Option<String>)>,
     pub branch_name: String,
 }
@@ -130,19 +131,65 @@ pub(crate) struct BranchInputs {
     pr_attachment: Option<u64>,
     pub suggestions: BranchReply<Vec<String>>,
     pub validation: BranchReply<()>,
+    default_pending: Option<BranchReply<Option<String>>>,
     suggestions_pending: bool,
     validation_pending: bool,
     pub checkout: bool,
 }
 
+pub(crate) fn default_base_ref(
+    status: &paseo_protocol::checkout::CheckoutStatusPayload,
+) -> Option<String> {
+    if let Some(base) = status.default_base_ref.as_value().filter(|s| !s.is_empty()) {
+        return Some(base.clone());
+    }
+    let branch = status
+        .current_branch
+        .as_option()
+        .filter(|s| !s.is_empty())?;
+    Some(
+        status
+            .upstream_ref
+            .as_value()
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .unwrap_or_else(|| format!("refs/heads/{branch}")),
+    )
+}
+
+pub(crate) fn branch_label(name: &str) -> &str {
+    if let Some(remote) = name.strip_prefix("refs/remotes/") {
+        return remote.split_once('/').map_or(remote, |(_, branch)| branch);
+    }
+    name.strip_prefix("refs/heads/").unwrap_or(name)
+}
+
 impl NewWorkspaceForm {
+    pub(crate) fn resolved_ref(&self) -> Option<String> {
+        self.worktree
+            .selected_ref
+            .clone()
+            .filter(|s| !s.is_empty())
+            // A fork keeps the source agent's unpushed commits.
+            .or_else(|| {
+                self.project
+                    .branch
+                    .as_ref()
+                    .filter(|s| !s.is_empty())
+                    .map(|b| format!("refs/heads/{b}"))
+            })
+            .or_else(|| self.worktree.default_ref.clone())
+    }
+
+    pub(crate) fn ref_checked(&self, name: &str) -> bool {
+        self.worktree.pull_request.is_none() && self.resolved_ref().as_deref() == Some(name)
+    }
+
     pub(crate) fn into_source(self) -> WorkspaceCreateSource {
-        let ForkProject {
-            id,
-            checkout,
-            branch,
-            ..
-        } = self.project;
+        let ref_name = self
+            .resolved_ref()
+            .and_then(|name| NonEmptyString::new(name).ok());
+        let ForkProject { id, checkout, .. } = self.project;
         let project_id = (!id.is_empty() && !id.starts_with('/')).then_some(id);
         match self.isolation {
             WorkspaceIsolation::Directory => WorkspaceCreateSource::Directory {
@@ -150,20 +197,10 @@ impl NewWorkspaceForm {
                 project_id,
             },
             WorkspaceIsolation::Worktree => {
-                // A fork branches from the local ref, including commits not yet pushed.
-                // Detached HEAD and fresh drafts leave the default base to the daemon.
                 let choices = self.worktree;
                 let branch_name = (!choices.checkout)
                     .then(|| NonEmptyString::new(choices.branch_name).ok())
                     .flatten();
-                let ref_name = choices
-                    .selected_ref
-                    .and_then(|name| NonEmptyString::new(name).ok())
-                    .or_else(|| {
-                        branch
-                            .filter(|name| !name.is_empty())
-                            .and_then(|name| NonEmptyString::new(format!("refs/heads/{name}")).ok())
-                    });
                 WorkspaceCreateSource::Worktree {
                     cwd: Some(checkout),
                     project_id,
@@ -267,6 +304,8 @@ pub struct ThinkingChoice {
 pub struct ModelChoice {
     pub id: String,
     pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     pub aliases: Vec<String>,
     pub is_default: bool,
     pub legacy: bool,
@@ -633,6 +672,16 @@ pub(crate) fn open_fork_draft(
     attachment: TextAttachment,
     new_workspace: bool,
 ) {
+    open_agent_draft(state, workspace_id, config, Some(attachment), new_workspace);
+}
+
+fn open_agent_draft(
+    state: &mut State,
+    workspace_id: &str,
+    config: AgentConfig,
+    history: Option<TextAttachment>,
+    new_workspace: bool,
+) {
     let Some(workspace) = state.workspaces.iter().find(|w| w.id == workspace_id) else {
         return;
     };
@@ -687,7 +736,7 @@ pub(crate) fn open_fork_draft(
             cwd,
             options: config.options,
             new_workspace: form,
-            history: Some(attachment),
+            history,
         })),
         ..DraftConfig::default()
     };
@@ -755,7 +804,34 @@ pub(crate) fn choose_workspace_isolation(
             clear_workspace_pr(state, key);
         }
         state.compose.branches.entry(key.clone()).or_default();
+        request_default_base(state, key);
     }
+}
+
+fn request_default_base(state: &mut State, key: &ComposerDraftKey) {
+    let Some(setup) = state.compose.drafts.get(key).and_then(|d| d.fork.as_ref()) else {
+        return;
+    };
+    let Some(form) = &setup.new_workspace else {
+        return;
+    };
+    if !state.live_mode || setup.from_agent || form.isolation != WorkspaceIsolation::Worktree {
+        return;
+    }
+    let reply = BranchReply::default();
+    state
+        .compose
+        .branches
+        .entry(key.clone())
+        .or_default()
+        .default_pending = Some(reply.clone());
+    send_branch_query(
+        state,
+        BranchQuery::DefaultBase {
+            cwd: form.project.checkout.clone(),
+            reply,
+        },
+    );
 }
 
 pub(crate) fn choose_project(state: &mut State, key: &ComposerDraftKey, id: &str) {
@@ -799,6 +875,7 @@ pub(crate) fn choose_project(state: &mut State, key: &ComposerDraftKey, id: &str
         .compose
         .branches
         .insert(key.clone(), BranchInputs::default());
+    request_default_base(state, key);
 }
 
 pub(crate) fn workspace_form_mut<'a>(
@@ -910,6 +987,10 @@ pub(crate) fn query_branches(state: &mut State, key: &ComposerDraftKey, validate
             reply: inputs.suggestions.clone(),
         }
     };
+    send_branch_query(state, request);
+}
+
+fn send_branch_query(state: &State, request: BranchQuery) {
     if !state
         .bridge_commands
         .as_ref()
@@ -1491,6 +1572,7 @@ impl ProviderCatalog {
             |id: &str, label: &str, is_default: bool, legacy: bool, off: bool| ModelChoice {
                 id: id.to_owned(),
                 label: label.to_owned(),
+                description: None,
                 aliases: Vec::new(),
                 is_default,
                 legacy,
@@ -1698,6 +1780,22 @@ pub(crate) struct ControlsView {
 }
 
 impl ControlsView {
+    pub(crate) fn compact_model_label(
+        &self,
+        available: f32,
+        measure: impl Fn(&str) -> f32,
+    ) -> String {
+        if !self.model_loading
+            && let Some(effort) = self.thinking_label()
+        {
+            let combined = format!("{} {effort}", self.model_label);
+            if measure(&combined) < available {
+                return combined;
+            }
+        }
+        self.model_label.clone()
+    }
+
     pub(crate) fn thinking_label(&self) -> Option<String> {
         if self.model_loading {
             return Some(tr(self.lang, "読み込み中").to_owned());
@@ -3428,7 +3526,20 @@ pub(crate) fn drain_picked_files(state: &mut State) -> bool {
         picked.push(files);
     }
     let mut changed = !picked.is_empty();
-    for inputs in state.compose.branches.values_mut() {
+    for (key, inputs) in &mut state.compose.branches {
+        if let Some(result) = inputs.default_pending.as_ref().and_then(|slot| slot.get()) {
+            if let Ok(base) = result
+                && let Some(form) = state
+                    .compose
+                    .drafts
+                    .get_mut(key)
+                    .and_then(|d| d.fork.as_mut()?.new_workspace.as_mut())
+            {
+                form.worktree.default_ref.clone_from(base);
+            }
+            inputs.default_pending = None;
+            changed = true;
+        }
         if inputs.pr_pending && inputs.prs.get().is_some() {
             inputs.pr_pending = false;
             changed = true;
@@ -3504,21 +3615,19 @@ pub(crate) fn can_send(state: &State) -> bool {
         .get(&key)
         .and_then(|draft| draft.fork.as_ref()?.new_workspace.as_ref())
         && form.isolation == WorkspaceIsolation::Worktree
-        && (if form.worktree.checkout {
-            form.worktree.selected_ref.is_none()
-        } else {
-            !form.worktree.branch_name.is_empty()
-                && !matches!(
-                    state
-                        .compose
-                        .branches
-                        .get(&key)
-                        .and_then(|i| i.validation.get()),
-                    Some(Ok(()))
-                )
-        })
     {
-        return false;
+        let inputs = state.compose.branches.get(&key);
+        if form.worktree.selected_ref.is_none()
+            && (form.worktree.checkout || inputs.is_some_and(|i| i.default_pending.is_some()))
+        {
+            return false;
+        }
+        if !form.worktree.checkout
+            && !form.worktree.branch_name.is_empty()
+            && !matches!(inputs.and_then(|i| i.validation.get()), Some(Ok(())))
+        {
+            return false;
+        }
     }
     let attachments = state.compose.attachments.get(&key);
     if attachments.is_some_and(|attachments| {
@@ -3575,6 +3684,39 @@ fn send_behavior(state: &State, agent: &AgentSession, alternate: bool) -> SendBe
     }
 }
 
+pub(crate) fn run_client_command(
+    state: &mut State,
+    key: &ComposerDraftKey,
+    command: crate::completion::ClientCommand,
+) -> bool {
+    if key.is_draft()
+        || state
+            .compose
+            .attachments
+            .get(key)
+            .is_some_and(|list| !list.is_empty())
+    {
+        return false;
+    }
+    let Some(agent) = state.selected_agent() else {
+        return false;
+    };
+    let config =
+        matches!(command, crate::completion::ClientCommand::Clear).then(|| agent.config.clone());
+    exit_fullscreen(state);
+    state.compose.completion.close();
+    state.clear_composer_draft(key);
+    state.compose.restored.remove(key);
+    state.compose.notices.remove(&key.agent_id);
+    if !crate::tab_menu::archive_agent_tab(state, &key.agent_id) {
+        return true;
+    }
+    if let Some(config) = config {
+        open_agent_draft(state, &key.workspace_id, config, None, false);
+    }
+    true
+}
+
 fn submit_with_action(state: &mut State, tx: &mut Tx, alternate: bool) {
     state.sync_composer_owner();
     if !can_send(state) {
@@ -3583,6 +3725,16 @@ fn submit_with_action(state: &mut State, tx: &mut Tx, alternate: bool) {
     let Some(key) = state.selected_composer_key() else {
         return;
     };
+    if let Some(command) = state
+        .composer
+        .text
+        .trim()
+        .strip_prefix('/')
+        .and_then(crate::completion::client_command)
+        && run_client_command(state, &key, command)
+    {
+        return;
+    }
     exit_fullscreen(state);
     let text = state.composer.text.trim();
     let list = state

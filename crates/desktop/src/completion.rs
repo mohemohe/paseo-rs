@@ -17,6 +17,7 @@ use crate::view::COMPOSER_INPUT_KEY;
 
 #[derive(PartialEq)]
 struct Search {
+    lang: crate::i18n::Lang,
     owner: ComposerDraftKey,
     cwd: String,
     draft: Option<ProviderDraftConfig>,
@@ -67,11 +68,32 @@ fn search(state: &State) -> Option<Search> {
         None
     };
     Some(Search {
+        lang: state.settings.lang(),
         owner,
         cwd,
         draft,
         token,
     })
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ClientCommand {
+    Exit,
+    Clear,
+}
+
+const CLIENT_COMMANDS: &[(&str, ClientCommand)] = &[
+    ("exit", ClientCommand::Exit),
+    ("quit", ClientCommand::Exit),
+    ("q", ClientCommand::Exit),
+    ("clear", ClientCommand::Clear),
+    ("new", ClientCommand::Clear),
+];
+
+pub(crate) fn client_command(name: &str) -> Option<ClientCommand> {
+    CLIENT_COMMANDS
+        .iter()
+        .find_map(|&(n, command)| (name == n).then_some(command))
 }
 
 pub(crate) enum Row {
@@ -128,7 +150,37 @@ pub(crate) fn popup(state: &State) -> Option<&Popup> {
 }
 
 fn filter(active: &mut Active, commands: &[AgentSlashCommand]) {
-    let matches = autocomplete::ranked_commands(commands, &active.search.token);
+    let query = &active.search;
+    let merged;
+    let commands = if query.token.start == 0 {
+        let mut root = Vec::new();
+        if !query.owner.is_draft() {
+            for &(name, command) in CLIENT_COMMANDS {
+                let description = match command {
+                    ClientCommand::Exit => "現在のエージェントをアーカイブ",
+                    ClientCommand::Clear => "このエージェントをアーカイブして新しい下書きを開始",
+                };
+                root.push(AgentSlashCommand {
+                    name: name.into(),
+                    description: crate::i18n::tr(query.lang, description).into(),
+                    argument_hint: String::new(),
+                    kind: None,
+                });
+            }
+        }
+        // Upstream reserves names before hiding built-ins for drafts.
+        root.extend(
+            commands
+                .iter()
+                .filter(|c| client_command(&c.name).is_none())
+                .cloned(),
+        );
+        merged = root;
+        &merged[..]
+    } else {
+        commands
+    };
+    let matches = autocomplete::ranked_commands(commands, &query.token);
     active.popup.fill(matches.into_iter().map(Row::Command));
     active.visible = true;
     active.deadline = None;
@@ -321,8 +373,17 @@ pub(crate) fn accept(state: &mut State, index: usize, tx: &mut Tx) {
         Row::File(e) => &e.path,
         Row::Command(c) => &c.name,
     };
+    let value = value.clone();
     let Some(query) = search(state) else { return };
-    let (text, caret) = autocomplete::replace(&state.composer.text, &query.token, value);
+    let (text, caret) = autocomplete::replace(&state.composer.text, &query.token, &value);
+    if query.token.kind == Kind::Command
+        && query.token.start == 0
+        && text.trim().strip_prefix('/') == Some(value.as_str())
+        && let Some(command) = client_command(&value)
+        && crate::composer::run_client_command(state, &query.owner, command)
+    {
+        return;
+    }
     state.composer.replace_text_recorded(text);
     state.composer.set_selection(caret, caret);
     state.compose.completion.close();

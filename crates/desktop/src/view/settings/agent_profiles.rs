@@ -23,6 +23,7 @@ pub(crate) struct AgentProfileEdit {
     notes: TextEdit,
     menu: Option<String>,
     search: TextEdit,
+    drag: Option<(usize, usize)>,
     picker: bool,
     icon: Option<String>,
     color: Option<String>,
@@ -258,21 +259,60 @@ impl Move {
     }
 
     fn apply(self, state: &mut State, id: &str) {
-        let query = state.remote_settings.agent_profile.search.text.trim();
-        if !query.is_empty() {
-            return;
+        let list = profiles(state);
+        if let Some(from) = list.iter().position(|p| p["id"] == id)
+            && let Some(to) = self.destination(from, list.len())
+        {
+            reorder(state, from, to);
         }
-        let mut list = profiles(state).to_vec();
-        let Some(index) = list.iter().position(|p| p["id"] == id) else {
-            return;
-        };
-        let Some(target) = self.destination(index, list.len()) else {
-            return;
-        };
-        let item = list.remove(index);
-        list.insert(target, item);
-        state.set_host_daemon_config(json!({"agentProfiles":list}));
     }
+}
+
+fn reorder(state: &mut State, from: usize, to: usize) {
+    let list = profiles(state);
+    let query = state.remote_settings.agent_profile.search.text.trim();
+    if from == to || from >= list.len() || to >= list.len() || !query.is_empty() {
+        return;
+    }
+    let mut list = list.to_vec();
+    let item = list.remove(from);
+    list.insert(to, item);
+    state.set_host_daemon_config(json!({"agentProfiles":list}));
+}
+
+fn drag_handle(index: usize, bottoms: std::rc::Rc<Vec<(usize, f32)>>, t: &Theme) -> El {
+    let key = format!("agent-profile-drag-{index}");
+    // Drag coordinates are local to the handle. Row heights vary with wrapped actions.
+    let origin = rune::memo::layout(&key).map_or(0., |r| r[1]);
+    row()
+        .key(key)
+        .size(24., 24.)
+        .center_y()
+        .child(text("⠿").color(t.foreground_muted))
+        .claims_drag_axis(false)
+        .on_drag(move |s: &mut State, drag, _| {
+            let active = &mut s.remote_settings.agent_profile.drag;
+            match drag.phase {
+                rune::Phase::Down => *active = Some((index, index)),
+                rune::Phase::Move => {
+                    if let Some((_, target)) = active
+                        && let Some(&(index, _)) = bottoms
+                            .iter()
+                            .find(|(_, bottom)| origin + drag.y < *bottom)
+                            .or_else(|| bottoms.last())
+                    {
+                        *target = index;
+                    }
+                }
+                rune::Phase::Up => {
+                    if let Some((from, to)) = active.take()
+                        && !drag.cancelled()
+                    {
+                        reorder(s, from, to);
+                    }
+                }
+            }
+        })
 }
 
 pub(super) fn agent_profiles_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
@@ -321,6 +361,14 @@ pub(super) fn agent_profiles_page(state: &State, t: &Theme, kit: &Kit, layer: &m
                 .w_full(),
         );
     }
+    let draggable = enabled && query.is_empty();
+    let bottoms = std::rc::Rc::new(
+        (0..profiles(state).len())
+            .filter_map(|i| {
+                rune::memo::layout(&format!("agent-profile-row-{i}")).map(|[_, y, _, h]| (i, y + h))
+            })
+            .collect::<Vec<_>>(),
+    );
     let rows = profiles(state)
         .iter()
         .enumerate()
@@ -402,7 +450,9 @@ pub(super) fn agent_profiles_page(state: &State, t: &Theme, kit: &Kit, layer: &m
                 .as_str()
                 .and_then(|key| profile_color(key, t.dark))
                 .unwrap_or(t.foreground_muted);
-            col()
+            let key = format!("agent-profile-row-{index}");
+            let mut entry = col()
+                .key(key.clone())
                 .w_full()
                 .padding(16.)
                 .gap(8.)
@@ -410,6 +460,7 @@ pub(super) fn agent_profiles_page(state: &State, t: &Theme, kit: &Kit, layer: &m
                     row()
                         .center_y()
                         .gap(12.)
+                        .children(draggable.then(|| drag_handle(index, bottoms.clone(), t)))
                         .child(icon(glyph, 20.).color(color))
                         .child(
                             text(p["name"].as_str().unwrap_or_default().to_owned())
@@ -426,7 +477,21 @@ pub(super) fn agent_profiles_page(state: &State, t: &Theme, kit: &Kit, layer: &m
                                 .wrap(),
                         ),
                 )
-                .child(actions.w_full())
+                .child(actions.w_full());
+            if draggable
+                && let Some((from, to)) = draft.drag
+                && to == index
+                && from != to
+                && let Some([_, _, w, h]) = rune::memo::layout(&key)
+            {
+                entry.push_child(
+                    el().key("agent-profile-drop-indicator")
+                        .absolute(0., if to > from { h - 2. } else { 0. })
+                        .size(w, 2.)
+                        .fill(t.accent),
+                );
+            }
+            entry
         })
         .collect::<Vec<_>>();
     if !rows.is_empty() {
@@ -943,6 +1008,54 @@ mod tests {
             rt.click(&format!("agent-profile-{key}"));
             assert_eq!(patch(&rx), json!({"agentProfiles":expected}));
         }
+    }
+
+    #[test]
+    fn drag_previews_and_saves_only_changed_unfiltered_order() {
+        let a = json!({"id":"a","name":"A","future":1});
+        let b = json!({"id":"b","name":"B"});
+        let c = json!({"id":"c","name":"C"});
+        for (from, to, expected) in [
+            (0, 2, json!([b, c, a])),
+            (2, 0, json!([c, a, b])),
+            (1, 1, Value::Null),
+        ] {
+            let (mut rt, rx) = config_runtime(
+                SettingsSection::AgentProfiles,
+                json!({"agentProfiles":[a,b,c]}),
+            );
+            rt.frame(0.);
+            let ([x, y, w, h], _) = rt.presented(&format!("agent-profile-drag-{from}")).unwrap();
+            let ([_, end, _, _], _) = rt.presented(&format!("agent-profile-drag-{to}")).unwrap();
+            let x = x + w / 2.;
+            let end = end + h / 2. + 10.;
+            rt.pointer_down(x, y + h / 2.);
+            rt.pointer_move(x, end);
+            rt.frame(0.016);
+            assert_eq!(
+                rt.find("agent-profile-drop-indicator").is_some(),
+                from != to
+            );
+            assert!(rx.try_recv().is_err());
+            rt.pointer_up(x, end);
+            rt.frame(0.016);
+            assert!(rt.find("agent-profile-drop-indicator").is_none());
+            if from != to {
+                assert_eq!(patch(&rx), json!({"agentProfiles":expected}));
+            }
+            assert!(rx.try_recv().is_err());
+        }
+        let (mut rt, rx) = config_runtime(
+            SettingsSection::AgentProfiles,
+            json!({"agentProfiles":[a,b,c]}),
+        );
+        rt.update(|s, _| {
+            s.remote_settings.agent_profile.search = TextEdit::new("A".to_owned());
+            reorder(s, 0, 2);
+        });
+        rt.frame(0.);
+        assert!(rt.find("agent-profile-drag-0").is_none());
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

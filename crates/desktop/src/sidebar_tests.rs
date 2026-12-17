@@ -214,8 +214,90 @@ fn sidebar_display_choices_control_independent_row_details() {
 }
 
 #[test]
-fn pr_press_opens_only_https_without_selecting_the_workspace() {
-    for scheme in ["https", "http"] {
+fn service_status_follows_preferences_and_prioritizes_unhealthy() {
+    let mut state = State::default();
+    state.settings.sidebar_row_items.services = true;
+    let script = |name: &str, health: &str| {
+        serde_json::from_value::<paseo_protocol::WorkspaceScript>(serde_json::json!({
+            "scriptName": name, "hostname": "localhost", "port": null,
+            "lifecycle": "running", "health": health
+        }))
+        .unwrap()
+    };
+    let mut stopped = script("stopped", "unhealthy");
+    stopped.lifecycle = paseo_protocol::WorkspaceScriptLifecycle::Stopped;
+    let mut command = script("build", "unhealthy");
+    command.kind = paseo_protocol::WorkspaceScriptType::Script;
+    state.setup.scripts.insert(
+        "ws-paseo".into(),
+        vec![
+            stopped,
+            command,
+            script("web", "healthy"),
+            script("api", "unhealthy"),
+        ],
+    );
+    let mut rt = runtime(state);
+    let key = "workspace-ws-paseo-service";
+    let label = |rt: &mut Runtime<State>| {
+        rt.accessibility_tree()
+            .nodes
+            .iter()
+            .find(|(_, node)| node.author_id() == Some(key))
+            .and_then(|(_, node)| node.label().map(str::to_owned))
+    };
+    assert!(label(&mut rt).unwrap().contains("api"));
+    rt.state.setup.scripts.get_mut("ws-paseo").unwrap().pop();
+    rt.frame(0.);
+    assert!(label(&mut rt).unwrap().contains("web"));
+    crate::state::update_settings(&mut rt.state, |settings| {
+        settings.sidebar_row_items.services = false;
+    });
+    rt.frame(0.016);
+    rt.settle_all();
+    rt.frame(0.);
+    assert!(!rt.state.settings.sidebar_row_items.services);
+    assert!(label(&mut rt).is_none());
+}
+
+#[test]
+fn wrapped_usage_keeps_account_values_together() {
+    let mut state = State::default();
+    state.sidebar_layout.width = 200.;
+    let mut report = state.usage_reports[0].clone();
+    report.has_error = true;
+    let mut window = report.windows[0].clone();
+    window.summary = true;
+    window.used_pct = Some(75.);
+    report.windows = (0..3)
+        .map(|i| {
+            window.id = format!("w{i}");
+            window.clone()
+        })
+        .collect();
+    state.usage_reports = ["a", "b"]
+        .map(|id| {
+            report.id = id.into();
+            report.clone()
+        })
+        .to_vec();
+    let mut rt = runtime(state);
+    rt.frame(0.);
+    let (x, y) = rt.find("usage-source-a").unwrap();
+    let (x2, y2) = rt.find("usage-source-b").unwrap();
+    assert_eq!(x, x2);
+    assert_eq!(y2 - y, 20.);
+    for (id, top) in [("a", y), ("b", y2)] {
+        for i in 0..3 {
+            let (_, value_y) = rt.find(&format!("usage-value-{id}/w{i}")).unwrap();
+            assert!((value_y - top).abs() <= 1.);
+        }
+    }
+}
+
+#[test]
+fn pr_press_opens_only_web_urls_without_selecting_the_workspace() {
+    for scheme in ["https", "http", "file", "javascript", "ftp"] {
         let mut state = State::default();
         let url = format!("{scheme}://gitlab.example/org/repo/-/merge_requests/7");
         let workspace = state
@@ -229,7 +311,7 @@ fn pr_press_opens_only_https_without_selecting_the_workspace() {
         let mut rt = runtime(state);
         rt.click("workspace-ws-awayuki-spec-pr");
         assert_eq!(rt.state.selected_workspace, selected);
-        if scheme == "https" {
+        if matches!(scheme, "http" | "https") {
             assert_eq!(
                 rt.state.outgoing_actions,
                 [MockOutgoingAction::ExternalUrlRequested { url }]
@@ -1431,6 +1513,7 @@ fn footer_buttons_open_usage_hosts_and_the_new_workspace_flow() {
 
     let mut rt = runtime(State::default());
     rt.click("sidebar-hosts");
+    rt.click("settings-host-option-self");
     assert_eq!(rt.state.page, Page::Settings);
     assert_eq!(rt.state.settings_section, SettingsSection::Daemon);
 
@@ -2848,4 +2931,42 @@ fn sidebar_archived_visibility_language_and_navigation() {
     rt.click("sidebar-show-all-archived");
     assert_eq!(rt.state.page, Page::History);
     assert!(rt.state.history_controls.query.text.is_empty());
+}
+
+#[test]
+fn hosts_button_toggles_filters_and_opens_offline_host() {
+    let mut state = State::default();
+    state.connected_hosts = crate::state::sample_connected_hosts();
+    let offline = state.connected_hosts[1].server_id.0.clone();
+    let mut rt = runtime(state);
+    rt.click("sidebar-hosts");
+    assert!(rt.find("sidebar-host-search").is_some());
+    rt.click("sidebar-hosts");
+    assert!(rt.find("sidebar-host-search").is_none());
+    rt.click("sidebar-hosts");
+    assert!(rt.find("settings-host-option-self").is_some());
+    assert!(rt.find("settings-host-option-reg-online").is_some());
+    rt.click("sidebar-host-search");
+    type_text(&mut rt, "STUDIO");
+    assert!(rt.find("settings-host-option-self").is_none());
+    assert!(rt.find("settings-host-option-reg-online").is_none());
+    rt.click("settings-host-option-reg-offline");
+    assert_eq!(rt.state.page, Page::Settings);
+    assert_eq!(rt.state.settings_section, SettingsSection::Daemon);
+    assert_eq!(rt.state.managed_host, offline);
+    assert!(rt.find("sidebar-host-search").is_none());
+}
+
+#[test]
+fn hosts_button_add_opens_form() {
+    let mut state = State::default();
+    state.server_info = Some(crate::state::ServerInfoView {
+        features: ["connectedHosts".into()].into(),
+        ..Default::default()
+    });
+    let mut rt = runtime(state);
+    rt.click("sidebar-hosts");
+    rt.click("sidebar-host-add");
+    assert_eq!(rt.state.settings_section, SettingsSection::Daemon);
+    assert!(rt.find("connected-host-connection").is_some());
 }

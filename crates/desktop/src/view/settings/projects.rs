@@ -1,11 +1,16 @@
-use crate::bridge::BridgeCommand;
+use crate::bridge::{BridgeCommand, ProjectAction, ProjectReply};
 use crate::state::host_remote_data::STALE_PROJECT_CONFIG;
 use crate::state::{ProjectEditor, ProjectScriptEdit, send_host_command};
 use crate::view::action_button;
+use base64::prelude::*;
 use paseo_protocol::ProjectConfigRevision;
+use paseo_protocol::ProjectIconSource;
 use rune::TextEdit;
+use rune::Tx;
 use rune_kit::{TextArea, TextInput};
 use serde_json::{Value, json};
+use std::sync::mpsc::TryRecvError;
+use std::time::Duration;
 
 use super::*;
 use crate::sidebar_model::project_display_name;
@@ -36,7 +41,7 @@ pub(super) fn projects_page(state: &State, t: &Theme) -> El {
             state.settings_online() && state.settings_target_server_id().is_some(),
             t.surface3,
             t.foreground,
-            move |s, _| {
+            move |s, tx| {
                 s.remote_settings.project = ProjectEditor::default();
                 if !open {
                     s.remote_settings.project = ProjectEditor {
@@ -47,6 +52,9 @@ pub(super) fn projects_page(state: &State, t: &Theme) -> El {
                         ..Default::default()
                     };
                     read_config(s);
+                    if s.managed_host.is_some() && s.settings_supports("projectCustomIcon") {
+                        request_icon(s, ProjectAction::GetIcon, tx);
+                    }
                 }
             },
         ));
@@ -435,6 +443,93 @@ fn field(
         .child(control)
 }
 
+const ICON_WAIT: Duration = Duration::from_millis(30);
+
+fn request_icon(s: &mut State, action: ProjectAction, tx: &mut Tx) {
+    let project_id = s.remote_settings.project.id.clone();
+    let Some(server_id) = s.managed_host.clone() else {
+        crate::sidebar_project_menu::save(s, project_id, action, tx);
+        return;
+    };
+    let (reply, rx) = ProjectReply::channel();
+    if send_host_command(
+        s,
+        BridgeCommand::HostProjectIcon {
+            server_id,
+            project_id,
+            action,
+            reply,
+        },
+    ) {
+        s.remote_settings.project.icon_response = Some(rx);
+        tx.wake_after(ICON_WAIT);
+    }
+}
+
+impl State {
+    pub(crate) fn poll_settings_icon(&mut self, tx: &mut Tx) -> bool {
+        let d = &mut self.remote_settings.project;
+        if let Some(rx) = &d.icon_picker {
+            match rx.try_recv() {
+                Err(TryRecvError::Empty) => {
+                    tx.wake_after(ICON_WAIT);
+                    return false;
+                }
+                result => {
+                    d.icon_picker = None;
+                    match result {
+                        Ok(Ok(Some(source))) => {
+                            request_icon(self, ProjectAction::SetIcon(source), tx)
+                        }
+                        Ok(Err(error)) => d.error = Some(error),
+                        _ => {}
+                    }
+                    return true;
+                }
+            }
+        }
+        let mut changed = false;
+        if let Some(rx) = &d.icon_response {
+            match rx.try_recv() {
+                Err(TryRecvError::Empty) => {
+                    tx.wake_after(ICON_WAIT);
+                    return false;
+                }
+                result => {
+                    d.icon_response = None;
+                    changed = true;
+                    match result {
+                        Ok(Ok((data, custom))) => {
+                            d.custom_icon = custom;
+                            d.icon = None;
+                            d.decoding_icon = data
+                                .and_then(|data| BASE64_STANDARD.decode(data).ok())
+                                .map(|bytes| self.compose.image_cache.load_scaled(bytes, 16., 2.));
+                        }
+                        Ok(Err(error)) => d.error = Some(error),
+                        Err(_) => {
+                            d.error =
+                                Some(tr(self.settings.lang(), "ホストが利用できません").into())
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(image) = &d.decoding_icon {
+            if image.is_ready() {
+                d.icon = d
+                    .decoding_icon
+                    .take()
+                    .filter(|image| image.error().is_none());
+                changed = true;
+            } else {
+                tx.wake_after(ICON_WAIT);
+            }
+        }
+        changed
+    }
+}
+
 fn panel(state: &State, title: &str, t: &Theme) -> El {
     let lang = state.settings.lang();
     let d = &state.remote_settings.project;
@@ -476,6 +571,58 @@ fn panel(state: &State, title: &str, t: &Theme) -> El {
             !d.pending && d.name.text.trim() != d.original_name.trim(),
             |s| change_project(s, false),
         ));
+    if state.settings_online() && state.settings_supports("projectCustomIcon") {
+        let (image, custom) = if state.managed_host.is_some() {
+            (d.icon.as_ref(), d.custom_icon)
+        } else {
+            let project = &state.row_actions.project;
+            (
+                project.icons.image(&d.id),
+                project.headers.icon_state(&d.id).is_some_and(|v| v.1),
+            )
+        };
+        let preview = image
+            .map(|i| el().size(16., 16.).radius(4.).pixels(i.pixels()))
+            .unwrap_or_else(|| {
+                text(crate::sidebar_model::project_initial(title)).color(t.foreground)
+            });
+        let mut icons = row()
+            .center_y()
+            .gap(8.)
+            .child(preview.key("project-icon-preview"));
+        let enabled = d.icon_picker.is_none() && d.icon_response.is_none();
+        #[cfg(target_os = "macos")]
+        {
+            let label = tr(lang, "アイコンを変更…");
+            icons.push_child(action_button(
+                "project-change-icon",
+                label,
+                label,
+                enabled,
+                t.surface3,
+                t.foreground,
+                |s, tx| {
+                    s.remote_settings.project.icon_picker = Some(crate::project_icons::pick());
+                    tx.wake_after(ICON_WAIT);
+                },
+            ));
+        }
+        if custom {
+            let label = tr(lang, "アイコンをリセット");
+            icons.push_child(action_button(
+                "project-reset-icon",
+                label,
+                label,
+                enabled,
+                t.surface3,
+                t.foreground,
+                |s, tx| {
+                    request_icon(s, ProjectAction::SetIcon(ProjectIconSource::Automatic), tx);
+                },
+            ));
+        }
+        panel.push_child(icons);
+    }
     if let Some(error) = &d.error {
         panel.push_child(heading(tr(lang, error)).color(t.status_danger));
     }
@@ -774,6 +921,113 @@ mod tests {
     }
 
     #[test]
+    fn manager_icons_require_capability_and_reset_requires_custom_icon() {
+        let (mut rt, rx) = editor_runtime();
+        rt.click("project-edit-app");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(BridgeCommand::HostProjectConfigRead { .. })
+        ));
+        rt.frame(0.);
+        assert!(rt.find("project-icon-preview").is_none());
+        assert!(rt.find("project-change-icon").is_none());
+        assert!(rt.find("project-reset-icon").is_none());
+        rt.update(|s, _| {
+            s.server_info
+                .as_mut()
+                .unwrap()
+                .features
+                .insert("projectCustomIcon".into());
+        });
+        rt.frame(0.);
+        assert!(rt.find("project-icon-preview").is_some());
+        #[cfg(target_os = "macos")]
+        assert!(rt.find("project-change-icon").is_some());
+        assert!(rt.find("project-reset-icon").is_none());
+        rt.update(|s, _| {
+            s.row_actions
+                .project
+                .headers
+                .revisions
+                .insert("app".into(), (None, true));
+        });
+        rt.click("project-reset-icon");
+        assert!(matches!(rx.try_recv(), Ok(BridgeCommand::ProjectAction {
+            project_id, action: ProjectAction::SetIcon(ProjectIconSource::Automatic), ..
+        }) if project_id == "app"));
+    }
+
+    #[test]
+    fn selected_host_icon_upload_and_reset_preserve_draft() {
+        let (mut rt, rx) = editor_runtime();
+        rt.update(|s, _| {
+            s.connected_hosts = crate::state::sample_connected_hosts();
+            s.managed_host = s.connected_hosts[0].server_id.0.clone();
+            s.remote_settings.info = Some(crate::state::ServerInfoView {
+                server_id: s.managed_host.clone().unwrap(),
+                hostname: None,
+                desktop_managed: false,
+                version: None,
+                features: ["projectCustomIcon".into()].into(),
+            });
+            s.remote_settings.data.projects =
+                Some(Ok(vec![crate::state::host_remote_data::RemoteProject {
+                    id: "app".into(),
+                    name: "Remote".into(),
+                    root_path: "/remote".into(),
+                    workspace_count: None,
+                }]));
+        });
+        let server = rt.state.managed_host.clone().unwrap();
+        rt.click("project-edit-app");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(BridgeCommand::HostProjectConfigRead { .. })
+        ));
+        let receive = |expected: ProjectAction| {
+            let BridgeCommand::HostProjectIcon {
+                server_id,
+                project_id,
+                action,
+                reply,
+            } = rx.try_recv().unwrap()
+            else {
+                panic!("expected routed icon request")
+            };
+            assert_eq!(server_id, server);
+            assert_eq!(project_id, "app");
+            assert!(action == expected);
+            reply
+        };
+        receive(ProjectAction::GetIcon).send(Ok((None, false)));
+        let source = ProjectIconSource::Upload {
+            data: "YWJj".into(),
+        };
+        rt.update(|s, tx| {
+            s.poll_settings_icon(tx);
+            s.apply_project_config(&server, "/remote", Ok((json!({}), None)));
+            s.remote_settings.project.hooks[0] = TextEdit::new("draft");
+            let (send, picker) = std::sync::mpsc::channel();
+            send.send(Ok(Some(source.clone()))).unwrap();
+            s.remote_settings.project.icon_picker = Some(picker);
+            s.poll_settings_icon(tx);
+        });
+        receive(ProjectAction::SetIcon(source)).send(Ok((None, true)));
+        rt.update(|s, tx| {
+            s.poll_settings_icon(tx);
+        });
+        rt.click("project-reset-icon");
+        receive(ProjectAction::SetIcon(ProjectIconSource::Automatic)).send(Ok((None, false)));
+        rt.update(|s, tx| {
+            s.poll_settings_icon(tx);
+        });
+        rt.frame(0.);
+        assert!(rt.find("project-reset-icon").is_none());
+        assert_eq!(rt.state.remote_settings.project.hooks[0].text, "draft");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn service_ports_preserve_type_until_edited() {
         for port in [json!(80), json!("0080"), json!("auto")] {
             let (mut rt, _rx) = editor_runtime();
@@ -896,7 +1150,9 @@ mod tests {
                 })
             }
         );
-        rt.update(|s, _| s.apply_project_config("manager", "/app", Err(STALE_PROJECT_CONFIG.into())));
+        rt.update(|s, _| {
+            s.apply_project_config("manager", "/app", Err(STALE_PROJECT_CONFIG.into()))
+        });
         rt.frame(0.);
         assert!(
             rt.elements()

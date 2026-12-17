@@ -34,6 +34,11 @@ pub(crate) struct PasswordEditor {
 
 #[derive(Default)]
 pub(crate) struct ProjectEditor {
+    pub icon_picker: Option<crate::project_icons::Picker>,
+    pub icon_response: Option<std::sync::mpsc::Receiver<crate::bridge::HostIconResult>>,
+    pub icon: Option<rune::Image>,
+    pub decoding_icon: Option<rune::Image>,
+    pub custom_icon: bool,
     pub id: String,
     pub root: String,
     pub original_name: String,

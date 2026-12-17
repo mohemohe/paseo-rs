@@ -181,15 +181,20 @@ esac
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn workspace_form_suggests_and_branches_from_a_selected_base() {
-    create_from_ref(false).await;
+    create_from_ref(false, "main").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn workspace_form_checks_out_pull_request() {
-    create_from_ref(true).await;
+    create_from_ref(true, "main").await;
 }
 
-async fn create_from_ref(pr: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn workspace_form_resolves_a_renamed_default_branch_before_selection() {
+    create_from_ref(false, "trunk").await;
+}
+
+async fn create_from_ref(pr: bool, branch: &str) {
     use paseo_desktop::bridge::{BranchQuery, composer_test_channels};
     use rune::{Env, Key, KeyEvent, Runtime};
     let (home, daemon, bridge, cwd) = fixture(pr).await;
@@ -210,6 +215,9 @@ async fn create_from_ref(pr: bool) {
         assert!(output.status.success(), "{output:?}");
         String::from_utf8(output.stdout).unwrap().trim().to_owned()
     };
+    if branch != "main" {
+        git(&cwd, &["branch", "-m", branch]);
+    }
     let (expected_branch, tip) = if pr {
         let root = home.path().to_str().unwrap();
         git(root, &["clone", "--bare", "workspace", "widgets.git"]);
@@ -229,7 +237,7 @@ async fn create_from_ref(pr: bool) {
         ("feature", tip)
     } else {
         git(&cwd, &["branch", "release"]);
-        git(&cwd, &["commit", "--allow-empty", "-m", "advance main"]);
+        git(&cwd, &["commit", "--allow-empty", "-m", "advance HEAD"]);
         ("feature/ui", git(&cwd, &["rev-parse", "release"]))
     };
     bridge
@@ -264,7 +272,6 @@ async fn create_from_ref(pr: bool) {
         rt.frame(0.0);
         rt.click("sidebar-new-workspace-checkout");
         rt.click("new-workspace-worktree");
-        rt.click("new-workspace-ref");
         let forward = || {
             let command = outgoing
                 .try_iter()
@@ -278,10 +285,22 @@ async fn create_from_ref(pr: bool) {
             bridge.commands.send(command.clone()).unwrap();
             command
         };
-        let BridgeCommand::Branch(BranchQuery::Suggestions { reply, .. }) = forward() else {
-            panic!()
+        let BridgeCommand::Branch(BranchQuery::DefaultBase { reply, .. }) = forward() else {
+            panic!("expected default base query")
         };
         let deadline = Instant::now() + TIMEOUT;
+        while reply.get().is_none() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        rt.update(poll);
+        rt.frame(0.016);
+        assert_eq!(reply.get(), Some(&Ok(Some(format!("refs/heads/{branch}")))));
+
+        rt.click("new-workspace-ref");
+        let BridgeCommand::Branch(BranchQuery::Suggestions { reply, .. }) = forward() else {
+            panic!("expected branch suggestions")
+        };
         while reply.get().is_none() {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(10));

@@ -196,6 +196,8 @@ impl ProjectHeaders {
     }
 }
 
+pub type HostIconResult = Result<(Option<String>, bool), String>;
+
 #[derive(Clone, PartialEq, Eq)]
 pub enum ProjectAction {
     Rename(Option<String>),
@@ -236,6 +238,10 @@ pub type BranchReply<T> = Arc<std::sync::OnceLock<Result<T, String>>>;
 
 #[derive(Clone, PartialEq)]
 pub enum BranchQuery {
+    DefaultBase {
+        cwd: String,
+        reply: BranchReply<Option<String>>,
+    },
     PullRequests {
         cwd: String,
         query: String,
@@ -257,6 +263,9 @@ impl BranchQuery {
     pub(crate) fn reject(self, message: &str) {
         match self {
             Self::PullRequests { reply, .. } => {
+                let _ = reply.set(Err(message.into()));
+            }
+            Self::DefaultBase { reply, .. } => {
                 let _ = reply.set(Err(message.into()));
             }
             Self::Suggestions { reply, .. } => {
@@ -770,6 +779,12 @@ pub enum BridgeCommand {
         action: AddProjectAction,
         reply: ProjectReply<Result<AddProjectResult, String>>,
     },
+    HostProjectIcon {
+        server_id: String,
+        project_id: String,
+        action: ProjectAction,
+        reply: ProjectReply<HostIconResult>,
+    },
     ProjectAction {
         project_id: String,
         action: ProjectAction,
@@ -980,6 +995,7 @@ impl std::fmt::Debug for BridgeCommand {
             Self::RenameAgent { .. } => formatter.write_str("RenameAgent"),
             Self::WatchProjectHeaders(_) => formatter.write_str("WatchProjectHeaders"),
             Self::AddProject { .. } => formatter.write_str("AddProject(..)"),
+            Self::HostProjectIcon { .. } => formatter.write_str("HostProjectIcon(..)"),
             Self::ProjectAction { .. } => formatter.write_str("ProjectAction(..)"),
             Self::RemoveProject { .. } => formatter.write_str("RemoveProject(..)"),
             BridgeCommand::Schedule(..) => formatter.write_str("Schedule(..)"),
@@ -2657,13 +2673,18 @@ pub(crate) fn spawn_for_window(
 }
 
 pub(crate) fn desktop_identity() -> ClientIdentity {
+    let password = paseo_client::normalize_env_password(std::env::var("PASEO_PASSWORD").ok());
+    identity_with_password(password)
+}
+
+fn identity_with_password(password: Option<String>) -> ClientIdentity {
     let mut identity = ClientIdentity::new(
         paseo_protocol::ClientType::Browser,
         "desktop",
         env!("CARGO_PKG_VERSION"),
         "desktop-client-id",
     );
-    identity.password = paseo_client::normalize_env_password(std::env::var("PASEO_PASSWORD").ok());
+    identity.password = password;
     identity.timeline_rewind_operations = true;
     identity
 }
@@ -4025,11 +4046,26 @@ const MAX_COMPOSER_CONNECTIONS: usize = 4;
 /// How many composer connections stay open between requests.
 const MAX_IDLE_COMPOSER_CONNECTIONS: usize = 1;
 
+/// Shared by all sessions of one bridge, including reconnects.
+#[derive(Clone)]
+struct ManagerIdentity(Arc<Mutex<ClientIdentity>>);
+
+impl ManagerIdentity {
+    fn new(identity: ClientIdentity) -> Self {
+        Self(Arc::new(Mutex::new(identity)))
+    }
+
+    fn snapshot(&self) -> ClientIdentity {
+        self.0.lock().expect("manager identity").clone()
+    }
+}
+
 /// Opens the extra composer connections requests of different lanes run on.
 #[derive(Clone)]
 struct ComposerConnector {
     lang: LangHandle,
     manager_id: String,
+    identity: ManagerIdentity,
     endpoint: String,
     home: PathBuf,
     timeout: Duration,
@@ -4047,7 +4083,7 @@ impl ComposerConnector {
             &self.endpoint,
             &self.home,
             self.timeout,
-            &desktop_identity(),
+            &self.identity.snapshot(),
         )
         .await
     }
@@ -4304,6 +4340,7 @@ async fn run_bridge(
     role: crate::live::WindowRole,
     lang: LangHandle,
 ) {
+    let manager_identity = ManagerIdentity::new(desktop_identity());
     let mut backoff = options.reconnect_initial;
 
     let mut viewed = ViewedAgents::default();
@@ -4325,8 +4362,15 @@ async fn run_bridge(
             break;
         }
 
-        let established =
-            establish_session(&lang, &options, &mut cache.daemon, &events, &waker).await;
+        let established = establish_session(
+            &lang,
+            &options,
+            &manager_identity,
+            &mut cache.daemon,
+            &events,
+            &waker,
+        )
+        .await;
         let session = match established {
             Ok(session) => session,
             Err(failure) => {
@@ -4887,7 +4931,8 @@ fn drain_disconnected_commands(
                 );
             }
             Ok(
-                BridgeCommand::ProjectAction { .. }
+                BridgeCommand::HostProjectIcon { .. }
+                | BridgeCommand::ProjectAction { .. }
                 | BridgeCommand::Setup(_)
                 | BridgeCommand::WatchSetup(_)
                 | BridgeCommand::WatchProjectHeaders(_)
@@ -5079,6 +5124,7 @@ async fn resolve_endpoint(
 async fn establish_session(
     lang: &LangHandle,
     options: &BridgeOptions,
+    manager_identity: &ManagerIdentity,
     daemon: &mut DaemonLifecycle,
     events: &Sender<BridgeEvent>,
     waker: &BridgeWaker,
@@ -5094,7 +5140,7 @@ async fn establish_session(
         }),
     );
 
-    let identity = desktop_identity();
+    let identity = manager_identity.snapshot();
     let events_connection =
         DaemonClient::connect(&endpoint, &options.home, options.connect_timeout, &identity);
     let control_connection =
@@ -5120,6 +5166,7 @@ async fn establish_session(
     Ok(Box::new(ConnectedSession {
         composer_connector: ComposerConnector {
             lang: lang.clone(),
+            identity: manager_identity.clone(),
             manager_id: events_client.server_info().server_id.as_str().to_owned(),
             endpoint,
             home: options.home.clone(),
@@ -6947,6 +6994,14 @@ async fn run_connected(
                             if let Err(error) = events_client.send(message).await {
                                 break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
                             }
+                        }
+                        Ok(BridgeCommand::HostProjectIcon {server_id, project_id, action, reply}) => {
+                            let connector = checkout_connector.clone();
+                            let waker = waker.clone();
+                            cache.host_tasks.spawn(async move {
+                                reply.send(host_projects::icon(&connector, &server_id, &project_id, action).await);
+                                waker();
+                            });
                         }
                         Ok(BridgeCommand::ProjectAction {project_id, action, reply}) => {
                             let message = sidebar.project_request(project_id, action, reply);

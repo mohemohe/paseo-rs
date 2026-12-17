@@ -50,7 +50,7 @@ fn dot(lang: Lang, status: HostStatus, t: &Theme) -> El {
         .fill(color)
 }
 
-fn picker_row(t: &Theme) -> El {
+pub(in crate::view) fn picker_row(t: &Theme) -> El {
     row()
         .w_full()
         .px(8.)
@@ -63,7 +63,14 @@ fn picker_row(t: &Theme) -> El {
         .hover_fill(t.interaction_highlight)
 }
 
-fn option(state: &State, host: Option<&ConnectedHost>, local_status: HostStatus, t: &Theme) -> El {
+pub(in crate::view) fn option(
+    state: &State,
+    host: Option<&ConnectedHost>,
+    local_status: HostStatus,
+    t: &Theme,
+    query: &str,
+    select: fn(&mut State, Option<String>),
+) -> Option<El> {
     let lang = state.settings.lang();
     let id = host.and_then(|h| h.server_id.0.clone());
     let status = host.map_or(local_status, |h| h.status);
@@ -71,6 +78,9 @@ fn option(state: &State, host: Option<&ConnectedHost>, local_status: HostStatus,
         || host_display_label(state),
         |h| remote_label(state, h).to_owned(),
     );
+    if !query.is_empty() && !label.to_lowercase().contains(query) {
+        return None;
+    }
     let key = host.map_or("self", |h| h.registration_id.as_str());
     let mut item = picker_row(t)
         .key(format!("settings-host-option-{key}"))
@@ -85,7 +95,7 @@ fn option(state: &State, host: Option<&ConnectedHost>, local_status: HostStatus,
                 .min_w(0.)
                 .truncate(),
         );
-    if state.managed_host == id {
+    if state.page == crate::state::Page::Settings && state.managed_host == id {
         item = item.fill(t.interaction_highlight);
     }
     if host.is_some() && status != HostStatus::Online {
@@ -95,9 +105,7 @@ fn option(state: &State, host: Option<&ConnectedHost>, local_status: HostStatus,
                 .color(t.foreground_muted),
         );
     }
-    item.on_press(move |s: &mut State| {
-        s.select_settings_host(id.clone());
-    })
+    Some(item.on_press(move |s: &mut State| select(s, id.clone())))
 }
 
 pub(super) fn header(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
@@ -187,13 +195,29 @@ pub(super) fn header(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -
             .w_full()
             .max_h(288.)
             .scroll(ScrollSpec::default())
-            .child(option(state, None, local_status, t))
+            .children(option(
+                state,
+                None,
+                local_status,
+                t,
+                "",
+                State::select_settings_host,
+            ))
             .children(
                 state
                     .connected_hosts
                     .iter()
                     .filter(|h| !h.server_id.is_null())
-                    .map(|h| option(state, Some(h), local_status, t)),
+                    .filter_map(|h| {
+                        option(
+                            state,
+                            Some(h),
+                            local_status,
+                            t,
+                            "",
+                            State::select_settings_host,
+                        )
+                    }),
             );
         picker = picker.child(hosts).child(
             picker_row(t)
@@ -259,6 +283,10 @@ mod tests {
         let online_id = hosts[0].server_id.0.clone().unwrap();
         hosts[1].label = paseo_protocol::RequiredNullable::null();
         assert_eq!(display_label(&hosts[1]), "studio.local:6767");
+        hosts[1].error = paseo_protocol::RequiredNullable::value(paseo_protocol::HostErrorInfo {
+            code: "offline".into(),
+            message: "Connection refused".into(),
+        });
         let mut unknown = hosts[1].clone();
         unknown.registration_id = "unknown".into();
         unknown.server_id = paseo_protocol::RequiredNullable::null();
@@ -272,7 +300,35 @@ mod tests {
         assert!(rt.find("settings-host-option-self").is_some());
         rt.click("settings-host-option-reg-offline");
         assert_eq!(rt.state.managed_host.as_ref(), Some(&offline_id));
-        for section in ["daemon", "plugins", "usage", "projects", "providers"] {
+        rt.click("settings-nav-daemon");
+        assert!(rt.find("settings-connection-status").is_some());
+        assert!(rt.find("host-connection-error").is_some());
+        assert!(rt.find("settings-runtime-section").is_none());
+        assert!(rt.find("settings-daemon-update").is_none());
+        rt.update(|s, _| {
+            s.remote_settings.info = Some(ServerInfoView {
+                server_id: offline_id.clone(),
+                features: ["daemonSelfUpdate".into()].into(),
+                version: Some("1.2.3".into()),
+                ..Default::default()
+            });
+        });
+        rt.frame(0.);
+        for key in [
+            "settings-host-rename",
+            "settings-daemon-restart",
+            "settings-daemon-restart-close-terminals",
+            "settings-daemon-update",
+        ] {
+            assert!(
+                rt.accessibility_tree()
+                    .nodes
+                    .iter()
+                    .any(|(_, node)| { node.author_id() == Some(key) && node.is_disabled() }),
+                "{key}"
+            );
+        }
+        for section in ["plugins", "usage", "projects", "providers"] {
             rt.click(&format!("settings-nav-{section}"));
             assert!(rt.find("settings-host-offline").is_some());
         }
@@ -294,6 +350,9 @@ mod tests {
                 server_id: offline_id
             }
         );
+        rt.click("settings-nav-daemon");
+        assert!(rt.find("settings-runtime-section").is_some());
+        assert!(rt.find("host-connection-error").is_none());
         rt.click("settings-host-header");
         rt.click("settings-host-option-reg-online");
         assert_eq!(rt.state.managed_host.as_deref(), Some(online_id.as_str()));

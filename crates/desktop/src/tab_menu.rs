@@ -88,13 +88,22 @@ pub(crate) fn close(s: &mut State, tab: Slot) -> bool {
     request_close(s, targets(s.selected_workspace_tabs(), &tab, Scope::Single))
 }
 
+fn archive_id<'a>(s: &State, tab: &'a Slot) -> Option<&'a str> {
+    let Slot::Agent(id) = tab else {
+        return None;
+    };
+    agent(s, id)
+        .is_none_or(|a| a.parent_agent_id.is_none())
+        .then_some(id)
+}
+
 struct CloseWarning {
     title: &'static str,
     message: String,
     action: &'static str,
 }
 
-fn close_warning(s: &State, tabs: &[Slot]) -> Option<CloseWarning> {
+fn close_warning(s: &State, tabs: &[Slot], pane: bool) -> Option<CloseWarning> {
     let lang = s.settings.lang();
     let dirty_files: Vec<_> = tabs
         .iter()
@@ -123,18 +132,45 @@ fn close_warning(s: &State, tabs: &[Slot]) -> Option<CloseWarning> {
                         .is_some_and(|fork| fork.history.is_some()))
         })
         .count();
+    let agents = tabs.iter().filter_map(|tab| archive_id(s, tab)).count();
+    if pane {
+        let others = tabs.len() - agents;
+        let mut message = match (agents, others) {
+            (0, _) => trf(lang, "{0}件のタブを閉じます。", &[&others.to_string()]),
+            (_, 0) => trf(
+                lang,
+                "{0}件のエージェントをアーカイブします。",
+                &[&agents.to_string()],
+            ),
+            _ => trf(
+                lang,
+                "{0}件のエージェントをアーカイブし、{1}件のタブを閉じます。",
+                &[&agents.to_string(), &others.to_string()],
+            ),
+        };
+        let unsaved = modified + dirty_files.len();
+        if unsaved > 0 {
+            message.push_str("\n\n");
+            message.push_str(&trf(
+                lang,
+                "{0} 個のタブに未保存の変更があります。閉じると下書きが破棄されます。",
+                &[&unsaved.to_string()],
+            ));
+        }
+        return Some(CloseWarning {
+            title: tr(lang, "ペインを閉じますか？"),
+            message,
+            action: tr(lang, "閉じる"),
+        });
+    }
     let running = tabs.iter().any(|tab| {
-        tab.agent_id()
+        archive_id(s, tab)
             .and_then(|id| agent(s, id))
             .is_some_and(AgentSession::turn_running)
     });
     if modified == 0 && !running && dirty_files.is_empty() {
         return None;
     }
-    let agents = tabs
-        .iter()
-        .filter(|tab| matches!(tab, Slot::Agent(_)))
-        .count();
     let mut message = String::new();
     let mut append = |part: &str| {
         if lang == Lang::En && !message.is_empty() {
@@ -198,10 +234,25 @@ fn close_warning(s: &State, tabs: &[Slot]) -> Option<CloseWarning> {
 }
 
 fn request_close(s: &mut State, tabs: Vec<Slot>) -> bool {
+    let warning = close_warning(s, &tabs, false);
+    request_close_with_warning(s, tabs, warning)
+}
+
+pub(crate) fn request_pane_close(s: &mut State) -> bool {
+    let tabs = s.selected_workspace_tabs().to_vec();
+    let warning = close_warning(s, &tabs, true);
+    request_close_with_warning(s, tabs, warning)
+}
+
+fn request_close_with_warning(
+    s: &mut State,
+    tabs: Vec<Slot>,
+    warning: Option<CloseWarning>,
+) -> bool {
     if tabs.is_empty() || s.tab_actions.confirm.is_some() {
         return false;
     }
-    if let Some(warning) = close_warning(s, &tabs) {
+    if let Some(warning) = warning {
         s.tab_actions.confirm = Some((s.selected_workspace.clone(), tabs, warning));
     } else {
         commit_close(s, tabs);
@@ -209,18 +260,32 @@ fn request_close(s: &mut State, tabs: Vec<Slot>) -> bool {
     true
 }
 
+pub(crate) fn archive_agent_tab(s: &mut State, id: &str) -> bool {
+    if !send(s, BridgeCommand::ArchiveAgents(vec![id.to_owned()])) {
+        return false;
+    }
+    finish_close(s, vec![Slot::Agent(id.to_owned())], true);
+    true
+}
+
 fn commit_close(s: &mut State, mut tabs: Vec<Slot>) {
-    let ws = s.selected_workspace.clone();
-    let order = s.selected_workspace_tabs().to_vec();
-    tabs.retain(|tab| order.contains(tab) && !matches!(tab, Slot::PendingAgent(_)));
+    tabs.retain(|tab| {
+        s.selected_workspace_tabs().contains(tab) && !matches!(tab, Slot::PendingAgent(_))
+    });
     let agents: Vec<_> = tabs
         .iter()
-        .filter_map(Slot::agent_id)
+        .filter_map(|tab| archive_id(s, tab))
         .map(str::to_owned)
         .collect();
     if !agents.is_empty() && !send(s, BridgeCommand::ArchiveAgents(agents)) {
-        tabs.retain(|tab| matches!(tab, Slot::Other(_)));
+        tabs.retain(|tab| archive_id(s, tab).is_none());
     }
+    finish_close(s, tabs, false);
+}
+
+fn finish_close(s: &mut State, tabs: Vec<Slot>, archive_children: bool) {
+    let ws = s.selected_workspace.clone();
+    let order = s.selected_workspace_tabs().to_vec();
     let active = match &s.active_tab {
         ActiveTab::Other(tab) => Slot::Other(tab.clone()),
         ActiveTab::Agent => s.compose.pending_selection.as_ref().map_or_else(
@@ -249,6 +314,10 @@ fn commit_close(s: &mut State, mut tabs: Vec<Slot>) {
         if let Slot::Agent(id) = slot
             && tabs.contains(slot)
         {
+            if !archive_children && archive_id(s, slot).is_none() {
+                s.closed_child_tabs.insert(id.clone());
+                continue;
+            }
             let pane_id = s.workspace_tabs[&ws].focused_pane_id;
             s.pending_archives
                 .insert(id.clone(), (ws.clone(), pane_id, index));
@@ -579,6 +648,23 @@ pub(crate) fn wrap(
             }
             menu = menu.separator();
         }
+        if let Some(id) = pane
+            && s.can_maximize_pane()
+        {
+            let label = if s.maximized_pane().is_some() {
+                "ペインを元に戻す"
+            } else {
+                "ペインを最大化"
+            };
+            menu = menu.item(
+                MenuItem::new(tr(lang, label))
+                    .key(pane_key(pane, "tab-menu-maximize-pane"))
+                    .on_select(move |s: &mut State| {
+                        s.tab_actions.menu = None;
+                        s.toggle_pane_maximized(id);
+                    }),
+            );
+        }
         // Upstream's tab rail splits to an empty pane, leaving the target tab in place.
         for binding in PANE_BINDINGS.iter().filter(|b| match b.action {
             PaneAction::Split(_) => true,
@@ -805,7 +891,99 @@ mod tests {
                 attachments: vec![],
             },
         );
-        assert!(close_warning(&s, &tabs).is_none());
+        assert!(close_warning(&s, &tabs, false).is_none());
+    }
+
+    #[test]
+    fn close_pane_archives_only_unparented_agents() {
+        use crate::state::PaneDirection::{Left, Right};
+        let mut s = State::default();
+        s.workspaces[0].agents[1].parent_agent_id = Some("agent-claude".into());
+        assert!(s.split_pane(Right));
+        let remaining = s.selected_workspace_tabs().to_vec();
+        assert!(s.focus_adjacent_pane(Left));
+        let (tx, rx) = std::sync::mpsc::channel();
+        s.live_mode = true;
+        s.bridge_commands = Some(tx);
+        assert!(s.close_pane());
+        let (_, tabs, warning) = s.tab_actions.confirm.take().unwrap();
+        assert_eq!(
+            warning.message,
+            "1件のエージェントをアーカイブし、1件のタブを閉じます。"
+        );
+        commit_close(&mut s, tabs);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BridgeCommand::ArchiveAgents(vec!["agent-claude".into()])
+        );
+        assert!(
+            !rx.try_iter()
+                .any(|cmd| matches!(cmd, BridgeCommand::ArchiveAgents(_)))
+        );
+        assert!(!s.pending_archives.contains_key("agent-review"));
+        s.reconcile_workspace_tabs();
+        assert!(agent(&s, "agent-review").is_some());
+        assert_eq!(s.selected_workspace_layout().unwrap().panes().count(), 1);
+        assert_eq!(s.selected_workspace_tabs(), remaining);
+    }
+
+    #[test]
+    fn running_child_tab_closes_without_archive_and_can_reopen() {
+        let mut s = State::default();
+        let child = &mut s.workspaces[0].agents[1];
+        child.parent_agent_id = Some("agent-claude".into());
+        child.turn_open = true;
+        let tab = Slot::Agent(child.id.clone());
+        assert!(close(&mut s, tab.clone()));
+        assert!(s.tab_actions.confirm.is_none());
+        assert!(!s.selected_workspace_tabs().contains(&tab));
+        let ws = s.selected_workspace.clone();
+        select_agent(&mut s, &ws, "agent-review");
+        s.reconcile_workspace_tabs();
+        assert!(s.selected_workspace_tabs().contains(&tab));
+    }
+
+    #[test]
+    fn close_pane_confirms_once_then_discards_draft_and_archives_only_its_agent() {
+        use crate::state::PaneDirection::{Left, Right};
+        let mut s = State::default();
+        assert!(!s.close_pane());
+        assert!(s.tab_actions.confirm.is_none());
+        assert!(s.split_pane(Right));
+        assert!(s.focus_adjacent_pane(Left));
+        assert!(s.move_active_tab_to_adjacent_pane(Right));
+        crate::state::open_new_agent_tab(&mut s);
+        s.selected_composer_mut().replace_text("work");
+        let original = s.selected_workspace_tabs().to_vec();
+        let (tx, rx) = std::sync::mpsc::channel();
+        s.live_mode = true;
+        s.bridge_commands = Some(tx);
+        assert!(s.close_pane());
+        let (_, tabs, warning) = s.tab_actions.confirm.as_ref().unwrap();
+        assert_eq!(tabs, &original);
+        assert_eq!(warning.title, "ペインを閉じますか？");
+        assert_eq!(warning.action, "閉じる");
+        assert_eq!(
+            warning.message,
+            "1件のエージェントをアーカイブし、1件のタブを閉じます。\n\n1 個のタブに未保存の変更があります。閉じると下書きが破棄されます。"
+        );
+        cancel_confirmation(&mut s, false);
+        assert_eq!(s.selected_workspace_tabs(), original);
+        assert_eq!(s.composer.text, "work");
+        assert!(rx.try_recv().is_err());
+        assert!(s.close_pane());
+        let (_, tabs, _) = s.tab_actions.confirm.take().unwrap();
+        commit_close(&mut s, tabs);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            BridgeCommand::ArchiveAgents(vec!["agent-claude".into()])
+        );
+        assert_eq!(s.selected_workspace_layout().unwrap().panes().count(), 1);
+        assert_eq!(
+            s.selected_workspace_tabs(),
+            [Slot::Agent("agent-review".into())]
+        );
+        assert!(s.tab_actions.confirm.is_none());
     }
 
     #[test]
@@ -832,7 +1010,7 @@ mod tests {
         crate::state::open_new_agent_tab(&mut s);
         let anchor = s.selected_workspace_tabs().last().unwrap().clone();
         let tabs = targets(s.selected_workspace_tabs(), &anchor, Scope::Left);
-        assert!(close_warning(&s, &tabs).unwrap().message.contains("下書き"));
+        assert!(close_warning(&s, &tabs, false).unwrap().message.contains("下書き"));
         s.workspaces[0].agents[0].turn_open = true;
         assert!(request_close(&mut s, tabs.clone()));
         let (_, confirmed, warning) = s.tab_actions.confirm.take().unwrap();

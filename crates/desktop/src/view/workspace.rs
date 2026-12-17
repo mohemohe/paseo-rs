@@ -73,7 +73,13 @@ pub(super) fn main_pane(
         workspace,
     };
     let content = if let Some(layout) = split {
-        view.node(&layout.root, layout.focused_pane_id, layer)
+        if let Some(leaf) = state.maximized_pane() {
+            view.node(leaf, layout.focused_pane_id, layer)
+                .w_full()
+                .grow(1.)
+        } else {
+            view.node(&layout.root, layout.focused_pane_id, layer)
+        }
     } else {
         // Preserve the original hierarchy, including the full-width rail above the explorer.
         if show_tabs {
@@ -87,13 +93,23 @@ pub(super) fn main_pane(
         view.content(None, true, layer)
     };
     if show_tabs && state.explorer_open {
+        let overlay = chrome.window_width < 600.0;
+        let content = if overlay { content.inert() } else { content };
         return pane.child(
             row()
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .child(col().grow(1.0).shrink().min_w(0.0).h_full().child(content))
-                .child(super::explorer::panel(state, t, kit, layer)),
+                .child(
+                    col()
+                        .key("workspace-content")
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .h_full()
+                        .child(content),
+                )
+                .child(super::explorer::panel(state, t, kit, layer, overlay)),
         );
     }
     pane.child(content)
@@ -951,12 +967,6 @@ fn project_picker(
         .build(&crate::theme::kit(t.dark), layer)
 }
 
-fn branch_label(name: &str) -> &str {
-    name.strip_prefix("refs/remotes/origin/")
-        .or_else(|| name.strip_prefix("refs/heads/"))
-        .unwrap_or(name)
-}
-
 fn ref_picker(
     state: &State,
     form: &NewWorkspaceForm,
@@ -975,19 +985,15 @@ fn ref_picker(
     } else {
         tr(lang, "ベース")
     };
-    let current = form
-        .worktree
-        .selected_ref
-        .as_ref()
-        .or(form.project.branch.as_ref())
-        .map_or(tr(lang, "デフォルト"), String::as_str);
+    let resolved = form.resolved_ref();
+    let current = resolved.as_deref().unwrap_or(tr(lang, "デフォルト"));
     let draft = key.clone();
     let selected_pr = form.worktree.pull_request.as_ref().map(|pr| pr.0);
     let trigger = picker_trigger(
         "new-workspace-ref",
         match &form.worktree.pull_request {
             Some((number, _)) => format!("{label}  #{number}  {current}"),
-            None => format!("{label}  {}", branch_label(current)),
+            None => format!("{label}  {}", composer::branch_label(current)),
         },
         if form.worktree.pull_request.is_some() {
             &icons::GIT_PULL_REQUEST
@@ -1172,7 +1178,7 @@ fn ref_picker(
         Some(Ok(names)) if !names.is_empty() => {
             let mut shown = std::collections::HashSet::new();
             for reference in names {
-                let label = branch_label(reference);
+                let label = composer::branch_label(reference);
                 let duplicate = !shown.insert(label);
                 if checkout && duplicate {
                     continue;
@@ -1195,7 +1201,7 @@ fn ref_picker(
                         label.to_owned()
                     })
                     .key(format!("new-workspace-ref-{id}"))
-                    .checked(selected_pr.is_none() && current == name)
+                    .checked(form.ref_checked(&name))
                     .on_select(move |s: &mut State| {
                         if let Some(form) = composer::workspace_form_mut(s, &draft) {
                             form.worktree.selected_ref = Some(name.clone());

@@ -78,38 +78,47 @@ pub(crate) fn profile_rows(state: &State, view: &ControlsView, query: &str) -> V
         return Vec::new();
     }
     let query = query.trim().to_lowercase();
-    state
+    let mut rows: Vec<_> = state
         .compose
         .applicable_profiles()
         .filter_map(|(profile, catalog)| {
             let name = profile.name.trim();
-            let lower = name.to_lowercase();
-            query
-                .split_whitespace()
-                .all(|token| score(token, &lower).is_some())
-                .then(|| ProfileRow {
+            let summary = profile_summary(view.lang, profile, catalog);
+            let rank = search_score(&query, [name], Some(&summary))?;
+            Some((
+                rank,
+                ProfileRow {
                     id: profile.id.clone(),
                     name: name.to_owned(),
                     provider: catalog.provider.clone(),
                     icon: profile.icon.clone(),
                     color: profile.color.clone(),
-                    summary: profile_summary(view.lang, profile, catalog),
-                })
+                    summary,
+                },
+            ))
         })
-        .collect()
+        .collect();
+    if !query.is_empty() {
+        rows.sort_by_cached_key(|(rank, row)| (*rank, row.name.to_lowercase()));
+    }
+    rows.into_iter().map(|(_, row)| row).collect()
 }
 
-// Upstream scoreTextFields takes the best field per token. Every token must match.
-fn search_score(query: &str, model: &ModelChoice, provider: &str) -> Option<(usize, usize, usize)> {
-    let fields = [&model.label, &model.id, provider].map(str::to_lowercase);
+// Prefer matches that need fewer tokens from the description or summary.
+fn search_score<const N: usize>(
+    query: &str,
+    names: [&str; N],
+    description: Option<&str>,
+) -> Option<(usize, usize, usize, usize)> {
+    let names = names.map(str::to_lowercase);
+    let description = description.map(str::to_lowercase);
     query
         .split_whitespace()
-        .try_fold((0, 0, 0), |(tiers, offsets, spans), token| {
-            let (tier, offset, span) = fields
-                .iter()
-                .filter_map(|field| score(token, field))
-                .min()?;
+        .try_fold((0, 0, 0, 0), |(fallbacks, tiers, offsets, spans), token| {
+            let primary = names.iter().filter_map(|field| score(token, field)).min();
+            let (tier, offset, span) = primary.or_else(|| score(token, description.as_deref()?))?;
             Some((
+                fallbacks + usize::from(primary.is_none()),
                 tiers + usize::from(tier),
                 offsets + offset,
                 spans + span.max(token.encode_utf16().count()),
@@ -199,7 +208,11 @@ pub(crate) fn rows(
                 .map(|m| (m, false))
                 .chain(folded.into_iter().map(|m| (m, true)))
             {
-                if let Some(score) = search_score(&query, model, &label) {
+                if let Some(score) = search_score(
+                    &query,
+                    [&model.label, &model.id, &label],
+                    model.description.as_deref(),
+                ) {
                     matches.push(((score, hidden, model.label.to_lowercase()), row(model)));
                 }
             }

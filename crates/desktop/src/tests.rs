@@ -1709,7 +1709,32 @@ fn split_panes_drag_targets_only_the_pressed_rail() {
 }
 
 #[test]
-fn split_panes_context_splits_empty_and_closes_without_archiving() {
+fn split_panes_maximize_and_restore_preserve_geometry() {
+    use crate::state::{PaneDirection, SplitNode};
+    let mut s = State::default();
+    assert!(s.split_pane(PaneDirection::Right));
+    let SplitNode::Group { id, .. } = s.selected_workspace_layout().unwrap().root else {
+        panic!()
+    };
+    assert!(s.resize_split(id, &[0.65, 0.35]));
+    let root = s.selected_workspace_layout().unwrap().root.clone();
+    let mut rt = tab_menu_runtime(s, "pane-0-tab-agent-review");
+    let bounds = rt.presented(&format!("split-group-{id}")).unwrap().0;
+    rt.click("pane-0-tab-menu-maximize-pane");
+    rt.frame(0.4);
+    assert_eq!(rt.presented("pane-0").unwrap().0, bounds);
+    let timeline = rt.presented("pane-0-timeline-scroll").unwrap().0;
+    assert!(timeline[2] > 0. && timeline[3] > bounds[3] / 2.);
+    assert!(rt.find("pane-1").is_none());
+    let mut rt = tab_menu_runtime(rt.state, "pane-0-tab-agent-review");
+    rt.click("pane-0-tab-menu-maximize-pane");
+    rt.frame(0.4);
+    assert!(rt.find("pane-1").is_some());
+    assert_eq!(rt.state.selected_workspace_layout().unwrap().root, root);
+}
+
+#[test]
+fn split_panes_context_confirms_before_archiving_agents() {
     let mut rt = tab_menu_runtime(State::default(), "tab-agent-review");
     assert!(rt.find("tab-menu-close-pane").is_none());
     rt.click("tab-menu-split-pane-right");
@@ -1734,10 +1759,19 @@ fn split_panes_context_splits_empty_and_closes_without_archiving() {
             .unwrap()
             .panes()
             .count(),
+        2
+    );
+    rt.click("tab-archive");
+    assert_eq!(
+        rt.state
+            .selected_workspace_layout()
+            .unwrap()
+            .panes()
+            .count(),
         1
     );
-    assert!(rt.find("tab-agent-claude").is_some());
-    assert!(rt.find("tab-agent-review").is_some());
+    assert!(rt.find("tab-agent-claude").is_none());
+    assert!(rt.find("tab-agent-review").is_none());
 }
 
 #[test]
@@ -2353,10 +2387,11 @@ fn live_settings_plugins_show_runtime_errors_diagnostics_contributions_and_offli
 }
 
 #[test]
-fn hosts_button_opens_settings_on_the_daemon_section() {
+fn hosts_button_manage_opens_settings_on_the_daemon_section() {
     let mut rt = runtime(State::default());
     rt.frame(0.0);
     rt.click("sidebar-hosts");
+    rt.click("sidebar-host-manage");
     assert_eq!(rt.state.page, Page::Settings);
     assert_eq!(rt.state.settings_section, SettingsSection::Daemon);
     assert!(rt.find("settings-daemon").is_some());
@@ -4414,19 +4449,30 @@ fn plugin_external_link_press_only_requests_web_urls() {
     }
 }
 
-/// Links in a reply: https links ask for the browser and file paths for the editor (mock mode
+/// Links in a reply: HTTP(S) links ask for the browser and file paths for the editor (mock mode
 /// records both); other schemes do nothing.
 #[test]
 fn reply_links_open_urls_and_files_in_mock_mode() {
     let mut state = State::default();
-    crate::sidebar_actions::open_timeline_link(&mut state, "https://example.com/docs");
-    crate::sidebar_actions::open_timeline_link(&mut state, "src/query/filter.rs:12");
-    crate::sidebar_actions::open_timeline_link(&mut state, "mailto:someone@example.com");
+    for target in [
+        "http://example.com/docs",
+        "HtTpS://example.com/docs",
+        "src/query/filter.rs:12",
+        "mailto:someone@example.com",
+        "javascript:alert(1)",
+        "ftp://example.com",
+        "http://",
+    ] {
+        crate::sidebar_actions::open_timeline_link(&mut state, target);
+    }
     assert_eq!(
         state.outgoing_actions,
         [
             MockOutgoingAction::ExternalUrlRequested {
-                url: "https://example.com/docs".to_owned(),
+                url: "http://example.com/docs".to_owned(),
+            },
+            MockOutgoingAction::ExternalUrlRequested {
+                url: "HtTpS://example.com/docs".to_owned(),
             },
             MockOutgoingAction::OpenFileRequested {
                 editor_id: Some("vscode".to_owned()),

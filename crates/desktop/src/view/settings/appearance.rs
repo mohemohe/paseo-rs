@@ -276,12 +276,7 @@ fn font_rows(lang: Lang, d: &AppearanceDrafts, t: &Theme, kit: &Kit) -> Vec<El> 
 
 fn commit_family(state: &mut State, tx: &mut Tx) {
     let raw = &state.appearance_drafts.family.text;
-    let family = if raw.is_empty() {
-        Some(String::new())
-    } else {
-        sanitize_font_family(raw)
-    };
-    if let Some(family) = family
+    if let Some(family) = sanitize_font_family(raw)
         && family != state.settings.mono_font_family
     {
         update_settings(state, |s| s.mono_font_family = family);
@@ -497,11 +492,19 @@ mod tests {
             rt.font_families(),
             (crate::SANS_FAMILIES, "Menlo, ui-monospace")
         );
+        for invalid in [";", "'", "\"", "\\"] {
+            rt.click("settings-code-font");
+            type_text(&mut rt, invalid);
+            assert!(rt.state.appearance_drafts.family.text.contains(invalid));
+            rt.click("settings-ui-size");
+            assert_eq!(rt.state.settings.mono_font_family, "Menlo");
+            assert_eq!(rt.state.appearance_drafts.family.text, "Menlo");
+        }
         rt.click("settings-code-font");
-        type_text(&mut rt, ";");
-        assert!(rt.state.appearance_drafts.family.text.contains(';'));
+        rt.update(|s, _| s.appearance_drafts.family.replace_text("   "));
         rt.click("settings-ui-size");
-        assert_eq!(rt.state.settings.mono_font_family, "Menlo");
-        assert_eq!(rt.state.appearance_drafts.family.text, "Menlo");
+        assert_eq!(rt.state.settings.mono_font_family, "");
+        assert_eq!(rt.state.appearance_drafts.family.text, "");
+        assert_eq!(rt.font_families(), (crate::SANS_FAMILIES, "ui-monospace"));
     }
 }

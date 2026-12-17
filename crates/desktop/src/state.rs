@@ -455,6 +455,7 @@ pub enum ShellMenu {
     Git,
     /// The footer's usage details popover.
     Usage,
+    Hosts,
     /// The footer's ヘルプとサポート menu.
     Help,
     /// The composer's "+" attachment menu.
@@ -1044,6 +1045,7 @@ pub struct PluginRowKey {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginRowInput {
+    pub compact: bool,
     pub item: std::sync::Arc<crate::timeline::PluginItem>,
     pub timestamp_ms: i64,
     pub theme: crate::theme::PluginTheme,
@@ -1379,6 +1381,8 @@ pub struct State {
     pub(crate) queues: BTreeMap<String, composer::queue::Queue>,
     pub(crate) plugin_icons: Rc<crate::plugin_icons::GlyphCache>,
     pub(crate) tracks: crate::tracks::Tracks,
+    /// Keep closed child tabs out of directory reconciliation until explicitly reopened.
+    pub(crate) closed_child_tabs: BTreeSet<String>,
     /// Agent ID to workspace, pane and pre-close tab index, independent of menu lifetime.
     pub(crate) pending_archives: BTreeMap<String, (String, u64, usize)>,
     /// Ignore stale directory snapshots until the subscription observes removal.
@@ -1452,6 +1456,7 @@ pub struct State {
     pub(crate) sidebar_layout: crate::sidebar_layout::SidebarLayout,
     pub(crate) sidebar_order: crate::preferences::SidebarOrder,
     pub(crate) sidebar_drop: Option<(crate::sidebar_layout::SidebarDrag, bool)>,
+    pub(crate) badge_hold: crate::shortcuts::BadgeHold,
     pub(crate) sidebar_numbers: bool,
     pub(crate) onboarding: Onboarding,
     pub(crate) projects_loaded: bool,
@@ -1464,6 +1469,7 @@ pub struct State {
     pub sidebar_open: bool,
     /// Preview only. A cancelled drag leaves the saved preference untouched.
     pub(crate) sidebar_drag_width: Option<f32>,
+    pub(crate) sidebar_host_search: TextEdit,
     /// The shell dropdown menu that is open, if any.
     pub open_menu: Option<ShellMenu>,
     /// Workspace, pane (when split), source and drop target during a tab drag.
@@ -1858,6 +1864,7 @@ impl Default for State {
             sidebar_layout: Default::default(),
             sidebar_order: Default::default(),
             sidebar_drop: None,
+            badge_hold: Default::default(),
             sidebar_numbers: false,
             onboarding: Onboarding::Pending,
             projects_loaded: false,
@@ -1868,6 +1875,7 @@ impl Default for State {
             theme_preference: ThemePreference::System,
             sidebar_open: true,
             sidebar_drag_width: None,
+            sidebar_host_search: TextEdit::new(""),
             open_menu: None,
             switcher: None,
             layout: Default::default(),
@@ -1901,6 +1909,7 @@ impl Default for State {
             ],
             expanded_groups: BTreeSet::new(),
             row_menu: None,
+            closed_child_tabs: BTreeSet::new(),
             pending_archives: BTreeMap::new(),
             archived_until_removed: BTreeSet::new(),
             tab_actions: Default::default(),
@@ -2131,6 +2140,7 @@ impl State {
 
     /// Sends the current agent selection to the bridge when live mode is active.
     pub(crate) fn notify_selected_agent(&mut self) {
+        self.reconcile_maximized_pane();
         self.cancel_inactive_navigation();
         if !self.live_mode {
             return;
@@ -3395,6 +3405,9 @@ impl State {
                 .agents
                 .iter()
                 .filter(|agent| !self.pending_archives.contains_key(&agent.id))
+                .filter(|agent| {
+                    agent.parent_agent_id.is_none() || !self.closed_child_tabs.contains(&agent.id)
+                })
                 .map(|agent| agent.id.as_str())
                 .collect::<BTreeSet<_>>();
             let old_focus = layout.focused_pane_id;
@@ -4358,6 +4371,7 @@ pub(crate) fn select_agent(state: &mut State, workspace_id: &str, agent_id: &str
             state.tab_drag = None;
         }
         layout.focused_pane_id = owner;
+        state.closed_child_tabs.remove(agent_id);
         // An explicit history selection can open a background agent.
         let tabs = &mut layout.focused_mut().slots;
         match tabs
@@ -5500,6 +5514,11 @@ fn split_timeline_selection_tracks_visible_tabs_and_focus() {
         }
     );
     assert!(state.close_pane());
+    let mut rt =
+        rune::Runtime::new(state, crate::spec().view, (1280., 800.), rune::Env::default());
+    rt.frame(0.);
+    rt.click("tab-archive");
+    assert_eq!(rt.state.selected_workspace_layout().unwrap().panes().count(), 1);
     assert!(
         received
             .try_iter()

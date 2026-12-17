@@ -47,7 +47,7 @@ pub(super) async fn host_client(
         &connector.endpoint,
         &connector.home,
         connector.timeout,
-        &desktop_identity(),
+        &connector.identity.snapshot(),
         server_id,
     )
     .await

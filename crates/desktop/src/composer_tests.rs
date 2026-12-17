@@ -311,6 +311,87 @@ fn fork_workspace_retry_tracks_the_source_settings_and_history() {
 }
 
 #[test]
+fn workspace_base_label_check_and_source_share_the_checkout_default() {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/protocol/checkout_status_response_git.json"
+    ))
+    .unwrap();
+    let main = "refs/remotes/origin/main";
+    let tracked = "refs/remotes/team/topic/ui";
+    let local = "refs/heads/topic/ui";
+    let explicit = "refs/heads/main";
+    for (selected, base, branch, upstream, expected, label) in [
+        (
+            Some(explicit),
+            Some(main),
+            Some("topic/ui"),
+            Some(tracked),
+            Some(explicit),
+            Some("main"),
+        ),
+        (
+            None,
+            Some(main),
+            Some("topic/ui"),
+            Some(tracked),
+            Some(main),
+            Some("main"),
+        ),
+        (
+            None,
+            None,
+            Some("topic/ui"),
+            Some(tracked),
+            Some(tracked),
+            Some("topic/ui"),
+        ),
+        (
+            None,
+            None,
+            Some("topic/ui"),
+            None,
+            Some(local),
+            Some("topic/ui"),
+        ),
+        (None, None, None, Some(tracked), None, None),
+    ] {
+        let (mut state, received) = live_state();
+        open_workspace_form(&mut state);
+        let key = state.selected_composer_key().unwrap();
+        choose_workspace_isolation(&mut state, &key, WorkspaceIsolation::Worktree);
+        let (cwd, reply) = received
+            .try_iter()
+            .find_map(|cmd| match cmd {
+                BridgeCommand::Branch(BranchQuery::DefaultBase { cwd, reply }) => {
+                    Some((cwd, reply))
+                }
+                _ => None,
+            })
+            .unwrap();
+        let form = workspace_form_mut(&mut state, &key).unwrap();
+        assert_eq!(cwd, form.project.checkout);
+        form.worktree.selected_ref = selected.map(str::to_owned);
+        let mut payload = fixture["message"]["payload"].clone();
+        payload["defaultBaseRef"] = base.into();
+        payload["currentBranch"] = branch.into();
+        payload["upstreamRef"] = upstream.into();
+        reply
+            .set(Ok(default_base_ref(
+                &serde_json::from_value(payload).unwrap(),
+            )))
+            .unwrap();
+        assert!(drain_picked_files(&mut state));
+        let form = workspace_form_mut(&mut state, &key).unwrap();
+        assert_eq!(form.resolved_ref().as_deref().map(branch_label), label);
+        for candidate in [explicit, main, tracked, local] {
+            assert_eq!(form.ref_checked(candidate), expected == Some(candidate));
+        }
+        let source = serde_json::to_value(form.clone().into_source()).unwrap();
+        assert_eq!(source["refName"].as_str(), expected);
+    }
+}
+
+#[test]
 fn workspace_picker_pr_source_and_attachment_follow_selection() {
     let (mut state, _) = live_state();
     open_workspace_form(&mut state);
@@ -3244,6 +3325,21 @@ fn the_diff_pill_opens_the_git_menu_and_a_plugin_pill_presses_its_handler() {
 }
 
 #[test]
+fn compact_model_label_requires_spare_width() {
+    let view = view_of(&State::default());
+    let combined = format!("{} {}", view.model_label, view.thinking_label().unwrap());
+    let measure = |s: &str| s.chars().count() as f32;
+    let full = measure(&combined);
+    assert_eq!(view.compact_model_label(full + 1., measure), combined);
+    for available in [full, full - 1., 1.] {
+        assert_eq!(
+            view.compact_model_label(available, measure),
+            view.model_label
+        );
+    }
+}
+
+#[test]
 fn a_narrow_toolbar_folds_its_controls_and_keeps_the_stop_disc() {
     let mut state = State::default();
     stream_selected(&mut state);
@@ -4196,15 +4292,19 @@ fn autocomplete_commands_filter_in_flight_and_cache_per_composer() {
     let draft = drain(&received)
         .into_iter()
         .find_map(|command| match command {
-            BridgeCommand::ListCommands(q) => q.draft_config,
+            BridgeCommand::ListCommands(q) => Some(q),
             _ => None,
         })
         .unwrap();
+    let draft_id = draft.request_id;
+    let draft = draft.draft_config.unwrap();
     assert_eq!(draft.cwd, state.selected_workspace().unwrap().path);
     assert_eq!(draft.provider, PROVIDER_CLAUDE);
     assert_eq!(draft.model, view_of(&state).model_id);
     commands_loaded(&mut state, &q.request_id, Some(vec![]));
     assert!(popup(&state).is_none());
+    commands_loaded(&mut state, &draft_id, Some(vec![]));
+    assert!(popup(&state).unwrap().rows.is_empty());
 }
 
 #[test]
@@ -4366,6 +4466,10 @@ fn profile_picker_searches_names_and_stays_hidden_on_agents_and_forks() {
     apply_profile(&mut state, "fast");
     assert!(state.compose.drafts[&key].profile_system_prompt.is_none());
     open_new_agent_tab(&mut state);
+    for query in ["Plan", "edits OPUS"] {
+        let rows = crate::model_browser::profile_rows(&state, &view_of(&state), query);
+        assert!(rows.iter().any(|row| row.id == "fast"));
+    }
     let rows = crate::model_browser::profile_rows(&state, &view_of(&state), "FAST edits");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].name, "Fast edits");
@@ -4691,6 +4795,35 @@ fn provider_disable_clears_memory_and_disk_while_failure_preserves_both() {
     drain(&received);
     ensure_catalog(&mut state);
     assert!(drain(&received).is_empty());
+}
+
+#[test]
+fn model_picker_searches_descriptions_after_names() {
+    use crate::model_browser::{ModelRow, rows};
+    let mut state = State::default();
+    let entry = serde_json::from_value(serde_json::json!({
+        "provider":"claude", "status":"ready", "enabled":true,
+        "models":[
+            {"provider":"claude","id":"a","label":"Alpha","description":"Speed and precision"},
+            {"provider":"claude","id":"b","label":"High Speed"}
+        ]
+    }))
+    .unwrap();
+    state.compose.catalogs = vec![crate::bridge_composer::provider_catalog(entry, None)];
+    let view = view_of(&state);
+    let ids = |query| {
+        rows(&state, &view, query, &Default::default())
+            .into_iter()
+            .filter_map(|row| match row {
+                ModelRow::Model { id, .. } => Some(id),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids("PRECISION"), ["a"]);
+    assert_eq!(ids("alpha precision"), ["a"]);
+    assert_eq!(ids("speed"), ["b", "a"]);
+    assert!(ids("high precision").is_empty());
 }
 
 #[test]
@@ -5504,5 +5637,159 @@ fn explorer_d1_workspace_file_normalization_dedup_and_wire_roundtrip() {
     );
     for (item, value) in list.iter().zip(ready) {
         assert_eq!(ComposerAttachment::from_wire(item.id, value, None), *item);
+    }
+}
+
+#[test]
+fn client_slash_commands_submit_locally_and_seed_a_clean_draft() {
+    for name in ["exit", "quit", "q", "clear", "new"] {
+        let (mut state, received) = live_state();
+        let key = state.selected_composer_key().unwrap();
+        let config = &mut state.agent_by_id_mut(&key.agent_id).unwrap().config;
+        config.cwd = "/custom".into();
+        config.model = Some("custom-model".into());
+        config.mode_id = Some("plan".into());
+        config.thinking_option_id = Some("high".into());
+        let provider = config.provider.clone();
+        state
+            .selected_composer_mut()
+            .replace_text(format!("  /{name}\n"));
+        submit(&mut state, &mut Tx::default());
+        let commands = drain(&received);
+        assert!(
+            commands.contains(&BridgeCommand::ArchiveAgents(vec![key.agent_id.clone()])),
+            "{commands:?}"
+        );
+        assert!(
+            !commands
+                .iter()
+                .any(|c| matches!(c, BridgeCommand::SendMessage(_)))
+        );
+        assert!(state.composer_text(&key).is_empty());
+        if matches!(name, "clear" | "new") {
+            let draft_key = state.selected_composer_key().unwrap();
+            assert!(draft_key.is_draft());
+            let draft = &state.compose.drafts[&draft_key];
+            let setup = draft.fork.as_ref().unwrap();
+            assert_eq!(setup.provider, provider);
+            assert_eq!(setup.cwd, "/custom");
+            assert!(setup.history.is_none());
+            assert_eq!(draft.model.as_deref(), Some("custom-model"));
+            assert_eq!(draft.mode_id.as_deref(), Some("plan"));
+            assert_eq!(draft.thinking_option_id.as_deref(), Some("high"));
+        }
+    }
+}
+
+#[test]
+fn client_slash_commands_win_root_collisions_but_leave_inline_skills() {
+    use crate::completion::{Row, accept, commands_loaded, popup};
+    let (mut state, received) = live_state();
+    let mut tx = Tx::default();
+    state.composer.replace_text("/");
+    state.composer_changed(&mut tx);
+    let BridgeCommand::ListCommands(q) = received.try_recv().unwrap() else {
+        panic!()
+    };
+    let names = ["exit", "quit", "q", "clear", "new"];
+    let commands = names.map(|name| paseo_protocol::AgentSlashCommand {
+        name: name.into(),
+        description: "provider".into(),
+        argument_hint: String::new(),
+        kind: Some(paseo_protocol::SlashCommandKind::Skill),
+    });
+    commands_loaded(&mut state, &q.request_id, Some(commands.to_vec()));
+    let rows = &popup(&state).unwrap().rows;
+    assert_eq!(rows.len(), names.len());
+    for name in names {
+        assert!(
+            rows.iter()
+                .any(|row| matches!(row, Row::Command(c) if c.name == name && c.kind.is_none()))
+        );
+    }
+    state.composer.replace_text("use /quit");
+    state.composer_changed(&mut tx);
+    accept(&mut state, 0, &mut tx);
+    assert_eq!(state.composer.text, "use /quit ");
+    state.composer.replace_text("/qui");
+    state.composer_changed(&mut tx);
+    accept(&mut state, 0, &mut tx);
+    assert!(
+        received
+            .try_iter()
+            .any(|c| matches!(c, BridgeCommand::ArchiveAgents(_)))
+    );
+}
+
+#[test]
+fn client_slash_commands_send_arguments_and_attachments_normally() {
+    for text in ["/exit now", "/NEW", "/clear\nmore"] {
+        let (mut state, received) = live_state();
+        state.selected_composer_mut().replace_text(text);
+        submit(&mut state, &mut Tx::default());
+        assert!(matches!(
+            received.try_recv(),
+            Ok(BridgeCommand::SendMessage(_))
+        ));
+    }
+    let (state, received) = live_state();
+    send_with_file(&mut runtime(state), &received, "/q");
+}
+
+#[test]
+fn client_slash_commands_complete_without_executing_before_more_text() {
+    for (text, caret) in [("/exit later", 5), ("/ex later", 3)] {
+        let (mut state, received) = live_state();
+        let mut tx = Tx::default();
+        state.composer.replace_text(text);
+        state.composer.set_selection(caret, caret);
+        state.composer_changed(&mut tx);
+        let BridgeCommand::ListCommands(query) = received.try_recv().unwrap() else {
+            panic!("expected command lookup");
+        };
+        crate::completion::commands_loaded(&mut state, &query.request_id, Some(vec![]));
+        assert!(!crate::completion::popup(&state).unwrap().rows.is_empty());
+        crate::completion::accept(&mut state, 0, &mut tx);
+        assert_eq!(state.composer.text, "/exit later");
+        assert!(state.pending_archives.is_empty());
+        assert!(
+            !received
+                .try_iter()
+                .any(|c| matches!(c, BridgeCommand::ArchiveAgents(_)))
+        );
+    }
+}
+
+#[test]
+fn client_slash_commands_clear_running_agent_immediately() {
+    let (mut state, received) = live_state();
+    stream_selected(&mut state);
+    let key = state.selected_composer_key().unwrap();
+    state.selected_composer_mut().replace_text("/clear");
+    submit(&mut state, &mut Tx::default());
+    assert!(drain(&received).contains(&BridgeCommand::ArchiveAgents(vec![key.agent_id.clone()])));
+    assert!(state.pending_archives.contains_key(&key.agent_id));
+    assert!(state.composer_text(&key).is_empty());
+    assert!(state.selected_composer_key().unwrap().is_draft());
+}
+
+#[test]
+fn client_slash_commands_archive_subagent_tabs() {
+    for text in ["/exit", "/clear"] {
+        let (mut state, received) = live_state();
+        let id = state.selected_agent.clone();
+        state.agent_by_id_mut(&id).unwrap().parent_agent_id = Some("parent".into());
+        state.selected_composer_mut().replace_text(text);
+        submit(&mut state, &mut Tx::default());
+        assert!(drain(&received).contains(&BridgeCommand::ArchiveAgents(vec![id.clone()])));
+        assert!(state.pending_archives.contains_key(&id));
+        assert!(
+            !state
+                .selected_workspace_tabs()
+                .contains(&WorkspaceTabSlot::Agent(id))
+        );
+        if text == "/clear" {
+            assert!(state.selected_composer_key().unwrap().is_draft());
+        }
     }
 }

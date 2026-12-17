@@ -17,22 +17,66 @@ pub(crate) fn sidebar_workspace_order(state: &State) -> Vec<String> {
         .collect()
 }
 
-// Number badges appear while the modifiers for the indexed shortcut are down.
-pub(crate) fn show_workspace_numbers(state: &State, mods: rune::Mods, tx: &Tx) -> bool {
-    let event = KeyEvent {
-        key: Key::Command('1'),
-        mods,
+#[derive(Default)]
+pub(crate) struct BadgeHold {
+    previous: rune::Mods,
+    pending: Option<(rune::ChordMod, f64)>,
+}
+
+fn badge_modifier(state: &State) -> Option<rune::ChordMod> {
+    use rune::ChordMod::*;
+    let Some(value) = state
+        .prefs
+        .shortcut_overrides()
+        .and_then(|map| map.get(WORKSPACE_INDEX))
+    else {
+        return Some(Primary);
     };
-    if let Some(pending) = &state.shortcut_pending {
-        return pending.candidates.iter().any(|c| {
-            matches!(c.binding.action, Workspace(0))
-                && c.strokes.len() == pending.step + 1
-                && stroke_matches(&c.strokes[pending.step], &event, tx)
-        });
+    // Check the wildcard before Rune folds platform aliases or expands digits.
+    let prefix = value.as_str()?.strip_suffix("+Digit")?;
+    if prefix.contains([' ', '+']) {
+        return None;
     }
-    BINDINGS
-        .iter()
-        .any(|b| matches!(b.action, Workspace(0)) && b.matches(state, &event, tx))
+    let chord = Chord::parse(&format!("{prefix}+1")).ok()?;
+    match chord.mods_on(rune::KeyPlatform::current()).as_slice() {
+        [key @ (Primary | Ctrl | Alt | Super)] => Some(*key),
+        _ => None,
+    }
+}
+
+pub(crate) fn badge_modifiers(state: &mut State, mods: rune::Mods, tx: &mut Tx) {
+    let previous = std::mem::replace(&mut state.badge_hold.previous, mods);
+    let key = badge_modifier(state);
+    let held = |m: rune::Mods| match key {
+        Some(rune::ChordMod::Primary) => m.cmd || if MAC { m.logo } else { m.ctrl },
+        Some(rune::ChordMod::Ctrl) => m.ctrl,
+        Some(rune::ChordMod::Alt) => m.alt,
+        Some(rune::ChordMod::Super) => m.logo,
+        _ => false,
+    };
+    if mods.shift || !held(mods) {
+        state.badge_hold.pending = None;
+        state.sidebar_numbers = false;
+    } else if !held(previous)
+        && let Some(key) = key
+    {
+        let deadline = tx.clock() + 0.150;
+        tx.wake_at(deadline);
+        state.badge_hold.pending = Some((key, deadline));
+        state.sidebar_numbers = false;
+    }
+}
+
+pub(crate) fn poll_badges(state: &mut State, seconds: f64) -> bool {
+    let Some((key, deadline)) = state.badge_hold.pending else {
+        return false;
+    };
+    // Keep checking the binding even after the badges become visible.
+    if badge_modifier(state) != Some(key) {
+        state.badge_hold.pending = None;
+    }
+    let visible = state.badge_hold.pending.is_some() && seconds >= deadline;
+    std::mem::replace(&mut state.sidebar_numbers, visible) != visible
 }
 
 fn adjacent(state: &mut State, reverse: bool) {
@@ -243,6 +287,11 @@ pub(crate) const COMPOSER: &str = if MAC {
     "message-input-focus-ctrl-l-non-mac"
 };
 pub(crate) const INTERRUPT: &str = "agent-interrupt";
+pub(crate) const WORKSPACE_INDEX: &str = if MAC {
+    "workspace-navigate-index-cmd-digit-mac"
+} else {
+    "workspace-navigate-index-ctrl-digit-non-mac"
+};
 const INDEX_KEYS: usize = 9;
 use crate::preferences::PreferenceStore;
 use Action::*;
@@ -673,11 +722,7 @@ static BINDINGS: LazyLock<Vec<Binding>> = LazyLock::new(|| {
     );
     for i in 0..INDEX_KEYS {
         add(
-            if MAC {
-                "workspace-navigate-index-cmd-digit-mac"
-            } else {
-                "workspace-navigate-index-ctrl-digit-non-mac"
-            },
+            WORKSPACE_INDEX,
             WORKSPACES,
             "ワークスペースにジャンプ",
             &format!("mod+{}", i + 1),

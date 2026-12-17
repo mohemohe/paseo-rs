@@ -367,26 +367,11 @@ pub(crate) fn workspace_create_failed(state: &mut State, message: String) {
     });
 }
 
-/// Read the local UTC offset once per visit, outside the render loop.
-fn local_offset_minutes() -> Option<i64> {
-    let output = std::process::Command::new("/bin/date")
-        .arg("+%z")
-        .output()
-        .ok()?;
-    let hhmm = std::str::from_utf8(&output.stdout)
-        .ok()?
-        .trim()
-        .parse::<i64>()
-        .ok()?;
-    Some(hhmm / 100 * 60 + hhmm % 100)
-}
-
 pub(crate) fn open_history(state: &mut State) {
     state.row_menu = None;
     state.open_menu = None;
     state.history_controls.reopening = None;
     state.page = Page::History;
-    state.history_controls.offset_minutes = local_offset_minutes().unwrap_or_default();
     state.history_controls.due = None;
     state.history_controls.next = None;
     state.history = HistoryState::Loading;
@@ -1495,6 +1480,20 @@ pub(crate) fn toggle_help_menu(state: &mut State) {
 /// A help menu link: closes the menu and opens `url` in the browser (upstream
 /// `openExternalUrl`). Mock mode records the intent.
 pub(crate) fn open_help_link(state: &mut State, url: &str) {
+    open_sidebar_link(state, url, editors::open_url);
+}
+
+pub(crate) fn open_pr_link(state: &mut State, url: &str) {
+    if crate::browser::validated_url(url).is_some() {
+        open_sidebar_link(state, url, editors::open_browser_url);
+    }
+}
+
+fn open_sidebar_link(
+    state: &mut State,
+    url: &str,
+    open: fn(crate::i18n::Lang, &str) -> Result<(), String>,
+) {
     state.open_menu = None;
     if !state.live_mode {
         state
@@ -1504,7 +1503,7 @@ pub(crate) fn open_help_link(state: &mut State, url: &str) {
             });
         return;
     }
-    if let Err(message) = editors::open_url(state.settings.lang(), url) {
+    if let Err(message) = open(state.settings.lang(), url) {
         state.visible_error = Some(VisibleError {
             title: tr(state.settings.lang(), "リンクを開けませんでした").to_owned(),
             message,
@@ -1586,24 +1585,20 @@ pub(crate) fn open_plugin_link(state: &mut State, tx: &mut Tx, url: &str) {
     }
 }
 
-/// A link in a reply: an `http(s)` link opens in the browser (only `https`, as upstream), any
-/// other target is a file path, opened in the preferred editor from the selected workspace.
-/// Mock mode records the intent.
+/// Open web links in the browser and local paths in the preferred editor.
 pub(crate) fn open_timeline_link(state: &mut State, target: &str) {
     if file_links::is_web_link(target) {
-        if !state.live_mode {
+        if state.live_mode {
+            if let Err(message) = editors::open_browser_url(state.settings.lang(), target) {
+                state.visible_error = Some(VisibleError {
+                    title: tr(state.settings.lang(), "リンクを開けませんでした").to_owned(),
+                    message,
+                });
+            }
+        } else if let Some(url) = crate::browser::validated_url(target) {
             state
                 .outgoing_actions
-                .push(MockOutgoingAction::ExternalUrlRequested {
-                    url: target.to_owned(),
-                });
-            return;
-        }
-        if let Err(message) = editors::open_url(state.settings.lang(), target) {
-            state.visible_error = Some(VisibleError {
-                title: tr(state.settings.lang(), "リンクを開けませんでした").to_owned(),
-                message,
-            });
+                .push(MockOutgoingAction::ExternalUrlRequested { url });
         }
         return;
     }
@@ -1661,9 +1656,24 @@ pub(crate) fn refresh_usage(state: &mut State) {
     }
 }
 
-/// The footer's hosts button: Settings on デーモン, as upstream's host management.
 pub(crate) fn open_hosts(state: &mut State) {
+    let open = state.open_menu == Some(ShellMenu::Hosts);
+    state.sidebar_host_search = rune::TextEdit::new("");
+    crate::state::set_open_menu(state, (!open).then_some(ShellMenu::Hosts));
+}
+
+pub(crate) fn manage_hosts(state: &mut State) {
+    open_host_settings(state, None);
+}
+
+pub(crate) fn add_host(state: &mut State) {
+    manage_hosts(state);
+    crate::state::open_add_host(state);
+}
+
+pub(crate) fn open_host_settings(state: &mut State, id: Option<String>) {
     open_settings(state);
+    state.select_settings_host(id);
     select_settings_section(state, SettingsSection::Daemon);
 }
 

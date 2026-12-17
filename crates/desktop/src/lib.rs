@@ -126,10 +126,15 @@ pub fn spec() -> AppSpec<State> {
 
 fn poll_ui(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     shortcuts::expire(state, seconds);
+    let badges_changed = shortcuts::poll_badges(state, seconds);
     let expired = state.timeline_copy.expire(seconds);
     let math_changed = view::session::math_changed();
     let images_changed = state.compose.markdown_images.poll(&state.compose.image_cache);
-    workspace_switcher::poll(state, seconds, tx) || expired || math_changed || images_changed
+    workspace_switcher::poll(state, seconds, tx)
+        || expired
+        || math_changed
+        || images_changed
+        || badges_changed
 }
 
 fn focus_on_defer(response: rune::QuitResponse, tx: &mut rune::Tx) -> rune::QuitResponse {
@@ -158,12 +163,13 @@ pub fn app(spec: AppSpec<State>) -> App<State> {
         })
         .on_quit_request(|state, tx| focus_on_defer(tab_menu::request_quit(state), tx))
         .on_modifiers(|state, mods, tx| {
-            state.sidebar_numbers = shortcuts::show_workspace_numbers(state, mods, tx);
+            shortcuts::badge_modifiers(state, mods, tx);
             workspace_switcher::modifiers(state, mods, tx);
         })
         .on_focus(|state, focused, _| {
             if !focused {
                 state.switcher = None;
+                state.badge_hold = Default::default();
                 state.sidebar_numbers = false;
                 state.shortcut_capture = None;
                 state.shortcut_pending = None;

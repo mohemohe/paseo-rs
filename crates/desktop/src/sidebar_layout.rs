@@ -1,10 +1,10 @@
 //! Sidebar display preferences and the ordered, visible rows shared by the view and navigation.
 use crate::{
-    i18n::{Lang, tr},
+    i18n::Lang,
     sidebar_actions::PINNED_GROUP,
     sidebar_model::{
-        GroupVisibility, ProjectGroup, StatusBucket, agent_bucket, compare_created_desc,
-        group_visibility, groups_with_background, iso_millis, latest_root,
+        GroupVisibility, ProjectGroup, StatusBucket, compare_created_desc, effective_status,
+        group_visibility, groups_with_background, iso_millis, latest_root, project_display_name,
     },
     state::{State, TimelineKind, Workspace},
     theme::metrics,
@@ -136,7 +136,6 @@ pub(crate) enum Bucket {
     Failed,
     Attention,
     Running,
-    Waiting,
     Done,
 }
 
@@ -147,39 +146,23 @@ impl Bucket {
             Self::Failed => ("failed", StatusBucket::Failed.label(lang)),
             Self::Attention => ("attention", StatusBucket::Attention.label(lang)),
             Self::Running => ("running", StatusBucket::Running.label(lang)),
-            Self::Waiting => ("waiting", tr(lang, "待機中")),
             Self::Done => ("done", StatusBucket::Done.label(lang)),
         }
     }
 }
 
 fn bucket(w: &Workspace) -> Bucket {
-    let root = latest_root(w);
-    let status = match w.server_status {
-        StatusBucket::Done => root.map_or(StatusBucket::Done, agent_bucket),
-        explicit => explicit,
-    };
-    match status {
+    match effective_status(w) {
         StatusBucket::NeedsInput => Bucket::NeedsInput,
         StatusBucket::Failed => Bucket::Failed,
         StatusBucket::Attention => Bucket::Attention,
-        // Older descriptors fold waiting into running. Only split it with positive agent evidence.
-        StatusBucket::Running
-            if root.is_some_and(|a| a.background_work)
-                && !w.agents.iter().any(|a| !a.background && a.turn_open) =>
-        {
-            Bucket::Waiting
-        }
         StatusBucket::Running => Bucket::Running,
         StatusBucket::Done => Bucket::Done,
     }
 }
 
 fn status_time(w: &Workspace) -> Option<i64> {
-    w.status_entered_at
-        .as_deref()
-        .and_then(iso_millis)
-        .or_else(|| activity_time(w))
+    w.status_entered_at.as_deref().and_then(iso_millis)
 }
 
 fn activity_time(w: &Workspace) -> Option<i64> {
@@ -212,13 +195,29 @@ fn last_prompt(w: &Workspace) -> Option<i64> {
 }
 
 fn sort_rows(rows: &mut [&Workspace], sort: Sort) {
-    // Stable ties use creation order and then workspace id, also across projects.
-    rows.sort_by(|a, b| compare_created_desc(a, b));
+    if sort != Sort::Status {
+        rows.sort_by(|a, b| compare_created_desc(a, b));
+    }
     match sort {
         Sort::Manual | Sort::Created => (),
         Sort::LastPrompt => rows.sort_by_cached_key(|w| Reverse(last_prompt(w))),
-        Sort::StatusChange => rows.sort_by_cached_key(|w| Reverse(status_time(w))),
-        Sort::Status => rows.sort_by_cached_key(|w| (bucket(w), Reverse(status_time(w)))),
+        Sort::StatusChange => {
+            rows.sort_by_cached_key(|w| Reverse(status_time(w).or_else(|| activity_time(w))))
+        }
+        Sort::Status => rows.sort_by_cached_key(|&w| {
+            let project = if w.project_id.is_empty() {
+                String::new()
+            } else {
+                project_display_name(&w.project_name, &w.project_root_path)
+            };
+            (
+                bucket(w),
+                Reverse(status_time(w)),
+                project,
+                w.name.as_str(),
+                w.id.as_str(),
+            )
+        }),
     }
 }
 
@@ -619,56 +618,66 @@ mod tests {
     }
 
     #[test]
-    fn only_foreground_subagent_turns_keep_workspace_running() {
-        let mut row = workspace("busy", StatusBucket::Running, 1);
-        row.agents = vec![
-            AgentSession {
-                background_work: true,
-                ..Default::default()
-            },
-            AgentSession {
-                subagent: true,
-                turn_open: true,
-                ..Default::default()
-            },
-        ];
-        assert_eq!(bucket(&row), Bucket::Running);
-        row.agents[1].background = true;
-        assert_eq!(bucket(&row), Bucket::Waiting);
+    fn status_headers_follow_display_order() {
+        use StatusBucket::*;
+        let mut previous = None;
+        for (status, key, ja, en) in [
+            (NeedsInput, "needs_input", "入力待ち", "Needs input"),
+            (Failed, "failed", "失敗", "Failed"),
+            (Attention, "attention", "レビュー待ち", "Ready to review"),
+            (Running, "running", "実行中", "Working"),
+            (Done, "done", "完了", "Done"),
+        ] {
+            let current = bucket(&workspace("w", status, 1));
+            assert!(previous < Some(current));
+            assert_eq!(current.header(Lang::Ja), (key, ja));
+            assert_eq!(current.header(Lang::En), (key, en));
+            previous = Some(current);
+        }
     }
 
     #[test]
-    fn older_active_root_keeps_running_workspace_out_of_waiting() {
-        let mut row = workspace("busy", StatusBucket::Running, 1);
-        row.agents = vec![
-            AgentSession {
-                turn_open: true,
-                ..Default::default()
-            },
-            AgentSession {
-                activity_at: "2026-01-02T00:00:00Z".into(),
-                background_work: true,
-                ..Default::default()
-            },
-        ];
-        assert_eq!(bucket(&row), Bucket::Running);
+    fn status_ties_use_project_workspace_and_key_with_missing_times_last() {
+        let entries = [
+            ("z", "a", "z", Some(1)),
+            ("d", "b", "a", Some(1)),
+            ("c", "a", "a", Some(1)),
+            ("b", "a", "a", Some(1)),
+            ("a", "a", "a", None),
+            ("y", "z", "z", Some(2)),
+        ]
+        .map(|(id, project, name, day)| {
+            let mut row = workspace(id, StatusBucket::Running, 9);
+            row.project_name = project.into();
+            row.name = name.into();
+            row.status_entered_at = day.map(|d| format!("2026-01-{d:02}T00:00:00Z"));
+            row
+        });
+        let mut rows: Vec<_> = entries.iter().collect();
+        sort_rows(&mut rows, Sort::Status);
+        assert_eq!(
+            rows.iter().map(|w| w.id.as_str()).collect::<Vec<_>>(),
+            ["y", "b", "c", "z", "d", "a"]
+        );
     }
 
     #[test]
     fn status_order_waiting_and_collapsed_selection() {
         use StatusBucket::*;
         let mut s = State::default();
-        let mut waiting = workspace("wait", Done, 3);
+        let mut waiting = workspace("wait", Running, 3);
+        waiting.status_entered_at = waiting.created_at.clone();
         waiting.agents.push(AgentSession {
             background_work: true,
             ..Default::default()
         });
-        assert_eq!(bucket(&waiting), Bucket::Waiting);
-        waiting.agents[0].turn_open = true;
         assert_eq!(bucket(&waiting), Bucket::Running);
-        waiting.agents[0].turn_open = false;
+        waiting.server_status = Done;
+        assert_eq!(bucket(&waiting), Bucket::Running);
+        waiting.server_status = Running;
         let mut recent = workspace("recent", Running, 1);
         recent.activity_at = Some("2026-02-01T00:00:00Z".into());
+        recent.status_entered_at = recent.activity_at.clone();
         s.workspaces = vec![
             workspace("done", Done, 7),
             waiting,
@@ -681,16 +690,16 @@ mod tests {
         s.set_sidebar_grouping(Grouping::Status);
         assert_eq!(
             order(&s),
-            ["ask", "error", "review", "recent", "run", "wait", "done"]
+            ["ask", "error", "review", "recent", "wait", "run", "done"]
         );
         s.selected_workspace = "run".into();
         s.toggle_sidebar_section(&Section::Status("running"));
-        assert_eq!(order(&s), ["ask", "error", "review", "wait", "done"]);
+        assert_eq!(order(&s), ["ask", "error", "review", "done"]);
         s.set_sidebar_grouping(Grouping::None);
         s.set_sidebar_sort(Sort::Status);
         assert_eq!(
             order(&s),
-            ["ask", "error", "review", "recent", "run", "wait", "done"]
+            ["ask", "error", "review", "recent", "wait", "run", "done"]
         );
         s.set_sidebar_sort(Sort::StatusChange);
         assert_eq!(order(&s)[0], "recent");
