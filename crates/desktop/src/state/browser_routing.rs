@@ -333,6 +333,35 @@ mod tests {
     }
 
     #[test]
+    fn browser_tab_opened_from_remote_agent_view_is_shown() {
+        let mut state = connected("manager", capable());
+        state.live_mode = false;
+        state.workspaces = vec![Workspace {
+            id: "ws-local".into(),
+            server_id: "manager".into(),
+            ..Default::default()
+        }];
+        state.directory_loaded = true;
+        state.selected_workspace = "ws-local".into();
+        state.remote_host_features.insert("peer".into(), capable());
+        state.open_remote_agent("peer", "agent-review");
+        assert!(state.remote_agent.is_some());
+
+        assert!(state.ensure_browser_proxy_for_host("peer"));
+        assert!(state.open_browser_tab_for_host("peer", Some("http://localhost:5173/".into())));
+
+        // view.rs shows remote_agent::panel while remote_agent is set; the tab needs the
+        // workspace pane instead.
+        assert!(state.remote_agent.is_none());
+        assert!(matches!(
+            state.active_tab,
+            crate::state::ActiveTab::Other(crate::state::WorkspaceTab::Browser { .. })
+        ));
+        let browser = state.browsers.values().next().unwrap();
+        assert_eq!(browser.server_id, "peer");
+    }
+
+    #[test]
     fn remote_host_loopback_service_url_opens_a_host_tab_before_asking() {
         let mut state = connected("peer", capable());
         state.live_mode = false;

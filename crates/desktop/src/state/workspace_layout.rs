@@ -72,6 +72,8 @@ enum TabId {
         url: String,
         #[serde(default = "default_profile")]
         profile: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server_id: Option<String>,
     },
 }
 
@@ -93,11 +95,16 @@ impl TabId {
             }
             WorkspaceTabSlot::Other(WorkspaceTab::Setup) => Some(Self::Setup { setup: () }),
             WorkspaceTabSlot::Agent(id) => Some(Self::Agent(id.clone())),
-            WorkspaceTabSlot::Other(WorkspaceTab::Browser { browser_id }) => Some(Self::Browser {
-                browser_id: browser_id.clone(),
-                url: browsers.get(browser_id)?.url.clone(),
-                profile: browsers.get(browser_id)?.profile.clone(),
-            }),
+            WorkspaceTabSlot::Other(WorkspaceTab::Browser { browser_id }) => {
+                let browser = browsers.get(browser_id)?;
+                Some(Self::Browser {
+                    browser_id: browser_id.clone(),
+                    url: browser.url.clone(),
+                    profile: browser.profile.clone(),
+                    server_id: (!browser.server_id.trim().is_empty())
+                        .then(|| browser.server_id.clone()),
+                })
+            }
             WorkspaceTabSlot::Other(WorkspaceTab::PluginPanel {
                 plugin_id,
                 panel_id,
@@ -335,15 +342,20 @@ impl State {
                         }
                         (
                             WorkspaceTabSlot::Other(WorkspaceTab::Browser { browser_id }),
-                            TabId::Browser { url, profile, .. },
+                            TabId::Browser {
+                                url,
+                                profile,
+                                server_id,
+                                ..
+                            },
                         ) => {
                             if browser_id.is_empty() || self.browsers.contains_key(browser_id) {
                                 continue;
                             }
-                            let host = if ws.server_id.trim().is_empty() {
-                                fallback_host.clone()
-                            } else {
-                                ws.server_id.clone()
+                            let host = match server_id.as_deref().map(str::trim) {
+                                Some(host) if !host.is_empty() => host.to_owned(),
+                                _ if ws.server_id.trim().is_empty() => fallback_host.clone(),
+                                _ => ws.server_id.clone(),
                             };
                             let mut browser = BrowserState::new(&ws.id, &host, Some(url.clone()));
                             browser.profile = normalize_profile(profile).into();
@@ -879,12 +891,83 @@ mod tests {
 
     #[test]
     fn browser_old_layout_defaults_profile() {
-        let TabId::Browser { profile, .. } =
-            serde_json::from_str(r#"{"browser_id":"1","url":""}"#).unwrap()
+        let TabId::Browser {
+            profile, server_id, ..
+        } = serde_json::from_str(r#"{"browser_id":"1","url":""}"#).unwrap()
         else {
             panic!()
         };
         assert_eq!(profile, "default");
+        assert_eq!(server_id, None);
+    }
+
+    #[test]
+    fn browser_round_trip_preserves_tab_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-layout.json");
+        let restart = || {
+            let mut s = State::default();
+            s.set_layout_store_path(&path);
+            s.connect_layout("srv", "local mock endpoint");
+            let mut rows = s.workspaces.clone();
+            rows[0].server_id = "owner".into();
+            s.replace_live_workspaces(rows);
+            s
+        };
+        let mut s = restart();
+        assert!(s.open_browser_tab_for_host("peer", Some("http://localhost:5173/".into())));
+        let ActiveTab::Other(WorkspaceTab::Browser { browser_id }) = s.active_tab.clone() else {
+            panic!("expected active browser");
+        };
+        assert_eq!(s.browsers[&browser_id].server_id, "peer");
+        s.flush_layout();
+        let restored = restart();
+        assert_eq!(restored.browsers[&browser_id].server_id, "peer");
+        assert_eq!(restored.browsers[&browser_id].url, "http://localhost:5173/");
+    }
+
+    #[test]
+    fn browser_old_layout_falls_back_to_workspace_host() {
+        fn strip_server_ids(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    map.remove("server_id");
+                    for value in map.values_mut() {
+                        strip_server_ids(value);
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    for value in items {
+                        strip_server_ids(value);
+                    }
+                }
+                _ => (),
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-layout.json");
+        let restart = || {
+            let mut s = State::default();
+            s.set_layout_store_path(&path);
+            s.connect_layout("srv", "local mock endpoint");
+            let mut rows = s.workspaces.clone();
+            rows[0].server_id = "owner".into();
+            s.replace_live_workspaces(rows);
+            s
+        };
+        let mut s = restart();
+        assert!(s.open_browser_tab_for_host("peer", Some("http://localhost:5173/".into())));
+        let ActiveTab::Other(WorkspaceTab::Browser { browser_id }) = s.active_tab.clone() else {
+            panic!("expected active browser");
+        };
+        s.flush_layout();
+        let mut layout: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        strip_server_ids(&mut layout);
+        fs::write(&path, serde_json::to_string(&layout).unwrap()).unwrap();
+
+        let restored = restart();
+        assert_eq!(restored.browsers[&browser_id].server_id, "owner");
     }
 
     #[test]
