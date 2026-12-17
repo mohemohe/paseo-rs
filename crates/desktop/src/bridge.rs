@@ -127,6 +127,10 @@ const INITIAL_PLUGIN_SYNC_RETRY_INITIAL: Duration = Duration::from_millis(100);
 const INITIAL_PLUGIN_SYNC_RETRY_MAX: Duration = Duration::from_secs(1);
 const DIRECTORY_RETRY_INITIAL: Duration = Duration::from_millis(100);
 const DIRECTORY_RETRY_MAX: Duration = Duration::from_secs(5);
+/// Reconnect backoff of the auxiliary host subscriptions (a non-displayed host's workspace
+/// directory and the manager's events connection while routed).
+const AUXILIARY_RECONNECT_INITIAL: Duration = Duration::from_millis(500);
+const AUXILIARY_RECONNECT_MAX: Duration = Duration::from_secs(5);
 /// Rows read for a selected agent's timeline (upstream CLI `logs` reads at most 200).
 const TIMELINE_HISTORY_LIMIT: u64 = 200;
 const OLDER_PAGE_LIMIT: u64 = 40;
@@ -6703,12 +6707,43 @@ fn manager_heartbeat(
     }
 }
 
+/// Why a manager events connection stopped.
+enum ManagerSessionEnd {
+    /// The session is ending (heartbeats closed or the subscription was rejected).
+    Stop,
+    /// The connection dropped and should be re-established with backoff.
+    Reconnect,
+}
+
+/// Waits before reconnecting an auxiliary subscription, tracking the latest heartbeat and
+/// stopping when the bridge drops the heartbeat sender (the session ended).
+async fn wait_auxiliary_reconnect(
+    backoff: &mut Duration,
+    heartbeats: &mut tokio_mpsc::UnboundedReceiver<paseo_protocol::ClientHeartbeatPayload>,
+    last_heartbeat: &mut Option<paseo_protocol::ClientHeartbeatPayload>,
+) -> bool {
+    let delay = *backoff;
+    *backoff = (*backoff * 2).min(AUXILIARY_RECONNECT_MAX);
+    let timer = time::sleep(delay);
+    tokio::pin!(timer);
+    loop {
+        tokio::select! {
+            _ = &mut timer => return true,
+            heartbeat = heartbeats.recv() => match heartbeat {
+                Some(payload) => *last_heartbeat = Some(payload),
+                None => return false,
+            },
+        }
+    }
+}
+
 /// Keeps the manager's connected-host directory and manager-level events live in the UI while a
 /// routed session is shown.
 ///
 /// A routed session's events socket answers only for the displayed host, so the manager keeps
 /// its own connection for the directory, status changes and plugin notifications, as upstream's
-/// per-server clients do.
+/// per-server clients do. Like upstream's client, a dropped connection reconnects with backoff
+/// and resubscribes for as long as the routed session is shown.
 #[allow(clippy::too_many_arguments)]
 async fn run_manager_hosts_directory(
     connector: ComposerConnector,
@@ -6719,16 +6754,64 @@ async fn run_manager_hosts_directory(
     mut heartbeats: tokio_mpsc::UnboundedReceiver<paseo_protocol::ClientHeartbeatPayload>,
     initial_heartbeat: Option<paseo_protocol::ClientHeartbeatPayload>,
 ) {
-    let Ok(mut client) = manager_client(&connector, &connector.manager_id).await else {
-        return;
-    };
+    let mut last_heartbeat = initial_heartbeat;
+    let mut backoff = AUXILIARY_RECONNECT_INITIAL;
+    let mut connected_before = false;
+    loop {
+        let Ok(mut client) = manager_client(&connector, &connector.manager_id).await else {
+            if !wait_auxiliary_reconnect(&mut backoff, &mut heartbeats, &mut last_heartbeat).await {
+                return;
+            }
+            continue;
+        };
+        backoff = AUXILIARY_RECONNECT_INITIAL;
+        let end = run_manager_connection(
+            &connector,
+            &events,
+            &waker,
+            &known_hosts,
+            &manager_events,
+            &mut client,
+            &mut heartbeats,
+            &mut last_heartbeat,
+            connected_before,
+        )
+        .await;
+        connected_before = true;
+        client.close().await;
+        match end {
+            ManagerSessionEnd::Stop => return,
+            ManagerSessionEnd::Reconnect => {
+                if !wait_auxiliary_reconnect(&mut backoff, &mut heartbeats, &mut last_heartbeat)
+                    .await
+                {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Runs one manager connection until it drops or the session ends.
+#[allow(clippy::too_many_arguments)]
+async fn run_manager_connection(
+    connector: &ComposerConnector,
+    events: &Sender<BridgeEvent>,
+    waker: &BridgeWaker,
+    known_hosts: &Mutex<Option<Vec<paseo_protocol::ConnectedHost>>>,
+    manager_events: &tokio_mpsc::UnboundedSender<ManagerEvent>,
+    client: &mut DaemonClient,
+    heartbeats: &mut tokio_mpsc::UnboundedReceiver<paseo_protocol::ClientHeartbeatPayload>,
+    last_heartbeat: &mut Option<paseo_protocol::ClientHeartbeatPayload>,
+    refetch_config: bool,
+) -> ManagerSessionEnd {
     let request_id = new_request_id();
     if client
         .send(paseo_client::hosts_list_request(&request_id, true))
         .await
         .is_err()
     {
-        return;
+        return ManagerSessionEnd::Reconnect;
     }
     let owned = client.owned_subscriptions();
     let mut events_active = true;
@@ -6742,7 +6825,7 @@ async fn run_manager_hosts_directory(
             Some(true),
         ) {
             if client.send(message).await.is_err() {
-                return;
+                return ManagerSessionEnd::Reconnect;
             }
             events_active = false;
             events_pending = Some(events_request_id);
@@ -6766,70 +6849,107 @@ async fn run_manager_hosts_directory(
             Some(true),
         ) {
             if client.send(message).await.is_err() {
-                return;
+                return ManagerSessionEnd::Reconnect;
             }
             plugin_pending = Some(plugin_request_id);
         }
     }
-    if let Some(payload) = initial_heartbeat
+    if let Some(payload) = last_heartbeat.as_ref()
         && client
-            .send_client_heartbeat(manager_heartbeat(&payload))
+            .send_client_heartbeat(manager_heartbeat(payload))
             .await
             .is_err()
     {
-        return;
+        return ManagerSessionEnd::Reconnect;
+    }
+    // After a reconnect, re-read the manager's config so changes made while the connection was
+    // down still reach the routed UI. Send the request directly: `request()` would consume the
+    // hosts and subscription replies this connection is waiting for.
+    let mut config_pending = None::<String>;
+    if refetch_config {
+        let config_request_id = new_request_id();
+        if client
+            .send(SessionInboundMessage::GetDaemonConfig(Box::new(
+                paseo_protocol::GetDaemonConfigRequestPayload {
+                    request_id: config_request_id.clone(),
+                },
+            )))
+            .await
+            .is_err()
+        {
+            return ManagerSessionEnd::Reconnect;
+        }
+        config_pending = Some(config_request_id);
     }
     loop {
         tokio::select! {
             heartbeat = heartbeats.recv() => {
                 let Some(payload) = heartbeat else {
-                    return;
+                    return ManagerSessionEnd::Stop;
                 };
+                *last_heartbeat = Some(payload.clone());
                 if client
                     .send_client_heartbeat(manager_heartbeat(&payload))
                     .await
                     .is_err()
                 {
-                    return;
+                    return ManagerSessionEnd::Reconnect;
                 }
             }
             message = client.next_session_message() => match message {
                 Ok(SessionOutboundMessage::HostsListResponse { payload })
                     if payload.request_id == request_id =>
                 {
+                    connector
+                        .host_directories
+                        .retain_hosts(&connector.manager_id, &payload.directory.hosts);
                     publish_connected_hosts(
                         &connector.manager_id,
                         payload.directory,
-                        &events,
-                        &waker,
-                        &known_hosts,
+                        events,
+                        waker,
+                        known_hosts,
                     );
                 }
                 Ok(SessionOutboundMessage::HostsChanged { payload }) => {
+                    connector
+                        .host_directories
+                        .retain_hosts(&connector.manager_id, &payload.directory.hosts);
                     publish_connected_hosts(
                         &connector.manager_id,
                         payload.directory,
-                        &events,
-                        &waker,
-                        &known_hosts,
+                        events,
+                        waker,
+                        known_hosts,
                     );
                 }
                 Ok(SessionOutboundMessage::SessionEventsSetSubscriptionResponse { payload }) => {
                     let accepted = payload.subscription_id.filter(|id| !id.is_empty());
                     if events_pending.as_deref() == Some(&payload.request_id) {
                         if owned && accepted.is_none() {
-                            return;
+                            return ManagerSessionEnd::Stop;
                         }
                         events_pending = None;
                         events_subscription = accepted;
                         events_active = true;
                     } else if plugin_pending.as_deref() == Some(&payload.request_id) {
                         if owned && accepted.is_none() {
-                            return;
+                            return ManagerSessionEnd::Stop;
                         }
                         plugin_pending = None;
                         plugin_subscription = accepted;
                     }
+                }
+                Ok(SessionOutboundMessage::GetDaemonConfigResponse { payload })
+                    if config_pending.as_deref() == Some(payload.request_id.as_str()) =>
+                {
+                    config_pending = None;
+                    let _ = manager_events.send(ManagerEvent::Status(Box::new(
+                        paseo_protocol::OtherStatusPayload {
+                            status: "daemon_config_changed".to_owned(),
+                            fields: BTreeMap::from([("config".to_owned(), payload.config)]),
+                        },
+                    )));
                 }
                 Ok(SessionOutboundMessage::OtherStatus { payload })
                     if events_active
@@ -6857,21 +6977,28 @@ async fn run_manager_hosts_directory(
                 Ok(_) => {}
                 Err(paseo_client::ClientError::Rpc {
                     request_id: id,
+                    ..
+                }) if config_pending.as_deref() == Some(id.as_str()) => {
+                    // A daemon that rejects the config read still keeps its subscriptions.
+                    config_pending = None;
+                }
+                Err(paseo_client::ClientError::Rpc {
+                    request_id: id,
                     code,
                     message,
                     ..
                 }) if id == request_id => {
                     let _ = emit(
-                        &events,
-                        &waker,
+                        events,
+                        waker,
                         BridgeEvent::ConnectedHosts {
                             server_id: connector.manager_id.clone(),
                             result: Err(daemon_error_message(code, message)),
                         },
                     );
-                    return;
+                    return ManagerSessionEnd::Stop;
                 }
-                Err(_) => return,
+                Err(_) => return ManagerSessionEnd::Reconnect,
             },
         }
     }
@@ -7303,6 +7430,10 @@ async fn run_connected(
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner()) =
                             Some(payload.directory.hosts.clone());
+                        checkout_connector.host_directories.retain_hosts(
+                            &checkout_connector.manager_id,
+                            &payload.directory.hosts,
+                        );
                         emit(events, waker, BridgeEvent::ConnectedHosts {
                             server_id: directory.server_id.clone(), result: Ok(payload.directory),
                         });
@@ -7312,6 +7443,10 @@ async fn run_connected(
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner()) =
                             Some(payload.directory.hosts.clone());
+                        checkout_connector.host_directories.retain_hosts(
+                            &checkout_connector.manager_id,
+                            &payload.directory.hosts,
+                        );
                         emit(events, waker, BridgeEvent::ConnectedHosts {
                             server_id: directory.server_id.clone(), result: Ok(payload.directory),
                         });

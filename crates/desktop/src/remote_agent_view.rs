@@ -177,7 +177,9 @@ pub(crate) fn panel(
                 .px(4.0),
         ));
     }
-    composer_column.push_child(crate::view::composer::composer(state, t, chrome, layer));
+    composer_column.push_child(crate::view::composer::composer(
+        state, t, chrome, layer, None,
+    ));
     body.push_child(
         col()
             .w_full()
@@ -1533,6 +1535,76 @@ mod tests {
             _ => None,
         });
         assert_eq!(before, Some(Some(remote_cursor("e", 99))));
+    }
+
+    #[test]
+    fn remote_agent_rewind_clearing_pinned_rows_moves_the_oldest_cursor_with_the_head() {
+        use crate::bridge::{RemoteAgentLiveEvent, RemoteAgentPage};
+        use crate::timeline::MAX_LIVE_TIMELINE_ENTRIES;
+        let (mut state, _received, _events) = remote_state(false);
+        state.apply_remote_agent(
+            "remote".into(),
+            "agent-review".into(),
+            1,
+            Ok(RemoteAgentPage {
+                reset: false,
+                epoch: Some("e".into()),
+                entries: vec![
+                    remote_entry("latest-100", "e", 100, "Latest"),
+                    remote_entry("latest-101", "e", 101, "Latest 2"),
+                ],
+                start_cursor: Some(remote_cursor("e", 100)),
+                has_older: true,
+                ..Default::default()
+            }),
+        );
+        // Load an older page, pinning the shown rows against the live row cap.
+        state.remote_agent.as_mut().unwrap().request_id = 2;
+        state.remote_agent.as_mut().unwrap().pending_before = Some(remote_cursor("e", 100));
+        state.apply_remote_agent(
+            "remote".into(),
+            "agent-review".into(),
+            2,
+            Ok(RemoteAgentPage {
+                reset: false,
+                epoch: Some("e".into()),
+                entries: vec![
+                    remote_entry("old-97", "e", 97, "Old"),
+                    remote_entry("old-98", "e", 98, "Old 2"),
+                    remote_entry("old-99", "e", 99, "Old 3"),
+                ],
+                start_cursor: Some(remote_cursor("e", 97)),
+                has_older: true,
+                ..Default::default()
+            }),
+        );
+        assert!(state.remote_agent.as_ref().unwrap().loaded_older);
+
+        // The rewind retires every pinned row, leaving the protection marker behind.
+        state.apply_remote_agent_live(
+            "remote",
+            "agent-review",
+            RemoteAgentLiveEvent::Rewind {
+                epoch: "e".into(),
+                seq: 102,
+                retire_from_seq: 1,
+            },
+        );
+        assert!(remote_ids(&state).is_empty());
+
+        for seq in 102..102 + MAX_LIVE_TIMELINE_ENTRIES as u64 + 3 {
+            state.apply_remote_agent_live(
+                "remote",
+                "agent-review",
+                RemoteAgentLiveEvent::Entry(remote_entry(&format!("live-{seq}"), "e", seq, "Live")),
+            );
+        }
+        let view = state.remote_agent.as_ref().unwrap();
+        assert_eq!(view.session.timeline.len(), MAX_LIVE_TIMELINE_ENTRIES);
+        let head = 102 + 3;
+        assert_eq!(remote_ids(&state)[0], format!("live-{head}"));
+        assert_eq!(view.start_cursor, Some(remote_cursor("e", head)));
+        assert!(view.has_older);
     }
 
     #[test]

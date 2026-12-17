@@ -271,6 +271,12 @@ pub(crate) fn file_link_path(target: &str) -> Option<String> {
     file_location(target).map(|(path, _)| path)
 }
 
+/// The path and optional line range of a file link (upstream `parseAssistantFileLink`).
+pub(crate) fn file_link_location(target: &str) -> Option<(String, Option<(u64, u64)>)> {
+    let (path, suffix) = file_location(target)?;
+    Some((path, line_range(suffix)))
+}
+
 fn has_scheme(target: &str) -> bool {
     target.split_once(':').is_some_and(|(scheme, _)| {
         scheme.len() > 1
@@ -326,12 +332,48 @@ fn file_location(target: &str) -> Option<(String, &str)> {
 pub(crate) fn expand_path(workspace: Option<&str>, path: &str) -> Option<PathBuf> {
     let resolved = if let Some(rest) = path.strip_prefix("~/") {
         PathBuf::from(std::env::var_os("HOME")?).join(rest)
+    } else if path == "~" {
+        PathBuf::from(std::env::var_os("HOME")?)
     } else if Path::new(path).is_absolute() {
         PathBuf::from(path)
     } else {
         Path::new(workspace?).join(path)
     };
     resolved.is_absolute().then_some(resolved)
+}
+
+/// Collapse `.` and `..` without touching the filesystem, as upstream's `path.resolve` does.
+pub(crate) fn collapse_path(path: &Path) -> PathBuf {
+    let absolute = path.is_absolute();
+    let mut collapsed = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !collapsed.pop() && !absolute {
+                    collapsed.push("..");
+                }
+            }
+            other => collapsed.push(other.as_os_str()),
+        }
+    }
+    collapsed
+}
+
+/// The absolute path a link or tool path names, collapsed and independent of the filesystem.
+pub(crate) fn resolve_path(workspace: Option<&str>, path: &str) -> Option<PathBuf> {
+    expand_path(workspace, path).map(|resolved| collapse_path(&resolved))
+}
+
+/// `resolved` relative to the workspace root, with `.` for the root itself and `/` separators;
+/// `None` when it escapes the workspace (or the root is not absolute).
+pub(crate) fn relative_to(root: &str, resolved: &Path) -> Option<String> {
+    let root = collapse_path(Path::new(root));
+    let relative = resolved.strip_prefix(&root).ok()?;
+    if relative.as_os_str().is_empty() {
+        return Some(".".into());
+    }
+    Some(relative.to_string_lossy().replace('\\', "/"))
 }
 
 fn line_range(suffix: &str) -> Option<(u64, u64)> {

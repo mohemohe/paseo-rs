@@ -35,6 +35,8 @@ pub(crate) struct Model {
     pub(crate) reloading: bool,
     pub(crate) conflict: Option<Conflict>,
     pub(crate) notice: Option<String>,
+    /// A line range from a link, selected once the content arrives.
+    pending_line: Option<(u64, u64)>,
 }
 
 impl Model {
@@ -158,6 +160,25 @@ impl Model {
         });
     }
 
+    fn select_line(&mut self, start: u64, end: u64) {
+        if self.loaded() {
+            self.apply_line(start, end);
+        } else {
+            self.pending_line = Some((start, end));
+        }
+    }
+
+    /// Selects `start..=end` lines (1-based), clamping to the document as upstream's editor does.
+    fn apply_line(&mut self, start: u64, end: u64) {
+        let lines = self.edit.text.bytes().filter(|byte| *byte == b'\n').count() + 1;
+        let first = (start.max(1) as usize - 1).min(lines - 1);
+        let last = (end.max(start) as usize - 1).min(lines - 1);
+        let from = self.edit.line_range(first).start;
+        let to = self.edit.line_range(last).end;
+        let head = if last > first { to } else { from };
+        self.edit.set_selection(from, head);
+    }
+
     fn load(&mut self, stamp: Stamp, text: String) {
         if !self.reloading && self.dirty() && self.edit.text != text {
             // A read may have begun while clean, or on reconnect with unsaved edits.
@@ -179,6 +200,9 @@ impl Model {
         self.base = Some((stamp, text));
         self.conflict = None;
         self.reloading = false;
+        if let Some((start, end)) = self.pending_line.take() {
+            self.apply_line(start, end);
+        }
     }
 
     pub(crate) fn reply(&mut self, result: Result<FileReply, String>) {
@@ -272,8 +296,19 @@ impl State {
     }
 
     pub(crate) fn open_file_tab(&mut self, path: &str) {
+        self.open_file_tab_at(path, None);
+    }
+
+    pub(crate) fn open_file_tab_at(&mut self, path: &str, line: Option<(u64, u64)>) {
         open_workspace_tab(self, WorkspaceTab::File { path: path.into() });
         self.ensure_file_tabs();
+        if let Some((start, end)) = line
+            && let Some(file) = self
+                .files
+                .get_mut(&(self.selected_workspace.clone(), path.into()))
+        {
+            file.select_line(start, end);
+        }
     }
 
     pub(crate) fn rename_file_tabs(&mut self, workspace: &str, old: &str, new: &str) {
@@ -845,6 +880,56 @@ mod tests {
         assert!(rt.state.file_tab(PATH).unwrap().reloading);
         content(&mut rt.state, &request(&rx), "changed");
         assert_eq!(rt.state.file_tab(PATH).unwrap().edit.text, "changed");
+    }
+
+    #[test]
+    fn timeline_link_opens_the_file_tab_at_its_line() {
+        let (tx, rx) = channel();
+        let mut state = State {
+            live_mode: true,
+            bridge_commands: Some(tx),
+            ..Default::default()
+        };
+        crate::sidebar_actions::open_timeline_link(&mut state, None, "src/query/filter.rs:2-3");
+        assert_eq!(
+            state.active_tab,
+            ActiveTab::Other(WorkspaceTab::File {
+                path: "src/query/filter.rs".into(),
+            })
+        );
+        let req = request(&rx);
+        assert!(matches!(
+            &req.operation,
+            FileOperation::Read {
+                cwd,
+                path,
+                subscribe: true,
+            } if cwd == "/workspaces/awayuki-desktop" && path == "src/query/filter.rs"
+        ));
+        let text = "one\ntwo\nthree\nfour\n";
+        let file = paseo_protocol::FileExplorerFile {
+            path: "src/query/filter.rs".into(),
+            kind: "text".into(),
+            encoding: "utf-8".into(),
+            content: Some(text.into()),
+            size: text.len() as u64,
+            modified_at: "1".into(),
+            revision: Some("r1".into()),
+            mime_type: None,
+        };
+        state.apply_file(
+            &req.subscription_id,
+            req.generation,
+            Ok(FileReply::Content(file)),
+        );
+        assert_eq!(
+            state
+                .file_tab("src/query/filter.rs")
+                .unwrap()
+                .edit
+                .selected(),
+            "two\nthree"
+        );
     }
 
     #[test]

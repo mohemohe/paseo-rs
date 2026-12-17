@@ -241,7 +241,7 @@ impl State {
         if mode != AgentRewindMode::Files && self.composer_text(&key).is_empty() {
             self.set_composer_text(&key, text);
             tx.scroll_to_bottom("remote-agent-timeline-scroll");
-            let input_key = self.composer_input_key();
+            let input_key = self.composer_input_key(&key);
             tx.focus(&input_key, false);
         }
         let mut refresh = None;
@@ -282,7 +282,8 @@ impl State {
             self.set_composer_text(&pending.key, pending.text);
             if self.selected_composer_key().as_ref() == Some(&pending.key) {
                 tx.scroll_to_bottom(self.timeline_scroll_key());
-                tx.focus(crate::view::COMPOSER_INPUT_KEY, false);
+                let input_key = self.composer_input_key(&pending.key);
+                tx.focus(&input_key, false);
             }
         }
     }

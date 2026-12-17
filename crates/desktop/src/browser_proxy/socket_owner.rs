@@ -270,23 +270,35 @@ mod tests {
 
     #[tokio::test]
     async fn browser_proxy_socket_owner_tests_bounds_concurrent_waits_by_timeout() {
+        // A fetch that fails after a long fixed delay instead of never resolving: if the outer
+        // timeout in `cached_uid` regresses, the test fails deterministically instead of hanging.
+        // Five waits serialized by a missing bound each take the full timeout (5 * 200ms = 1s),
+        // and without the bound the delayed fetches alone take at least 1s, so 800ms separates
+        // both regressions from the ~200ms a correct implementation takes.
         let cell = tokio::sync::OnceCell::const_new();
         let timeout = std::time::Duration::from_millis(200);
+        let fetch = || async {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            None::<u32>
+        };
         let started = std::time::Instant::now();
-        let fetch = || std::future::pending::<Option<u32>>();
 
-        let results = tokio::join!(
-            cached_uid(&cell, fetch, timeout),
-            cached_uid(&cell, fetch, timeout),
-            cached_uid(&cell, fetch, timeout),
-            cached_uid(&cell, fetch, timeout),
-            cached_uid(&cell, fetch, timeout),
-        );
+        let results = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(
+                cached_uid(&cell, fetch, timeout),
+                cached_uid(&cell, fetch, timeout),
+                cached_uid(&cell, fetch, timeout),
+                cached_uid(&cell, fetch, timeout),
+                cached_uid(&cell, fetch, timeout),
+            )
+        })
+        .await
+        .expect("concurrent waits did not finish within 10s");
         let elapsed = started.elapsed();
 
         assert_eq!(results, (None, None, None, None, None));
         assert!(
-            elapsed < std::time::Duration::from_millis(600),
+            elapsed < std::time::Duration::from_millis(800),
             "elapsed: {elapsed:?}"
         );
     }

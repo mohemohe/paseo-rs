@@ -131,6 +131,25 @@ impl HostDirectories {
             .is_some_and(|task| !task.is_finished())
     }
 
+    /// Stops subscriptions for hosts that are no longer registered with the manager.
+    pub(super) fn retain_hosts(&self, manager_id: &str, hosts: &[paseo_protocol::ConnectedHost]) {
+        let mut tasks = self
+            .inner
+            .tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        tasks.retain(|server_id, task| {
+            let registered = server_id == manager_id
+                || hosts
+                    .iter()
+                    .any(|host| host.server_id.as_option().is_some_and(|id| id == server_id));
+            if !registered {
+                task.abort();
+            }
+            registered && !task.is_finished()
+        });
+    }
+
     fn adopt(
         &self,
         route: Route,
@@ -203,41 +222,76 @@ async fn read_subscribed(
 }
 
 /// Watches one host's workspace subscription and refreshes its directory on each change.
+///
+/// Like upstream's per-host client, a dropped subscription socket is re-established with
+/// backoff while the host stays registered. The snapshot read when resubscribing carries the
+/// changes missed while the connection was down.
 async fn run_subscription(
     route: Route,
     server_id: String,
     mut client: DaemonClient,
-    subscription_id: String,
+    mut subscription_id: String,
     emit: Emit,
 ) {
-    loop {
-        let message = match client.next_session_message().await {
-            Ok(message) => message,
-            Err(_) => break,
-        };
-        let SessionOutboundMessage::WorkspaceUpdate { payload } = message else {
-            continue;
-        };
-        let belongs = match *payload {
-            WorkspaceUpdateKind::Upsert {
-                subscription_id: update_id,
-                ..
+    let mut backoff = super::AUXILIARY_RECONNECT_INITIAL;
+    'connection: loop {
+        loop {
+            let message = match client.next_session_message().await {
+                Ok(message) => message,
+                Err(_) => break,
+            };
+            let SessionOutboundMessage::WorkspaceUpdate { payload } = message else {
+                continue;
+            };
+            let belongs = match *payload {
+                WorkspaceUpdateKind::Upsert {
+                    subscription_id: update_id,
+                    ..
+                }
+                | WorkspaceUpdateKind::Remove {
+                    subscription_id: update_id,
+                    ..
+                } => subscription_routes(&subscription_id, update_id.as_ref()),
+            };
+            if !belongs {
+                continue;
             }
-            | WorkspaceUpdateKind::Remove {
-                subscription_id: update_id,
-                ..
-            } => subscription_routes(&subscription_id, update_id.as_ref()),
-        };
-        if !belongs {
-            continue;
+            let result = read_snapshot(&route, &server_id).await;
+            emit(BridgeEvent::HostWorkspaceDirectory {
+                server_id: server_id.clone(),
+                result,
+            });
         }
-        let result = read_snapshot(&route, &server_id).await;
-        emit(BridgeEvent::HostWorkspaceDirectory {
-            server_id: server_id.clone(),
-            result,
-        });
+        client.close().await;
+        loop {
+            time::sleep(backoff).await;
+            backoff = (backoff * 2).min(super::AUXILIARY_RECONNECT_MAX);
+            let Ok(mut next) = route.connect(&server_id).await else {
+                continue;
+            };
+            let (directory, next_subscription) =
+                match read_directory(&route.lang, &mut next, &server_id, true).await {
+                    Ok(read) => read,
+                    Err(_) => {
+                        next.close().await;
+                        continue;
+                    }
+                };
+            emit(BridgeEvent::HostWorkspaceDirectory {
+                server_id: server_id.clone(),
+                result: Ok(directory),
+            });
+            let Some(next_subscription) = next_subscription else {
+                // The host no longer offers a subscription: the snapshot was the last word.
+                next.close().await;
+                return;
+            };
+            client = next;
+            subscription_id = next_subscription;
+            backoff = super::AUXILIARY_RECONNECT_INITIAL;
+            continue 'connection;
+        }
     }
-    client.close().await;
 }
 
 fn subscription_routes(expected: &str, received: Option<&String>) -> bool {

@@ -1089,7 +1089,9 @@ fn meta_row(
                 .truncate(),
         );
     }
-    if let Some(host_label) = host_label.filter(|label| !label.is_empty()) {
+    if prefs.host
+        && let Some(host_label) = host_label.filter(|label| !label.is_empty())
+    {
         items.push(
             meta_text(host_label.to_owned(), t.foreground_muted)
                 .key(format!("{row_key}-host"))
