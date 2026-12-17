@@ -238,17 +238,24 @@ impl TunnelService {
                 "Tunnel target port must be an integer between 1 and 65535 (got 0)",
             ));
         }
+        let mut target_host = host.to_owned();
         if let Some(permissions) = permissions {
             let check = self.0.lock().unwrap().listener_check.clone();
-            if check.exposes_privilege(permissions)
-                && check.owns(host, input.port).await.map_err(|_| {
+            if check.exposes_privilege(permissions) {
+                match check.resolve(host, input.port).await.map_err(|_| {
                     TunnelError::new("invalid_target", "Could not resolve tunnel target")
-                })?
-            {
-                return Err(TunnelError::new(
-                    "invalid_target",
-                    "Tunnel target must not be the daemon's own listener",
-                ));
+                })? {
+                    super::network_tunnel::TargetResolution::DaemonListener => {
+                        return Err(TunnelError::new(
+                            "invalid_target",
+                            "Tunnel target must not be the daemon's own listener",
+                        ));
+                    }
+                    super::network_tunnel::TargetResolution::Resolved(ip) => {
+                        target_host = ip.to_string();
+                    }
+                    super::network_tunnel::TargetResolution::Literal => {}
+                }
             }
         }
         let id = input.id.map_or_else(
@@ -266,7 +273,7 @@ impl TunnelService {
             id: id.clone(),
             provider_id: provider_id.into(),
             target: TunnelTarget {
-                host: host.into(),
+                host: target_host,
                 port: input.port,
                 label: input.label,
                 slug: input.slug,

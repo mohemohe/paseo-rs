@@ -82,6 +82,12 @@ pub(crate) struct TunnelAccess<'a> {
     pub(crate) password_unset: bool,
 }
 
+pub(super) enum TargetResolution {
+    Literal,
+    Resolved(std::net::IpAddr),
+    DaemonListener,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct ListenerCheck {
     listeners: Arc<Manager>,
@@ -102,13 +108,30 @@ impl ListenerCheck {
         }
     }
 
-    pub(super) async fn owns(&self, host: &str, port: u16) -> std::io::Result<bool> {
-        if !self.listeners.has_port(port) {
-            return Ok(false);
+    pub(super) async fn resolve(&self, host: &str, port: u16) -> std::io::Result<TargetResolution> {
+        let literal = host.trim_matches(['[', ']']);
+        let may_own = self.listeners.has_port(port);
+        if let Ok(ip) = literal.parse::<std::net::IpAddr>() {
+            if may_own
+                && self
+                    .listeners
+                    .owns_destination(&[std::net::SocketAddr::new(ip, port)])
+            {
+                return Ok(TargetResolution::DaemonListener);
+            }
+            return Ok(TargetResolution::Literal);
         }
-        let host = host.trim_matches(['[', ']']);
         let addresses: Vec<_> = tokio::net::lookup_host((host, port)).await?.collect();
-        Ok(self.listeners.owns_destination(&addresses))
+        let Some(first) = addresses.first().copied() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("No addresses found for {host}"),
+            ));
+        };
+        if may_own && self.listeners.owns_destination(&addresses) {
+            return Ok(TargetResolution::DaemonListener);
+        }
+        Ok(TargetResolution::Resolved(first.ip()))
     }
 
     /// Whether a connection limited to `permissions` would gain permissions by

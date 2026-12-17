@@ -98,10 +98,14 @@ async fn providers_and_observed_lifecycle() {
     assert_eq!(exposure["state"], "ready");
     assert_eq!(exposure["url"], URL);
     assert_eq!(exposure["stability"], "ephemeral");
-    assert_eq!(
-        exposure["target"],
-        json!({"host":"localhost", "port":8080, "label":"Local server", "slug":"local"})
+    let host = exposure["target"]["host"].as_str().unwrap();
+    assert!(
+        host.parse::<std::net::IpAddr>().is_ok(),
+        "restricted exposure must pin a resolved IP, got {host}"
     );
+    assert_eq!(exposure["target"]["port"], 8080);
+    assert_eq!(exposure["target"]["label"], "Local server");
+    assert_eq!(exposure["target"]["slug"], "local");
     let connecting = reader.event("tunnel.exposure.changed").await;
     assert_eq!(connecting["subscriptionId"], sid);
     assert_eq!(connecting["exposure"]["state"], "connecting");
@@ -173,6 +177,37 @@ async fn allows_daemon_listener_target() {
         assert_eq!(opened["exposure"]["target"]["port"], port);
     }
     assert_eq!(fake.opens().len(), 2);
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn restricted_connection_pins_resolved_provider_target() {
+    let home = tempfile::tempdir().unwrap();
+    let (daemon, fake) = start_tunnels(home.path()).await;
+    let mut client = Client::connect(&daemon, Some(json!(["tunnel.manage"]))).await;
+    let port = crate::ports::reserved_addr().port();
+    let mut request = open();
+    request["host"] = json!("localhost");
+    request["port"] = json!(port);
+    request["id"] = json!("pinned");
+    let opened = client
+        .request(request, "tunnel.exposure.open.response")
+        .await;
+    assert_eq!(opened["exposure"]["state"], "ready");
+    let resolved: Vec<String> = tokio::net::lookup_host(("localhost", port))
+        .await
+        .unwrap()
+        .map(|address| address.ip().to_string())
+        .collect();
+    let opens = fake.opens();
+    assert_eq!(opens.len(), 1);
+    let target_host = &opens[0].1.host;
+    assert_ne!(target_host, "localhost");
+    assert!(
+        resolved.contains(target_host),
+        "{target_host} not in {resolved:?}"
+    );
+    assert_eq!(opened["exposure"]["target"]["host"], target_host.as_str());
     daemon.shutdown().await.unwrap();
 }
 
