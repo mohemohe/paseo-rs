@@ -1765,10 +1765,10 @@ mod commit_tests {
         let status = reply("checkout_status_response_git.json", &id);
         let refreshed = sidebar.checkout_status(&status).unwrap();
         assert!(matches!(
-            sidebar.finish_commit(&refreshed.cwd),
-            Some(BridgeEvent::GitActionFinished {
+            sidebar.finish_commit(&refreshed.cwd).as_slice(),
+            [BridgeEvent::GitActionFinished {
                 workspace_id, action: GitAction::Commit, error: None
-            }) if workspace_id == "ws"
+            }] if workspace_id == "ws"
         ));
     }
 }

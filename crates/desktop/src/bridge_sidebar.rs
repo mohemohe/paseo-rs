@@ -261,7 +261,7 @@ pub(crate) struct SidebarRequests {
     checkout_reads: BTreeMap<String, String>,
     selected_checkout: Option<(String, String)>,
     refresh_checkout: Option<String>,
-    commits_awaiting_status: BTreeMap<String, String>,
+    commits_awaiting_status: BTreeMap<String, Vec<String>>,
     pub(crate) legacy_usage: bool,
     /// Usage reports by id, in the order they first arrived.
     usage: Vec<UsageReportEntry>,
@@ -491,21 +491,28 @@ impl SidebarRequests {
         }
     }
 
-    pub(crate) fn finish_commit(&mut self, cwd: &str) -> Option<BridgeEvent> {
-        Some(BridgeEvent::GitActionFinished {
-            workspace_id: self.commits_awaiting_status.remove(cwd)?,
-            action: GitAction::Commit,
-            error: None,
-        })
+    pub(crate) fn finish_commit(&mut self, cwd: &str) -> Vec<BridgeEvent> {
+        self.commits_awaiting_status
+            .remove(cwd)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|workspace_id| BridgeEvent::GitActionFinished {
+                workspace_id,
+                action: GitAction::Commit,
+                error: None,
+            })
+            .collect()
     }
 
-    pub(crate) fn checkout_rejected(&mut self, request_id: &str) -> Option<BridgeEvent> {
-        let cwd = self
+    pub(crate) fn checkout_rejected(&mut self, request_id: &str) -> Vec<BridgeEvent> {
+        let Some(cwd) = self
             .checkout_reads
             .iter()
-            .find(|(_, id)| *id == request_id)?
-            .0
-            .clone();
+            .find(|(_, id)| *id == request_id)
+            .map(|(cwd, _)| cwd.clone())
+        else {
+            return Vec::new();
+        };
         self.checkout_reads.remove(&cwd);
         self.finish_commit(&cwd)
     }
@@ -853,7 +860,10 @@ impl SidebarRequests {
                 if payload.success && action == GitAction::Commit {
                     // Ignore any read started before the commit completed.
                     self.checkout_reads.remove(&cwd);
-                    self.commits_awaiting_status.insert(cwd, workspace_id);
+                    self.commits_awaiting_status
+                        .entry(cwd)
+                        .or_default()
+                        .push(workspace_id);
                     return Some(observed);
                 }
                 self.refresh_checkout = Some(cwd);
@@ -1559,6 +1569,37 @@ mod tests {
         paseo_protocol::request_id(message)
             .expect("request id")
             .to_owned()
+    }
+
+    #[test]
+    fn shared_checkout_finishes_both_commits_after_refetch() {
+        let mut sidebar = SidebarRequests::default();
+        let cwd = "/Users/dev/src/libesim";
+        let mut latest = String::new();
+        for workspace in ["a", "b"] {
+            let request = sidebar.git_request(workspace.into(), cwd.into(), GitRequest::Commit);
+            let reply = session(json!({"type":"checkout_commit_response","payload":{
+                "cwd":cwd,"success":true,"error":null,"requestId":request_id(&request)
+            }}));
+            assert!(sidebar.observe(&reply).unwrap().events.is_empty());
+            latest = sidebar.checkout_request().unwrap().1;
+        }
+        let reply = fixture_for("checkout_status_response_git.json", &latest);
+        let status = sidebar.checkout_status(&reply).unwrap();
+        let events = sidebar.finish_commit(&status.cwd);
+        let ids = events
+            .iter()
+            .map(|event| match event {
+                BridgeEvent::GitActionFinished {
+                    workspace_id,
+                    action: GitAction::Commit,
+                    error: None,
+                } => workspace_id.as_str(),
+                _ => panic!("expected commit completion"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["a", "b"]);
+        assert!(sidebar.finish_commit(cwd).is_empty());
     }
 
     fn descriptor(name: &str) -> WorkspaceDescriptor {

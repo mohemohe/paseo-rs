@@ -6082,7 +6082,7 @@ async fn run_connected(
                 }
             }
             Some(finished) = checkout_tasks.join_next() => {
-                let completion = match finished {
+                let completions = match finished {
                     Ok(Ok(payload)) => {
                         let reply = SessionOutboundMessage::CheckoutStatusResponse { payload };
                         let Some(status) = sidebar.checkout_status(&reply) else {
@@ -6098,8 +6098,10 @@ async fn run_connected(
                     Ok(Err(id)) => sidebar.checkout_rejected(&id),
                     Err(error) => break 'connected LoopExit::Disconnected(trf(lang.get(), "チェックアウト処理に失敗しました: {0}", &[&error.to_string()])),
                 };
-                if let Some(event) = completion && !emit(events, waker, event) {
-                    break 'connected LoopExit::Shutdown;
+                for event in completions {
+                    if !emit(events, waker, event) {
+                        break 'connected LoopExit::Shutdown;
+                    }
                 }
             }
             control_event = async {
