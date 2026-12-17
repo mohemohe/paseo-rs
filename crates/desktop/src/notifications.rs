@@ -1093,6 +1093,279 @@ mod tests {
     }
 
     #[test]
+    fn refocus_tail_refresh_after_older_pages_keeps_older_rows() {
+        use crate::bridge::RemoteAgentPage;
+        use crate::state::{TimelineEntry, TimelineKind, TimelinePosition};
+        let entry = |id: &str, seq: u64, body: &str| TimelineEntry {
+            id: id.into(),
+            kind: TimelineKind::User,
+            body: body.into(),
+            position: Some(Box::new(TimelinePosition {
+                epoch: "e".into(),
+                seq,
+                seq_end: seq,
+                covers: vec![],
+            })),
+            ..Default::default()
+        };
+        let cursor = |seq: u64| paseo_protocol::AgentTimelineCursor {
+            epoch: "e".into(),
+            seq,
+        };
+        let (mut rt, rx) = live();
+        let mut view = remote_view("agent-remote", false);
+        view.session.timeline = vec![entry("old", 1, "Older"), entry("new", 2, "Latest")];
+        view.start_cursor = Some(cursor(1));
+        view.loaded_older = true;
+        rt.state.remote_agent = Some(view);
+        rt.update(|s, tx| window_focus(s, false, tx));
+        while rx.try_recv().is_ok() {}
+        rt.update(|s, tx| window_focus(s, true, tx));
+        let request_id = rx
+            .try_iter()
+            .find_map(|command| match command {
+                BridgeCommand::FetchRemoteAgent {
+                    request_id, before, ..
+                } => {
+                    assert!(before.is_none());
+                    Some(request_id)
+                }
+                _ => None,
+            })
+            .expect("refocus re-reads the latest page");
+        rt.state.apply_remote_agent(
+            "remote".into(),
+            "agent-remote".into(),
+            request_id,
+            Ok(RemoteAgentPage {
+                reset: false,
+                entries: vec![
+                    entry("new", 2, "Latest updated"),
+                    entry("newer", 3, "Newest"),
+                ],
+                start_cursor: Some(cursor(2)),
+                has_older: true,
+                ..Default::default()
+            }),
+        );
+        let ids = |rt: &rune::Runtime<State>| {
+            rt.state
+                .remote_agent
+                .as_ref()
+                .unwrap()
+                .session
+                .timeline
+                .iter()
+                .map(|entry| entry.id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&rt), ["old", "new", "newer"]);
+        let view = rt.state.remote_agent.as_ref().unwrap();
+        assert!(view.loaded_older);
+        assert_eq!(view.start_cursor.as_ref().unwrap().seq, 1);
+        assert!(!view.has_older);
+        // Even a tail page without rows must not discard the loaded older rows.
+        rt.update(|state, _| state.refresh_remote_agent());
+        let request_id = rx
+            .try_iter()
+            .find_map(|command| match command {
+                BridgeCommand::FetchRemoteAgent { request_id, .. } => Some(request_id),
+                _ => None,
+            })
+            .unwrap();
+        rt.state.apply_remote_agent(
+            "remote".into(),
+            "agent-remote".into(),
+            request_id,
+            Ok(RemoteAgentPage {
+                reset: false,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(ids(&rt), ["old", "new", "newer"]);
+    }
+
+    #[test]
+    fn remote_refresh_acknowledges_attention_while_shown_and_active() {
+        let clear = BridgeCommand::ClearRemoteAgentAttention {
+            server_id: "remote".into(),
+            agent_id: "agent-remote".into(),
+        };
+        let (mut rt, rx) = live();
+        rt.state.remote_agent = Some(remote_view("agent-remote", false));
+        rt.update(poll);
+        assert!(!rt.state.attention.pending_focus);
+        while rx.try_recv().is_ok() {}
+        rt.state.attention.next = Some(Instant::now());
+        rt.update(poll);
+        let request_id = rx
+            .try_iter()
+            .find_map(|command| match command {
+                BridgeCommand::FetchRemoteAgent { request_id, .. } => Some(request_id),
+                _ => None,
+            })
+            .expect("the interval re-reads the shown agent");
+        rt.state.apply_remote_agent(
+            "remote".into(),
+            "agent-remote".into(),
+            request_id,
+            Ok(crate::bridge::RemoteAgentPage {
+                requires_attention: Some(true),
+                attention_reason: Some("finished".into()),
+                ..Default::default()
+            }),
+        );
+        let commands: Vec<_> = rx.try_iter().collect();
+        assert!(commands.contains(&clear), "{commands:?}");
+
+        // A permission prompt is not acknowledged by viewing.
+        let (mut rt, rx) = live();
+        rt.state.remote_agent = Some(remote_view("agent-remote", false));
+        rt.update(poll);
+        while rx.try_recv().is_ok() {}
+        rt.state.attention.next = Some(Instant::now());
+        rt.update(poll);
+        let request_id = rx
+            .try_iter()
+            .find_map(|command| match command {
+                BridgeCommand::FetchRemoteAgent { request_id, .. } => Some(request_id),
+                _ => None,
+            })
+            .unwrap();
+        rt.state.apply_remote_agent(
+            "remote".into(),
+            "agent-remote".into(),
+            request_id,
+            Ok(crate::bridge::RemoteAgentPage {
+                requires_attention: Some(true),
+                attention_reason: Some("permission".into()),
+                ..Default::default()
+            }),
+        );
+        let commands: Vec<_> = rx.try_iter().collect();
+        assert!(!commands.contains(&clear), "{commands:?}");
+    }
+
+    #[test]
+    fn refocus_while_loading_schedules_one_refresh_after_the_read() {
+        use crate::bridge::RemoteAgentPage;
+        use crate::state::{TimelineEntry, TimelineKind, TimelinePosition};
+        let entry = |id: &str, seq: u64, body: &str| TimelineEntry {
+            id: id.into(),
+            kind: TimelineKind::User,
+            body: body.into(),
+            position: Some(Box::new(TimelinePosition {
+                epoch: "e".into(),
+                seq,
+                seq_end: seq,
+                covers: vec![],
+            })),
+            ..Default::default()
+        };
+        let cursor = |seq: u64| paseo_protocol::AgentTimelineCursor {
+            epoch: "e".into(),
+            seq,
+        };
+        let ids = |rt: &rune::Runtime<State>| {
+            rt.state
+                .remote_agent
+                .as_ref()
+                .unwrap()
+                .session
+                .timeline
+                .iter()
+                .map(|entry| entry.id.clone())
+                .collect::<Vec<_>>()
+        };
+        let fetches = |rx: &Receiver<BridgeCommand>| -> Vec<(u64, Option<paseo_protocol::AgentTimelineCursor>)> {
+            rx.try_iter()
+                .filter_map(|command| match command {
+                    BridgeCommand::FetchRemoteAgent {
+                        request_id, before, ..
+                    } => Some((request_id, before)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let (mut rt, rx) = live();
+        let mut view = remote_view("agent-remote", false);
+        view.session.timeline = vec![entry("new", 2, "Latest")];
+        view.start_cursor = Some(cursor(2));
+        view.has_older = true;
+        rt.state.remote_agent = Some(view);
+        rt.update(|state, _| state.load_older_remote_agent());
+        let older_id = fetches(&rx)
+            .into_iter()
+            .find_map(|(request_id, before)| {
+                assert_eq!(before.as_ref(), Some(&cursor(2)));
+                Some(request_id)
+            })
+            .expect("loads the older page");
+        // Refocus while the older page is in flight: the read is not repeated now, but one
+        // refresh is queued behind it.
+        rt.update(|s, tx| window_focus(s, false, tx));
+        while rx.try_recv().is_ok() {}
+        rt.update(|s, tx| window_focus(s, true, tx));
+        assert!(
+            fetches(&rx).is_empty(),
+            "no immediate re-read while loading"
+        );
+        rt.state.apply_remote_agent(
+            "remote".into(),
+            "agent-remote".into(),
+            older_id,
+            Ok(RemoteAgentPage {
+                reset: false,
+                entries: vec![entry("old", 1, "Older")],
+                start_cursor: Some(cursor(1)),
+                has_older: false,
+                ..Default::default()
+            }),
+        );
+        let pending_fetches = fetches(&rx);
+        assert_eq!(pending_fetches.len(), 1, "{pending_fetches:?}");
+        assert!(pending_fetches[0].1.is_none());
+        assert_eq!(ids(&rt), ["old", "new"]);
+        rt.state.apply_remote_agent(
+            "remote".into(),
+            "agent-remote".into(),
+            pending_fetches[0].0,
+            Ok(RemoteAgentPage {
+                reset: false,
+                entries: vec![entry("new", 2, "Latest"), entry("newest", 3, "Newest")],
+                start_cursor: Some(cursor(2)),
+                has_older: true,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(ids(&rt), ["old", "new", "newest"]);
+        assert!(fetches(&rx).is_empty(), "the refresh is reserved only once");
+
+        // A failed in-flight read also runs the queued refresh once.
+        let view = rt.state.remote_agent.as_mut().unwrap();
+        view.start_cursor = Some(cursor(1));
+        view.has_older = true;
+        rt.update(|state, _| state.load_older_remote_agent());
+        let older_id = fetches(&rx)
+            .into_iter()
+            .find_map(|(request_id, before)| before.is_some().then_some(request_id))
+            .expect("loads the older page again");
+        rt.update(|s, tx| window_focus(s, false, tx));
+        while rx.try_recv().is_ok() {}
+        rt.update(|s, tx| window_focus(s, true, tx));
+        rt.state.apply_remote_agent(
+            "remote".into(),
+            "agent-remote".into(),
+            older_id,
+            Err("failed".into()),
+        );
+        let pending_fetches = fetches(&rx);
+        assert_eq!(pending_fetches.len(), 1, "{pending_fetches:?}");
+        assert!(pending_fetches[0].1.is_none());
+        assert_eq!(ids(&rt), ["old", "new", "newest"]);
+    }
+
+    #[test]
     fn remote_agent_poll_skips_refresh_when_hidden_inactive_or_loading() {
         let (mut rt, rx) = live();
         rt.state.remote_agent = Some(remote_view("agent-remote", false));

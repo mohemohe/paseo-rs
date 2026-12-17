@@ -1717,6 +1717,8 @@ pub struct State {
     /// The remote agent view opened from a peer link, while shown.
     pub(crate) remote_agent: Option<RemoteAgentView>,
     next_remote_request: u64,
+    /// A refresh asked for while a remote read was in flight, run once when it ends (#528).
+    remote_agent_refresh_pending: bool,
     pub(crate) sidebar_archived: Vec<paseo_protocol::ArchivedWorkspacePayload>,
     pub(crate) sidebar_archive_background: bool,
     pub(crate) sidebar_archive_request:
@@ -2142,6 +2144,7 @@ impl Default for State {
             history_controls: Default::default(),
             remote_agent: None,
             next_remote_request: 0,
+            remote_agent_refresh_pending: false,
             sidebar_archived: Vec::new(),
             sidebar_archive_background: false,
             sidebar_archive_request: None,
@@ -3294,11 +3297,13 @@ impl State {
             send_request_id: 0,
             send_error: None,
         });
+        self.remote_agent_refresh_pending = false;
         self.request_remote_agent(None);
     }
 
     pub(crate) fn close_remote_agent(&mut self) {
         self.remote_agent = None;
+        self.remote_agent_refresh_pending = false;
     }
 
     /// The remote view's message input, for its text area's edit handler.
@@ -3437,10 +3442,18 @@ impl State {
     /// Re-reads the displayed remote agent's latest page, for example when the window returns
     /// to the front so attention changes from while it was hidden are picked up.
     pub(crate) fn refresh_remote_agent(&mut self) {
-        if self.live_mode
-            && self.is_connected()
-            && self.remote_agent.as_ref().is_some_and(|view| !view.loading)
-        {
+        if !self.live_mode || !self.is_connected() {
+            return;
+        }
+        let Some(view) = self.remote_agent.as_ref() else {
+            return;
+        };
+        if view.loading {
+            // The in-flight read may predate an attention change made while hidden, so
+            // re-read once it ends (#528).
+            self.remote_agent_refresh_pending = true;
+        } else {
+            self.remote_agent_refresh_pending = false;
             self.request_remote_agent(None);
         }
     }
@@ -3480,6 +3493,7 @@ impl State {
     /// Supersedes an in-flight remote agent read and shows a retryable error, so a late
     /// reply cannot revive it and the loading state cannot stick.
     fn fail_remote_agent_read(&mut self, message: String) {
+        self.remote_agent_refresh_pending = false;
         if self.remote_agent.as_ref().is_none_or(|view| !view.loading) {
             return;
         }
@@ -3508,7 +3522,7 @@ impl State {
             return;
         }
         view.loading = false;
-        match result {
+        let read_ok = match result {
             Ok(page) => {
                 let older = view.pending_before.take().is_some();
                 if older && !page.reset {
@@ -3518,12 +3532,22 @@ impl State {
                         true,
                     );
                     view.loaded_older = true;
+                    view.start_cursor = page.start_cursor;
+                    view.has_older = page.has_older && view.start_cursor.is_some();
+                } else if view.loaded_older && !page.reset {
+                    // The timeline holds older pages that a tail read cannot reproduce, so
+                    // merge the latest page into them instead of replacing them (#523).
+                    timeline::Retention::default().merge_history(
+                        &mut view.session.timeline,
+                        page.entries,
+                        true,
+                    );
                 } else {
                     view.session.timeline = page.entries;
                     view.loaded_older = false;
+                    view.start_cursor = page.start_cursor;
+                    view.has_older = page.has_older && view.start_cursor.is_some();
                 }
-                view.start_cursor = page.start_cursor;
-                view.has_older = page.has_older && view.start_cursor.is_some();
                 view.error = None;
                 if let Some(title) = page.title.filter(|title| !title.trim().is_empty()) {
                     view.session.title = title;
@@ -3542,8 +3566,21 @@ impl State {
                     view.session.requires_attention = requires_attention;
                     view.session.attention_reason = page.attention_reason;
                 }
+                true
             }
-            Err(message) => view.error = Some(message),
+            Err(message) => {
+                view.error = Some(message);
+                false
+            }
+        };
+        if read_ok {
+            // A read of the displayed agent that finds new attention clears it even when the
+            // focus that opened the view was already acknowledged (#524).
+            crate::notifications::acknowledge(self);
+        }
+        if self.remote_agent_refresh_pending {
+            self.remote_agent_refresh_pending = false;
+            self.request_remote_agent(None);
         }
     }
 
