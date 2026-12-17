@@ -8,12 +8,60 @@ use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
     sync::{mpsc, oneshot, watch},
-    time::{sleep, timeout},
+    time::{Instant, sleep, sleep_until, timeout},
 };
 use tokio_tungstenite::{
     WebSocketStream, client_async_with_config,
     tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig},
 };
+
+// Upstream DaemonClient liveness heartbeat: ping every 10 s, a probe window of 15 s,
+// and reconnect after two consecutive silent windows.
+const LIVENESS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+const LIVENESS_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(15);
+const LIVENESS_FAILURE_RECONNECT_THRESHOLD: u32 = 2;
+// Test-only per-daemon override of the heartbeat timings, read from this file in the
+// daemon's Paseo home. Absent in normal operation.
+const LIVENESS_TEST_OVERRIDE_FILE: &str = "hosts-liveness-test.json";
+
+#[derive(Clone, Copy)]
+pub(super) struct LivenessTiming {
+    pub(super) interval: Duration,
+    pub(super) timeout: Duration,
+}
+
+impl Default for LivenessTiming {
+    fn default() -> Self {
+        Self {
+            interval: LIVENESS_HEARTBEAT_INTERVAL,
+            timeout: LIVENESS_HEARTBEAT_TIMEOUT,
+        }
+    }
+}
+
+pub(super) fn liveness_timing(home: &std::path::Path) -> LivenessTiming {
+    let Ok(data) = std::fs::read(home.join(LIVENESS_TEST_OVERRIDE_FILE)) else {
+        return LivenessTiming::default();
+    };
+    let Ok(value) = serde_json::from_slice::<Value>(&data) else {
+        return LivenessTiming::default();
+    };
+    let millis = |key: &str, default: Duration| {
+        value[key]
+            .as_u64()
+            .filter(|ms| *ms > 0)
+            .map_or(default, Duration::from_millis)
+    };
+    let default = LivenessTiming::default();
+    LivenessTiming {
+        interval: millis("intervalMs", default.interval),
+        timeout: millis("timeoutMs", default.timeout),
+    }
+}
+
+fn is_pong(frame: &Message) -> bool {
+    matches!(frame, Message::Text(text) if serde_json::from_str::<Value>(text).is_ok_and(|value| value["type"] == "pong"))
+}
 
 trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
@@ -341,14 +389,50 @@ impl ConnectedHostsService {
             .map_err(|_| offline())??;
         let (tx, mut rx) = mpsc::channel(256);
         let link = self.accept(id, info, tx).await?;
+        let timing = self.liveness;
+        let mut next_ping = Instant::now() + timing.interval;
+        let mut probe_deadline: Option<Instant> = None;
+        let mut received_activity = false;
+        let mut failures = 0u32;
         loop {
+            let ping_due = probe_deadline.is_none().then_some(next_ping);
+            let probe_due = probe_deadline;
             tokio::select! {
                 incoming=socket.next()=>match incoming{
                     Some(Ok(Message::Close(Some(close)))) if u16::from(close.code) == 4401 => return Err(authentication_failed()),
                     Some(Ok(Message::Close(_)))|None|Some(Err(_))=>return Ok(()),
-                    Some(Ok(message))=>link.receive(message),
+                    Some(Ok(message))=>{
+                        // Any inbound frame proves the link is alive, matching upstream's
+                        // transport activity reset. Only a pong settles an outstanding probe.
+                        failures = 0;
+                        if probe_deadline.is_some() {
+                            received_activity = true;
+                        }
+                        if is_pong(&message) && probe_deadline.take().is_some() {
+                            received_activity = false;
+                            next_ping = Instant::now() + timing.interval;
+                        }
+                        link.receive(message);
+                    }
                 },
                 Some(message)=rx.recv()=>if socket.send(message).await.is_err(){return Ok(())},
+                _=sleep_until(ping_due.unwrap_or_else(Instant::now)), if ping_due.is_some()=>{
+                    let ping = Message::text(json!({"type":"ping"}).to_string());
+                    if socket.send(ping).await.is_err(){return Ok(())}
+                    probe_deadline = Some(Instant::now() + timing.timeout);
+                    received_activity = false;
+                },
+                _=sleep_until(probe_due.unwrap_or_else(Instant::now)), if probe_due.is_some()=>{
+                    if !received_activity {
+                        failures += 1;
+                        if failures >= LIVENESS_FAILURE_RECONNECT_THRESHOLD {
+                            return Ok(());
+                        }
+                    }
+                    probe_deadline = None;
+                    received_activity = false;
+                    next_ping = Instant::now() + timing.interval;
+                },
             }
         }
     }

@@ -1244,10 +1244,10 @@ pub fn daemon_status_request(request_id: &str, include_providers: bool) -> Sessi
     }))
 }
 
-pub fn shutdown_server_request(request_id: &str) -> SessionInboundMessage {
+pub fn shutdown_server_request(request_id: &str, keep_terminals: bool) -> SessionInboundMessage {
     SessionInboundMessage::ShutdownServer(Box::new(ShutdownServerRequestPayload {
         request_id: request_id.to_owned(),
-        keep_terminals: None,
+        keep_terminals: keep_terminals.then_some(true),
     }))
 }
 
@@ -1753,6 +1753,18 @@ mod tests {
                 Some(true)
             )),
             json!({"type":"restart_server_request","requestId":"r","reason":"settings","killTerminals":true})
+        );
+    }
+
+    #[test]
+    fn shutdown_server_sends_keep_terminals_only_when_requested() {
+        assert_eq!(
+            wire(shutdown_server_request("r", false)),
+            json!({"type":"shutdown_server_request","requestId":"r"})
+        );
+        assert_eq!(
+            wire(shutdown_server_request("r", true)),
+            json!({"type":"shutdown_server_request","requestId":"r","keepTerminals":true})
         );
     }
 

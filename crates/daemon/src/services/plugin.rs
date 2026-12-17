@@ -854,7 +854,7 @@ impl PluginService {
                 }
                 let frame = encode_plugin_output_frame(&request_id, &bytes)
                     .map_err(OperationError::upstream)?;
-                ctx.outbound().send_binary(frame).await;
+                ctx.outbound().send_binary_and_wait(frame).await;
             }
         }
         Ok(())
