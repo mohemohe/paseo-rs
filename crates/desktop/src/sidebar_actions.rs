@@ -2597,25 +2597,38 @@ pub(crate) fn open_pending_host_file(state: &mut State, file: &PendingHostFile) 
         .selected_workspace()
         .map(|workspace| workspace.path.clone())
         .unwrap_or_default();
+    let base = file.base.as_deref().unwrap_or(root.as_str());
+    // Paths inside the workspace are opened by their workspace-relative name; a path that
+    // escapes it stays absolute, resolved against the originating agent's cwd.
+    let tab_path = |path: &str| {
+        let trimmed = path.trim();
+        if let Some(relative) = file_links::relative_path_to_workspace(&root, Some(base), trimmed)
+            .filter(|relative| relative != ".")
+        {
+            return relative;
+        }
+        if trimmed.is_empty()
+            || trimmed == "~"
+            || trimmed.starts_with("~/")
+            || trimmed.starts_with("~\\")
+            || file_links::is_absolute_link_path(trimmed)
+        {
+            return trimmed.to_owned();
+        }
+        file_links::resolve_path(Some(base), trimmed)
+            .map(|resolved| resolved.to_string_lossy().into_owned())
+            .unwrap_or_else(|| trimmed.to_owned())
+    };
     if let Some(path) = file.resolved_path.as_deref() {
-        let resolved = file_links::resolve_path(file.base.as_deref().or(Some(&root)), path);
-        let relative = resolved
-            .as_deref()
-            .and_then(|resolved| file_links::relative_to(&root, resolved))
-            .filter(|relative| relative.as_str() != ".");
-        if let Some(relative) = relative {
-            state.open_file_tab_from_link(&relative, file.lines);
-        } else {
-            state.open_file_tab_from_link(path.trim(), file.lines);
+        let path = tab_path(path);
+        if !path.is_empty() {
+            state.open_file_tab_from_link(&path, file.lines);
         }
         return;
     }
-    let base = file.base.as_deref().unwrap_or(root.as_str());
-    let relative = file_links::relative_path_to_workspace(&root, Some(base), &file.path)
-        .filter(|relative| relative.as_str() != ".");
-    let path = relative.as_deref().unwrap_or(file.path.trim());
+    let path = tab_path(&file.path);
     if !path.is_empty() {
-        state.open_file_tab_from_link(path, file.lines);
+        state.open_file_tab_from_link(&path, file.lines);
     }
 }
 
@@ -3644,6 +3657,56 @@ mod timeline_link_tests {
             })
         );
         assert!(state.file_tab("~/notes.md").is_some());
+    }
+
+    #[test]
+    fn another_hosts_links_escaping_the_workspace_open_at_the_agent_cwd() {
+        let (mut state, _commands, _events) = remote_agent_state("ws-remote");
+        open_timeline_link_at(
+            &mut state,
+            Some("peer"),
+            "../../shared/notes.md:1",
+            Some(std::path::Path::new("/repo/app/src")),
+        );
+        state.workspaces = vec![crate::state::Workspace {
+            server_id: "peer".into(),
+            id: "ws-remote".into(),
+            path: "/repo/app".into(),
+            ..Default::default()
+        }];
+        state.directory_loaded = true;
+        state.resolve_pending_host_workspace();
+        assert_eq!(state.selected_workspace, "ws-remote");
+        assert_eq!(
+            state.active_tab,
+            ActiveTab::Other(WorkspaceTab::File {
+                path: "/repo/shared/notes.md".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn another_hosts_windows_cwd_sends_remote_suffix_lookups() {
+        let (mut state, commands, _events) = remote_agent_state("ws-remote");
+        let target = file_links::inline_code_target("Cargo.toml:120").expect("inline code path");
+        open_timeline_link_at(
+            &mut state,
+            Some("peer"),
+            &target,
+            Some(std::path::Path::new("C:/repo")),
+        );
+        let (server_id, request) = commands
+            .try_iter()
+            .find_map(|command| match command {
+                BridgeCommand::RemoteDirectorySuggestions { server_id, request } => {
+                    Some((server_id, request))
+                }
+                _ => None,
+            })
+            .expect("remote suffix lookup");
+        assert_eq!(server_id, "peer");
+        assert_eq!(request.cwd.as_deref(), Some("C:/repo"));
+        assert_eq!(request.query, "./Cargo.toml");
     }
 
     #[test]
