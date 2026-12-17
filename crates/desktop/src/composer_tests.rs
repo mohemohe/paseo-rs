@@ -5795,6 +5795,25 @@ fn client_slash_commands_archive_subagent_tabs() {
 }
 
 #[test]
+fn lightbox_toolbar_blocks_backdrop_at_fit() {
+    let mut state = State::default();
+    let image = state.compose.image_cache.rgba(1, 4, vec![255; 16]);
+    state.compose.lightbox = Some(Lightbox::Ready(image));
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let [x, y, w, h] = rt.presented("lightbox-out").unwrap().0;
+    for px in [x + w / 2.0, x + w + 2.0, x + w + 4.0 + w / 2.0] {
+        rt.pointer_down(px, y + h / 2.0);
+        rt.pointer_up(px, y + h / 2.0);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.compose.lightbox.as_ref().unwrap().transform(),
+            crate::view::zoom_geometry::FIT
+        );
+    }
+}
+
+#[test]
 fn lightbox_wheel_pinch_drag_and_reset() {
     use crate::view::zoom_geometry::FIT;
     let mut state = State::default();

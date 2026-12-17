@@ -745,6 +745,9 @@ fn lightbox_toolbar(view: zoom::Viewport, transform: zoom::Transform, lang: Lang
     row()
         .gap(4.0)
         .pin(None, Some(8.0), Some(52.0), None)
+        // Absorb presses on disabled controls and gaps above the backdrop.
+        .on_press(|_: &mut State| {})
+        .focusable(false)
         .child(zoom_in)
         .child(zoom_out)
         .child(reset)
