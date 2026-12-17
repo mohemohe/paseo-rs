@@ -674,9 +674,11 @@ fn attachment_pill(
     };
     let body = match &attachment.kind {
         AttachmentKind::Image(_) | AttachmentKind::WorkspaceFile { .. } => {
-            sent_attachment(state, attachment, t)
+            sent_attachment(state, attachment, crate::state::host_id(state), t)
         }
-        AttachmentKind::Restored { .. } => sent_attachment(state, attachment, t),
+        AttachmentKind::Restored { .. } => {
+            sent_attachment(state, attachment, crate::state::host_id(state), t)
+        }
         AttachmentKind::File { status, .. } => {
             let (subtitle, subtitle_color) = match status {
                 UploadStatus::Waiting => (
@@ -1014,7 +1016,12 @@ fn attachment_glyph(
 }
 
 /// The thumbnail or file label of an attachment shown read-only (in a sent message).
-pub(crate) fn sent_attachment(state: &State, attachment: &ComposerAttachment, t: &Theme) -> El {
+pub(crate) fn sent_attachment(
+    state: &State,
+    attachment: &ComposerAttachment,
+    server_id: Option<&str>,
+    t: &Theme,
+) -> El {
     let lang = state.settings.lang();
     use paseo_protocol::AgentAttachment;
     if let AttachmentKind::Restored {
@@ -1023,13 +1030,15 @@ pub(crate) fn sent_attachment(state: &State, attachment: &ComposerAttachment, t:
     {
         if let Some(path) = attachment.restored_image_path() {
             let path = path.to_owned();
-            return image_thumbnail(lang, state.compose.message_thumbnails.get(&path), t)
+            let key = composer::message_image_key(server_id, &path);
+            let owned_server = server_id.map(str::to_owned);
+            return image_thumbnail(lang, state.compose.message_thumbnails.get(&key), t)
                 .key(format!("attachment-image-{}", attachment.id))
                 .role("button")
                 .focusable(true)
                 .label(tr(lang, "画像を開く"))
                 .on_press(move |state: &mut State| {
-                    composer::open_message_image(state, path.clone())
+                    composer::open_message_image(state, owned_server.as_deref(), path.clone())
                 });
         }
         let symbol = |glyph| icon(glyph, metrics::ICON_SM).color(t.foreground_muted);

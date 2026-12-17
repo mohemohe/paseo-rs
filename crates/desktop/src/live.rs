@@ -839,6 +839,14 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 request_id,
                 result,
             } => {
+                let applies = state.remote_agent.as_ref().is_some_and(|view| {
+                    view.request_id == request_id
+                        && view.server_id == server_id
+                        && view.agent_id == agent_id
+                });
+                if applies && let Ok(page) = &result {
+                    composer::load_message_thumbnails(state, Some(&server_id), &page.entries);
+                }
                 state.apply_remote_agent(server_id, agent_id, request_id, result);
             }
             BridgeEvent::History {
@@ -962,7 +970,8 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 if let Some(epoch) = epoch {
                     state.apply_timeline_retirements(&agent_id, &epoch, &retirements);
                 }
-                composer::load_message_thumbnails(state, &entries);
+                let server_id = crate::state::host_id(state).map(str::to_owned);
+                composer::load_message_thumbnails(state, server_id.as_deref(), &entries);
                 let prompts = entries.iter().any(|entry| entry.kind == TimelineKind::User);
                 state.merge_live_agent_history(&agent_id, entries, older_request.is_some());
                 if prompts {
@@ -977,7 +986,12 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.clear_live_agent_timeline(&agent_id, keep_epoch.as_deref(), keep_after);
             }
             BridgeEvent::AgentTimeline { agent_id, entry } => {
-                composer::load_message_thumbnails(state, std::slice::from_ref(&entry));
+                let server_id = crate::state::host_id(state).map(str::to_owned);
+                composer::load_message_thumbnails(
+                    state,
+                    server_id.as_deref(),
+                    std::slice::from_ref(&entry),
+                );
                 let prompt = entry.kind == TimelineKind::User;
                 state.append_live_agent_entry(&agent_id, entry);
                 if prompt {
@@ -1192,11 +1206,15 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             } => {
                 composer::finish_config_change(state, &agent_id, seq, error, notice);
             }
-            BridgeEvent::MessageImageLoaded { path, bytes } => {
-                composer::finish_message_image(state, path, Some(bytes));
+            BridgeEvent::MessageImageLoaded {
+                server_id,
+                path,
+                bytes,
+            } => {
+                composer::finish_message_image(state, server_id.as_deref(), path, Some(bytes));
             }
-            BridgeEvent::MessageImageFailed { path } => {
-                composer::finish_message_image(state, path, None);
+            BridgeEvent::MessageImageFailed { server_id, path } => {
+                composer::finish_message_image(state, server_id.as_deref(), path, None);
             }
             BridgeEvent::FileUploadFinished {
                 attachment_id,

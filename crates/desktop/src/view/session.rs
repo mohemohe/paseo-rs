@@ -697,9 +697,10 @@ fn push_pending_rows(
     };
     for row in pending {
         let (body, media) = composer::prompt_display(row.text, row.attachments);
+        let server_id = crate::state::host_id(state);
         let attachments: Vec<El> = media
             .iter()
-            .map(|attachment| super::composer::sent_attachment(state, attachment, t))
+            .map(|attachment| super::composer::sent_attachment(state, attachment, server_id, t))
             .collect();
         entries.push_child(
             col()
@@ -770,9 +771,10 @@ fn user_bubble(
 /// bubble, with the attachments it was sent with, the created agent's timeline then replaces.
 pub(super) fn pending_prompt(state: &State, creation: &Creation, t: &Theme) -> El {
     let (body, media) = composer::prompt_display(&creation.prompt, &creation.attachments);
+    let server_id = crate::state::host_id(state);
     let attachments: Vec<El> = media
         .iter()
-        .map(|attachment| super::composer::sent_attachment(state, attachment, t))
+        .map(|attachment| super::composer::sent_attachment(state, attachment, server_id, t))
         .collect();
     super::content_width(
         col()
@@ -821,7 +823,15 @@ fn stream_item(
             entry,
             streaming,
             footer_below,
-        } => assistant_message(state, entry, session.cwd, *streaming, *footer_below, t),
+        } => assistant_message(
+            state,
+            entry,
+            session.server_id,
+            session.cwd,
+            *streaming,
+            *footer_below,
+            t,
+        ),
         StreamItem::Summary {
             key,
             folded,
@@ -1180,6 +1190,7 @@ fn user_message(
 ) -> El {
     let lang = state.settings.lang();
     let live_mode = state.live_mode;
+    let server_id = session.server_id.or_else(|| crate::state::host_id(state));
     let mut trailing = row()
         .key(format!("timeline-entry-{}-trailing", entry.id))
         .w_full()
@@ -1202,16 +1213,16 @@ fn user_message(
         .enumerate()
         .map(|(index, image)| {
             let path = image.path.clone();
-            super::composer::image_thumbnail(
-                lang,
-                state.compose.message_thumbnails.get(&image.path),
-                t,
-            )
-            .key(format!("timeline-entry-{}-image-{index}", entry.id))
-            .role("button")
-            .focusable(true)
-            .label(image.file_name.clone())
-            .on_press(move |state: &mut State| composer::open_message_image(state, path.clone()))
+            let key = composer::message_image_key(server_id, &image.path);
+            let owned_server = server_id.map(str::to_owned);
+            super::composer::image_thumbnail(lang, state.compose.message_thumbnails.get(&key), t)
+                .key(format!("timeline-entry-{}-image-{index}", entry.id))
+                .role("button")
+                .focusable(true)
+                .label(image.file_name.clone())
+                .on_press(move |state: &mut State| {
+                    composer::open_message_image(state, owned_server.as_deref(), path.clone())
+                })
         })
         .chain(
             entry
@@ -1221,7 +1232,7 @@ fn user_message(
                 .into_iter()
                 .flatten()
                 .map(|attachment| {
-                    super::composer::sent_attachment(state, attachment, t).key(format!(
+                    super::composer::sent_attachment(state, attachment, server_id, t).key(format!(
                         "timeline-entry-{}-attachment-{}",
                         entry.id, attachment.id
                     ))
@@ -1325,6 +1336,7 @@ mod prompt_preview;
 fn assistant_message(
     state: &State,
     entry: &TimelineEntry,
+    server_id: Option<&str>,
     cwd: &str,
     streaming: bool,
     footer_below: bool,
@@ -1340,7 +1352,7 @@ fn assistant_message(
     } else {
         cwd
     };
-    let server = crate::state::host_id(state);
+    let server = server_id.or_else(|| crate::state::host_id(state));
     let images = &state.compose.markdown_images;
     let (query, active) = state.find_marks(entry);
     let version = (

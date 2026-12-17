@@ -907,6 +907,7 @@ pub enum BridgeCommand {
     },
     FetchMarkdownImage(MarkdownImageRequest),
     FetchMessageImage {
+        server_id: Option<String>,
         path: String,
     },
     /// Upload a file for a composer attachment (`file.upload.request` and binary frames).
@@ -2650,10 +2651,12 @@ pub enum BridgeEvent {
         notice: Option<ProviderNotice>,
     },
     MessageImageLoaded {
+        server_id: Option<String>,
         path: String,
         bytes: Vec<u8>,
     },
     MessageImageFailed {
+        server_id: Option<String>,
         path: String,
     },
     /// An attachment's upload finished.
@@ -4169,6 +4172,7 @@ enum ComposerCommand {
     ListCommands(ListCommandsRequest),
     FetchMarkdownImage(MarkdownImageRequest, BridgeWaker),
     FetchMessageImage {
+        server_id: Option<String>,
         path: String,
     },
     SendMessage(Box<OutgoingMessage>),
@@ -4777,7 +4781,9 @@ fn dropped_composer_command_events(lang: Lang, command: BridgeCommand) -> Vec<Br
             ComposerCommand::ListCommands(request),
             disconnected,
         ),
-        BridgeCommand::FetchMessageImage { path } => vec![BridgeEvent::MessageImageFailed { path }],
+        BridgeCommand::FetchMessageImage { server_id, path } => {
+            vec![BridgeEvent::MessageImageFailed { server_id, path }]
+        }
         BridgeCommand::UploadFile { attachment_id, .. } => vec![BridgeEvent::FileUploadFinished {
             attachment_id,
             result: Err(disconnected.to_owned()),
@@ -7151,11 +7157,11 @@ async fn run_connected(
                                 waker,
                             );
                         }
-                        Ok(BridgeCommand::FetchMessageImage { path }) => {
+                        Ok(BridgeCommand::FetchMessageImage { server_id, path }) => {
                             queue_composer_command(
                                 lang.get(),
                                 &composer_commands,
-                                ComposerCommand::FetchMessageImage { path },
+                                ComposerCommand::FetchMessageImage { server_id, path },
                                 events,
                                 waker,
                             );
@@ -7835,8 +7841,8 @@ fn failed_composer_command_events(
             wake();
             vec![]
         }
-        ComposerCommand::FetchMessageImage { path } => {
-            vec![BridgeEvent::MessageImageFailed { path }]
+        ComposerCommand::FetchMessageImage { server_id, path } => {
+            vec![BridgeEvent::MessageImageFailed { server_id, path }]
         }
         ComposerCommand::UploadFile { attachment_id, .. } => {
             vec![BridgeEvent::FileUploadFinished {
@@ -8462,15 +8468,41 @@ async fn run_composer_command(
                     .ok()
                     .map(|file| file.bytes)
             } else {
-                None
+                match host_client(&connector, &request.server_id).await {
+                    Ok(mut peer) if peer.server_info().server_id.as_str() == request.server_id => {
+                        peer.read_file_bytes(
+                            &request.cwd,
+                            &request.path,
+                            Some(bridge_composer::MAX_MESSAGE_IMAGE_BYTES),
+                        )
+                        .await
+                        .ok()
+                        .map(|file| file.bytes)
+                    }
+                    _ => None,
+                }
             };
             request.reply.send(bytes);
             wake();
             vec![]
         }
-        ComposerCommand::FetchMessageImage { path } => vec![ControlEvent::Emit(Box::new(
-            bridge_composer::fetch_message_image(&mut client, path).await,
-        ))],
+        ComposerCommand::FetchMessageImage { server_id, path } => {
+            let pooled = server_id
+                .as_deref()
+                .is_none_or(|server| client.server_info().server_id.as_str() == server);
+            let event = if pooled {
+                bridge_composer::fetch_message_image(&mut client, server_id, path).await
+            } else {
+                let server = server_id.as_deref().unwrap_or_default();
+                match host_client(&connector, server).await {
+                    Ok(mut peer) if peer.server_info().server_id.as_str() == server => {
+                        bridge_composer::fetch_message_image(&mut peer, server_id, path).await
+                    }
+                    _ => BridgeEvent::MessageImageFailed { server_id, path },
+                }
+            };
+            vec![ControlEvent::Emit(Box::new(event))]
+        }
         ComposerCommand::UploadFile {
             attachment_id,
             path,
