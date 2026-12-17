@@ -670,7 +670,7 @@ async fn restricted_connection_cannot_dial_daemon_listener() {
     let addr = daemon.local_addr();
     for (id, host) in [
         (1, addr.ip().to_string()),
-        (2, "::1".into()),
+        (2, "::ffff:127.0.0.1".into()),
         (3, "localhost".into()),
     ] {
         send(
