@@ -65,6 +65,10 @@ impl Fixture {
     }
 }
 async fn connect(addr: SocketAddr) -> ClientWebSocket {
+    connect_named(addr, "skills-test").await
+}
+
+async fn connect_named(addr: SocketAddr, id: &str) -> ClientWebSocket {
     let (mut client, _) = bounded(connect_async(format!("ws://{addr}/ws")))
         .await
         .expect("websocket handshake");
@@ -72,7 +76,7 @@ async fn connect(addr: SocketAddr) -> ClientWebSocket {
         client.send(Message::text(
             json!({
                 "type": "hello",
-                "clientId": "skills-test",
+                "clientId": id,
                 "clientType": "cli",
                 "protocolVersion": 1,
                 "capabilities": {"agent_active_turn_behaviors": true},
@@ -349,5 +353,47 @@ async fn linked_skills_are_unmanaged() {
         "personal"
     );
     assert_eq!(fs::read_dir(checkout).unwrap().count(), 1);
+    f.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_plugin_disable_and_skill_selection_both_persist() {
+    let mut f = Fixture::start().await;
+    let mut plugin = connect_named(f.handle.local_addr(), "plugin-test").await;
+    let path = f.home.path().join(".paseo/config.json");
+    let config = json!({
+        "version": 1,
+        "pluginsEnabled": false,
+        "plugins": {"example": {
+            "source": "directory", "path": f.home.path().join("example"), "enabled": true
+        }}
+    });
+    fs::write(path, config.to_string()).unwrap();
+    let selection = json!({"mode":"custom","skills":["paseo"]});
+    let disable = async {
+        plugin.send(Message::text(json!({
+            "type": "session",
+            "message": {
+                "type": "plugin.disable.request", "requestId": "disable", "pluginId": "example"
+            }
+        }).to_string())).await.unwrap();
+        loop {
+            let response = next_session_message(&mut plugin).await;
+            if response["payload"]["requestId"] == "disable" {
+                assert_eq!(response["type"], "plugin.disable.response", "{response}");
+                break;
+            }
+        }
+    };
+    bounded(async {
+        tokio::join!(
+            disable,
+            f.rpc("save_selection", json!({"selection":selection}))
+        );
+    })
+    .await;
+    let saved = f.config();
+    assert_eq!(saved["plugins"]["example"]["enabled"], false);
+    assert_eq!(saved["agents"]["skills"]["selection"], selection);
     f.handle.shutdown().await.unwrap();
 }
