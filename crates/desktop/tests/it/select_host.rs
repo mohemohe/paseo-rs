@@ -225,9 +225,12 @@ fn selecting_a_host_switches_the_session_and_returns_to_the_manager() {
     assert_eq!(support::host_error(&rt.state), None);
 
     // Rejecting a host while a routed session is shown must keep that routed session.
-    pump_until(&mut rt, started, "the routed host's connected hosts", |rt| {
-        support::connected_hosts_loaded(&rt.state)
-    });
+    pump_until(
+        &mut rt,
+        started,
+        "the routed host's connected hosts",
+        |rt| support::connected_hosts_loaded(&rt.state),
+    );
     rt.update(|state, _| support::select_host(state, "missing-host"));
     pump_until(&mut rt, started, "the rejected host switch", |rt| {
         rt.state.visible_error.is_some()

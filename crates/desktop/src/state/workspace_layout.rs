@@ -950,9 +950,8 @@ mod tests {
             s.connection = ConnectionStatus::Connected {
                 endpoint: "manager".into(),
             };
-            s.browser_proxy_connect_listen = Some(crate::bridge::ConnectListen::new(
-                "http://127.0.0.1:6767",
-            ));
+            s.browser_proxy_connect_listen =
+                Some(crate::bridge::ConnectListen::new("http://127.0.0.1:6767"));
             s.browser_proxy_home = Some(std::env::temp_dir());
             crate::state::apply_server_info(
                 &mut s,
@@ -972,7 +971,8 @@ mod tests {
                 }))
                 .unwrap(),
             ];
-            s.remote_host_features.insert("peer".into(), capable.clone());
+            s.remote_host_features
+                .insert("peer".into(), capable.clone());
             s.set_layout_store_path(&path);
             s.connect_layout("manager", "local mock endpoint");
             rows[0].server_id = "manager".into();
