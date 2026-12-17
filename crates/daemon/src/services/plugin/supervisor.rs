@@ -22,7 +22,8 @@ use tokio::time::{Instant, sleep_until};
 use super::SubscriptionRelease;
 use super::runtime_controller::WorktreeCall;
 use super::subscriptions::Events;
-use crate::services::agent::AgentService;
+use crate::router::{DeliveryCapabilities, OutboundFrame, SessionContext, outbound_channel};
+use crate::services::agent::{AgentRequest, AgentService};
 
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -562,6 +563,146 @@ pub(super) async fn append_timeline(
     Ok(paseo_protocol::AgentTimelineCursor { seq, epoch })
 }
 
+/// Runs an existing `AgentService` request through the same handler a
+/// full-featured modern client uses, and returns the session messages it
+/// emitted for that request.
+async fn plugin_agent_messages(
+    agent: &AgentService,
+    request: AgentRequest,
+) -> Result<Vec<Value>, String> {
+    let (cancel, disconnect) = watch::channel(false);
+    let (outbound, mut frames) = outbound_channel(32, disconnect.clone());
+    let ctx = SessionContext::new(0, outbound, disconnect);
+    ctx.set_owned_subscriptions(true);
+    ctx.set_delivery_capabilities(DeliveryCapabilities {
+        background_agents: true,
+        agent_active_turn_behaviors: true,
+        timeline_rewind_operations: true,
+        timeline_notifications: true,
+        plugin_timeline_items: true,
+        timeline_provider_switches: true,
+        ..Default::default()
+    });
+    agent.handle(&ctx, request).await;
+    let mut messages = Vec::new();
+    while let Ok(frame) = frames.try_recv() {
+        let OutboundFrame::Text(text) = frame else {
+            continue;
+        };
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|error| format!("Invalid plugin API response: {error}"))?;
+        if let Some(message) = value.get("message") {
+            messages.push(message.clone());
+        }
+    }
+    drop(cancel);
+    Ok(messages)
+}
+
+pub(super) async fn refetch_timeline(
+    agent: Option<AgentService>,
+    agent_id: String,
+    options: Value,
+) -> Result<Value, String> {
+    let agent = agent.ok_or("Plugin has no daemon connection")?;
+    let Value::Object(mut object) = options else {
+        return Err("Timeline refetch options must be an object".into());
+    };
+    let request_id = match object.get("requestId") {
+        Some(Value::String(request_id)) => request_id.clone(),
+        None | Some(Value::Null) => uuid::Uuid::new_v4().to_string(),
+        Some(_) => return Err("Timeline refetch requestId must be a string".into()),
+    };
+    object.insert("requestId".into(), Value::String(request_id));
+    object.insert("agentId".into(), Value::String(agent_id));
+    let request: paseo_protocol::FetchAgentTimelineRequestPayload =
+        serde_json::from_value(Value::Object(object))
+            .map_err(|error| format!("Invalid timeline refetch options: {error}"))?;
+    let messages =
+        plugin_agent_messages(&agent, AgentRequest::FetchTimeline(Box::new(request))).await?;
+    for message in messages {
+        if message.get("type").and_then(Value::as_str) == Some("fetch_agent_timeline_response") {
+            let payload = message.get("payload").cloned().unwrap_or(Value::Null);
+            if let Some(error) = payload
+                .get("error")
+                .and_then(Value::as_str)
+                .filter(|error| !error.is_empty())
+            {
+                return Err(error.to_owned());
+            }
+            return Ok(payload);
+        }
+    }
+    Err("No fetch_agent_timeline_response from daemon".into())
+}
+
+pub(super) async fn send_agent_message(
+    agent: Option<AgentService>,
+    agent_id: String,
+    text: String,
+    options: Option<Value>,
+) -> Result<(), String> {
+    let agent = agent.ok_or("Plugin has no daemon connection")?;
+    let mut object = match options {
+        Some(Value::Object(object)) => object,
+        None | Some(Value::Null) => serde_json::Map::new(),
+        Some(_) => return Err("Send options must be an object".into()),
+    };
+    object.insert(
+        "requestId".into(),
+        Value::String(uuid::Uuid::new_v4().to_string()),
+    );
+    object.insert("agentId".into(), Value::String(agent_id));
+    object.insert("text".into(), Value::String(text));
+    if object.get("messageId").is_none_or(Value::is_null) {
+        object.insert(
+            "messageId".into(),
+            Value::String(uuid::Uuid::new_v4().to_string()),
+        );
+    }
+    let request: paseo_protocol::SendAgentMessageRequestPayload =
+        serde_json::from_value(Value::Object(object))
+            .map_err(|error| format!("Invalid send options: {error}"))?;
+    let messages = plugin_agent_messages(&agent, AgentRequest::Send(Box::new(request))).await?;
+    for message in messages {
+        if message.get("type").and_then(Value::as_str) == Some("send_agent_message_response") {
+            if message
+                .pointer("/payload/accepted")
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                return Ok(());
+            }
+            let error = message
+                .pointer("/payload/error")
+                .and_then(Value::as_str)
+                .unwrap_or("sendAgentMessage rejected");
+            return Err(error.to_owned());
+        }
+    }
+    Err("No send_agent_message_response from daemon".into())
+}
+
+pub(super) async fn respond_to_permission(
+    agent: Option<AgentService>,
+    agent_id: String,
+    permission_request_id: String,
+    response: paseo_protocol::AgentPermissionResponse,
+) -> Result<(), String> {
+    let agent = agent.ok_or("Plugin has no daemon connection")?;
+    let request = AgentRequest::PermissionResponse {
+        agent_id,
+        request_id: permission_request_id,
+        response,
+    };
+    // Upstream `respondToPermission` resolves once the response has been sent to the
+    // daemon and does not wait for `agent_permission_resolved`.
+    tokio::spawn(async move {
+        let _ = plugin_agent_messages(&agent, request).await;
+    });
+    Ok(())
+}
+
 impl Supervisor {
     fn desired(&self) -> bool {
         self.stop.borrow().is_none() && !*self.shutting_down.borrow() && !self.calls.is_closed()
@@ -766,6 +907,30 @@ impl Supervisor {
                             host_calls.spawn(async move {
                                 let result = append.await;
                                 PluginHostCommand::TimelineAppendResult { request_id, result }
+                            });
+                        }
+                        Some(PluginHostEvent::TimelineRefetch { request_id, agent_id, options })
+                            if initialized && stopping.is_none() => {
+                            let refetch = refetch_timeline(self.agent.clone(), agent_id, options);
+                            host_calls.spawn(async move {
+                                let result = refetch.await;
+                                PluginHostCommand::TimelineRefetchResult { request_id, result }
+                            });
+                        }
+                        Some(PluginHostEvent::AgentSend { request_id, agent_id, text, options })
+                            if initialized && stopping.is_none() => {
+                            let send = send_agent_message(self.agent.clone(), agent_id, text, options);
+                            host_calls.spawn(async move {
+                                let result = send.await;
+                                PluginHostCommand::AgentSendResult { request_id, result }
+                            });
+                        }
+                        Some(PluginHostEvent::RespondToPermission { request_id, agent_id, permission_request_id, response })
+                            if initialized && stopping.is_none() => {
+                            let respond = respond_to_permission(self.agent.clone(), agent_id, permission_request_id, response);
+                            host_calls.spawn(async move {
+                                let result = respond.await;
+                                PluginHostCommand::RespondPermissionResult { request_id, result }
                             });
                         }
                         Some(PluginHostEvent::Log { entry }) => self.log.emit(entry.stream, entry.message),

@@ -275,6 +275,24 @@ fn run() -> i32 {
                     break;
                 }
             }
+            PluginHostCommand::TimelineRefetchResult { request_id, result } => {
+                if let Err(error) = runtime.timeline_refetch_result(request_id, result) {
+                    write_protocol_error(&writer, &error.to_string());
+                    break;
+                }
+            }
+            PluginHostCommand::AgentSendResult { request_id, result } => {
+                if let Err(error) = runtime.agent_send_result(request_id, result) {
+                    write_protocol_error(&writer, &error.to_string());
+                    break;
+                }
+            }
+            PluginHostCommand::RespondPermissionResult { request_id, result } => {
+                if let Err(error) = runtime.respond_to_permission_result(request_id, result) {
+                    write_protocol_error(&writer, &error.to_string());
+                    break;
+                }
+            }
             PluginHostCommand::Release { subscription_id } => {
                 if let Err(error) = runtime.release(subscription_id) {
                     write_event(
