@@ -460,9 +460,11 @@ pub(super) async fn fetch(
 ) -> Result<ChangeRequestSnapshotData, String> {
     let request = MergeRequest::parse(url)?;
     let program = program.to_owned();
-    tokio::task::spawn_blocking(move || observe(&program, request, seen.as_deref()))
-        .await
-        .map_err(|err| err.to_string())?
+    crate::services::change_requests::spawn_poll_blocking(move || {
+        observe(&program, request, seen.as_deref())
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }
 
 #[cfg(test)]

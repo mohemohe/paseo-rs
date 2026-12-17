@@ -1,5 +1,5 @@
 //! Gitea-family change requests use the login for the exact installation URL.
-use super::super::gitea::{Tea, check_sources, encode, probe_brand, repo_path};
+use super::super::gitea::{StatusPoll, Tea, check_sources, encode, probe_brand, repo_path};
 use super::{
     Activity, ActivityKind, ChangeRequestSnapshotData, ChangeRequestStatus, Check, CheckState,
     RequestState, parse_http_url,
@@ -146,12 +146,14 @@ pub(super) async fn fetch(
     let pull = Pull::parse(url)?;
     let program = program.to_owned();
     let mut reviews = std::mem::take(cache);
-    let (snapshot, updated) = tokio::task::spawn_blocking(move || {
+    let (snapshot, updated) = crate::services::change_requests::spawn_poll_blocking(move || {
         let tea = Tea {
             program: &program,
             cwd: Path::new("."),
         };
+        let poll = StatusPoll::begin(&pull.base)?;
         let login = pull.login(&tea)?;
+        let tea = tea.status_read(&poll);
         let repo = repo_path(&pull.owner, &pull.repo);
         let api = |path: &str| tea.api::<Value>(&login, &format!("{repo}/{path}"));
         let number = pull.number;
@@ -238,6 +240,7 @@ pub(super) async fn fetch(
             },
             activity,
         };
+        poll.success();
         Ok::<_, String>((data, reviews))
     })
     .await

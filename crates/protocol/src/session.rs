@@ -3253,6 +3253,13 @@ pub struct ServerCapabilities {
         skip_serializing_if = "Option::is_none"
     )]
     pub voice: Option<ServerVoiceCapabilities>,
+    /// Only an explicit false disables PR creation and merge for a forge.
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_optional_nonnull",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pull_request_writes: Option<BTreeMap<String, bool>>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -3713,24 +3720,40 @@ impl<'de> Deserialize<'de> for ServerFeatures {
     }
 }
 
-fn parse_server_voice_capabilities(value: Value) -> Option<ServerVoiceCapabilities> {
-    serde_json::from_value(value).ok()
+fn normalize_server_capabilities(value: Option<Value>) -> Option<ServerCapabilities> {
+    serde_json::from_value(value?).ok()
 }
 
-fn normalize_server_capabilities(value: Option<Value>) -> Option<ServerCapabilities> {
-    let Some(Value::Object(map)) = value else {
-        return None;
-    };
-    let mut voice = None;
-    let mut extra = BTreeMap::new();
-    for (key, value) in map {
-        if key == "voice" {
-            voice = Some(parse_server_voice_capabilities(value)?);
-        } else {
-            extra.insert(key, value);
-        }
+#[cfg(test)]
+mod pr_write_capabilities {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn pull_request_writes_round_trip() {
+        let wire = json!({"pullRequestWrites":{"gitea":false,"github":true}});
+        let info: ServerInfoStatusPayload = serde_json::from_value(json!({
+            "status":"server_info", "serverId":"test", "capabilities":wire
+        }))
+        .unwrap();
+        let caps = info.capabilities.unwrap();
+        assert_eq!(
+            caps.pull_request_writes,
+            Some(BTreeMap::from([
+                ("gitea".into(), false),
+                ("github".into(), true)
+            ]))
+        );
+        assert_eq!(serde_json::to_value(caps).unwrap(), wire);
     }
-    Some(ServerCapabilities { voice, extra })
+
+    #[test]
+    fn legacy_capabilities_omit_pull_request_writes() {
+        let wire = json!({"other":true});
+        let caps: ServerCapabilities = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(caps.pull_request_writes, None);
+        assert_eq!(serde_json::to_value(caps).unwrap(), wire);
+    }
 }
 
 #[derive(Deserialize)]

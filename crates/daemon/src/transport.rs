@@ -1169,7 +1169,16 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
         password_configured: Some(false),
         password_managed_by_env: Some(false),
         local_credential_auth: Some(true),
-        capabilities: None,
+        capabilities: Some(paseo_protocol::ServerCapabilities {
+            voice: None,
+            pull_request_writes: Some(
+                crate::services::git::GitRuntimeService::PR_WRITE_UNSUPPORTED_FORGES
+                    .iter()
+                    .map(|forge| ((*forge).to_owned(), false))
+                    .collect(),
+            ),
+            extra: BTreeMap::new(),
+        }),
         features: Some(paseo_protocol::ServerFeatures {
             binary_chunking_v1: Some(true),
             frame_codecs: Some(
@@ -2293,6 +2302,26 @@ mod tests {
     use super::*;
     use crate::router::iso8601_utc_from_unix_ms;
     use std::fs;
+
+    mod pr_write_capabilities {
+        use super::*;
+
+        #[test]
+        fn server_advertises_tea_writes() {
+            let info = build_server_info(&StartupLock {
+                local_credential: String::new(),
+                machine_kind: None,
+                lock_started_at: String::new(),
+                server_id: "test".into(),
+                hostname: "localhost".into(),
+                desktop_managed: false,
+            });
+            let writes = info.capabilities.unwrap().pull_request_writes.unwrap();
+            for forge in ["gitea", "forgejo"] {
+                assert_ne!(writes.get(forge), Some(&false));
+            }
+        }
+    }
 
     #[test]
     fn server_advertises_nested_provider_subagents() {

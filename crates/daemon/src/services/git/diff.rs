@@ -232,8 +232,8 @@ impl PatchBudget {
     }
 
     fn reserve(&mut self, git: &GitCli, estimate: Option<(&str, usize)>, bytes: usize) -> bool {
-        self.reserve_with(estimate, bytes, |path, size| {
-            measured_patch_size(git, path, size)
+        self.reserve_with(estimate, bytes, |path, size, width| {
+            measured_patch_size(git, path, size, width)
         })
     }
 
@@ -241,7 +241,7 @@ impl PatchBudget {
         &mut self,
         estimate: Option<(&str, usize)>,
         mut bytes: usize,
-        mut measure: impl FnMut(&str, usize) -> usize,
+        mut measure: impl FnMut(&str, usize, usize) -> usize,
     ) -> bool {
         // Both index IDs use HEAD's estimated width. Each actual ID can
         // range from Git's 4-digit minimum to a full 64-digit SHA-256.
@@ -259,7 +259,7 @@ impl PatchBudget {
             let (grow, shrink) = bounds(width);
             self.growth -= grow;
             self.shrinkage -= shrink;
-            self.remaining = (self.remaining + size).saturating_sub(measure(&name, size));
+            self.remaining = (self.remaining + size).saturating_sub(measure(&name, size, width));
         }
         if let Some((path, width)) = estimate {
             let limit = self.remaining.min(FILE_LIMIT);
@@ -267,7 +267,7 @@ impl PatchBudget {
                 return false;
             }
             if bytes + growth > limit {
-                bytes = measure(path, bytes);
+                bytes = measure(path, bytes, width);
             } else {
                 self.estimates.push((path.to_owned(), bytes, width));
                 self.growth += growth;
@@ -471,15 +471,37 @@ fn untracked_patch_size(path: &str, text: &str, count: usize, options: &PatchOpt
         + marker
 }
 
-fn measured_patch_size(git: &GitCli, path: &str, estimate: usize) -> usize {
+fn symlink_index_width(git: &GitCli, path: &Path) -> Option<usize> {
+    let target = fs::read_link(path).ok()?;
+    let hash = crate::services::process::run_bounded(
+        Path::new("git"),
+        &["hash-object", "--stdin"],
+        git.cwd(),
+        &[("GIT_OPTIONAL_LOCKS", "0"), ("LC_ALL", "C")],
+        Some(target.as_os_str().as_encoded_bytes()),
+        std::time::Duration::from_secs(30),
+    )
+    .ok()?;
+    if !hash.success {
+        return None;
+    }
+    // Full object names work even for blobs absent from the object database.
+    let blob = hash.stdout.trim();
+    let zero = "0".repeat(blob.len());
+    let short = |id: &str| git.stdout(&["rev-parse", "--short", id]);
+    Some(short(&zero)?.len() + short(blob)?.len())
+}
+
+fn measured_patch_size(git: &GitCli, path: &str, estimate: usize, width: usize) -> usize {
     let full = git.cwd().join(path);
     let Ok(metadata) = fs::symlink_metadata(&full) else {
         return estimate;
     };
     if metadata.is_symlink() {
         // Git can compare /dev/null with <link>/null for directory links.
-        // The estimate already uses the link target and Git's path and hash settings.
-        return estimate;
+        // Correct only the two estimated HEAD widths, without following the link.
+        return symlink_index_width(git, &full)
+            .map_or(estimate, |actual| estimate - 2 * width + actual);
     }
     // Even after --, Git interprets a lone dash as stdin.
     let operand = if path == "-" { "./-" } else { path };
@@ -667,7 +689,7 @@ mod tests {
         let mut measurements = 0;
         for i in 0..5500 {
             assert!(
-                budget.reserve_with(Some((&i.to_string(), 7)), 256, |_, size| {
+                budget.reserve_with(Some((&i.to_string(), 7)), 256, |_, size, _| {
                     measurements += 1;
                     size
                 })
@@ -677,7 +699,7 @@ mod tests {
 
         // A tracked patch fits even at maximum growth after one exact result.
         let bytes = budget.remaining - 5499 * 2 * (64 - 7);
-        assert!(budget.reserve_with(None, bytes, |_, size| {
+        assert!(budget.reserve_with(None, bytes, |_, size, _| {
             measurements += 1;
             size
         }));
@@ -735,7 +757,41 @@ mod tests {
         std::os::unix::fs::symlink("d", dir.path().join("link")).unwrap();
 
         let estimate = untracked_patch_size("link", "d", 1, &DEFAULT_OPTIONS);
-        assert_eq!(measured_patch_size(&git, "link", estimate), estimate);
+        assert_eq!(
+            measured_patch_size(&git, "link", estimate, DEFAULT_OPTIONS.abbrev),
+            estimate
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_fits_exact_budget_when_head_abbreviation_is_longer() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = GitCli::new(dir.path());
+        read(&git, &["init", "-q"]).unwrap();
+        read(&git, &["config", "core.abbrev", "7"]).unwrap();
+        std::os::unix::fs::symlink("target", dir.path().join("link")).unwrap();
+        let patch = git
+            .run(&[
+                "diff",
+                "--no-index",
+                "--no-color",
+                "--",
+                "/dev/null",
+                "link",
+            ])
+            .unwrap();
+        assert_eq!(patch.code, Some(1));
+        // Simulate HEAD needing one extra digit to disambiguate.
+        let options = PatchOptions {
+            abbrev: 8,
+            ..DEFAULT_OPTIONS
+        };
+        let mut budget = PatchBudget::new(patch.stdout.len());
+        let mut file = new_file("link");
+        untracked(&git, &mut file, Some((&mut budget, &options))).unwrap();
+        assert_eq!(file.status, Some(DiffFileStatus::Ok));
+        assert_eq!(budget.remaining, 0);
     }
 
     #[cfg(unix)]

@@ -1409,18 +1409,26 @@ pub(crate) fn usage_report_view(entry: &UsageReportEntry, lang: Lang) -> UsageRe
 }
 
 impl GitPr {
-    // The wire reports authentication, but no PR write capability. Only the
-    // current Rust daemon is known to reject both tea write operations.
-    fn writes_unsupported(forge: &str, version: Option<&str>) -> bool {
-        version == Some("0.1.0") && matches!(forge, "gitea" | "forgejo")
+    fn writes_unsupported(forge: &str, caps: Option<&BTreeMap<String, bool>>) -> bool {
+        caps.and_then(|writes| writes.get(forge)) == Some(&false)
     }
 
+    // Adapt the legacy version fixtures in sidebar_tests to simulated server capabilities.
+    #[cfg(test)]
     pub(crate) fn from_status(payload: &CheckoutPrStatusPayload, version: Option<&str>) -> Self {
+        let denied = BTreeMap::from([("gitea".into(), false), ("forgejo".into(), false)]);
+        Self::from_status_with_writes(payload, (version == Some("0.1.0")).then_some(&denied))
+    }
+
+    fn from_status_with_writes(
+        payload: &CheckoutPrStatusPayload,
+        caps: Option<&BTreeMap<String, bool>>,
+    ) -> Self {
         use PrMethod::*;
         use paseo_protocol::forge::{CheckoutPrGithubStatus, PullRequestMergeable};
         let mut pr = Self {
             enabled: payload.github_features_enabled,
-            read_only: Self::writes_unsupported(&payload.forge, version),
+            read_only: Self::writes_unsupported(&payload.forge, caps),
             ..Default::default()
         };
         let Some(status) = payload.status.as_option() else {
@@ -1492,7 +1500,7 @@ impl GitPr {
 /// checkout changes. An inline update supersedes any older request for this cwd.
 #[derive(Default)]
 pub(crate) struct SidebarPrs {
-    pub(crate) daemon_version: Option<String>,
+    pub(crate) pr_writes: Option<BTreeMap<String, bool>>,
     entries: BTreeMap<String, PrEntry>,
     queued: BTreeSet<String>,
 }
@@ -1564,7 +1572,7 @@ impl SidebarPrs {
         let changed = entry.last_update.as_ref() != Some(&status);
         entry.last_update = Some(status);
         if let Some(pr) = update.pr_status.as_ref().filter(|pr| pr.cwd == *cwd) {
-            return entry.apply(pr, self.daemon_version.as_deref());
+            return entry.apply(pr, self.pr_writes.as_ref());
         }
         if changed {
             entry.pending = None;
@@ -1581,7 +1589,7 @@ impl SidebarPrs {
     pub(crate) fn reply(&mut self, pr: &CheckoutPrStatusPayload) -> bool {
         self.entries.get_mut(&pr.cwd).is_some_and(|entry| {
             entry.pending.as_ref() == Some(&pr.request_id)
-                && entry.apply(pr, self.daemon_version.as_deref())
+                && entry.apply(pr, self.pr_writes.as_ref())
         })
     }
 
@@ -1596,7 +1604,7 @@ impl SidebarPrs {
         } else if let Some(git) = &mut facts.git
             && let Some(forge) = workspace.forge.as_deref()
         {
-            git.pr.read_only = GitPr::writes_unsupported(forge, self.daemon_version.as_deref());
+            git.pr.read_only = GitPr::writes_unsupported(forge, self.pr_writes.as_ref());
         }
         if descriptor_pr(workspace).is_none() {
             facts.pull_request = self
@@ -1608,11 +1616,15 @@ impl SidebarPrs {
 }
 
 impl PrEntry {
-    fn apply(&mut self, pr: &CheckoutPrStatusPayload, version: Option<&str>) -> bool {
+    fn apply(
+        &mut self,
+        pr: &CheckoutPrStatusPayload,
+        caps: Option<&BTreeMap<String, bool>>,
+    ) -> bool {
         self.pending = None;
         self.loaded = true;
         let hint = pr.status.as_option().and_then(checkout_pr_hint);
-        let actions = GitPr::from_status(pr, version);
+        let actions = GitPr::from_status_with_writes(pr, caps);
         let changed = self.hint != hint || self.actions.as_ref() != Some(&actions);
         self.actions = Some(actions);
         self.hint = hint;
@@ -1850,6 +1862,20 @@ mod tests {
 
     use super::*;
     use crate::sidebar_model::CheckSummary;
+
+    #[test]
+    fn pr_writes_require_explicit_denial() {
+        let mut payload: CheckoutPrStatusPayload = serde_json::from_value(json!({
+            "cwd":"/repo", "githubFeaturesEnabled":true, "forge":"gitea",
+            "status":null, "error":null, "requestId":"r"
+        }))
+        .unwrap();
+        let caps = BTreeMap::from([("gitea".to_owned(), false)]);
+        assert!(!GitPr::from_status_with_writes(&payload, None).read_only);
+        assert!(GitPr::from_status_with_writes(&payload, Some(&caps)).read_only);
+        payload.forge = "github".into();
+        assert!(!GitPr::from_status_with_writes(&payload, Some(&caps)).read_only);
+    }
 
     #[test]
     fn base_refs_reply_reports_one_change_per_query() {

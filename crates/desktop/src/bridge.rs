@@ -5825,10 +5825,11 @@ async fn run_connected(
     let diagnostics_supported = supports("daemonDiagnostics");
     let agent_history_search = supports("agentHistorySearch");
     let archived_agents_filter = supports("archivedAgentsFilter");
-    directory
-        .prs
-        .daemon_version
-        .clone_from(&events_client.server_info().version);
+    directory.prs.pr_writes = events_client
+        .server_info()
+        .capabilities
+        .as_ref()
+        .and_then(|caps| caps.pull_request_writes.clone());
     directory.server_id = events_client.server_info().server_id.as_str().to_owned();
     let _ = emit(
         events,
