@@ -18,6 +18,7 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::fs;
 use std::io;
+use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
@@ -42,6 +43,30 @@ const BACKGROUND_FETCH_ENV: [(&str, &str); 5] = [
 
 pub trait ProcessRunner: Send + Sync {
     fn run(&self, program: &str, args: &[&str], cwd: &Path) -> io::Result<Output>;
+
+    /// Runs `program` with `stdin` written to its standard input and captures its output.
+    fn run_with_stdin(
+        &self,
+        program: &str,
+        args: &[&str],
+        cwd: &Path,
+        stdin: &[u8],
+    ) -> io::Result<Output> {
+        let mut child = Command::new(program)
+            .args(args)
+            .current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut input) = child.stdin.take()
+            && let Err(error) = input.write_all(stdin)
+            && error.kind() != io::ErrorKind::BrokenPipe
+        {
+            return Err(error);
+        }
+        child.wait_with_output()
+    }
 
     /// Runs a non-interactive background command that must finish within `timeout`. Its output
     /// is discarded, never logged.
@@ -139,6 +164,16 @@ impl<R: ProcessRunner> GitClient<R> {
 
     fn git(&self, cwd: &Path, args: &[&str]) -> io::Result<String> {
         let output = self.git_output(cwd, args)?;
+        if !output.status.success() {
+            return Err(io::Error::other(
+                String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            ));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    }
+
+    fn git_with_stdin(&self, cwd: &Path, args: &[&str], stdin: &[u8]) -> io::Result<String> {
+        let output = self.runner.run_with_stdin("git", args, cwd, stdin)?;
         if !output.status.success() {
             return Err(io::Error::other(
                 String::from_utf8_lossy(&output.stderr).trim().to_owned(),
@@ -1669,30 +1704,71 @@ fn fetch_verified_change_request_ref<R: ProcessRunner>(
         NEXT_TEMP_REF.fetch_add(1, AtomicOrdering::Relaxed)
     );
     let refspec = format!("+{}:{temp_ref}", source.remote_ref);
+    let delete_temp_ref = |error: Option<io::Error>| -> io::Result<bool> {
+        match git.git(cwd, &["update-ref", "-d", &temp_ref]) {
+            Ok(_) => error.map_or(Ok(false), Err),
+            Err(cleanup) => {
+                let message = format!("failed to delete temporary ref {temp_ref}: {cleanup}");
+                Err(match error {
+                    Some(error) => io::Error::other(format!("{error} ({message})")),
+                    None => io::Error::other(message),
+                })
+            }
+        }
+    };
     let fetched = git
         .runner
         .run_bounded(
             "git",
-            &["fetch", "--", remote, &refspec],
+            &["fetch", "--refmap=", "--", remote, &refspec],
             cwd,
             Duration::from_secs(120),
         )
         .is_ok_and(|status| status.success());
-    let result: io::Result<bool> = (|| {
-        if !fetched {
-            return Ok(false);
+    if !fetched {
+        let _ = git.git(cwd, &["update-ref", "-d", &temp_ref]);
+        return Ok(false);
+    }
+    let commit = match git.commit_tip_optional(cwd, &temp_ref) {
+        Ok(Some(commit)) => commit,
+        Ok(None) => return delete_temp_ref(None),
+        Err(error) => return delete_temp_ref(Some(error)),
+    };
+    if !commit.eq_ignore_ascii_case(expected) {
+        return delete_temp_ref(None);
+    }
+    // Older Git releases may treat a dangling symbolic destination as absent in
+    // `create` under `no-deref` and overwrite the symref, so reject it up front.
+    match git.git_output(cwd, &["symbolic-ref", "--quiet", destination]) {
+        Ok(output) if output.status.success() => {
+            let error = io::Error::other(format!(
+                "destination ref {destination} is an existing symbolic ref"
+            ));
+            return delete_temp_ref(Some(error));
         }
-        let Some(commit) = git.commit_tip_optional(cwd, &temp_ref)? else {
-            return Ok(false);
-        };
-        if !commit.eq_ignore_ascii_case(expected) {
-            return Ok(false);
+        Ok(output) if output.status.code() == Some(1) => {}
+        Ok(output) => {
+            let error = io::Error::other(format!(
+                "failed to inspect destination ref {destination}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+            return delete_temp_ref(Some(error));
         }
-        git.git(cwd, &["update-ref", destination, &commit])?;
-        Ok(true)
-    })();
-    let _ = git.git(cwd, &["update-ref", "-d", &temp_ref]);
-    result
+        Err(error) => return delete_temp_ref(Some(error)),
+    }
+    let update_command = if destination.starts_with("refs/heads/") {
+        "create"
+    } else {
+        "update"
+    };
+    // `option no-deref` applies only to the following command, so a symbolic
+    // destination ref is rejected by `create` instead of updating its target.
+    let transaction =
+        format!("option no-deref\n{update_command} {destination} {commit}\ndelete {temp_ref}\n");
+    match git.git_with_stdin(cwd, &["update-ref", "--stdin"], transaction.as_bytes()) {
+        Ok(_) => Ok(true),
+        Err(error) => delete_temp_ref(Some(error)),
+    }
 }
 
 /// Resolve a PR branch-off to the same immutable start point exposed to hooks.
@@ -2863,6 +2939,8 @@ pub fn create_git_worktree<R: ProcessRunner>(
 mod tests {
     use super::{compare_remote_head_fallback_names, fixed_locale_compare};
     use std::cmp::Ordering;
+    use std::path::Path;
+    use std::process::{Command, Output};
 
     #[test]
     fn workspace_naming_metadata_preserves_existing_fields_and_claims_once() -> std::io::Result<()>
@@ -2960,6 +3038,7 @@ mod tests {
         struct FetchRunner {
             fetched: Mutex<VecDeque<Option<String>>>,
             fetches: Mutex<Vec<String>>,
+            stdin_calls: Mutex<Vec<(String, String)>>,
         }
 
         impl ProcessRunner for FetchRunner {
@@ -2972,11 +3051,37 @@ mod tests {
                         stderr: Vec::new(),
                     });
                 }
+                if args.first().copied() == Some("symbolic-ref") {
+                    return Ok(Output {
+                        status: ExitStatus::from_raw(1 << 8),
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                    });
+                }
                 assert_eq!(args.first().copied(), Some("rev-parse"), "{args:?}");
                 let sha = self.fetched.lock().unwrap().pop_front().flatten();
                 Ok(Output {
                     status: ExitStatus::from_raw(if sha.is_some() { 0 } else { 1 }),
                     stdout: sha.unwrap_or_default().into_bytes(),
+                    stderr: Vec::new(),
+                })
+            }
+
+            fn run_with_stdin(
+                &self,
+                program: &str,
+                args: &[&str],
+                _cwd: &Path,
+                stdin: &[u8],
+            ) -> std::io::Result<Output> {
+                assert_eq!(program, "git");
+                self.stdin_calls
+                    .lock()
+                    .unwrap()
+                    .push((args.join(" "), String::from_utf8_lossy(stdin).into_owned()));
+                Ok(Output {
+                    status: ExitStatus::from_raw(0),
+                    stdout: Vec::new(),
                     stderr: Vec::new(),
                 })
             }
@@ -3010,6 +3115,7 @@ mod tests {
             runner: FetchRunner {
                 fetched: Mutex::new(VecDeque::from([Some("bbbb".into()), Some("CCCC".into())])),
                 fetches: Mutex::new(Vec::new()),
+                stdin_calls: Mutex::new(Vec::new()),
             },
         };
         let remote = super::fetch_change_request(
@@ -3019,12 +3125,35 @@ mod tests {
             "refs/paseo/change-requests/42",
         )?;
         assert_eq!(remote, "origin");
-        assert_eq!(git.runner.fetches.lock().unwrap().len(), 2);
+        let fetches = git.runner.fetches.lock().unwrap().clone();
+        assert_eq!(fetches.len(), 2);
+        assert!(
+            fetches
+                .iter()
+                .all(|fetch| fetch.starts_with("fetch --refmap= -- ")),
+            "{fetches:?}"
+        );
+        let temp_ref = fetches[1]
+            .rsplit_once(':')
+            .map(|(_, destination)| destination.to_owned())
+            .expect("refspec destination");
+        assert!(temp_ref.starts_with("refs/paseo/tmp/"), "{temp_ref}");
+        let stdin_calls = git.runner.stdin_calls.lock().unwrap().clone();
+        assert_eq!(
+            stdin_calls,
+            vec![(
+                "update-ref --stdin".to_owned(),
+                format!(
+                    "option no-deref\nupdate refs/paseo/change-requests/42 CCCC\ndelete {temp_ref}\n"
+                ),
+            )]
+        );
 
         let git = GitClient {
             runner: FetchRunner {
                 fetched: Mutex::new(VecDeque::from([Some("aaaa".into())])),
                 fetches: Mutex::new(Vec::new()),
+                stdin_calls: Mutex::new(Vec::new()),
             },
         };
         let prefix_only = [CheckoutRef {
@@ -3057,6 +3186,8 @@ mod tests {
             fetched: Mutex<Vec<Option<String>>>,
             fetches: Mutex<Vec<String>>,
             ref_updates: Mutex<Vec<String>>,
+            stdin_calls: Mutex<Vec<(String, String)>>,
+            fail_delete: bool,
         }
 
         impl ProcessRunner for RecordingRunner {
@@ -3071,16 +3202,44 @@ mod tests {
                             stderr: Vec::new(),
                         })
                     }
+                    Some("symbolic-ref") => Ok(Output {
+                        status: ExitStatus::from_raw(1 << 8),
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                    }),
                     Some("update-ref") => {
                         self.ref_updates.lock().unwrap().push(args.join(" "));
                         Ok(Output {
-                            status: ExitStatus::from_raw(0),
+                            status: ExitStatus::from_raw(if self.fail_delete { 1 } else { 0 }),
                             stdout: Vec::new(),
-                            stderr: Vec::new(),
+                            stderr: if self.fail_delete {
+                                b"delete failed".to_vec()
+                            } else {
+                                Vec::new()
+                            },
                         })
                     }
                     other => panic!("unexpected git command: {other:?} {args:?}"),
                 }
+            }
+
+            fn run_with_stdin(
+                &self,
+                program: &str,
+                args: &[&str],
+                _cwd: &Path,
+                stdin: &[u8],
+            ) -> std::io::Result<Output> {
+                assert_eq!(program, "git");
+                self.stdin_calls
+                    .lock()
+                    .unwrap()
+                    .push((args.join(" "), String::from_utf8_lossy(stdin).into_owned()));
+                Ok(Output {
+                    status: ExitStatus::from_raw(0),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                })
             }
 
             fn run_bounded(
@@ -3107,6 +3266,8 @@ mod tests {
                 fetched: Mutex::new(vec![Some("bbbb".into())]),
                 fetches: Mutex::new(Vec::new()),
                 ref_updates: Mutex::new(Vec::new()),
+                stdin_calls: Mutex::new(Vec::new()),
+                fail_delete: false,
             },
         };
         assert!(
@@ -3114,41 +3275,62 @@ mod tests {
         );
         let fetches = git.runner.fetches.lock().unwrap().clone();
         assert_eq!(fetches.len(), 1);
+        assert!(fetches[0].starts_with("fetch --refmap= -- "), "{fetches:?}");
         assert!(!fetches[0].contains(destination), "{fetches:?}");
-        assert!(
-            fetches[0].contains("refs/paseo/tmp/"),
-            "fetch must target a temporary ref: {fetches:?}"
-        );
+        let temp_ref = fetches[0]
+            .rsplit_once(':')
+            .map(|(_, destination)| destination.to_owned())
+            .expect("refspec destination");
+        assert!(temp_ref.starts_with("refs/paseo/tmp/"), "{temp_ref}");
         let updates = git.runner.ref_updates.lock().unwrap().clone();
-        assert!(
-            updates.iter().all(|update| {
-                let mut fields = update.split(' ');
-                fields.next() == Some("update-ref")
-                    && fields.next() == Some("-d")
-                    && fields
-                        .next()
-                        .is_some_and(|reference| reference.starts_with("refs/paseo/tmp/"))
-            }),
-            "mismatched commit must not update the destination: {updates:?}"
+        assert_eq!(
+            updates,
+            vec![format!("update-ref -d {temp_ref}")],
+            "a mismatched commit must delete the fetched temporary ref once"
         );
+        assert!(git.runner.stdin_calls.lock().unwrap().is_empty());
 
         let git = GitClient {
             runner: RecordingRunner {
                 fetched: Mutex::new(vec![Some("AAAA".into())]),
                 fetches: Mutex::new(Vec::new()),
                 ref_updates: Mutex::new(Vec::new()),
+                stdin_calls: Mutex::new(Vec::new()),
+                fail_delete: false,
             },
         };
         assert_eq!(
             super::fetch_change_request(&git, Path::new("/repo"), &sources, destination)?,
             "origin"
         );
-        let updates = git.runner.ref_updates.lock().unwrap().clone();
-        assert_eq!(updates.len(), 2);
-        assert_eq!(updates[0], format!("update-ref {destination} AAAA"));
+        let temp_ref = git.runner.fetches.lock().unwrap()[0]
+            .rsplit_once(':')
+            .map(|(_, destination)| destination.to_owned())
+            .expect("refspec destination");
+        let stdin_calls = git.runner.stdin_calls.lock().unwrap().clone();
+        assert_eq!(
+            stdin_calls,
+            vec![(
+                "update-ref --stdin".to_owned(),
+                format!("option no-deref\ncreate {destination} AAAA\ndelete {temp_ref}\n"),
+            )]
+        );
+        assert!(git.runner.ref_updates.lock().unwrap().is_empty());
+
+        let git = GitClient {
+            runner: RecordingRunner {
+                fetched: Mutex::new(vec![Some("bbbb".into())]),
+                fetches: Mutex::new(Vec::new()),
+                ref_updates: Mutex::new(Vec::new()),
+                stdin_calls: Mutex::new(Vec::new()),
+                fail_delete: true,
+            },
+        };
+        let error = super::fetch_change_request(&git, Path::new("/repo"), &sources, destination)
+            .expect_err("a failed temporary ref cleanup must surface");
         assert!(
-            updates[1].starts_with("update-ref -d refs/paseo/tmp/"),
-            "{updates:?}"
+            error.to_string().contains("delete failed"),
+            "unexpected error: {error}"
         );
         Ok(())
     }
@@ -3165,5 +3347,228 @@ mod tests {
             compare_remote_head_fallback_names(alpha_zwsp, "alpha"),
             Ordering::Greater
         );
+    }
+
+    fn run_test_git(cwd: &Path, args: &[&str]) -> std::io::Result<Output> {
+        Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+    }
+
+    fn run_test_git_ok(cwd: &Path, args: &[&str]) -> std::io::Result<String> {
+        let output = run_test_git(cwd, args)?;
+        if !output.status.success() {
+            return Err(std::io::Error::other(format!(
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    }
+
+    fn init_pull_ref_remote(root: &Path) -> std::io::Result<(String, String)> {
+        let remote_path = root.join("remote.git").to_string_lossy().into_owned();
+        let work = root.join("work");
+        run_test_git_ok(root, &["init", "--bare", "--quiet", &remote_path])?;
+        std::fs::create_dir_all(&work)?;
+        run_test_git_ok(&work, &["init", "--quiet"])?;
+        std::fs::write(work.join("change.txt"), "change request")?;
+        run_test_git_ok(&work, &["add", "change.txt"])?;
+        run_test_git_ok(&work, &["commit", "--quiet", "-m", "change request"])?;
+        let sha = run_test_git_ok(&work, &["rev-parse", "HEAD"])?;
+        run_test_git_ok(
+            &work,
+            &["push", "--quiet", &remote_path, "HEAD:refs/pull/42/head"],
+        )?;
+        Ok((remote_path, sha))
+    }
+
+    #[test]
+    fn fetch_change_request_does_not_overwrite_existing_local_branch() -> std::io::Result<()> {
+        use super::{CheckoutRef, GitClient, SystemProcessRunner};
+
+        let root = tempfile::tempdir()?;
+        let (remote_path, expected_sha) = init_pull_ref_remote(root.path())?;
+        let local = root.path().join("local");
+        std::fs::create_dir_all(&local)?;
+        run_test_git_ok(&local, &["init", "--quiet"])?;
+        run_test_git_ok(&local, &["remote", "add", "origin", &remote_path])?;
+        std::fs::write(local.join("local.txt"), "local")?;
+        run_test_git_ok(&local, &["add", "local.txt"])?;
+        run_test_git_ok(&local, &["commit", "--quiet", "-m", "local"])?;
+        let original = run_test_git_ok(&local, &["rev-parse", "HEAD"])?;
+        run_test_git_ok(&local, &["branch", "feature"])?;
+
+        let sources = [CheckoutRef {
+            remote_name: None,
+            remote_ref: "refs/pull/42/head".into(),
+            expected_sha: Some(expected_sha),
+        }];
+        let git = GitClient {
+            runner: SystemProcessRunner,
+        };
+        let error = super::fetch_change_request(&git, &local, &sources, "refs/heads/feature")
+            .expect_err("an existing branch must not be overwritten");
+        let message = error.to_string();
+        assert!(
+            !message.contains("Unable to fetch change request refs"),
+            "the fetch itself must succeed before the ref update is rejected: {message}"
+        );
+        assert!(
+            message.contains("reference already exists"),
+            "the error must be git's update-ref conflict: {message}"
+        );
+        assert_eq!(
+            run_test_git_ok(&local, &["rev-parse", "refs/heads/feature"])?,
+            original,
+            "the existing branch must keep its commit"
+        );
+        assert_eq!(
+            run_test_git_ok(
+                &local,
+                &["for-each-ref", "--format=%(refname)", "refs/paseo/tmp/"]
+            )?,
+            "",
+            "the temporary ref must be removed"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fetch_change_request_does_not_create_symref_target_branch() -> std::io::Result<()> {
+        use super::{CheckoutRef, GitClient, SystemProcessRunner};
+
+        let root = tempfile::tempdir()?;
+        let (remote_path, expected_sha) = init_pull_ref_remote(root.path())?;
+        let local = root.path().join("local");
+        std::fs::create_dir_all(&local)?;
+        run_test_git_ok(&local, &["init", "--quiet"])?;
+        run_test_git_ok(&local, &["remote", "add", "origin", &remote_path])?;
+        std::fs::write(local.join("local.txt"), "local")?;
+        run_test_git_ok(&local, &["add", "local.txt"])?;
+        run_test_git_ok(&local, &["commit", "--quiet", "-m", "local"])?;
+        run_test_git_ok(
+            &local,
+            &["symbolic-ref", "refs/heads/feature", "refs/heads/missing"],
+        )?;
+
+        let sources = [CheckoutRef {
+            remote_name: None,
+            remote_ref: "refs/pull/42/head".into(),
+            expected_sha: Some(expected_sha),
+        }];
+        let git = GitClient {
+            runner: SystemProcessRunner,
+        };
+        assert!(
+            super::fetch_change_request(&git, &local, &sources, "refs/heads/feature").is_err(),
+            "an existing symbolic branch must not be overwritten"
+        );
+        assert!(
+            !run_test_git(
+                &local,
+                &["show-ref", "--verify", "--quiet", "refs/heads/missing"]
+            )?
+            .status
+            .success(),
+            "the symref target must not be created"
+        );
+        assert_eq!(
+            run_test_git_ok(&local, &["symbolic-ref", "refs/heads/feature"])?,
+            "refs/heads/missing",
+            "the symbolic ref must be left intact"
+        );
+        assert_eq!(
+            run_test_git_ok(
+                &local,
+                &["for-each-ref", "--format=%(refname)", "refs/paseo/tmp/"]
+            )?,
+            "",
+            "the temporary ref must be removed"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fetch_change_request_ignores_configured_refmap_for_verified_fetch() -> std::io::Result<()> {
+        use super::{CheckoutRef, GitClient, SystemProcessRunner};
+
+        let root = tempfile::tempdir()?;
+        let (remote_path, expected_sha) = init_pull_ref_remote(root.path())?;
+        let local = root.path().join("local");
+        std::fs::create_dir_all(&local)?;
+        run_test_git_ok(&local, &["init", "--quiet"])?;
+        run_test_git_ok(&local, &["remote", "add", "origin", &remote_path])?;
+        run_test_git_ok(
+            &local,
+            &[
+                "config",
+                "--add",
+                "remote.origin.fetch",
+                "+refs/pull/42/head:refs/paseo/change-requests/42",
+            ],
+        )?;
+
+        let git = GitClient {
+            runner: SystemProcessRunner,
+        };
+        let matching_destination = "refs/paseo/change-requests/43";
+        assert_eq!(
+            super::fetch_change_request(
+                &git,
+                &local,
+                &[CheckoutRef {
+                    remote_name: Some("origin".into()),
+                    remote_ref: "refs/pull/42/head".into(),
+                    expected_sha: Some(expected_sha.clone()),
+                }],
+                matching_destination,
+            )?,
+            "origin",
+            "fetching with a matching SHA must succeed in this repository"
+        );
+        assert_eq!(
+            run_test_git_ok(&local, &["rev-parse", matching_destination])?,
+            expected_sha,
+            "the fetched destination must match the expected SHA"
+        );
+        let destination = "refs/paseo/change-requests/42";
+        let sources = [CheckoutRef {
+            remote_name: Some("origin".into()),
+            remote_ref: "refs/pull/42/head".into(),
+            expected_sha: Some("0000000000000000000000000000000000000000".into()),
+        }];
+        assert!(
+            super::fetch_change_request(&git, &local, &sources, destination).is_err(),
+            "a mismatched SHA must reject the candidate"
+        );
+        let destination_ref =
+            run_test_git(&local, &["show-ref", "--verify", "--quiet", destination])?;
+        assert!(
+            !destination_ref.status.success(),
+            "the configured refmap must not create the destination ref"
+        );
+        assert_eq!(
+            run_test_git_ok(
+                &local,
+                &["for-each-ref", "--format=%(refname)", "refs/paseo/tmp/"]
+            )?,
+            "",
+            "the temporary ref must be removed"
+        );
+        Ok(())
     }
 }

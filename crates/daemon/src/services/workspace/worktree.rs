@@ -741,7 +741,9 @@ fn restore_expected_shas(source: &mut WorktreeSource, original: &WorktreeSource)
             .checkout_refs
             .iter()
             .find(|r| {
-                r.remote_name == candidate.remote_name && r.remote_ref == candidate.remote_ref
+                r.remote_name.as_deref().unwrap_or("origin")
+                    == candidate.remote_name.as_deref().unwrap_or("origin")
+                    && r.remote_ref == candidate.remote_ref
             })
             .and_then(|r| r.expected_sha.clone());
     }
@@ -2045,6 +2047,43 @@ mod tests {
                 .map(|r| r.expected_sha.as_deref())
                 .collect::<Vec<_>>(),
             vec![None, None]
+        );
+
+        let source = WorktreeSource::ChangeRequest {
+            branch_off: None,
+            target: Box::new(ChangeRequestCheckoutTarget {
+                forge: "gitea".into(),
+                number: 42,
+                base_ref: "main".into(),
+                head_ref: "feature".into(),
+                head_repository_owner: Some("forker".into()),
+                head_repository: Some("fork".into()),
+                is_cross_repository: true,
+                local_branch_name: "feature".into(),
+                checkout_refs: vec![CheckoutRef {
+                    remote_name: Some("origin".into()),
+                    remote_ref: "refs/pull/42/head".into(),
+                    expected_sha: Some("def456".into()),
+                }],
+                push_remote_url: None,
+                track_origin_head: false,
+            }),
+        };
+        let mut request = describe_intent(&source);
+        let entry = request["checkoutRefs"][0]
+            .as_object_mut()
+            .expect("checkout ref entry");
+        assert_eq!(entry.remove("remoteName"), Some(json!("origin")));
+        let mut restored = transformed_intent(&request);
+        restore_expected_shas(&mut restored, &source);
+        let WorktreeSource::ChangeRequest { target, .. } = restored else {
+            panic!("expected a change request intent");
+        };
+        assert_eq!(target.checkout_refs[0].remote_name, None);
+        assert_eq!(
+            target.checkout_refs[0].expected_sha.as_deref(),
+            Some("def456"),
+            "an omitted remoteName defaults to origin when matching candidates"
         );
     }
 }
