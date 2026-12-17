@@ -151,8 +151,7 @@ pub(super) async fn fetch(
             program: &program,
             cwd: Path::new("."),
         };
-        let base = parse_http_url(&pull.base).map_err(|_| INVALID)?;
-        let poll = StatusPoll::begin(base.host_str().ok_or(INVALID)?)?;
+        let poll = StatusPoll::begin(&pull.base)?;
         let login = pull.login(&tea)?;
         let tea = tea.status_read(&poll);
         let repo = repo_path(&pull.owner, &pull.repo);

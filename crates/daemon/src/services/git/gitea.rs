@@ -8,6 +8,7 @@ use crate::services::{
     process::{CommandOutput, run_bounded},
     workspace::remote::{normalize_host, parse_git_remote_location},
 };
+use paseo_core::http_url::parse_http_url;
 use paseo_core::workspace_provisioning::{ChangeRequestCheckoutTarget, CheckoutRef};
 use paseo_protocol::{
     CheckDetails, CheckOutput, CheckoutForgeGetCheckDetailsRequest, PullRequestCheck,
@@ -27,7 +28,7 @@ pub(crate) struct Tea<'a> {
     pub(crate) cwd: &'a Path,
 }
 
-static STATUS_PAUSES: LazyLock<Mutex<HashMap<String, HostPause>>> = LazyLock::new(Mutex::default);
+static STATUS_PAUSES: LazyLock<Mutex<HashMap<String, OriginPause>>> = LazyLock::new(Mutex::default);
 
 struct HttpError {
     status: Option<u16>,
@@ -107,24 +108,25 @@ fn http_error(output: &CommandOutput) -> Option<HttpError> {
     })
 }
 
-struct HostPause {
+struct OriginPause {
     until: Instant,
     probing: bool,
 }
 
 // Reserve a whole poll, including all of its individual tea requests.
-pub(super) struct StatusPoll<'a> {
-    host: &'a str,
+pub(super) struct StatusPoll {
+    origin: String,
     probe: bool,
     succeeded: bool,
 }
 
-impl<'a> StatusPoll<'a> {
-    pub(super) fn begin(host: &'a str) -> Result<Self, String> {
+impl StatusPoll {
+    pub(super) fn begin(base: &str) -> Result<Self, String> {
+        let origin = http_origin(base).ok_or("Invalid Gitea origin")?;
         let mut pauses = STATUS_PAUSES.lock().expect("Gitea status pauses");
-        let probe = if let Some(pause) = pauses.get_mut(host) {
+        let probe = if let Some(pause) = pauses.get_mut(&origin) {
             if pause.until > Instant::now() || pause.probing {
-                return Err(format!("Gitea rate limit reached for {host}."));
+                return Err(format!("Gitea rate limit reached for {origin}."));
             }
             pause.probing = true;
             true
@@ -132,7 +134,7 @@ impl<'a> StatusPoll<'a> {
             false
         };
         Ok(Self {
-            host,
+            origin,
             probe,
             succeeded: false,
         })
@@ -143,40 +145,40 @@ impl<'a> StatusPoll<'a> {
     }
 }
 
-impl Drop for StatusPoll<'_> {
+impl Drop for StatusPoll {
     fn drop(&mut self) {
         if !self.probe {
             return;
         }
         let mut pauses = STATUS_PAUSES.lock().expect("Gitea status pauses");
-        if let Some(pause) = pauses.get_mut(self.host) {
+        if let Some(pause) = pauses.get_mut(&self.origin) {
             pause.probing = false;
             if self.succeeded && pause.until <= Instant::now() {
-                pauses.remove(self.host);
+                pauses.remove(&self.origin);
             }
         }
     }
 }
 
-fn assert_status_host_available(host: &str) -> Result<(), String> {
+fn assert_status_origin_available(origin: &str) -> Result<(), String> {
     let pauses = STATUS_PAUSES.lock().expect("Gitea status pauses");
     if pauses
-        .get(host)
+        .get(origin)
         .is_some_and(|pause| pause.until > Instant::now())
     {
-        return Err(format!("Gitea rate limit reached for {host}."));
+        return Err(format!("Gitea rate limit reached for {origin}."));
     }
     Ok(())
 }
 
-fn pause_status_host(host: &str, retry_after: Option<u64>) {
+fn pause_status_origin(origin: &str, retry_after: Option<u64>) {
     let until = Instant::now() + Duration::from_secs(retry_after.unwrap_or(60).clamp(1, 900));
     STATUS_PAUSES
         .lock()
         .expect("Gitea status pauses")
-        .entry(host.to_owned())
+        .entry(origin.to_owned())
         .and_modify(|current| current.until = current.until.max(until))
-        .or_insert(HostPause {
+        .or_insert(OriginPause {
             until,
             probing: false,
         });
@@ -185,7 +187,7 @@ fn pause_status_host(host: &str, retry_after: Option<u64>) {
 // Only background status reads share pauses. Explicit CLI operations stay independent.
 pub(super) struct TeaRead<'a> {
     tea: &'a Tea<'a>,
-    status_host: Option<&'a str>,
+    status_origin: Option<&'a str>,
 }
 
 fn normalized(host: &str) -> String {
@@ -212,6 +214,14 @@ impl Tea<'_> {
     }
 
     fn login(&self, host: &str) -> Result<String, ForgeAuthState> {
+        self.login_with_origin(host, None).map(|(name, _)| name)
+    }
+
+    fn login_with_origin(
+        &self,
+        host: &str,
+        preferred_origin: Option<&str>,
+    ) -> Result<(String, Option<String>), ForgeAuthState> {
         use ForgeAuthState::{CliMissing, Unauthenticated};
         let out = self
             .run(&["login", "list", "-o", "json"])
@@ -224,6 +234,7 @@ impl Tea<'_> {
         }
         let logins: Vec<Value> = serde_json::from_str(&out.stdout).map_err(|_| Unauthenticated)?;
         let host = normalized(host);
+        let mut fallback = None;
         for login in logins {
             let Some(name) = login["name"].as_str().filter(|s| !s.is_empty()) else {
                 continue;
@@ -240,32 +251,36 @@ impl Tea<'_> {
             .flatten()
             .any(|s| normalized(s) == host)
             {
-                return Ok(name.into());
+                let origin = login["url"].as_str().and_then(http_origin);
+                if preferred_origin.is_none() || origin.as_deref() == preferred_origin {
+                    return Ok((name.into(), origin));
+                }
+                fallback.get_or_insert_with(|| (name.into(), origin));
             }
         }
-        Err(Unauthenticated)
+        fallback.ok_or(Unauthenticated)
     }
 
     pub(crate) fn json<T: DeserializeOwned>(&self, args: &[&str]) -> Result<T, String> {
         TeaRead {
             tea: self,
-            status_host: None,
+            status_origin: None,
         }
         .json(args)
     }
 
-    pub(super) fn status_read<'b>(&'b self, poll: &'b StatusPoll<'_>) -> TeaRead<'b> {
+    pub(super) fn status_read<'b>(&'b self, poll: &'b StatusPoll) -> TeaRead<'b> {
         TeaRead {
             tea: self,
-            status_host: Some(poll.host),
+            status_origin: Some(&poll.origin),
         }
     }
 }
 
 impl TeaRead<'_> {
     fn json<T: DeserializeOwned>(&self, args: &[&str]) -> Result<T, String> {
-        if let Some(host) = self.status_host {
-            assert_status_host_available(host)?;
+        if let Some(origin) = self.status_origin {
+            assert_status_origin_available(origin)?;
         }
         let out = self
             .tea
@@ -273,8 +288,8 @@ impl TeaRead<'_> {
             .map_err(|e| format!("tea {} failed: {e}", args[0]))?;
         // tea can exit successfully on HTTP errors and write headers to either stream.
         if let Some(error) = http_error(&out) {
-            if let Some(host) = self.status_host.filter(|_| error.rate_limited) {
-                pause_status_host(host, error.retry_after);
+            if let Some(origin) = self.status_origin.filter(|_| error.rate_limited) {
+                pause_status_origin(origin, error.retry_after);
             }
             if let Some(code) = error.status {
                 return Err(format!("Gitea API returned HTTP {code}"));
@@ -444,7 +459,6 @@ struct ActionLink {
 }
 
 fn action_link(value: &Value) -> Option<ActionLink> {
-    use paseo_core::http_url::parse_http_url;
     let raw = value.as_str()?;
     let base = parse_http_url("https://relative.invalid/").ok()?;
     let url = base.join(raw).ok()?;
@@ -757,7 +771,7 @@ impl Tea<'_> {
         let login = self.login(host).map_err(|_| "Gitea login unavailable")?;
         let read = TeaRead {
             tea: self,
-            status_host: None,
+            status_origin: None,
         };
         let path = repo_path(owner, repo);
         let number = match request.change_request_number {
@@ -914,6 +928,10 @@ impl TeaRead<'_> {
     }
 }
 
+fn http_origin(value: &str) -> Option<String> {
+    Some(parse_http_url(value).ok()?.origin().ascii_serialization())
+}
+
 pub(super) fn poll_status(
     program: &Path,
     cwd: &Path,
@@ -923,17 +941,21 @@ pub(super) fn poll_status(
 ) -> (ForgeSnapshot, Option<Option<String>>) {
     let tea = Tea { program, cwd };
     let mut snapshot = ForgeSnapshot::new(ForgeAuthState::Authenticated, Some(brand.into()));
-    let host = normalized(host);
-    let poll = match StatusPoll::begin(&host) {
+    let remote_origin = facts.remote_url.as_deref().and_then(http_origin);
+    let (login, login_origin) = match tea.login_with_origin(host, remote_origin.as_deref()) {
+        Ok(login) => login,
+        Err(auth) => return (ForgeSnapshot::new(auth, Some(brand.into())), None),
+    };
+    // The selected tea endpoint also identifies the HTTP origin for SSH remotes.
+    let base = login_origin
+        .or(remote_origin)
+        .unwrap_or_else(|| format!("https://{host}"));
+    let poll = match StatusPoll::begin(&base) {
         Ok(poll) => poll,
         Err(error) => {
             snapshot.error = Some(error);
             return (snapshot, None);
         }
-    };
-    let login = match tea.login(&host) {
-        Ok(name) => name,
-        Err(auth) => return (ForgeSnapshot::new(auth, Some(brand.into())), None),
     };
     let tea = tea.status_read(&poll);
     let project = facts
@@ -950,8 +972,8 @@ pub(super) fn poll_status(
         Ok(pr) => snapshot.pull_request = pr.map(|p| tea.status(&login, p, (owner, repo))),
         Err(e) => snapshot.error = Some(e),
     }
-    // Optional metadata and check reads normally tolerate errors, except a host pause.
-    if let Err(error) = assert_status_host_available(&host) {
+    // Optional metadata and check reads normally tolerate errors, except an origin pause.
+    if let Err(error) = assert_status_origin_available(&poll.origin) {
         snapshot.error = Some(error);
         snapshot.pull_request = None;
         return (snapshot, None);
@@ -975,7 +997,7 @@ pub(super) fn checkout_target(
     let tea = Tea { program, cwd };
     let view = TeaRead {
         tea: &tea,
-        status_host: None,
+        status_origin: None,
     }
     .view(number)?;
     let (owner, repo) = view["url"]
@@ -1054,24 +1076,57 @@ mod tests {
     }
 
     #[test]
-    fn recovery_allows_one_poll_until_success() {
-        let host = "recovery-411.example";
-        let expire = || STATUS_PAUSES.lock().unwrap().get_mut(host).unwrap().until = Instant::now();
-        pause_status_host(host, Some(60));
-        assert!(StatusPoll::begin(host).is_err());
-        expire();
-        let probe = StatusPoll::begin(host).unwrap();
-        assert!(StatusPoll::begin(host).is_err());
-        assert!(assert_status_host_available(host).is_ok());
-        pause_status_host(host, Some(60));
-        drop(probe);
-        assert!(StatusPoll::begin(host).is_err());
-        expire();
-        let probe = StatusPoll::begin(host).unwrap();
-        assert!(StatusPoll::begin(host).is_err());
+    fn rate_limit_pause_and_probe_are_shared_only_within_an_origin() {
+        let base = "https://forge.example:8443";
+        let same = "https://FORGE.example:8443/other";
+        let other = "https://forge.example:9443";
+        let http = "http://forge.example:8443";
+        let poll = StatusPoll::begin(base).unwrap();
+        pause_status_origin(&poll.origin, Some(60));
+        assert!(StatusPoll::begin(same).is_err());
+        assert!(StatusPoll::begin(other).is_ok());
+        assert!(StatusPoll::begin(http).is_ok());
+
+        STATUS_PAUSES
+            .lock()
+            .unwrap()
+            .get_mut(&poll.origin)
+            .unwrap()
+            .until = Instant::now();
+        let probe = StatusPoll::begin(same).unwrap();
+        assert!(StatusPoll::begin(base).is_err());
+        assert!(StatusPoll::begin(other).is_ok());
         probe.success();
-        let _first = StatusPoll::begin(host).unwrap();
-        let _second = StatusPoll::begin(host).unwrap();
+        assert!(StatusPoll::begin(base).is_ok());
+    }
+
+    #[test]
+    fn recovery_allows_one_poll_until_success() {
+        let base = "https://recovery-411.example";
+        let origin = http_origin(base).unwrap();
+        let expire = || {
+            STATUS_PAUSES
+                .lock()
+                .unwrap()
+                .get_mut(&origin)
+                .unwrap()
+                .until = Instant::now()
+        };
+        pause_status_origin(&origin, Some(60));
+        assert!(StatusPoll::begin(base).is_err());
+        expire();
+        let probe = StatusPoll::begin(base).unwrap();
+        assert!(StatusPoll::begin(base).is_err());
+        assert!(assert_status_origin_available(&origin).is_ok());
+        pause_status_origin(&origin, Some(60));
+        drop(probe);
+        assert!(StatusPoll::begin(base).is_err());
+        expire();
+        let probe = StatusPoll::begin(base).unwrap();
+        assert!(StatusPoll::begin(base).is_err());
+        probe.success();
+        let _first = StatusPoll::begin(base).unwrap();
+        let _second = StatusPoll::begin(base).unwrap();
     }
 
     #[test]
@@ -1082,22 +1137,20 @@ mod tests {
         let program = dir.path().join("tea");
         fs::write(&program, "#!/bin/sh\necho called >> calls\nprintf 'HTTP/1.1 429 Too Many Requests\\nrEtRy-AfTeR: 123\\n\\n'\n").unwrap();
         fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
-        let host = "status-pause-387.example";
+        let base = "https://status-pause-387.example";
+        let poll = StatusPoll::begin(base).unwrap();
         let tea = Tea {
             program: &program,
             cwd: dir.path(),
         };
-        let read = TeaRead {
-            tea: &tea,
-            status_host: Some(host),
-        };
+        let read = tea.status_read(&poll);
         let start = Instant::now();
         assert!(
             read.api::<Value>("login", "/repos/o/r")
                 .unwrap_err()
                 .contains("429")
         );
-        let until = STATUS_PAUSES.lock().unwrap()[host].until;
+        let until = STATUS_PAUSES.lock().unwrap()[&poll.origin].until;
         assert!(until >= start + Duration::from_secs(123));
         assert!(until <= Instant::now() + Duration::from_secs(123));
         assert!(
