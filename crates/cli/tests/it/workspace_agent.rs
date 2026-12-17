@@ -1126,6 +1126,83 @@ mod upstream_wait_for_finish {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_preserves_remote_workspace_paths() {
+        for path in ["repo", "~/repo"] {
+            let home = tempfile::tempdir().unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap().to_string();
+            let received = Received::default();
+            let host = tokio::spawn(serve_one(listener, received.clone(), None, |request| {
+                match request["type"].as_str() {
+                    Some("workspace.create.request") => vec![workspace_created(request)],
+                    Some("agent.create.request") => vec![session(json!({
+                        "type": "agent.create.response",
+                        "payload": {"requestId": request_id(request),
+                            "agent": snapshot(request["agentId"].as_str().unwrap(), "running", json!([])),
+                            "error": null}
+                    }))],
+                    _ => Vec::new(),
+                }
+            }));
+            let mut command = std::process::Command::new(crate::binary::paseo_rs());
+            command
+                .env("HOME", home.path())
+                .env_remove("PASEO_HOME")
+                .env_remove("PASEO_AGENT_ID")
+                .env_remove("PASEO_WORKSPACE_ID")
+                .env("PASEO_HOST", address)
+                .args(["agent", "run", "--no-wait", "--cwd", path, "hello"]);
+            let output = super::run_to_completion(command, "remote agent run");
+            assert!(output.status.success(), "{output:?}");
+            host.await.unwrap();
+            let requests = received.lock().unwrap();
+            let workspace = requests
+                .iter()
+                .find(|r| r["type"] == "workspace.create.request")
+                .unwrap();
+            assert_eq!(workspace["source"]["path"], path);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn import_distinguishes_disconnect_from_daemon_failure() {
+        for disconnect in [true, false] {
+            let home = tempfile::tempdir().unwrap();
+            let (_, host) = start_host(&home, move |request| {
+                assert_eq!(request["type"], "import_agent_request");
+                if disconnect {
+                    vec![Message::Close(None)]
+                } else {
+                    vec![session(json!({
+                        "type": "status",
+                        "payload": {"status":"agent_create_failed", "requestId":request_id(request),
+                            "error":"missing session"}
+                    }))]
+                }
+            })
+            .await;
+            let output = run_cli(
+                &home,
+                &["--json", "import", "--provider", "claude", "thread"],
+                &[],
+            )
+            .await;
+            assert!(!output.status.success());
+            host.await.unwrap();
+            let error = serde_json::from_slice::<Value>(&output.stderr).unwrap();
+            if disconnect {
+                assert_eq!(error["error"]["code"], "DAEMON_CONNECTION_LOST");
+            } else {
+                assert_eq!(error["error"]["code"], "AGENT_IMPORT_FAILED");
+                assert_eq!(
+                    error["error"]["message"],
+                    "Failed to import agent: missing session"
+                );
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn run_creates_local_workspace_or_inherits_verified_caller() {
         for caller in [None, Some("wrong"), Some(AGENT_ID)] {
             let home = tempfile::tempdir().unwrap();

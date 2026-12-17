@@ -412,7 +412,7 @@ fn assert_absent(values: &[&Option<String>], message: &str) -> Result<(), String
     }
 }
 
-fn resolve_caller_path(input: &str, target: &DaemonTarget) -> String {
+pub(crate) fn resolve_caller_path(input: &str, target: &DaemonTarget) -> String {
     if matches!(target, DaemonTarget::Instance { .. })
         && input != "~"
         && !input.starts_with("~/")
