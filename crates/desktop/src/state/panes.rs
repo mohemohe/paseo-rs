@@ -331,7 +331,7 @@ impl WorkspaceLayout {
 
     /// Prune only panes that lost their last tab. A workspace's implicit
     /// empty composer can already occupy a pane without any explicit slots.
-    pub(crate) fn update_panes(&mut self, mut update: impl FnMut(&mut Pane)) {
+    pub(crate) fn update_panes(&mut self, mut update: impl FnMut(&mut Pane)) -> Vec<u64> {
         let mut emptied = Vec::new();
         self.root.for_each_pane_mut(&mut |pane| {
             let occupied = !pane.slots.is_empty();
@@ -341,9 +341,10 @@ impl WorkspaceLayout {
                 emptied.push(pane.id);
             }
         });
-        for id in emptied {
+        for &id in &emptied {
             self.remove_pane(id);
         }
+        emptied
     }
 
     pub(super) fn prune_empty(&mut self) {
@@ -505,7 +506,8 @@ impl State {
             PaneDirection::Down => SplitDirection::Vertical,
             _ => return false,
         };
-        let Some(layout) = self.workspace_tabs.get_mut(&self.selected_workspace) else {
+        let workspace = self.selected_workspace.clone();
+        let Some(layout) = self.workspace_tabs.get_mut(&workspace) else {
             return false;
         };
         let max = layout.root.max_id();
@@ -534,6 +536,8 @@ impl State {
                 }
             }
         }
+        // The new id may have belonged to a closed pane; do not inherit its density (#549).
+        self.forget_pane_toolbar_density(&workspace, max + 1);
         self.workspace_tabs
             .get_mut(&self.selected_workspace)
             .unwrap()
@@ -612,7 +616,8 @@ impl State {
             .unwrap();
         let source = layout.focused_pane_id;
         let slot = layout.focused_mut().detach(index);
-        if layout.focused().slots.is_empty() {
+        let emptied = layout.focused().slots.is_empty();
+        if emptied {
             layout.remove_pane(source);
         }
         layout.focused_pane_id = target;
@@ -623,6 +628,10 @@ impl State {
         }
         pane.slots.push(slot.clone());
         pane.select(Some(slot));
+        if emptied {
+            let ws = self.selected_workspace.clone();
+            self.forget_pane_toolbar_density(&ws, source);
+        }
         self.pane_changed();
         true
     }
@@ -638,11 +647,14 @@ impl State {
         if placeholder.is_none() && !layout.focused().slots.is_empty() {
             return crate::tab_menu::request_pane_close(self);
         }
-        let layout = self
-            .workspace_tabs
-            .get_mut(&self.selected_workspace)
-            .unwrap();
-        layout.remove_pane(layout.focused_pane_id);
+        let workspace = self.selected_workspace.clone();
+        let removed = {
+            let layout = self.workspace_tabs.get_mut(&workspace).unwrap();
+            layout.remove_pane(layout.focused_pane_id)
+        };
+        if let Some(pane) = removed {
+            self.forget_pane_toolbar_density(&workspace, pane.id);
+        }
         if let Some(key) = placeholder {
             self.compose.forget_draft(&key);
         }

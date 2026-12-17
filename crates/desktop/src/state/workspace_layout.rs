@@ -231,6 +231,13 @@ impl State {
             .insert((workspace_id.to_owned(), pane), density);
     }
 
+    /// Drops a closed pane's density so a later pane reusing its id starts neutral (#549).
+    pub(crate) fn forget_pane_toolbar_density(&mut self, workspace_id: &str, pane: u64) {
+        self.layout
+            .pane_toolbar_density
+            .remove(&(workspace_id.to_owned(), pane));
+    }
+
     pub(crate) fn set_layout_store_path(&mut self, path: impl Into<PathBuf>) {
         self.layout.focus = None;
         self.layout.pending_path = Some(path.into());
@@ -423,9 +430,12 @@ impl State {
             *previous = layout;
         }
         // Webviews open each tab through its own host's proxy; restore also needs the proxy
-        // routes for hosts other than the displayed one.
+        // routes for hosts other than the displayed one. Until a host's features and connection
+        // state arrive its tab stays pending rather than loading against this Mac's loopback (#652).
         for host in restored_hosts {
-            self.ensure_browser_proxy_for_host(&host);
+            if !self.ensure_browser_proxy_for_host(&host) {
+                self.pending_browser_proxy_hosts.insert(host);
+            }
         }
         !self.layout.explicit
     }
@@ -988,6 +998,123 @@ mod tests {
         let restored = restart();
         assert_eq!(restored.browsers[&browser_id].server_id, "peer");
         assert!(restored.browser_proxies.contains_key("peer"));
+    }
+
+    #[test]
+    fn closing_a_pane_forgets_its_toolbar_density() {
+        let mut s = State::default();
+        assert!(s.split_pane(PaneDirection::Right));
+        assert_eq!(s.selected_workspace_layout().unwrap().focused_pane_id, 1);
+        s.set_pane_toolbar_density(A, 1, crate::composer::Density::Compact);
+
+        assert!(s.close_pane());
+        assert_eq!(s.pane_toolbar_density(A, 1), None);
+
+        // The next split reuses the freed id; it must not inherit the old density.
+        assert!(s.split_pane(PaneDirection::Right));
+        assert_eq!(s.selected_workspace_layout().unwrap().focused_pane_id, 1);
+        assert_eq!(s.pane_toolbar_density(A, 1), None);
+    }
+
+    #[test]
+    fn browser_restore_retries_proxy_when_host_features_arrive() {
+        let capable: BTreeSet<String> =
+            ["networkTunnel".into(), "routedNetworkTunnel".into()].into();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-layout.json");
+        let restart = |ready: bool| {
+            let mut s = State::default();
+            let mut rows = s.workspaces.clone();
+            let (commands, _received) = std::sync::mpsc::channel();
+            s.live_mode = true;
+            s.bridge_commands = Some(commands);
+            s.connection = ConnectionStatus::Connected {
+                endpoint: "manager".into(),
+            };
+            s.browser_proxy_connect_listen =
+                Some(crate::bridge::ConnectListen::new("http://127.0.0.1:6767"));
+            s.browser_proxy_home = Some(std::env::temp_dir());
+            crate::state::apply_server_info(
+                &mut s,
+                ServerInfoView {
+                    server_id: "manager".into(),
+                    features: capable.clone(),
+                    ..Default::default()
+                },
+                ServerInfoRole::Manager,
+            );
+            if ready {
+                s.connected_hosts = vec![
+                    serde_json::from_value(serde_json::json!({
+                        "registrationId": "reg-peer", "serverId": "peer", "label": "peer",
+                        "source": {"id": "test", "key": "test"}, "metadata": {}, "enabled": true,
+                        "status": "online", "targetDescription": "remote",
+                        "lastOnlineAt": null, "nextRetryAt": null, "error": null
+                    }))
+                    .unwrap(),
+                ];
+                s.remote_host_features
+                    .insert("peer".into(), capable.clone());
+            }
+            s.set_layout_store_path(&path);
+            s.connect_layout("manager", "local mock endpoint");
+            rows[0].server_id = "manager".into();
+            s.replace_live_workspaces(rows);
+            s
+        };
+        let mut s = restart(true);
+        assert!(s.open_browser_tab_for_host("peer", Some("http://127.0.0.1:8080/".into())));
+        let ActiveTab::Other(WorkspaceTab::Browser { browser_id }) = s.active_tab.clone() else {
+            panic!("expected active browser");
+        };
+        s.flush_layout();
+
+        // Restoring before the host's features and connection state arrive cannot proxy it yet.
+        let mut restored = restart(false);
+        restored.browser_webview_available = true;
+        assert_eq!(restored.browsers[&browser_id].server_id, "peer");
+        assert!(!restored.browser_proxies.contains_key("peer"));
+        assert!(restored.pending_browser_proxy_hosts.contains("peer"));
+        let mut rt = rune::Runtime::new(
+            restored,
+            crate::view,
+            (1280.0, 800.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let tabs = crate::browser_tabs::tab_views(&rt);
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(
+            tabs[0].rect, None,
+            "the pending tab does not get a live viewport that would load locally"
+        );
+
+        // Once they arrive, the retry establishes the proxy and clears the pending entry.
+        rt.update(|state, _| {
+            state
+                .remote_host_features
+                .insert("peer".into(), capable.clone());
+            state.connected_hosts = vec![
+                serde_json::from_value(serde_json::json!({
+                    "registrationId": "reg-peer", "serverId": "peer", "label": "peer",
+                    "source": {"id": "test", "key": "test"}, "metadata": {}, "enabled": true,
+                    "status": "online", "targetDescription": "remote",
+                    "lastOnlineAt": null, "nextRetryAt": null, "error": null
+                }))
+                .unwrap(),
+            ];
+            state.retry_pending_browser_proxies();
+        });
+        rt.frame(1.0 / 60.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.browser_proxies.contains_key("peer"));
+        assert!(!rt.state.pending_browser_proxy_hosts.contains("peer"));
+        assert!(
+            crate::browser_tabs::tab_views(&rt)[0].rect.is_some(),
+            "the tab loads once its host's proxy is established"
+        );
     }
 
     #[test]

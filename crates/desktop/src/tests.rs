@@ -6140,6 +6140,52 @@ fn stale_routed_handshake_does_not_replace_the_manager_or_clear_the_pending_host
 }
 
 #[test]
+fn host_directory_fetch_includes_the_manager_while_another_host_is_displayed() {
+    use crate::state::{ConnectionStatus, ServerInfoView};
+    let (commands, received) = std::sync::mpsc::channel();
+    let mut state = State::default();
+    state.live_mode = true;
+    state.connection = ConnectionStatus::Connected {
+        endpoint: "test".into(),
+    };
+    state.bridge_commands = Some(commands);
+    state.server_info = Some(ServerInfoView {
+        server_id: "manager".into(),
+        ..Default::default()
+    });
+    state.connected_hosts = crate::state::sample_connected_hosts();
+    let online = state
+        .connected_hosts
+        .iter()
+        .find(|host| host.status == paseo_protocol::HostStatus::Online)
+        .and_then(|host| host.server_id.as_option().cloned())
+        .expect("online sample host");
+
+    // The displayed manager is read through its own session, not the host directory list.
+    state.fetch_host_workspace_directories();
+    let targets: Vec<_> = received
+        .try_iter()
+        .filter_map(|command| match command {
+            BridgeCommand::FetchHostWorkspaceDirectory { server_id } => Some(server_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(targets, [online.clone()]);
+
+    // While a connected host is displayed, the manager's saved snapshot is refreshed too (#622).
+    state.active_host = Some(online);
+    state.fetch_host_workspace_directories();
+    let targets: Vec<_> = received
+        .try_iter()
+        .filter_map(|command| match command {
+            BridgeCommand::FetchHostWorkspaceDirectory { server_id } => Some(server_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(targets, ["manager"]);
+}
+
+#[test]
 fn choosing_another_hosts_workspace_switches_host_and_selects_it_after_directory() {
     let (commands, received) = std::sync::mpsc::channel();
     let (events, event_rx) = std::sync::mpsc::channel();

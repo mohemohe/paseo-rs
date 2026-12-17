@@ -1934,6 +1934,8 @@ pub struct State {
         BTreeMap<String, std::sync::Arc<crate::browser_proxy::host::HostBrowserProxy>>,
     /// Daemon features of remote hosts learned while reading their agents (browser routing).
     pub(crate) remote_host_features: BTreeMap<String, BTreeSet<String>>,
+    /// Hosts whose restored browser tabs still need a proxy once features or connection state arrive (#652).
+    pub(crate) pending_browser_proxy_hosts: BTreeSet<String>,
     pub(crate) browser_proxy_connect_listen: Option<crate::bridge::ConnectListen>,
     pub(crate) browser_proxy_server_id: Option<String>,
     pub(crate) browser_proxy_home: Option<std::path::PathBuf>,
@@ -2448,6 +2450,7 @@ impl Default for State {
             active_host: None,
             host_directories: BTreeMap::new(),
             remote_host_features: BTreeMap::new(),
+            pending_browser_proxy_hosts: BTreeSet::new(),
             pending_host_workspace: None,
             pending_host_switch: None,
             next_host_switch: 1,
@@ -3027,8 +3030,9 @@ impl State {
             self.ensure_explorer_root();
         }
         let mut changed = false;
-        for layout in self.workspace_tabs.values_mut() {
-            layout.update_panes(|pane| {
+        let mut removed_panes = Vec::new();
+        for (workspace, layout) in self.workspace_tabs.iter_mut() {
+            for pane in layout.update_panes(|pane| {
                 let previous = pane.slots.len();
                 pane.slots.retain(|tab| {
                     !matches!(tab,
@@ -3037,7 +3041,12 @@ impl State {
                     )
                 });
                 changed |= previous != pane.slots.len();
-            });
+            }) {
+                removed_panes.push((workspace.clone(), pane));
+            }
+        }
+        for (workspace, pane) in removed_panes {
+            self.forget_pane_toolbar_density(&workspace, pane);
         }
         if changed {
             self.layout.dirty = true;
@@ -4050,6 +4059,15 @@ impl State {
             // for a host without live subscriptions or while the stream is reconnecting (#533).
             return;
         }
+        if view
+            .error
+            .as_deref()
+            .is_some_and(crate::bridge::agent_not_found)
+        {
+            // The host said the agent no longer exists; automatic reads would only repeat
+            // that failure. A manual retry clears the error and reads again (#653).
+            return;
+        }
         if view.loading {
             // The in-flight read may predate an attention change made while hidden, so
             // re-read once it ends (#528).
@@ -4150,6 +4168,7 @@ impl State {
         {
             self.remote_host_features
                 .insert(server_id.clone(), features.clone());
+            self.retry_pending_browser_proxies();
         }
         let Some(view) = self.remote_agent.as_mut() else {
             return;
@@ -4316,6 +4335,7 @@ impl State {
         {
             self.remote_host_features
                 .insert(server_id.to_owned(), features.clone());
+            self.retry_pending_browser_proxies();
         }
         let mut replaced = false;
         {
@@ -4903,6 +4923,7 @@ impl State {
         self.prune_workspace_browsers(false);
         let mut focus_changed = false;
         let mut promoted = false;
+        let mut removed_panes = Vec::new();
         let displayed_host = displayed_host_id(self);
         for workspace in &self.workspaces {
             let layout = self.workspace_tabs.entry(workspace.id.clone()).or_default();
@@ -4917,7 +4938,7 @@ impl State {
                 .collect::<BTreeSet<_>>();
             let old_focus = layout.focused_pane_id;
             let old_selection = layout.focused().selected.clone();
-            layout.update_panes(|pane| {
+            for pane in layout.update_panes(|pane| {
                 pane.slots.retain_mut(|slot| match slot {
                     WorkspaceTabSlot::Agent(id) => missing.remove(id.as_str()),
                     WorkspaceTabSlot::PendingAgent(id) => {
@@ -4951,7 +4972,9 @@ impl State {
                     }
                     WorkspaceTabSlot::Other(_) => true,
                 });
-            });
+            }) {
+                removed_panes.push((workspace.id.clone(), pane));
+            }
             // Wait for the create response to identify which upsert belongs
             // in a draft slot, even when its pane has lost focus.
             if !self
@@ -4976,6 +4999,9 @@ impl State {
             focus_changed |= workspace.id == self.selected_workspace
                 && (old_focus != layout.focused_pane_id
                     || old_selection != layout.focused().selected);
+        }
+        for (workspace, pane) in removed_panes {
+            self.forget_pane_toolbar_density(&workspace, pane);
         }
         if let Some((ws, id)) = &self.layout.maximized_pane
             && self
@@ -7212,6 +7238,8 @@ pub(crate) fn apply_server_info(state: &mut State, info: ServerInfoView, role: S
         state.host_providers = None;
         state.provider_settings = ProviderSettings::default();
     }
+    // A handshake can bring the features a pending restored browser tab needs (#652).
+    state.retry_pending_browser_proxies();
 }
 
 fn apply_daemon_handshake(state: &mut State, info: &ServerInfoView, changed_host: bool) {
@@ -7712,6 +7740,7 @@ pub(crate) fn finish_workspace_tab_close(state: &mut State, tab: &WorkspaceTab) 
     let Some(layout) = state.workspace_tabs.get_mut(&state.selected_workspace) else {
         return;
     };
+    let pane_id = layout.focused_pane_id;
     let tabs = &mut layout.focused_mut().slots;
     let Some(index) = tabs
         .iter()
@@ -7739,7 +7768,9 @@ pub(crate) fn finish_workspace_tab_close(state: &mut State, tab: &WorkspaceTab) 
             _ => ActiveTab::Agent,
         };
     }
-    if tabs.is_empty() && layout.remove_pane(layout.focused_pane_id).is_some() {
+    if tabs.is_empty() && layout.remove_pane(pane_id).is_some() {
+        let workspace = state.selected_workspace.clone();
+        state.forget_pane_toolbar_density(&workspace, pane_id);
         state.pane_changed();
     }
     state.sync_composer_owner();

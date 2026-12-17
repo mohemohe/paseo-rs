@@ -70,7 +70,14 @@ impl State {
     }
 
     pub(super) fn remove_browser(&mut self, id: &str) {
-        self.browsers.remove(id);
+        if let Some(host) = self.browsers.remove(id).map(|browser| browser.server_id)
+            && !self
+                .browsers
+                .values()
+                .any(|browser| browser.server_id == host)
+        {
+            self.pending_browser_proxy_hosts.remove(&host);
+        }
         self.browser_tab_closed(id);
         self.browser_tabs.borrow_mut().remove(id);
     }

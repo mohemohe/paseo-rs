@@ -144,7 +144,10 @@ impl State {
     pub(crate) fn ensure_browser_proxy_for_host(&mut self, server_id: &str) -> bool {
         let host = self.resolve_browser_host(server_id);
         match self.host_browser_routing(&host) {
-            HostBrowserRouting::Local => true,
+            HostBrowserRouting::Local => {
+                self.pending_browser_proxy_hosts.remove(&host);
+                true
+            }
             routing if !routing.is_remote_supported() => false,
             _ => {
                 let (Some(connect_listen), Some(home)) = (
@@ -167,6 +170,7 @@ impl State {
                         };
                         self.browser_proxies.insert(host.clone(), proxy);
                         self.browser_tabs.borrow_mut().set_proxy(&host, Some(route));
+                        self.pending_browser_proxy_hosts.remove(&host);
                         true
                     }
                     Err(_) => {
@@ -175,6 +179,28 @@ impl State {
                         false
                     }
                 }
+            }
+        }
+    }
+
+    /// Retries restored browser tabs whose host features or connection state were not known
+    /// yet when the layout was restored (#652). Hosts that still cannot be proxied stay pending
+    /// so their tabs keep waiting instead of loading against this Mac's loopback.
+    pub(crate) fn retry_pending_browser_proxies(&mut self) {
+        if self.pending_browser_proxy_hosts.is_empty() {
+            return;
+        }
+        let hosts = std::mem::take(&mut self.pending_browser_proxy_hosts);
+        for host in hosts {
+            if !self
+                .browsers
+                .values()
+                .any(|browser| browser.server_id == host)
+            {
+                continue;
+            }
+            if !self.ensure_browser_proxy_for_host(&host) {
+                self.pending_browser_proxy_hosts.insert(host);
             }
         }
     }
