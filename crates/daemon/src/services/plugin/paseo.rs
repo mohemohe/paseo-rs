@@ -935,7 +935,7 @@ impl HostScope {
         }
         let ctx = self.ctx.clone();
         let route_id = self.route_id.clone();
-        let _ = self.handle.spawn(async move {
+        drop(self.handle.spawn(async move {
             ctx.hosts
                 .close(
                     &ctx,
@@ -945,7 +945,7 @@ impl HostScope {
                     },
                 )
                 .await;
-        });
+        }));
         for (deliver, delivery) in actions {
             deliver(delivery);
         }
@@ -2084,7 +2084,7 @@ enum RequestStream {
     Local {
         frames: mpsc::Receiver<OutboundFrame>,
         _cancel: watch::Sender<bool>,
-        _session: SessionContext,
+        _session: Box<SessionContext>,
     },
     Remote {
         scope: Arc<HostScope>,
@@ -2145,7 +2145,7 @@ async fn start_request(
             Ok(RequestStream::Local {
                 frames,
                 _cancel: cancel,
-                _session: ctx,
+                _session: Box::new(ctx),
             })
         }
         Backend::Host(scope) => {
