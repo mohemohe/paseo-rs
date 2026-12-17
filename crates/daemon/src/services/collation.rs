@@ -18,6 +18,10 @@ fn read_host_locale() -> Locale {
         .unwrap_or(Locale::UNKNOWN)
 }
 
+fn build_collator(locale: Locale) -> CollatorBorrowed<'static> {
+    Collator::try_new(locale.into(), Default::default()).expect("compiled ICU collation data")
+}
+
 // Matches upstream `String(left).localeCompare(String(right))`: no case folding,
 // so ICU's default tertiary strength orders lowercase before uppercase.
 pub fn compare_names(a: &str, b: &str) -> Ordering {
@@ -26,32 +30,37 @@ pub fn compare_names(a: &str, b: &str) -> Ordering {
 
 pub fn compare_strings(a: &str, b: &str) -> Ordering {
     static COLLATOR: OnceLock<CollatorBorrowed<'static>> = OnceLock::new();
-    let collator = COLLATOR.get_or_init(|| {
-        Collator::try_new(host_locale().clone().into(), Default::default())
-            .expect("compiled ICU collation data")
-    });
+    let collator = COLLATOR.get_or_init(|| build_collator(host_locale().clone()));
     collator.compare(a, b)
+}
+
+#[cfg(test)]
+fn compare_names_in(locale: &str, a: &str, b: &str) -> Ordering {
+    let locale: Locale = locale.parse().expect("valid test locale");
+    build_collator(locale).compare(a, b)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const TEST_LOCALE: &str = "en-US";
+
     #[test]
     fn names_group_accents_and_order_case_tertiary() {
-        assert_eq!(compare_names("a", "B"), Ordering::Less);
-        assert_eq!(compare_names("B", "c"), Ordering::Less);
-        assert_eq!(compare_names("b", "B"), Ordering::Less);
-        assert_eq!(compare_names("B", "b"), Ordering::Greater);
-        assert_eq!(compare_names("B", "B"), Ordering::Equal);
-        assert_eq!(compare_names("e", "é"), Ordering::Less);
-        assert_eq!(compare_names("é", "f"), Ordering::Less);
+        assert_eq!(compare_names_in(TEST_LOCALE, "a", "B"), Ordering::Less);
+        assert_eq!(compare_names_in(TEST_LOCALE, "B", "c"), Ordering::Less);
+        assert_eq!(compare_names_in(TEST_LOCALE, "b", "B"), Ordering::Less);
+        assert_eq!(compare_names_in(TEST_LOCALE, "B", "b"), Ordering::Greater);
+        assert_eq!(compare_names_in(TEST_LOCALE, "B", "B"), Ordering::Equal);
+        assert_eq!(compare_names_in(TEST_LOCALE, "e", "é"), Ordering::Less);
+        assert_eq!(compare_names_in(TEST_LOCALE, "é", "f"), Ordering::Less);
     }
 
     #[test]
     fn mixed_case_names_sort_like_locale_compare() {
         let mut names = ["B", "a", "b", "A", "c", "C"];
-        names.sort_by(|a, b| compare_names(a, b));
+        names.sort_by(|a, b| compare_names_in(TEST_LOCALE, a, b));
         assert_eq!(names, ["a", "A", "b", "B", "c", "C"]);
     }
 }
