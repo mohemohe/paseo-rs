@@ -285,6 +285,40 @@ mod tests {
     }
 
     #[test]
+    fn bundled_plugin_icon_names() {
+        assert_eq!(icons::named("BookOpen").name, icons::BOOK_OPEN.name);
+        for symbol in [
+            &icons::EXTERNAL_LINK,
+            &icons::DISCORD,
+            &icons::GITHUB,
+            &icons::KEYBOARD,
+            &icons::GIFT,
+            &icons::ACTIVITY,
+            &icons::FILE_PLUS,
+            &icons::EYE_OFF,
+            &icons::TRASH_2,
+            &icons::CODE,
+            &icons::HAMMER,
+            &icons::FLASK_CONICAL,
+            &icons::TEST_TUBE,
+            &icons::MICROSCOPE,
+            &icons::FEATHER,
+            &icons::BOOK_OPEN,
+            &icons::ROCKET,
+            &icons::PACKAGE,
+            &icons::BOXES,
+            &icons::DATABASE,
+            &icons::CPU,
+            &icons::CLOUD,
+            &icons::LAYERS,
+            &icons::COMPASS,
+        ] {
+            let name = symbol.name.trim_start_matches("lucide-");
+            assert_eq!(icons::named(name).name, symbol.name);
+        }
+    }
+
+    #[test]
     fn named_icons() {
         for name in ["rotate-ccw-clock", "RotateCcwClock"] {
             assert_eq!(icons::named(name).name, icons::ROTATE_CCW_CLOCK.name);
