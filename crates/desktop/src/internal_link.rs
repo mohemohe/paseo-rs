@@ -34,7 +34,23 @@ pub fn parse_agent_link(url: &str) -> Option<AgentLink> {
     {
         return None;
     }
-    let mut segments = path.split('/').filter(|s| !s.is_empty());
+    // Empty segments count when resolving "..", even though routing ignores them.
+    let mut normalized = Vec::new();
+    for segment in path.split('/') {
+        if segment == "." || segment.eq_ignore_ascii_case("%2e") {
+            continue;
+        }
+        if segment == ".."
+            || segment.eq_ignore_ascii_case(".%2e")
+            || segment.eq_ignore_ascii_case("%2e.")
+            || segment.eq_ignore_ascii_case("%2e%2e")
+        {
+            normalized.pop();
+        } else {
+            normalized.push(segment);
+        }
+    }
+    let mut segments = normalized.into_iter().filter(|s| !s.is_empty());
     let server_id = decode_id(segments.next()?)?;
     if segments.next()? != "agent" {
         return None;
@@ -115,6 +131,12 @@ mod tests {
     #[test]
     fn agent_link_round_trip() {
         for (url, server, agent) in [
+            ("paseo://h/s/agent/abc/.", "s", "abc"),
+            ("paseo://h/s/agent/abc/%2E", "s", "abc"),
+            ("paseo://h/s/agent/x/../abc", "s", "abc"),
+            ("paseo://h/s/agent/x/%2E%2e/abc", "s", "abc"),
+            ("paseo://h/s/agent/abc//.%2e", "s", "abc"),
+            ("paseo://h/s/agent/x/%2e./abc", "s", "abc"),
             ("paseo://h/server/agent/abc", "server", "abc"),
             (
                 "PASEO://H//%20a%2Fb/agent//%E9%9B%AA+%252F%20/?#",
@@ -135,6 +157,7 @@ mod tests {
     #[test]
     fn rejects_invalid_or_unsupported_links() {
         for url in [
+            "paseo://h/s/agent/abc/..",
             "https://h/s/agent/a",
             "paseo://app/s/agent/a",
             "paseo://u@h/s/agent/a",
