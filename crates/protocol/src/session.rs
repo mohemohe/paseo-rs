@@ -3072,7 +3072,7 @@ pub struct ActivityLogPayload {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subscription_id: Option<String>,
     pub id: String,
-    pub timestamp: crate::validated::IsoDateTimeString,
+    pub timestamp: String,
     #[serde(rename = "type")]
     pub kind: ActivityLogEntryType,
     pub content: String,
@@ -3082,7 +3082,7 @@ pub struct ActivityLogPayload {
 
 fn deserialize_activity_timestamp<'de, D: Deserializer<'de>>(
     deserializer: D,
-) -> Result<crate::validated::IsoDateTimeString, D::Error> {
+) -> Result<String, D::Error> {
     use serde::de::Error;
 
     let timestamp = match Value::deserialize(deserializer)? {
@@ -3092,7 +3092,10 @@ fn deserialize_activity_timestamp<'de, D: Deserializer<'de>>(
             let millis = number
                 .as_f64()
                 .ok_or_else(|| D::Error::custom("invalid epoch millis"))?;
-            iso8601_utc_from_unix_ms(millis as i64)
+            if millis.abs() > 8_640_000_000_000_000.0 {
+                return Err(D::Error::custom("epoch millis outside JS Date range"));
+            }
+            return Ok(iso8601_utc_from_unix_ms(millis as i64));
         }
         _ => {
             return Err(D::Error::custom(
@@ -3100,7 +3103,9 @@ fn deserialize_activity_timestamp<'de, D: Deserializer<'de>>(
             ));
         }
     };
-    crate::validated::IsoDateTimeString::new(timestamp).map_err(D::Error::custom)
+    crate::validated::IsoDateTimeString::new(timestamp)
+        .map(String::from)
+        .map_err(D::Error::custom)
 }
 
 // Same UTC conversion as the daemon router.
@@ -3113,8 +3118,13 @@ fn iso8601_utc_from_unix_ms(milliseconds: i64) -> String {
     let hour = seconds_of_day / 3_600;
     let minute = seconds_of_day % 3_600 / 60;
     let second = seconds_of_day % 60;
+    let year = if (0..=9999).contains(&year) {
+        format!("{year:04}")
+    } else {
+        format!("{year:+07}")
+    };
     format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        "{}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
         year, month, day, hour, minute, second, milliseconds
     )
 }
@@ -3145,7 +3155,7 @@ impl<'de> Deserialize<'de> for ActivityLogPayload {
             subscription_id: Option<String>,
             id: String,
             #[serde(deserialize_with = "deserialize_activity_timestamp")]
-            timestamp: crate::validated::IsoDateTimeString,
+            timestamp: String,
             #[serde(rename = "type")]
             kind: ActivityLogEntryType,
             content: String,
@@ -6254,6 +6264,26 @@ mod daemon_ops {
 mod activity_log {
     use super::ActivityLogPayload;
     use serde_json::{from_value, json, to_value};
+
+    #[test]
+    fn epoch_millis_cover_js_date_range() {
+        let decode = |ms: i64| {
+            from_value::<ActivityLogPayload>(json!({
+                "id": "log", "timestamp": ms, "type": "system", "content": "ready"
+            }))
+        };
+        let limit = 8_640_000_000_000_000_i64;
+        for (ms, iso) in [
+            (-limit, "-271821-04-20T00:00:00.000Z"),
+            (-62_167_219_200_001, "-000001-12-31T23:59:59.999Z"),
+            (253_402_300_800_000, "+010000-01-01T00:00:00.000Z"),
+            (limit, "+275760-09-13T00:00:00.000Z"),
+        ] {
+            assert_eq!(to_value(decode(ms).unwrap()).unwrap()["timestamp"], iso);
+        }
+        assert!(decode(-limit - 1).is_err());
+        assert!(decode(limit + 1).is_err());
+    }
 
     #[test]
     fn accepts_epoch_millis_and_preserves_iso_timestamp() {
