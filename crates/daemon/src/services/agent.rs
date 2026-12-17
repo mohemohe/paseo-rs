@@ -570,6 +570,44 @@ struct LiveAgentState {
     modes: Vec<paseo_protocol::AgentMode>,
 }
 
+impl LiveAgentState {
+    /// The prompts a started run consumed: the turn it names, every earlier prompt still
+    /// awaiting its start (the provider keeps stdin submission order and can merge them into
+    /// one run tagged with a later prompt id), and the turns a steer was steered into.
+    fn run_start_turns(&self, primary: &str) -> Vec<String> {
+        fn push_unique(turns: &mut Vec<String>, turn: &str) {
+            if !turns.iter().any(|known| known == turn) {
+                turns.push(turn.to_owned());
+            }
+        }
+        let mut turns = Vec::new();
+        push_unique(&mut turns, primary);
+        if let Some(position) = self
+            .pending_turn_ids
+            .iter()
+            .position(|pending| pending == primary)
+        {
+            for pending in self.pending_turn_ids.iter().take(position + 1) {
+                push_unique(&mut turns, pending);
+            }
+        }
+        let mut index = 0;
+        while index < turns.len() {
+            let turn = turns[index].clone();
+            index += 1;
+            if let Some(origin) = self.steer_origins.get(&turn) {
+                push_unique(&mut turns, origin);
+            }
+            for (steer, origin) in &self.steer_origins {
+                if origin == &turn {
+                    push_unique(&mut turns, steer);
+                }
+            }
+        }
+        turns
+    }
+}
+
 impl Clone for LiveAgentState {
     fn clone(&self) -> Self {
         Self {
@@ -6625,6 +6663,18 @@ async fn steering_turn(inner: &AgentServiceInner, agent_id: &str) -> Option<Stri
         .or_else(|| live.pending_turn_ids.front().cloned())
 }
 
+/// The run a steer joins. A submitted prompt still awaiting its start owns the next run:
+/// the active turn can already be interrupted or canceled on the provider side while its
+/// terminal event is still queued for the actor.
+async fn steered_run_turn(inner: &AgentServiceInner, agent_id: &str) -> Option<String> {
+    let state = inner.state.lock().await;
+    let live = state.live.get(agent_id)?;
+    live.pending_turn_ids
+        .front()
+        .cloned()
+        .or_else(|| live.active_turn.as_ref().map(|turn| turn.turn_id.clone()))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DirectPromptDisposition {
     /// The provider accepted the prompt as a new turn.
@@ -6679,7 +6729,7 @@ async fn dispatch_direct_prompt(
     let in_turn = matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
     let content = prompt.to_claude();
     if behavior == AgentActiveTurnBehavior::Steer && in_turn {
-        let turn = steering_turn(&inner, agent_id).await;
+        let turn = steered_run_turn(&inner, agent_id).await;
         return session
             .steer(content)
             .await
@@ -7160,20 +7210,25 @@ async fn update_live_agent_state(
     }
     match event {
         AgentStreamEvent::TurnStarted { turn_id, .. } => {
-            if let Some(id) = turn_id.as_ref() {
-                live.pending_turn_ids.retain(|pending| pending != id);
-            }
-            let id = turn_id.get_or_insert_with(|| {
-                live.pending_turn_ids
+            let id = match turn_id.as_ref() {
+                Some(id) => id.clone(),
+                None => live
+                    .pending_turn_ids
                     .pop_front()
                     .or_else(active)
-                    .unwrap_or_else(|| format!("autonomous-{}", uuid::Uuid::new_v4()))
-            });
+                    .unwrap_or_else(|| format!("autonomous-{}", uuid::Uuid::new_v4())),
+            };
+            *turn_id = Some(id.clone());
+            let started_turns = live.run_start_turns(&id);
+            live.pending_turn_ids
+                .retain(|pending| !started_turns.contains(pending));
             live.active_turn = Some(AgentActiveTurn {
-                turn_id: id.clone(),
+                turn_id: id,
                 started_at: RequiredNullable::value(timestamp.to_owned()),
             });
-            live.run_start_waiters.started(Some(id.as_str()));
+            for started_turn in &started_turns {
+                live.run_start_waiters.started(Some(started_turn.as_str()));
+            }
         }
         AgentStreamEvent::Timeline {
             turn_id: Some(id),
@@ -7925,7 +7980,7 @@ async fn flush_agent_queue(
         } else {
             let _publication = queue_publication(&inner, agent_id).await;
             let result = if urgency == Some(QueuedMessageUrgency::Steer) {
-                steered_turn = steering_turn(&inner, agent_id).await;
+                steered_turn = steered_run_turn(&inner, agent_id).await;
                 session.steer(text).await.map_err(|error| error.to_string())
             } else {
                 submit_turn(&inner, agent_id, session, text).await
@@ -8809,6 +8864,93 @@ mod tests {
             DirectDelivery::Background,
             DirectPromptDisposition::TurnStarted
         ));
+    }
+
+    #[tokio::test]
+    async fn merged_steer_run_start_resolves_pending_prompt_waiter() {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let inner = test_inner(home.path(), default_agent_resumer());
+        let agent_id = LIFECYCLE_AGENT;
+        {
+            let mut state = inner.state.lock().await;
+            let live = state.live.entry(agent_id.to_owned()).or_default();
+            live.active_turn = Some(AgentActiveTurn {
+                turn_id: "interrupted-turn".to_owned(),
+                started_at: RequiredNullable::value("2026-01-01T00:00:00.000Z".to_owned()),
+            });
+            live.pending_turn_ids.push_back("prompt-a".to_owned());
+        }
+        assert_eq!(
+            steered_run_turn(&inner, agent_id).await.as_deref(),
+            Some("prompt-a"),
+            "a steer must join the pending replacement prompt, not the stale active turn"
+        );
+        let waiter = {
+            let mut state = inner.state.lock().await;
+            let live = state.live.entry(agent_id.to_owned()).or_default();
+            live.steer_origins
+                .insert("steer-b".to_owned(), "prompt-a".to_owned());
+            live.run_start_waiters.register("prompt-a".to_owned())
+        };
+        let mut event = AgentStreamEvent::TurnStarted {
+            provider: "claude".to_owned(),
+            turn_id: Some("steer-b".to_owned()),
+        };
+        update_live_agent_state(
+            inner.clone(),
+            agent_id,
+            &mut event,
+            "2026-01-01T00:00:00.000Z",
+        )
+        .await;
+        assert_eq!(
+            run_start::wait_for_run_start(
+                waiter,
+                "claude",
+                agent_id,
+                std::time::Duration::from_secs(1)
+            )
+            .await,
+            Ok(())
+        );
+        {
+            let state = inner.state.lock().await;
+            assert!(
+                state
+                    .live
+                    .get(agent_id)
+                    .is_some_and(|live| live.pending_turn_ids.is_empty())
+            );
+        }
+
+        // A merged run that completes without TurnStarted still settles the prompt it consumed.
+        let waiter = {
+            let mut state = inner.state.lock().await;
+            let live = state.live.entry(agent_id.to_owned()).or_default();
+            live.pending_turn_ids.clear();
+            live.steer_origins.clear();
+            live.pending_turn_ids.push_back("prompt-a2".to_owned());
+            live.steer_origins
+                .insert("steer-b2".to_owned(), "prompt-a2".to_owned());
+            live.run_start_waiters.register("prompt-a2".to_owned())
+        };
+        let event = AgentStreamEvent::TurnCompleted {
+            provider: "claude".to_owned(),
+            turn_id: Some("steer-b2".to_owned()),
+            usage: None,
+            metrics: None,
+        };
+        messaging::settle_turn(&inner, agent_id, &event, false).await;
+        assert_eq!(
+            run_start::wait_for_run_start(
+                waiter,
+                "claude",
+                agent_id,
+                std::time::Duration::from_secs(1)
+            )
+            .await,
+            Ok(())
+        );
     }
 
     #[tokio::test]

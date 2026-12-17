@@ -669,15 +669,23 @@ pub(super) async fn settle_turn(
                 .canceled_by_stop(turn.as_deref(), stop_generation);
         }
     }
+    let completed = matches!(event, AgentStreamEvent::TurnCompleted { .. });
     let turn = if let Some(primary) = turn {
         let mut state = inner.state.lock().await;
-        Some(
-            state
-                .live
-                .entry(id.to_owned())
-                .or_default()
-                .settle_prompts(primary, in_turn),
-        )
+        let settlement = state
+            .live
+            .entry(id.to_owned())
+            .or_default()
+            .settle_prompts(primary, in_turn);
+        // A completed run that Claude named by a merged steer (or successor) also ran the
+        // prompt it was steered into, even when the provider never sent TurnStarted.
+        if completed && let Some(live) = state.live.get_mut(id) {
+            for settled_turn in &settlement.ids {
+                live.run_start_waiters
+                    .completed(Some(settled_turn.as_str()));
+            }
+        }
+        Some(settlement)
     } else {
         None
     };
