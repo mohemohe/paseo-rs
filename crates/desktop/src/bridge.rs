@@ -736,6 +736,7 @@ pub enum BridgeCommand {
         plugin_id: String,
     },
     PluginTimelineRows(crate::state::PluginRows),
+    PluginCompact(bool),
     PluginNavigation {
         sidebar_visible: bool,
         current_screen: Option<crate::state::PluginScreenRoute>,
@@ -954,6 +955,7 @@ impl std::fmt::Debug for BridgeCommand {
                 .debug_struct("FetchPluginLogs")
                 .field("plugin_id", plugin_id)
                 .finish(),
+            Self::PluginCompact(_) => formatter.write_str("PluginCompact"),
             Self::PluginNavigation { .. } => formatter.write_str("PluginNavigation"),
             Self::PluginTimelineRows(rows) => formatter
                 .debug_tuple("PluginTimelineRows")
@@ -4983,6 +4985,7 @@ fn drain_disconnected_commands(
             | Ok(BridgeCommand::DisablePlugin { .. })
             | Ok(BridgeCommand::ReloadPlugin { .. })
             | Ok(BridgeCommand::FetchPluginLogs { .. })
+            | Ok(BridgeCommand::PluginCompact(_))
             | Ok(BridgeCommand::PluginNavigation { .. })
             | Ok(BridgeCommand::PluginTimelineRows(_))
             | Ok(BridgeCommand::PluginWorkspaceInput { .. })
@@ -6920,6 +6923,11 @@ async fn run_connected(
                                 events,
                                 waker,
                             );
+                        }
+                        Ok(BridgeCommand::PluginCompact(compact)) => {
+                            if let Some(supervisor) = &plugin_panels {
+                                supervisor.send(PluginPanelCommand::CompactChanged(compact));
+                            }
                         }
                         Ok(BridgeCommand::PluginNavigation { sidebar_visible, current_screen }) => {
                             if let Some(supervisor) = &plugin_panels {

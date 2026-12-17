@@ -1433,6 +1433,7 @@ pub struct State {
     pub(crate) explorer_panels: BTreeMap<String, (String, PluginPanelTarget)>,
     pub(crate) plugin_rows: std::cell::RefCell<Vec<crate::view::session::PluginRow>>,
     pub(crate) plugin_navigation: std::cell::RefCell<(bool, Option<PluginScreenRoute>)>,
+    plugin_compact: std::cell::Cell<bool>,
     pub(crate) plugin_theme: std::cell::Cell<crate::theme::PluginTheme>,
     pub(crate) requested_rows: PluginRows,
     pub plugin_runtime_details: BTreeMap<String, PluginRuntimeDetails>,
@@ -1841,6 +1842,7 @@ impl Default for State {
             explorer_panels: BTreeMap::new(),
             plugin_rows: Default::default(),
             plugin_navigation: std::cell::RefCell::new((true, None)),
+            plugin_compact: Default::default(),
             plugin_theme: Default::default(),
             requested_rows: Default::default(),
             plugin_runtime_details: BTreeMap::new(),
@@ -2255,9 +2257,21 @@ impl State {
     }
 
     pub(crate) fn clear_plugin_snapshots(&mut self) {
+        self.plugin_compact.set(false);
         self.plugin_runtime_snapshots.clear();
         self.plugin_surfaces.clear();
         self.plugin_back_stack.clear();
+    }
+
+    pub(crate) fn sync_plugin_layout(&self, width: f32) {
+        let compact = crate::view::is_compact(width);
+        if self.plugin_compact.get() != compact
+            && self.is_connected()
+            && let Some(commands) = &self.bridge_commands
+            && commands.send(BridgeCommand::PluginCompact(compact)).is_ok()
+        {
+            self.plugin_compact.set(compact);
+        }
     }
 
     /// Reconcile page and layout changes even when no workspace is selected.
