@@ -259,6 +259,7 @@ esac"#,
             r#"[ "$*" = "-G work" ] || exit 1
 echo "HostName GitHub.COM.""#,
         ),
+        tea_program: "/nonexistent/paseo-tests/tea".into(),
         glab_program: script(
             dir,
             "glab",

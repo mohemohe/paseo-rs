@@ -84,12 +84,14 @@ impl Resolver {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn resolve(
         &self,
         url: &str,
         target: ForgeTarget,
         gh: &Path,
         glab: &Path,
+        tea: &Path,
         ssh: &Path,
         cwd: &Path,
     ) -> ForgeTarget {
@@ -127,18 +129,24 @@ impl Resolver {
                         cwd,
                         host: &resolved,
                     };
-                    let (github, gitlab) = std::thread::scope(|scope| {
+                    let (github, gitlab, family) = std::thread::scope(|scope| {
+                        let family = scope.spawn(|| super::gitea::probe(tea, cwd, &resolved));
                         let lab = scope.spawn(|| gitlab::auth_state(glab, cwd, &resolved));
                         (
                             self.github_auth(&cli) == ForgeAuthState::Authenticated,
                             matches!(lab.join(), Ok(ForgeAuthState::Authenticated)),
+                            family.join().ok().flatten(),
                         )
                     });
-                    match (github, gitlab) {
-                        (true, false) => Some(ForgeTarget::GitHub {
+                    match (github, gitlab, family) {
+                        (false, false, Some(brand)) => Some(ForgeTarget::Gitea {
+                            web_host: resolved.clone(),
+                            brand,
+                        }),
+                        (true, false, None) => Some(ForgeTarget::GitHub {
                             web_host: resolved.clone(),
                         }),
-                        (false, true) => Some(ForgeTarget::GitLab {
+                        (false, true, None) => Some(ForgeTarget::GitLab {
                             web_host: resolved.clone(),
                         }),
                         _ => None,

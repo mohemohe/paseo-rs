@@ -1,6 +1,9 @@
 //! `checkout_*` request handlers (upstream v0.20.3
 //! `session/checkout/checkout-session.ts`).
 
+mod check_details;
+mod pr_actions;
+
 use std::sync::Arc;
 
 use paseo_core::registry::{RegistryPaths, WorkspaceKind, WorkspaceRegistry};

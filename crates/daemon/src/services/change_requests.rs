@@ -136,7 +136,6 @@ pub(crate) enum ActivityKind {
     InlineComment,
     Review,
     // GitHub reports approvals as reviews. Other forges can supply a separate event.
-    #[cfg(test)]
     Approval,
 }
 
@@ -146,7 +145,6 @@ impl ActivityKind {
             Self::Comment => "comment",
             Self::InlineComment => "inline comment",
             Self::Review => "review",
-            #[cfg(test)]
             Self::Approval => "approval",
         }
     }
@@ -162,6 +160,7 @@ pub(crate) struct ChangeRequestWatches {
     fetcher: Arc<dyn ChangeRequestFetcher>,
     sink: Arc<dyn ChangeRequestSink>,
     timing: WatchTiming,
+    other_poll_interval: Duration,
     state: Mutex<State>,
     // Withdrawal must also see rows whose queue admission is already in flight.
     handoffs: tokio::sync::RwLock<()>,
@@ -221,13 +220,18 @@ impl ChangeRequestWatches {
         paseo_home: PathBuf,
         fetcher: Arc<dyn ChangeRequestFetcher>,
         sink: Arc<dyn ChangeRequestSink>,
-        timing: WatchTiming,
+        timing: impl Into<Option<WatchTiming>>,
     ) -> Arc<Self> {
+        let timing = timing.into();
+        let other_poll_interval = timing
+            .as_ref()
+            .map_or(Duration::from_secs(20), |t| t.poll_interval);
         Arc::new(Self {
             file: paseo_home.join(WATCH_FILE),
             fetcher,
             sink,
-            timing,
+            timing: timing.unwrap_or_default(),
+            other_poll_interval,
             state: Mutex::default(),
             handoffs: Default::default(),
         })
@@ -310,7 +314,7 @@ impl ChangeRequestWatches {
         let mut state = self.state.lock().await;
         if !state.closed {
             for group in state.groups.values().cloned().collect::<Vec<_>>() {
-                if group.forge == "github" || group.pending_digest.is_some() {
+                if !group.watchers.is_empty() || group.pending_digest.is_some() {
                     self.start_worker(&mut state, group.address());
                 }
             }
@@ -346,12 +350,6 @@ impl ChangeRequestWatches {
         let cr = self.resolve(url).await?;
         let mut state = self.state.lock().await;
         state.check_open()?;
-        if cr.forge != "github" {
-            return Err(format!(
-                "Change request watches are not supported for {} yet.",
-                cr.forge
-            ));
-        }
         if let Some(group) = state.groups.get(&cr.url).filter(|g| !g.watchers.is_empty()) {
             if !is_active(agent_id) {
                 return Err(INACTIVE.into());
@@ -469,12 +467,16 @@ impl ChangeRequestWatches {
             wake.borrow_and_update();
             let group = state.groups.get(&cr.url);
             let registering = !state.workers[&cr.url].registrations.is_empty();
-            let active = group.filter(|g| g.forge == "github" && !g.watchers.is_empty());
+            let active = group.filter(|g| !g.watchers.is_empty());
             let seen = active.map(|g| g.seen_activity.iter().cloned().collect());
             let delay = if initial || registering {
                 this.timing.initial_delay
-            } else {
+            } else if cr.forge == "github" {
                 backoff.delay(this.timing.poll_interval)
+            } else {
+                backoff
+                    .delay(this.other_poll_interval)
+                    .min(Duration::from_secs(300))
             };
             let fetcher = this.fetcher.clone();
             let mut due = group.and_then(|g| g.pending_digest.as_ref()).map(|d| d.due);

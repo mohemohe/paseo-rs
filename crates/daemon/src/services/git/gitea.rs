@@ -1,0 +1,654 @@
+//! Gitea, Forgejo and Codeberg share tea credentials and REST shapes.
+use super::{
+    checkout_target::{local_branch, repository},
+    forge::{ForgeAuthState, ForgeSnapshot, compute_checks_status},
+    snapshot::GitFacts,
+};
+use crate::services::{
+    process::{CommandOutput, run_bounded},
+    workspace::remote::{normalize_host, parse_git_remote_location},
+};
+use paseo_core::workspace_provisioning::{ChangeRequestCheckoutTarget, CheckoutRef};
+use paseo_protocol::{
+    PullRequestCheck, PullRequestCheckStatus as Check, PullRequestMergeable as Mergeable,
+    PullRequestState, WorkspacePullRequest,
+    json::{JsonObject, OptionalNullable},
+};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::{fmt::Write, io, path::Path, time::Duration};
+
+pub(crate) struct Tea<'a> {
+    pub(crate) program: &'a Path,
+    pub(crate) cwd: &'a Path,
+}
+
+fn http_status(output: &CommandOutput) -> Option<u16> {
+    output
+        .stderr
+        .lines()
+        .chain(output.stdout.lines())
+        .find_map(|line| {
+            line.trim_start()
+                .strip_prefix("HTTP/")?
+                .split_whitespace()
+                .nth(1)?
+                .parse()
+                .ok()
+        })
+}
+
+fn normalized(host: &str) -> String {
+    let host = normalize_host(host);
+    let host = host
+        .strip_prefix('[')
+        .and_then(|s| s.split_once(']'))
+        .map_or(host.as_str(), |p| p.0);
+    host.parse::<std::net::Ipv6Addr>()
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|_| host.into())
+}
+
+impl Tea<'_> {
+    fn run(&self, args: &[&str]) -> io::Result<CommandOutput> {
+        run_bounded(
+            self.program,
+            args,
+            self.cwd,
+            &[("GIT_TERMINAL_PROMPT", "0")],
+            None,
+            Duration::from_secs(30),
+        )
+    }
+
+    fn login(&self, host: &str) -> Result<String, ForgeAuthState> {
+        use ForgeAuthState::{CliMissing, Unauthenticated};
+        let out = self
+            .run(&["login", "list", "-o", "json"])
+            .map_err(|err| match err.kind() {
+                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => CliMissing,
+                _ => Unauthenticated,
+            })?;
+        if !out.success {
+            return Err(Unauthenticated);
+        }
+        let logins: Vec<Value> = serde_json::from_str(&out.stdout).map_err(|_| Unauthenticated)?;
+        let host = normalized(host);
+        for login in logins {
+            let Some(name) = login["name"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let url = login["url"]
+                .as_str()
+                .and_then(|url| parse_git_remote_location(&format!("{url}/repo")));
+            if [
+                Some(name),
+                login["ssh_host"].as_str(),
+                url.as_ref().map(|v| v.host.as_str()),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|s| normalized(s) == host)
+            {
+                return Ok(name.into());
+            }
+        }
+        Err(Unauthenticated)
+    }
+
+    pub(crate) fn json<T: DeserializeOwned>(&self, args: &[&str]) -> Result<T, String> {
+        let out = self
+            .run(args)
+            .map_err(|e| format!("tea {} failed: {e}", args[0]))?;
+        // tea can exit successfully on HTTP errors and write headers to either stream.
+        if let Some(code) = http_status(&out).filter(|code| !(200..300).contains(code)) {
+            return Err(format!("Gitea API returned HTTP {code}"));
+        }
+        if !out.success {
+            return Err(format!("tea {} failed", args[0]));
+        }
+        let mut body = out.stdout.trim_start();
+        while body.starts_with("HTTP/") {
+            body = body
+                .split_once("\r\n\r\n")
+                .or_else(|| body.split_once("\n\n"))
+                .ok_or("Invalid tea HTTP response")?
+                .1
+                .trim_start();
+        }
+        serde_json::from_str(body).map_err(|e| format!("Invalid tea response: {e}"))
+    }
+
+    pub(crate) fn api<T: DeserializeOwned>(&self, login: &str, path: &str) -> Result<T, String> {
+        self.json(&["api", "--login", login, "-i", path])
+    }
+
+    fn view(&self, number: u64) -> Result<Value, String> {
+        let view: Value = self.json(&["pr", &number.to_string(), "-o", "json"])?;
+        if view["index"] != number {
+            return Err("Invalid Gitea PR number".into());
+        }
+        Ok(view)
+    }
+}
+
+pub(super) fn probe(program: &Path, cwd: &Path, host: &str) -> Option<&'static str> {
+    let tea = Tea { program, cwd };
+    let login = tea.login(host).ok()?;
+    Some(probe_brand(&tea, &login))
+}
+
+pub(crate) fn probe_brand(tea: &Tea<'_>, login: &str) -> &'static str {
+    let status = tea
+        .run(&["api", "--login", login, "-i", "/api/forgejo/v1/version"])
+        .ok()
+        .and_then(|out| http_status(&out));
+    if matches!(status, Some(200..=299)) {
+        "forgejo"
+    } else {
+        "gitea"
+    }
+}
+
+pub(crate) fn encode(value: &str) -> String {
+    let mut result = String::new();
+    for b in value.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            result.push(char::from(b));
+        } else {
+            write!(result, "%{b:02X}").unwrap();
+        }
+    }
+    result
+}
+
+pub(crate) fn repo_path(owner: &str, repo: &str) -> String {
+    format!("repos/{}/{}", encode(owner), encode(repo))
+}
+
+fn identity(url: &str) -> Option<(String, String)> {
+    let location = parse_git_remote_location(url)?;
+    let (project, _) = location.path.rsplit_once("/pulls/")?;
+    let (owner, repo) = project.rsplit_once('/')?;
+    Some((owner.rsplit('/').next()?.into(), repo.into()))
+}
+
+#[derive(Deserialize)]
+struct Pull {
+    number: u64,
+    html_url: String,
+    title: String,
+    state: String,
+    merged: Option<bool>,
+    draft: Option<bool>,
+    mergeable: Option<bool>,
+    head: Value,
+    base: Value,
+}
+
+impl Pull {
+    fn merged(&self) -> bool {
+        self.merged == Some(true) || self.state == "merged"
+    }
+
+    fn open(&self) -> bool {
+        !self.merged() && self.state == "open"
+    }
+
+    fn matches(&self, branch: &str, owner: &str) -> bool {
+        self.head["ref"] == branch
+            && self.head["repo"]["owner"]["login"]
+                .as_str()
+                .or_else(|| self.html_url.split("/pulls/").next()?.rsplit('/').nth(1))
+                == Some(owner)
+    }
+}
+
+impl Tea<'_> {
+    fn current(
+        &self,
+        login: &str,
+        path: &str,
+        owner: &str,
+        facts: &GitFacts,
+        default: Option<&str>,
+    ) -> Result<Option<Pull>, String> {
+        let Some(target) = &facts.pull_request_target else {
+            return Ok(None);
+        };
+        let branch = target.head_ref.as_str();
+        for page in 1..=4 {
+            let pulls: Vec<Pull> = self.api(
+                login,
+                &format!("{path}/pulls?state=open&limit=50&page={page}"),
+            )?;
+            let short = pulls.len() < 50;
+            if let Some(pr) = pulls
+                .into_iter()
+                .find(|p| p.open() && p.matches(branch, owner))
+            {
+                return Ok(Some(pr));
+            }
+            if short {
+                break;
+            }
+        }
+        let pulls: Vec<Pull> = self.api(
+            login,
+            &format!("{path}/pulls?state=all&sort=recentupdate&page=1&limit=50"),
+        )?;
+        let same_sha = |p: &Pull| {
+            facts
+                .head_sha
+                .as_ref()
+                .is_some_and(|sha| p.head["sha"] == *sha)
+        };
+        Ok(pulls
+            .into_iter()
+            .filter(|p| p.matches(branch, owner) || same_sha(p))
+            .min_by_key(|p| {
+                if p.open() {
+                    0
+                } else if same_sha(p) {
+                    1
+                } else {
+                    2
+                }
+            })
+            .filter(|p| {
+                p.open() || default != Some(facts.current_branch.as_deref().unwrap_or(branch))
+            }))
+    }
+}
+
+struct ActionLink {
+    origin: Option<String>,
+    run: u64,
+    job: bool,
+}
+
+fn action_link(value: &Value) -> Option<ActionLink> {
+    use paseo_core::http_url::parse_http_url;
+    let raw = value.as_str()?;
+    let base = parse_http_url("https://relative.invalid/").ok()?;
+    let url = base.join(raw).ok()?;
+    let origin = (url.origin() != base.origin()).then(|| url.origin().ascii_serialization());
+    let (_, suffix) = url.path().rsplit_once("/actions/runs/")?;
+    let suffix = suffix.strip_suffix('/').unwrap_or(suffix);
+    let (run, job) = match suffix.split_once("/jobs/") {
+        Some((run, job)) if !job.is_empty() && job.bytes().all(|b| b.is_ascii_digit()) => {
+            (run, true)
+        }
+        Some(_) => return None,
+        None => (suffix, false),
+    };
+    if !run.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(ActionLink {
+        origin,
+        run: run.parse().ok()?,
+        job,
+    })
+}
+
+// Select executions across all pages before deduplicating task IDs. The API
+// exposes no attempt number, so siblings in the winning execution all count.
+pub(super) fn check_sources<'a>(
+    statuses: &'a [Value],
+    tasks: &'a [Value],
+    sha: &str,
+) -> Vec<(&'a Value, bool)> {
+    let mut latest = HashMap::new();
+    let mut candidates = Vec::new();
+    for task in tasks {
+        let Some(id) = task["id"].as_u64() else {
+            continue;
+        };
+        if task["head_sha"] != sha || !task["status"].is_string() {
+            continue;
+        }
+        let field = |key: &str| task[key].as_str().filter(|s| !s.is_empty());
+        let link = action_link(&task["url"]);
+        let number = task["run_number"].as_u64();
+        let execution = if let Some(n) = number {
+            format!("number:{n}")
+        } else if let Some(link) = &link {
+            format!("run:{}", link.run)
+        } else if let Some(url) = field("url") {
+            format!("url:{url}")
+        } else {
+            format!("task:{id}")
+        };
+        let workflow = if let Some(key) = field("workflow_id") {
+            format!("workflow:{key}")
+        } else if let Some(name) = field("name").or_else(|| field("display_title")) {
+            format!("name:{name}")
+        } else {
+            execution.clone()
+        };
+        let time = task["created_at"]
+            .as_str()
+            .or_else(|| task["run_started_at"].as_str())
+            .and_then(crate::services::workspace::iso8601_to_unix_ms)
+            .unwrap_or_default();
+        let rank = (number.unwrap_or_default(), time, id);
+        let best = latest
+            .entry(workflow.clone())
+            .or_insert((rank, execution.clone()));
+        if rank > best.0 {
+            *best = (rank, execution.clone());
+        }
+        candidates.push((task, id, workflow, execution, link));
+    }
+
+    // Browser URLs embed the run ID, unrelated to the repository run_number.
+    let mut runs = HashSet::new();
+    let mut origins = HashSet::new();
+    let mut seen = HashSet::new();
+    let mut actions = Vec::new();
+    for (task, id, workflow, execution, link) in candidates {
+        if latest[&workflow].1 != execution {
+            continue;
+        }
+        if let Some(link) = link {
+            runs.insert(link.run);
+            origins.extend(link.origin);
+        }
+        if seen.insert(id) {
+            actions.push((task, true));
+        }
+    }
+    statuses
+        .iter()
+        .filter(|status| {
+            !action_link(&status["target_url"]).is_some_and(|link| {
+                link.job
+                    && runs.contains(&link.run)
+                    && link.origin.is_none_or(|origin| origins.contains(&origin))
+            })
+        })
+        .map(|status| (status, false))
+        .chain(actions)
+        .collect()
+}
+
+fn check(item: &Value, task: bool) -> Option<PullRequestCheck> {
+    let id = item["id"].as_u64()?;
+    let raw = item["status"].as_str()?.to_ascii_lowercase();
+    let status = match raw.as_str() {
+        "success" => Check::Success,
+        "failure" | "error" | "warning" | "failed" => Check::Failure,
+        "skipped" => Check::Skipped,
+        "cancelled" | "canceled" if task => Check::Cancelled,
+        _ => Check::Pending,
+    };
+    let traits = match raw.as_str() {
+        "warning" if !task => Some(vec!["warning".into()]),
+        "blocked" if task && item["need_approval"] == true => Some(vec!["action_required".into()]),
+        _ => None,
+    };
+    let name = if task {
+        ["name", "display_title", "workflow_id"]
+            .iter()
+            .find_map(|key| item[*key].as_str().filter(|s| !s.is_empty()))
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("actions-{id}"))
+    } else {
+        item["context"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("status-{id}"))
+    };
+    Some(PullRequestCheck {
+        name,
+        status,
+        traits,
+        url: item[if task { "url" } else { "target_url" }]
+            .as_str()
+            .map(str::to_owned)
+            .into(),
+        check_run_id: (!task).then_some(id),
+        workflow_run_id: task.then_some(id),
+        workflow: None,
+        duration: None,
+        extra: JsonObject::new(),
+    })
+}
+
+impl Tea<'_> {
+    fn checks(&self, login: &str, path: &str, sha: &str) -> Vec<PullRequestCheck> {
+        let combined: Value = self
+            .api(login, &format!("{path}/commits/{}/status", encode(sha)))
+            .unwrap_or_default();
+        let statuses = combined["statuses"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let mut matching = Vec::new();
+        let mut fetched = 0;
+        for page in 1..=5 {
+            let Ok(response) =
+                self.api::<Value>(login, &format!("{path}/actions/tasks?limit=50&page={page}"))
+            else {
+                break;
+            };
+            let Some(tasks) = response["workflow_runs"].as_array() else {
+                break;
+            };
+            matching.extend(tasks.iter().filter(|t| t["head_sha"] == sha).cloned());
+            fetched += tasks.len() as u64;
+            if tasks.is_empty()
+                || response["total_count"]
+                    .as_u64()
+                    .is_some_and(|n| n <= fetched)
+            {
+                break;
+            }
+        }
+        check_sources(statuses, &matching, sha)
+            .into_iter()
+            .filter_map(|(item, task)| check(item, task))
+            .collect()
+    }
+
+    fn status(&self, login: &str, pr: Pull, project: (&str, &str)) -> WorkspacePullRequest {
+        let (owner, repo) =
+            identity(&pr.html_url).unwrap_or_else(|| (project.0.into(), project.1.into()));
+        let merged = pr.merged();
+        let open = pr.open();
+        let title = pr.title.to_ascii_lowercase();
+        let draft = open
+            && pr.draft.unwrap_or_else(|| {
+                pr.mergeable != Some(true)
+                    && (title.starts_with("wip:") || title.starts_with("[wip]"))
+            });
+        let mergeable = match pr.mergeable {
+            Some(true) => Mergeable::Mergeable,
+            Some(false) if !draft => Mergeable::Conflicting,
+            _ => Mergeable::Unknown,
+        };
+        let mut extra = JsonObject::new();
+        extra.insert("projectPath".into(), json!(format!("{owner}/{repo}")));
+        extra.insert("forgeSpecific".into(), json!({
+            "forge":"gitea", "mergeable":pr.mergeable.unwrap_or(false), "hasMerged":merged, "ciStatus":null
+        }));
+        let sha = pr.head["sha"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| Some(self.view(pr.number).ok()?["headSha"].as_str()?.to_owned()));
+        let checks = if let Some(sha) = sha.filter(|s| !s.is_empty()) {
+            extra.insert("headSha".into(), json!(sha));
+            self.checks(login, &repo_path(&owner, &repo), &sha)
+        } else {
+            Vec::new()
+        };
+        WorkspacePullRequest {
+            number: Some(pr.number),
+            url: pr.html_url,
+            title: pr.title,
+            state: if merged {
+                PullRequestState::Merged
+            } else if open {
+                PullRequestState::Open
+            } else {
+                PullRequestState::Closed
+            },
+            base_ref_name: pr.base["ref"].as_str().unwrap_or_default().into(),
+            head_ref_name: pr.head["ref"].as_str().unwrap_or_default().into(),
+            is_merged: merged,
+            is_draft: Some(draft),
+            mergeable: Some(mergeable),
+            checks_status: Some(compute_checks_status(&checks)),
+            checks: Some(checks),
+            review_decision: OptionalNullable::Null,
+            repo_owner: Some(owner),
+            repo_name: Some(repo),
+            github: OptionalNullable::Missing,
+            extra,
+        }
+    }
+}
+
+pub(super) fn poll_status(
+    program: &Path,
+    cwd: &Path,
+    host: &str,
+    brand: &str,
+    facts: &GitFacts,
+) -> (ForgeSnapshot, Option<Option<String>>) {
+    let tea = Tea { program, cwd };
+    let login = match tea.login(host) {
+        Ok(name) => name,
+        Err(auth) => return (ForgeSnapshot::new(auth, Some(brand.into())), None),
+    };
+    let mut snapshot = ForgeSnapshot::new(ForgeAuthState::Authenticated, Some(brand.into()));
+    let project = facts
+        .remote_url
+        .as_deref()
+        .and_then(super::forge::origin_repo);
+    let Some((owner, repo)) = project.as_deref().and_then(|s| s.split_once('/')) else {
+        return (snapshot, None);
+    };
+    let path = repo_path(owner, repo);
+    let metadata = tea.api::<Value>(&login, &path).ok();
+    let default = metadata.as_ref().and_then(|v| v["default_branch"].as_str());
+    match tea.current(&login, &path, owner, facts, default) {
+        Ok(pr) => snapshot.pull_request = pr.map(|p| tea.status(&login, p, (owner, repo))),
+        Err(e) => snapshot.error = Some(e),
+    }
+    (
+        snapshot,
+        metadata.map(|v| v["parent"]["full_name"].as_str().map(str::to_owned)),
+    )
+}
+
+pub(super) fn checkout_target(
+    program: &Path,
+    cwd: &Path,
+    forge: &str,
+    number: u64,
+    supplied: Option<&str>,
+) -> Result<ChangeRequestCheckoutTarget, String> {
+    let tea = Tea { program, cwd };
+    let view = tea.view(number)?;
+    let (owner, repo) = view["url"]
+        .as_str()
+        .and_then(identity)
+        .ok_or("Invalid Gitea PR URL")?;
+    let pr: Value = tea.json(&[
+        "api",
+        &format!("{}/pulls/{number}", repo_path(&owner, &repo)),
+    ])?;
+    let pull = format!("refs/pull/{number}/head");
+    let pull_only = pr["flow"] == 1 || pr["head"]["ref"] == pull;
+    let source = &pr["head"]["repo"];
+    let base_id = pr["base"]["repo"]["id"]
+        .as_u64()
+        .ok_or("Missing Gitea base repository id")?;
+    let cross = source["id"].as_u64() != Some(base_id);
+    let branch = view["head"]
+        .as_str()
+        .and_then(|s| s.rsplit(':').next())
+        .unwrap_or_default();
+    let head = supplied
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(branch);
+    if head.is_empty() {
+        return Err("Missing Gitea PR head".into());
+    }
+    let mut checkout_refs = vec![CheckoutRef {
+        remote_name: Some("origin".into()),
+        remote_ref: pull.clone(),
+    }];
+    if !cross && !pull_only && !branch.is_empty() {
+        checkout_refs.push(CheckoutRef {
+            remote_name: Some("origin".into()),
+            remote_ref: format!("refs/heads/{branch}"),
+        });
+    }
+    checkout_refs.push(CheckoutRef {
+        remote_name: Some("upstream".into()),
+        remote_ref: pull,
+    });
+    let login = source["owner"]["login"].as_str();
+    let ssh = source["ssh_url"].as_str();
+    let web = source["html_url"].as_str();
+    Ok(ChangeRequestCheckoutTarget {
+        forge: forge.into(),
+        number,
+        base_ref: view["base"].as_str().unwrap_or_default().into(),
+        head_ref: head.into(),
+        local_branch_name: if cross {
+            local_branch(head, number, login)
+        } else {
+            head.into()
+        },
+        head_repository_owner: login.filter(|_| cross).map(str::to_owned),
+        head_repository: cross.then(|| repository(login, web.or(ssh))),
+        is_cross_repository: cross,
+        checkout_refs,
+        push_remote_url: ssh.or(web).filter(|_| cross).map(str::to_owned),
+        track_origin_head: !cross && !pull_only,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn latest_execution_keeps_siblings_and_independent_workflows() {
+        let tasks = [
+            json!({"id":2,"head_sha":"a","status":"success","workflow_id":"ci","run_number":2}),
+            json!({"id":9,"head_sha":"a","status":"failure","workflow_id":"ci","run_number":1}),
+            json!({"id":3,"head_sha":"a","status":"success","workflow_id":"ci","run_number":2}),
+            json!({"id":4,"head_sha":"a","status":"success","workflow_id":"docs","run_number":1}),
+            json!({"id":5,"head_sha":"b","status":"failure","workflow_id":"ci","run_number":3}),
+        ];
+        let ids: Vec<_> = check_sources(&[], &tasks, "a")
+            .into_iter()
+            .filter_map(|(item, task)| check(item, task)?.workflow_run_id)
+            .collect();
+        assert_eq!(ids, [2, 3, 4]);
+    }
+
+    #[test]
+    fn legacy_tasks_use_name_timestamp_and_url_run_id() {
+        let tasks = [
+            json!({"id":9,"head_sha":"a","status":"failure","name":"ci","url":"/actions/runs/1"}),
+            json!({"id":2,"head_sha":"a","status":"success","display_title":"ci",
+                "run_started_at":"2025-01-01T00:00:00Z","url":"/actions/runs/2"}),
+            json!({"id":3,"head_sha":"a","status":"success","name":"ci","url":"/actions/runs/2/jobs/0"}),
+        ];
+        let ids: Vec<_> = check_sources(&[], &tasks, "a")
+            .into_iter()
+            .map(|(item, _)| &item["id"])
+            .collect();
+        assert_eq!(ids, [&json!(2), &json!(3)]);
+    }
+}

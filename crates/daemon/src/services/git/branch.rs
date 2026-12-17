@@ -419,3 +419,18 @@ pub(super) fn merge_from_base(
     }
     merge_ref(git.cwd(), &best, &current, false, true)
 }
+
+pub(super) fn pr_base<'a>(
+    facts: &'a GitFacts,
+    requested: Option<&'a str>,
+) -> Result<(&'a str, String), CheckoutError> {
+    let base = operation_base(facts, requested, "Unable to determine base branch for PR")?;
+    if base.starts_with("refs/tags/")
+        || ((40..=64).contains(&base.len()) && base.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(unknown(format!(
+            "No target branch is recorded for base ref {base}"
+        )));
+    }
+    Ok((base, branch_name_from_ref(base)))
+}

@@ -163,6 +163,7 @@ impl DaemonServices {
             integrations.gh_program.clone(),
             integrations.ssh_program.clone(),
             integrations.glab_program.clone(),
+            integrations.tea_program.clone(),
             integrations.git_poll_interval,
             Arc::clone(&events),
             integrations.commit_message_generator,
@@ -208,15 +209,13 @@ impl DaemonServices {
         let workspace = Arc::new(workspace);
         let change_requests = change_requests::ChangeRequestWatches::new(
             paseo_home.clone(),
-            Arc::new(git::change_request::GithubChangeRequests::new(
+            Arc::new(git::change_request::ForgeChangeRequests::new(
                 integrations.gh_program,
+                integrations.glab_program,
+                integrations.tea_program,
             )),
             agent::change_request_delivery::sink(&agent),
-            launch
-                .options
-                .change_request_watch_timing
-                .clone()
-                .unwrap_or_default(),
+            launch.options.change_request_watch_timing.clone(),
         );
         let plugin = Arc::new(PluginService::new(
             paseo_home.clone(),

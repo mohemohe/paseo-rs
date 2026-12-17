@@ -74,6 +74,7 @@ fn offline_integrations(home: &TempDir) -> DaemonIntegrations {
         tunnels: Vec::new(),
         gh_program: home.path().join("missing-gh"),
         ssh_program: home.path().join("missing-ssh"),
+        tea_program: "/nonexistent/paseo-tests/tea".into(),
         glab_program: home.path().join("missing-glab"),
         commit_message_generator: std::sync::Arc::new(
             paseo_daemon::integrations::OfflineCommitMessageGenerator,

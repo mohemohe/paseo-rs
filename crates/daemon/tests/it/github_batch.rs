@@ -148,6 +148,7 @@ async fn start(root: &Path) -> DaemonHandle {
             tunnels: Vec::new(),
             gh_program: gh,
             ssh_program: root.join("no-ssh"),
+            tea_program: "/nonexistent/paseo-tests/tea".into(),
             glab_program: root.join("no-glab"),
             git_poll_interval: Duration::from_secs(60),
             commit_message_generator: Arc::new(OfflineCommitMessageGenerator),

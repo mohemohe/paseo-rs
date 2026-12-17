@@ -44,6 +44,7 @@ async fn start(home: &Path) -> DaemonHandle {
             tunnels: Vec::new(),
             gh_program: home.join("missing-gh"),
             ssh_program: "/nonexistent/paseo-tests/ssh".into(),
+            tea_program: "/nonexistent/paseo-tests/tea".into(),
             glab_program: "/nonexistent/paseo-tests/glab".into(),
             git_poll_interval: Duration::from_secs(60),
             commit_message_generator: Arc::new(OfflineCommitMessageGenerator),

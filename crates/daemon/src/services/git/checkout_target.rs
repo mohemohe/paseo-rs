@@ -48,12 +48,14 @@ impl super::GitRuntimeService {
             forge_target(Some(&url)),
             &inner.gh_program,
             &inner.glab_program,
+            &inner.tea_program,
             &inner.ssh_program,
             cwd,
         );
         let resolved = match &target {
             ForgeTarget::GitHub { .. } => Some("github"),
             ForgeTarget::GitLab { .. } => Some("gitlab"),
+            ForgeTarget::Gitea { brand, .. } => Some(*brand),
             _ => None,
         };
         let forge = forge.filter(|v| !v.is_empty());
@@ -65,6 +67,9 @@ impl super::GitRuntimeService {
             ));
         }
         let forge = resolved.or(forge).unwrap_or("github");
+        if matches!(forge, "gitea" | "forgejo" | "codeberg") {
+            return super::gitea::checkout_target(&inner.tea_program, cwd, forge, number, supplied);
+        }
         if forge == "gitlab" {
             let location = parse_git_remote_location(&url)
                 .ok_or("Unable to resolve GitLab repository for merge request checkout")?;
@@ -120,7 +125,7 @@ fn text(value: &Value) -> Option<&str> {
     value.as_str().map(str::trim).filter(|s| !s.is_empty())
 }
 
-fn local_branch(head: &str, number: u64, owner: Option<&str>) -> String {
+pub(super) fn local_branch(head: &str, number: u64, owner: Option<&str>) -> String {
     let owner = owner.map(str::to_lowercase).filter(|s| {
         s.starts_with(|c: char| c.is_ascii_alphanumeric())
             && s.bytes()
@@ -165,7 +170,7 @@ fn checkout_refs(git: &GitCli, repo: &str, number: u64) -> Vec<CheckoutRef> {
         .collect()
 }
 
-fn repository(owner: Option<&str>, url: Option<&str>) -> String {
+pub(super) fn repository(owner: Option<&str>, url: Option<&str>) -> String {
     let Some(url) = url else {
         return owner.unwrap_or("unknown repository").into();
     };

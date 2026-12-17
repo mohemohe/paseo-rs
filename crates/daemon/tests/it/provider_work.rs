@@ -36,6 +36,7 @@ async fn start(home: &Path) -> DaemonHandle {
             ),
             tunnels: Vec::new(),
             gh_program: home.join("missing-gh"),
+            tea_program: "/nonexistent/paseo-tests/tea".into(),
             glab_program: home.join("missing-glab"),
             ssh_program: home.join("missing-ssh"),
             commit_message_generator: Arc::new(OfflineCommitMessageGenerator),

@@ -279,6 +279,67 @@ pub struct CheckoutCommitRequestPayload {
     pub request_id: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutPrCreateRequestPayload {
+    pub cwd: String,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub title: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub body: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub base_ref: Option<String>,
+    pub request_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutPrCreateResponsePayload {
+    pub cwd: String,
+    pub url: RequiredNullable<String>,
+    pub number: RequiredNullable<u64>,
+    pub error: RequiredNullable<CheckoutError>,
+    pub request_id: String,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckoutPrMergeMethod {
+    Merge,
+    Squash,
+    Rebase,
+}
+
+impl CheckoutPrMergeMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Merge => "merge",
+            Self::Squash => "squash",
+            Self::Rebase => "rebase",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutPrMergeRequestPayload {
+    pub cwd: String,
+    pub merge_method: CheckoutPrMergeMethod,
+    pub request_id: String,
+}
+
 /// Shared response for checkout mutations, refresh and stash save/pop.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -591,4 +652,70 @@ pub struct CheckoutDiffSubscriptionPayload {
         skip_serializing_if = "Option::is_none"
     )]
     pub diff_too_large: Option<bool>,
+}
+
+#[cfg(test)]
+mod checkout_pr_actions {
+    use crate::{SessionInboundMessage, SessionOutboundMessage, request_id};
+    use serde_json::json;
+
+    #[test]
+    fn requests_round_trip() {
+        let create = json!({"type":"checkout_pr_create_request","cwd":"/repo","requestId":"r"});
+        let mut full = create.clone();
+        full["title"] = json!("Title");
+        full["body"] = json!("Description");
+        full["baseRef"] = json!("main");
+        for wire in [create, full] {
+            let message: SessionInboundMessage = serde_json::from_value(wire.clone()).unwrap();
+            assert!(matches!(
+                message,
+                SessionInboundMessage::CheckoutPrCreate(_)
+            ));
+            assert_eq!(request_id(&message), Some("r"));
+            assert_eq!(serde_json::to_value(message).unwrap(), wire);
+        }
+        for method in ["merge", "squash", "rebase"] {
+            let wire = json!({"type":"checkout_pr_merge_request","cwd":"/repo",
+                              "mergeMethod":method,"requestId":"m"});
+            let message: SessionInboundMessage = serde_json::from_value(wire.clone()).unwrap();
+            assert!(matches!(message, SessionInboundMessage::CheckoutPrMerge(_)));
+            assert_eq!(request_id(&message), Some("m"));
+            assert_eq!(serde_json::to_value(message).unwrap(), wire);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_pr_fields() {
+        for wire in [
+            json!({"type":"checkout_pr_create_request","cwd":"/repo","requestId":"r","title":null}),
+            json!({"type":"checkout_pr_merge_request","cwd":"/repo","requestId":"m","mergeMethod":"fast-forward"}),
+        ] {
+            assert!(serde_json::from_value::<SessionInboundMessage>(wire).is_err());
+        }
+        let missing_number = json!({"type":"checkout_pr_create_response","payload":{
+            "cwd":"/repo","url":null,"error":null,"requestId":"r"
+        }});
+        assert!(serde_json::from_value::<SessionOutboundMessage>(missing_number).is_err());
+    }
+
+    #[test]
+    fn responses_round_trip() {
+        for wire in [
+            json!({"type":"checkout_pr_create_response","payload":{"cwd":"/repo",
+                   "url":"https://example.org/pr/1","number":1,"error":null,"requestId":"r"}}),
+            json!({"type":"checkout_pr_create_response","payload":{"cwd":"/repo",
+                   "url":null,"number":null,"error":{"code":"UNKNOWN","message":"failed"},"requestId":"r"}}),
+            json!({"type":"checkout_pr_merge_response","payload":{"cwd":"/repo",
+                   "success":true,"error":null,"requestId":"m"}}),
+        ] {
+            let message: SessionOutboundMessage = serde_json::from_value(wire.clone()).unwrap();
+            assert!(matches!(
+                message,
+                SessionOutboundMessage::CheckoutPrCreateResponse { .. }
+                    | SessionOutboundMessage::CheckoutPrMergeResponse { .. }
+            ));
+            assert_eq!(serde_json::to_value(message).unwrap(), wire);
+        }
+    }
 }

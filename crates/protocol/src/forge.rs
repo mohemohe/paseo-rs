@@ -538,3 +538,313 @@ pub struct GithubSearchResponse {
     pub error: RequiredNullable<String>,
     pub request_id: String,
 }
+
+fn repo_segment<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    let segment = String::deserialize(deserializer)?;
+    if segment.is_empty()
+        || !segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(serde::de::Error::custom(
+            "invalid GitHub repository segment",
+        ));
+    }
+    Ok(Some(segment))
+}
+
+fn positive_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+    std::num::NonZeroU64::deserialize(deserializer).map(|id| Some(id.get()))
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutForgeGetCheckDetailsRequest {
+    pub cwd: String,
+    #[serde(
+        default,
+        deserialize_with = "repo_segment",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub repo_owner: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "repo_segment",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub repo_name: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "positive_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub check_run_id: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "positive_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub workflow_run_id: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "positive_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub change_request_number: Option<u64>,
+    pub request_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutForgeGetCheckDetailsResponse {
+    pub cwd: String,
+    pub success: bool,
+    pub details: Option<CheckDetails>,
+    pub error: RequiredNullable<CheckoutError>,
+    pub request_id: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckDetails {
+    pub check_run_id: u64,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub workflow_run_id: OptionalNullable<u64>,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub status: OptionalNullable<String>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub conclusion: OptionalNullable<String>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub url: OptionalNullable<String>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub details_url: OptionalNullable<String>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub output: OptionalNullable<CheckOutput>,
+    #[serde(default)]
+    pub annotations: Vec<CheckAnnotation>,
+    #[serde(default)]
+    pub failed_jobs: Vec<FailedJob>,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub pipeline: OptionalNullable<Pipeline>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckOutput {
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub title: OptionalNullable<String>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub summary: OptionalNullable<String>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub text: OptionalNullable<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckAnnotation {
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub path: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub start_line: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub end_line: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub annotation_level: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub message: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub title: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub raw_details: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FailedJob {
+    pub job_id: u64,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub status: OptionalNullable<String>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub conclusion: OptionalNullable<String>,
+    #[serde(default, skip_serializing_if = "OptionalNullable::is_missing")]
+    pub url: OptionalNullable<String>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub log_tail: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub log_truncated: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Pipeline {
+    pub id: u64,
+    pub status: String,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub raw_status: Option<String>,
+    pub url: Option<String>,
+    pub r#ref: Option<String>,
+    pub sha: Option<String>,
+    #[serde(default)]
+    pub stages: Vec<PipelineStage>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PipelineStage {
+    pub name: String,
+    pub status: String,
+    #[serde(default)]
+    pub jobs: Vec<PipelineJob>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PipelineJob {
+    pub id: u64,
+    pub name: String,
+    pub stage: String,
+    pub status: String,
+    #[serde(
+        default,
+        deserialize_with = "opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub raw_status: Option<String>,
+    pub url: Option<String>,
+    #[serde(default)]
+    pub allow_failure: bool,
+    pub duration_seconds: Option<f64>,
+}
+
+#[cfg(test)]
+mod check_details {
+    use crate::session::{SessionInboundMessage, SessionOutboundMessage, request_id};
+    use serde_json::json;
+
+    #[test]
+    fn request_round_trip() {
+        for namespace in ["forge", "github"] {
+            let wire = json!({
+                "type": format!("checkout.{namespace}.get_check_details.request"),
+                "cwd": "/repo", "repoOwner": "a-b", "repoName": "app.rs",
+                "checkRunId": 1, "workflowRunId": 2, "changeRequestNumber": 3,
+                "requestId": "check"
+            });
+            let message: SessionInboundMessage = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(request_id(&message), Some("check"));
+            assert_eq!(serde_json::to_value(message).unwrap(), wire);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_request_fields() {
+        for (field, value) in [
+            ("repoName", json!("a/b")),
+            ("repoOwner", json!("")),
+            ("checkRunId", json!(0)),
+            ("workflowRunId", json!(null)),
+            ("changeRequestNumber", json!(1.5)),
+        ] {
+            let wire = json!({
+                "type": "checkout.forge.get_check_details.request",
+                "cwd": "/repo", "requestId": "check", (field): value
+            });
+            assert!(serde_json::from_value::<SessionInboundMessage>(wire).is_err());
+        }
+    }
+
+    #[test]
+    fn gitlab_pipeline_round_trip() {
+        let wire = json!({
+            "type": "checkout.forge.get_check_details.response",
+            "payload": {
+                "cwd": "/repo", "requestId": "check", "success": true, "error": null,
+                "details": {
+                    "checkRunId": 42, "name": "Pipeline #42", "workflowRunId": null,
+                    "annotations": [], "failedJobs": [], "truncated": false,
+                    "pipeline": {
+                        "id": 42, "status": "success", "rawStatus": "success",
+                        "ref": "main", "sha": null, "url": null,
+                        "stages": [{
+                            "name": "test", "status": "success",
+                            "jobs": [{
+                                "name": "unit", "stage": "test", "id": 5, "status": "success",
+                                "url": null, "allowFailure": false, "durationSeconds": 1.5
+                            }]
+                        }]
+                    }
+                }
+            }
+        });
+        let message: SessionOutboundMessage = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(message).unwrap(), wire);
+    }
+
+    #[test]
+    fn legacy_response_defaults_omit_pipeline() {
+        let wire = json!({
+            "type": "checkout.github.get_check_details.response",
+            "payload": {
+                "cwd": "/repo", "requestId": "check", "success": true, "error": null,
+                "details": {"checkRunId": 7, "name": "lint", "output": null}
+            }
+        });
+        let message: SessionOutboundMessage = serde_json::from_value(wire).unwrap();
+        let encoded = serde_json::to_value(message).unwrap();
+        assert_eq!(
+            encoded["type"],
+            "checkout.github.get_check_details.response"
+        );
+        assert_eq!(
+            encoded["payload"]["details"],
+            json!({
+                "checkRunId": 7, "name": "lint", "output": null,
+                "annotations": [], "failedJobs": [], "truncated": false
+            })
+        );
+    }
+}

@@ -100,6 +100,7 @@ async fn commit(
             tunnels: Vec::new(),
             gh_program: home.path().join("nonexistent-gh"),
             ssh_program: home.path().join("nonexistent-ssh"),
+            tea_program: "/nonexistent/paseo-tests/tea".into(),
             glab_program: home.path().join("nonexistent-glab"),
             git_poll_interval: Duration::from_secs(60),
             claude_usage: fake.clone(),

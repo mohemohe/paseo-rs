@@ -7,7 +7,8 @@ use super::snapshot::GitFacts;
 use crate::services::workspace::remote::parse_git_remote_location;
 use paseo_core::workspace_provisioning::{ChangeRequestCheckoutTarget, CheckoutRef};
 use paseo_protocol::{
-    PullRequestCheck, PullRequestCheckStatus as Check, PullRequestChecksStatus as Aggregate,
+    CheckDetails, Pipeline, PipelineJob, PipelineStage, PullRequestCheck,
+    PullRequestCheckStatus as Check, PullRequestChecksStatus as Aggregate,
     PullRequestMergeable as Mergeable, PullRequestState, WorkspacePullRequest,
     json::{JsonObject, OptionalNullable},
 };
@@ -160,26 +161,20 @@ impl Glab<'_> {
             .map_err(|e| format!("Invalid GitLab response for {}: {e}", args[1]))
     }
 
-    fn checks(&self, project: &str, id: u64) -> Result<(Vec<PullRequestCheck>, String), String> {
-        #[derive(Deserialize)]
-        struct Pipeline {
-            id: u64,
-            status: String,
-        }
-
+    fn pipeline(&self, project: &str, id: u64) -> Result<(PipelineMetadata, Vec<Job>), String> {
         let endpoint = format!("projects/{project}/pipelines/{id}");
         std::thread::scope(|scope| {
-            let metadata = scope.spawn(|| self.api::<Pipeline>(&endpoint));
+            let metadata = scope.spawn(|| self.api::<PipelineMetadata>(&endpoint));
             let jobs = self.jobs(&endpoint);
             let pipeline = metadata.join().map_err(|_| "pipeline request panicked")??;
             if pipeline.id != id {
                 return Err("Unexpected GitLab pipeline id".into());
             }
-            Ok((jobs?, pipeline.status))
+            Ok((pipeline, jobs?))
         })
     }
 
-    fn jobs(&self, endpoint: &str) -> Result<Vec<PullRequestCheck>, String> {
+    fn jobs(&self, endpoint: &str) -> Result<Vec<Job>, String> {
         let mut jobs = BTreeMap::new();
         for page in 1..=10 {
             let batch: Vec<Job> = self.api(&format!("{endpoint}/jobs?per_page=100&page={page}"))?;
@@ -189,7 +184,7 @@ impl Glab<'_> {
                 break;
             }
         }
-        Ok(jobs.into_values().map(Job::check).collect())
+        Ok(jobs.into_values().collect())
     }
 
     fn branch_iid(&self, head: &str, head_sha: Option<&str>) -> Result<Option<u64>, String> {
@@ -262,7 +257,7 @@ impl Glab<'_> {
         if mr.state != "opened" && default_branch == Some(local_branch) {
             return Ok(None);
         }
-        let project = mr.project_path().map(encode);
+        let project = mr.source.project_path().map(encode);
         let approvals: Value = project
             .as_deref()
             .and_then(|path| {
@@ -273,27 +268,138 @@ impl Glab<'_> {
                 .ok()
             })
             .unwrap_or_default();
-        let pipeline = &mr.head_pipeline;
-        let (checks, status) = pipeline["id"]
+        let (checks, status) = mr.source.head_pipeline["id"]
             .as_u64()
-            .and_then(|id| {
-                let reference = pipeline["project_id"]
-                    .as_u64()
-                    .or(mr.target_project_id)
-                    .map(|n| n.to_string());
-                self.checks(
-                    reference
-                        .as_deref()
-                        .or(project.as_deref())
-                        .unwrap_or(":fullpath"),
-                    id,
+            .and_then(|id| self.pipeline(&mr.source.project_ref(), id).ok())
+            .map(|(metadata, jobs)| {
+                (
+                    jobs.into_iter().map(Job::check).collect(),
+                    Some(metadata.status),
                 )
-                .ok()
             })
-            .map(|(jobs, status)| (jobs, Some(status)))
             .unwrap_or_default();
         Ok(Some(mr.status(approvals, checks, status)))
     }
+}
+
+#[derive(Deserialize)]
+struct PipelineMetadata {
+    id: u64,
+    status: String,
+    web_url: Option<String>,
+    r#ref: Option<String>,
+    sha: Option<String>,
+}
+
+pub(super) fn check_details(
+    program: &Path,
+    cwd: &Path,
+    host: &str,
+    change_request_number: Option<u64>,
+    check_run_id: Option<u64>,
+) -> Result<CheckDetails, String> {
+    #[derive(Deserialize)]
+    struct PipelineMr {
+        iid: u64,
+        #[serde(flatten)]
+        source: PipelineSource,
+    }
+
+    let glab = Glab { program, cwd, host };
+    let (project, id) = if let Some(iid) = change_request_number {
+        let mr = glab
+            .json::<PipelineMr>(&["mr", "view", &iid.to_string(), "-F", "json"])?
+            .ok_or_else(|| format!("No merge request found for !{iid}"))?;
+        let id = mr.source.head_pipeline["id"]
+            .as_u64()
+            .ok_or_else(|| format!("No pipeline found for merge request !{}", mr.iid))?;
+        (mr.source.project_ref(), id)
+    } else {
+        let id = check_run_id
+            .ok_or("GitLab getCheckDetails requires a changeRequestNumber or checkRunId")?;
+        (":fullpath".into(), id)
+    };
+    let (metadata, jobs) = glab.pipeline(&project, id)?;
+    let name = match metadata.r#ref.as_deref() {
+        Some(branch) if !branch.is_empty() => format!("Pipeline ({branch})"),
+        _ => format!("Pipeline #{id}"),
+    };
+    let url = metadata
+        .web_url
+        .clone()
+        .map_or(OptionalNullable::Null, OptionalNullable::Value);
+    Ok(CheckDetails {
+        check_run_id: id,
+        workflow_run_id: OptionalNullable::Null,
+        name,
+        status: OptionalNullable::Null,
+        conclusion: OptionalNullable::Null,
+        details_url: url.clone(),
+        url,
+        output: OptionalNullable::Null,
+        pipeline: OptionalNullable::Value(Pipeline {
+            id,
+            status: pipeline_status(&metadata.status).into(),
+            raw_status: Some(metadata.status),
+            url: metadata.web_url,
+            r#ref: metadata.r#ref,
+            sha: metadata.sha,
+            stages: pipeline_stages(jobs)?,
+        }),
+        ..Default::default()
+    })
+}
+
+fn pipeline_status(raw: &str) -> &str {
+    match raw {
+        "passed" => "success",
+        "cancelled" => "canceled",
+        "success" | "failed" | "running" | "created" | "canceled" | "skipped" | "manual" => raw,
+        "waiting_for_resource" | "preparing" | "pending" | "canceling" | "scheduled" => "pending",
+        _ => "unknown",
+    }
+}
+
+fn pipeline_stages(jobs: Vec<Job>) -> Result<Vec<PipelineStage>, String> {
+    const PRIORITY: [&str; 8] = [
+        "running", "failed", "pending", "created", "manual", "canceled", "skipped", "success",
+    ];
+    // Glab::jobs deduplicates and orders jobs by id. Keep first-seen stage order.
+    let mut indices = BTreeMap::new();
+    let mut stages = Vec::new();
+    for job in jobs {
+        let name = job.stage.ok_or("Missing GitLab pipeline job stage")?;
+        let index = *indices.entry(name.clone()).or_insert_with(|| {
+            stages.push(PipelineStage {
+                name: name.clone(),
+                ..Default::default()
+            });
+            stages.len() - 1
+        });
+        stages[index].jobs.push(PipelineJob {
+            id: job.id,
+            name: job.name,
+            stage: name,
+            status: pipeline_status(&job.status).into(),
+            raw_status: Some(job.status),
+            url: job.web_url,
+            allow_failure: job.allow_failure.unwrap_or(false),
+            duration_seconds: job.duration,
+        });
+    }
+    for stage in &mut stages {
+        stage.status = PRIORITY
+            .into_iter()
+            .find(|&status| {
+                stage.jobs.iter().any(|job| match job.status.as_str() {
+                    "failed" | "manual" if job.allow_failure => status == "success",
+                    actual => actual == status,
+                })
+            })
+            .unwrap_or("unknown")
+            .into();
+    }
+    Ok(stages)
 }
 
 fn encode(input: &str) -> String {
@@ -324,6 +430,7 @@ struct Job {
     status: String,
     web_url: Option<String>,
     allow_failure: Option<bool>,
+    duration: Option<f64>,
 }
 
 impl Job {
@@ -363,7 +470,8 @@ struct References {
 
 #[derive(Deserialize)]
 struct MergeRequest {
-    references: Option<References>,
+    #[serde(flatten)]
+    source: PipelineSource,
     iid: u64,
     web_url: String,
     title: String,
@@ -381,12 +489,17 @@ struct MergeRequest {
     approvals_required: Option<u64>,
     approvals_given: Option<u64>,
     merge_when_pipeline_succeeds: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct PipelineSource {
+    references: Option<References>,
     target_project_id: Option<u64>,
     #[serde(default)]
     head_pipeline: Value,
 }
 
-impl MergeRequest {
+impl PipelineSource {
     fn project_path(&self) -> Option<&str> {
         self.references
             .as_ref()?
@@ -397,13 +510,24 @@ impl MergeRequest {
             .filter(|path| !path.is_empty())
     }
 
+    fn project_ref(&self) -> String {
+        self.head_pipeline["project_id"]
+            .as_u64()
+            .or(self.target_project_id)
+            .map(|id| id.to_string())
+            .or_else(|| self.project_path().map(encode))
+            .unwrap_or_else(|| ":fullpath".into())
+    }
+}
+
+impl MergeRequest {
     fn status(
         self,
         approvals: Value,
         checks: Vec<PullRequestCheck>,
         pipeline_status: Option<String>,
     ) -> WorkspacePullRequest {
-        let p = &self.head_pipeline;
+        let p = &self.source.head_pipeline;
         let aggregate = match pipeline_status
             .as_deref()
             .or_else(|| p["status"].as_str())
@@ -442,6 +566,7 @@ impl MergeRequest {
             .or_else(|| Some(required?.saturating_sub(approvals["approvals_left"].as_u64()?)));
         let mut extra = JsonObject::new();
         let (repo_owner, repo_name) = self
+            .source
             .project_path()
             .map(|path| {
                 extra.insert("projectPath".into(), json!(path));
@@ -616,4 +741,29 @@ esac
             ["mr view 7 -F json --repo gitlab.com/org/repo"]
         );
     }
+}
+
+pub(super) fn mr_write(
+    program: &Path,
+    cwd: &Path,
+    host: &str,
+    args: &[&str],
+) -> Result<String, String> {
+    let output = run_bounded(
+        program,
+        args,
+        cwd,
+        &[("GLAB_CHECK_UPDATE", "false"), ("GITLAB_HOST", host)],
+        None,
+        Duration::from_secs(120),
+    )
+    .map_err(|e| format!("glab mr {} failed: {e}", args[1]))?;
+    if !output.success {
+        return Err(format!(
+            "glab mr {} failed: {}",
+            args[1],
+            output.stderr.trim()
+        ));
+    }
+    Ok(output.stdout)
 }
