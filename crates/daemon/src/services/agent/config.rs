@@ -847,6 +847,7 @@ pub(super) async fn relaunch(
         .await
         .map_err(|error| format!("Failed to restart Claude session: {error}"))?;
     apply_post_launch_settings(&inner.paseo_home, &mut relaunched, &settings).await?;
+    relaunched.control().inherit_plan_resume_mode(session.control());
     *session = relaunched;
     if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
         live.runtime_opened_at = crate::router::unix_time_ms();

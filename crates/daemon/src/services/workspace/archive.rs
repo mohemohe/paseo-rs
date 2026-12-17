@@ -30,6 +30,9 @@ use super::{
 use crate::services::{DaemonServices, agent::AgentService};
 use tokio::sync::{OwnedMutexGuard, watch};
 
+// Pre-stamp archives have only archivedAt, which may differ across agents.
+pub(super) const ARCHIVE_MARKER: &str = "paseo.workspaceArchiveStamp";
+
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum ArchiveAction {
     Archive { force: bool },
@@ -578,6 +581,9 @@ impl WorkspaceService {
             let head = checked_head.or_else(|| backing::head(&record));
             registry.update_with(&record.workspace_id, |current| {
                 current.updated_at = stamp.clone();
+                current
+                    .metadata
+                    .insert(ARCHIVE_MARKER.into(), stamp.clone().into());
                 current.archived_at = Some(stamp).into();
                 current.head = head;
                 if merged_url.is_some() {
@@ -595,6 +601,7 @@ impl WorkspaceService {
 
             tokio::task::spawn_blocking(move || {
                 registry.update_with(&key, |current| {
+                    current.metadata.remove(ARCHIVE_MARKER);
                     current.archived_at = None.into();
                     current.auto_archived_change_request_url = previous;
                 })
@@ -815,6 +822,7 @@ impl WorkspaceService {
     ) -> Result<Outcome, String> {
         let workspace = self.record(id, true).await?;
         let archived_at = workspace.archived_at.as_option().cloned();
+        let legacy = archived_at.is_some() && !workspace.metadata.contains_key(ARCHIVE_MARKER);
         let mut recreated = None;
         if archived_at.is_some() {
             let inner = Arc::clone(&self.inner);
@@ -855,9 +863,7 @@ impl WorkspaceService {
         // The stamp is the durable retry key. Already restored agents no
         // longer match it if a later write fails or the daemon exits.
         if let Some(stamp) = archived_at.as_ref().or(interrupted.as_ref()) {
-            agents
-                .restore_workspace_agents(id, stamp, archived_at.is_some())
-                .await?;
+            agents.restore_workspace_agents(id, stamp, legacy).await?;
         }
         if archived_at.is_some() {
             let registry = self.inner.workspaces.clone();
@@ -873,6 +879,7 @@ impl WorkspaceService {
                         current.branch = head.strip_prefix("refs/heads/").map(str::to_owned);
                         current.head = Some(head);
                     }
+                    current.metadata.remove(ARCHIVE_MARKER);
                     current.archived_at = None.into();
                     current.updated_at = iso8601_utc_now();
                 })?;

@@ -644,6 +644,15 @@ impl Drop for StopReservation {
 }
 
 impl ClaudeControlClient {
+    /// Keep the prior mode across a Claude query restart without carrying over pending requests.
+    pub fn inherit_plan_resume_mode(&self, previous: &Self) {
+        let resume_mode = lock_control(&previous.state).plan_resume_mode;
+        let mut state = lock_control(&self.state);
+        if state.current_mode.as_deref() == Some("plan") {
+            state.plan_resume_mode = resume_mode;
+        }
+    }
+
     pub(crate) fn new(state: Arc<Mutex<ControlState>>, stdin: SharedStdin) -> Self {
         Self {
             state,
@@ -1169,6 +1178,25 @@ pub struct ClaudeInterruptReceipt {
 mod permission_tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn plan_resume_survives_control_replacement() {
+        let client = || {
+            ClaudeControlClient::new(
+                Arc::default(),
+                Arc::new(StdinState::new(Box::new(tokio::io::sink()))),
+            )
+        };
+        for prior in ["bypassPermissions", "auto"] {
+            let previous = client();
+            lock_control(&previous.state).observe_mode(prior);
+            lock_control(&previous.state).observe_mode("plan");
+            let replacement = client();
+            lock_control(&replacement.state).observe_mode("plan");
+            replacement.inherit_plan_resume_mode(&previous);
+            assert_eq!(lock_control(&replacement.state).plan_resume_mode, Some(prior));
+        }
+    }
 
     #[test]
     fn plan_resume_requires_an_eligible_prior_mode_and_explicit_action() {

@@ -258,3 +258,86 @@ fn foreground_restart_applies_saved_listener() {
     assert_eq!(home.json(&["stop"])["action"], "stopped");
     assert!(exit.join().unwrap().success());
 }
+
+async fn mock_restart(kill: bool, replace_at: Option<u32>) -> Output {
+    use futures_util::{SinkExt, StreamExt};
+    use paseo_core::pid_lock::{acquire_pid_lock, release_pid_lock};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let home = Home::new();
+    let path = home.0.path().to_owned();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listen = listener.local_addr().unwrap().to_string();
+    acquire_pid_lock(&path, Some(&listen), None).unwrap();
+    let child = tokio::task::spawn_blocking(move || {
+        let mut args = vec!["restart", "--json", "--timeout", "5"];
+        if kill {
+            args.push("--kill-terminals");
+        }
+        home.run(&args)
+    });
+    let serve = async {
+        let frame =
+            |message: Value| Message::text(json!({"type":"session","message":message}).to_string());
+        let read = |msg: Message| serde_json::from_str::<Value>(msg.to_text().unwrap()).unwrap();
+        for pid in [101, 102] {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            assert_eq!(read(ws.next().await.unwrap().unwrap())["type"], "hello");
+            ws.send(frame(json!({"type":"status","payload":{"status":"server_info","serverId":"fake","hostname":"fake","version":"0.20.3"}}))).await.unwrap();
+            let status = read(ws.next().await.unwrap().unwrap());
+            if replace_at == Some(pid) {
+                let original = get_pid_lock_info(&path).unwrap().unwrap();
+                release_pid_lock(&path, None, None);
+                thread::sleep(Duration::from_millis(10));
+                acquire_pid_lock(&path, Some(&listen), None).unwrap();
+                assert_ne!(
+                    get_pid_lock_info(&path).unwrap().unwrap().started_at,
+                    original.started_at
+                );
+            }
+            ws.send(frame(json!({"type":"daemon.get_status.response","payload":{
+                "requestId":status["message"]["requestId"],"serverId":"fake","pid":pid,"nodePath":"node","listen":listen,"providers":[]
+            }}))).await.unwrap();
+            if pid == 102 || replace_at == Some(pid) {
+                return;
+            }
+            let request = &read(ws.next().await.unwrap().unwrap())["message"];
+            assert_eq!(request["type"], "restart_server_request");
+            assert_eq!(
+                request.get("killTerminals"),
+                kill.then_some(&Value::Bool(true))
+            );
+            ws.send(frame(json!({"type":"status","payload":{"status":"restart_requested","requestId":request["requestId"],"clientId":"fake"}}))).await.unwrap();
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(8), serve)
+        .await
+        .unwrap();
+    child.await.unwrap()
+}
+
+#[tokio::test]
+async fn restart_sends_kill_terminals_only_when_requested() {
+    for kill in [true, false] {
+        let output = mock_restart(kill, None).await;
+        assert!(output.status.success(), "{output:?}");
+    }
+}
+
+#[tokio::test]
+async fn restart_rejects_supervisor_replacement_before_send_and_at_completion() {
+    for (pid, code) in [(101, "DAEMON_REPLACED"), (102, "RESTART_NOT_CONFIRMED")] {
+        let output = mock_restart(false, Some(pid)).await;
+        assert!(!output.status.success());
+        let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["error"]["code"], code, "{error}");
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Supervisor exited or was replaced for "),
+            "{error}"
+        );
+    }
+}

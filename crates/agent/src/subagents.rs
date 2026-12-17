@@ -72,6 +72,18 @@ fn observed_model(raw: &str) -> Option<String> {
     Some(label.unwrap_or(raw).to_owned())
 }
 
+fn prompt_event(id: &str, text: String) -> Event {
+    timeline(
+        id,
+        Item::UserMessage {
+            text,
+            message_id: None,
+            client_message_id: None,
+            images: None,
+        },
+    )
+}
+
 impl Child {
     fn refresh_subtitle(&mut self) -> Option<Event> {
         // Only the active hook effort belongs here. The launch setting can differ.
@@ -157,6 +169,22 @@ impl Tracker {
                 {
                     return events;
                 }
+                // A repeated start can introduce a new tool alias for the same child.
+                if let Some(id) = self.resolve(task_id)
+                    && let Some(child) = self.children.get_mut(&id)
+                    && !child.legacy
+                {
+                    self.aliases.insert(tool, id.clone());
+                    if let Some(backgrounded) = is_backgrounded {
+                        child.backgrounded = *backgrounded;
+                    }
+                    events.extend(child.update(Status::Running));
+                    let seed = if workflow { description } else { prompt };
+                    if let Some(text) = clean(seed.as_deref()) {
+                        events.push(prompt_event(&id, text));
+                    }
+                    return events;
+                }
                 let id = self
                     .resolve(task_id)
                     .or_else(|| self.resolve(&tool))
@@ -211,15 +239,7 @@ impl Tracker {
                     },
                 );
                 if let Some(text) = seed {
-                    events.push(timeline(
-                        &id,
-                        Item::UserMessage {
-                            text,
-                            message_id: None,
-                            client_message_id: None,
-                            images: None,
-                        },
-                    ));
+                    events.push(prompt_event(&id, text));
                 }
             }
             TaskUpdated {
@@ -759,6 +779,25 @@ mod tests {
         );
         assert_eq!(t.finish_subagents().len(), 2);
         assert!(t.finish_subagents().is_empty());
+    }
+
+    #[test]
+    fn repeated_start_preserves_model_and_tokens() {
+        let mut t = ClaudeEventTranslator::new();
+        let start = json!({"type":"system","subtype":"task_started","task_id":"a","tool_use_id":"tool","task_type":"local_agent","subagent_type":"Explore"});
+        send(&mut t, start.clone());
+        let mut frame = assistant(Some("tool"), json!([]));
+        frame["message"]["model"] = json!("claude-sonnet-4-6");
+        send(&mut t, frame);
+        let progress = |total| json!({"type":"system","subtype":"task_progress","task_id":"a","usage":{"total_tokens":total}});
+        send(&mut t, progress(42));
+
+        assert!(send(&mut t, start).is_empty());
+        assert!(send(&mut t, progress(42)).is_empty());
+        assert_eq!(
+            state(&send(&mut t, progress(43))).subtitle.as_deref(),
+            Some("Explore · Sonnet 4.6 · 43 tokens")
+        );
     }
 
     #[test]

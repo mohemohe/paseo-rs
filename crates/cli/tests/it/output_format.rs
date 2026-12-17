@@ -139,9 +139,8 @@ fn invalid_format_and_json_override() {
     let invalid = cli(&home, &["--format", "bogus", "daemon", "status"]);
     assert_eq!(invalid.status.code(), Some(1));
     let stderr = stderr_text(&invalid);
-    assert!(stderr.contains("INVALID_FORMAT"), "{stderr}");
     assert!(
-        stderr.contains("Unsupported output format: bogus"),
+        stderr.starts_with("Error: Unsupported output format: bogus"),
         "{stderr}"
     );
     assert!(
@@ -170,6 +169,32 @@ fn invalid_format_and_json_override() {
             .unwrap()
             .contains("daemon is not running")
     );
+}
+
+#[test]
+fn human_error_prefix_and_details() {
+    let home = tempfile::tempdir().unwrap();
+    for (force, no_color, prefix) in [
+        ("1", true, "Error: "),
+        ("0", false, "Error: "),
+        ("false", false, "Error: "),
+        ("1", false, "\x1b[31mError: \x1b[39m"),
+    ] {
+        let mut command = cli_command(home.path());
+        command.env("FORCE_COLOR", force).env_remove("NO_COLOR");
+        if no_color {
+            command.arg("--no-color");
+        }
+        command.args(["workspace", "rename", "id"]);
+        let output = run_to_completion(command, "workspace rename error");
+        assert!(!output.status.success());
+        assert_eq!(
+            stderr_text(&output),
+            format!(
+                "{prefix}Title cannot be empty\nUsage: paseo workspace rename <workspace-id> <title> | --reset\n"
+            )
+        );
+    }
 }
 
 #[test]

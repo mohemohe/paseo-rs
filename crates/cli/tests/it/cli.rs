@@ -166,11 +166,7 @@ fn empty_home_flag_is_invalid() {
     assert_eq!(output.status.code(), Some(1));
     let stderr = stderr_text(&output);
     assert!(
-        stderr.contains("TARGET_INVALID"),
-        "missing target-invalid error code: {stderr}"
-    );
-    assert!(
-        stderr.contains("--home requires a non-empty value"),
+        stderr.starts_with("Error: --home requires a non-empty value"),
         "missing target-invalid error message: {stderr}"
     );
 }
@@ -197,8 +193,9 @@ fn live_pid_lock_without_listen_waits_then_reports_not_ready() {
     );
     let stderr = stderr_text(&output);
     assert!(
-        stderr.contains("DAEMON_NOT_READY"),
-        "missing not-ready error code: {stderr}"
+        stderr.starts_with("Error: daemon pid ")
+            && stderr.contains("remains running but is not ready"),
+        "missing not-ready error message: {stderr}"
     );
     assert!(
         elapsed >= Duration::from_secs(1),
@@ -214,11 +211,7 @@ fn home_and_host_together_are_ambiguous() {
     assert_eq!(output.status.code(), Some(1));
     let stderr = stderr_text(&output);
     assert!(
-        stderr.contains("TARGET_AMBIGUOUS"),
-        "missing ambiguity error code: {stderr}"
-    );
-    assert!(
-        stderr.contains("Choose either --home or --host"),
+        stderr.starts_with("Error: Choose either --home or --host"),
         "missing ambiguity error message: {stderr}"
     );
 }
@@ -452,7 +445,7 @@ fn workspace_rename_validates_before_connecting() {
         assert!(!output.status.success());
         assert_eq!(
             stderr_text(&output).trim_end(),
-            format!("Error [{code}]: {message}\n{details}")
+            format!("Error: {message}\n{details}")
         );
 
         let output = run_cli(home.path(), &[&["--json"][..], &args].concat());

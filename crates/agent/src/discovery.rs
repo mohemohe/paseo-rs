@@ -200,13 +200,14 @@ pub(crate) fn slash_commands(rows: &[Value]) -> Vec<AgentSlashCommand> {
         });
     }
     let mut commands: Vec<_> = commands.into_values().collect();
-    // Approximate localeCompare: punctuation precedes letters and case breaks ties.
+    // ASCII whitespace and punctuation in en-US localeCompare order.
+    const SYMBOLS: &str = "\t\n\x0b\x0c\r _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$";
     commands.sort_by_cached_key(|cmd| {
         let primary: Vec<_> = cmd
             .name
             .to_lowercase()
             .chars()
-            .map(|c| (!c.is_ascii_punctuation(), c))
+            .map(|c| (SYMBOLS.find(c).unwrap_or(SYMBOLS.len()), c))
             .collect();
         let case: Vec<_> = cmd.name.chars().map(char::is_uppercase).collect();
         // Stable sorting retains the BTreeMap's byte order for equal keys.
@@ -219,6 +220,14 @@ pub(crate) fn slash_commands(rows: &[Value]) -> Vec<AgentSlashCommand> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn slash_commands_sort_underscore_before_hyphen() {
+        let rows = ["alpha-team", "alpha_team"].map(|name| json!({"name": name}));
+        let commands = slash_commands(&rows);
+        assert_eq!(commands[0].name, "alpha_team");
+        assert_eq!(commands[1].name, "alpha-team");
+    }
 
     #[test]
     fn slash_commands_follow_locale_order() {

@@ -37,6 +37,12 @@ pub(super) fn restart_command() -> Command {
     Command::new("restart")
         .about("Restart the selected daemon worker, retaining its supervisor launch")
         .arg(seconds("timeout", "600").help("Replacement readiness deadline"))
+        .arg(
+            Arg::new("kill-terminals")
+                .long("kill-terminals")
+                .action(ArgAction::SetTrue)
+                .help("Close every terminal instead of keeping them across the restart"),
+        )
 }
 
 pub(super) fn stop_command() -> Command {
@@ -192,7 +198,7 @@ async fn worker_status(
 pub(super) async fn restart(args: &ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
     let target = select_daemon_target(global, false)?;
     let limit = timeout(args, "timeout")?;
-    let (label, supervisor_pid) = match &target {
+    let (label, supervisor) = match &target {
         DaemonTarget::Instance { home } => {
             let lock = live_lock(home)?.ok_or_else(|| {
                 CliError::new(
@@ -200,13 +206,24 @@ pub(super) async fn restart(args: &ArgMatches, global: &GlobalOptions) -> Result
                     format!("Daemon is not running for {}.", home.display()),
                 )
             })?;
-            (format!("home {}", home.display()), Some(lock.pid))
+            (format!("home {}", home.display()), Some((home, lock)))
         }
         DaemonTarget::Endpoint { host } => (display_host(host).to_owned(), None),
     };
+    let supervisor_pid = supervisor.as_ref().map(|(_, lock)| lock.pid);
+    let supervisor_changed =
+        |home: &Path| format!("Supervisor exited or was replaced for {}.", home.display());
     let peer = resolve_connection_target(&target)?;
     let mut acknowledged = false;
     let mut last = "No replacement worker observed".to_owned();
+    let unconfirmed = |acknowledged: bool, last: &str| {
+        CliError::new(
+            "RESTART_NOT_CONFIRMED",
+            format!(
+                "Replacement was not confirmed for {label}. Restart acknowledged: {acknowledged}. Last observation: {last}"
+            ),
+        )
+    };
     let restart_worker = async {
         let mut client = DaemonClient::connect(&peer.listen, &peer.client_home, limit)
             .await
@@ -214,7 +231,16 @@ pub(super) async fn restart(args: &ArgMatches, global: &GlobalOptions) -> Result
         let server_id = client.server_info().server_id.clone();
         let previous = worker_status(&mut client, limit).await?;
         let id = paseo_client::new_request_id();
-        let request = paseo_client::restart_server_request(&id, Some("cli_restart".into()), None);
+        if let Some((home, original)) = &supervisor
+            && !live_lock(home)?.is_some_and(|lock| is_same_pid_lock(original, &lock))
+        {
+            return Err(CliError::new("DAEMON_REPLACED", supervisor_changed(home)));
+        }
+        let request = paseo_client::restart_server_request(
+            &id,
+            Some("cli_restart".into()),
+            args.get_flag("kill-terminals").then_some(true),
+        );
         match client
             .request_with_timeout(request, &id, limit)
             .await
@@ -260,6 +286,22 @@ pub(super) async fn restart(args: &ArgMatches, global: &GlobalOptions) -> Result
             match probe.await {
                 // In-process restarts retain the PID. Reject a probe racing the old worker.
                 Ok(current) if current != previous || previous.1.is_none() => {
+                    if let Some((home, original)) = &supervisor {
+                        let retained = live_lock(home)?.is_some_and(|lock| {
+                            // paseo-rs renews the lock in-process. Both worker statuses
+                            // must identify their respective locks for this exception.
+                            is_same_pid_lock(original, &lock)
+                                || (original.pid == lock.pid
+                                    && original.pid == u64::from(previous.0)
+                                    && previous.0 == current.0
+                                    && previous.1.as_ref() == Some(&original.started_at)
+                                    && current.1.as_ref() == Some(&lock.started_at))
+                        });
+                        if !retained {
+                            last = format!("Error: {}", supervisor_changed(home));
+                            return Err(unconfirmed(acknowledged, &last));
+                        }
+                    }
                     return Ok((previous.0, current.0));
                 }
                 Ok(_) => (),
@@ -276,9 +318,9 @@ pub(super) async fn restart(args: &ArgMatches, global: &GlobalOptions) -> Result
             sleep(POLL).await;
         }
     };
-    let (previous, current) = tokio::time::timeout(limit, restart_worker).await.map_err(|_| CliError::new("RESTART_NOT_CONFIRMED", format!(
-        "Replacement was not confirmed for {label}. Restart acknowledged: {acknowledged}. Last observation: {last}"
-    )))??;
+    let (previous, current) = tokio::time::timeout(limit, restart_worker)
+        .await
+        .map_err(|_| unconfirmed(acknowledged, &last))??;
     let data = json!({"action":"restarted","target":label,"supervisorPid":supervisor_pid,
         "previousWorkerPid":previous,"workerPid":current,"acknowledged":acknowledged});
     print_output(&data, QuietId::Field("action"), || {

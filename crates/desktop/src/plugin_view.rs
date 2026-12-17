@@ -698,7 +698,7 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
         HostComponentKind::SidebarRow => {
             let label = style_string(props, "label").unwrap_or_default();
             let active = props.get("active") == Some(&Value::Bool(true));
-            let mut item = if let Some(state) = context.sidebar {
+            if let Some(state) = context.sidebar {
                 let glyph = props
                     .get("icon")
                     .and_then(|value| serde_json::from_value(value.clone()).ok());
@@ -721,12 +721,7 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
                             .min_w(0.0)
                             .color(context.ink),
                     )
-            };
-            // The label grows to fill the gap. Rune targets the innermost pressable.
-            for (index, child) in children.iter().enumerate() {
-                item.push_child(neutral_node(child, child_context(index), depth + 1));
             }
-            item
         }
         HostComponentKind::View | HostComponentKind::Pressable => {
             let scroll = props.get("scrollEnabled") == Some(&Value::Bool(true));
@@ -749,7 +744,6 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
         }
     };
 
-    element = apply_layout_style(element, style, dimensions);
     if let Some(role) = accessibility_role.and_then(static_accessibility_role) {
         element = element.role(role);
     } else {
@@ -782,7 +776,19 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
                 dispatch_plugin_ui_event(state, &plugin_id, &panel_id, revision, handler_id);
             });
     }
-    element
+    // Keep the entire trailing slot, including gaps, outside the row's press target.
+    if matches!(component, HostComponentKind::SidebarRow) && !children.is_empty() {
+        let mut wrapper = row().w_full().center_y();
+        if context.sidebar.is_some() {
+            wrapper = wrapper.pr(8.0).gap(8.0);
+        }
+        wrapper.push_child(element.w(0.0).grow(1.0).min_w(0.0));
+        for (index, child) in children.iter().enumerate() {
+            wrapper.push_child(neutral_node(child, child_context(index), depth + 1));
+        }
+        element = wrapper;
+    }
+    apply_layout_style(element, style, dimensions)
 }
 
 fn static_accessibility_role(role: &str) -> Option<&'static str> {
@@ -1517,7 +1523,7 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_trailing_press_is_right_aligned_and_independent() {
+    fn sidebar_trailing_badge_and_gap_ignore_row_press() {
         let (commands, received) = std::sync::mpsc::channel();
         let mut state = State::default();
         state.live_mode = true;
@@ -1535,6 +1541,11 @@ mod tests {
                     }
                     n
                 };
+                let badge = node(
+                    HostComponentKind::View,
+                    json!({"width":16,"height":20}),
+                    vec![],
+                );
                 let trailing = pressable(
                     HostComponentKind::Pressable,
                     json!({"width":24,"height":20}),
@@ -1545,7 +1556,12 @@ mod tests {
                     panel_id: "sidebar".into(),
                     instance_id: 1,
                     revision: 1,
-                    root: pressable(HostComponentKind::SidebarRow, json!({}), vec![trailing], 1),
+                    root: pressable(
+                        HostComponentKind::SidebarRow,
+                        json!({}),
+                        vec![badge, trailing],
+                        1,
+                    ),
                 };
                 render_tree(
                     &tree,
@@ -1559,9 +1575,15 @@ mod tests {
             rune::Env::new(true, 1.0),
         );
         rt.frame(0.0);
-        let [x, _, w, _] = rt.presented("root-0").unwrap().0;
+        let [x, _, w, _] = rt.presented("root-1").unwrap().0;
         assert_eq!(x + w, 232.0);
-        for (key, expected) in [("root-0", 2), ("root", 1)] {
+        let [left, top, width, height] = rt.presented("root-0").unwrap().0;
+        assert!(left + width < x);
+        for px in [left + width / 2.0, (left + width + x) / 2.0] {
+            rt.pointer_down(px, top + height / 2.0);
+            rt.pointer_up(px, top + height / 2.0);
+        }
+        for (key, expected) in [("root-1", 2), ("root", 1)] {
             rt.click(key);
             let ids: Vec<_> = received
                 .try_iter()

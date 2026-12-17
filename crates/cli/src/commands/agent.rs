@@ -21,10 +21,10 @@ use super::agent_support::{
     validate_thinking, wait_timeout_message,
 };
 use crate::client::{DEFAULT_REQUEST_TIMEOUT, DaemonClient, Liveness, new_request_id};
-use crate::commands::workspace::WorktreeFlags;
+use crate::commands::workspace::{WorktreeFlags, resolve_caller_path};
 use crate::home::{
-    DaemonConnectionTarget, GlobalOptions, expand_user_path, resolve_connection_target,
-    select_daemon_target,
+    DaemonConnectionTarget, DaemonTarget, GlobalOptions, expand_user_path,
+    resolve_connection_target, select_daemon_target,
 };
 use crate::output::{CliError, QuietId, TableStyle, print_output, print_styled_table, print_table};
 
@@ -1310,6 +1310,8 @@ fn import_command() -> Command {
         )
 }
 
+const IMPORT_TIMEOUT: Duration = Duration::from_secs(60);
+
 async fn import_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
     const USAGE: &str = "Usage: paseo import --provider <provider> <id>";
     let session_id = option(matches, "id").unwrap_or_default().trim();
@@ -1350,7 +1352,7 @@ async fn import_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Res
     let mut client = paseo_client::DaemonClient::connect(
         &target.listen,
         &target.client_home,
-        DEFAULT_REQUEST_TIMEOUT,
+        IMPORT_TIMEOUT,
         &crate::client::cli_identity(),
     )
     .await?;
@@ -1365,6 +1367,17 @@ async fn import_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Res
         .await;
     client.close().await;
     let agent = result.map_err(|error| match error {
+        paseo_client::ClientError::Timeout { .. } => CliError::new(
+            "DAEMON_REQUEST_TIMEOUT",
+            format!(
+                "No response to import_agent_request after {}ms",
+                IMPORT_TIMEOUT.as_millis()
+            ),
+        ),
+        paseo_client::ClientError::Closed { message }
+        | paseo_client::ClientError::Connect { message } => {
+            CliError::new("DAEMON_CONNECTION_LOST", message)
+        }
         paseo_client::ClientError::Rpc { code: Some(_), .. } => CliError::from(error),
         _ => CliError::new(
             "AGENT_IMPORT_FAILED",
@@ -1395,15 +1408,16 @@ async fn run_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result
         option(matches, "wait-timeout").or(option(matches, "timeout")),
         "Invalid wait timeout value",
     )?;
-    let cwd_input = matches
-        .get_one::<String>("cwd")
-        .map(String::as_str)
-        .unwrap_or(".");
-    let expanded = expand_user_path(cwd_input);
-    let cwd = resolve_path_string(&expanded);
+    let target = select_daemon_target(global, false)?;
+    let cwd = match (matches.get_one::<String>("cwd"), &target) {
+        (None, _) => resolve_path_string("."),
+        (Some(path), DaemonTarget::Instance { .. }) => resolve_path_string(&expand_user_path(path)),
+        (Some(path), DaemonTarget::Endpoint { .. }) => resolve_caller_path(path, &target),
+    };
     let workspace_source = run_workspace_source(matches, &cwd)?;
     let mut fields = build_create_fields(matches, cwd)?;
-    let mut client = connect(global).await?;
+    let mut client =
+        connect_to(resolve_connection_target(&target)?, DEFAULT_REQUEST_TIMEOUT).await?;
     fields.caller_agent_id = run_caller(&mut client).await?;
     let ambient = std::env::var("PASEO_WORKSPACE_ID").ok();
     let existing = option(matches, "workspace")

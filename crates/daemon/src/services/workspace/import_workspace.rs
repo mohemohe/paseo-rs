@@ -1,7 +1,7 @@
 //! Placement and rollback for an imported provider session.
 use super::{
     AgentService, SessionContext, WorkspaceInheritance, WorkspaceServiceInner,
-    WorkspaceUpdatePublisher, generate_workspace_id, iso8601_utc_now,
+    WorkspaceUpdatePublisher, archive::ARCHIVE_MARKER, generate_workspace_id, iso8601_utc_now,
     project_add::find_workspace_for_directory, provision_directory_workspace,
     resolve_directory_path,
 };
@@ -16,6 +16,7 @@ pub(crate) struct Target<'a> {
     pub(crate) workspace_id: String,
     pub(crate) cwd: String,
     pub(crate) recovered: bool,
+    recovery: Option<(AgentService, String, bool)>,
     publisher: &'a WorkspaceUpdatePublisher,
     _creation: watch::Sender<()>,
     // Keep tentative allocations out of fetch+subscribe until registration or rollback.
@@ -70,7 +71,19 @@ pub(crate) async fn resolve<'a>(
             if normalize_path_for_identity(&workspace.cwd) != normalize_path_for_identity(&cwd) {
                 return Err(format!("Import cwd does not match workspace: {id}"));
             }
-            let recovered = workspace.archived_at.as_option().cloned();
+            let recovered = if let Some(stamp) = workspace.archived_at.as_option() {
+                // Registration can clear the only exact match before recovery runs.
+                let allow_fallback = !workspace.metadata.contains_key(ARCHIVE_MARKER)
+                    && !inner
+                        .agents
+                        .list_by_workspace(id)
+                        .map_err(|e| e.to_string())?
+                        .iter()
+                        .any(|agent| agent.archived_at.as_option() == Some(stamp));
+                Some((stamp.clone(), allow_fallback))
+            } else {
+                None
+            };
             return Ok((workspace.workspace_id, cwd, creation, None, recovered));
         }
         if !Path::new(&cwd).is_dir() {
@@ -105,15 +118,36 @@ pub(crate) async fn resolve<'a>(
     })
     .await
     .map_err(|e| e.to_string())??;
-    if let Some(stamp) = &recovered {
+    let recovered_workspace = recovered.is_some();
+    Ok(Target {
+        recovered: recovered_workspace,
+        recovery: recovered.map(|(stamp, legacy)| (agents.clone(), stamp, legacy)),
+        workspace_id,
+        cwd,
+        publisher,
+        _creation: creation,
+        _provisioning: (allocation.is_some() || recovered_workspace).then_some(provisioning),
+        allocation,
+    })
+}
+
+impl Target<'_> {
+    async fn recover(
+        &self,
+        agents: &AgentService,
+        stamp: &str,
+        legacy: bool,
+    ) -> Result<(), String> {
+        let workspace_id = self.workspace_id.as_str();
         // Keep the archive stamp available for retries until all agents are restored.
         agents
-            .restore_workspace_agents(&workspace_id, stamp, true)
+            .restore_workspace_agents(workspace_id, stamp, legacy)
             .await?;
-        let registry = publisher.inner.workspaces.clone();
-        let id = workspace_id.clone();
+        let registry = self.publisher.inner.workspaces.clone();
+        let id = workspace_id.to_owned();
         spawn_blocking(move || {
             registry.update_with(&id, |w| {
+                w.metadata.remove(ARCHIVE_MARKER);
                 w.archived_at = None.into();
                 w.updated_at = iso8601_utc_now();
             })
@@ -122,24 +156,18 @@ pub(crate) async fn resolve<'a>(
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("Workspace not found: {workspace_id}"))?;
-        publisher.publish_upsert(&workspace_id).await;
-        agents
-            .publish_active_workspace_agents(&workspace_id)
-            .await?;
+        self.publisher.publish_upsert(workspace_id).await;
+        agents.publish_active_workspace_agents(workspace_id).await
     }
-    Ok(Target {
-        recovered: recovered.is_some(),
-        workspace_id,
-        cwd,
-        publisher,
-        _creation: creation,
-        _provisioning: allocation.is_some().then_some(provisioning),
-        allocation,
-    })
-}
 
-impl Target<'_> {
     pub(crate) async fn publish(self, ctx: &SessionContext) {
+        // Registration has committed the transcript and released the agent lifecycle lock.
+        if let Some((agents, stamp, legacy)) = &self.recovery
+            && let Err(error) = self.recover(agents, stamp, *legacy).await
+        {
+            tracing::error!(%error, workspace_id = %self.workspace_id, "Failed to recover imported workspace");
+            return;
+        }
         self.publisher
             .publish_status(&self.workspace_id, self.allocation.is_some().then_some(ctx))
             .await;
