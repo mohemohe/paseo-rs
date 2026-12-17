@@ -1314,6 +1314,8 @@ pub struct ComposerStore {
     /// An accepted interrupt stays pending until the directory reports the agent stopped.
     pub(crate) cancelling: HashSet<String>,
     pub(crate) toolbar_density: Option<Density>,
+    /// The composer whose toolbar opened `open_menu`; `None` means the selected composer.
+    pub(crate) menu_owner: Option<ComposerDraftKey>,
     pub(crate) picker: Picker,
     pub(crate) completion: crate::completion::Store,
     pub attachments: BTreeMap<ComposerDraftKey, Vec<ComposerAttachment>>,
@@ -1381,6 +1383,7 @@ impl Default for ComposerStore {
         Self {
             profiles: Vec::new(),
             toolbar_density: None,
+            menu_owner: None,
             picker: Default::default(),
             fullscreen: false,
             completion: Default::default(),
@@ -2093,14 +2096,28 @@ pub(crate) fn controls_view(state: &State) -> Option<ControlsView> {
         });
     }
     let agent = state.selected_agent()?;
+    Some(agent_controls(state, agent))
+}
+
+/// The controls of a specific agent, for an unfocused pane's composer.
+pub(crate) fn controls_view_for_agent(state: &State, agent_id: &str) -> Option<ControlsView> {
+    let agent = state
+        .workspaces
+        .iter()
+        .flat_map(|workspace| workspace.agents.iter())
+        .find(|agent| agent.id == agent_id)?;
+    Some(agent_controls(state, agent))
+}
+
+fn agent_controls(state: &State, agent: &AgentSession) -> ControlsView {
+    let lang = state.settings.lang();
+    let store = &state.compose;
     let catalog = store.catalogue(&agent.config.provider);
-    Some(agent_controls_view(
-        lang,
-        agent,
-        catalog,
-        store.overlays.get(&agent.id),
-        loading(catalog),
-    ))
+    let loading = state.live_mode
+        && state.is_connected()
+        && !store.catalog_disabled
+        && (store.catalogs.is_empty() || catalog.is_some_and(|c| c.loading && c.models.is_empty()));
+    agent_controls_view(lang, agent, catalog, store.overlays.get(&agent.id), loading)
 }
 
 fn agent_controls_view(
@@ -2288,6 +2305,28 @@ pub(crate) fn apply_change(state: &mut State, change: ConfigChange) {
     let Some(view) = controls_view(state) else {
         return;
     };
+    apply_view_change(state, view, change);
+}
+
+/// Applies a control change for `target`'s own composer: the selected one or an unfocused
+/// pane's toolbar.
+pub(crate) fn apply_change_target(state: &mut State, target: &ControlTarget, change: ConfigChange) {
+    match target {
+        ControlTarget::Agent { agent_id, .. } => apply_change_for(state, agent_id, change),
+        ControlTarget::Draft(_) => apply_change(state, change),
+    }
+}
+
+/// Changes one control of a specific agent, for an unfocused pane's toolbar.
+pub(crate) fn apply_change_for(state: &mut State, agent_id: &str, change: ConfigChange) {
+    crate::state::set_open_menu(state, None);
+    let Some(view) = controls_view_for_agent(state, agent_id) else {
+        return;
+    };
+    apply_view_change(state, view, change);
+}
+
+fn apply_view_change(state: &mut State, view: ControlsView, change: ConfigChange) {
     match view.target {
         // The draft's agent is being created with the choices it was sent with: a change now
         // would show but never apply.
@@ -2515,14 +2554,33 @@ pub(crate) fn toggle_option(state: &mut State, key: &str) {
     let Some(view) = controls_view(state) else {
         return;
     };
-    let Some(current) = view.toggles.iter().find(|toggle| toggle.key == key) else {
+    let target = view.target.clone();
+    toggle_option_target(state, &target, key);
+}
+
+/// Flips a toggle control of `target`'s own composer.
+pub(crate) fn toggle_option_target(state: &mut State, target: &ControlTarget, key: &str) {
+    let view = match target {
+        ControlTarget::Agent { agent_id, .. } => controls_view_for_agent(state, agent_id),
+        ControlTarget::Draft(_) => controls_view(state),
+    };
+    let Some(view) = view else {
         return;
     };
-    apply_change(
+    let Some(value) = view
+        .toggles
+        .iter()
+        .find(|toggle| toggle.key == key)
+        .map(|toggle| !toggle.value)
+    else {
+        return;
+    };
+    apply_change_target(
         state,
+        target,
         ConfigChange::Toggle {
             key: key.to_owned(),
-            value: !current.value,
+            value,
         },
     );
 }

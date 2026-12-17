@@ -59,7 +59,8 @@ impl TimelineLayout {
 
 /// How a pane draws its session: the focused pane owns the active editor, its popovers and
 /// keyboard shortcuts; another split pane shows the same controls backed by its own agent
-/// and a display-only composer; archived panes stay passive and read-only.
+/// and a composer whose toolbar targets that agent; archived panes stay passive and
+/// read-only.
 #[derive(Clone, Copy)]
 pub(crate) enum SessionAccess<'a> {
     Focused,
@@ -322,7 +323,7 @@ pub(crate) fn session_content(
     }
     if let Some(owner) = composer_owner {
         let pane = pane.child(super::composer::inactive_composer(
-            state, owner, session.id, t, chrome,
+            state, owner, session.id, t, chrome, layer,
         ));
         return super::composer::file_drop_zone_for_owner(
             pane,

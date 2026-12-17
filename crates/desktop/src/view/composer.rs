@@ -56,6 +56,21 @@ const TOOLBAR_OVERHANG: f32 = 6.0;
 /// The default maximum rows of the composer input before it scrolls.
 const MAX_INPUT_ROWS: usize = 8;
 
+/// Key prefix for a composer's controls: the active composer keeps its bare keys, and an
+/// unfocused pane's controls carry its pane id.
+#[derive(Clone, Copy)]
+pub(super) struct Keys(Option<u64>);
+
+impl Keys {
+    pub(super) fn get(self, key: &str) -> String {
+        super::pane_key(self.0, key)
+    }
+
+    fn pane(self) -> Option<u64> {
+        self.0
+    }
+}
+
 /// The composer column: pills, queue feedback, and the box. `toolbar_width` is the toolbar's
 /// width at the last layout, which picks how much of the toolbar shows.
 pub(crate) fn composer(state: &State, t: &Theme, chrome: super::Chrome, layer: &mut Vec<El>) -> El {
@@ -121,23 +136,37 @@ pub(crate) fn composer(state: &State, t: &Theme, chrome: super::Chrome, layer: &
         boxed.push_child(attachment_tray(state, attachments, creating, t, None));
     }
     boxed.push_child(text_surface(state, t, creating, chrome));
-    boxed.push_child(toolbar(state, view.as_ref(), toolbar_width, t, &kit, layer));
+    boxed.push_child(toolbar(
+        state,
+        view.as_ref(),
+        toolbar_width,
+        t,
+        &kit,
+        layer,
+        Keys(None),
+        &key,
+        true,
+    ));
     column.child(boxed)
 }
 
-/// An unfocused split pane's composer: the pane owner's own draft text or placeholder and
-/// attachment chips in the active composer's box and toolbar height. There is one live
-/// `TextArea` and one set of menus, so this surface only displays the draft; pressing it
-/// focuses the pane (swapping the active draft through `sync_composer_owner`) and then asks
-/// for keyboard focus on the real editor.
+/// An unfocused split pane's composer: the pane owner's own draft text or placeholder,
+/// attachment chips and a live toolbar whose controls target the pane's own agent, in the
+/// active composer's box and toolbar height. There is one live `TextArea` and one set of
+/// menus, so this surface displays the draft and its controls; pressing the text focuses the
+/// pane (swapping the active draft through `sync_composer_owner`) and then asks for keyboard
+/// focus on the real editor.
 pub(crate) fn inactive_composer(
     state: &State,
     owner: &ComposerDraftKey,
     id: Option<u64>,
     t: &Theme,
     chrome: super::Chrome,
+    layer: &mut Vec<El>,
 ) -> El {
     let lang = state.settings.lang();
+    let kit = theme::kit(t.dark);
+    let view = composer::controls_view_for_agent(state, &owner.agent_id);
     let creating = state.compose.creating.contains_key(owner);
     let width = chrome
         .composer_toolbar
@@ -206,36 +235,30 @@ pub(crate) fn inactive_composer(
                     .max_lines(MAX_INPUT_ROWS),
             ),
     );
-    boxed.push_child(inactive_toolbar(id, t));
+    boxed.push_child(toolbar(
+        state,
+        view.as_ref(),
+        chrome.composer_toolbar,
+        t,
+        &kit,
+        layer,
+        Keys(id),
+        owner,
+        false,
+    ));
     column.push_child(boxed);
     column
 }
 
-/// The inactive composer's toolbar silhouette: same height and trailing send disc as the
-/// active toolbar, without live controls or menu state.
-fn inactive_toolbar(id: Option<u64>, t: &Theme) -> El {
-    row()
-        .key(super::pane_key(id, "composer-toolbar"))
-        .mx(-TOOLBAR_OVERHANG)
-        .w_full()
-        .min_h(metrics::TOOLBAR_BUTTON)
-        .gap(8.0)
-        .center_y()
-        .justify_between()
-        .a11y_hidden()
-        .child(
-            el().size(metrics::TOOLBAR_BUTTON, metrics::TOOLBAR_BUTTON)
-                .center()
-                .child(icon(&icons::PLUS, metrics::ICON_MD).color(t.foreground_muted)),
-        )
-        .child(
-            el().size(DISC, DISC)
-                .radius(DISC / 2.0)
-                .center()
-                .fill(t.accent)
-                .opacity(0.5)
-                .child(icon(&icons::ARROW_UP, metrics::ICON_MD).color(t.accent_foreground)),
-        )
+/// The inactive composer's trailing send disc: same size and place as the active toolbar's,
+/// without acting on the selected composer.
+fn send_silhouette(t: &Theme) -> El {
+    el().size(DISC, DISC)
+        .radius(DISC / 2.0)
+        .center()
+        .fill(t.accent)
+        .opacity(0.5)
+        .child(icon(&icons::ARROW_UP, metrics::ICON_MD).color(t.accent_foreground))
 }
 
 /// Upstream AutocompletePopover. Keep the input focused while the list sits above
@@ -1217,21 +1240,31 @@ fn agent_running(state: &State) -> bool {
             .is_some_and(|agent| agent.status.can_interrupt())
 }
 
-fn toggle_menu(state: &mut State, menu: ShellMenu) {
+/// Whether `owner`'s composer opened `menu`; `menu_owner` is `None` for the selected composer,
+/// as menus opened by shortcuts or test setup are.
+fn menu_is_open(state: &State, menu: ShellMenu, owner: &ComposerDraftKey) -> bool {
+    if state.open_menu != Some(menu) {
+        return false;
+    }
+    match &state.compose.menu_owner {
+        Some(menu_owner) => menu_owner == owner,
+        None => state.selected_composer_key().as_ref() == Some(owner),
+    }
+}
+
+fn toggle_menu(state: &mut State, menu: ShellMenu, owner: &ComposerDraftKey) {
     // A draft whose agent is being created keeps the choices it was sent with.
-    if composer_locked(state) {
+    if state.compose.creating.contains_key(owner) {
         set_open_menu(state, None);
         return;
     }
-    let next = (state.open_menu != Some(menu)).then_some(menu);
-    set_open_menu(state, next);
-}
-
-/// Whether the selected composer is a draft whose agent is being created.
-fn composer_locked(state: &State) -> bool {
-    state
-        .selected_composer_key()
-        .is_some_and(|key| state.compose.creating.contains_key(&key))
+    if menu_is_open(state, menu, owner) {
+        set_open_menu(state, None);
+    } else {
+        set_open_menu(state, None);
+        set_open_menu(state, Some(menu));
+        state.compose.menu_owner = Some(owner.clone());
+    }
 }
 
 /// A palette colour, or `fallback` should the literal not parse.
@@ -1348,6 +1381,7 @@ fn density(view: &ControlsView, available: f32, current: Option<Density>) -> (De
     (Density::IconOnly, slot)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn toolbar(
     state: &State,
     view: Option<&ControlsView>,
@@ -1355,33 +1389,41 @@ fn toolbar(
     t: &Theme,
     kit: &Kit,
     layer: &mut Vec<El>,
+    keys: Keys,
+    owner: &ComposerDraftKey,
+    live: bool,
 ) -> El {
     let lang = state.settings.lang();
-    let mut right = row().key("composer-actions").gap(4.0).center_y();
+    let mut right = row().key(keys.get("composer-actions")).gap(4.0).center_y();
     // Reserve both icon buttons, both discs and the three gaps before showing the meter.
     const WITH_RING: f32 = 2.0 * metrics::TOOLBAR_BUTTON + 2.0 * DISC + 4.0 + 8.0 + 4.0;
-    let ring = view
-        .filter(|view| {
-            matches!(view.target, ControlTarget::Agent { .. })
-                && toolbar_width.is_none_or(|width| width >= WITH_RING)
-        })
-        .and_then(|view| view.usage);
-    if let Some(usage) = ring {
-        right.push_child(context_ring(lang, usage, t));
+    let mut actions_width = DISC;
+    if live {
+        let ring = view
+            .filter(|view| {
+                matches!(view.target, ControlTarget::Agent { .. })
+                    && toolbar_width.is_none_or(|width| width >= WITH_RING)
+            })
+            .and_then(|view| view.usage);
+        if let Some(usage) = ring {
+            right.push_child(context_ring(lang, usage, t, keys));
+            actions_width += 4.0 + DISC;
+        }
+        right.push_child(primary_disc(state, t));
+    } else {
+        right.push_child(send_silhouette(t));
     }
-    right.push_child(primary_disc(state, t));
-    let actions_width = DISC + if ring.is_some() { 4.0 + DISC } else { 0.0 };
 
     let mut left = row()
-        .key("composer-controls")
+        .key(keys.get("composer-controls"))
         .gap(4.0)
         .center_y()
         .shrink()
         .min_w(0.0)
         .clip_rounded(0.0);
     // While a draft's agent is being created its controls stay as they were sent.
-    let locked = composer_locked(state);
-    let mut controls = vec![attach_menu(state, t, kit, layer)];
+    let locked = state.compose.creating.contains_key(owner);
+    let mut controls = vec![attach_menu(state, t, kit, layer, keys, owner)];
     if let Some(view) = view {
         // Before the first layout the full toolbar is assumed; the next frame corrects it.
         let (density, model_width) = toolbar_width.map_or((Density::Full, 0.0), |width| {
@@ -1392,14 +1434,14 @@ fn toolbar(
             )
         });
         let measured = toolbar_width.map(|_| density);
-        let hidden_menu = match state.open_menu {
-            Some(ShellMenu::ComposerThinking | ShellMenu::ComposerMode) => density.folded(),
-            Some(ShellMenu::ComposerFeatures) => density.folded() || !density.aggregate_toggles(),
-            _ => false,
-        };
+        let hidden_menu = (menu_is_open(state, ShellMenu::ComposerThinking, owner)
+            || menu_is_open(state, ShellMenu::ComposerMode, owner))
+            && density.folded()
+            || menu_is_open(state, ShellMenu::ComposerFeatures, owner)
+                && (density.folded() || !density.aggregate_toggles());
         // Key the layout effect by step so consecutive resizes each commit their
         // density without remounting the actual controls or disturbing focus.
-        if measured != state.compose.toolbar_density || hidden_menu {
+        if live && (measured != state.compose.toolbar_density || hidden_menu) {
             left.push_child(
                 el().key(format!("composer-density-{density:?}-{hidden_menu}"))
                     .pin(Some(0.0), None, None, Some(0.0))
@@ -1415,7 +1457,17 @@ fn toolbar(
                     }),
             );
         }
-        let mut model = model_menu(state, view, density, model_width, t, kit, layer);
+        let mut model = model_menu(
+            state,
+            view,
+            density,
+            model_width,
+            t,
+            kit,
+            layer,
+            keys,
+            owner,
+        );
         // In the 12 pt tolerance band let the model label truncate before clipping
         // the trailing controls.
         if measured.is_some() && density.model_label() {
@@ -1424,18 +1476,20 @@ fn toolbar(
         controls.push(model);
         if !density.folded() {
             if view.model_loading || !view.thinking.is_empty() {
-                controls.push(thinking_menu(state, view, density, t, kit, layer));
+                controls.push(thinking_menu(
+                    state, view, density, t, kit, layer, keys, owner,
+                ));
             }
             if !view.modes.is_empty() {
-                controls.push(mode_menu(state, view, density, t, kit, layer));
+                controls.push(mode_menu(state, view, density, t, kit, layer, keys, owner));
             }
             if density.aggregate_toggles() {
                 if !view.toggles.is_empty() {
-                    controls.push(features_menu(state, view, t, kit, layer));
+                    controls.push(features_menu(state, view, t, kit, layer, keys, owner));
                 }
             } else {
                 for toggle in &view.toggles {
-                    controls.push(toggle_button(lang, toggle, t));
+                    controls.push(toggle_button(lang, &view.target, toggle, t, keys));
                 }
             }
         }
@@ -1450,7 +1504,7 @@ fn toolbar(
     // Upstream's pointer toolbar hangs 6 pt into the box's padding (`POINTER_OVERHANG`), which
     // puts each 16 pt glyph on the padding's rail.
     row()
-        .key("composer-toolbar")
+        .key(keys.get("composer-toolbar"))
         .mx(-TOOLBAR_OVERHANG)
         .min_h(metrics::TOOLBAR_BUTTON)
         .gap(8.0)
@@ -1461,7 +1515,13 @@ fn toolbar(
 }
 
 /// A 28 pt round toolbar slot holding a 16 pt glyph.
-fn toolbar_icon(key: &str, glyph: &'static Icon, label: &str, ink: Color, t: &Theme) -> El {
+fn toolbar_icon(
+    key: impl Into<String>,
+    glyph: &'static Icon,
+    label: &str,
+    ink: Color,
+    t: &Theme,
+) -> El {
     el().key(key)
         .role("button")
         .label(label)
@@ -1484,7 +1544,7 @@ struct PillParts {
 /// A labelled toolbar control: glyph, 14 pt muted label and a caret, 28 pt tall; with neither
 /// label nor caret a 28 pt round slot.
 fn control_pill(
-    key: &str,
+    key: impl Into<String>,
     glyph: El,
     label: String,
     help: &str,
@@ -1524,24 +1584,40 @@ fn control_pill(
     pill
 }
 
-fn attach_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
+fn attach_menu(
+    state: &State,
+    t: &Theme,
+    kit: &Kit,
+    layer: &mut Vec<El>,
+    keys: Keys,
+    owner: &ComposerDraftKey,
+) -> El {
     let lang = state.settings.lang();
     use composer::search::{self, Source};
-    let open = state.open_menu == Some(ShellMenu::ComposerAttach);
-    let searching = state.open_menu == Some(ShellMenu::ComposerResources);
+    let open = menu_is_open(state, ShellMenu::ComposerAttach, owner);
+    let searching = menu_is_open(state, ShellMenu::ComposerResources, owner);
+    let pane = keys.pane();
+    let owner_press = owner.clone();
     let trigger = toolbar_icon(
-        "composer-attach",
+        keys.get("composer-attach"),
         &icons::PLUS,
         tr(lang, "添付ファイルを追加"),
         t.foreground_muted,
         t,
     )
     .expanded(open || searching)
-    .on_press(|state: &mut State| toggle_menu(state, ShellMenu::ComposerAttach));
+    .on_press(move |state: &mut State| {
+        // Attaching through an unfocused pane's composer makes that pane active first so the
+        // picker and uploads resolve against its composer.
+        if let Some(pane) = pane {
+            state.focus_pane(pane);
+        }
+        toggle_menu(state, ShellMenu::ComposerAttach, &owner_press);
+    });
     if searching && let Some(resources) = &state.compose.picker.resources {
-        return picker::resources(state, resources, trigger, t, kit, layer);
+        return picker::resources(state, resources, trigger, t, kit, layer, keys);
     }
-    let mut menu = Menu::new("composer-attach-menu")
+    let mut menu = Menu::new(keys.get("composer-attach-menu"))
         .label(tr(lang, "添付ファイルを追加"))
         .trigger(trigger)
         .open(open)
@@ -1643,6 +1719,7 @@ fn profile_option(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn model_menu(
     state: &State,
     view: &ControlsView,
@@ -1651,9 +1728,11 @@ fn model_menu(
     t: &Theme,
     kit: &Kit,
     layer: &mut Vec<El>,
+    keys: Keys,
+    owner: &ComposerDraftKey,
 ) -> El {
     let lang = state.settings.lang();
-    let open = state.open_menu == Some(ShellMenu::ComposerModel);
+    let open = menu_is_open(state, ShellMenu::ComposerModel, owner);
     let glyph = if view.model_loading {
         &icons::LOADER_CIRCLE
     } else {
@@ -1665,9 +1744,9 @@ fn model_menu(
         tr(lang, "モデルを変更")
     };
     let trigger = control_pill(
-        "composer-model",
+        keys.get("composer-model"),
         icon(glyph, metrics::ICON_MD)
-            .key(format!("composer-model-{}", glyph.name))
+            .key(keys.get(&format!("composer-model-{}", glyph.name)))
             .color(t.foreground_muted),
         if density == Density::Compact {
             view.compact_model_label(model_width, compact_pill_width)
@@ -1689,18 +1768,20 @@ fn model_menu(
     {
         return trigger.disabled(true);
     }
-    let trigger = trigger.on_press_tx(|state: &mut State, tx: &mut Tx| {
-        picker::toggle(state, ShellMenu::ComposerModel, tx)
+    let owner_press = owner.clone();
+    let trigger = trigger.on_press_tx(move |state: &mut State, tx: &mut Tx| {
+        picker::toggle(state, ShellMenu::ComposerModel, &owner_press, tx)
     });
     if !open {
-        return rune_kit::Popover::new("composer-model-menu")
+        return rune_kit::Popover::new(keys.get("composer-model-menu"))
             .trigger(trigger)
             .open(false)
             .build(kit, layer);
     }
-    picker::models(state, view, density.folded(), trigger, t, kit, layer)
+    picker::models(state, view, density.folded(), trigger, t, kit, layer, keys)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn thinking_menu(
     state: &State,
     view: &ControlsView,
@@ -1708,11 +1789,13 @@ fn thinking_menu(
     t: &Theme,
     kit: &Kit,
     layer: &mut Vec<El>,
+    keys: Keys,
+    owner: &ComposerDraftKey,
 ) -> El {
     let lang = state.settings.lang();
-    let open = state.open_menu == Some(ShellMenu::ComposerThinking);
+    let open = menu_is_open(state, ShellMenu::ComposerThinking, owner);
     let trigger = control_pill(
-        "composer-thinking",
+        keys.get("composer-thinking"),
         icon(&icons::BRAIN, metrics::ICON_MD).color(t.foreground_muted),
         view.thinking_label().unwrap_or_default(),
         tr(lang, "思考モード"),
@@ -1726,33 +1809,41 @@ fn thinking_menu(
     if view.model_loading || view.models.is_empty() {
         return trigger.disabled(true);
     }
-    let trigger =
-        trigger.on_press(|state: &mut State| toggle_menu(state, ShellMenu::ComposerThinking));
-    let menu = Menu::new("composer-thinking-menu")
+    let owner_press = owner.clone();
+    let trigger = trigger.on_press(move |state: &mut State| {
+        toggle_menu(state, ShellMenu::ComposerThinking, &owner_press)
+    });
+    let menu = Menu::new(keys.get("composer-thinking-menu"))
         .label(tr(lang, "思考モード"))
         .trigger(trigger)
         .open(open)
         .placement(Placement::TopStart)
         .min_width(200.0);
-    thinking_rows(menu, view, t)
+    thinking_rows(menu, view, t, keys)
         .on_close(|state: &mut State| set_open_menu(state, None))
         .build(kit, layer)
 }
 
-fn thinking_rows(mut menu: Menu, view: &ControlsView, t: &Theme) -> Menu {
+fn thinking_rows(mut menu: Menu, view: &ControlsView, t: &Theme, keys: Keys) -> Menu {
+    let target = view.target.clone();
     for choice in &view.thinking {
         let id = choice.id.clone();
+        let target = target.clone();
         menu = menu.item(
             MenuItem::new(composer::localized_thinking_label(
                 view.lang,
                 &choice.id,
                 &choice.label,
             ))
-            .key(format!("composer-thinking-{}", choice.id))
+            .key(keys.get(&format!("composer-thinking-{}", choice.id)))
             .lead(menu_glyph(&icons::BRAIN, t.foreground_muted))
             .checked(view.thinking_id.as_deref() == Some(choice.id.as_str()))
             .on_select(move |state: &mut State| {
-                composer::apply_change(state, ConfigChange::Thinking(Some(id.clone())));
+                composer::apply_change_target(
+                    state,
+                    &target,
+                    ConfigChange::Thinking(Some(id.clone())),
+                );
             }),
         );
     }
@@ -1776,6 +1867,7 @@ fn mode_icon(mode_id: &str) -> &'static Icon {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mode_menu(
     state: &State,
     view: &ControlsView,
@@ -1783,12 +1875,14 @@ fn mode_menu(
     t: &Theme,
     kit: &Kit,
     layer: &mut Vec<El>,
+    keys: Keys,
+    owner: &ComposerDraftKey,
 ) -> El {
     let lang = state.settings.lang();
-    let open = state.open_menu == Some(ShellMenu::ComposerMode);
+    let open = menu_is_open(state, ShellMenu::ComposerMode, owner);
     let current = view.mode_id.as_deref().unwrap_or_default();
     let trigger = control_pill(
-        "composer-mode",
+        keys.get("composer-mode"),
         icon(mode_icon(current), metrics::ICON_MD).color(t.foreground_muted),
         view.mode_label().unwrap_or_default(),
         tr(lang, "権限モードを変更"),
@@ -1799,16 +1893,19 @@ fn mode_menu(
         },
         t,
     )
-    .on_press_tx(|state: &mut State, tx: &mut Tx| {
-        picker::toggle(state, ShellMenu::ComposerMode, tx)
+    .on_press_tx({
+        let owner = owner.clone();
+        move |state: &mut State, tx: &mut Tx| {
+            picker::toggle(state, ShellMenu::ComposerMode, &owner, tx)
+        }
     });
     if !open {
-        return rune_kit::Popover::new("composer-mode-menu")
+        return rune_kit::Popover::new(keys.get("composer-mode-menu"))
             .trigger(trigger)
             .open(false)
             .build(kit, layer);
     }
-    picker::modes(state, view, trigger, t, kit, layer)
+    picker::modes(state, view, trigger, t, kit, layer, keys)
 }
 
 mod picker;
@@ -1821,12 +1918,15 @@ fn features_menu(
     t: &Theme,
     kit: &Kit,
     layer: &mut Vec<El>,
+    keys: Keys,
+    owner: &ComposerDraftKey,
 ) -> El {
     let lang = state.settings.lang();
-    let open = state.open_menu == Some(ShellMenu::ComposerFeatures);
+    let open = menu_is_open(state, ShellMenu::ComposerFeatures, owner);
     let any_on = view.toggles.iter().any(|toggle| toggle.value);
+    let owner_press = owner.clone();
     let trigger = toolbar_icon(
-        "composer-features",
+        keys.get("composer-features"),
         &icons::SETTINGS_2,
         tr(lang, "エージェント機能を開く"),
         if any_on {
@@ -1837,22 +1937,26 @@ fn features_menu(
         t,
     )
     .expanded(open)
-    .on_press(|state: &mut State| toggle_menu(state, ShellMenu::ComposerFeatures));
-    let menu = Menu::new("composer-features-menu")
+    .on_press(move |state: &mut State| {
+        toggle_menu(state, ShellMenu::ComposerFeatures, &owner_press)
+    });
+    let menu = Menu::new(keys.get("composer-features-menu"))
         .label(tr(lang, "機能"))
         .trigger(trigger)
         .open(open)
         .placement(Placement::TopStart)
         .min_width(200.0);
-    feature_rows(lang, menu, view, t)
+    feature_rows(lang, menu, view, t, keys)
         .on_close(|state: &mut State| set_open_menu(state, None))
         .build(kit, layer)
 }
 
-fn feature_rows(lang: Lang, mut menu: Menu, view: &ControlsView, t: &Theme) -> Menu {
+fn feature_rows(lang: Lang, mut menu: Menu, view: &ControlsView, t: &Theme, keys: Keys) -> Menu {
     menu = menu.group_label(tr(lang, "機能"));
+    let target = view.target.clone();
     for toggle in &view.toggles {
         let key = toggle.key.clone();
+        let target = target.clone();
         let glyph: &'static Icon = match toggle.key.as_str() {
             "fast_mode" => &icons::ZAP,
             "ultracode" => &icons::WORKFLOW,
@@ -1860,17 +1964,25 @@ fn feature_rows(lang: Lang, mut menu: Menu, view: &ControlsView, t: &Theme) -> M
         };
         menu = menu.item(
             MenuItem::new(toggle.label.clone())
-                .key(format!("composer-feature-{}", toggle.key))
+                .key(keys.get(&format!("composer-feature-{}", toggle.key)))
                 .lead(menu_glyph(glyph, t.foreground_muted))
                 .checked(toggle.value)
-                .on_select(move |state: &mut State| composer::toggle_option(state, &key)),
+                .on_select(move |state: &mut State| {
+                    composer::toggle_option_target(state, &target, &key)
+                }),
         );
     }
     menu
 }
 
 /// An icon-only provider toggle: muted when off, its highlight colour when on.
-fn toggle_button(lang: Lang, toggle: &composer::ToggleControl, t: &Theme) -> El {
+fn toggle_button(
+    lang: Lang,
+    target: &ControlTarget,
+    toggle: &composer::ToggleControl,
+    t: &Theme,
+    keys: Keys,
+) -> El {
     let (glyph, on_color): (&'static Icon, Color) = match toggle.key.as_str() {
         "fast_mode" => (&icons::ZAP, palette(FAST_ON, t.accent)),
         "ultracode" => (&icons::WORKFLOW, palette(ULTRACODE_ON, t.accent)),
@@ -1886,8 +1998,9 @@ fn toggle_button(lang: Lang, toggle: &composer::ToggleControl, t: &Theme) -> El 
         .clone()
         .unwrap_or_else(|| format!("{}: {state_label}", toggle.label));
     let key = toggle.key.clone();
+    let target = target.clone();
     toolbar_icon(
-        &format!("composer-toggle-{}", toggle.key),
+        keys.get(&format!("composer-toggle-{}", toggle.key)),
         glyph,
         &label,
         if toggle.value {
@@ -1898,12 +2011,12 @@ fn toggle_button(lang: Lang, toggle: &composer::ToggleControl, t: &Theme) -> El 
         t,
     )
     .checked(toggle.value)
-    .on_press(move |state: &mut State| composer::toggle_option(state, &key))
+    .on_press(move |state: &mut State| composer::toggle_option_target(state, &target, &key))
 }
 
 /// Upstream `ContextWindowMeter`: a 16 pt ring on a `surface3` track, muted below 70%, amber
 /// from 70%, destructive above 90%.
-fn context_ring(lang: Lang, usage: composer::ContextUsage, t: &Theme) -> El {
+fn context_ring(lang: Lang, usage: composer::ContextUsage, t: &Theme, keys: Keys) -> El {
     let fraction = usage.fraction();
     let progress = if fraction > 0.9 {
         t.destructive
@@ -1936,7 +2049,7 @@ fn context_ring(lang: Lang, usage: composer::ContextUsage, t: &Theme) -> El {
                 .absolute(0.0, 0.0)
                 .color(progress),
         );
-    el().key("composer-context")
+    el().key(keys.get("composer-context"))
         .role("img")
         .label(label)
         .help(details)
@@ -2272,6 +2385,98 @@ mod tests {
         assert_eq!(shown_placeholder(820.0).1, (PLACEHOLDER_COMPACT, true));
         assert_eq!(shown_placeholder(700.0).1, (PLACEHOLDER_COMPACT, false));
         assert_eq!(placeholder(Lang::Ja, None, true), (PLACEHOLDER, true));
+    }
+
+    #[test]
+    fn inactive_pane_toolbar_targets_its_own_agent() {
+        use crate::composer::{ConfigChange, mock_agent_config};
+        use crate::state::ComposerDraftKey;
+        use crate::state::MockOutgoingAction;
+        use crate::state::PaneDirection::{Left, Right};
+
+        let mut state = State::default();
+        assert!(state.split_pane(Right));
+        assert!(state.focus_adjacent_pane(Left));
+        assert!(state.move_active_tab_to_adjacent_pane(Right));
+        let left_owner = ComposerDraftKey::new("ws-paseo", "agent-review");
+        let right_owner = ComposerDraftKey::new("ws-paseo", "agent-claude");
+        state.set_composer_text(&left_owner, "left draft".to_owned());
+        state.set_composer_text(&right_owner, "right draft".to_owned());
+        state.agent_by_id_mut("agent-review").unwrap().config =
+            mock_agent_config("high", false, false);
+        assert_eq!(state.selected_agent, "agent-claude");
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+
+        assert!(rt.find("pane-0-composer-toolbar").is_some());
+        assert!(rt.find("pane-0-composer-model").is_some());
+        assert!(rt.find("pane-0-composer-thinking").is_some());
+        assert!(rt.find("pane-0-composer-mode").is_some());
+
+        // Pressing inside the unfocused pane focuses it and opens its own model menu.
+        rt.click("pane-0-composer-model");
+        rt.settle_all();
+        assert_eq!(rt.state.selected_agent, "agent-review");
+        rt.click("composer-model-claude-sonnet-5-5");
+        rt.settle_all();
+        rt.frame(0.0);
+
+        // The change applies to the pane's agent, not the previously focused one.
+        let review = rt
+            .state
+            .workspaces
+            .iter()
+            .flat_map(|workspace| workspace.agents.iter())
+            .find(|agent| agent.id == "agent-review")
+            .unwrap();
+        assert_eq!(review.config.model.as_deref(), Some("claude-sonnet-5-5"));
+        let claude = rt
+            .state
+            .workspaces
+            .iter()
+            .flat_map(|workspace| workspace.agents.iter())
+            .find(|agent| agent.id == "agent-claude")
+            .unwrap();
+        assert_eq!(claude.config.model.as_deref(), Some("claude-opus-5-5"));
+        assert!(rt.state.outgoing_actions.iter().any(|action| matches!(
+            action,
+            MockOutgoingAction::AgentConfigChanged { agent_id, change }
+                if agent_id == "agent-review"
+                    && *change == ConfigChange::Model(Some("claude-sonnet-5-5".to_owned()))
+        )));
+        assert_eq!(rt.state.composer_text(&left_owner), "left draft");
+        assert_eq!(rt.state.composer_text(&right_owner), "right draft");
+
+        // Effort and mode changes made for a specific agent leave the other pane alone.
+        crate::composer::apply_change_for(
+            &mut rt.state,
+            "agent-review",
+            ConfigChange::Mode("plan".to_owned()),
+        );
+        crate::composer::apply_change_for(
+            &mut rt.state,
+            "agent-review",
+            ConfigChange::Thinking(Some("low".to_owned())),
+        );
+        let review = rt
+            .state
+            .workspaces
+            .iter()
+            .flat_map(|workspace| workspace.agents.iter())
+            .find(|agent| agent.id == "agent-review")
+            .unwrap();
+        assert_eq!(review.config.mode_id.as_deref(), Some("plan"));
+        assert_eq!(review.config.thinking_option_id.as_deref(), Some("low"));
+        let claude = rt
+            .state
+            .workspaces
+            .iter()
+            .flat_map(|workspace| workspace.agents.iter())
+            .find(|agent| agent.id == "agent-claude")
+            .unwrap();
+        assert_eq!(claude.config.mode_id.as_deref(), Some("auto"));
+        assert_eq!(claude.config.thinking_option_id.as_deref(), Some("high"));
     }
 
     #[test]

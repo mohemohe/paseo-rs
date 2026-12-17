@@ -5416,6 +5416,7 @@ pub(crate) fn toggle_sidebar(state: &mut State) {
 pub(crate) fn set_open_menu(state: &mut State, menu: Option<ShellMenu>) {
     if state.open_menu != menu {
         state.compose.picker = Default::default();
+        state.compose.menu_owner = None;
     }
     state.open_menu = menu;
 }
