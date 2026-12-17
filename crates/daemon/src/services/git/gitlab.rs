@@ -227,6 +227,7 @@ impl Glab<'_> {
     fn current(
         &self,
         facts: &GitFacts,
+        project_path: &str,
         default_branch: Option<&str>,
     ) -> Result<Option<WorkspacePullRequest>, String> {
         let (Some(local_branch), Some(target)) = (
@@ -245,9 +246,14 @@ impl Glab<'_> {
                 iid
             }
         };
-        let Some(mr) =
-            self.json::<MergeRequest>(&["mr", "view", &iid.to_string(), "-F", "json"])?
-        else {
+        let iid_arg = iid.to_string();
+        let mut args = vec!["mr", "view", &iid_arg, "-F", "json"];
+        let repo;
+        if target.number.is_some() {
+            repo = format!("{}/{project_path}", self.host);
+            args.extend(["--repo", repo.as_str()]);
+        }
+        let Some(mr) = self.json::<MergeRequest>(&args)? else {
             return Ok(None);
         };
         if mr.iid != iid || (target.number.is_none() && mr.source_branch != *head) {
@@ -509,7 +515,7 @@ pub(super) fn poll_gitlab_status(
     let project = encode(&location.path);
     let metadata = cli.api::<Value>(&format!("projects/{project}")).ok();
     let default_branch = metadata.as_ref().and_then(|v| v["default_branch"].as_str());
-    match cli.current(facts, default_branch) {
+    match cli.current(facts, &location.path, default_branch) {
         Ok(pr) => snapshot.pull_request = pr,
         Err(error) => snapshot.error = Some(error),
     }
@@ -535,7 +541,13 @@ mod tests {
 echo "$*" >> "$0.calls"
 case "$1 $2" in
   "mr list") echo '[{"iid":1,"source_branch":"main","state":"opened"},{"iid":7,"source_branch":"main","state":"opened"}]' ;;
-  "mr view") printf '{"iid":%s,"source_branch":"main","target_branch":"main","source_project_id":2,"target_project_id":1,"title":"Fix","state":"opened","web_url":"https://gitlab.com/org/repo/-/merge_requests/%s"}\n' "$3" "$3" ;;
+  "auth status") exit 0 ;;
+  "mr view")
+    if [ "$6" != "--repo" ] || [ "$7" != "gitlab.com/org/repo" ]; then
+      echo '{"iid":7,"source_branch":"other","target_branch":"main","title":"Other","state":"opened","web_url":"https://gitlab.com/fork/repo/-/merge_requests/7"}'
+      exit 0
+    fi
+    printf '{"iid":%s,"source_branch":"main","target_branch":"main","source_project_id":2,"target_project_id":1,"title":"Fix","state":"opened","web_url":"https://gitlab.com/org/repo/-/merge_requests/%s"}\n' "$3" "$3" ;;
   *) exit 1 ;;
 esac
 "#,
@@ -567,17 +579,23 @@ esac
     }
 
     #[test]
-    fn recorded_iid_skips_same_named_forks() {
+    fn recorded_iid_skips_same_named_forks_and_scopes_view_to_origin() {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path();
-        assert!(
-            Command::new("git")
-                .args(["init", "-q", "-b", "main"])
-                .current_dir(cwd)
-                .status()
-                .unwrap()
-                .success()
-        );
+        for args in [
+            ["init", "-q", "-b", "main"],
+            ["remote", "add", "origin", "https://gitlab.com/org/repo.git"],
+            ["remote", "add", "fork", "https://gitlab.com/fork/repo.git"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(cwd)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
         let mut facts = collect_git_facts(cwd, cwd).unwrap();
         facts.current_branch = Some("main".into());
         facts.pull_request_target = Some(PullRequestTarget {
@@ -585,17 +603,17 @@ esac
             owner: None,
             number: Some(7),
         });
-        let cli = Glab {
-            program: &fake_glab(cwd),
-            cwd,
-            host: "gitlab.com",
-        };
-        let mr = cli.current(&facts, None).unwrap().unwrap();
+        let (snapshot, _) = poll_gitlab_status(&fake_glab(cwd), cwd, "gitlab.com", &facts);
+        let mr = snapshot.pull_request.unwrap();
         assert_eq!(mr.number, Some(7));
         assert_eq!(mr.url, "https://gitlab.com/org/repo/-/merge_requests/7");
         assert_eq!(
-            fs::read_to_string(cwd.join("glab.calls")).unwrap(),
-            "mr view 7 -F json\n"
+            fs::read_to_string(cwd.join("glab.calls"))
+                .unwrap()
+                .lines()
+                .filter(|line| line.starts_with("mr "))
+                .collect::<Vec<_>>(),
+            ["mr view 7 -F json --repo gitlab.com/org/repo"]
         );
     }
 }
