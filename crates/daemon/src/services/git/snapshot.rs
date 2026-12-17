@@ -252,21 +252,35 @@ fn worktree_hint(
     let metadata: serde_json::Value =
         serde_json::from_slice(&fs::read(dir.join("paseo/worktree.json")).ok()?).ok()?;
     let hint = metadata.get("changeRequestLookupTarget")?;
-    let field = |key: &str| {
-        hint.get(key)?
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+    let head_ref = hint.get("headRef")?.as_str().filter(|s| !s.is_empty())?;
+    let owner = match hint.get("headRepositoryOwner") {
+        Some(value) => Some(value.as_str().filter(|s| !s.is_empty())?),
+        None => None,
     };
-    if field("localBranchName")? != branch {
+    let matches_branch = match hint.get("localBranchName") {
+        Some(local) => !branch.is_empty() && local.as_str()? == branch,
+        // Before v0.2.5 the branch binding was implicit in the stored head.
+        None => match owner {
+            None => branch == head_ref,
+            Some(owner) => {
+                let normalized = owner.trim().to_lowercase();
+                branch == format!("{owner}/{head_ref}")
+                    || (!normalized.is_empty()
+                        && normalized
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                        && branch == format!("{normalized}/{head_ref}"))
+            }
+        },
+    };
+    if !matches_branch {
         return None;
     }
-    let head_ref = field("headRef")?.to_owned();
     let number = hint
         .get("changeRequestNumber")
         .and_then(serde_json::Value::as_u64)
         .filter(|n| *n > 0);
-    let owner = field("headRepositoryOwner").map(str::to_owned).or_else(|| {
+    let owner = owner.map(str::to_owned).or_else(|| {
         if number.is_none() && configured.head_ref == head_ref {
             configured.owner.clone()
         } else {
@@ -274,7 +288,7 @@ fn worktree_hint(
         }
     });
     Some(PullRequestTarget {
-        head_ref,
+        head_ref: head_ref.to_owned(),
         owner,
         number,
     })
@@ -1106,9 +1120,48 @@ mod tests {
             let json = serde_json::json!({"changeRequestLookupTarget":{"localBranchName":"local","headRef":"topic","changeRequestNumber":number}});
             fs::write(root.path().join("paseo/worktree.json"), json.to_string()).unwrap();
             assert!(worktree_hint(root.path(), "other", &configured).is_none());
+            assert!(worktree_hint(root.path(), "topic", &configured).is_none());
             let target = worktree_hint(root.path(), "local", &configured).unwrap();
             assert_eq!(target.owner.as_deref(), owner);
             assert_eq!(target.number, number);
+        }
+    }
+
+    #[test]
+    fn legacy_hint_matches_only_canonical_branches() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("paseo")).unwrap();
+        let configured = PullRequestTarget {
+            head_ref: "fix/Topic".into(),
+            owner: Some("configured".into()),
+            number: None,
+        };
+        for (owner, branch, accepted) in [
+            (None, "fix/Topic", true),
+            (None, "configured/fix/Topic", false),
+            (Some("My-Fork2"), "My-Fork2/fix/Topic", true),
+            (Some(" My-Fork2 "), "my-fork2/fix/Topic", true),
+            (Some("My-Fork2"), "fix/Topic", false),
+            (Some("My-Fork2"), "my-fork2/fix/topic", false),
+            (Some("My_Fork"), "My_Fork/fix/Topic", true),
+            (Some("My_Fork"), "my_fork/fix/Topic", false),
+        ] {
+            let mut hint = serde_json::json!({"headRef":"fix/Topic","changeRequestNumber":42});
+            if let Some(owner) = owner {
+                hint["headRepositoryOwner"] = owner.into();
+            }
+            let json = serde_json::json!({"changeRequestLookupTarget":hint});
+            fs::write(root.path().join("paseo/worktree.json"), json.to_string()).unwrap();
+            let expected = accepted.then(|| PullRequestTarget {
+                head_ref: "fix/Topic".into(),
+                owner: owner.map(str::to_owned),
+                number: Some(42),
+            });
+            assert_eq!(
+                worktree_hint(root.path(), branch, &configured),
+                expected,
+                "{branch}"
+            );
         }
     }
 
