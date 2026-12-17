@@ -491,6 +491,11 @@ async fn reader_task(
 
 fn route_text(state: &SharedState, text: String) {
     if let Some(incoming) = inspect_incoming_text(&text) {
+        if incoming.broadcast {
+            state.remove_request(&incoming.request_id);
+            state.broadcast(Message::text(text));
+            return;
+        }
         if let Some(owner) = state.request_owner(&incoming.request_id) {
             if incoming.final_response {
                 state.remove_request(&incoming.request_id);
@@ -542,15 +547,17 @@ fn outgoing_request_id(message: &LogicalMessage) -> Option<String> {
         .and_then(|payload| payload.get("requestId"))
         .or_else(|| message.get("requestId"))
         .and_then(Value::as_str)?;
-    (!request_id.is_empty()).then(|| request_id.to_owned())
+    Some(request_id.to_owned())
 }
 
 struct IncomingText {
     request_id: String,
     /// Response-shaped (`*_response` or `rpc_error`); unowned ones are dropped.
     is_response: bool,
-    /// Finishes the tracked request owned by the receiving handle.
+    /// Finishes the tracked request for this id.
     final_response: bool,
+    /// Delivered to every handle (it is an event that also resolves a request).
+    broadcast: bool,
 }
 
 fn inspect_incoming_text(text: &str) -> Option<IncomingText> {
@@ -564,14 +571,13 @@ fn inspect_incoming_text(text: &str) -> Option<IncomingText> {
         .get("payload")
         .and_then(|payload| payload.get("requestId"))
         .and_then(Value::as_str)?;
-    if request_id.is_empty() {
-        return None;
-    }
     let is_response = is_response_message_type(message_type);
+    let permission_resolved = message_type == "agent_permission_resolved";
     Some(IncomingText {
         request_id: request_id.to_owned(),
         is_response,
-        final_response: is_response || message_type == "agent_permission_resolved",
+        final_response: is_response || permission_resolved,
+        broadcast: permission_resolved,
     })
 }
 
@@ -840,6 +846,59 @@ mod tests {
         route_text(&state, frame);
         assert!(matches!(rx.try_recv(), Ok(Message::Text(_))));
         assert_eq!(state.request_owner("perm-2"), None);
+    }
+
+    #[test]
+    fn agent_permission_resolved_is_broadcast_to_every_handle() {
+        let (stop_tx, _stop_rx) = watch::channel(false);
+        let state = SharedState::new(stop_tx);
+        let (tx_a, mut rx_a) = mpsc::unbounded_channel();
+        let (tx_b, mut rx_b) = mpsc::unbounded_channel();
+        let handle_a = state.register_handle(tx_a).expect("register handle A");
+        let _handle_b = state.register_handle(tx_b).expect("register handle B");
+        assert!(state.register_request("perm-3", handle_a));
+        let frame = serde_json::json!({
+            "type": "session",
+            "message": {
+                "type": "agent_permission_resolved",
+                "payload": {
+                    "agentId": "agent-1",
+                    "requestId": "perm-3",
+                    "resolution": { "behavior": "allow" },
+                },
+            },
+        })
+        .to_string();
+        route_text(&state, frame);
+        assert!(matches!(rx_a.try_recv(), Ok(Message::Text(_))));
+        assert!(matches!(rx_b.try_recv(), Ok(Message::Text(_))));
+        assert_eq!(state.request_owner("perm-3"), None);
+    }
+
+    #[test]
+    fn empty_request_id_is_tracked_like_any_other() {
+        let request = LogicalMessage::Text(
+            serde_json::json!({
+                "type": "session",
+                "message": {
+                    "type": "fetch_agents_request",
+                    "payload": { "requestId": "" },
+                },
+            })
+            .to_string(),
+        );
+        assert_eq!(outgoing_request_id(&request).as_deref(), Some(""));
+
+        let (stop_tx, _stop_rx) = watch::channel(false);
+        let state = SharedState::new(stop_tx);
+        let (tx_a, mut rx_a) = mpsc::unbounded_channel();
+        let (tx_b, mut rx_b) = mpsc::unbounded_channel();
+        let handle_a = state.register_handle(tx_a).expect("register handle A");
+        let _handle_b = state.register_handle(tx_b).expect("register handle B");
+        assert!(state.register_request("", handle_a));
+        route_text(&state, pong_frame(""));
+        assert!(matches!(rx_a.try_recv(), Ok(Message::Text(_))));
+        assert!(rx_b.try_recv().is_err());
     }
 
     #[tokio::test]
