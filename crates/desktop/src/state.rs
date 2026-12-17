@@ -1505,6 +1505,39 @@ fn entry_retired(retirements: &BTreeMap<(String, u64), u64>, entry: &TimelineEnt
     })
 }
 
+/// Whether incoming tail rows continue the rows already shown: the oldest positioned incoming
+/// row overlaps or is adjacent to the newest positioned shown row. A tail starting past the
+/// shown end leaves a gap that a merge cannot bridge, so it must replace the shown window.
+fn remote_tail_continues(rows: &[TimelineEntry], entries: &[TimelineEntry]) -> bool {
+    let Some(oldest) = entries.iter().find_map(|entry| entry.position.as_deref()) else {
+        return true;
+    };
+    let Some(newest) = rows
+        .iter()
+        .rev()
+        .find_map(|entry| entry.position.as_deref())
+    else {
+        return true;
+    };
+    if oldest.epoch != newest.epoch {
+        return false;
+    }
+    let lowest = oldest
+        .covers
+        .iter()
+        .map(|&(start, end)| start.min(end))
+        .min()
+        .map_or(oldest.seq, |cover| cover.min(oldest.seq));
+    let highest = newest
+        .covers
+        .iter()
+        .map(|&(start, end)| start.max(end))
+        .max()
+        .map_or(newest.seq_end, |cover| cover.max(newest.seq_end))
+        .max(newest.seq);
+    lowest <= highest.saturating_add(1)
+}
+
 /// Applies a live tail or replacement page to the remote view, keeping loaded older pages on
 /// an ordinary tail read and replacing the timeline on an epoch change or reset (#545).
 fn apply_remote_agent_live_page(view: &mut RemoteAgentView, page: RemoteAgentPage) {
@@ -1544,12 +1577,19 @@ fn apply_remote_agent_live_page(view: &mut RemoteAgentView, page: RemoteAgentPag
         view.loaded_older = false;
         view.start_cursor = page.start_cursor;
         view.has_older = page.has_older && view.start_cursor.is_some();
-    } else {
+    } else if remote_tail_continues(&view.session.timeline, &entries) {
         timeline::Retention::default().merge_history(&mut view.session.timeline, entries, false);
         if !view.loaded_older {
             view.start_cursor = page.start_cursor;
             view.has_older = page.has_older && view.start_cursor.is_some();
         }
+    } else {
+        // The reconnect tail cannot reach the rows still shown (including loaded older pages),
+        // so replace them and let "load older" start from this page (#F1-b).
+        view.session.timeline = entries;
+        view.loaded_older = false;
+        view.start_cursor = page.start_cursor;
+        view.has_older = page.has_older && view.start_cursor.is_some();
     }
     view.error = None;
     if let Some(title) = page.title.filter(|title| !title.trim().is_empty()) {
@@ -3970,19 +4010,30 @@ impl State {
                 } else if view.loaded_older {
                     // The timeline holds older pages that a tail read cannot reproduce, so
                     // merge the latest page into them instead of replacing them (#523).
-                    timeline::Retention::default().merge_history(
-                        &mut view.session.timeline,
-                        entries,
-                        true,
-                    );
+                    if remote_tail_continues(&view.session.timeline, &entries) {
+                        timeline::Retention::default().merge_history(
+                            &mut view.session.timeline,
+                            entries,
+                            true,
+                        );
+                    } else {
+                        view.session.timeline = entries;
+                        view.loaded_older = false;
+                        view.start_cursor = page.start_cursor;
+                        view.has_older = page.has_older && view.start_cursor.is_some();
+                    }
                 } else if view.live {
                     // The live stream may already have delivered rows newer than this page;
                     // merge them instead of dropping them (#546).
-                    timeline::Retention::default().merge_history(
-                        &mut view.session.timeline,
-                        entries,
-                        false,
-                    );
+                    if remote_tail_continues(&view.session.timeline, &entries) {
+                        timeline::Retention::default().merge_history(
+                            &mut view.session.timeline,
+                            entries,
+                            false,
+                        );
+                    } else {
+                        view.session.timeline = entries;
+                    }
                     view.start_cursor = page.start_cursor;
                     view.has_older = page.has_older && view.start_cursor.is_some();
                 } else {
@@ -4071,7 +4122,12 @@ impl State {
                     if entry_retired(&view.retirements, &entry) {
                         return;
                     }
-                    timeline::apply_live_row(&mut view.session.timeline, entry);
+                    let trimmed = timeline::Retention::default()
+                        .apply_live_row(&mut view.session.timeline, entry);
+                    if let Some(cursor) = trimmed {
+                        view.start_cursor = Some(cursor);
+                        view.has_older = true;
+                    }
                 }
                 RemoteAgentLiveEvent::Rewind {
                     epoch,

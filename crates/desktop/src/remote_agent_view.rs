@@ -1106,6 +1106,92 @@ mod tests {
     }
 
     #[test]
+    fn remote_agent_reconnect_tail_replaces_rows_it_cannot_continue() {
+        use crate::bridge::{RemoteAgentLiveEvent, RemoteAgentPage};
+        let (mut state, _received, _events) = remote_state(false);
+        state.apply_remote_agent(
+            "remote".into(),
+            "agent-review".into(),
+            1,
+            Ok(RemoteAgentPage {
+                reset: false,
+                epoch: Some("e".into()),
+                entries: vec![
+                    remote_entry("r3", "e", 3, "Three"),
+                    remote_entry("r4", "e", 4, "Four"),
+                ],
+                start_cursor: Some(remote_cursor("e", 3)),
+                has_older: true,
+                ..Default::default()
+            }),
+        );
+        state.remote_agent.as_mut().unwrap().pending_before = Some(remote_cursor("e", 3));
+        state.apply_remote_agent(
+            "remote".into(),
+            "agent-review".into(),
+            1,
+            Ok(RemoteAgentPage {
+                reset: false,
+                epoch: Some("e".into()),
+                entries: vec![
+                    remote_entry("r1", "e", 1, "One"),
+                    remote_entry("r2", "e", 2, "Two"),
+                ],
+                start_cursor: Some(remote_cursor("e", 1)),
+                has_older: false,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(remote_ids(&state), ["r1", "r2", "r3", "r4"]);
+        assert!(state.remote_agent.as_ref().unwrap().loaded_older);
+
+        // Reconnect: the tail page starts past the shown end (seq 4 -> seq 8), leaving a gap.
+        state.apply_remote_agent_live(
+            "remote",
+            "agent-review",
+            RemoteAgentLiveEvent::Page(RemoteAgentPage {
+                reset: false,
+                epoch: Some("e".into()),
+                entries: vec![
+                    remote_entry("r8", "e", 8, "Eight"),
+                    remote_entry("r9", "e", 9, "Nine"),
+                ],
+                start_cursor: Some(remote_cursor("e", 8)),
+                has_older: true,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(remote_ids(&state), ["r8", "r9"]);
+        let view = state.remote_agent.as_ref().unwrap();
+        assert!(!view.loaded_older);
+        assert_eq!(view.start_cursor, Some(remote_cursor("e", 8)));
+        assert!(view.has_older);
+    }
+
+    #[test]
+    fn remote_agent_live_rows_trim_and_keep_an_older_cursor() {
+        use crate::bridge::RemoteAgentLiveEvent;
+        use crate::timeline::MAX_LIVE_TIMELINE_ENTRIES;
+        let (mut state, _received, _events) = remote_state(false);
+        let total = MAX_LIVE_TIMELINE_ENTRIES + 2;
+        for seq in 1..=total as u64 {
+            state.apply_remote_agent_live(
+                "remote",
+                "agent-review",
+                RemoteAgentLiveEvent::Entry(remote_entry(&format!("row-{seq}"), "e", seq, "Row")),
+            );
+        }
+        let view = state.remote_agent.as_ref().unwrap();
+        assert_eq!(view.session.timeline.len(), MAX_LIVE_TIMELINE_ENTRIES);
+        assert_eq!(
+            view.session.timeline.first().map(|entry| entry.id.as_str()),
+            Some("row-3")
+        );
+        assert!(view.has_older);
+        assert_eq!(view.start_cursor, Some(remote_cursor("e", 3)));
+    }
+
+    #[test]
     fn remote_agent_model_change_is_sent_to_the_displayed_host() {
         let (mut state, received, events) = remote_state(false);
         state.compose = crate::composer::ComposerStore::mock();
