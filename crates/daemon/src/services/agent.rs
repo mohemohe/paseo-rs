@@ -6683,9 +6683,19 @@ async fn handle_session_command(
                 }
                 // The withdrawn queued rows are handed back for a later dispatch; keep their
                 // finish subscriptions pending so the cancellation below does not consume them.
-                state
-                    .finish_subscriptions
-                    .suspend_withdrawn_turns(agent_id, &withdrawn);
+                // Only the in-flight batch rows are handed back: a steer that joined the
+                // withdrawn turn has no queue row left to re-dispatch, so its watch stays active.
+                let handed_back: HashSet<String> = state
+                    .queued_dispatches_in_flight
+                    .get(agent_id)
+                    .filter(|in_flight| withdrawn.iter().any(|id| id == &in_flight.turn_id))
+                    .map(|in_flight| in_flight.message_ids.iter().cloned().collect())
+                    .unwrap_or_default();
+                state.finish_subscriptions.suspend_withdrawn_turns(
+                    agent_id,
+                    &withdrawn,
+                    &handed_back,
+                );
             }
             let result = interrupt_active_turn(session).await;
             if matches!(result, Ok(None))
@@ -8260,11 +8270,17 @@ async fn flush_agent_queue(
                     Some(started) => {
                         // The actor must keep processing events for the start wait to settle;
                         // delivery is recorded only when the provider admits the turn.
+                        let message_ids = batch
+                            .items
+                            .iter()
+                            .map(|item| item.id.lossy().to_owned())
+                            .collect();
                         let batch = Arc::new(Mutex::new(Some(batch)));
                         inner.state.lock().await.queued_dispatches_in_flight.insert(
                             agent_id.to_owned(),
                             QueuedDispatchInFlight {
                                 turn_id: turn_id.clone(),
+                                message_ids,
                                 batch: batch.clone(),
                             },
                         );
@@ -8311,6 +8327,9 @@ struct QueuedDispatchDelivery {
 /// watcher share the batch so whoever settles the delivery first records it once.
 struct QueuedDispatchInFlight {
     turn_id: String,
+    /// Message ids of the batch rows, readable while Stop withdraws the turn without
+    /// locking the batch the start watcher may already hold.
+    message_ids: Vec<String>,
     batch: Arc<Mutex<Option<QueuedDispatchDelivery>>>,
 }
 
@@ -9251,6 +9270,7 @@ mod tests {
             live.run_start_waiters
                 .register_queued("turn-a".to_owned(), 0)
         };
+        let message_ids = rows.iter().map(|item| item.id.lossy().to_owned()).collect();
         let batch = Arc::new(Mutex::new(Some(QueuedDispatchDelivery {
             items: rows,
             disposition: PromptDisposition::TurnStarted,
@@ -9262,6 +9282,7 @@ mod tests {
                 LIFECYCLE_AGENT.to_owned(),
                 QueuedDispatchInFlight {
                     turn_id: "turn-a".to_owned(),
+                    message_ids,
                     batch: batch.clone(),
                 },
             );

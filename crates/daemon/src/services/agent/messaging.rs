@@ -226,6 +226,32 @@ fn drained_turn_uses_latest_reply_and_clears_sibling_steers() {
     }
 }
 
+#[test]
+fn suspend_withdrawn_turns_only_suspends_handed_back_finish_subscriptions() {
+    let mut watches = FinishSubscriptions::default();
+    for (caller, message_id) in [("queued", "queued-msg"), ("steer", "steer-msg")] {
+        watches.register(Subscription::new("worker", caller, Some(message_id)));
+        let (accepted, removed) =
+            watches.accept(&direct_message_receipt_key("worker", message_id), "turn-1");
+        assert!(accepted && removed.is_empty());
+    }
+    let handed_back = HashSet::from(["queued-msg".to_owned()]);
+    watches.suspend_withdrawn_turns("worker", &["turn-1".to_owned()], &handed_back);
+    assert!(!watches.has_active_watch("worker", "queued"));
+    assert!(watches.has_pending());
+    assert!(
+        watches
+            .pending
+            .contains_key(&direct_message_receipt_key("worker", "queued-msg"))
+    );
+    assert!(watches.has_active_watch("worker", "steer"));
+    assert!(
+        !watches
+            .pending
+            .contains_key(&direct_message_receipt_key("worker", "steer-msg"))
+    );
+}
+
 impl FinishSubscriptions {
     pub(super) fn has_pending_for_caller(&self, caller_agent_id: &str) -> bool {
         self.pending
@@ -300,8 +326,15 @@ impl FinishSubscriptions {
     /// Returns queued watches for prompts the provider withdrew before starting to pending.
     /// Stop hands those rows back to the queue for a later dispatch (upstream keeps a queued
     /// message's registration pending until the provider admits the prompt), so the terminal
-    /// cancellation of the withdrawn run must not finish them.
-    pub(super) fn suspend_withdrawn_turns(&mut self, child_agent_id: &str, withdrawn: &[String]) {
+    /// cancellation of the withdrawn run must not finish them. Only messages in the handed-back
+    /// in-flight batch qualify: a steer sent into the withdrawn turn is not re-dispatched, so its
+    /// watch stays active and the cancellation reports it.
+    pub(super) fn suspend_withdrawn_turns(
+        &mut self,
+        child_agent_id: &str,
+        withdrawn: &[String],
+        handed_back: &HashSet<String>,
+    ) {
         let Some(callers) = self.active.get_mut(child_agent_id) else {
             return;
         };
@@ -311,7 +344,12 @@ impl FinishSubscriptions {
                 .turn
                 .as_deref()
                 .is_some_and(|turn| withdrawn.iter().any(|id| id == turn));
-            if withdrawn_turn && watch.record.message_id.is_some() {
+            let handed_back = watch
+                .record
+                .message_id
+                .as_deref()
+                .is_some_and(|id| handed_back.contains(id));
+            if withdrawn_turn && handed_back {
                 queued.push(watch.record.clone());
                 false
             } else {
