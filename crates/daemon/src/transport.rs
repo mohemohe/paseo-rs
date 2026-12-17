@@ -654,6 +654,7 @@ async fn start_daemon_internal(
             });
         }
     };
+    let main_dual_stack = crate::services::network_tunnel::listeners::ipv6_wildcard_is_dual_stack();
 
     let (published, local_addr) = listener.address();
     if let Some(addr) = local_addr {
@@ -672,6 +673,7 @@ async fn start_daemon_internal(
     let server_info = Arc::new(info);
     let launch = crate::services::LaunchState {
         main_tcp,
+        main_dual_stack,
         password,
         local_credential: std::mem::take(&mut acquisition.local_credential),
         options,
