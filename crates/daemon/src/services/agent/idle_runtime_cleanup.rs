@@ -354,6 +354,7 @@ async fn snapshot<T>(
         if children.has_running(id)
             || state.restarting.contains(id)
             || state.pending_loads.contains_key(id)
+            || state.finish_subscriptions.has_pending_for_caller(id)
             || state
                 .direct_message_claims
                 .values()
@@ -632,6 +633,51 @@ mod tests {
             started_at: RequiredNullable::value(iso8601_utc_now()),
         });
         assert!(!eligible().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn finish_wait_vetoes_close_and_collection_until_retired() {
+        let home = tempfile::tempdir().unwrap();
+        let inner = test_inner(home.path(), default_agent_resumer());
+        let mut actor = register(&inner, ID, None).await;
+        let enabled = watch::Sender::new(true);
+        let sweep = sweep(&inner, &enabled);
+        let mut protection = Protection::new();
+        bounded(async {
+            let (result, ()) = tokio::join!(sweep.collect(&inner, DUE, &mut protection), async {
+                let close = request(&mut actor).await;
+                inner.state.lock().await.finish_subscriptions.register(
+                    finish_store::Subscription::new("worker", ID, Some("prompt")),
+                );
+                assert!(
+                    !close
+                        .try_close(&inner, ID, &mut actor.commands, || true)
+                        .await
+                );
+            });
+            result.unwrap();
+            let eligible = || snapshot(&inner, None, |s| s.idle_family(ID).is_some());
+            assert!(!eligible().await.unwrap());
+            let key = direct_message_receipt_key("worker", "prompt");
+            assert!(
+                inner
+                    .state
+                    .lock()
+                    .await
+                    .finish_subscriptions
+                    .accept(&key, "turn")
+                    .0
+            );
+            assert!(!eligible().await.unwrap());
+            inner
+                .state
+                .lock()
+                .await
+                .finish_subscriptions
+                .retire("worker", false);
+            assert!(eligible().await.unwrap());
+        })
+        .await;
     }
 
     #[tokio::test]

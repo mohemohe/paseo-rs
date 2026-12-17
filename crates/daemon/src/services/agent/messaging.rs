@@ -142,6 +142,9 @@ async fn merged_result_reports_original_reply_once_and_preserves_successor() {
     let reply = history::last_assistant_message(inner, "worker", Some(result.reply.clone())).await;
     assert_eq!(reply.as_deref(), Some("worker reply"));
     let finished = watches.take_finished("worker", Some(&result));
+    assert!(!watches.has_pending_for_caller("first"));
+    assert!(watches.has_pending_for_caller("next"));
+    assert!(!watches.has_pending_for_caller("worker"));
     assert_eq!(finished.len(), 1);
     assert_eq!(finished[0].record.caller_agent_id, "first");
     assert!(watches.take_finished("worker", Some(&result)).is_empty());
@@ -224,6 +227,16 @@ fn drained_turn_uses_latest_reply_and_clears_sibling_steers() {
 }
 
 impl FinishSubscriptions {
+    pub(super) fn has_pending_for_caller(&self, caller_agent_id: &str) -> bool {
+        self.pending
+            .values()
+            .any(|record| record.caller_agent_id == caller_agent_id)
+            || self
+                .active
+                .values()
+                .any(|callers| callers.contains_key(caller_agent_id))
+    }
+
     pub(super) fn observe(&mut self, id: &str, event: &AgentStreamEvent) {
         if let Some(active) = self.active.get_mut(id) {
             for watch in active.values_mut() {
@@ -247,7 +260,7 @@ impl FinishSubscriptions {
         finished
     }
 
-    fn register(&mut self, record: Subscription) {
+    pub(super) fn register(&mut self, record: Subscription) {
         let key = direct_message_receipt_key(
             &record.child_agent_id,
             record.message_id.as_deref().expect("queued subscription"),
