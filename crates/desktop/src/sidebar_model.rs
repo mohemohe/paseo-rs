@@ -255,6 +255,8 @@ pub struct ProjectInfo {
 /// One project block of the sidebar.
 #[derive(Debug, PartialEq)]
 pub struct ProjectGroup<'a> {
+    /// The host the project's rows belong to.
+    pub server_id: String,
     /// The project's id, which keys the block and its rows.
     pub key: String,
     /// What the avatar colour hashes: the project's view key once `project.list` named it,
@@ -332,6 +334,15 @@ fn last_path_segment(path: &str) -> &str {
         .unwrap_or(path)
 }
 
+/// The host a workspace row belongs to, falling back to its group's host when unset.
+pub fn workspace_host<'a>(workspace: &'a Workspace, fallback: &'a str) -> &'a str {
+    if workspace.server_id.is_empty() {
+        fallback
+    } else {
+        workspace.server_id.as_str()
+    }
+}
+
 /// Groups the visible workspaces the way upstream's default sidebar does: background
 /// workspaces are hidden, pinned workspaces move to the pinned section (most recently pinned
 /// first) while their project stays, projects sort by name, and each project's workspaces sort
@@ -348,14 +359,23 @@ pub(crate) fn groups_with_background<'a>(
     projects: &[ProjectInfo],
     show_background: bool,
 ) -> SidebarGroups<'a> {
-    build_groups(workspaces, projects, show_background, true)
+    build_groups(workspaces, projects, show_background, true, "")
+}
+
+pub(crate) fn groups_with_background_for_host<'a>(
+    workspaces: &'a [Workspace],
+    projects: &[ProjectInfo],
+    show_background: bool,
+    server_id: &str,
+) -> SidebarGroups<'a> {
+    build_groups(workspaces, projects, show_background, true, server_id)
 }
 
 pub(crate) fn discovery_groups<'a>(
     workspaces: &'a [Workspace],
     projects: &[ProjectInfo],
 ) -> SidebarGroups<'a> {
-    build_groups(workspaces, projects, true, false)
+    build_groups(workspaces, projects, true, false, "")
 }
 
 fn build_groups<'a>(
@@ -363,6 +383,7 @@ fn build_groups<'a>(
     projects: &[ProjectInfo],
     show_background: bool,
     extract_pins: bool,
+    server_id: &str,
 ) -> SidebarGroups<'a> {
     let mut pinned = Vec::new();
     let mut unowned = Vec::new();
@@ -384,6 +405,11 @@ fn build_groups<'a>(
             Some(index) => index,
             None => {
                 groups.push(ProjectGroup {
+                    server_id: if server_id.is_empty() {
+                        workspace.server_id.clone()
+                    } else {
+                        server_id.to_owned()
+                    },
                     avatar_key: project_avatar_key(&key, projects),
                     key,
                     name: project_display_name(
@@ -412,6 +438,7 @@ fn build_groups<'a>(
             continue;
         }
         groups.push(ProjectGroup {
+            server_id: server_id.to_owned(),
             avatar_key: if project.view_key.is_empty() {
                 key.clone()
             } else {

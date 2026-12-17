@@ -126,45 +126,51 @@ pub(crate) fn sync_browser_host(state: &mut State) {
 fn refresh_browser_proxy(state: &mut State) {
     use crate::browser_tabs::BrowserProxyRoute;
 
-    let connect_listen = state.browser_proxy_connect_listen.clone();
-    let server_id = state.browser_proxy_server_id.clone();
-    let home = state.browser_proxy_home.clone();
-    // The browser proxy exists for remote daemons only. A daemon on this Mac, even one bound
-    // to a LAN address, must keep its existing local data store (macOS 14+ isolates it when
-    // the proxy route changes the data store identifier).
-    let remote = state.browser_proxy_local_daemon == Some(false);
-    let tunnel_supported = state
-        .server_info
-        .as_ref()
-        .is_some_and(|info| info.features.contains("networkTunnel"));
-
-    if let (Some(connect_listen), Some(server_id), Some(home)) = (connect_listen, server_id, home)
-        && remote
-        && tunnel_supported
-    {
-        match crate::browser_proxy::host::HostBrowserProxy::acquire(
-            connect_listen.as_str(),
-            &home,
-            bridge::desktop_identity(),
-            None,
+    let Some(server_id) = state.browser_proxy_server_id.clone() else {
+        return;
+    };
+    // The browser proxy exists for remote hosts only. A daemon on this Mac, even one bound to a
+    // LAN address, must keep its existing local data store (macOS 14+ isolates it when the proxy
+    // route changes the data store identifier).
+    let routing = state.host_browser_routing(&server_id);
+    let route = if routing.is_remote_supported() {
+        match (
+            state.browser_proxy_connect_listen.clone(),
+            state.browser_proxy_home.clone(),
         ) {
-            Ok(proxy) => {
-                let port = proxy.port();
-                state.browser_proxy = Some(proxy);
-                state
-                    .browser_tabs
-                    .borrow_mut()
-                    .set_proxy(Some(BrowserProxyRoute { port, server_id }));
+            (Some(connect_listen), Some(home)) => {
+                // A remote session is routed through the manager, so the tunnel target is the
+                // displayed host's server id.
+                match crate::browser_proxy::host::HostBrowserProxy::acquire(
+                    connect_listen.as_str(),
+                    &home,
+                    bridge::desktop_identity(),
+                    Some(server_id.clone()),
+                ) {
+                    Ok(proxy) => {
+                        let port = proxy.port();
+                        state.browser_proxies.insert(server_id.clone(), proxy);
+                        Some(BrowserProxyRoute {
+                            port,
+                            server_id: server_id.clone(),
+                        })
+                    }
+                    Err(_) => {
+                        state.browser_proxies.remove(&server_id);
+                        None
+                    }
+                }
             }
-            Err(_) => {
-                state.browser_proxy = None;
-                state.browser_tabs.borrow_mut().set_proxy(None);
+            _ => {
+                state.browser_proxies.remove(&server_id);
+                None
             }
         }
     } else {
-        state.browser_proxy = None;
-        state.browser_tabs.borrow_mut().set_proxy(None);
-    }
+        state.browser_proxies.remove(&server_id);
+        None
+    };
+    state.browser_tabs.borrow_mut().set_proxy(&server_id, route);
 }
 
 #[cfg(target_os = "macos")]
@@ -306,20 +312,33 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             }
             BridgeEvent::QueueSupported(supported) => {
                 state.queue_supported = supported;
-                state.queues.clear();
+                state
+                    .queues
+                    .retain(|key, _| crate::state::is_remote_queue_key(key));
             }
             BridgeEvent::QueueSnapshot {
+                server_id,
                 agent_id,
                 snapshot,
                 cursor,
-            } => state.queue_snapshot(agent_id, snapshot, cursor),
-            BridgeEvent::QueueUpdate { agent_id, update } => state.queue_update(agent_id, update),
+            } => state.queue_snapshot(
+                crate::state::queue_key(server_id.as_deref(), &agent_id),
+                snapshot,
+                cursor,
+            ),
+            BridgeEvent::QueueUpdate {
+                server_id,
+                agent_id,
+                update,
+            } => state.queue_update_host(server_id, agent_id, update),
             BridgeEvent::QueueWithdrawalFailed {
+                server_id,
                 agent_id,
                 message_id,
                 error,
             } => {
-                if let Some(queue) = state.queues.get_mut(&agent_id) {
+                let owner = crate::state::queue_key(server_id.as_deref(), &agent_id);
+                if let Some(queue) = state.queues.get_mut(&owner) {
                     queue.rollback_withdraw(&message_id);
                 }
                 if let Some(message) = error {
@@ -330,7 +349,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 } else {
                     composer::show_notice(
                         state,
-                        &agent_id,
+                        &owner,
                         composer::ProviderNotice {
                             level: crate::timeline::NoticeLevel::Error,
                             message: tr(state.settings.lang(), "メッセージはすでに送信中です")
@@ -339,10 +358,22 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     );
                 }
             }
-            BridgeEvent::QueueEdit { agent_id, item } => {
-                state.restore_queued(&agent_id, *item);
-                if state.selected_agent().is_some_and(|a| a.id == agent_id) {
-                    tx.focus(crate::view::COMPOSER_INPUT_KEY, false);
+            BridgeEvent::QueueEdit {
+                server_id,
+                agent_id,
+                item,
+            } => {
+                state.restore_queued_host(server_id.as_deref(), &agent_id, *item);
+                let selected = state.selected_composer_key();
+                let target_shown = match server_id.as_deref() {
+                    Some(server_id) => selected.as_ref().is_some_and(|key| {
+                        key.server_id.as_deref() == Some(server_id) && key.agent_id == agent_id
+                    }),
+                    None => state.selected_agent().is_some_and(|a| a.id == agent_id),
+                };
+                if target_shown {
+                    let input = state.composer_input_key();
+                    tx.focus(&input, false);
                 }
             }
             BridgeEvent::Track(event) => state.apply_track(event),
@@ -353,7 +384,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 server_id,
                 endpoint,
                 connect_listen,
-                local_daemon,
+                local_daemon: _,
                 home,
             } => {
                 state.connect_drafts(&server_id, &endpoint);
@@ -362,15 +393,17 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.history_controls.search_supported = agent_history_search;
                 state.row_actions.archived_agents_filter = archived_agents_filter;
                 state.browser_proxy_connect_listen = Some(connect_listen);
-                state.browser_proxy_local_daemon = Some(local_daemon);
                 state.browser_proxy_server_id = Some(server_id);
                 state.browser_proxy_home = Some(home);
                 refresh_browser_proxy(state);
             }
-            BridgeEvent::ServerInfo(info) => {
+            BridgeEvent::ServerInfo(info, role) => {
+                if !crate::state::server_info_applies(state, &role) {
+                    continue;
+                }
                 state.compose.profiles.clear();
                 state.support.connected(&info);
-                crate::state::apply_server_info(state, info);
+                crate::state::apply_server_info(state, info, role);
                 state.reconcile_schedules(false);
                 if state.page == crate::state::Page::Settings
                     && state.settings_section == crate::state::SettingsSection::Daemon
@@ -551,6 +584,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     }
                 }
             }
+            BridgeEvent::HostWorkspaceDirectory { server_id, result } => {
+                state.apply_host_workspace_directory(server_id, result);
+            }
             BridgeEvent::HostRemoteData { server_id, data } => {
                 if state.managed_host.as_ref() == Some(&server_id) && state.settings_online() {
                     state.remote_settings.data = data.localized(state.settings.lang());
@@ -660,7 +696,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::ConnectedHosts { server_id, result } => {
                 if let Ok(directory) = &result
                     && crate::state::host_id(state) == Some(server_id.as_str())
-                    && state.host_supports("connectedHosts")
+                    && state.manager_supports("connectedHosts")
                 {
                     state.peer_senders.get_mut().retain(|(server, _), lookup| {
                         if !matches!(lookup, crate::state::PeerLookup::Failed) {
@@ -851,6 +887,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 crate::sidebar_rows::reconcile(state);
                 crate::sidebar_archive::reconcile(state);
                 sidebar_actions::open_created_workspace_if_listed(state);
+                state.resolve_pending_host_workspace();
                 composer::select_pending_agent(state);
                 crate::import_session::focus_imported(state);
                 sidebar_actions::reconcile_history_open(state, None);
@@ -1109,7 +1146,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 if let Some(epoch) = epoch {
                     state.apply_timeline_retirements(&agent_id, &epoch, &retirements);
                 }
-                let server_id = crate::state::host_id(state).map(str::to_owned);
+                let server_id = crate::state::displayed_host(state).map(str::to_owned);
                 composer::load_message_thumbnails(state, server_id.as_deref(), &entries);
                 let prompts = entries.iter().any(|entry| entry.kind == TimelineKind::User);
                 state.merge_live_agent_history(&agent_id, entries, older_request.is_some());
@@ -1125,7 +1162,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.clear_live_agent_timeline(&agent_id, keep_epoch.as_deref(), keep_after);
             }
             BridgeEvent::AgentTimeline { agent_id, entry } => {
-                let server_id = crate::state::host_id(state).map(str::to_owned);
+                let server_id = crate::state::displayed_host(state).map(str::to_owned);
                 composer::load_message_thumbnails(
                     state,
                     server_id.as_deref(),
@@ -1610,7 +1647,9 @@ pub(crate) fn quit_cleanup(state: &mut State, cleanup: QuitCleanup, tx: &mut Tx)
 #[cfg(test)]
 mod host_tests {
     use super::*;
-    use crate::state::{ServerInfoView, request_daemon_restart, request_host_providers};
+    use crate::state::{
+        ServerInfoRole, ServerInfoView, request_daemon_restart, request_host_providers,
+    };
     use rune::{Env, Runtime};
 
     #[test]
@@ -1733,10 +1772,13 @@ mod host_tests {
         state.bridge_commands = Some(commands);
         let mut rt = Runtime::new(state, crate::view, (1280., 800.), Env::new(true, 1.));
         events
-            .send(BridgeEvent::ServerInfo(ServerInfoView {
-                server_id: "manager".into(),
-                ..Default::default()
-            }))
+            .send(BridgeEvent::ServerInfo(
+                ServerInfoView {
+                    server_id: "manager".into(),
+                    ..Default::default()
+                },
+                ServerInfoRole::Manager,
+            ))
             .unwrap();
         events
             .send(BridgeEvent::ConnectionChanged(
@@ -1814,12 +1856,15 @@ mod host_tests {
             });
         };
         let handshake = |id: &str, version: &str| {
-            BridgeEvent::ServerInfo(ServerInfoView {
-                server_id: id.into(),
-                version: Some(version.into()),
-                features: ["daemonSelfUpdate".into()].into(),
-                ..Default::default()
-            })
+            BridgeEvent::ServerInfo(
+                ServerInfoView {
+                    server_id: id.into(),
+                    version: Some(version.into()),
+                    features: ["daemonSelfUpdate".into()].into(),
+                    ..Default::default()
+                },
+                ServerInfoRole::Manager,
+            )
         };
         for (host, version) in [
             ("server", "2"),
@@ -1937,7 +1982,10 @@ mod host_tests {
             server_id: "server".to_owned(),
             ..Default::default()
         };
-        deliver(&mut rt, BridgeEvent::ServerInfo(info.clone()));
+        deliver(
+            &mut rt,
+            BridgeEvent::ServerInfo(info.clone(), ServerInfoRole::Manager),
+        );
         let response = |id: &str| BridgeEvent::HostProviders {
             generation: 0,
             server_id: id.into(),
@@ -1959,7 +2007,10 @@ mod host_tests {
         deliver(&mut rt, response("server"));
         assert_eq!(rt.state.host_providers, Some(snapshot));
         rt.update(|state, _| request_daemon_restart(state, false));
-        deliver(&mut rt, BridgeEvent::ServerInfo(info.clone()));
+        deliver(
+            &mut rt,
+            BridgeEvent::ServerInfo(info.clone(), ServerInfoRole::Manager),
+        );
         assert!(matches!(
             rt.state.daemon_action,
             DaemonAction::Restarting(_)
@@ -1975,16 +2026,22 @@ mod host_tests {
             rt.state.daemon_action,
             DaemonAction::Restarting(_)
         ));
-        deliver(&mut rt, BridgeEvent::ServerInfo(info));
+        deliver(
+            &mut rt,
+            BridgeEvent::ServerInfo(info, ServerInfoRole::Manager),
+        );
         assert_eq!(rt.state.daemon_action, DaemonAction::Restarted);
 
         rt.update(|state, _| request_daemon_restart(state, false));
         deliver(
             &mut rt,
-            BridgeEvent::ServerInfo(ServerInfoView {
-                server_id: "other".into(),
-                ..Default::default()
-            }),
+            BridgeEvent::ServerInfo(
+                ServerInfoView {
+                    server_id: "other".into(),
+                    ..Default::default()
+                },
+                ServerInfoRole::Manager,
+            ),
         );
         assert!(matches!(rt.state.daemon_action, DaemonAction::Error(_)));
         assert!(rt.state.host_providers.is_none());

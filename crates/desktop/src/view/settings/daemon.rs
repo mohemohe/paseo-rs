@@ -117,7 +117,7 @@ pub(super) fn daemon_page(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<E
                 }),
         )
         .children(
-            (state.host_supports("connectedHosts") && state.managed_host.is_none())
+            (state.manager_supports("connectedHosts") && state.managed_host.is_none())
                 .then(|| connected_hosts::host_card(state, t)),
         )
         .child(host_controls(state, t, kit));

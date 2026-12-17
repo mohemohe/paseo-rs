@@ -45,6 +45,8 @@ pub(crate) struct BrowserState {
     pub profile: String,
     pub profile_input: Option<TextEdit>,
     pub workspace_id: String,
+    /// The host whose workspaces own this tab (upstream's workspace `serverId`).
+    pub server_id: String,
     pub address: TextEdit,
     pub url: String,
     pub error: Option<String>,
@@ -56,17 +58,18 @@ pub(crate) struct BrowserState {
 
 impl Default for BrowserState {
     fn default() -> Self {
-        Self::new("", None)
+        Self::new("", "", None)
     }
 }
 
 impl BrowserState {
-    pub fn new(workspace_id: &str, url: Option<String>) -> Self {
+    pub fn new(workspace_id: &str, server_id: &str, url: Option<String>) -> Self {
         let url = url.as_deref().and_then(validated_url).unwrap_or_default();
         Self {
             profile: DEFAULT_PROFILE.into(),
             profile_input: None,
             workspace_id: workspace_id.to_owned(),
+            server_id: server_id.to_owned(),
             address: TextEdit::new(&url),
             url,
             error: None,
@@ -244,7 +247,7 @@ mod tests {
             ("https://%65xample.com/", "example.com"),
             ("https:///a", "a"),
         ] {
-            let browser = BrowserState::new("ws", Some(input.into()));
+            let browser = BrowserState::new("ws", "server", Some(input.into()));
             assert_eq!(browser.url, input);
             assert_eq!(browser.title(), host);
         }

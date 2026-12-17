@@ -1198,7 +1198,7 @@ struct Restored {
 
 /// How sent content went back into its composer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PutBack {
+pub(crate) enum PutBack {
     /// Into an empty composer.
     Alone,
     /// After content an earlier failed send put back, which the user has not changed since.
@@ -2005,6 +2005,11 @@ fn model_label(lang: Lang, model: Option<&ModelChoice>, id: Option<&str>, loadin
 /// A new workspace searches its source checkout until the new one exists.
 pub(crate) fn forge_cwd(state: &State) -> Option<&str> {
     let key = state.selected_composer_key()?;
+    // Forge search is not routed to remote hosts yet; never search the local workspace for a
+    // remote agent's composer (#581).
+    if key.is_remote() {
+        return None;
+    }
     let workspace = state.selected_workspace()?;
     let (cwd, is_git) = if key.is_draft() {
         match state
@@ -2792,13 +2797,13 @@ pub(crate) fn expire_notice(state: &mut State, now: f64, tx: &mut Tx) -> bool {
 /// Queue feedback belongs only to the selected agent.
 pub(crate) fn selected_notice(state: &State) -> Option<&str> {
     let key = state.selected_composer_key()?;
-    if key.is_draft() || key.is_remote() {
+    if key.is_draft() {
         return None;
     }
     state
         .compose
         .notices
-        .get(&key.agent_id)
+        .get(&key.queue_key())
         .map(|notice| notice.message.as_str())
 }
 
@@ -2849,7 +2854,7 @@ fn selected_catalog(state: &State) -> CatalogKey {
         return CatalogKey::new(&remote.server_id, Some(remote.session.config.cwd.as_str()));
     }
     CatalogKey::new(
-        crate::state::host_id(state).unwrap_or_default(),
+        &crate::state::displayed_host_id(state),
         state
             .selected_workspace()
             .map(|workspace| workspace.path.as_str()),
@@ -3041,6 +3046,18 @@ pub(crate) fn ensure_remote_controls(state: &mut State) {
     if cwd.trim().is_empty() {
         return;
     }
+    // Send the agent's current option values (including pending toggles) so the host lists the
+    // controls with those values instead of the provider defaults (#582).
+    let mut options = remote.session.config.options.clone();
+    if let Some(overlay) = state
+        .compose
+        .overlays
+        .get(&remote_overlay_key(&server_id, &agent_id))
+    {
+        for (key, (_, value)) in &overlay.toggles {
+            options.insert(key.clone(), (*value).into());
+        }
+    }
     let query = DraftControlsQuery {
         provider: provider.clone(),
         workspace_id: String::new(),
@@ -3056,6 +3073,7 @@ pub(crate) fn ensure_remote_controls(state: &mut State) {
                 server_id: server_id.clone(),
                 agent_id: agent_id.clone(),
                 query,
+                options,
             })
             .is_ok()
     });
@@ -3092,7 +3110,24 @@ pub(crate) fn remote_controls_loaded(
     {
         return;
     }
-    remote.session.config.toggles = toggles;
+    // Keep the values the snapshot reports (or the user changed) over the host's response so a
+    // provider default never replaces an actual toggle value (#582).
+    let values: BTreeMap<String, bool> = remote
+        .session
+        .config
+        .options
+        .iter()
+        .filter_map(|(key, value)| value.as_bool().map(|value| (key.clone(), value)))
+        .collect();
+    remote.session.config.toggles = toggles
+        .into_iter()
+        .map(|mut toggle| {
+            if let Some(value) = values.get(&toggle.key) {
+                toggle.value = *value;
+            }
+            toggle
+        })
+        .collect();
     remote.controls_loaded = Some(model);
 }
 
@@ -4219,9 +4254,20 @@ pub(crate) fn submit_modified(state: &mut State, tx: &mut Tx) {
 }
 
 fn send_behavior(state: &State, agent: &AgentSession, alternate: bool) -> SendBehavior {
+    send_behavior_for_host(state, None, agent, alternate)
+}
+
+/// The active-turn behavior for a composer on `server_id` (the local host when `None`),
+/// applying the same queue decision as the local send path.
+pub(crate) fn send_behavior_for_host(
+    state: &State,
+    server_id: Option<&str>,
+    agent: &AgentSession,
+    alternate: bool,
+) -> SendBehavior {
     use crate::preferences::SendBehavior as Preference;
 
-    let supported = state.supports_agent_message_queue();
+    let supported = state.supports_agent_message_queue_for(server_id);
     // resolveActiveSendBehavior: a parked turn needs interrupt even on legacy hosts.
     let active = match state.settings.send_behavior {
         Preference::Queue if !agent.pending_permissions.is_empty() => Preference::Interrupt,
@@ -4280,7 +4326,7 @@ fn submit_with_action(state: &mut State, tx: &mut Tx, alternate: bool) {
         return;
     };
     if key.is_remote() {
-        state.send_remote_message();
+        state.send_remote_message_action(alternate);
         return;
     }
     if let Some(command) = state
@@ -4307,7 +4353,7 @@ fn submit_with_action(state: &mut State, tx: &mut Tx, alternate: bool) {
         prompt_display(text, list).0
     };
     let (images, attachments) = outgoing_attachments(list);
-    state.compose.notices.remove(&key.agent_id);
+    state.compose.notices.remove(&key.queue_key());
     if key.is_draft() {
         create_agent(state, tx, key, text, images, attachments);
     } else {
@@ -5061,7 +5107,8 @@ fn cache_message_image(
     let bytes = bytes.map(Arc::<[u8]>::from);
     let key = message_image_key(server_id, &path);
     // A failed read from a peer must never fall back to the desktop's own filesystem.
-    let allow_local = server_id.is_none_or(|server| crate::state::host_id(state) == Some(server));
+    let allow_local =
+        server_id.is_none_or(|server| crate::state::displayed_host(state) == Some(server));
     let failed_bytes = Arc::<[u8]>::from(&[][..]);
     if matches!(
         &state.compose.lightbox,
@@ -5137,7 +5184,7 @@ fn load_message_thumbnails_at(
     // Past a few dozen, the thumbnails no timeline shows any more (one reset, or an agent
     // gone) are dropped.
     if state.compose.message_thumbnails.len() > MAX_MESSAGE_THUMBNAILS {
-        let local = crate::state::host_id(state).map(str::to_owned);
+        let local = crate::state::displayed_host(state).map(str::to_owned);
         let mut shown: HashSet<MessageImageKey> = state
             .workspaces
             .iter()
@@ -5222,7 +5269,7 @@ fn restore_pending_send(state: &mut State, send_id: u64) {
 
 /// Restore in lane order. Only withdrawals may precede newer user input.
 /// Track the restored prefix separately so the next withdrawal joins before that input.
-fn put_back(
+pub(crate) fn put_back(
     state: &mut State,
     key: &ComposerDraftKey,
     text: String,
@@ -5353,6 +5400,33 @@ pub(crate) fn mock_agent_config(thinking: &str, fast: bool, ultracode: bool) -> 
         }),
         ..AgentConfig::default()
     }
+}
+
+/// Seeds an unanswered live send so integration tests can observe its draft being restored.
+#[cfg(debug_assertions)]
+pub(crate) fn seed_pending_send_for_test(
+    state: &mut State,
+    workspace_id: &str,
+    agent_id: &str,
+    text: &str,
+) {
+    let key = ComposerDraftKey::new(workspace_id, agent_id);
+    let send_id = state.compose.next_send_id();
+    state.compose.pending_sends.insert(
+        send_id,
+        PendingSend {
+            key,
+            agent_id: agent_id.to_owned(),
+            dispatch: SendDispatch::default(),
+            sent_id: format!("msg_test_{send_id}"),
+            text: text.to_owned(),
+            attachments: Vec::new(),
+            reused_id: false,
+            queued: false,
+            queue_subscription_interrupted: false,
+            accepted: false,
+        },
+    );
 }
 
 #[cfg(test)]

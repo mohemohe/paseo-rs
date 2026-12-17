@@ -2,7 +2,7 @@
 use crate::bridge::{AttentionClear, BridgeCommand};
 use crate::i18n::tr;
 use crate::locale_time::iso8601_now;
-use crate::state::{ActiveTab, Page, State, host_id};
+use crate::state::{ActiveTab, Page, State, displayed_host};
 use paseo_protocol::{
     AgentAttentionRequiredPayload, AttentionReason, ClientDeviceType, ClientHeartbeatPayload,
     OptionalNullable, PluginNotificationPayload, TerminalAttentionReason,
@@ -212,7 +212,7 @@ fn shown(state: &State) -> Option<ShownAgent<'_>> {
         return None;
     }
     state.selected_agent().map(|a| ShownAgent {
-        server_id: host_id(state),
+        server_id: displayed_host(state),
         agent_id: a.id.as_str(),
         remote: false,
     })
@@ -224,7 +224,7 @@ fn source_server_id<'a>(
     state: &'a State,
     payload: &'a AgentAttentionRequiredPayload,
 ) -> Option<&'a str> {
-    let local = host_id(state)?;
+    let local = displayed_host(state)?;
     Some(
         payload
             .notification
@@ -524,7 +524,7 @@ pub(crate) fn deliver(state: &mut State, payload: &AgentAttentionRequiredPayload
     {
         return;
     }
-    if source_server == host_id(state)
+    if source_server == displayed_host(state)
         && !state.sidebar_layout.show_background
         && state.workspaces.iter().any(|workspace| {
             workspace.agents.iter().any(|agent| {

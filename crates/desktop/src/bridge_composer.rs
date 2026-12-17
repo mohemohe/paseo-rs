@@ -1501,6 +1501,7 @@ pub(crate) async fn remote_agent_controls(
     lang: &LangHandle,
     client: &mut DaemonClient,
     query: DraftControlsQuery,
+    options: ProviderOptions,
 ) -> Result<Vec<ToggleControl>, String> {
     let draft = ProviderDraftConfig {
         provider: query.provider.clone(),
@@ -1509,7 +1510,7 @@ pub(crate) async fn remote_agent_controls(
         model: query.model,
         thinking_option_id: query.thinking_option_id,
         feature_values: None,
-        provider_options: None,
+        provider_options: (!options.is_empty()).then_some(options),
     };
     list_controls(lang, client, draft).await.ok_or_else(|| {
         tr(

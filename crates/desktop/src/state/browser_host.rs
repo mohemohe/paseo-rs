@@ -108,10 +108,11 @@ impl State {
 
     fn ensure_browser_view(&self, id: &str, restore: bool) -> Result<(), String> {
         let browser = self.browsers.get(id).ok_or("Browser tab not found")?;
+        let server_id = browser.server_id.clone();
         let mut tabs = self.browser_tabs.borrow_mut();
         let sink = tabs.sinks()(id);
         let url = (restore && !browser.url.is_empty()).then(|| browser.url.clone());
-        tabs.ensure(id, url, sink)
+        tabs.ensure(id, &server_id, url, sink)
     }
 }
 
@@ -518,6 +519,7 @@ mod tests {
         state.browser_webview_available = true;
         let url = "https://example.org/";
         let (id, _) = state.new_tab(None, Some(url))?;
+        let server_id = state.browsers[&id].server_id.clone();
         state.apply_browser_event(&id, WebviewEvent::PageLoadFinished(url.into()));
         {
             let mut views = state.browser_tabs.borrow_mut();
@@ -525,6 +527,7 @@ mod tests {
             views.reconcile(
                 &[crate::browser_tabs::TabView {
                     browser_id: id.clone(),
+                    server_id,
                     url: Some(url.into()),
                     rect: Some([0., 0., 640., 480.]),
                 }],

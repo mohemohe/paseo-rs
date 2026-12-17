@@ -1160,6 +1160,7 @@ mod tests {
                 server_id: "old".into(),
                 ..Default::default()
             },
+            crate::state::ServerInfoRole::Manager,
         );
         scene(&mut state, ID, false);
         open_manager(&mut state);
@@ -1172,6 +1173,7 @@ mod tests {
                 server_id: "new".into(),
                 ..Default::default()
             },
+            crate::state::ServerInfoRole::Manager,
         );
         let (tx, rx) = std::sync::mpsc::channel();
         state.live_mode = true;

@@ -90,6 +90,43 @@ pub fn host_id(state: &State) -> Option<&str> {
     state::host_id(state)
 }
 
+/// Switch the displayed session to a connected host (empty or the manager id returns to the manager).
+pub fn select_host(state: &mut State, server_id: &str) {
+    state::select_host(state, server_id)
+}
+
+/// Seed an unanswered live composer send for an agent.
+#[cfg(debug_assertions)]
+pub fn seed_pending_send(state: &mut State, workspace_id: &str, agent_id: &str, text: &str) {
+    crate::composer::seed_pending_send_for_test(state, workspace_id, agent_id, text);
+}
+
+/// Read the stored composer draft text for an agent.
+#[cfg(debug_assertions)]
+pub fn composer_draft_text(state: &State, workspace_id: &str, agent_id: &str) -> String {
+    state
+        .composer_text(&ComposerDraftKey::new(workspace_id, agent_id))
+        .to_owned()
+}
+
+/// Read a persisted agent draft for a host (as saved by a failed or interrupted send).
+#[cfg(debug_assertions)]
+pub fn saved_agent_draft(state: &State, server_id: &str, agent_id: &str) -> Option<String> {
+    state
+        .prefs
+        .agent_draft(&format!("agent:{server_id}:{agent_id}"))
+}
+
+/// The host whose session the window displays.
+pub fn displayed_host_id(state: &State) -> String {
+    state::displayed_host_id(state)
+}
+
+/// Whether the displayed host's workspace directory has arrived.
+pub fn directory_loaded(state: &State) -> bool {
+    state.directory_loaded
+}
+
 /// Check a negotiated host feature.
 pub fn host_supports(state: &State, feature: &str) -> bool {
     state.host_supports(feature)
@@ -232,6 +269,22 @@ pub fn open_remote_agent(state: &mut State, server_id: &str, agent_id: &str) {
     state.open_remote_agent(server_id, agent_id);
 }
 
+/// The status of the open remote agent view, if any.
+pub fn remote_agent_status(state: &State) -> Option<crate::state::AgentStatus> {
+    state.remote_agent.as_ref().map(|view| view.session.status)
+}
+
+/// The host-held queue rows for an agent on another host.
+pub fn remote_queued_items(
+    state: &State,
+    server_id: &str,
+    agent_id: &str,
+) -> Vec<paseo_protocol::QueuedItem> {
+    state
+        .queued_items(&state::queue_key(Some(server_id), agent_id))
+        .to_vec()
+}
+
 /// Read the open remote agent view, if any.
 pub fn remote_agent(state: &State) -> Option<RemoteAgentTestView> {
     state.remote_agent.as_ref().map(|view| RemoteAgentTestView {
@@ -260,10 +313,11 @@ pub fn open_fake_browser(
     else {
         panic!("expected a selected browser tab")
     };
+    let server_id = state.browsers[browser_id].server_id.clone();
     state
         .browser_tabs
         .borrow_mut()
-        .ensure(browser_id, Some(url.into()), sink)
+        .ensure(browser_id, &server_id, Some(url.into()), sink)
         .unwrap();
     browser_id.clone()
 }

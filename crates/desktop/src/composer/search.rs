@@ -48,6 +48,11 @@ pub(crate) fn open(state: &mut State, source: Source) {
     let Some(owner) = state.selected_composer_key() else {
         return;
     };
+    // Forge search reads the local workspace's checkout; do nothing for a remote composer until
+    // that search can be routed to its host (#581).
+    if owner.is_remote() && matches!(source, Source::Forge(_)) {
+        return;
+    }
     crate::state::set_open_menu(state, Some(ShellMenu::ComposerResources));
     state.compose.picker.resources = Some(Resources {
         owner,

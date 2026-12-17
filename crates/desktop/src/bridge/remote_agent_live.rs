@@ -5,6 +5,7 @@
 //! queued by the client and delivered afterwards without a gap (#546). When the connection
 //! drops, the UI is told so it can fall back to periodic page reads, and the same target is
 //! retried after a short delay; the reconnect reads a fresh tail to fill the missed rows.
+use super::queue::QueueRequests;
 use super::*;
 use paseo_client::ClientError;
 use paseo_protocol::{
@@ -21,12 +22,20 @@ const REMOTE_AGENT_EVENTS: [SessionEventSubscription; 3] = [
 
 const RECONNECT_DELAY: Duration = Duration::from_secs(3);
 
-type Spawn = Box<dyn Fn(String, String) -> tokio::task::JoinHandle<()> + Send>;
+type Spawn = Box<
+    dyn Fn(
+            String,
+            String,
+            tokio_mpsc::UnboundedReceiver<BridgeCommand>,
+        ) -> tokio::task::JoinHandle<()>
+        + Send,
+>;
 type Emit = Arc<dyn Fn(BridgeEvent) + Send + Sync>;
 
 struct Watch {
     server_id: String,
     agent_id: String,
+    queue: tokio_mpsc::UnboundedSender<BridgeCommand>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -45,10 +54,10 @@ impl RemoteAgentLive {
         let emit: Emit = Arc::new(move |event| {
             let _ = emit(&events, &waker, event);
         });
-        Self::with_spawner(Box::new(move |server_id, agent_id| {
+        Self::with_spawner(Box::new(move |server_id, agent_id, commands| {
             let connector = connector.clone();
             let emit = emit.clone();
-            tokio::spawn(run_watched(connector, server_id, agent_id, emit))
+            tokio::spawn(run_watched(connector, server_id, agent_id, commands, emit))
         }))
     }
 
@@ -65,12 +74,43 @@ impl RemoteAgentLive {
             return;
         }
         self.unwatch();
-        let task = (self.spawn)(server_id.clone(), agent_id.clone());
+        let (queue, commands) = tokio_mpsc::unbounded_channel();
+        let task = (self.spawn)(server_id.clone(), agent_id.clone(), commands);
         self.watch = Some(Watch {
             server_id,
             agent_id,
+            queue,
             task,
         });
+    }
+
+    /// Forwards a queue command for the watched remote agent to its live connection.
+    pub(super) fn queue_command(&mut self, command: BridgeCommand) -> bool {
+        let (server_id, agent_id) = match &command {
+            BridgeCommand::SyncQueue {
+                server_id: Some(server_id),
+                agent_id,
+            }
+            | BridgeCommand::WithdrawQueued {
+                server_id: Some(server_id),
+                agent_id,
+                ..
+            }
+            | BridgeCommand::PromoteQueued {
+                server_id: Some(server_id),
+                agent_id,
+                ..
+            } => (server_id, agent_id),
+            _ => return false,
+        };
+        let Some(watch) = &self.watch else {
+            return false;
+        };
+        if watch.task.is_finished() || watch.server_id != *server_id || watch.agent_id != *agent_id
+        {
+            return false;
+        }
+        watch.queue.send(command).is_ok()
     }
 
     pub(super) fn unwatch(&mut self) {
@@ -97,12 +137,22 @@ async fn run_watched(
     connector: ComposerConnector,
     server_id: String,
     agent_id: String,
+    mut commands: tokio_mpsc::UnboundedReceiver<BridgeCommand>,
     emit: Emit,
 ) {
     let lang = connector.lang.get();
     let mut directory = remote_projection_directory(lang);
     loop {
-        match serve_once(&connector, &server_id, &agent_id, &mut directory, &emit).await {
+        match serve_once(
+            &connector,
+            &server_id,
+            &agent_id,
+            &mut directory,
+            &mut commands,
+            &emit,
+        )
+        .await
+        {
             Outcome::Unsupported(error) => {
                 emit_live_ended(&server_id, &agent_id, error, &emit);
                 return;
@@ -136,6 +186,7 @@ async fn serve_once(
     server_id: &str,
     agent_id: &str,
     directory: &mut DirectoryState,
+    commands: &mut tokio_mpsc::UnboundedReceiver<BridgeCommand>,
     emit: &Emit,
 ) -> Outcome {
     let lang = connector.lang.get();
@@ -195,16 +246,64 @@ async fn serve_once(
         agent_id: agent_id.to_owned(),
         event: RemoteAgentLiveEvent::Page(page),
     });
+    let queue_supported = client.supports_agent_message_queue();
+    let mut queue = QueueRequests::for_host(connector.lang.clone(), server_id.to_owned());
+    if queue_supported {
+        let request = queue.subscribe(agent_id);
+        if let Err(error) = client.send(request).await {
+            let message = connected_host_error(lang, error);
+            client.close().await;
+            return Outcome::Disconnected(message);
+        }
+    }
+    let mut commands_open = true;
     loop {
-        let message = match client.next_session_message().await {
-            Ok(message) => message,
-            Err(error) => {
+        enum Step {
+            Command(Option<BridgeCommand>),
+            Message(Result<SessionOutboundMessage, ClientError>),
+        }
+        let step = tokio::select! {
+            biased;
+            command = commands.recv(), if commands_open => Step::Command(command),
+            message = client.next_session_message() => Step::Message(message),
+        };
+        let message = match step {
+            Step::Command(Some(command)) => {
+                if queue_supported
+                    && let Err(error) = send_queue_command(&mut client, &mut queue, command).await
+                {
+                    let message = connected_host_error(lang, error);
+                    client.close().await;
+                    return Outcome::Disconnected(message);
+                }
+                continue;
+            }
+            Step::Command(None) => {
+                commands_open = false;
+                continue;
+            }
+            Step::Message(Ok(message)) => message,
+            Step::Message(Err(error)) => {
+                if let ClientError::Rpc { request_id, .. }
+                | ClientError::InvalidResponse { request_id, .. } = &error
+                    && let Some((agent_id, message_id)) = queue.reject(request_id)
+                {
+                    emit(BridgeEvent::QueueWithdrawalFailed {
+                        server_id: Some(server_id.to_owned()),
+                        agent_id,
+                        message_id,
+                        error: Some(error.to_string()),
+                    });
+                    continue;
+                }
                 let message = connected_host_error(lang, error);
                 client.close().await;
                 return Outcome::Disconnected(message);
             }
         };
-        match handle_message(
+        let mut releases = Vec::new();
+        let queue_event = queue.reply(&message, &mut releases);
+        let events = match handle_message(
             &mut client,
             lang,
             agent_id,
@@ -215,20 +314,53 @@ async fn serve_once(
         )
         .await
         {
-            Ok(events) => {
-                for event in events {
-                    emit(BridgeEvent::RemoteAgentLive {
-                        server_id: server_id.to_owned(),
-                        agent_id: agent_id.to_owned(),
-                        event,
-                    });
-                }
-            }
+            Ok(events) => events,
             Err(error) => {
                 client.close().await;
                 return Outcome::Disconnected(error);
             }
+        };
+        if let Some(event) = queue_event {
+            emit(event);
         }
+        for id in releases {
+            let request_id = new_request_id();
+            let release = paseo_client::subscription_release_request(&request_id, &id);
+            if let Err(error) = client.send(release).await {
+                let message = connected_host_error(lang, error);
+                client.close().await;
+                return Outcome::Disconnected(message);
+            }
+        }
+        for event in events {
+            emit(BridgeEvent::RemoteAgentLive {
+                server_id: server_id.to_owned(),
+                agent_id: agent_id.to_owned(),
+                event,
+            });
+        }
+    }
+}
+
+/// Sends one queue command on the live connection, resubscribing on a resync.
+async fn send_queue_command(
+    client: &mut DaemonClient,
+    queue: &mut QueueRequests,
+    command: BridgeCommand,
+) -> Result<(), ClientError> {
+    match command {
+        BridgeCommand::SyncQueue { agent_id, .. } => {
+            if let Some(id) = queue.release() {
+                let request_id = new_request_id();
+                let release = paseo_client::subscription_release_request(&request_id, &id);
+                client.send(release).await?;
+            }
+            client.send(queue.subscribe(&agent_id)).await
+        }
+        command @ (BridgeCommand::WithdrawQueued { .. } | BridgeCommand::PromoteQueued { .. }) => {
+            client.send(queue.action(command)).await
+        }
+        _ => Ok(()),
     }
 }
 
@@ -411,11 +543,12 @@ mod tests {
     async fn a_watch_for_another_target_replaces_the_previous_task() {
         let spawned = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let spawn_counter = spawned.clone();
-        let mut live = RemoteAgentLive::with_spawner(Box::new(move |server_id, agent_id| {
-            assert!(!server_id.is_empty() && !agent_id.is_empty());
-            spawn_counter.fetch_add(1, Ordering::SeqCst);
-            tokio::spawn(std::future::pending::<()>())
-        }));
+        let mut live =
+            RemoteAgentLive::with_spawner(Box::new(move |server_id, agent_id, _commands| {
+                assert!(!server_id.is_empty() && !agent_id.is_empty());
+                spawn_counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(std::future::pending::<()>())
+            }));
         live.watch("peer-a".into(), "agent-a".into());
         assert_eq!(spawned.load(Ordering::SeqCst), 1);
         // The same target reuses the running task.

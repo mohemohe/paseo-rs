@@ -3,8 +3,10 @@ use crate::{
     i18n::Lang,
     sidebar_actions::PINNED_GROUP,
     sidebar_model::{
-        GroupVisibility, ProjectGroup, StatusBucket, compare_created_desc, effective_status,
-        group_visibility, groups_with_background, iso_millis, latest_root, project_display_name,
+        GroupVisibility, ProjectGroup, SidebarGroups, StatusBucket, compare_created_desc,
+        compare_names, effective_status, group_visibility, groups_with_background,
+        groups_with_background_for_host, iso_millis, latest_root, project_display_name,
+        workspace_host,
     },
     state::{State, TimelineKind, Workspace},
     theme::metrics,
@@ -245,7 +247,7 @@ fn apply_pin_order(rows: &mut [&Workspace], server: &str, keys: &[String]) {
     let by_key: std::collections::HashMap<_, _> = rows
         .iter()
         .enumerate()
-        .map(|(i, w)| (format!("{server}:{}", w.id), (i, *w)))
+        .map(|(i, w)| (format!("{}:{}", workspace_host(w, server), w.id), (i, *w)))
         .collect();
     let ordered: Vec<_> = keys.iter().filter_map(|k| by_key.get(k)).collect();
     let mut slots: Vec<_> = ordered.iter().map(|(i, _)| *i).collect();
@@ -257,7 +259,7 @@ fn apply_pin_order(rows: &mut [&Workspace], server: &str, keys: &[String]) {
 
 impl State {
     pub(crate) fn sync_sidebar_order(&mut self) {
-        let Some(server) = crate::state::host_id(self).map(str::to_owned) else {
+        let Some(server) = crate::state::displayed_host(self).map(str::to_owned) else {
             return;
         };
         let manual = self.sidebar_layout.effective_sort() == Sort::Manual;
@@ -326,7 +328,7 @@ pub(crate) fn reorder(state: &mut State, source: &SidebarDrag, target: &SidebarD
     if !target.accepts(source) {
         return;
     }
-    let server = crate::state::host_id(state).unwrap_or_default();
+    let server = crate::state::displayed_host_id(state);
     let mut visible = Vec::new();
     for block in blocks(state) {
         match (target, block.header) {
@@ -345,11 +347,12 @@ pub(crate) fn reorder(state: &mut State, source: &SidebarDrag, target: &SidebarD
                 .rows
                 .visible
                 .into_iter()
+                .filter(|w| workspace_host(w, &server) == server)
                 .map(|w| format!("{server}:{}", w.id)),
         );
     }
-    let from = source.key(server);
-    let to = target.key(server);
+    let from = source.key(&server);
+    let to = target.key(&server);
     let Some(i) = visible.iter().position(|k| *k == from) else {
         return;
     };
@@ -386,9 +389,13 @@ fn sort_project(group: &mut ProjectGroup<'_>, state: &State) {
             .workspace_order_by_project
             .get(&group.avatar_key)
     {
-        let server = crate::state::host_id(state).unwrap_or_default();
+        let server = if group.server_id.is_empty() {
+            crate::state::displayed_host_id(state)
+        } else {
+            group.server_id.clone()
+        };
         rank_by(&mut group.workspaces, keys, true, |w| {
-            format!("{server}:{}", w.id)
+            format!("{}:{}", workspace_host(w, &server), w.id)
         });
     } else if sort == Sort::LastPrompt {
         group
@@ -465,14 +472,75 @@ pub(crate) fn blocks(state: &State) -> Vec<Block<'_>> {
     projected_blocks(state, true)
 }
 
+/// The displayed host's groups followed by every other host's, merging projects that share
+/// a view key (upstream's equivalence key) like the sidebar does across hosts.
+fn combined_groups<'a>(state: &'a State, show_background: bool) -> SidebarGroups<'a> {
+    let displayed = crate::state::displayed_host_id(state);
+    let mut pinned = Vec::new();
+    let mut unowned = Vec::new();
+    let mut projects: Vec<ProjectGroup<'a>> = Vec::new();
+    let mut add = |groups: SidebarGroups<'a>| {
+        pinned.extend(groups.pinned);
+        unowned.extend(groups.unowned);
+        for group in groups.projects {
+            if let Some(existing) = projects
+                .iter_mut()
+                .find(|existing| existing.avatar_key == group.avatar_key)
+            {
+                existing.workspaces.extend(group.workspaces);
+                if existing.server_id.is_empty() {
+                    existing.server_id = group.server_id;
+                }
+            } else {
+                projects.push(group);
+            }
+        }
+    };
+    add(groups_with_background_for_host(
+        &state.workspaces,
+        &state.projects,
+        show_background,
+        &displayed,
+    ));
+    for (server_id, directory) in &state.host_directories {
+        if *server_id == displayed || !directory.loaded {
+            continue;
+        }
+        add(groups_with_background_for_host(
+            &directory.workspaces,
+            &directory.projects,
+            show_background,
+            server_id,
+        ));
+    }
+    for group in &mut projects {
+        group
+            .workspaces
+            .sort_by(|left, right| compare_created_desc(left, right));
+    }
+    projects.sort_by(|left, right| {
+        compare_names(&left.name, &right.name).then_with(|| left.avatar_key.cmp(&right.avatar_key))
+    });
+    pinned.sort_by(|left, right| {
+        let left_at = left.pinned_at.as_deref().and_then(iso_millis);
+        let right_at = right.pinned_at.as_deref().and_then(iso_millis);
+        right_at.cmp(&left_at).then_with(|| left.id.cmp(&right.id))
+    });
+    unowned.sort_by(|a, b| compare_created_desc(a, b));
+    SidebarGroups {
+        pinned,
+        unowned,
+        projects,
+    }
+}
+
 pub(crate) fn projected_blocks<'a>(state: &'a State, clip: bool) -> Vec<Block<'a>> {
     let layout = &state.sidebar_layout;
     let collapsed = &layout.collapsed;
-    let mut groups =
-        groups_with_background(&state.workspaces, &state.projects, layout.show_background);
+    let mut groups = combined_groups(state, layout.show_background);
     let order = &state.sidebar_order;
-    let server = crate::state::host_id(state).unwrap_or_default();
-    apply_pin_order(&mut groups.pinned, server, &order.pinned_workspace_order);
+    let server = crate::state::displayed_host_id(state);
+    apply_pin_order(&mut groups.pinned, &server, &order.pinned_workspace_order);
     let mut result = Vec::new();
     let all = |visible| GroupVisibility {
         visible,

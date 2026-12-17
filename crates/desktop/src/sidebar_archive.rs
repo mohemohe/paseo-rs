@@ -230,9 +230,11 @@ pub(crate) fn row_busy(state: &State, row: &Workspace) -> bool {
 }
 
 fn visible_order(state: &State) -> Vec<String> {
+    let displayed = crate::state::displayed_host_id(state);
     crate::sidebar_layout::display_blocks(state)
         .into_iter()
         .flat_map(|block| block.rows.leading.into_iter().chain(block.rows.visible))
+        .filter(|w| crate::sidebar_model::workspace_host(w, &displayed) == displayed)
         .filter(|w| w.archiving_at.is_none() && !state.archive.undoing.contains_key(&w.id))
         .map(|w| w.id.clone())
         .collect()

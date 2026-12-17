@@ -286,6 +286,7 @@ fn connected_hosts_scene(state: &mut State) {
             version: Some("0.20.3".into()),
             features: ["connectedHosts".into()].into(),
         },
+        crate::state::ServerInfoRole::Manager,
     );
     state.connected_hosts = crate::state::sample_connected_hosts();
     select_settings_section(state, SettingsSection::Daemon);
