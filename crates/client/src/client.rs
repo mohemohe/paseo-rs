@@ -98,8 +98,16 @@ const LEGACY_SESSION_EVENTS: [SessionEventSubscription; 5] = [
 ];
 
 pub type WarningSink = Arc<dyn Fn(&str) + Send + Sync>;
-type DaemonWriter = SplitSink<DaemonWebSocket, Message>;
-type DaemonReader = SplitStream<DaemonWebSocket>;
+pub(crate) type DaemonWriter = SplitSink<DaemonWebSocket, Message>;
+pub(crate) type DaemonReader = SplitStream<DaemonWebSocket>;
+
+/// A carrier connection with a host route opened but no route handshake sent yet.
+pub(crate) struct RouteCarrier {
+    pub(crate) writer: DaemonWriter,
+    pub(crate) reader: DaemonReader,
+    pub(crate) route_id: String,
+    pub(crate) frames: FrameTransportConfig,
+}
 
 #[derive(Clone)]
 pub struct ClientIdentity {
@@ -928,6 +936,51 @@ impl DaemonClient {
         identity: &ClientIdentity,
     ) -> Result<Self, ClientError> {
         Self::connect_target(listen, client_home, timeout_duration, identity, None).await
+    }
+
+    /// Connect to the managing daemon, perform the ordinary hello, and open a host
+    /// route to `server_id`. Returns the raw carrier once the route is open so a
+    /// network tunnel can send `tunnel_hello` as the route's first text frame.
+    pub(crate) async fn open_route_carrier(
+        listen: &str,
+        client_home: &Path,
+        timeout_duration: Duration,
+        identity: &ClientIdentity,
+        server_id: &str,
+    ) -> Result<RouteCarrier, ClientError> {
+        let endpoint = crate::parse_daemon_endpoint(listen)
+            .map_err(|error| ClientError::connect(error.to_string()))?;
+        let client_id = get_or_create_client_id(client_home, identity)?;
+        let auth = resolve_auth(&endpoint, identity, client_home);
+        let mut client =
+            Self::connect_and_hello(&endpoint, &client_id, auth, timeout_duration, identity)
+                .await?;
+        if !server_feature(client.server_info(), "connectedHosts") {
+            return Err(ClientError::protocol(
+                "managing daemon does not advertise connectedHosts",
+            ));
+        }
+        let opened = client
+            .hosts_route_open(server_id, &new_request_id())
+            .await?;
+        let frames = negotiated_frames(
+            client.server_info(),
+            &advertised_codecs(identity, endpoint.local),
+        );
+        let writer = client
+            .writer
+            .take()
+            .ok_or_else(|| ClientError::closed("daemon connection is already closed"))?;
+        let reader = client
+            .reader
+            .take()
+            .ok_or_else(|| ClientError::closed("daemon connection is already closed"))?;
+        Ok(RouteCarrier {
+            writer,
+            reader,
+            route_id: opened.route_id,
+            frames,
+        })
     }
 
     /// Open a routed session with one deadline for both handshakes and route.open.

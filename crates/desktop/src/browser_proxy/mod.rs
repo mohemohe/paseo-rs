@@ -5,6 +5,7 @@
 
 pub mod classify;
 pub mod host;
+pub(crate) mod socket_owner;
 pub mod socks5;
 
 pub use classify::is_loopback_host;
@@ -123,6 +124,10 @@ fn is_loopback_peer(ip: IpAddr) -> bool {
 
 async fn handle_client(stream: TcpStream, peer: SocketAddr, connector: Arc<dyn LoopbackConnector>) {
     if !is_loopback_peer(peer.ip()) {
+        return;
+    }
+    let server_port = stream.local_addr().map(|addr| addr.port()).unwrap_or(0);
+    if !socket_owner::verify_socket_owner(peer.port(), server_port).await {
         return;
     }
     let mut client = stream;
