@@ -53,7 +53,7 @@ fn http_status(output: &CommandOutput) -> Option<u16> {
 }
 
 fn retry_delay(value: &str, now: u64) -> Option<u64> {
-    use paseo_core::home::time::{PrimitiveDateTime, format_description};
+    use paseo_core::home::time::{OffsetDateTime, PrimitiveDateTime, format_description};
     if let Ok(seconds) = value.parse::<u64>() {
         return Some(seconds);
     }
@@ -77,9 +77,17 @@ fn retry_delay(value: &str, now: u64) -> Option<u64> {
         if year.len() != 2 || !year.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
-        let century = if year < "70" { "20" } else { "19" };
+        let current_year: i32 = i64::try_from(now)
+            .ok()
+            .and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok())
+            .map_or(1970, |date| date.year());
+        let two_digit: i32 = year.parse().ok()?;
+        let mut resolved = current_year.div_euclid(100) * 100 + two_digit;
+        if resolved > current_year + 50 {
+            resolved -= 100;
+        }
         parse(
-            &format!("{prefix}-{century}{year} {clock}"),
+            &format!("{prefix}-{resolved:04} {clock}"),
             "[weekday repr:long], [day]-[month repr:short]-[year] [hour]:[minute]:[second] GMT",
         )
     })?;
@@ -255,10 +263,39 @@ impl Tea<'_> {
         self.login_with_origin(host, base).map(|(name, _)| name)
     }
 
+    pub(crate) fn login_for_origin(&self, host: &str) -> Option<(String, String)> {
+        let remote =
+            super::snapshot::GitCli::new(self.cwd).stdout(&["remote", "get-url", "origin"]);
+        let remote = remote.as_deref()?;
+        let project = super::forge::gitea_repo(remote)?;
+        self.login_with_remote(host, Some(remote))
+            .ok()
+            .map(|(name, _)| (name, project))
+    }
+
     fn login_with_origin(
         &self,
         host: &str,
         preferred_origin: Option<&str>,
+    ) -> Result<(String, Option<String>), ForgeAuthState> {
+        self.login_with(host, preferred_origin, None)
+    }
+
+    fn login_with_remote(
+        &self,
+        host: &str,
+        remote: Option<&str>,
+    ) -> Result<(String, Option<String>), ForgeAuthState> {
+        let base = remote.and_then(remote_base);
+        let project = remote.and_then(super::forge::gitea_repo);
+        self.login_with(host, base.as_deref(), project.as_deref())
+    }
+
+    fn login_with(
+        &self,
+        host: &str,
+        preferred_origin: Option<&str>,
+        project: Option<&str>,
     ) -> Result<(String, Option<String>), ForgeAuthState> {
         use ForgeAuthState::{CliMissing, Unauthenticated};
         let out = self
@@ -271,17 +308,40 @@ impl Tea<'_> {
             return Err(Unauthenticated);
         }
         let logins: Vec<Value> = serde_json::from_str(&out.stdout).map_err(|_| Unauthenticated)?;
-        Self::select_login(logins, host, preferred_origin).ok_or(Unauthenticated)
+        Self::select_login_with(logins, host, preferred_origin, project, |name, project| {
+            self.probe_repo(name, project)
+        })
+        .ok_or(Unauthenticated)
     }
 
+    fn probe_repo(&self, login: &str, project: &str) -> bool {
+        let Some((owner, repo)) = project.split_once('/') else {
+            return false;
+        };
+        let path = repo_path(owner, repo);
+        self.run(&["api", "--login", login, "-i", &path])
+            .ok()
+            .is_some_and(|out| out.success && matches!(http_status(&out), Some(200..=299)))
+    }
+
+    #[cfg(test)]
     fn select_login(
         logins: Vec<Value>,
         host: &str,
         preferred_origin: Option<&str>,
     ) -> Option<(String, Option<String>)> {
+        Self::select_login_with(logins, host, preferred_origin, None, |_, _| false)
+    }
+
+    fn select_login_with(
+        logins: Vec<Value>,
+        host: &str,
+        preferred_origin: Option<&str>,
+        project: Option<&str>,
+        probe: impl Fn(&str, &str) -> bool,
+    ) -> Option<(String, Option<String>)> {
         let host = normalized(host);
-        let mut ambiguous = false;
-        let mut fallback = None;
+        let mut candidates = Vec::new();
         for login in logins {
             let Some(name) = login["name"].as_str().filter(|s| !s.is_empty()) else {
                 continue;
@@ -302,10 +362,26 @@ impl Tea<'_> {
             .flatten()
             .any(|s| normalized(s) == host)
             {
-                ambiguous |= fallback.replace((name.into(), origin)).is_some();
+                candidates.push((name.into(), origin));
             }
         }
-        if ambiguous { None } else { fallback }
+        match candidates.len() {
+            0 => None,
+            1 => candidates.pop(),
+            // Without an HTTP base (SSH remotes), probe the repository on each
+            // candidate and accept the login only when exactly one succeeds.
+            _ => {
+                if preferred_origin.is_some() {
+                    return None;
+                }
+                let project = project?;
+                let mut matched = candidates
+                    .into_iter()
+                    .filter(|(name, _)| probe(name, project));
+                let selected = matched.next()?;
+                matched.next().is_none().then_some(selected)
+            }
+        }
     }
 
     pub(crate) fn json<T: DeserializeOwned>(&self, args: &[&str]) -> Result<T, String> {
@@ -375,14 +451,9 @@ impl TeaRead<'_> {
     }
 }
 
-pub(super) fn probe(
-    program: &Path,
-    cwd: &Path,
-    host: &str,
-    base: Option<&str>,
-) -> Option<&'static str> {
+pub(super) fn probe(program: &Path, cwd: &Path, host: &str, remote: &str) -> Option<&'static str> {
     let tea = Tea { program, cwd };
-    let login = tea.login(host, base).ok()?;
+    let (login, _) = tea.login_with_remote(host, Some(remote)).ok()?;
     Some(probe_brand(&tea, &login))
 }
 
@@ -827,9 +898,8 @@ impl Tea<'_> {
         };
         let remote =
             super::snapshot::GitCli::new(self.cwd).stdout(&["remote", "get-url", "origin"]);
-        let base = remote.as_deref().and_then(remote_base);
-        let (login, endpoint) = self
-            .login_with_origin(host, base.as_deref())
+        let (login, _) = self
+            .login_with_remote(host, remote.as_deref())
             .map_err(|_| "Gitea login unavailable")?;
         let read = TeaRead {
             tea: self,
@@ -864,8 +934,8 @@ impl Tea<'_> {
                 .number
             }
         };
-        let view = read.view(number, endpoint.is_some().then_some(login.as_str()))?;
-        let sha = view["headSha"]
+        let pull: Value = read.api(&login, &format!("{path}/pulls/{number}"))?;
+        let sha = pull["head"]["sha"]
             .as_str()
             .filter(|s| !s.is_empty())
             .ok_or_else(|| format!("Gitea pull request #{number} did not include a head SHA"))?;
@@ -957,8 +1027,9 @@ impl TeaRead<'_> {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .or_else(|| {
+                let path = format!("{}/pulls/{}", repo_path(&owner, &repo), pr.number);
                 Some(
-                    self.view(pr.number, Some(login)).ok()?["headSha"]
+                    self.api::<Value>(login, &path).ok()?["head"]["sha"]
                         .as_str()?
                         .to_owned(),
                 )
@@ -1022,7 +1093,7 @@ pub(super) fn poll_status(
     let tea = Tea { program, cwd };
     let mut snapshot = ForgeSnapshot::new(ForgeAuthState::Authenticated, Some(brand.into()));
     let remote_origin = facts.remote_url.as_deref().and_then(remote_base);
-    let (login, login_origin) = match tea.login_with_origin(host, remote_origin.as_deref()) {
+    let (login, login_origin) = match tea.login_with_remote(host, facts.remote_url.as_deref()) {
         Ok(login) => login,
         Err(auth) => return (ForgeSnapshot::new(auth, Some(brand.into())), None),
     };
@@ -1078,22 +1149,86 @@ pub(super) fn checkout_target(
 ) -> Result<ChangeRequestCheckoutTarget, String> {
     let tea = Tea { program, cwd };
     let base = remote_base(remote);
-    let login = tea
-        .login(host, base.as_deref())
-        .map_err(|_| "Gitea login unavailable")?;
     let read = TeaRead {
         tea: &tea,
         status_origin: None,
     };
-    let (pr, branch, base_ref) = if base.is_some() {
-        let project = super::forge::gitea_repo(remote).ok_or("Invalid Gitea origin")?;
-        let (owner, repo) = project.split_once('/').ok_or("Invalid Gitea origin")?;
-        let path = format!("{}/pulls/{number}", repo_path(owner, repo));
-        let pr: Value = read.api(&login, &path)?;
-        let branch = pr["head"]["ref"].as_str().unwrap_or_default().to_owned();
-        let base_ref = pr["base"]["ref"].as_str().unwrap_or_default().to_owned();
-        (pr, branch, base_ref)
+    // In a fork checkout the pull request lives in the upstream repository.
+    let upstream = base.as_ref().and_then(|_| {
+        let url = super::snapshot::GitCli::new(cwd).stdout(&["remote", "get-url", "upstream"])?;
+        let base = remote_base(&url)?;
+        let project = super::forge::gitea_repo(&url)?;
+        let remote_host = parse_git_remote_location(&url)?.host;
+        Some((url, base, project, remote_host))
+    });
+    let (pr, branch, base_ref, selected_remote) = if base.is_some() {
+        let origin_project = super::forge::gitea_repo(remote).ok_or("Invalid Gitea origin")?;
+        let origin_host = parse_git_remote_location(remote)
+            .map(|location| location.host)
+            .unwrap_or_else(|| host.to_owned());
+        let origin_base = base.unwrap_or_default();
+        // Only prefer upstream first when the origin repository reports it as
+        // the fork parent; an unrelated `upstream` remote must not win.
+        let upstream_is_parent = upstream.as_ref().is_some_and(|(_, _, project, _)| {
+            let Some((owner, repo)) = origin_project.split_once('/') else {
+                return false;
+            };
+            tea.login(&origin_host, Some(&origin_base))
+                .ok()
+                .and_then(|login| read.api::<Value>(&login, &repo_path(owner, repo)).ok())
+                .and_then(|metadata| metadata["parent"]["full_name"].as_str().map(str::to_owned))
+                .is_some_and(|parent| parent.eq_ignore_ascii_case(project))
+        });
+        let origin_entry = (
+            "origin",
+            remote.to_owned(),
+            origin_base,
+            origin_project,
+            origin_host,
+        );
+        let upstream_entry = upstream.map(|(url, remote_base, project, remote_host)| {
+            ("upstream", url, remote_base, project, remote_host)
+        });
+        let candidates = match (upstream_is_parent, upstream_entry) {
+            (true, Some(upstream)) => vec![upstream, origin_entry],
+            (_, Some(upstream)) => vec![origin_entry, upstream],
+            (_, None) => vec![origin_entry],
+        };
+        let mut resolved = None;
+        let mut login_error = false;
+        let mut api_error = None;
+        for (name, _url, remote_base, project, remote_host) in candidates {
+            let Ok(login) = tea.login(&remote_host, Some(&remote_base)) else {
+                login_error = true;
+                continue;
+            };
+            let (owner, repo) = project.split_once('/').ok_or("Invalid Gitea origin")?;
+            let path = format!("{}/pulls/{number}", repo_path(owner, repo));
+            match read.api::<Value>(&login, &path) {
+                Ok(pr) => {
+                    let branch = pr["head"]["ref"].as_str().unwrap_or_default().to_owned();
+                    let base_ref = pr["base"]["ref"].as_str().unwrap_or_default().to_owned();
+                    resolved = Some((pr, branch, base_ref, name));
+                    break;
+                }
+                Err(error) => api_error = Some(error),
+            }
+        }
+        match resolved {
+            Some(found) => found,
+            None => {
+                return Err(api_error.unwrap_or_else(|| {
+                    if login_error {
+                        "Gitea login unavailable".into()
+                    } else {
+                        "Gitea pull request lookup failed".into()
+                    }
+                }));
+            }
+        }
     } else {
+        tea.login_with_remote(host, Some(remote))
+            .map_err(|_| "Gitea login unavailable")?;
         // SSH has no web base. Let tea infer the repository after checking host uniqueness.
         let view = read.view(number, None)?;
         let (owner, repo) = view["url"]
@@ -1106,7 +1241,7 @@ pub(super) fn checkout_target(
         ])?;
         let branch = view["head"].as_str().unwrap_or_default().to_owned();
         let base_ref = view["base"].as_str().unwrap_or_default().to_owned();
-        (pr, branch, base_ref)
+        (pr, branch, base_ref, "origin")
     };
     let pull = format!("refs/pull/{number}/head");
     let pull_only = pr["flow"] == 1 || pr["head"]["ref"] == pull;
@@ -1124,17 +1259,22 @@ pub(super) fn checkout_target(
         return Err("Missing Gitea PR head".into());
     }
     let mut checkout_refs = vec![CheckoutRef {
-        remote_name: Some("origin".into()),
+        remote_name: Some(selected_remote.into()),
         remote_ref: pull.clone(),
     }];
     if !cross && !pull_only && !branch.is_empty() {
         checkout_refs.push(CheckoutRef {
-            remote_name: Some("origin".into()),
+            remote_name: Some(selected_remote.into()),
             remote_ref: format!("refs/heads/{branch}"),
         });
     }
+    let fallback = if selected_remote == "upstream" {
+        "origin"
+    } else {
+        "upstream"
+    };
     checkout_refs.push(CheckoutRef {
-        remote_name: Some("upstream".into()),
+        remote_name: Some(fallback.into()),
         remote_ref: pull,
     });
     let login = source["owner"]["login"].as_str();
@@ -1210,6 +1350,128 @@ mod tests {
     }
 
     #[test]
+    fn ssh_ambiguous_login_is_resolved_by_repository_probe() {
+        let logins = vec![
+            json!({"name":"g","url":"https://h/gitea","ssh_host":"h"}),
+            json!({"name":"f","url":"https://h/forgejo","ssh_host":"h"}),
+        ];
+        let select = |succeeds: &[&str]| {
+            Tea::select_login_with(logins.clone(), "h", None, Some("o/r"), |name, project| {
+                assert_eq!(project, "o/r");
+                succeeds.contains(&name)
+            })
+        };
+        assert_eq!(
+            select(&["f"]),
+            Some(("f".into(), Some("https://h/forgejo".into())))
+        );
+        assert_eq!(select(&["g", "f"]), None);
+        assert_eq!(select(&[]), None);
+        // A single host candidate keeps the existing behavior without probing.
+        assert_eq!(
+            Tea::select_login_with(
+                vec![logins[0].clone()],
+                "h",
+                None,
+                Some("o/r"),
+                |_, _| panic!("probe must not run for a unique candidate")
+            ),
+            Some(("g".into(), Some("https://h/gitea".into())))
+        );
+        // HTTPS remotes keep exact-origin matching and never probe.
+        assert_eq!(
+            Tea::select_login_with(
+                logins.clone(),
+                "h",
+                Some("https://h/other"),
+                Some("o/r"),
+                |_, _| panic!("probe must not run for HTTPS remotes")
+            ),
+            None
+        );
+        // SSH probing requires an owner/repository from the remote.
+        assert_eq!(
+            Tea::select_login_with(logins.clone(), "h", None, None, |_, _| panic!()),
+            None
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn login_for_origin_selects_login_matching_installation() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(dir.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(
+            dir.path().join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://h/forgejo/o/r.git\n",
+        )
+        .unwrap();
+        let program = dir.path().join("tea");
+        fs::write(
+            &program,
+            r#"#!/bin/sh
+echo "$*" >> calls
+case "$*" in
+  "login list -o json") printf '[{"name":"g","url":"https://h/gitea"},{"name":"f","url":"https://h/forgejo"}]\n';;
+  *) exit 1;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let tea = Tea {
+            program: &program,
+            cwd: dir.path(),
+        };
+        assert_eq!(
+            tea.login_for_origin("h"),
+            Some(("f".to_string(), "o/r".to_string()))
+        );
+        let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert_eq!(calls.lines().collect::<Vec<_>>(), ["login list -o json"]);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn ssh_ambiguous_login_probes_repository_on_each_candidate() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("tea");
+        fs::write(
+            &program,
+            r#"#!/bin/sh
+echo "$*" >> calls
+case "$*" in
+  "login list -o json") printf '[{"name":"g","url":"https://h/gitea"},{"name":"f","url":"https://h/forgejo"}]\n';;
+  "api --login g -i repos/o/r") printf 'HTTP/1.1 404 Not Found\r\n\r\n{}';;
+  "api --login f -i repos/o/r") printf 'HTTP/1.1 200 OK\r\n\r\n{}';;
+  *) exit 1;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let tea = Tea {
+            program: &program,
+            cwd: dir.path(),
+        };
+        let (login, origin) = tea.login_with_remote("h", Some("git@h:o/r.git")).unwrap();
+        assert_eq!(login, "f");
+        assert_eq!(origin.as_deref(), Some("https://h/forgejo"));
+        let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert!(calls.contains("api --login g -i repos/o/r"), "{calls}");
+        assert!(calls.contains("api --login f -i repos/o/r"), "{calls}");
+    }
+
+    #[test]
     fn retry_after_accepts_http_date_and_seconds() {
         let date = "Wed, 21 Oct 2015 07:28:00 GMT";
         assert_eq!(retry_delay(date, 1_445_412_420), Some(60));
@@ -1244,6 +1506,200 @@ mod tests {
         assert!(StatusPoll::begin(other).is_ok());
         probe.success();
         assert!(StatusPoll::begin(base).is_ok());
+    }
+
+    #[test]
+    fn rfc850_two_digit_year_is_relative_to_now() {
+        let now = 1_797_465_600; // 2026-12-17T00:00:00Z
+        assert_eq!(
+            retry_delay("Saturday, 06-Dec-70 08:49:37 GMT", now),
+            Some(1_387_615_777)
+        );
+        assert_eq!(retry_delay("Tuesday, 06-Dec-77 08:49:37 GMT", now), Some(0));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn check_details_reads_head_sha_from_explicit_repository() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("tea");
+        fs::write(
+            &program,
+            r#"#!/bin/sh
+echo "$*" >> calls
+case "$*" in
+  "login list -o json") printf '[{"name":"alice","url":"https://forge.example"}]\n';;
+  "api --login alice -i repos/o/r/pulls/7") printf '{"head":{"sha":"goodsha"}}\n';;
+  "api --login alice -i repos/o/r/commits/goodsha/status") printf '{"statuses":[{"id":5,"status":"success","context":"ci"}]}\n';;
+  *) exit 1;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let tea = Tea {
+            program: &program,
+            cwd: dir.path(),
+        };
+        let request = CheckoutForgeGetCheckDetailsRequest {
+            cwd: dir.path().to_string_lossy().into_owned(),
+            repo_owner: Some("o".into()),
+            repo_name: Some("r".into()),
+            check_run_id: Some(5),
+            workflow_run_id: None,
+            change_request_number: Some(7),
+            request_id: "req".into(),
+        };
+        let details = tea
+            .check_details("forge.example", dir.path(), &request)
+            .unwrap();
+        assert_eq!(details.check_run_id, 5);
+        let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert!(
+            calls
+                .lines()
+                .any(|line| line == "api --login alice -i repos/o/r/pulls/7"),
+            "{calls}"
+        );
+        assert!(
+            !calls.lines().any(|line| line.starts_with("pr ")),
+            "{calls}"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn checkout_target_prefers_upstream_remote_for_fork() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(dir.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(
+            dir.path().join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://forge.example/forker/app.git\n[remote \"upstream\"]\n\turl = https://forge.example/acme/app.git\n",
+        )
+        .unwrap();
+        let program = dir.path().join("tea");
+        fs::write(
+            &program,
+            r#"#!/bin/sh
+echo "$*" >> calls
+case "$*" in
+  "login list -o json") printf '[{"name":"alice","url":"https://forge.example"}]\n';;
+  "api --login alice -i repos/forker/app") printf '{"parent":{"full_name":"acme/app"}}\n';;
+  "api --login alice -i repos/acme/app/pulls/42") printf '{"head":{"ref":"feature","repo":{"id":2,"owner":{"login":"forker"},"ssh_url":"git@forge.example:forker/app.git","html_url":"https://forge.example/forker/app"}},"base":{"ref":"main","repo":{"id":1}},"flow":0}\n';;
+  *) exit 1;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let target = checkout_target(
+            &program,
+            dir.path(),
+            "gitea",
+            "forge.example",
+            "https://forge.example/forker/app.git",
+            42,
+            None,
+        )
+        .unwrap();
+        assert_eq!(target.head_ref, "feature");
+        assert_eq!(target.base_ref, "main");
+        assert_eq!(
+            target
+                .checkout_refs
+                .iter()
+                .map(|r| (r.remote_name.as_deref(), r.remote_ref.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (Some("upstream"), "refs/pull/42/head"),
+                (Some("origin"), "refs/pull/42/head"),
+            ]
+        );
+        let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert!(
+            calls
+                .lines()
+                .any(|line| line == "api --login alice -i repos/acme/app/pulls/42"),
+            "{calls}"
+        );
+        assert!(!calls.contains("repos/forker/app/pulls/42"), "{calls}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn checkout_target_prefers_origin_when_upstream_is_not_parent() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(dir.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(
+            dir.path().join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://forge.example/forker/app.git\n[remote \"upstream\"]\n\turl = https://forge.example/acme/app.git\n",
+        )
+        .unwrap();
+        let program = dir.path().join("tea");
+        fs::write(
+            &program,
+            r#"#!/bin/sh
+echo "$*" >> calls
+case "$*" in
+  "login list -o json") printf '[{"name":"alice","url":"https://forge.example"}]\n';;
+  "api --login alice -i repos/forker/app") printf '{"full_name":"forker/app"}\n';;
+  "api --login alice -i repos/forker/app/pulls/42") printf '{"head":{"ref":"feature","repo":{"id":2,"owner":{"login":"forker"},"ssh_url":"git@forge.example:forker/app.git","html_url":"https://forge.example/forker/app"}},"base":{"ref":"main","repo":{"id":2}},"flow":0}\n';;
+  "api --login alice -i repos/acme/app/pulls/42") printf '{"head":{"ref":"upstream-feature","repo":{"id":1,"owner":{"login":"acme"}}},"base":{"ref":"main","repo":{"id":1}},"flow":0}\n';;
+  *) exit 1;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let target = checkout_target(
+            &program,
+            dir.path(),
+            "gitea",
+            "forge.example",
+            "https://forge.example/forker/app.git",
+            42,
+            None,
+        )
+        .unwrap();
+        assert_eq!(target.head_ref, "feature");
+        assert_eq!(target.base_ref, "main");
+        assert_eq!(
+            target
+                .checkout_refs
+                .iter()
+                .map(|r| (r.remote_name.as_deref(), r.remote_ref.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (Some("origin"), "refs/pull/42/head"),
+                (Some("origin"), "refs/heads/feature"),
+                (Some("upstream"), "refs/pull/42/head"),
+            ]
+        );
+        let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert!(
+            calls
+                .lines()
+                .any(|line| line == "api --login alice -i repos/forker/app/pulls/42"),
+            "{calls}"
+        );
+        assert!(!calls.contains("repos/acme/app/pulls/42"), "{calls}");
     }
 
     #[test]

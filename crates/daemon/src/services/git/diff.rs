@@ -638,6 +638,8 @@ mod tests {
                     "diff",
                     "--no-index",
                     "--no-color",
+                    "--no-ext-diff",
+                    "--no-textconv",
                     "--src-prefix=a/",
                     "--dst-prefix=b/",
                     "--",
@@ -665,6 +667,8 @@ mod tests {
                 "diff",
                 "--no-index",
                 "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
                 "--src-prefix=a/",
                 "--dst-prefix=b/",
                 "--",
@@ -754,6 +758,8 @@ mod tests {
                 "diff",
                 "--no-index",
                 "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
                 "--src-prefix=a/",
                 "--dst-prefix=b/",
                 "--",
@@ -763,6 +769,26 @@ mod tests {
             .unwrap();
         assert_eq!(patch.code, Some(1));
         patch.stdout.len()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reference_patch_size_ignores_external_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = GitCli::new(dir.path());
+        read(&git, &["init", "-q"]).unwrap();
+        read(&git, &["config", "core.abbrev", "7"]).unwrap();
+        std::os::unix::fs::symlink("target", dir.path().join("link")).unwrap();
+        let expected = reference_patch_size(&git, "link");
+
+        let script = dir.path().join("external-diff.sh");
+        fs::write(&script, "#!/bin/sh\necho external\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        read(&git, &["config", "diff.external", script.to_str().unwrap()]).unwrap();
+        assert_eq!(reference_patch_size(&git, "link"), expected);
     }
 
     #[cfg(unix)]

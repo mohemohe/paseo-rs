@@ -290,7 +290,7 @@ async fn gitea_create_and_merge() {
     assert_eq!(reply["number"], 42);
     assert_eq!(
         fs::read_to_string(dir.path().join("argv")).unwrap(),
-        "pr\ncreate\n--title\nAdd widgets\n--description\nDetailed description\n--head\nfeature\n--base\nmain\n"
+        "pr\ncreate\n--title\nAdd widgets\n--description\nDetailed description\n--head\nfeature\n--base\nmain\n--login\ngitea.com\n--repo\nacme/widgets\n"
     );
 
     let dir = tempfile::tempdir().unwrap();
@@ -304,6 +304,6 @@ async fn gitea_create_and_merge() {
     assert_eq!(reply["success"], true, "{reply}");
     assert_eq!(
         fs::read_to_string(dir.path().join("argv")).unwrap(),
-        "pr\nmerge\n42\n--style\nsquash\n"
+        "pr\nmerge\n42\n--style\nsquash\n--login\ngitea.com\n--repo\nacme/widgets\n"
     );
 }
