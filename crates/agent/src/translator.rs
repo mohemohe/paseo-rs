@@ -4479,7 +4479,7 @@ impl TimelineAssembler {
         let state = self.messages.entry(message_id.to_string()).or_default();
         let mut output = Vec::new();
         for (kind, text) in fragments {
-            let index = state
+            let mut index = state
                 .blocks
                 .iter()
                 .position(|slot| {
@@ -4487,13 +4487,39 @@ impl TimelineAssembler {
                         .is_some_and(|block| block.kind == kind && !block.snapshot_applied)
                 })
                 .unwrap_or(state.blocks.len());
+            let mut reconciled = false;
             // A late snapshot can replay the discarded suffix as new text blocks.
             if kind == FragmentKind::Assistant
-                && state
-                    .discarded_envelope_from
-                    .is_some_and(|start| index >= start)
+                && let Some(start) = state.discarded_envelope_from
             {
-                continue;
+                // Envelope fragments keep their opening tag regardless of block layout.
+                if text.contains(crate::subagents::NOTIFICATION_OPEN) {
+                    continue;
+                }
+                if index == state.blocks.len() {
+                    // A snapshot that completed the envelope arrives stripped of the
+                    // notification; reconcile it with the discarded block that holds
+                    // the already emitted prefix so trailing text is not lost.
+                    let reconciled_block = state.blocks.iter().enumerate().skip(start).find_map(
+                        |(block_index, slot)| {
+                            let block = slot.as_ref()?;
+                            (block.kind == FragmentKind::Assistant
+                                && block.snapshot_applied
+                                && block
+                                    .text
+                                    .get(..block.emitted)
+                                    .is_some_and(|prefix| text.starts_with(prefix)))
+                            .then_some(block_index)
+                        },
+                    );
+                    let Some(block_index) = reconciled_block else {
+                        continue;
+                    };
+                    index = block_index;
+                    reconciled = true;
+                } else if index >= start {
+                    continue;
+                }
             }
             let block = state
                 .slot(index)
@@ -4502,8 +4528,9 @@ impl TimelineAssembler {
             if block.text != text && !(kind == FragmentKind::Reasoning && text.is_empty()) {
                 // A snapshot can complete a buffered envelope before block_stop.
                 if kind != FragmentKind::Assistant
-                    || block.emitted == block.text.len()
-                    || !text.starts_with(&block.text[..block.emitted])
+                    || (!reconciled
+                        && (block.emitted == block.text.len()
+                            || !text.starts_with(&block.text[..block.emitted])))
                 {
                     block.emitted = 0;
                 }
@@ -6316,6 +6343,54 @@ mod tests {
                 .consume_snapshot("m", &[json!({"type":"text","text":text})])
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn late_snapshot_of_discarded_notification_does_not_overwrite_earlier_block() {
+        let mut assembler = TimelineAssembler::default();
+        let mut events = Vec::new();
+        for event in [
+            json!({"type":"message_start","message":{"id":"m"}}),
+            text_delta(0, "前文"),
+            json!({"type":"content_block_stop","index":0}),
+            text_delta(1, "<task-notification>本体"),
+            json!({"type":"content_block_stop","index":1}),
+            json!({"type":"message_stop"}),
+        ] {
+            events.extend(assembler.consume_stream_event(&event));
+        }
+        assert_eq!(assistant_texts(&events).concat(), "前文");
+        assert!(
+            assembler
+                .consume_snapshot(
+                    "m",
+                    &[json!({"type":"text","text":"<task-notification>本体"})]
+                )
+                .is_empty()
+        );
+        assert!(
+            assembler
+                .consume_snapshot("m", &[json!({"type":"text","text":"前文"})])
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn snapshot_completing_discarded_envelope_keeps_trailing_text() {
+        let mut assembler = TimelineAssembler::default();
+        let mut events = Vec::new();
+        for event in [
+            json!({"type":"message_start","message":{"id":"m"}}),
+            text_delta(0, "前文<task-notification>本体"),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_stop"}),
+        ] {
+            events.extend(assembler.consume_stream_event(&event));
+        }
+        assert_eq!(assistant_texts(&events).concat(), "前文");
+        // extract_notifications strips the closed envelope before the snapshot is applied.
+        let snapshot = assembler.consume_snapshot("m", &[json!({"type":"text","text":"前文後文"})]);
+        assert_eq!(assistant_texts(&snapshot).concat(), "後文");
     }
 
     #[test]
