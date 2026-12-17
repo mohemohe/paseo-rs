@@ -231,9 +231,20 @@ pub(super) async fn restart(args: &ArgMatches, global: &GlobalOptions) -> Result
         }
         client.close().await;
         loop {
+            // Shutdown removes the lock before startup republishes the listener.
+            let listen = match &target {
+                DaemonTarget::Instance { home } => {
+                    let Some(address) = live_lock(home)?.and_then(|lock| lock.listen) else {
+                        sleep(POLL).await;
+                        continue;
+                    };
+                    crate::home::normalize_host_target(&address)?
+                }
+                DaemonTarget::Endpoint { .. } => peer.listen.clone(),
+            };
             let probe = async {
                 let mut client =
-                    DaemonClient::connect(&peer.listen, &peer.client_home, Duration::from_secs(1))
+                    DaemonClient::connect(&listen, &peer.client_home, Duration::from_secs(1))
                         .await
                         .map_err(ClientError::into_cli_error)?;
                 if client.server_info().server_id != server_id {

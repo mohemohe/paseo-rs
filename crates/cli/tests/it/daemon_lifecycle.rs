@@ -212,3 +212,49 @@ fn foreground_listen_override_survives_config_edit() {
     assert_eq!(home.json(&["stop"])["action"], "stopped");
     assert!(exit.join().unwrap().success());
 }
+
+#[test]
+fn foreground_restart_applies_saved_listener() {
+    let home = Home::new();
+    let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let a = first.local_addr().unwrap().to_string();
+    let b = second.local_addr().unwrap().to_string();
+    home.json(&["config", "set", "daemon.listen", &a]);
+    drop(first);
+    let mut child = Command::new(binary::paseo_rs())
+        .env("PASEO_HOME", home.0.path())
+        .env_remove("PASEO_HOST")
+        .env_remove("PASEO_DESKTOP_MANAGED")
+        .env_remove("PASEO_LISTEN")
+        .env_remove("PORT")
+        .args(["daemon", "run"])
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    loop {
+        assert_eq!(child.try_wait().unwrap(), None);
+        let status = home.json(&["status"]);
+        if status["connectedDaemon"] == "reachable" {
+            assert_eq!(status["listen"], a);
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(10));
+        thread::sleep(Duration::from_millis(50));
+    }
+    drop(second);
+    let edit = home.json(&["config", "set", "daemon.listen", &b]);
+    assert_eq!(edit["restartRequiredPaths"], json!(["daemon.listen"]));
+    assert_eq!(
+        home.json(&["restart", "--timeout", "10"])["action"],
+        "restarted"
+    );
+    let status = home.json(&["status"]);
+    assert_eq!(status["listen"], b);
+    assert_eq!(status["connectedDaemon"], "reachable");
+    assert_eq!(status["workerPid"], child.id());
+    let exit = thread::spawn(move || child.wait().unwrap());
+    assert_eq!(home.json(&["stop"])["action"], "stopped");
+    assert!(exit.join().unwrap().success());
+}

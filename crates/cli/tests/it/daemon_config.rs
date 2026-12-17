@@ -294,3 +294,26 @@ fn legacy_hosts_are_read_set_and_unset_by_canonical_name() {
     run_cli(home, &["set", key, r#"["b"]"#]);
     assert_eq!(saved(), json!({"daemon":{"hostnames":["b"]}}));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_hint_keeps_ssl_and_redacts_other_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = start_test_daemon(&dir).await;
+    structured(dir.path(), &["set", "daemon.listen", "127.0.0.1:6790"]);
+    let address = daemon.local_addr();
+    let output = Command::new(binary::paseo_rs())
+        .env("PASEO_HOME", dir.path())
+        .env_remove("PASEO_HOST")
+        .arg("--host")
+        .arg(format!("tcp://{address}?ssl=false&token=secret"))
+        .args(["daemon", "reload", "--json"])
+        .output()
+        .unwrap();
+    shutdown_test_daemon(daemon).await;
+    assert!(output.status.success(), "{output:?}");
+    let data: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        data["restartCommand"],
+        format!(r#"paseo-rs daemon restart --host "tcp://{address}?ssl=false&token=REDACTED""#)
+    );
+}

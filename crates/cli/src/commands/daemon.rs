@@ -130,15 +130,21 @@ async fn run_foreground(
         ));
     };
     let managed = matches.get_flag("managed");
-    let mut listen = if managed {
-        configured_listen(&home)?
-    } else {
-        resolve_run_listen(&home, env_var_raw)?
-    };
+    let mut previous = None;
     let options = launch_options(managed, env_var_raw);
     let shutdown = wait_for_shutdown_signal();
     tokio::pin!(shutdown);
     loop {
+        let resolved = if managed {
+            configured_listen(&home)?
+        } else {
+            resolve_run_listen(&home, env_var_raw)?
+        };
+        // Keep allocated ports and live extra listeners only for an unchanged launch.
+        let listen = match previous {
+            Some((prior, bound)) if prior == resolved => bound,
+            _ => resolved.clone(),
+        };
         let handle = start_daemon_with_options(
             RuntimeDaemonConfig {
                 paseo_home: home.clone(),
@@ -161,8 +167,7 @@ async fn run_foreground(
                 true
             }
         };
-        // Preserve the allocated port and any live Tailscale changes made since startup.
-        listen = handle.restart_listen();
+        previous = Some((resolved, handle.restart_listen()));
         handle.shutdown().await.map_err(|error| {
             CliError::unknown(format!("failed to stop daemon cleanly: {error}"))
         })?;
