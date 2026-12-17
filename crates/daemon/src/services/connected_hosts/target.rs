@@ -14,6 +14,20 @@ pub(super) struct Target {
     pub origin: String,
     pub password: Option<String>,
     pub ssh: Option<SshTarget>,
+    pub socket_path: Option<String>,
+    pub pipe: bool,
+}
+
+impl Target {
+    // Upstream dials Unix sockets and Windows pipes through `ws://localhost/ws` and a
+    // custom socket connection; the target URL still carries the upstream description.
+    pub(super) fn dial_url(&self) -> &str {
+        if self.socket_path.is_some() {
+            "ws://localhost/ws"
+        } else {
+            &self.url
+        }
+    }
 }
 
 fn invalid() -> Error {
@@ -186,13 +200,47 @@ fn parse_ssh(raw: &str) -> Result<Target, Error> {
             ssh_port,
             daemon_port,
         }),
+        socket_path: None,
+        pipe: false,
     })
+}
+
+fn parse_socket(raw: &str) -> Result<Option<Target>, Error> {
+    let pipe_prefix = raw.starts_with("pipe://") || raw.starts_with(r"\\.\pipe\");
+    if !(raw.starts_with("unix://") || pipe_prefix || raw.starts_with('/') || raw.starts_with('~'))
+    {
+        return Ok(None);
+    }
+    let socket_path = raw
+        .strip_prefix("unix://")
+        .or_else(|| raw.strip_prefix("pipe://"))
+        .unwrap_or(raw);
+    if socket_path.is_empty() || socket_path == "~" {
+        return Err(invalid());
+    }
+    let scheme = if pipe_prefix { "pipe" } else { "unix" };
+    Ok(Some(Target {
+        url: if pipe_prefix {
+            "ws://localhost/ws".into()
+        } else {
+            format!("ws+unix://{socket_path}:/ws")
+        },
+        tls: false,
+        origin: format!("{scheme}://{socket_path}"),
+        password: None,
+        ssh: None,
+        socket_path: Some(socket_path.to_owned()),
+        pipe: pipe_prefix,
+    }))
 }
 
 pub(super) fn parse(connection: &str) -> Result<Target, Error> {
     let raw = connection.trim();
     if raw.starts_with("ssh://") {
         return parse_ssh(raw);
+    }
+    if let Some(target) = parse_socket(raw)? {
+        return Ok(target);
     }
     let wss = raw.starts_with("wss://");
     let explicit = wss || raw.starts_with("ws://");
@@ -299,6 +347,8 @@ pub(super) fn parse(connection: &str) -> Result<Target, Error> {
         origin,
         password: password.filter(|s| !tcp || !s.is_empty()),
         ssh: None,
+        socket_path: None,
+        pipe: false,
     })
 }
 
@@ -460,13 +510,65 @@ mod tests {
             "host:1234?password=secret",
             "ws://u@host",
             "ws://host/#foo",
-            "unix:///a",
-            "pipe://foo",
             "https://example",
             "host",
             "host:65536",
             "0",
         ] {
+            assert!(parse(raw).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn unix_and_pipe_targets_match_upstream_descriptions() {
+        for (raw, url, origin, socket_path, pipe) in [
+            (
+                "unix:///tmp/paseo.sock",
+                "ws+unix:///tmp/paseo.sock:/ws",
+                "unix:///tmp/paseo.sock",
+                "/tmp/paseo.sock",
+                false,
+            ),
+            (
+                "/tmp/paseo.sock",
+                "ws+unix:///tmp/paseo.sock:/ws",
+                "unix:///tmp/paseo.sock",
+                "/tmp/paseo.sock",
+                false,
+            ),
+            (
+                "~/paseo.sock",
+                "ws+unix://~/paseo.sock:/ws",
+                "unix://~/paseo.sock",
+                "~/paseo.sock",
+                false,
+            ),
+            (
+                "pipe://paseo",
+                "ws://localhost/ws",
+                "pipe://paseo",
+                "paseo",
+                true,
+            ),
+            (
+                r"\\.\pipe\paseo",
+                "ws://localhost/ws",
+                r"pipe://\\.\pipe\paseo",
+                r"\\.\pipe\paseo",
+                true,
+            ),
+        ] {
+            let target = parse(raw).unwrap();
+            assert_eq!(target.url, url, "{raw}");
+            assert_eq!(target.origin, origin, "{raw}");
+            assert_eq!(target.socket_path.as_deref(), Some(socket_path), "{raw}");
+            assert_eq!(target.pipe, pipe, "{raw}");
+            assert_eq!(target.dial_url(), "ws://localhost/ws", "{raw}");
+            assert!(!target.tls);
+            assert!(target.ssh.is_none());
+            assert!(target.password.is_none());
+        }
+        for raw in ["unix://", "pipe://", "~", "unix://~"] {
             assert!(parse(raw).is_err(), "{raw}");
         }
     }

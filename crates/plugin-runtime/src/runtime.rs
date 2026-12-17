@@ -107,6 +107,18 @@ enum ControlMessage {
         request_id: u64,
         result: Result<Value, String>,
     },
+    TimelineRefetchResult {
+        request_id: u64,
+        result: Result<Value, String>,
+    },
+    AgentSendResult {
+        request_id: u64,
+        result: Result<(), String>,
+    },
+    RespondPermissionResult {
+        request_id: u64,
+        result: Result<(), String>,
+    },
     CancelLifecycle(u64),
     Invoke {
         lifecycle: Option<u64>,
@@ -318,6 +330,30 @@ impl PluginRuntime {
         let result =
             result.map(|cursor| serde_json::json!({"seq": cursor.seq, "epoch": cursor.epoch}));
         self.enqueue(ControlMessage::TimelineAppendResult { request_id, result })
+    }
+
+    pub fn timeline_refetch_result(
+        &self,
+        request_id: u64,
+        result: Result<Value, String>,
+    ) -> Result<(), PluginError> {
+        self.enqueue(ControlMessage::TimelineRefetchResult { request_id, result })
+    }
+
+    pub fn agent_send_result(
+        &self,
+        request_id: u64,
+        result: Result<(), String>,
+    ) -> Result<(), PluginError> {
+        self.enqueue(ControlMessage::AgentSendResult { request_id, result })
+    }
+
+    pub fn respond_to_permission_result(
+        &self,
+        request_id: u64,
+        result: Result<(), String>,
+    ) -> Result<(), PluginError> {
+        self.enqueue(ControlMessage::RespondPermissionResult { request_id, result })
     }
 
     pub fn notification_send_result(
@@ -586,6 +622,33 @@ fn worker_main(
                     .remove(&request_id);
                 worker.finish_daemon_request(pending, result);
             }
+            ControlMessage::TimelineRefetchResult { request_id, result } => {
+                let pending = worker
+                    .state
+                    .0
+                    .borrow_mut()
+                    .timeline_pending
+                    .remove(&request_id);
+                worker.finish_daemon_request(pending, result);
+            }
+            ControlMessage::AgentSendResult { request_id, result } => {
+                let pending = worker
+                    .state
+                    .0
+                    .borrow_mut()
+                    .timeline_pending
+                    .remove(&request_id);
+                worker.finish_void_request(pending, result);
+            }
+            ControlMessage::RespondPermissionResult { request_id, result } => {
+                let pending = worker
+                    .state
+                    .0
+                    .borrow_mut()
+                    .timeline_pending
+                    .remove(&request_id);
+                worker.finish_void_request(pending, result);
+            }
             ControlMessage::CancelLifecycle(id) => {
                 pending.retain(|rpc| rpc.lifecycle != Some(id));
                 worker.abort_lifecycle(id, false);
@@ -683,6 +746,25 @@ impl PluginWorker {
             });
             let (callback, value) = match result {
                 Ok(value) => (resolvers.resolve, value),
+                Err(message) => {
+                    let error = JsNativeError::error().with_message(message);
+                    let value = error.into_opaque(&mut self.context);
+                    (resolvers.reject, JsValue::from(value))
+                }
+            };
+            let _ = callback.call(&JsValue::undefined(), &[value], &mut self.context);
+            let _ = pump_jobs(&mut self.context, &self.executor, "daemon response");
+        }
+    }
+
+    fn finish_void_request(
+        &mut self,
+        pending: Option<boa_engine::builtins::promise::ResolvingFunctions>,
+        result: Result<(), String>,
+    ) {
+        if let Some(resolvers) = pending {
+            let (callback, value) = match result {
+                Ok(()) => (resolvers.resolve, JsValue::undefined()),
                 Err(message) => {
                     let error = JsNativeError::error().with_message(message);
                     let value = error.into_opaque(&mut self.context);
@@ -1719,6 +1801,88 @@ pub(crate) fn timeline_item(
     };
     serde_json::from_value(item)
         .map_err(|error| JsNativeError::typ().with_message(error.to_string()).into())
+}
+
+fn json_object_argument(
+    value: JsValue,
+    label: &'static str,
+    method: &'static str,
+    context: &mut Context,
+) -> Result<Value, JsError> {
+    let output = serialize_transport(value, label, context).map_err(|error| {
+        JsNativeError::typ().with_message(serialization_error_as_plugin(method, error).to_string())
+    })?;
+    let PluginOutput::Json(Some(value)) = output else {
+        return Err(JsNativeError::typ()
+            .with_message(format!("Expected {label}"))
+            .into());
+    };
+    if !value.is_object() {
+        return Err(JsNativeError::typ()
+            .with_message(format!("Expected {label}"))
+            .into());
+    }
+    Ok(value)
+}
+
+pub(crate) fn timeline_refetch_options(
+    value: JsValue,
+    context: &mut Context,
+) -> Result<Value, JsError> {
+    if value.is_undefined() {
+        return Ok(serde_json::json!({}));
+    }
+    let options = json_object_argument(
+        value,
+        "timeline refetch options",
+        "timeline.refetch",
+        context,
+    )?;
+    if let Some(request_id) = options.get("requestId")
+        && !request_id.is_null()
+        && !request_id.is_string()
+    {
+        return Err(JsNativeError::typ()
+            .with_message("timeline refetch requestId must be a string")
+            .into());
+    }
+    Ok(options)
+}
+
+pub(crate) fn send_message_options(
+    value: JsValue,
+    context: &mut Context,
+) -> Result<Option<Value>, JsError> {
+    if value.is_undefined() {
+        return Ok(None);
+    }
+    json_object_argument(value, "send options", "agent.send", context).map(Some)
+}
+
+pub(crate) fn respond_to_permission_input(
+    value: JsValue,
+    context: &mut Context,
+) -> Result<(String, paseo_protocol::AgentPermissionResponse), JsError> {
+    let input = json_object_argument(
+        value,
+        "permission response options",
+        "agent.respondToPermission",
+        context,
+    )?;
+    let Some(request_id) = input.get("requestId").and_then(Value::as_str) else {
+        return Err(JsNativeError::typ()
+            .with_message("permission response requires a string requestId")
+            .into());
+    };
+    let Some(response) = input.get("response").cloned() else {
+        return Err(JsNativeError::typ()
+            .with_message("permission response requires a response object")
+            .into());
+    };
+    let response = serde_json::from_value(response).map_err(|error| {
+        JsNativeError::typ().with_message(format!("invalid permission response: {error}"))
+    })?;
+    Ok((request_id.to_owned(), response))
 }
 
 fn serialize_transport(

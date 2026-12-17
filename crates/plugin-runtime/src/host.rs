@@ -869,10 +869,25 @@ fn agent_ref(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResu
             js_string!("append"),
             1,
         )
+        .function(
+            NativeFunction::from_copy_closure_with_captures(timeline_refetch, id.clone()),
+            js_string!("refetch"),
+            1,
+        )
         .build();
     Ok(ObjectInitializer::new(context)
-        .property(js_string!("id"), id, Attribute::all())
+        .property(js_string!("id"), id.clone(), Attribute::all())
         .property(js_string!("timeline"), timeline, Attribute::all())
+        .function(
+            NativeFunction::from_copy_closure_with_captures(agent_send, id.clone()),
+            js_string!("send"),
+            2,
+        )
+        .function(
+            NativeFunction::from_copy_closure_with_captures(agent_respond_to_permission, id),
+            js_string!("respondToPermission"),
+            1,
+        )
         .build()
         .into())
 }
@@ -904,6 +919,105 @@ fn timeline_append(
         item,
     });
     Ok(promise.into())
+}
+
+fn timeline_request(
+    context: &mut Context,
+    build: impl FnOnce(u64) -> crate::PluginHostEvent,
+) -> JsResult<JsValue> {
+    let state = HostStateHandle::get(context)?;
+    let (promise, resolvers) = JsPromise::new_pending(context);
+    let (sink, request_id) = {
+        let mut state = state.0.borrow_mut();
+        let sink = state
+            .timeline_sink
+            .clone()
+            .or_else(|| state.daemon_sink.clone())
+            .ok_or_else(|| type_error("No daemon connected"))?;
+        state.next_append += 1;
+        let request_id = state.next_append;
+        state.timeline_pending.insert(request_id, resolvers);
+        (sink, request_id)
+    };
+    sink(&build(request_id));
+    Ok(promise.into())
+}
+
+fn promise_or_rejection(result: JsResult<JsValue>, context: &mut Context) -> JsResult<JsValue> {
+    match result {
+        Err(error) if error.as_engine().is_none() => Ok(JsPromise::reject(error, context)?.into()),
+        other => other,
+    }
+}
+
+fn timeline_refetch(
+    _this: &JsValue,
+    args: &[JsValue],
+    agent_id: &JsString,
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let result = crate::runtime::timeline_refetch_options(
+        args.first().cloned().unwrap_or_default(),
+        context,
+    )
+    .and_then(|options| {
+        timeline_request(context, |request_id| {
+            crate::PluginHostEvent::TimelineRefetch {
+                request_id,
+                agent_id: agent_id.to_std_string_escaped(),
+                options,
+            }
+        })
+    });
+    promise_or_rejection(result, context)
+}
+
+fn agent_send(
+    _this: &JsValue,
+    args: &[JsValue],
+    agent_id: &JsString,
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let result = (|| -> JsResult<JsValue> {
+        let Some(text) = args.first().and_then(JsValue::as_string) else {
+            return Err(type_error("Expected a message text"));
+        };
+        let text = text.to_std_string_escaped();
+        let options = crate::runtime::send_message_options(
+            args.get(1).cloned().unwrap_or_default(),
+            context,
+        )?;
+        timeline_request(context, |request_id| crate::PluginHostEvent::AgentSend {
+            request_id,
+            agent_id: agent_id.to_std_string_escaped(),
+            text,
+            options,
+        })
+    })();
+    promise_or_rejection(result, context)
+}
+
+fn agent_respond_to_permission(
+    _this: &JsValue,
+    args: &[JsValue],
+    agent_id: &JsString,
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let result = crate::runtime::respond_to_permission_input(
+        args.first().cloned().unwrap_or_default(),
+        context,
+    )
+    .and_then(|(permission_request_id, response)| {
+        timeline_request(context, |request_id| {
+            crate::PluginHostEvent::RespondToPermission {
+                request_id,
+                agent_id: agent_id.to_std_string_escaped(),
+                permission_request_id,
+                response,
+            }
+        })
+    });
+    promise_or_rejection(result, context)
 }
 
 fn notification_send(

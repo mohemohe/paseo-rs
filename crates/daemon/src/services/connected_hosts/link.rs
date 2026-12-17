@@ -4,6 +4,7 @@ use futures_util::{SinkExt, StreamExt};
 use paseo_protocol::binary_frames::MAX_WEBSOCKET_MESSAGE_BYTES;
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
@@ -124,6 +125,10 @@ impl AbortOnDrop {
     fn new(handle: JoinHandle<()>) -> Self {
         Self(handle)
     }
+
+    fn abort(&self) {
+        self.0.abort();
+    }
 }
 
 impl Drop for AbortOnDrop {
@@ -140,10 +145,12 @@ impl Future for AbortOnDrop {
     }
 }
 
+const SSH_STDERR_LIMIT: usize = 8192;
+
 // Tie kill_on_drop to the WebSocket lifetime, including cancellation during upgrade.
 struct SshOutput {
-    _child: Child,
     stdout: ChildStdout,
+    _process: Arc<SshProcess>,
 }
 
 impl AsyncRead for SshOutput {
@@ -156,7 +163,83 @@ impl AsyncRead for SshOutput {
     }
 }
 
-fn spawn_ssh(target: &target::SshTarget, program: &Path) -> Result<Box<dyn Stream>, Error> {
+// Owns the ssh child and its stderr reader for the whole connection. Dropping it
+// kills and reaps the child and aborts the stderr task, including when the dial
+// future is cancelled by its timeout.
+struct SshProcess {
+    child: StdMutex<Option<Child>>,
+    stderr_task: StdMutex<Option<JoinHandle<()>>>,
+    detail: Arc<StdMutex<String>>,
+}
+
+impl SshProcess {
+    async fn failure_detail(&self) -> String {
+        // Keep the handle in an abort-on-drop guard: if the dial is cancelled while
+        // waiting, the stderr task is aborted instead of being left detached.
+        let task = self
+            .stderr_task
+            .lock()
+            .unwrap()
+            .take()
+            .map(AbortOnDrop::new);
+        if let Some(mut task) = task {
+            // The ssh process normally exits before the handshake fails. Bound the wait so a
+            // hanging child cannot hold the dial open.
+            if timeout(Duration::from_millis(500), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+                let _ = task.await;
+            }
+        }
+        self.detail.lock().unwrap().clone()
+    }
+
+    async fn shutdown(&self) {
+        let child = self.child.lock().unwrap().take();
+        if let Some(mut child) = child {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+        }
+        let task = self.stderr_task.lock().unwrap().take();
+        if let Some(task) = task {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for SshProcess {
+    fn drop(&mut self) {
+        let child = self
+            .child
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        let task = self
+            .stderr_task
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(task) = task {
+            task.abort();
+        }
+        if let Some(mut child) = child {
+            let _ = child.start_kill();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = child.wait().await;
+                });
+            }
+        }
+    }
+}
+
+fn spawn_ssh(
+    target: &target::SshTarget,
+    program: &Path,
+) -> Result<(Box<dyn Stream>, Arc<SshProcess>), Error> {
     let command = ssh_command(target, program);
     let mut child = Command::new(command.program)
         .args(command.args)
@@ -169,18 +252,100 @@ fn spawn_ssh(target: &target::SshTarget, program: &Path) -> Result<Box<dyn Strea
     let stdin = child.stdin.take().expect("piped ssh stdin");
     let stdout = child.stdout.take().expect("piped ssh stdout");
     let mut stderr = child.stderr.take().expect("piped ssh stderr");
-    // Drain stderr so a chatty ssh process cannot block on a full pipe.
-    tokio::spawn(async move {
+    let detail = Arc::new(StdMutex::new(String::new()));
+    let stderr_detail = Arc::clone(&detail);
+    // Drain stderr so a chatty ssh process cannot block on a full pipe, keeping the
+    // same bounded tail upstream uses to classify authentication and host-key failures.
+    let stderr_task = tokio::spawn(async move {
+        let mut bytes = VecDeque::new();
         let mut buf = [0u8; 4096];
-        while matches!(stderr.read(&mut buf).await, Ok(n) if n > 0) {}
+        while let Ok(n @ 1..) = stderr.read(&mut buf).await {
+            bytes.extend(&buf[..n]);
+            bytes.drain(..bytes.len().saturating_sub(4 * SSH_STDERR_LIMIT));
+            let text = String::from_utf8_lossy(bytes.make_contiguous());
+            let start = text
+                .char_indices()
+                .rev()
+                .nth(SSH_STDERR_LIMIT - 1)
+                .map_or(0, |(i, _)| i);
+            *stderr_detail.lock().unwrap() = text[start..].to_owned();
+        }
     });
-    Ok(Box::new(tokio::io::join(
+    let process = Arc::new(SshProcess {
+        child: StdMutex::new(Some(child)),
+        stderr_task: StdMutex::new(Some(stderr_task)),
+        detail,
+    });
+    let stream: Box<dyn Stream> = Box::new(tokio::io::join(
         SshOutput {
-            _child: child,
             stdout,
+            _process: Arc::clone(&process),
         },
         stdin,
-    )))
+    ));
+    Ok((stream, process))
+}
+
+fn ssh_failure(detail: &str, fallback: Error) -> Error {
+    let detail = detail.to_ascii_lowercase();
+    if [
+        "permission denied",
+        "authentication failed",
+        "host key verification failed",
+        "remote host identification has changed",
+    ]
+    .iter()
+    .any(|pattern| detail.contains(pattern))
+    {
+        error(
+            "authentication_failed",
+            "SSH authentication or host verification failed. Check the SSH configuration on this daemon.",
+        )
+    } else {
+        fallback
+    }
+}
+
+async fn dial_failure(process: Option<&Arc<SshProcess>>, fallback: Error) -> Error {
+    let Some(process) = process else {
+        return fallback;
+    };
+    let detail = process.failure_detail().await;
+    let failure = ssh_failure(&detail, fallback);
+    process.shutdown().await;
+    failure
+}
+
+fn pipe_unsupported() -> Error {
+    error(
+        "invalid_connection",
+        "Windows named pipe targets are not supported by paseo-rs.",
+    )
+}
+
+fn expand_home(path: &str) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("~/")
+        && let Some(home) = std::env::home_dir()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(path)
+}
+
+#[cfg(unix)]
+async fn connect_unix(path: &str) -> Result<Box<dyn Stream>, Error> {
+    let socket = tokio::net::UnixStream::connect(expand_home(path))
+        .await
+        .map_err(|_| offline())?;
+    Ok(Box::new(socket))
+}
+
+#[cfg(not(unix))]
+async fn connect_unix(_path: &str) -> Result<Box<dyn Stream>, Error> {
+    Err(error(
+        "invalid_connection",
+        "Unix socket targets are not supported on this platform.",
+    ))
 }
 
 fn authentication_failed() -> Error {
@@ -363,9 +528,12 @@ impl ConnectedHostsService {
         &self,
         id: &str,
         connection: &str,
-    ) -> Result<(Socket, ServerInfoStatusPayload), Error> {
+    ) -> Result<(Socket, ServerInfoStatusPayload, Option<Arc<SshProcess>>), Error> {
         let target = target::parse(connection)?;
-        let mut request = target.url.into_client_request().map_err(|_| offline())?;
+        let mut request = target
+            .dial_url()
+            .into_client_request()
+            .map_err(|_| offline())?;
         if let Some(headers) = paseo_core::auth::bearer_headers(target.password.as_deref()) {
             for (name, value) in headers {
                 let mut header =
@@ -378,68 +546,95 @@ impl ConnectedHostsService {
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES))
             .max_frame_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES));
-        let stream: Box<dyn Stream> = if let Some(ssh) = &target.ssh {
-            spawn_ssh(ssh, &self.ssh_program)?
-        } else {
-            let host = request.uri().host().ok_or_else(offline)?;
-            let port = request
-                .uri()
-                .port_u16()
-                .unwrap_or(if target.tls { 443 } else { 80 });
-            let tcp = TcpStream::connect(format!("{host}:{port}"))
-                .await
-                .map_err(|_| offline())?;
-            if target.tls {
-                let tls_error = |e: std::io::Error| {
-                    error(
-                        "host_offline",
-                        format!("TLS connection to {host}:{port} failed: {e}"),
-                    )
-                };
-                let name = paseo_core::tls::server_name(host).map_err(tls_error)?;
-                let cfg = match &self.tls_config {
-                    Some(cfg) => Arc::clone(cfg),
-                    None => paseo_core::tls::client_config().map_err(tls_error)?,
-                };
-                Box::new(
-                    tokio_rustls::TlsConnector::from(cfg)
-                        .connect(name, tcp)
-                        .await
-                        .map_err(tls_error)?,
-                )
+        let (stream, ssh_process): (Box<dyn Stream>, Option<Arc<SshProcess>>) =
+            if let Some(ssh) = &target.ssh {
+                let (stream, process) = spawn_ssh(ssh, &self.ssh_program)?;
+                (stream, Some(process))
+            } else if let Some(path) = &target.socket_path {
+                if target.pipe {
+                    return Err(pipe_unsupported());
+                }
+                (connect_unix(path).await?, None)
             } else {
-                Box::new(tcp)
-            }
+                let host = request.uri().host().ok_or_else(offline)?;
+                let port = request
+                    .uri()
+                    .port_u16()
+                    .unwrap_or(if target.tls { 443 } else { 80 });
+                let tcp = TcpStream::connect(format!("{host}:{port}"))
+                    .await
+                    .map_err(|_| offline())?;
+                let stream: Box<dyn Stream> = if target.tls {
+                    let tls_error = |e: std::io::Error| {
+                        error(
+                            "host_offline",
+                            format!("TLS connection to {host}:{port} failed: {e}"),
+                        )
+                    };
+                    let name = paseo_core::tls::server_name(host).map_err(tls_error)?;
+                    let cfg = match &self.tls_config {
+                        Some(cfg) => Arc::clone(cfg),
+                        None => paseo_core::tls::client_config().map_err(tls_error)?,
+                    };
+                    Box::new(
+                        tokio_rustls::TlsConnector::from(cfg)
+                            .connect(name, tcp)
+                            .await
+                            .map_err(tls_error)?,
+                    )
+                } else {
+                    Box::new(tcp)
+                };
+                (stream, None)
+            };
+        let (mut socket, _) = match client_async_with_config(request, stream, Some(config)).await {
+            Ok(value) => value,
+            Err(_) => return Err(dial_failure(ssh_process.as_ref(), offline()).await),
         };
-        let (mut socket, _) = client_async_with_config(request, stream, Some(config))
-            .await
-            .map_err(|_| offline())?;
-        socket
+        if socket
             .send(Message::text(self.hello(id, target.password).to_string()))
             .await
-            .map_err(|_| offline())?;
-        while let Some(Ok(frame)) = socket.next().await {
+            .is_err()
+        {
+            return Err(dial_failure(ssh_process.as_ref(), offline()).await);
+        }
+        loop {
+            let frame = match socket.next().await {
+                Some(Ok(frame)) => frame,
+                Some(Err(_)) | None => break,
+            };
             let text = match frame {
                 Message::Text(text) => text,
                 Message::Close(Some(close)) if u16::from(close.code) == 4401 => {
-                    return Err(authentication_failed());
+                    return Err(dial_failure(ssh_process.as_ref(), authentication_failed()).await);
                 }
                 _ => continue,
             };
-            let value: Value = serde_json::from_str(&text).map_err(|_| offline())?;
+            let value: Value = match serde_json::from_str(&text) {
+                Ok(value) => value,
+                Err(_) => return Err(dial_failure(ssh_process.as_ref(), offline()).await),
+            };
             if value["type"] == "hello.rejected" {
-                return Err(authentication_failed());
+                return Err(dial_failure(ssh_process.as_ref(), authentication_failed()).await);
             }
             if value["type"] == "session"
                 && value["message"]["type"] == "status"
                 && value["message"]["payload"]["status"] == "server_info"
             {
-                let info = serde_json::from_value(value["message"]["payload"].clone())
-                    .map_err(|_| error("host_offline", "No daemon identity received"))?;
-                return Ok((socket, info));
+                let info = match serde_json::from_value(value["message"]["payload"].clone()) {
+                    Ok(info) => info,
+                    Err(_) => {
+                        return Err(dial_failure(
+                            ssh_process.as_ref(),
+                            error("host_offline", "No daemon identity received"),
+                        )
+                        .await);
+                    }
+                };
+                return Ok((socket, info, ssh_process));
             }
         }
-        Err(offline())
+        Err(dial_failure(ssh_process.as_ref(), offline()).await)
     }
 
     async fn accept(
@@ -503,11 +698,20 @@ impl ConnectedHostsService {
     }
 
     async fn connect(&self, id: &str, connection: &str) -> Result<(), Error> {
-        let (socket, info) = timeout(Duration::from_secs(10), self.dial(id, connection))
-            .await
-            .map_err(|_| offline())??;
+        let (socket, info, ssh_process) =
+            timeout(Duration::from_secs(10), self.dial(id, connection))
+                .await
+                .map_err(|_| offline())??;
         let (tx, rx) = mpsc::channel(256);
-        let link = self.accept(id, info, tx.clone()).await?;
+        let link = match self.accept(id, info, tx.clone()).await {
+            Ok(link) => link,
+            Err(error) => {
+                if let Some(process) = &ssh_process {
+                    process.shutdown().await;
+                }
+                return Err(error);
+            }
+        };
         // All outbound frames, including liveness pings, share one ordered queue drained
         // by a dedicated writer task so a blocked write cannot stall the receive and
         // heartbeat loop.
@@ -575,6 +779,10 @@ impl ConnectedHostsService {
         }
         .await;
         drop(writer);
+        drop(incoming);
+        if let Some(process) = ssh_process {
+            process.shutdown().await;
+        }
         outcome
     }
 
@@ -695,6 +903,109 @@ mod tests {
             .map(String::from)
             .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn ssh_stderr_classifies_authentication_failures_like_upstream() {
+        for detail in [
+            "Permission denied (publickey).",
+            "permission denied",
+            "Authentication failed for user deploy",
+            "Host key verification failed.",
+            "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @",
+        ] {
+            let failure = ssh_failure(detail, offline());
+            assert_eq!(failure.code, "authentication_failed", "{detail}");
+            assert_eq!(
+                failure.message,
+                "SSH authentication or host verification failed. Check the SSH configuration on this daemon."
+            );
+        }
+        for detail in [
+            "",
+            "Connection refused",
+            "ssh: connect to host build-box port 22: Connection timed out",
+            "Connection closed by remote host",
+        ] {
+            let failure = ssh_failure(detail, offline());
+            assert_eq!(failure.code, "host_offline", "{detail}");
+            assert_eq!(failure.message, offline().message);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ssh_process_and_stderr_task_are_reclaimed_on_shutdown() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-ssh");
+        std::fs::write(&script, "#!/bin/sh\nexec sleep 60\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let target = target::SshTarget {
+            user: None,
+            host: "build-box".into(),
+            ssh_port: None,
+            daemon_port: 6767,
+        };
+        let (_stream, process) = spawn_ssh(&target, &script).unwrap();
+        let pid = process
+            .child
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .id()
+            .unwrap();
+        assert!(paseo_core::process::process_exists(pid));
+        process.shutdown().await;
+        assert!(!paseo_core::process::process_exists(pid));
+        assert!(process.child.lock().unwrap().is_none());
+        assert!(process.stderr_task.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn cancelled_failure_detail_aborts_stderr_task() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (started_tx, started_rx) = oneshot::channel();
+        let finished = Arc::new(AtomicBool::new(false));
+        let task_finished = Arc::clone(&finished);
+        let task = tokio::spawn(async move {
+            struct OnDrop(Arc<AtomicBool>);
+            impl Drop for OnDrop {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+            let _guard = OnDrop(task_finished);
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        started_rx.await.unwrap();
+        let process = SshProcess {
+            child: StdMutex::new(None),
+            stderr_task: StdMutex::new(Some(task)),
+            detail: Arc::new(StdMutex::new("detail".into())),
+        };
+        // Poll the future once so it has taken the stderr handle and is waiting on it,
+        // then drop it as a cancelled dial would.
+        let mut future = Box::pin(process.failure_detail());
+        assert!(
+            timeout(Duration::from_millis(20), future.as_mut())
+                .await
+                .is_err()
+        );
+        drop(future);
+        timeout(Duration::from_secs(1), async {
+            while !finished.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cancelled failure_detail aborts the stderr task");
+        assert!(finished.load(Ordering::SeqCst));
+        assert!(process.stderr_task.lock().unwrap().is_none());
     }
 
     #[tokio::test]

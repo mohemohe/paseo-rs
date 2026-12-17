@@ -126,6 +126,18 @@ pub enum PluginHostCommand {
         request_id: u64,
         result: Result<paseo_protocol::AgentTimelineCursor, String>,
     },
+    TimelineRefetchResult {
+        request_id: u64,
+        result: Result<Value, String>,
+    },
+    AgentSendResult {
+        request_id: u64,
+        result: Result<(), String>,
+    },
+    RespondPermissionResult {
+        request_id: u64,
+        result: Result<(), String>,
+    },
     Release {
         subscription_id: u64,
     },
@@ -250,6 +262,23 @@ pub enum PluginHostEvent {
         request_id: u64,
         agent_id: String,
         item: paseo_protocol::AgentTimelineAppendItem,
+    },
+    TimelineRefetch {
+        request_id: u64,
+        agent_id: String,
+        options: Value,
+    },
+    AgentSend {
+        request_id: u64,
+        agent_id: String,
+        text: String,
+        options: Option<Value>,
+    },
+    RespondToPermission {
+        request_id: u64,
+        agent_id: String,
+        permission_request_id: String,
+        response: paseo_protocol::AgentPermissionResponse,
     },
     SubscriptionEvent {
         subscription_id: u64,
