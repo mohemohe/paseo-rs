@@ -1531,7 +1531,7 @@ pub enum AgentTimelineItem {
         agent_message: Option<Box<AgentMessage>>,
         call_id: String,
         name: String,
-        mcp: Option<McpToolIdentity>,
+        mcp: Option<Box<McpToolIdentity>>,
         detail: ToolCallDetail,
         metadata: Option<BTreeMap<String, Value>>,
         status: ToolCallStatus,
@@ -1646,7 +1646,7 @@ enum AgentTimelineItemWire {
             deserialize_with = "crate::json::deserialize_optional_nonnull",
             skip_serializing_if = "Option::is_none"
         )]
-        mcp: Option<McpToolIdentity>,
+        mcp: Option<Box<McpToolIdentity>>,
         detail: ToolCallDetail,
         #[serde(
             default,

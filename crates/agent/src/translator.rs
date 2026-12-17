@@ -77,7 +77,7 @@ pub(crate) fn rate_limit_usage(info: &Value) -> Vec<ObservedUsageWindow> {
 }
 
 /// Upstream `readClaudeMcpTool`: reads a configured server name or splits at the first `__`.
-fn read_claude_mcp_tool(tool_name: &str, server_names: &[String]) -> Option<McpToolIdentity> {
+fn read_claude_mcp_tool(tool_name: &str, server_names: &[String]) -> Option<Box<McpToolIdentity>> {
     let qualified = tool_name.strip_prefix("mcp__")?;
     let mut configured: Option<(&str, usize)> = None;
     for server in server_names {
@@ -90,16 +90,20 @@ fn read_claude_mcp_tool(tool_name: &str, server_names: &[String]) -> Option<McpT
     }
     if let Some((server, length)) = configured {
         let tool = &qualified[length..];
-        return (!tool.is_empty()).then(|| McpToolIdentity {
-            server: server.to_owned(),
-            tool: tool.to_owned(),
+        return (!tool.is_empty()).then(|| {
+            Box::new(McpToolIdentity {
+                server: server.to_owned(),
+                tool: tool.to_owned(),
+            })
         });
     }
     let separator = qualified.find("__")?;
     let tool = &qualified[separator + 2..];
-    (separator > 0 && !tool.is_empty()).then(|| McpToolIdentity {
-        server: qualified[..separator].to_owned(),
-        tool: tool.to_owned(),
+    (separator > 0 && !tool.is_empty()).then(|| {
+        Box::new(McpToolIdentity {
+            server: qualified[..separator].to_owned(),
+            tool: tool.to_owned(),
+        })
     })
 }
 
@@ -685,7 +689,7 @@ impl ClaudeEventTranslator {
         self.mcp_server_names = names;
     }
 
-    fn tool_mcp(&self, name: &str) -> Option<McpToolIdentity> {
+    fn tool_mcp(&self, name: &str) -> Option<Box<McpToolIdentity>> {
         read_claude_mcp_tool(name.trim(), &self.mcp_server_names)
     }
 
@@ -5336,7 +5340,7 @@ mod tests {
                 .find_map(|event| match event {
                     AgentStreamEvent::Timeline { item, .. } => match item.as_ref() {
                         AgentTimelineItem::ToolCall { mcp, .. } => {
-                            Some((mcp.clone(), item.as_ref()))
+                            Some((mcp.as_deref().cloned(), item.as_ref()))
                         }
                         _ => None,
                     },

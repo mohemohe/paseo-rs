@@ -502,7 +502,7 @@ pub(super) fn format_activity_utf16<'a>(
                 mcp,
                 ..
             } => {
-                lines.push(render_tool(name, detail, metadata.as_ref(), mcp.as_ref()));
+                lines.push(render_tool(name, detail, metadata.as_ref(), mcp.as_deref()));
                 if matches!(
                     name.as_str(),
                     "heartbeat"
@@ -620,10 +620,10 @@ mod tests {
             let item = Item::ToolCall {
                 name: name.into(),
                 call_id: "call".into(),
-                mcp: Some(McpToolIdentity {
+                mcp: Some(Box::new(McpToolIdentity {
                     server: server.into(),
                     tool: tool.into(),
-                }),
+                })),
                 detail: ToolCallDetail::Unknown {
                     input: input.clone(),
                     output: Value::Null,
