@@ -2193,6 +2193,7 @@ impl State {
             if self.split_timelines.as_ref() != Some(&viewed) {
                 let _ = commands.send(BridgeCommand::ViewAgents(viewed.clone()));
                 self.split_timelines = Some(viewed);
+                self.prune_unfocused_additions();
             }
         } else if self.split_timelines.take().is_some() || notify_single {
             let _ = commands.send(
@@ -2203,6 +2204,14 @@ impl State {
                     None => BridgeCommand::DeselectAgent,
                 },
             );
+            self.prune_unfocused_additions();
+        }
+    }
+
+    pub(crate) fn focused_queue_agent(&self) -> Option<&str> {
+        match &self.split_timelines {
+            Some(viewed) => viewed.focused.as_deref(),
+            None => self.selected_agent().map(|agent| agent.id.as_str()),
         }
     }
 
