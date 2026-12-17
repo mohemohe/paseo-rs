@@ -245,6 +245,11 @@ impl GitRuntimeService {
         })
         .await;
         let (files, diff_too_large, error) = match outcome {
+            Ok((_, Some(true))) => (
+                Vec::new(),
+                Some(true),
+                RequiredNullable::from(Some(mutation::unknown("Diff too large to display"))),
+            ),
             Ok((files, flag)) => (files, flag, RequiredNullable::null()),
             Err(error) => (Vec::new(), None, RequiredNullable::from(Some(error))),
         };
