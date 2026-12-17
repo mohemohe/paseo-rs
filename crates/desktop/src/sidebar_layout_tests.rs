@@ -140,6 +140,126 @@ fn manual_drop_leaves_hoisted_selection_in_the_hidden_order() {
     );
 }
 
+fn two_host_state() -> State {
+    use crate::state::{HostWorkspaceDirectory, ServerInfoView, Workspace};
+    let mut state = State::default();
+    state.server_info = Some(ServerInfoView {
+        server_id: "manager".into(),
+        hostname: Some("This Mac".into()),
+        ..Default::default()
+    });
+    state.workspaces = vec![Workspace {
+        id: "ws-local".into(),
+        name: "local".into(),
+        project_id: "local-project".into(),
+        project_name: "Local".into(),
+        project_root_path: "/src/local".into(),
+        server_id: "manager".into(),
+        ..Default::default()
+    }];
+    state.projects = vec![crate::sidebar_model::ProjectInfo {
+        id: "local-project".into(),
+        name: "Local".into(),
+        root_path: "/src/local".into(),
+        view_key: "local-view-key".into(),
+    }];
+    state.host_directories.insert(
+        "remote".into(),
+        HostWorkspaceDirectory {
+            workspaces: vec![Workspace {
+                id: "ws-remote".into(),
+                name: "remote".into(),
+                project_id: "remote-project".into(),
+                project_name: "Remote".into(),
+                project_root_path: "/src/remote".into(),
+                server_id: "remote".into(),
+                ..Default::default()
+            }],
+            projects: vec![crate::sidebar_model::ProjectInfo {
+                id: "remote-project".into(),
+                name: "Remote".into(),
+                root_path: "/src/remote".into(),
+                view_key: "remote-view-key".into(),
+            }],
+            loaded: true,
+        },
+    );
+    state
+}
+
+fn visible_row_ids(state: &State) -> Vec<String> {
+    crate::sidebar_layout::blocks(state)
+        .into_iter()
+        .flat_map(|block| {
+            block
+                .rows
+                .leading
+                .into_iter()
+                .chain(block.rows.visible)
+                .map(|workspace| workspace.id.clone())
+        })
+        .collect()
+}
+
+#[test]
+fn host_filter_narrows_visible_hosts_and_falls_back_when_unmatched() {
+    let mut state = two_host_state();
+    assert_eq!(visible_row_ids(&state), ["ws-local", "ws-remote"]);
+
+    state.toggle_sidebar_host_filter("remote");
+    assert_eq!(state.sidebar_layout.host_filters, ["remote"]);
+    assert_eq!(visible_row_ids(&state), ["ws-remote"]);
+    assert_eq!(state.prefs.sidebar_layout().host_filters, ["remote"]);
+    assert!(!crate::state::multiple_hosts_visible(&state));
+
+    state.toggle_sidebar_host_filter("manager");
+    assert_eq!(state.sidebar_layout.host_filters, ["remote", "manager"]);
+    assert_eq!(visible_row_ids(&state), ["ws-local", "ws-remote"]);
+    assert!(crate::state::multiple_hosts_visible(&state));
+
+    state.toggle_sidebar_host_filter("remote");
+    assert_eq!(state.sidebar_layout.host_filters, ["manager"]);
+    assert_eq!(visible_row_ids(&state), ["ws-local"]);
+    assert!(!crate::state::multiple_hosts_visible(&state));
+
+    state.set_sidebar_host_filters(vec!["ghost".into()]);
+    assert_eq!(state.sidebar_layout.host_filters, ["ghost"]);
+    assert_eq!(visible_row_ids(&state), ["ws-local", "ws-remote"]);
+
+    state.clear_sidebar_host_filters();
+    assert!(state.sidebar_layout.host_filters.is_empty());
+    assert_eq!(visible_row_ids(&state), ["ws-local", "ws-remote"]);
+}
+
+#[test]
+fn display_menu_host_filter_toggles_hosts_without_closing_the_submenu() {
+    let mut rt = runtime(two_host_state());
+    click(&mut rt, "sidebar-display");
+    click(&mut rt, "sidebar-display-host-filter");
+    assert!(rt.find("sidebar-host-filter-all").is_some());
+    assert!(rt.find("sidebar-host-filter-manager").is_some());
+    assert!(rt.find("sidebar-host-filter-remote").is_some());
+
+    click(&mut rt, "sidebar-host-filter-remote");
+    assert_eq!(rt.state.sidebar_layout.host_filters, ["remote"]);
+    assert_eq!(rt.state.prefs.sidebar_layout().host_filters, ["remote"]);
+    assert!(rt.find("workspace-ws-local").is_none());
+    assert!(rt.find("workspace-remote-ws-remote").is_some());
+    assert!(rt.find("sidebar-host-filter-all").is_some());
+
+    click(&mut rt, "sidebar-host-filter-all");
+    assert!(rt.state.sidebar_layout.host_filters.is_empty());
+    assert!(rt.find("workspace-ws-local").is_some());
+    assert!(rt.find("workspace-remote-ws-remote").is_some());
+    assert!(rt.find("sidebar-host-filter-manager").is_some());
+
+    click(&mut rt, "sidebar-host-filter-manager");
+    assert_eq!(rt.state.sidebar_layout.host_filters, ["manager"]);
+    assert!(rt.find("workspace-ws-local").is_some());
+    assert!(rt.find("workspace-remote-ws-remote").is_none());
+    assert_eq!(rt.state.prefs.sidebar_layout().host_filters, ["manager"]);
+}
+
 fn runtime(state: State) -> Runtime<State> {
     let spec = crate::spec();
     let mut rt = Runtime::new(state, spec.view, (1280., 1600.), Env::new(true, 1.));

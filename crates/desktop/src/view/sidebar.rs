@@ -6,7 +6,7 @@ use rune::color::hex;
 use rune::{
     Color, El, Icon, PointerPress, ScrollSpec, TextStyle, Tx, col, el, icon, row, spacer, text,
 };
-use rune_kit::{Kit, Menu, MenuItem, Placement, Popover, context_menu};
+use rune_kit::{Kit, Menu, MenuEntry, MenuItem, Placement, Popover, context_menu};
 
 use super::{Chrome, icon_button};
 use crate::i18n::{Lang, tr, trf};
@@ -359,6 +359,15 @@ fn display_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El 
             );
         }
     }
+    if crate::sidebar_layout::sidebar_host_entries(state).len() > 1 {
+        menu = menu.separator().item(
+            MenuItem::new(tr(lang, "ホスト"))
+                .key("sidebar-display-host-filter")
+                .submenu(host_filter_page(state), state.host_filter_page_open)
+                .on_select(|s: &mut State| s.host_filter_page_open = true)
+                .on_submenu(|s: &mut State, open| s.host_filter_page_open = open),
+        );
+    }
     if state.labels.has_catalog() {
         menu = menu.separator().item(
             MenuItem::new(tr(lang, "ラベル"))
@@ -380,6 +389,28 @@ fn display_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El 
         )
         .on_close(|s: &mut State| set_open_menu(s, None))
         .build(kit, layer)
+}
+
+/// The display menu's Host page: "All hosts" plus each host, toggled as a multi-select.
+fn host_filter_page(state: &State) -> Vec<MenuEntry> {
+    let lang = state.settings.lang();
+    let mut entries = vec![MenuEntry::item(
+        MenuItem::new(tr(lang, "すべてのホスト"))
+            .key("sidebar-host-filter-all")
+            .checked(state.sidebar_layout.host_filters.is_empty())
+            .on_select(|state: &mut State| state.clear_sidebar_host_filters()),
+    )];
+    for (server_id, label) in crate::sidebar_layout::sidebar_host_entries(state) {
+        let selected = state.sidebar_layout.host_filters.contains(&server_id);
+        let id = server_id.clone();
+        entries.push(MenuEntry::item(
+            MenuItem::new(label)
+                .key(format!("sidebar-host-filter-{server_id}"))
+                .checked(selected)
+                .on_select(move |state: &mut State| state.toggle_sidebar_host_filter(&id)),
+        ));
+    }
+    entries
 }
 
 fn chevron(collapsed: bool, t: &Theme) -> El {

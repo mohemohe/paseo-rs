@@ -1906,6 +1906,8 @@ pub struct State {
     pub prefs: PreferenceStore,
     pub(crate) provider_cache: PreferenceStore,
     pub(crate) sidebar_layout: crate::sidebar_layout::SidebarLayout,
+    /// Whether the display menu's host filter page is open.
+    pub(crate) host_filter_page_open: bool,
     pub(crate) sidebar_order: crate::preferences::SidebarOrder,
     pub(crate) sidebar_drop: Option<(crate::sidebar_layout::SidebarDrag, bool)>,
     pub(crate) badge_hold: crate::shortcuts::BadgeHold,
@@ -2369,6 +2371,7 @@ impl Default for State {
             prefs: PreferenceStore::in_memory(),
             provider_cache: PreferenceStore::in_memory(),
             sidebar_layout: Default::default(),
+            host_filter_page_open: false,
             sidebar_order: Default::default(),
             sidebar_drop: None,
             badge_hold: Default::default(),
@@ -6951,16 +6954,23 @@ pub(crate) fn host_label_for(state: &State, server_id: &str) -> String {
 /// Whether the sidebar shows workspaces from more than one host.
 pub(crate) fn multiple_hosts_visible(state: &State) -> bool {
     let displayed = displayed_host_id(state);
+    let visible = crate::sidebar_layout::visible_host_filter(state);
+    let shown = |server_id: &str| {
+        visible
+            .as_ref()
+            .is_none_or(|hosts| hosts.contains(server_id))
+    };
     let mut hosts = BTreeSet::new();
     let has_rows = |workspaces: &[Workspace], projects: &[ProjectInfo]| {
         workspaces.iter().any(|workspace| !workspace.background) || !projects.is_empty()
     };
-    if has_rows(&state.workspaces, &state.projects) {
+    if shown(&displayed) && has_rows(&state.workspaces, &state.projects) {
         hosts.insert(displayed.clone());
     }
     for (server_id, directory) in &state.host_directories {
         if *server_id != displayed
             && directory.loaded
+            && shown(server_id)
             && has_rows(&directory.workspaces, &directory.projects)
         {
             hosts.insert(server_id.clone());
