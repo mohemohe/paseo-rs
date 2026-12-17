@@ -421,6 +421,56 @@ async fn script_tunnel() {
 }
 
 #[tokio::test]
+async fn script_tunnel_rejects_daemon_listener_for_restricted_connection() {
+    use crate::tunnels::start_tunnels;
+
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, fake) = start_tunnels(home.path()).await;
+    let port = daemon.local_addr().port();
+    fs::write(
+        dir.path().join("paseo.json"),
+        json!({"scripts":{
+            "web":{"type":"service","port":port,"command":"exec sleep 30"}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let mut admin = Client::connect(&daemon, None).await;
+    let created = admin
+        .request(
+            json!({"type":"workspace.create.request","source":{"kind":"directory","path":dir.path()}}),
+            "workspace.create.response",
+        )
+        .await;
+    let id = &created["workspace"]["id"];
+    let started = operation(&mut admin, id, "start", "web").await;
+    assert_eq!(started["script"]["lifecycle"], "running", "{started}");
+    assert_eq!(json!(started["script"]["port"]), json!(port));
+
+    let mut restricted = Client::connect(&daemon, Some(json!(["tunnel.manage"]))).await;
+    let response = restricted
+        .request(
+            json!({
+                "type":"workspace.script.tunnel.open.request", "workspaceId":id,
+                "scriptName":"web", "providerId":"demo"
+            }),
+            "workspace.script.tunnel.open.response",
+        )
+        .await;
+    assert_eq!(
+        response["error"],
+        "Tunnel target must not be the daemon's own listener"
+    );
+    assert_eq!(response.get("script"), Some(&Value::Null));
+    assert!(fake.opens().is_empty());
+
+    let stopped = operation(&mut admin, id, "stop", "web").await;
+    assert_eq!(stopped["script"]["lifecycle"], "stopped");
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn service_health_updates() {
     let home = tempfile::tempdir().unwrap();
     let dir = tempfile::tempdir().unwrap();
