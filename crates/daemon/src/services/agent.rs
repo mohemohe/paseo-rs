@@ -46,8 +46,8 @@ use std::sync::{Arc, PoisonError, Weak};
 use futures_util::future::BoxFuture;
 use paseo_agent::{
     ClaudeAgentSession, ClaudeCliLauncher, ClaudeCliLocator, ClaudeControlError, ClaudeError,
-    ClaudePermissionMode, ClaudeProcessState, ClaudeSessionOptions, ClaudeSessionSelection,
-    supports_independent_claude_ultracode,
+    ClaudeInterruptReceipt, ClaudePermissionMode, ClaudeProcessState, ClaudeSessionOptions,
+    ClaudeSessionSelection, supports_independent_claude_ultracode,
 };
 use paseo_core::agent_message_queue::{
     AGENT_MESSAGE_QUEUE_SCHEMA, EnqueueStoreInput, EnqueueStoreResult, PersistedQueuedMessage,
@@ -6291,6 +6291,26 @@ enum SessionEventOutcome {
     Exit,
 }
 
+/// Whether a terminal event drains the pending queue. A Stop pre-read suppresses the
+/// flush so undelivered follow-ups stay queued instead of being dispatched and interrupted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TerminalQueueFlush {
+    Flush,
+    Suppress,
+}
+
+impl TerminalQueueFlush {
+    /// Stop suppresses the terminal flush so follow-ups queued behind the stopped turn
+    /// stay queued instead of being dispatched only to be interrupted.
+    fn for_pre_read(command: &SessionCommand) -> Self {
+        if matches!(command, SessionCommand::Interrupt { .. }) {
+            Self::Suppress
+        } else {
+            Self::Flush
+        }
+    }
+}
+
 /// Applies one provider event exactly as the session actor does. Received events are drained
 /// through this before a command that decides from run state, so a start or terminal event
 /// already delivered by the provider is reflected first.
@@ -6301,6 +6321,7 @@ async fn process_session_event(
     event: AgentStreamEvent,
     policy: Option<&paseo_core::agent_storage::SerializableToolPolicy>,
     commands: &mut mpsc::Receiver<SessionCommand>,
+    queue_flush: TerminalQueueFlush,
 ) -> SessionEventOutcome {
     let terminal = is_terminal_turn_event(&event);
     let Some(inner) = inner.upgrade() else {
@@ -6334,7 +6355,9 @@ async fn process_session_event(
             // it releases is dispatched before the lifecycle can publish idle.
             complete_in_flight_queued_dispatch(&inner, agent_id, &settled.completed_waiters).await;
         }
-        flush_agent_queue(inner.clone(), agent_id, session, &mut None).await;
+        if queue_flush == TerminalQueueFlush::Flush {
+            flush_agent_queue(inner.clone(), agent_id, session, &mut None).await;
+        }
     }
     let terminal_provider_in_turn =
         terminal && matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
@@ -6346,6 +6369,39 @@ async fn process_session_event(
         settled.turn.as_deref(),
     )
     .await;
+    SessionEventOutcome::Continue
+}
+
+/// Applies the events already received when a command was chosen, bounded to that count so
+/// events arriving during the drain wait for the normal loop.
+async fn apply_received_events(
+    inner: &Weak<AgentServiceInner>,
+    agent_id: &str,
+    session: &mut ClaudeAgentSession,
+    policy: Option<&paseo_core::agent_storage::SerializableToolPolicy>,
+    commands: &mut mpsc::Receiver<SessionCommand>,
+    queue_flush: TerminalQueueFlush,
+) -> SessionEventOutcome {
+    let received = session.received_event_count();
+    for _ in 0..received {
+        let Some(event) = session.try_next_event() else {
+            break;
+        };
+        if process_session_event(
+            inner,
+            agent_id,
+            session,
+            event,
+            policy,
+            commands,
+            queue_flush,
+        )
+        .await
+            == SessionEventOutcome::Exit
+        {
+            return SessionEventOutcome::Exit;
+        }
+    }
     SessionEventOutcome::Continue
 }
 
@@ -6388,20 +6444,19 @@ async fn monitor_session(
                 ) {
                     // Events already received (like a run start or an interrupt's cancellation)
                     // decide the command, so apply them before handling it.
-                    while let Some(event) = session.try_next_event() {
-                        if process_session_event(
-                            &inner,
-                            &agent_id,
-                            &mut session,
-                            event,
-                            policy.as_ref(),
-                            &mut commands,
-                        )
-                        .await
-                            == SessionEventOutcome::Exit
-                        {
-                            return;
-                        }
+                    let queue_flush = TerminalQueueFlush::for_pre_read(&command);
+                    if apply_received_events(
+                        &inner,
+                        &agent_id,
+                        &mut session,
+                        policy.as_ref(),
+                        &mut commands,
+                        queue_flush,
+                    )
+                    .await
+                        == SessionEventOutcome::Exit
+                    {
+                        return;
                     }
                 }
                 let Some(inner) = inner.upgrade() else {
@@ -6429,6 +6484,7 @@ async fn monitor_session(
                     event,
                     policy.as_ref(),
                     &mut commands,
+                    TerminalQueueFlush::Flush,
                 )
                 .await
                     == SessionEventOutcome::Exit
@@ -6760,9 +6816,18 @@ async fn steered_run_turn(inner: &AgentServiceInner, agent_id: &str) -> Option<S
 /// Records the prompts an interrupting send replaces before submitting the replacement.
 /// Their start waits fail before starting: the provider will not run them, and the
 /// replacement must not have to wait for their start timeout.
-async fn note_interrupting_send(inner: &AgentServiceInner, agent_id: &str) {
+async fn note_interrupting_send(
+    inner: &AgentServiceInner,
+    agent_id: &str,
+    receipt: Option<&ClaudeInterruptReceipt>,
+) {
     if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
-        let replaced = live.pending_turn_ids.iter().cloned().collect::<Vec<_>>();
+        let replaced = live
+            .pending_turn_ids
+            .iter()
+            .filter(|turn_id| interrupting_send_replaced(turn_id, receipt))
+            .cloned()
+            .collect::<Vec<_>>();
         live.interrupted_pending_turns
             .extend(replaced.iter().cloned());
         for turn_id in replaced {
@@ -6771,6 +6836,27 @@ async fn note_interrupting_send(inner: &AgentServiceInner, agent_id: &str) {
                 format!("Agent {agent_id} run finished before starting"),
             );
         }
+    }
+}
+
+/// Whether an interrupting send replaced a pending prompt. Claude can leave an unstarted
+/// queued prompt in `still_queued` and start it later; only prompts the provider actually
+/// dropped or cancelled are replaced. Older CLIs return no receipt fields, so keep the
+/// conservative all-pending behavior there.
+fn interrupting_send_replaced(turn_id: &str, receipt: Option<&ClaudeInterruptReceipt>) -> bool {
+    let contains = |ids: &Option<Vec<String>>| {
+        ids.as_ref()
+            .is_some_and(|ids| ids.iter().any(|listed| listed == turn_id))
+    };
+    let Some(receipt) = receipt else {
+        return true;
+    };
+    if let Some(still_queued) = &receipt.still_queued {
+        !still_queued.iter().any(|listed| listed == turn_id) || contains(&receipt.cancelled)
+    } else if receipt.cancelled.is_some() {
+        contains(&receipt.cancelled)
+    } else {
+        true
     }
 }
 
@@ -6845,16 +6931,18 @@ async fn dispatch_direct_prompt(
             submit_turn(&inner, agent_id, session, content).await
         }
         AgentActiveTurnBehavior::Interrupt => {
-            if in_turn {
-                session
+            let receipt = if in_turn {
+                let receipt = session
                     .interrupt(false)
                     .await
                     .map_err(|error| error.to_string())?;
                 relaunch_after_interrupt(inner.clone(), agent_id, session).await?;
+                Some(receipt)
             } else {
                 relaunch_session(&inner, agent_id, session, None).await?;
-            }
-            note_interrupting_send(&inner, agent_id).await;
+                None
+            };
+            note_interrupting_send(&inner, agent_id, receipt.as_ref()).await;
             submit_turn(&inner, agent_id, session, content).await
         }
         AgentActiveTurnBehavior::Queue => unreachable!("queue behavior returned before dispatch"),
@@ -9214,6 +9302,155 @@ mod tests {
         );
     }
 
+    #[test]
+    fn stop_pre_read_suppresses_terminal_queue_flush() {
+        let (respond, _) = oneshot::channel();
+        assert_eq!(
+            TerminalQueueFlush::for_pre_read(&SessionCommand::Interrupt { respond }),
+            TerminalQueueFlush::Suppress
+        );
+        assert_eq!(
+            TerminalQueueFlush::for_pre_read(&SessionCommand::FlushPersistedQueue),
+            TerminalQueueFlush::Flush
+        );
+    }
+
+    fn test_fake_claude_binary() -> Option<PathBuf> {
+        let name = format!("paseo-agent-fake-claude{}", std::env::consts::EXE_SUFFIX);
+        let profile = std::env::current_exe().ok().and_then(|path| {
+            path.ancestors()
+                .find(|dir| dir.ends_with("debug") || dir.ends_with("release"))
+                .map(|dir| dir.join(&name))
+        });
+        let target = std::env::var_os("CARGO_MANIFEST_DIR")
+            .map(|dir| PathBuf::from(dir).join("../../target/debug").join(&name));
+        profile
+            .into_iter()
+            .chain(target)
+            .find(|path| path.is_file())
+    }
+
+    fn recorded_stdin_frames(record_dir: &std::path::Path) -> Vec<Value> {
+        let Ok(text) = std::fs::read_to_string(record_dir.join("stdin.jsonl")) else {
+            return Vec::new();
+        };
+        text.lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .collect()
+    }
+
+    /// A Stop pre-read settles the received turn but leaves the queued follow-up queued
+    /// instead of dispatching it only for the Stop to interrupt it (#659).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_pre_read_settles_turn_without_dispatching_queued_follow_up() {
+        let Some(fake_claude) = test_fake_claude_binary() else {
+            eprintln!(
+                "skipping stop_pre_read_settles_turn_without_dispatching_queued_follow_up: missing paseo-agent-fake-claude; build it with: mbx build -p paseo-agent --bin paseo-agent-fake-claude --locked"
+            );
+            return;
+        };
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let inner = test_inner(home.path(), default_agent_resumer());
+        store_idle_agent_with_a_previous_reply(&inner).await;
+        enqueue_test_message(&inner, "queued-follow-up").await;
+        let record_dir = home.path().join("fake-record");
+        let mut env = BTreeMap::new();
+        env.insert("PASEO_FAKE_CLAUDE_SCRIPT".to_owned(), "stream".to_owned());
+        env.insert(
+            "PASEO_FAKE_CLAUDE_RECORD_DIR".to_owned(),
+            record_dir.to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "CLAUDE_CONFIG_DIR".to_owned(),
+            home.path()
+                .join("fake-claude")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let options = paseo_agent::ClaudeSessionOptions {
+            cwd: home.path().to_path_buf(),
+            env,
+            ..Default::default()
+        };
+        let spec = ClaudeCliLauncher::new(fake_claude)
+            .build_spec(&options)
+            .expect("build the fake Claude command");
+        let mut session = bounded(ClaudeAgentSession::start(spec))
+            .await
+            .expect("start fake claude");
+        let turn_id = bounded(session.send_prompt("turn a"))
+            .await
+            .expect("send the turn");
+        {
+            let mut state = inner.state.lock().await;
+            let live = state.live.entry(LIFECYCLE_AGENT.to_owned()).or_default();
+            live.pending_turn_ids.push_back(turn_id.clone());
+            live.active_turn = Some(paseo_protocol::AgentActiveTurn {
+                turn_id: turn_id.clone(),
+                started_at: RequiredNullable::value("2026-01-01T00:00:00.000Z".to_owned()),
+            });
+        }
+        bounded(async {
+            loop {
+                if matches!(session.process_state(), ClaudeProcessState::Ready { .. })
+                    && session.received_event_count() > 0
+                {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            session.received_event_count() > 0,
+            "the completed turn's events are already received"
+        );
+
+        let (_command_sender, mut commands) = mpsc::channel(4);
+        let outcome = bounded(apply_received_events(
+            &Arc::downgrade(&inner),
+            LIFECYCLE_AGENT,
+            &mut session,
+            None,
+            &mut commands,
+            TerminalQueueFlush::Suppress,
+        ))
+        .await;
+        assert_eq!(outcome, SessionEventOutcome::Continue);
+        assert_eq!(
+            session.received_event_count(),
+            0,
+            "the pre-read drains the events received when the command was chosen"
+        );
+        {
+            let state = inner.state.lock().await;
+            let live = state.live.get(LIFECYCLE_AGENT).expect("live agent");
+            assert!(live.active_turn.is_none(), "{:?}", live.active_turn);
+            assert!(
+                live.pending_turn_ids.is_empty(),
+                "{:?}",
+                live.pending_turn_ids
+            );
+        }
+        let rows = list_agent_queue(inner.clone(), LIFECYCLE_AGENT)
+            .await
+            .expect("list the queue");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].id.lossy(), "queued-follow-up");
+        assert_eq!(rows[0].state, QueuedMessageState::Queued);
+        let user_frames = recorded_stdin_frames(&record_dir)
+            .into_iter()
+            .filter(|frame| frame.get("type").and_then(Value::as_str) == Some("user"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            user_frames.len(),
+            1,
+            "only the settled turn reached Claude: {user_frames:?}"
+        );
+        let _ = session.close().await;
+    }
+
     #[tokio::test]
     async fn unnamed_turn_completion_resolves_only_its_own_start_waiter() {
         let home = tempfile::tempdir().expect("temp PASEO_HOME");
@@ -9274,7 +9511,7 @@ mod tests {
             live.pending_turn_ids.push_back("prompt-a".to_owned());
             live.run_start_waiters.register("prompt-a".to_owned())
         };
-        note_interrupting_send(&inner, agent_id).await;
+        note_interrupting_send(&inner, agent_id, None).await;
         let replacement = {
             let mut state = inner.state.lock().await;
             let live = state.live.entry(agent_id.to_owned()).or_default();

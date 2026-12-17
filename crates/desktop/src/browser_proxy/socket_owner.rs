@@ -89,31 +89,40 @@ pub(crate) fn find_darwin_loopback_socket_uid(
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-static CURRENT_UID: tokio::sync::OnceCell<Option<u32>> = tokio::sync::OnceCell::const_new();
+static CURRENT_UID: tokio::sync::OnceCell<u32> = tokio::sync::OnceCell::const_new();
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+async fn cached_uid<F, Fut>(cell: &tokio::sync::OnceCell<u32>, fetch: F) -> Option<u32>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Option<u32>>,
+{
+    cell.get_or_try_init(|| async move { fetch().await.ok_or(()) })
+        .await
+        .ok()
+        .copied()
+}
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 async fn current_uid() -> Option<u32> {
-    *CURRENT_UID
-        .get_or_init(|| async {
-            let output = tokio::time::timeout(
-                LOOKUP_TIMEOUT,
-                tokio::process::Command::new("id")
-                    .arg("-u")
-                    .kill_on_drop(true)
-                    .output(),
-            )
-            .await;
-            match output {
-                Ok(Ok(output)) if output.status.success() => {
-                    String::from_utf8_lossy(&output.stdout)
-                        .trim()
-                        .parse::<u32>()
-                        .ok()
-                }
-                _ => None,
-            }
-        })
-        .await
+    cached_uid(&CURRENT_UID, || async {
+        let output = tokio::time::timeout(
+            LOOKUP_TIMEOUT,
+            tokio::process::Command::new("id")
+                .arg("-u")
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await;
+        match output {
+            Ok(Ok(output)) if output.status.success() => String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .parse::<u32>()
+                .ok(),
+            _ => None,
+        }
+    })
+    .await
 }
 
 #[cfg(target_os = "macos")]
@@ -224,6 +233,23 @@ mod tests {
             Some(501)
         );
         assert_eq!(find_darwin_loopback_socket_uid(&sample, 45679, 1080), None);
+    }
+
+    #[tokio::test]
+    async fn browser_proxy_socket_owner_tests_caches_only_successful_uid() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cell = tokio::sync::OnceCell::const_new();
+        let attempts = AtomicUsize::new(0);
+        let lookup = || async {
+            let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+            (attempt > 0).then_some(501)
+        };
+
+        assert_eq!(cached_uid(&cell, lookup).await, None);
+        assert_eq!(cached_uid(&cell, lookup).await, Some(501));
+        assert_eq!(cached_uid(&cell, lookup).await, Some(501));
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
     }
 
     #[test]

@@ -5,6 +5,7 @@ use uuid::Uuid;
 const PREFIX: &str = ".paseo-skills-transaction-";
 const OWNER: &str = "paseo-skills-transaction";
 const JOURNAL: &str = "transaction.json";
+const RECOVERED_V1_JOURNAL: &str = "transaction.v1-recovered.json";
 
 fn is_transaction_name(name: &std::ffi::OsStr) -> bool {
     name.to_str()
@@ -345,6 +346,24 @@ impl Targets {
     // write target, and our own transactions live under active[0]'s parent.
     fn visit_transactions(
         &self,
+        visit: impl FnMut(Transaction) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.visit_transaction_journals(JOURNAL, visit)
+    }
+
+    // A recovered v1 journal keeps its staged delete copies without
+    // transaction.json; look them up so they are not taken for a foreign
+    // daemon's unfinished change.
+    fn visit_recovered_v1_transactions(
+        &self,
+        visit: impl FnMut(Transaction) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.visit_transaction_journals(RECOVERED_V1_JOURNAL, visit)
+    }
+
+    fn visit_transaction_journals(
+        &self,
+        journal_name: &str,
         mut visit: impl FnMut(Transaction) -> io::Result<()>,
     ) -> io::Result<()> {
         for root in self.roots() {
@@ -377,7 +396,7 @@ impl Targets {
                     continue;
                 }
                 let dir = item.path();
-                let path = dir.join(JOURNAL);
+                let path = dir.join(journal_name);
                 let bytes = match metadata(&path) {
                     Ok(Some(meta)) if meta.is_file() => match fs::read(&path) {
                         Ok(bytes) => bytes,
@@ -425,9 +444,20 @@ impl Targets {
         // staged delete directory is visible through a shared root. Only
         // transactions whose journal is valid and owned by this home count as
         // our own; a shared root's parent can show another home's transaction.
+        // A valid Committed journal is already finished, so its leftover stage
+        // is not an unfinished change either.
         let mut known = HashSet::new();
         self.visit_transactions(|tx| {
-            if tx.journal.version != 2 || tx.belongs_to(self)? {
+            if tx.journal.version != 2
+                || matches!(tx.journal.phase, Phase::Committed)
+                || tx.belongs_to(self)?
+            {
+                known.insert(tx.dir.file_name().unwrap().to_os_string());
+            }
+            Ok(())
+        })?;
+        self.visit_recovered_v1_transactions(|tx| {
+            if tx.journal.version == 1 {
                 known.insert(tx.dir.file_name().unwrap().to_os_string());
             }
             Ok(())
@@ -602,10 +632,7 @@ impl Transaction {
                 return Err(err);
             }
         }
-        fs::rename(
-            self.dir.join(JOURNAL),
-            self.dir.join("transaction.v1-recovered.json"),
-        )
+        fs::rename(self.dir.join(JOURNAL), self.dir.join(RECOVERED_V1_JOURNAL))
     }
 
     fn valid(&self, targets: &Targets) -> bool {
@@ -1041,6 +1068,57 @@ mod tests {
         assert_eq!(fs::read(live.join(SKILL)).unwrap(), b"old");
         assert!(!stage.exists());
         assert!(dir.join("transaction.v1-recovered.json").is_file());
+    }
+
+    #[test]
+    fn v1_recovered_stage_does_not_block_later_save() {
+        let (_home, targets, next) = fixture();
+        let id = format!("{PREFIX}{}", Uuid::new_v4());
+        let dir = targets.active[0].parent().unwrap().join(&id);
+        fs::create_dir_all(&dir).unwrap();
+        let live = targets.active[0].join("paseo-help");
+        seed(&live, "new");
+        let stage = targets.active[0].join(&id).join("paseo-help");
+        seed(&stage, "old");
+        let journal = serde_json::json!({
+            "owner": OWNER, "version": 1, "phase": "converging",
+            "previousSelection": Selection::All, "nextSelection": next, "entries": [{
+                "kind": Kind::Delete, "livePath": live, "backupPath": stage
+            }]
+        });
+        fs::write(dir.join(JOURNAL), journal.to_string()).unwrap();
+        targets.recover(&next).unwrap();
+        assert!(dir.join(RECOVERED_V1_JOURNAL).is_file());
+        assert_eq!(fs::read(stage.join(SKILL)).unwrap(), b"old");
+
+        let plan = targets.plan(String::new(), next).unwrap();
+        targets
+            .save(Selection::All, plan, &["paseo-help".into()], |_| Ok(()))
+            .unwrap();
+        assert_eq!(fs::read(stage.join(SKILL)).unwrap(), b"old");
+    }
+
+    #[test]
+    fn foreign_committed_stage_in_shared_root_does_not_block_save() {
+        let (home, targets, _) = fixture();
+        let other = Targets::new(home.path(), &home.path().join("other")).unwrap();
+        let live = targets.active[0].join("paseo");
+        seed(&live, "old");
+        let empty = Selection::Custom { skills: vec![] };
+        let plan = targets.scan(String::new(), empty.clone()).unwrap();
+        let mut tx = Transaction::capture(&targets, &Selection::All, &plan).unwrap();
+        tx.write(Phase::Committed).unwrap();
+        tx.stage_deletes().unwrap();
+        assert!(!live.exists());
+        let stage = targets.active[0]
+            .join(tx.dir.file_name().unwrap())
+            .join("paseo");
+        assert!(stage.is_dir());
+
+        let idle = other.plan(String::new(), empty).unwrap();
+        assert!(idle.status.ops.is_empty());
+        other.save(Selection::All, idle, &[], |_| Ok(())).unwrap();
+        assert!(stage.is_dir());
     }
 
     #[test]
