@@ -106,6 +106,11 @@ impl State {
     // both admission and removal, so only keep uploads still awaiting a reply.
     pub(crate) fn prune_unfocused_additions(&mut self) {
         let focused = self.focused_queue_agent().map(str::to_owned);
+        for send in self.compose.pending_sends.values_mut() {
+            if send.queued && focused.as_ref() != Some(&send.agent_id) {
+                send.queue_subscription_interrupted = true;
+            }
+        }
         for (agent, queue) in &mut self.queues {
             if focused.as_ref() == Some(agent) || queue.additions.is_empty() {
                 continue;
@@ -117,6 +122,20 @@ impl State {
                     .any(|send| send.queued && &send.agent_id == agent && send.sent_id == item.id)
             });
             queue.refresh();
+        }
+    }
+
+    pub(super) fn reconcile_returned_enqueue(&mut self, agent_id: String, id: &str) {
+        if self.focused_queue_agent() != Some(agent_id.as_str()) {
+            return;
+        }
+        // The return snapshot may predate admission, or miss delivery entirely.
+        // Remove only this overlay and let a fresh snapshot supply any real row.
+        if let Some(queue) = self.queues.get_mut(&agent_id) {
+            queue.rollback_enqueue(id);
+            if !queue.contains(id) && !is_recorded(self, &agent_id, id) {
+                self.queue_command(BridgeCommand::SyncQueue { agent_id });
+            }
         }
     }
 
