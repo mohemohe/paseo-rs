@@ -3,12 +3,8 @@ use super::{
     SendAgentMessageRequestPayload, WaitForFinishStatus, new_request_id, projected_page, send_turn,
     wait_for_finish,
 };
-use paseo_protocol::AgentTimelineItem;
+use paseo_protocol::{AgentTimelineItem, structured_response as response};
 use serde_json::Value;
-
-// Share the pure response helpers without linking the Claude session implementation.
-#[path = "../../../agent/src/structured_response.rs"]
-mod response;
 
 pub(super) struct StructuredRun {
     schema: Value,

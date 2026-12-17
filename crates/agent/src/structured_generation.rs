@@ -2,6 +2,7 @@
 use crate::{
     CLAUDE_MODEL_MANIFEST, ClaudeAgentSession, ClaudeCliLauncher, ClaudeError, ClaudeSessionOptions,
 };
+use paseo_protocol::structured_response::{base_prompt, extract, retry_prompt, validate};
 use paseo_protocol::{AgentStreamEvent, AgentTimelineItem};
 use serde_json::Value;
 use std::{collections::BTreeMap, fmt, path::PathBuf, time::Duration};
@@ -170,10 +171,6 @@ async fn attempts(
         prompt = retry_prompt(base, &errors);
     }
 }
-
-#[path = "structured_response.rs"]
-mod response;
-use response::{base_prompt, extract, retry_prompt, validate};
 
 #[cfg(test)]
 mod tests {

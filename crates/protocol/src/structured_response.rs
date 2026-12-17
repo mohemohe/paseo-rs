@@ -1,20 +1,21 @@
+//! Prompt construction, JSON extraction and validation for structured responses.
 use serde_json::Value;
 
-pub(super) fn base_prompt(prompt: &str, schema: &Value) -> String {
+pub fn base_prompt(prompt: &str, schema: &Value) -> String {
     format!(
         "{}\n\nYou must respond with JSON only that matches this JSON Schema:\n{schema:#}",
         prompt.trim()
     )
 }
 
-pub(super) fn retry_prompt(base: &str, errors: &[String]) -> String {
+pub fn retry_prompt(base: &str, errors: &[String]) -> String {
     format!(
         "{base}\n\nPrevious response was invalid with validation errors:\n- {}\n\nRespond again with JSON only that matches the schema.",
         errors.join("\n- ")
     )
 }
 
-pub(super) fn extract(text: &str) -> serde_json::Result<Value> {
+pub fn extract(text: &str) -> serde_json::Result<Value> {
     for (i, marker) in text.match_indices("```") {
         let rest = &text[i + marker.len()..];
         if let Some((tag, body)) = rest.split_once('\n')
@@ -34,7 +35,7 @@ pub(super) fn extract(text: &str) -> serde_json::Result<Value> {
     serde_json::from_str(text.trim())
 }
 
-pub(super) fn validate(schema: &Value, value: &Value) -> Vec<String> {
+pub fn validate(schema: &Value, value: &Value) -> Vec<String> {
     if !value.is_object() {
         return vec!["(root): must be object".into()];
     }
@@ -72,4 +73,22 @@ pub(super) fn validate(schema: &Value, value: &Value) -> Vec<String> {
         }
     }
     errors
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn retry_preserves_schema_and_reports_missing_field() {
+        let schema = json!({"type": "object", "required": ["name"]});
+        let base = base_prompt("Describe", &schema);
+        let errors = validate(&schema, &extract("Answer: {}").unwrap());
+        assert_eq!(errors.len(), 1);
+        let retry = retry_prompt(&base, &errors);
+        assert!(retry.starts_with(&base));
+        assert!(retry.contains(&errors[0]));
+        assert!(validate(&schema, &extract(r#"{"name":"Paseo"}"#).unwrap()).is_empty());
+    }
 }
