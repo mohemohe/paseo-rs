@@ -11,11 +11,11 @@ use std::io;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use futures_util::stream::{SplitSink, SplitStream};
+use futures_util::stream::SplitStream;
 use futures_util::{SinkExt, StreamExt};
 use paseo_protocol::HelloAuth;
 use paseo_protocol::TunnelMessage;
@@ -385,11 +385,15 @@ impl NetworkTunnel {
             tokio::spawn(writer_task(
                 writer,
                 writer_rx,
-                Arc::clone(&shared),
+                Arc::downgrade(&shared),
                 writer_shutdown,
             ));
-            tokio::spawn(reader_task(reader, Arc::clone(&shared), reader_shutdown));
-            tokio::spawn(heartbeat_task(Arc::clone(&shared), heartbeat_shutdown));
+            tokio::spawn(reader_task(
+                reader,
+                Arc::downgrade(&shared),
+                reader_shutdown,
+            ));
+            tokio::spawn(heartbeat_task(Arc::downgrade(&shared), heartbeat_shutdown));
             Ok(NetworkTunnel { shared })
         })
         .await
@@ -454,11 +458,17 @@ impl NetworkTunnel {
                 message: "Tunnel connection is closed".into(),
             });
         }
+        let mut open_guard = OpenGuard {
+            shared: Arc::clone(&self.shared),
+            stream_id,
+            armed: true,
+        };
         let start_seq = self.shared.inbound_seq.load(Ordering::SeqCst);
         let deadline = tokio::time::Instant::now() + OPEN_TIMEOUT;
         loop {
             match tokio::time::timeout_at(deadline, inbound_rx.recv()).await {
                 Ok(Some(StreamEvent::Opened)) => {
+                    open_guard.disarm();
                     return Ok(NetworkTunnelStream::new(
                         Arc::clone(&self.shared),
                         stream_id,
@@ -557,14 +567,6 @@ impl NetworkTunnelStream {
                     take_stream(&mut flow, &self.shared.limits, self.stream_id);
                 if let Some(stream) = removed {
                     wake = stream.waker;
-                    frames.push(Frame {
-                        stream_id: self.stream_id,
-                        flags: 0,
-                        payload: Payload::Close {
-                            reason: CloseReason::Normal,
-                            message: None,
-                        },
-                    });
                 }
                 if let Some(frame) = conn_frame {
                     frames.push(frame);
@@ -582,35 +584,59 @@ impl NetworkTunnelStream {
 
 impl Drop for NetworkTunnelStream {
     fn drop(&mut self) {
-        let mut frames = Vec::new();
-        let mut wake = None;
-        let mut removed = false;
-        {
-            let mut flow = self.shared.flow.lock().unwrap();
-            let (stream, conn_frame) = take_stream(&mut flow, &self.shared.limits, self.stream_id);
-            if let Some(stream) = stream {
-                removed = true;
-                wake = stream.waker;
-                if let Some(frame) = conn_frame {
-                    frames.push(frame);
-                }
+        remove_stream_locally(&self.shared, self.stream_id);
+    }
+}
+
+fn remove_stream_locally(shared: &Shared, stream_id: u32) {
+    let mut frames = Vec::new();
+    let mut wake = None;
+    let mut removed = false;
+    {
+        let mut flow = shared.flow.lock().unwrap();
+        let (stream, conn_frame) = take_stream(&mut flow, &shared.limits, stream_id);
+        if let Some(stream) = stream {
+            removed = true;
+            wake = stream.waker;
+            if let Some(frame) = conn_frame {
+                frames.push(frame);
             }
         }
-        if removed && !self.shared.is_closed() {
-            frames.push(Frame {
-                stream_id: self.stream_id,
-                flags: 0,
-                payload: Payload::Close {
-                    reason: CloseReason::Normal,
-                    message: None,
-                },
-            });
-        }
-        for frame in &frames {
-            let _ = self.shared.send_frame(frame);
-        }
-        if let Some(waker) = wake {
-            waker.wake();
+    }
+    if removed && !shared.is_closed() {
+        frames.push(Frame {
+            stream_id,
+            flags: 0,
+            payload: Payload::Close {
+                reason: CloseReason::Normal,
+                message: None,
+            },
+        });
+    }
+    for frame in &frames {
+        let _ = shared.send_frame(frame);
+    }
+    if let Some(waker) = wake {
+        waker.wake();
+    }
+}
+
+struct OpenGuard {
+    shared: Arc<Shared>,
+    stream_id: u32,
+    armed: bool,
+}
+
+impl OpenGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for OpenGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            remove_stream_locally(&self.shared, self.stream_id);
         }
     }
 }
@@ -759,12 +785,14 @@ impl AsyncWrite for NetworkTunnelStream {
     }
 }
 
-async fn writer_task(
-    mut writer: SplitSink<DaemonWebSocket, Message>,
+async fn writer_task<S>(
+    mut writer: S,
     mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
-    shared: Arc<Shared>,
+    shared: Weak<Shared>,
     mut shutdown: watch::Receiver<bool>,
-) {
+) where
+    S: futures_util::Sink<Message> + Unpin,
+{
     loop {
         if *shutdown.borrow() {
             break;
@@ -776,8 +804,14 @@ async fn writer_task(
         let Some(bytes) = frame else {
             break;
         };
-        if writer.send(Message::binary(bytes)).await.is_err() {
-            shared.terminate();
+        let sent = tokio::select! {
+            _ = shutdown.changed() => break,
+            sent = writer.send(Message::binary(bytes)) => sent,
+        };
+        if sent.is_err() {
+            if let Some(shared) = shared.upgrade() {
+                shared.terminate();
+            }
             break;
         }
     }
@@ -785,7 +819,7 @@ async fn writer_task(
 
 async fn reader_task(
     mut reader: SplitStream<DaemonWebSocket>,
-    shared: Arc<Shared>,
+    shared: Weak<Shared>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     loop {
@@ -795,6 +829,9 @@ async fn reader_task(
         let incoming = tokio::select! {
             _ = shutdown.changed() => break,
             incoming = reader.next() => incoming,
+        };
+        let Some(shared) = shared.upgrade() else {
+            break;
         };
         let Some(incoming) = incoming else {
             shared.terminate();
@@ -983,7 +1020,7 @@ fn handle_inbound(shared: &Shared, frame: Frame) {
     }
 }
 
-async fn heartbeat_task(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
+async fn heartbeat_task(shared: Weak<Shared>, mut shutdown: watch::Receiver<bool>) {
     let mut ticker = tokio::time::interval_at(
         tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
         HEARTBEAT_INTERVAL,
@@ -996,6 +1033,9 @@ async fn heartbeat_task(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>
         tokio::select! {
             _ = shutdown.changed() => break,
             _ = ticker.tick() => {
+                let Some(shared) = shared.upgrade() else {
+                    break;
+                };
                 if shared.is_closed() {
                     break;
                 }
@@ -1024,7 +1064,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_tungstenite::tungstenite::Message;
 
-    use super::NetworkTunnel;
+    use super::{NetworkTunnel, writer_task};
 
     const READY_MAX_FRAME: u32 = 16 * 1024;
     const READY_STREAM_WINDOW: u32 = 64 * 1024;
@@ -1412,5 +1452,291 @@ mod tests {
             .unwrap()
             .unwrap();
         tunnel.close();
+    }
+
+    #[tokio::test]
+    async fn shutdown_after_remote_half_close_sends_only_half_close() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen = listener.local_addr().unwrap().to_string();
+        let home = tempfile::tempdir().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = socket.next().await.unwrap().unwrap();
+            socket.send(Message::text(ready_json())).await.unwrap();
+            let frame = match socket.next().await.unwrap().unwrap() {
+                Message::Binary(bytes) => network_tunnel::decode(&bytes).unwrap(),
+                _ => panic!("expected Open frame"),
+            };
+            assert!(matches!(frame.payload, Payload::Open { .. }));
+            let stream_id = frame.stream_id;
+            send_frame(
+                &mut socket,
+                &Frame {
+                    stream_id,
+                    flags: 0,
+                    payload: Payload::Opened {
+                        initial_window_bytes: OPENED_WINDOW,
+                    },
+                },
+            )
+            .await;
+            send_frame(
+                &mut socket,
+                &Frame {
+                    stream_id,
+                    flags: 0,
+                    payload: Payload::Data(b"reply".to_vec()),
+                },
+            )
+            .await;
+            send_frame(
+                &mut socket,
+                &Frame {
+                    stream_id,
+                    flags: 0,
+                    payload: Payload::HalfClose,
+                },
+            )
+            .await;
+
+            let mut saw_half_close = false;
+            while !saw_half_close {
+                let message =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
+                        .await
+                        .expect("timed out waiting for client half close")
+                        .unwrap()
+                        .unwrap();
+                if let Message::Binary(bytes) = message {
+                    let frame = network_tunnel::decode(&bytes).unwrap();
+                    if frame.stream_id == stream_id {
+                        assert!(
+                            !matches!(frame.payload, Payload::Close { .. }),
+                            "client sent Close before HalfClose completed"
+                        );
+                        if matches!(frame.payload, Payload::HalfClose) {
+                            saw_half_close = true;
+                        }
+                    }
+                }
+            }
+
+            send_frame(
+                &mut socket,
+                &Frame {
+                    stream_id: 0,
+                    flags: 0,
+                    payload: Payload::Ping(b"probe".to_vec()),
+                },
+            )
+            .await;
+            loop {
+                let message =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
+                        .await
+                        .expect("timed out waiting for pong")
+                        .unwrap()
+                        .unwrap();
+                let Message::Binary(bytes) = message else {
+                    continue;
+                };
+                let frame = network_tunnel::decode(&bytes).unwrap();
+                assert!(
+                    !matches!(frame.payload, Payload::Close { .. }),
+                    "normal shutdown must not send Close"
+                );
+                if matches!(frame.payload, Payload::Pong(_)) {
+                    break;
+                }
+            }
+        });
+
+        let tunnel = NetworkTunnel::connect(
+            &listen,
+            home.path(),
+            std::time::Duration::from_secs(10),
+            &test_identity(),
+            "ticket-123",
+        )
+        .await
+        .unwrap();
+        let mut client = tunnel.open_stream("localhost", 8080).await.unwrap();
+        let mut reply = [0u8; 5];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"reply");
+        let mut eof = [0u8; 1];
+        let n = client.read(&mut eof).await.unwrap();
+        assert_eq!(n, 0);
+        client.write_all(b"tail").await.unwrap();
+        client.shutdown().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), server)
+            .await
+            .unwrap()
+            .unwrap();
+        tunnel.close();
+    }
+
+    #[tokio::test]
+    async fn cancelled_open_stream_sends_close_and_removes_registration() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen = listener.local_addr().unwrap().to_string();
+        let home = tempfile::tempdir().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = socket.next().await.unwrap().unwrap();
+            socket.send(Message::text(ready_json())).await.unwrap();
+            let frame = match socket.next().await.unwrap().unwrap() {
+                Message::Binary(bytes) => network_tunnel::decode(&bytes).unwrap(),
+                _ => panic!("expected Open frame"),
+            };
+            assert!(matches!(frame.payload, Payload::Open { .. }));
+            let stream_id = frame.stream_id;
+            loop {
+                let message =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
+                        .await
+                        .expect("timed out waiting for Close after cancelled open")
+                        .unwrap()
+                        .unwrap();
+                if let Message::Binary(bytes) = message {
+                    let frame = network_tunnel::decode(&bytes).unwrap();
+                    if frame.stream_id == stream_id
+                        && matches!(frame.payload, Payload::Close { .. })
+                    {
+                        return;
+                    }
+                }
+            }
+        });
+
+        let tunnel = NetworkTunnel::connect(
+            &listen,
+            home.path(),
+            std::time::Duration::from_secs(10),
+            &test_identity(),
+            "ticket-123",
+        )
+        .await
+        .unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            tunnel.open_stream("localhost", 8080),
+        )
+        .await;
+        assert!(result.is_err(), "open_stream should still be pending");
+        assert!(tunnel.shared.flow.lock().unwrap().streams.is_empty());
+        tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        tunnel.close();
+    }
+
+    #[tokio::test]
+    async fn dropping_last_tunnel_handle_closes_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen = listener.local_addr().unwrap().to_string();
+        let home = tempfile::tempdir().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = socket.next().await.unwrap().unwrap();
+            socket.send(Message::text(ready_json())).await.unwrap();
+            loop {
+                match tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
+                    .await
+                    .expect("timed out waiting for tunnel socket to close")
+                {
+                    Some(Ok(Message::Binary(_)))
+                    | Some(Ok(Message::Text(_)))
+                    | Some(Ok(Message::Ping(_)))
+                    | Some(Ok(Message::Pong(_)))
+                    | Some(Ok(Message::Frame(_))) => continue,
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
+                }
+            }
+        });
+
+        let tunnel = NetworkTunnel::connect(
+            &listen,
+            home.path(),
+            std::time::Duration::from_secs(10),
+            &test_identity(),
+            "ticket-123",
+        )
+        .await
+        .unwrap();
+        drop(tunnel);
+        tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    struct BlockingSink {
+        entered: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+
+    impl futures_util::Sink<Message> for BlockingSink {
+        type Error = std::io::Error;
+
+        fn poll_ready(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            if let Some(tx) = self.entered.take() {
+                let _ = tx.send(());
+            }
+            std::task::Poll::Pending
+        }
+
+        fn start_send(self: std::pin::Pin<&mut Self>, _item: Message) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn writer_task_stops_when_shutdown_fires_during_blocked_send() {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let sink = BlockingSink {
+            entered: Some(entered_tx),
+        };
+        let (frame_tx, frame_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(writer_task(
+            sink,
+            frame_rx,
+            std::sync::Weak::new(),
+            shutdown_rx,
+        ));
+        frame_tx.send(vec![1, 2, 3]).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        shutdown_tx.send(true).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }
