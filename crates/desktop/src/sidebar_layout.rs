@@ -204,20 +204,24 @@ fn sort_rows(rows: &mut [&Workspace], sort: Sort) {
         Sort::StatusChange => {
             rows.sort_by_cached_key(|w| Reverse(status_time(w).or_else(|| activity_time(w))))
         }
-        Sort::Status => rows.sort_by_cached_key(|&w| {
-            let project = if w.project_id.is_empty() {
-                String::new()
-            } else {
-                project_display_name(&w.project_name, &w.project_root_path)
+        Sort::Status => {
+            use crate::sidebar_model::compare_names;
+            let project = |w: &Workspace| {
+                if w.project_id.is_empty() {
+                    String::new()
+                } else {
+                    project_display_name(&w.project_name, &w.project_root_path)
+                }
             };
-            (
-                bucket(w),
-                Reverse(status_time(w)),
-                project,
-                w.name.as_str(),
-                w.id.as_str(),
-            )
-        }),
+            rows.sort_by(|a, b| {
+                bucket(a)
+                    .cmp(&bucket(b))
+                    .then_with(|| status_time(b).cmp(&status_time(a)))
+                    .then_with(|| compare_names(&project(a), &project(b)))
+                    .then_with(|| compare_names(&a.name, &b.name))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+        }
     }
 }
 
@@ -633,6 +637,27 @@ mod tests {
             assert_eq!(current.header(Lang::Ja), (key, ja));
             assert_eq!(current.header(Lang::En), (key, en));
             previous = Some(current);
+        }
+    }
+
+    #[test]
+    fn status_ties_compare_mixed_case_project_then_workspace() {
+        for at in [None, Some("2026-01-01T00:00:00Z")] {
+            let entries = [
+                ("a", "Zoo", "alpha"),
+                ("b", "alpha", "Zoo"),
+                ("c", "alpha", "alpha"),
+            ]
+            .map(|(id, project, name)| {
+                let mut row = workspace(id, StatusBucket::Running, 1);
+                row.project_name = project.into();
+                row.name = name.into();
+                row.status_entered_at = at.map(String::from);
+                row
+            });
+            let mut rows = entries.each_ref();
+            sort_rows(&mut rows, Sort::Status);
+            assert_eq!(rows.map(|w| w.id.as_str()), ["c", "b", "a"]);
         }
     }
 

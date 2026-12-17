@@ -346,7 +346,11 @@ pub(crate) fn apply_connected_hosts(
                 if state.selected_remote().is_none() {
                     state.select_settings_host(None);
                 } else if !state.settings_online() {
-                    state.remote_settings = RemoteSettings::default();
+                    // Keep the last known version and capabilities for the disabled update card.
+                    state.remote_settings = RemoteSettings {
+                        info: state.remote_settings.info.take(),
+                        ..Default::default()
+                    };
                 } else if !was_online {
                     state.refresh_settings_host();
                 }

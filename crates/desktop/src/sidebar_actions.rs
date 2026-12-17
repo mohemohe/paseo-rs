@@ -1723,3 +1723,52 @@ mod editor_tests {
         assert_eq!(selected(&state), "cursor");
     }
 }
+
+#[cfg(test)]
+mod commit_tests {
+    use super::*;
+    use crate::bridge::BridgeEvent;
+    use crate::bridge_sidebar::SidebarRequests;
+    use paseo_protocol::{WSOutboundMessage, decode_ws_outbound, request_id};
+
+    #[test]
+    fn t8_commit_waits_for_checkout_refresh() {
+        let mut sidebar = SidebarRequests::default();
+        let cwd = "/Users/dev/src/libesim";
+        let commit = sidebar.git_request("ws".into(), cwd.into(), GitRequest::Commit);
+        let reply = |name: &str, id: &str| {
+            let path = crate::test_paths::manifest_dir()
+                .join("../../tests/fixtures/protocol")
+                .join(name);
+            let mut frame: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            let payload = &mut frame["message"]["payload"];
+            payload["requestId"] = id.into();
+            if name == "checkout_commit_response_error.json" {
+                payload["success"] = true.into();
+                payload["error"] = serde_json::Value::Null;
+            }
+            let WSOutboundMessage::Session { message } =
+                decode_ws_outbound(&frame.to_string()).unwrap()
+            else {
+                panic!("expected session reply")
+            };
+            message
+        };
+        let response = reply(
+            "checkout_commit_response_error.json",
+            request_id(&commit).unwrap(),
+        );
+        assert!(sidebar.observe(&response).unwrap().events.is_empty());
+        let (path, id) = sidebar.checkout_request().unwrap();
+        assert_eq!(path, cwd);
+        let status = reply("checkout_status_response_git.json", &id);
+        let refreshed = sidebar.checkout_status(&status).unwrap();
+        assert!(matches!(
+            sidebar.finish_commit(&refreshed.cwd),
+            Some(BridgeEvent::GitActionFinished {
+                workspace_id, action: GitAction::Commit, error: None
+            }) if workspace_id == "ws"
+        ));
+    }
+}

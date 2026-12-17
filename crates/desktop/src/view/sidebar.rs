@@ -2261,17 +2261,20 @@ fn host_picker(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
                 .children(options),
         );
         for (key, label, action) in [
-            (
+            state.host_supports("connectedHosts").then_some((
                 "sidebar-host-add",
                 "ホストを追加",
                 sidebar_actions::add_host as fn(&mut State),
-            ),
-            (
+            )),
+            Some((
                 "sidebar-host-manage",
                 "ホストを管理",
                 sidebar_actions::manage_hosts,
-            ),
-        ] {
+            )),
+        ]
+        .into_iter()
+        .flatten()
+        {
             let label = tr(lang, label);
             picker = picker.child(
                 host::picker_row(t)
@@ -2347,4 +2350,21 @@ fn usage_footer_layout_uses_rendered_text_width() {
         + 20.;
     assert_eq!(footer_layout(&sources, width + 0.1), UsageLayout::Meters);
     assert_eq!(footer_layout(&sources, width - 0.1), UsageLayout::Labels);
+}
+
+#[cfg(test)]
+mod host_picker_tests {
+    use super::*;
+
+    #[test]
+    fn connected_hosts_unsupported_hides_add_host() {
+        let mut state = State::default();
+        state.server_info = Some(crate::state::ServerInfoView::default());
+        let spec = crate::spec();
+        let mut rt = rune::Runtime::new(state, spec.view, spec.size, rune::Env::new(true, 1.0));
+        rt.frame(0.);
+        rt.click("sidebar-hosts");
+        assert!(rt.find("sidebar-host-manage").is_some());
+        assert!(rt.find("sidebar-host-add").is_none());
+    }
 }

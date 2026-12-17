@@ -261,6 +261,7 @@ pub(crate) struct SidebarRequests {
     checkout_reads: BTreeMap<String, String>,
     selected_checkout: Option<(String, String)>,
     refresh_checkout: Option<String>,
+    commits_awaiting_status: BTreeMap<String, String>,
     pub(crate) legacy_usage: bool,
     /// Usage reports by id, in the order they first arrived.
     usage: Vec<UsageReportEntry>,
@@ -454,14 +455,19 @@ impl SidebarRequests {
     }
 
     pub(crate) fn checkout_request(&mut self) -> Option<(String, String)> {
-        // Keep a single trailing refresh while this cwd is being scanned.
-        if self
-            .checkout_reads
-            .contains_key(self.refresh_checkout.as_ref()?)
-        {
+        // A selection change must not replace a pending post-commit read.
+        let cwd = self
+            .commits_awaiting_status
+            .keys()
+            .find(|cwd| !self.checkout_reads.contains_key(*cwd))
+            .or(self.refresh_checkout.as_ref())?
+            .clone();
+        if self.checkout_reads.contains_key(&cwd) {
             return None;
         }
-        let cwd = self.refresh_checkout.take()?;
+        if self.refresh_checkout.as_ref() == Some(&cwd) {
+            self.refresh_checkout = None;
+        }
         let id = new_request_id();
         self.checkout_reads.insert(cwd.clone(), id.clone());
         Some((cwd, id))
@@ -476,15 +482,32 @@ impl SidebarRequests {
                 if self.checkout_reads.get(&payload.cwd) == Some(&payload.request_id) =>
             {
                 self.checkout_reads.remove(&payload.cwd);
-                (self.refresh_checkout.as_ref() != Some(&payload.cwd)).then_some(payload)
+                (self.refresh_checkout.as_ref() != Some(&payload.cwd)
+                    || self.commits_awaiting_status.contains_key(&payload.cwd))
+                .then_some(payload)
             }
             SessionOutboundMessage::CheckoutStatusUpdate { payload } => Some(&payload.status),
             _ => None,
         }
     }
 
-    pub(crate) fn checkout_rejected(&mut self, request_id: &str) {
-        self.checkout_reads.retain(|_, id| id != request_id);
+    pub(crate) fn finish_commit(&mut self, cwd: &str) -> Option<BridgeEvent> {
+        Some(BridgeEvent::GitActionFinished {
+            workspace_id: self.commits_awaiting_status.remove(cwd)?,
+            action: GitAction::Commit,
+            error: None,
+        })
+    }
+
+    pub(crate) fn checkout_rejected(&mut self, request_id: &str) -> Option<BridgeEvent> {
+        let cwd = self
+            .checkout_reads
+            .iter()
+            .find(|(_, id)| *id == request_id)?
+            .0
+            .clone();
+        self.checkout_reads.remove(&cwd);
+        self.finish_commit(&cwd)
     }
 
     fn track(&mut self, request_id: String, pending: Pending) {
@@ -827,6 +850,12 @@ impl SidebarRequests {
                             trf(lang, "{0}に失敗しました", &[tr(lang, action.label())])
                         })
                 });
+                if payload.success && action == GitAction::Commit {
+                    // Ignore any read started before the commit completed.
+                    self.checkout_reads.remove(&cwd);
+                    self.commits_awaiting_status.insert(cwd, workspace_id);
+                    return Some(observed);
+                }
                 self.refresh_checkout = Some(cwd);
                 observed.events.push(BridgeEvent::GitActionFinished {
                     workspace_id,

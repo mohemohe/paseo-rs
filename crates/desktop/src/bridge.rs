@@ -4068,11 +4068,30 @@ const MAX_COMPOSER_CONNECTIONS: usize = 4;
 /// How many composer connections stay open between requests.
 const MAX_IDLE_COMPOSER_CONNECTIONS: usize = 1;
 
-/// Shared by all sessions of one bridge, including reconnects.
+type ManagerIdentities = Mutex<HashMap<(PathBuf, String), ManagerIdentity>>;
+
+/// Retain credentials for future windows and reconnects to the same manager.
+static DESKTOP_MANAGERS: std::sync::LazyLock<ManagerIdentities> =
+    std::sync::LazyLock::new(ManagerIdentities::default);
+
 #[derive(Clone)]
 struct ManagerIdentity(Arc<Mutex<ClientIdentity>>);
 
 impl ManagerIdentity {
+    fn for_window(
+        store: &ManagerIdentities,
+        home: &Path,
+        endpoint: &str,
+        initialize: impl FnOnce() -> ClientIdentity,
+    ) -> Self {
+        store
+            .lock()
+            .expect("desktop managers")
+            .entry((home.to_owned(), endpoint.to_owned()))
+            .or_insert_with(|| Self::new(initialize()))
+            .clone()
+    }
+
     fn new(identity: ClientIdentity) -> Self {
         Self(Arc::new(Mutex::new(identity)))
     }
@@ -4362,7 +4381,6 @@ async fn run_bridge(
     role: crate::live::WindowRole,
     lang: LangHandle,
 ) {
-    let manager_identity = ManagerIdentity::new(desktop_identity());
     let mut backoff = options.reconnect_initial;
 
     let mut viewed = ViewedAgents::default();
@@ -4387,7 +4405,6 @@ async fn run_bridge(
         let established = establish_session(
             &lang,
             &options,
-            &manager_identity,
             &mut cache.daemon,
             &events,
             &waker,
@@ -5147,7 +5164,6 @@ async fn resolve_endpoint(
 async fn establish_session(
     lang: &LangHandle,
     options: &BridgeOptions,
-    manager_identity: &ManagerIdentity,
     daemon: &mut DaemonLifecycle,
     events: &Sender<BridgeEvent>,
     waker: &BridgeWaker,
@@ -5163,6 +5179,8 @@ async fn establish_session(
         }),
     );
 
+    let manager_identity =
+        ManagerIdentity::for_window(&DESKTOP_MANAGERS, &options.home, &endpoint, desktop_identity);
     let identity = manager_identity.snapshot();
     let events_connection =
         DaemonClient::connect(&endpoint, &options.home, options.connect_timeout, &identity);
@@ -5189,7 +5207,7 @@ async fn establish_session(
     Ok(Box::new(ConnectedSession {
         composer_connector: ComposerConnector {
             lang: lang.clone(),
-            identity: manager_identity.clone(),
+            identity: manager_identity,
             manager_id: events_client.server_info().server_id.as_str().to_owned(),
             endpoint,
             home: options.home.clone(),
@@ -6064,18 +6082,24 @@ async fn run_connected(
                 }
             }
             Some(finished) = checkout_tasks.join_next() => {
-                match finished {
+                let completion = match finished {
                     Ok(Ok(payload)) => {
                         let reply = SessionOutboundMessage::CheckoutStatusResponse { payload };
-                        if let Some(status) = sidebar.checkout_status(&reply)
-                            && directory.update_checkout(status) && directory.ready()
+                        let Some(status) = sidebar.checkout_status(&reply) else {
+                            continue 'connected;
+                        };
+                        if directory.update_checkout(status) && directory.ready()
                             && !emit_directory(&mut directory, events, waker)
                         {
                             break 'connected LoopExit::Shutdown;
                         }
+                        sidebar.finish_commit(&status.cwd)
                     }
                     Ok(Err(id)) => sidebar.checkout_rejected(&id),
                     Err(error) => break 'connected LoopExit::Disconnected(trf(lang.get(), "チェックアウト処理に失敗しました: {0}", &[&error.to_string()])),
+                };
+                if let Some(event) = completion && !emit(events, waker, event) {
+                    break 'connected LoopExit::Shutdown;
                 }
             }
             control_event = async {

@@ -801,7 +801,7 @@ fn user_message(
                 .color(t.foreground_muted),
         );
     }
-    let images: Vec<El> = entry
+    let media: Vec<El> = entry
         .images
         .iter()
         .enumerate()
@@ -818,6 +818,20 @@ fn user_message(
             .label(image.file_name.clone())
             .on_press(move |state: &mut State| composer::open_message_image(state, path.clone()))
         })
+        .chain(
+            entry
+                .client_message_id
+                .as_ref()
+                .and_then(|id| state.compose.recorded_attachments.get(id))
+                .into_iter()
+                .flatten()
+                .map(|attachment| {
+                    super::composer::sent_attachment(state, attachment, t).key(format!(
+                        "timeline-entry-{}-attachment-{}",
+                        entry.id, attachment.id
+                    ))
+                }),
+        )
         .collect();
     trailing.push_child(message_copy_button(
         state,
@@ -875,7 +889,7 @@ fn user_message(
             state,
             Some((&entry.id, body_key)),
             &entry.body,
-            images,
+            media,
             state.find_marks(entry),
             t,
         ))

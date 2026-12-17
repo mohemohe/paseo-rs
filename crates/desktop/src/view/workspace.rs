@@ -989,11 +989,27 @@ fn ref_picker(
     let current = resolved.as_deref().unwrap_or(tr(lang, "デフォルト"));
     let draft = key.clone();
     let selected_pr = form.worktree.pull_request.as_ref().map(|pr| pr.0);
+    // Branch suggestions can represent a different remote with the same short name.
+    let missing_base = resolved.as_ref().filter(|base| {
+        !checkout && selected_pr.is_none() && inputs.search.text.is_empty()
+            && matches!(inputs.suggestions.get(), Some(Ok(names)) if !names.contains(base))
+    });
+    let mut current_label = composer::branch_label(current).to_owned();
+    if let Some(base) = missing_base
+        && let Some(Ok(names)) = inputs.suggestions.get()
+        && names.iter().any(|name| composer::branch_label(name) == current_label)
+    {
+        if let Some((remote, _)) = base.strip_prefix("refs/remotes/").and_then(|r| r.split_once('/')) {
+            current_label = format!("{current_label} ({remote})");
+        } else if base.starts_with("refs/heads/") {
+            current_label = trf(lang, "{0}（ローカル）", &[&current_label]);
+        }
+    }
     let trigger = picker_trigger(
         "new-workspace-ref",
         match &form.worktree.pull_request {
             Some((number, _)) => format!("{label}  #{number}  {current}"),
-            None => format!("{label}  {}", composer::branch_label(current)),
+            None => format!("{label}  {current_label}"),
         },
         if form.worktree.pull_request.is_some() {
             &icons::GIT_PULL_REQUEST
@@ -1175,10 +1191,14 @@ fn ref_picker(
         );
     }
     match inputs.suggestions.get() {
-        Some(Ok(names)) if !names.is_empty() => {
+        Some(Ok(names)) if !names.is_empty() || missing_base.is_some() => {
             let mut shown = std::collections::HashSet::new();
-            for reference in names {
-                let label = composer::branch_label(reference);
+            for reference in missing_base.into_iter().chain(names) {
+                let label = if Some(reference) == missing_base {
+                    current_label.as_str()
+                } else {
+                    composer::branch_label(reference)
+                };
                 let duplicate = !shown.insert(label);
                 if checkout && duplicate {
                     continue;
