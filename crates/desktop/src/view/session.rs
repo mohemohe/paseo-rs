@@ -733,43 +733,92 @@ fn completion_label_includes_calendar_context() {
     assert!(calendar_label(at, at + 8 * 86_400_000).contains('年'));
 }
 
-struct PeerSender<'a> {
-    label: String,
-    target: Option<(&'a str, &'a AgentSession)>,
+enum PeerTarget {
+    Workspace(String),
+    Archived,
+    Remote(String),
 }
 
-/// The desktop has one connected host. Never match a remote sender to a local namesake.
+struct PeerSender<'a> {
+    label: String,
+    target: Option<(PeerTarget, &'a str)>,
+}
+
+fn archived_peer<'a>(state: &'a State, id: &str) -> Option<&'a crate::state::HistoryEntry> {
+    [&state.history_controls.archived, &state.history]
+        .into_iter()
+        .find_map(|history| match history {
+            crate::state::HistoryState::Loaded(rows) => {
+                rows.iter().find(|row| row.archived && row.agent_id == id)
+            }
+            _ => None,
+        })
+}
+
 fn peer_sender<'a>(state: &'a State, entry: &TimelineEntry) -> Option<PeerSender<'a>> {
     let sender = entry.sender.as_ref()?;
-    let local = sender.server_id.as_ref().is_none_or(|id| {
-        state
-            .server_info
-            .as_ref()
-            .is_some_and(|info| info.server_id == *id)
-    });
-    let target = local
-        .then(|| {
-            state.workspaces.iter().find_map(|workspace| {
-                workspace
-                    .agents
-                    .iter()
-                    .find(|agent| agent.id == sender.id.as_str())
-                    .map(|agent| (workspace.id.as_str(), agent))
+    let id = sender.id.as_str();
+    let local = state
+        .server_info
+        .as_ref()
+        .map(|info| info.server_id.as_str());
+    let host = sender.server_id.as_deref().or(local);
+    let mut name = None;
+    let target = if host == local {
+        if let Some((workspace, agent)) = state.workspaces.iter().find_map(|workspace| {
+            workspace
+                .agents
+                .iter()
+                .find(|agent| agent.id == id)
+                .map(|agent| (workspace, agent))
+        }) {
+            name = (!agent.title_is_placeholder).then_some(agent.title.as_str());
+            (!state.pending_archives.contains_key(id)).then(|| {
+                (
+                    PeerTarget::Workspace(workspace.id.clone()),
+                    agent.provider.as_str(),
+                )
+            })
+        } else {
+            archived_peer(state, id).map(|row| {
+                name = Some(row.title.as_str());
+                (PeerTarget::Archived, row.provider.as_str())
+            })
+        }
+    } else {
+        // Remote directories are keyed by server. Never borrow a local namesake.
+        host.filter(|server| {
+            state.connected_hosts.iter().any(|host| {
+                host.server_id.as_option().is_some_and(|id| id == server)
+                    && host.enabled
+                    && host.status == paseo_protocol::HostStatus::Online
             })
         })
-        .flatten();
-    let name = target
-        .filter(|(_, agent)| !agent.title_is_placeholder)
-        .map(|(_, agent)| agent.title.as_str())
+        .map(|server| {
+            let agent = state
+                .schedules
+                .hosts
+                .get(server)
+                .and_then(|host| host.agents.as_ref()?.get(id));
+            name = agent.map(|(title, _)| title.as_str());
+            (
+                PeerTarget::Remote(server.into()),
+                agent.map_or("", |(_, provider)| provider.as_str()),
+            )
+        })
+    };
+    let name = name
         .filter(|name| !name.trim().is_empty())
-        .or(sender
-            .title
-            .as_deref()
-            .filter(|name| !name.trim().is_empty()))
-        .unwrap_or(sender.id.as_str());
+        .or_else(|| {
+            sender
+                .title
+                .as_deref()
+                .filter(|name| !name.trim().is_empty())
+        })
+        .unwrap_or(id);
     Some(PeerSender {
         label: trf(state.settings.lang(), "{0} から送信", &[name]),
-        target: target.filter(|(_, agent)| !state.pending_archives.contains_key(&agent.id)),
+        target,
     })
 }
 
@@ -860,9 +909,8 @@ fn user_message(
             .truncate()
             .font(type_scale::meta())
             .color(t.foreground_muted);
-        let control = if let Some((workspace, agent)) = sender.target {
-            let workspace = workspace.to_owned();
-            let id = agent.id.clone();
+        let control = if let Some((target, provider)) = sender.target {
+            let id = entry.sender.as_ref().unwrap().id.as_str().to_owned();
             row()
                 .key(format!("{body_key}-sender"))
                 .role("button")
@@ -872,12 +920,21 @@ fn user_message(
                 .center_y()
                 .gap(4.0)
                 .child(
-                    icon(super::workspace::provider_icon(&agent.provider), 16.0)
-                        .color(t.foreground_muted),
+                    icon(super::workspace::provider_icon(provider), 16.0).color(t.foreground_muted),
                 )
                 .child(label)
-                .on_press(move |state: &mut State| {
-                    crate::state::select_agent(state, &workspace, &id)
+                .on_press(move |state: &mut State| match &target {
+                    PeerTarget::Workspace(workspace) => {
+                        crate::state::select_agent(state, workspace, &id)
+                    }
+                    PeerTarget::Archived => {
+                        if let Some(row) = archived_peer(state, &id).cloned() {
+                            crate::sidebar_actions::restore_history_entry(state, &row);
+                        }
+                    }
+                    PeerTarget::Remote(server) => {
+                        crate::sidebar_actions::open_peer_link(state, server, &id)
+                    }
                 })
         } else {
             label
