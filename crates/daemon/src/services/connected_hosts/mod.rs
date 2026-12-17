@@ -364,6 +364,10 @@ impl ConnectedHostsService {
     ) -> Result<ConnectedHost, Error> {
         let mut state = self.writable().await?;
         let target = target::parse(&input.connection)?;
+        #[cfg(not(windows))]
+        if target.pipe {
+            return Err(link::pipe_unsupported());
+        }
         let source = HostSource {
             id: source_id.to_owned(),
             key: input
