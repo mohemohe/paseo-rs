@@ -4,8 +4,10 @@
 //! admitted. Every failure (lookup error, timeout, unknown owner, missing current UID) is
 //! fail-closed.
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::time::Duration;
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 #[cfg(any(target_os = "linux", test))]
 const LINUX_LOOPBACK_IPV4_HEX: &str = "0100007F";
@@ -57,6 +59,7 @@ pub(crate) fn find_linux_loopback_socket_uid(
 
 /// Finds the UID owning the client-side loopback socket (`clientPort -> serverPort`) in
 /// machine-readable `lsof -F pun` output.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn find_darwin_loopback_socket_uid(
     lsof_output: &str,
     client_port: u16,
@@ -85,8 +88,10 @@ pub(crate) fn find_darwin_loopback_socket_uid(
     None
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 static CURRENT_UID: tokio::sync::OnceCell<Option<u32>> = tokio::sync::OnceCell::const_new();
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 async fn current_uid() -> Option<u32> {
     *CURRENT_UID
         .get_or_init(|| async {
