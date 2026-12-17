@@ -621,6 +621,8 @@ mod tests {
     fn untracked_budget_matches_git() {
         let dir = tempfile::tempdir().unwrap();
         let git = GitCli::new(dir.path());
+        read(&git, &["init", "-q"]).unwrap();
+        read(&git, &["config", "core.abbrev", "7"]).unwrap();
         for (path, contents) in [
             ("empty", ""),
             ("one", "hello\n"),
@@ -746,12 +748,45 @@ mod tests {
         assert_eq!(budget.remaining, 0);
     }
 
+    fn reference_patch_size(git: &GitCli, path: &str) -> usize {
+        let patch = git
+            .run(&[
+                "diff",
+                "--no-index",
+                "--no-color",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "--",
+                "/dev/null",
+                path,
+            ])
+            .unwrap();
+        assert_eq!(patch.code, Some(1));
+        patch.stdout.len()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_reference_keeps_prefixes_with_noprefix_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = GitCli::new(dir.path());
+        read(&git, &["init", "-q"]).unwrap();
+        read(&git, &["config", "core.abbrev", "7"]).unwrap();
+        read(&git, &["config", "diff.noprefix", "true"]).unwrap();
+        std::os::unix::fs::symlink("target", dir.path().join("link")).unwrap();
+        assert_eq!(
+            reference_patch_size(&git, "link"),
+            untracked_patch_size("link", "target", 1, &DEFAULT_OPTIONS)
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn measured_directory_symlink_ignores_null_child() {
         let dir = tempfile::tempdir().unwrap();
         let git = GitCli::new(dir.path());
         read(&git, &["init", "-q"]).unwrap();
+        read(&git, &["config", "core.abbrev", "7"]).unwrap();
         fs::create_dir(dir.path().join("d")).unwrap();
         fs::write(dir.path().join("d/null"), "x".repeat(128 * 1024)).unwrap();
         std::os::unix::fs::symlink("d", dir.path().join("link")).unwrap();
@@ -771,23 +806,13 @@ mod tests {
         read(&git, &["init", "-q"]).unwrap();
         read(&git, &["config", "core.abbrev", "7"]).unwrap();
         std::os::unix::fs::symlink("target", dir.path().join("link")).unwrap();
-        let patch = git
-            .run(&[
-                "diff",
-                "--no-index",
-                "--no-color",
-                "--",
-                "/dev/null",
-                "link",
-            ])
-            .unwrap();
-        assert_eq!(patch.code, Some(1));
+        let size = reference_patch_size(&git, "link");
         // Simulate HEAD needing one extra digit to disambiguate.
         let options = PatchOptions {
             abbrev: 8,
             ..DEFAULT_OPTIONS
         };
-        let mut budget = PatchBudget::new(patch.stdout.len());
+        let mut budget = PatchBudget::new(size);
         let mut file = new_file("link");
         untracked(&git, &mut file, Some((&mut budget, &options))).unwrap();
         assert_eq!(file.status, Some(DiffFileStatus::Ok));
@@ -804,11 +829,8 @@ mod tests {
         read(&git, &["config", "core.abbrev", "12"]).unwrap();
         let path = "リンク";
         std::os::unix::fs::symlink("target", dir.path().join(path)).unwrap();
-        let patch = git
-            .run(&["diff", "--no-index", "--no-color", "--", "/dev/null", path])
-            .unwrap();
-        assert_eq!(patch.code, Some(1));
-        let mut budget = PatchBudget::new(patch.stdout.len());
+        let size = reference_patch_size(&git, path);
+        let mut budget = PatchBudget::new(size);
         let mut file = new_file(path);
         untracked(
             &git,
@@ -848,11 +870,8 @@ mod tests {
         read(&git, &["config", "core.abbrev", "12"]).unwrap();
         let path = "é.txt";
         fs::write(dir.path().join(path), "hello\n").unwrap();
-        let patch = git
-            .run(&["diff", "--no-index", "--no-color", "--", "/dev/null", path])
-            .unwrap();
-        assert_eq!(patch.code, Some(1));
-        let mut remaining = PatchBudget::new(patch.stdout.len());
+        let size = reference_patch_size(&git, path);
+        let mut remaining = PatchBudget::new(size);
         let mut file = new_file(path);
         let options = PatchOptions::read(&git);
         untracked(&git, &mut file, Some((&mut remaining, &options))).unwrap();
@@ -867,22 +886,9 @@ mod tests {
         read(&git, &["init", "-q"]).unwrap();
         read(&git, &["config", "core.abbrev", "no"]).unwrap();
         fs::write(dir.path().join("file"), "hello\n").unwrap();
-        let patch = git
-            .run(&[
-                "diff",
-                "--no-index",
-                "--no-color",
-                "--",
-                "/dev/null",
-                "file",
-            ])
-            .unwrap();
-        assert_eq!(patch.code, Some(1));
+        let size = reference_patch_size(&git, "file");
         let options = PatchOptions::read(&git);
-        assert_eq!(
-            untracked_patch_size("file", "hello\n", 1, &options),
-            patch.stdout.len()
-        );
+        assert_eq!(untracked_patch_size("file", "hello\n", 1, &options), size);
     }
 
     #[test]

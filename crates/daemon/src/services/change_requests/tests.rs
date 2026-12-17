@@ -7,6 +7,7 @@ use tokio::time::timeout;
 use super::*;
 
 const URL: &str = "https://github.com/owner/repo/pull/42";
+const GITEA: &str = "https://watch-436.example/owner/repo/pulls/42";
 const OTHER: &str = "https://github.com/owner/repo/pull/43";
 const TIMEOUT: Duration = Duration::from_secs(5);
 type Read = Result<ChangeRequestSnapshotData, String>;
@@ -19,9 +20,10 @@ struct Script {
 impl ChangeRequestFetcher for Script {
     fn resolve(&self, input: &str) -> BoxFuture<'_, Result<ResolvedChangeRequest, String>> {
         let url = canonical_url(input);
+        let forge = if input == GITEA { "gitea" } else { "github" };
         Box::pin(async move {
             Ok(ResolvedChangeRequest {
-                forge: "github".into(),
+                forge: forge.into(),
                 url: url?,
             })
         })
@@ -261,6 +263,25 @@ async fn shares_baseline_and_coalesces_exact_events_per_recipient() {
     assert_eq!(h.disk(), json!([]));
     assert!(h.messages.is_empty());
     assert_eq!(h.script.reads.load(Ordering::SeqCst), 5);
+}
+
+#[tokio::test]
+async fn paused_gitea_watch_defers_without_recording_failure() {
+    let home = tempfile::tempdir().unwrap();
+    let h = Harness::new(&home, 20, None);
+    h.send(baseline());
+    h.service.subscribe("a", GITEA, |_| true).await.unwrap();
+    h.wait_for_reads(2).await;
+    // Another poll won admission after the scheduler checked the deadline.
+    h.queue
+        .send(Err(
+            "Gitea rate limit reached for https://watch-436.example.".into(),
+        ))
+        .unwrap();
+    h.wait_for_reads(3).await;
+    let result = h.service.subscribe("a", GITEA, |_| true).await.unwrap();
+    assert_eq!(result["stale"], false);
+    h.service.shutdown().await;
 }
 
 #[tokio::test]

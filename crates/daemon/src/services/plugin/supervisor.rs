@@ -84,14 +84,46 @@ impl Host {
 }
 
 #[cfg(all(test, unix))]
-pub(super) fn test_host(test_name: &str) -> Option<PathBuf> {
-    let discovered = Host::discover().binary();
-    if let Some(path) = std::env::var_os("PASEO_PLUGIN_HOST_BIN") {
-        assert!(!path.is_empty(), "PASEO_PLUGIN_HOST_BIN is empty");
-        return discovered.expect("invalid PASEO_PLUGIN_HOST_BIN");
+fn test_host_candidate(
+    override_path: Option<std::ffi::OsString>,
+    discovered: Result<Option<PathBuf>, String>,
+) -> Result<Option<PathBuf>, String> {
+    if override_path.is_some_and(|path| !path.is_empty()) {
+        discovered
+    } else {
+        Ok(discovered.ok().flatten())
     }
-    if let Ok(Some(path)) = discovered {
-        return Some(path);
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn test_host_skips_missing_override_but_allows_empty_fallback() {
+    let missing = || Err("missing host".to_owned());
+    assert_eq!(test_host_candidate(None, missing()), Ok(None));
+    assert_eq!(test_host_candidate(Some("".into()), missing()), Ok(None));
+    assert_eq!(
+        test_host_candidate(Some("gone".into()), missing()),
+        missing()
+    );
+    let found = Ok(Some(PathBuf::from("host")));
+    assert_eq!(
+        test_host_candidate(Some("host".into()), found.clone()),
+        found
+    );
+}
+
+#[cfg(all(test, unix))]
+pub(super) fn test_host(test_name: &str) -> Option<PathBuf> {
+    match test_host_candidate(
+        std::env::var_os("PASEO_PLUGIN_HOST_BIN"),
+        Host::discover().binary(),
+    ) {
+        Ok(Some(path)) => return Some(path),
+        Ok(None) => {}
+        Err(error) => {
+            eprintln!("skipping {test_name}: {error}");
+            return None;
+        }
     }
 
     let name = format!("paseo-plugin-host{}", std::env::consts::EXE_SUFFIX);

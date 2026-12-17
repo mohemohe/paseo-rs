@@ -729,6 +729,8 @@ impl WorkspaceService {
             let daemon = paseo_core::read_persisted_config(&self.inner.paseo_home, false)
                 .map_err(|e| e.to_string())?;
             let allocator = Allocator {
+                #[cfg(test)]
+                available_port: None,
                 policy: config
                     .worktree
                     .service_ports
