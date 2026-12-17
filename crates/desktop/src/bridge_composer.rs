@@ -475,7 +475,7 @@ fn creation_message(
         inline: images,
         uploaded,
     } = images;
-    let (provider, mut options, history, destination) = match setup {
+    let (provider, seed, history, destination) = match setup {
         Some(setup) => (
             setup.provider,
             setup.options,
@@ -484,8 +484,7 @@ fn creation_message(
         ),
         None => (request.provider, ProviderOptions::new(), None, None),
     };
-    options.extend(request.options);
-    options.retain(|_, value| !value.is_null());
+    let options = crate::composer::merge_creation_options(seed, request.options);
     let attachments: Vec<AgentAttachment> = history
         .into_iter()
         .map(AgentAttachment::from)
@@ -1469,6 +1468,7 @@ pub(crate) async fn fetch_draft_controls(
     client: &mut DaemonClient,
     query: DraftControlsQuery,
 ) -> BridgeEvent {
+    let options = query.options.clone();
     let draft = ProviderDraftConfig {
         provider: query.provider.clone(),
         cwd: query.cwd,
@@ -1485,6 +1485,7 @@ pub(crate) async fn fetch_draft_controls(
             workspace_id: query.workspace_id,
             draft_id: query.draft_id,
             model: query.model,
+            options,
             toggles,
         },
         None => BridgeEvent::DraftControlsFailed {
@@ -1492,6 +1493,7 @@ pub(crate) async fn fetch_draft_controls(
             workspace_id: query.workspace_id,
             draft_id: query.draft_id,
             model: query.model,
+            options,
         },
     }
 }
