@@ -6058,7 +6058,11 @@ async fn run_connected(
     }
 
     directory.provider_icon_hash = cache.provider_icon_hashes.remove(&directory.server_id);
-    let mut remote_heartbeats = remote_heartbeat::RemoteHeartbeats::new(checkout_connector.clone());
+    let mut remote_heartbeats = remote_heartbeat::RemoteHeartbeats::new(
+        checkout_connector.clone(),
+        events.clone(),
+        waker.clone(),
+    );
     let mut command_tick = time::interval(UI_COMMAND_POLL);
     command_tick.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     // Wait for capacity without blocking delivery of control replies or directory updates.
