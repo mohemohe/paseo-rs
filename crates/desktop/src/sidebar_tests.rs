@@ -4113,6 +4113,54 @@ fn remote_agent_stale_reply_ignored_and_error_allows_retry() {
 }
 
 #[test]
+fn local_navigation_closes_remote_agent_view() {
+    let (mut state, _commands) = remote_peer_link_state();
+    state.server_info.get_or_insert_default().server_id = "host".into();
+    state.directory_loaded = true;
+    state.page = Page::Workspace;
+
+    // Selecting a local agent directly.
+    state.open_remote_agent("remote", "agent-review");
+    assert!(state.remote_agent.is_some());
+    let workspace = state.selected_workspace.clone();
+    crate::state::select_agent(&mut state, &workspace, "agent-claude");
+    assert!(state.remote_agent.is_none());
+    assert_eq!(state.selected_agent, "agent-claude");
+
+    // A notification click resolves its pending link to the local agent.
+    state.open_remote_agent("remote", "agent-review");
+    assert!(state.remote_agent.is_some());
+    state.pending_agent_link =
+        crate::internal_link::parse_agent_link("paseo://h/host/agent/agent-review");
+    crate::internal_link::resolve(&mut state);
+    assert!(state.remote_agent.is_none());
+    assert_eq!(state.selected_agent, "agent-review");
+    assert!(state.pending_agent_link.is_none());
+
+    // Choosing a workspace from the sidebar closes the remote view.
+    let mut rt = runtime(state);
+    rt.state.open_remote_agent("remote", "agent-review");
+    rt.invalidate();
+    rt.frame(0.016);
+    assert!(rt.find("remote-agent-view").is_some());
+    rt.click("workspace-ws-plugins");
+    assert!(rt.state.remote_agent.is_none());
+    assert_eq!(rt.state.selected_workspace, "ws-plugins");
+    rt.frame(0.016);
+    assert!(rt.find("remote-agent-view").is_none());
+
+    // Re-clicking the already-selected workspace reveals it too.
+    rt.state.open_remote_agent("remote", "agent-review");
+    rt.invalidate();
+    rt.frame(0.016);
+    assert!(rt.find("remote-agent-view").is_some());
+    rt.click("workspace-ws-plugins");
+    assert!(rt.state.remote_agent.is_none());
+    rt.frame(0.016);
+    assert!(rt.find("remote-agent-view").is_none());
+}
+
+#[test]
 fn peer_reconnect_retries_only_pending_once() {
     use crate::bridge::BridgeEvent;
     use crate::state::{TimelineEntry, TimelineKind};

@@ -4822,6 +4822,7 @@ fn entry(
 pub(crate) fn select_workspace(state: &mut State, workspace_id: &str) {
     state.history_controls.reopening = None;
     if state.workspaces.iter().any(|ws| ws.id == workspace_id) {
+        state.close_remote_agent();
         state.selected_project = None;
         state.initial_project = None;
         state.layout.explicit = true;
@@ -4856,6 +4857,7 @@ pub(crate) fn select_agent(state: &mut State, workspace_id: &str, agent_id: &str
         .find(|workspace| workspace.id == workspace_id)
         .is_some_and(|workspace| workspace.agents.iter().any(|agent| agent.id == agent_id));
     if exists && !state.pending_archives.contains_key(agent_id) {
+        state.close_remote_agent();
         state.attention.request_focus();
         state.selected_project = None;
         state.initial_project = None;

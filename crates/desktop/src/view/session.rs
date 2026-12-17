@@ -2190,6 +2190,16 @@ pub(crate) fn sync_plugin_rows(state: &mut State) {
 }
 
 fn plugin_row(state: &State, session: SessionPane<'_>, entry: &TimelineEntry, t: &Theme) -> El {
+    if session.remote {
+        // Remote timelines never mount local plugin rows: their controls would dispatch
+        // local plugin callbacks from a view advertised as read-only.
+        return inert_plugin_row(
+            state.settings.lang(),
+            session.key(&format!("timeline-entry-{}", entry.id)),
+            entry,
+            t,
+        );
+    }
     let Some((item, server)) = entry.plugin.as_ref().zip(crate::state::host_id(state)) else {
         return unavailable_plugin_row(state.settings.lang(), entry, t);
     };
@@ -2251,9 +2261,13 @@ fn plugin_row(state: &State, session: SessionPane<'_>, entry: &TimelineEntry, t:
 }
 
 fn unavailable_plugin_row(lang: Lang, entry: &TimelineEntry, t: &Theme) -> El {
+    inert_plugin_row(lang, format!("timeline-entry-{}", entry.id), entry, t)
+}
+
+fn inert_plugin_row(lang: Lang, key: String, entry: &TimelineEntry, t: &Theme) -> El {
     let body = tr(lang, &entry.body);
     col()
-        .key(format!("timeline-entry-{}", entry.id))
+        .key(key)
         .role("note")
         .label(format!("{} {}", body, entry.title))
         .w_full()
@@ -3120,5 +3134,70 @@ mod tests {
                 path: expected.to_owned(),
             }]
         );
+    }
+
+    #[test]
+    fn remote_plugin_timeline_rows_render_inert_placeholder() {
+        let mut state = State::default();
+        state.server_info = Some(crate::state::ServerInfoView {
+            server_id: "host".into(),
+            ..Default::default()
+        });
+        state.plugin_runtime_snapshots = vec![crate::state::PluginRuntimeSnapshot {
+            plugin_id: "local-example".into(),
+            error: None,
+            last_shutdown_cleanup_invoked: false,
+            timeline: Default::default(),
+            panels: Vec::new(),
+            diagnostics: Vec::new(),
+            command_center_items: Vec::new(),
+            attachment_sources: Vec::new(),
+            composer_pills: Vec::new(),
+        }];
+        let entry = TimelineEntry {
+            id: "p1".into(),
+            ..Default::default()
+        }
+        .with_plugin(crate::timeline::PluginItem {
+            id: "item-1".into(),
+            plugin_id: "local-example".into(),
+            kind: "build".into(),
+            version: 1.into(),
+            data: serde_json::Value::Null,
+        });
+        state.remote_agent = Some(crate::state::RemoteAgentView {
+            server_id: "remote".into(),
+            agent_id: "agent-remote".into(),
+            host_label: "Build".into(),
+            request_id: 1,
+            loading: false,
+            pending_before: None,
+            error: None,
+            session: AgentSession {
+                id: "agent-remote".into(),
+                title: "Remote".into(),
+                timeline: vec![entry],
+                ..Default::default()
+            },
+            start_cursor: None,
+            has_older: false,
+        });
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        // No local plugin runtime row is mounted or requested for the remote item.
+        assert!(rt.state.plugin_rows.borrow().is_empty());
+        let elements = rt.elements();
+        let keys: Vec<String> = elements
+            .iter()
+            .filter_map(|element| element.key.clone())
+            .collect();
+        assert!(!keys.iter().any(|key| key.contains("-plugin-")), "{keys:?}");
+        let placeholder = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some("remote-agent-timeline-entry-p1"))
+            .expect("inert placeholder row");
+        assert_eq!(placeholder.role, "note");
+        let label = placeholder.label.clone().unwrap_or_default();
+        assert!(label.contains("local-example · build/1"), "{label:?}");
     }
 }
