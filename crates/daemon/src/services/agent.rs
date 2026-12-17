@@ -267,6 +267,11 @@ struct AgentServiceInner {
     /// Creations and background queue resumes can outlive the requesting connection.
     /// Teardown drains both before releasing the daemon home.
     creations: std::sync::Mutex<CreationTasks>,
+    /// How long an interrupt waits for Claude's control response, in milliseconds
+    /// (default [`INTERRUPT_SESSION_TIMEOUT`]; overridable by tests).
+    interrupt_session_timeout_ms: AtomicU64,
+    /// Test-only pause point before a withdrawn turn's cancellation report is persisted.
+    before_cancel_withdrawn_turns: std::sync::Mutex<Option<BeforeCancelWithdrawnTurnsHook>>,
     #[cfg(test)]
     subscription_hooks: SubscriptionTestHooks,
 }
@@ -282,6 +287,11 @@ struct CreationTasks {
 /// A test-only pause point: each call returns a future the request awaits there.
 #[cfg(test)]
 type SubscriptionTestHook = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
+
+/// A test-only pause point before `cancel_withdrawn_turns` persists a withdrawn turn's
+/// cancellation report; `None` in production.
+pub(crate) type BeforeCancelWithdrawnTurnsHook =
+    Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
 
 /// Pause points in directory subscription setup, so tests can interleave other work (or an
 /// abort) at an exact await.
@@ -319,6 +329,10 @@ impl AgentServiceInner {
             Some(store) => store.append_system_prompt().await,
             None => None,
         }
+    }
+
+    fn interrupt_session_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.interrupt_session_timeout_ms.load(Ordering::Relaxed))
     }
 }
 
@@ -641,6 +655,27 @@ pub(crate) struct AgentService {
 }
 
 impl AgentService {
+    /// Test-only override of the interrupt response timeout, so integration tests do not
+    /// wait [`INTERRUPT_SESSION_TIMEOUT`] for a Claude that never answers.
+    pub(crate) fn set_interrupt_session_timeout(&self, timeout: std::time::Duration) {
+        self.inner.interrupt_session_timeout_ms.store(
+            u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Test-only pause point before withdrawn turns' cancellation reports are persisted.
+    pub(crate) fn set_before_cancel_withdrawn_turns_hook(
+        &self,
+        hook: Option<BeforeCancelWithdrawnTurnsHook>,
+    ) {
+        *self
+            .inner
+            .before_cancel_withdrawn_turns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = hook;
+    }
+
     // Never execute configured commands or include provider errors, env, or agent text.
     pub(super) async fn diagnostic_summary(&self) -> String {
         let availability = match claude_provider(&self.inner).await {
@@ -745,6 +780,10 @@ impl AgentService {
                 availability: Default::default(),
                 snapshots: Default::default(),
                 creations: std::sync::Mutex::default(),
+                interrupt_session_timeout_ms: AtomicU64::new(
+                    u64::try_from(INTERRUPT_SESSION_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
+                ),
+                before_cancel_withdrawn_turns: std::sync::Mutex::default(),
                 #[cfg(test)]
                 subscription_hooks: SubscriptionTestHooks::default(),
             }),
@@ -6700,7 +6739,7 @@ async fn handle_session_command(
                     );
                 }
             }
-            let result = interrupt_active_turn(session).await;
+            let result = interrupt_active_turn(&inner, agent_id, session).await;
             if !withdrawn.is_empty() {
                 // A withdrawn prompt never starts, so its remaining watches need the
                 // cancellation report a terminal event would otherwise produce. Report them
@@ -6962,7 +7001,7 @@ async fn dispatch_direct_prompt(
             let withdrawn = withdraw_unstarted_prompts(&inner, agent_id, session).await;
             note_interrupting_send(&inner, agent_id, withdrawn).await;
             if in_turn {
-                let _ = interrupt_active_turn(session).await?;
+                let _ = interrupt_active_turn(&inner, agent_id, session).await?;
                 relaunch_after_interrupt(inner.clone(), agent_id, session).await?;
             } else {
                 relaunch_session(&inner, agent_id, session, None).await?;
@@ -6981,6 +7020,11 @@ async fn dispatch_direct_prompt(
 /// How long an interrupt-and-replace waits for the interrupted turn to end before it relaunches
 /// a process a config change marked (upstream `INTERRUPT_SETTLEMENT_TIMEOUT_MS`).
 const INTERRUPT_SETTLEMENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long a cancel waits for Claude to answer its interrupt control request before it
+/// continues without the receipt (upstream `INTERRUPT_SESSION_TIMEOUT_MS`, overridable by
+/// `rescueTimeouts.interruptSessionMs`).
+const INTERRUPT_SESSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// After an interrupt, relaunches a session whose config change needs it before the replacing
 /// prompt, as upstream does: `cancelRun` waits for the interrupted run to settle (force-settling
@@ -7042,16 +7086,29 @@ async fn wait_for_dispatch_boundary(boundary: &mut Option<DispatchBoundary>) -> 
 }
 
 async fn interrupt_active_turn(
+    inner: &AgentServiceInner,
+    agent_id: &str,
     session: &mut ClaudeAgentSession,
 ) -> Result<Option<ClaudeInterruptReceipt>, String> {
     if !matches!(session.process_state(), ClaudeProcessState::InTurn { .. }) {
         return Ok(None);
     }
-    session
-        .interrupt(false)
-        .await
-        .map(Some)
-        .map_err(|error| error.to_string())
+    let timeout = inner.interrupt_session_timeout();
+    match tokio::time::timeout(timeout, session.interrupt(false)).await {
+        Ok(Ok(receipt)) => Ok(Some(receipt)),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => {
+            tracing::warn!(
+                agent_id,
+                timeout_ms = %timeout.as_millis(),
+                "Timed out interrupting session during cancel"
+            );
+            Err(format!(
+                "Timed out interrupting session during cancel after {} ms",
+                timeout.as_millis()
+            ))
+        }
+    }
 }
 
 fn needs_provisional_title(record: &StoredAgentRecord) -> bool {
@@ -9841,6 +9898,10 @@ mod tests {
             availability: Default::default(),
             snapshots: Default::default(),
             creations: std::sync::Mutex::default(),
+            interrupt_session_timeout_ms: AtomicU64::new(
+                u64::try_from(INTERRUPT_SESSION_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
+            ),
+            before_cancel_withdrawn_turns: std::sync::Mutex::default(),
             subscription_hooks: SubscriptionTestHooks::default(),
         })
     }

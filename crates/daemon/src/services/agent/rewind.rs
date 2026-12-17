@@ -249,7 +249,7 @@ async fn execute(
 ) -> Result<(), String> {
     if matches!(session.process_state(), ClaudeProcessState::InTurn { .. }) {
         hold_agent_queue(inner.clone(), agent_id).await;
-        let _ = interrupt_active_turn(session).await?;
+        let _ = interrupt_active_turn(&inner, agent_id, session).await?;
         let deadline = tokio::time::Instant::now() + INTERRUPT_SETTLEMENT_TIMEOUT;
         while matches!(session.process_state(), ClaudeProcessState::InTurn { .. }) {
             let event = tokio::time::timeout_at(deadline, session.next_event())

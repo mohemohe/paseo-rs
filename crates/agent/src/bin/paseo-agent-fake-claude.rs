@@ -855,6 +855,11 @@ fn run() -> Result<(), String> {
                             emit_result(user_uuid, true, false)?;
                         }
                     }
+                    "interrupt-no-response" => {
+                        // Hold every prompt unstarted: the first keeps the turn running
+                        // and a following steer stays queued behind it, while every
+                        // interrupt control request goes unanswered.
+                    }
                     "interrupt-before-start" => {
                         if !interrupted_once && first_user_uuid.as_deref() == Some(user_uuid) {
                             // Hold the run before its TurnStarted until a Stop interrupts it.
