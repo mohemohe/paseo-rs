@@ -6699,7 +6699,21 @@ async fn handle_session_command(
                             && live.queued_successor_turns.is_empty()
                     });
                 if idle {
-                    resume::publish_idle_session(inner.clone(), agent_id).await;
+                    // A withdrawn prompt never starts and has no terminal event of its own
+                    // (upstream `startPendingForegroundTurn` cancels the pending run with a
+                    // `turn_canceled` stream event). Publish one so the terminal handling
+                    // runs: idle status, finish notifications, and auto-archive of the agent.
+                    handle_session_event(
+                        inner.clone(),
+                        agent_id,
+                        AgentStreamEvent::TurnCanceled {
+                            provider: "claude".to_owned(),
+                            turn_id: None,
+                            reason: "interrupted".to_owned(),
+                        },
+                        false,
+                    )
+                    .await;
                 }
             }
             let _ = respond.send(result.map(|_| running));

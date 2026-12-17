@@ -1600,13 +1600,28 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
     })
 }
 
-/// The `--settings <json>` object, validated like Claude Code's flag layer.
+/// The `--settings <json|path>` object, validated like Claude Code's flag layer.
 fn launch_flag_settings(args: &[String]) -> Result<serde_json::Map<String, Value>, String> {
     let Some(raw) = flag_value(args, "--settings") else {
         return Ok(serde_json::Map::new());
     };
-    let value: Value =
-        serde_json::from_str(&raw).map_err(|error| format!("invalid --settings JSON: {error}"))?;
+    let trimmed = raw.trim();
+    let contents = if trimmed.starts_with('{') {
+        trimmed.to_string()
+    } else {
+        let path = trimmed
+            .strip_prefix("~/")
+            .and_then(|relative| std::env::home_dir().map(|home| home.join(relative)))
+            .unwrap_or_else(|| PathBuf::from(trimmed));
+        fs::read_to_string(&path).map_err(|error| {
+            format!(
+                "failed to read --settings file `{}`: {error}",
+                path.display()
+            )
+        })?
+    };
+    let value: Value = serde_json::from_str(&contents)
+        .map_err(|error| format!("invalid --settings JSON: {error}"))?;
     let Value::Object(settings) = value else {
         return Err("--settings must be a JSON object".to_string());
     };

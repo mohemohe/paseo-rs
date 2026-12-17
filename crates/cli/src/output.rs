@@ -9,6 +9,10 @@ pub struct CliError {
     pub code: String,
     pub message: String,
     pub details: Option<String>,
+    /// Extra fields merged into the structured `error` object, matching upstream
+    /// errors that carry own fields (for example `version` on
+    /// `TERMINALS_KEEP_UNSUPPORTED`).
+    pub extra: Option<Box<serde_json::Map<String, Value>>>,
 }
 
 impl CliError {
@@ -17,11 +21,19 @@ impl CliError {
             code: code.into(),
             message: message.into(),
             details: None,
+            extra: None,
         }
     }
 
     pub fn with_details(mut self, details: impl Into<String>) -> Self {
         self.details = Some(details.into());
+        self
+    }
+
+    pub fn with_json_field(mut self, key: impl Into<String>, value: Value) -> Self {
+        self.extra
+            .get_or_insert_with(|| Box::new(serde_json::Map::new()))
+            .insert(key.into(), value);
         self
     }
 
@@ -331,12 +343,26 @@ pub fn print_styled_table(headers: &[(&str, usize)], rows: &[Vec<String>], style
     );
 }
 
+fn error_value(error: &CliError) -> Value {
+    let mut value = json!({"error": {"code": error.code, "message": error.message}});
+    if let Some(details) = &error.details {
+        value["error"]["details"] = json!(details);
+    }
+    if let Some(extra) = &error.extra
+        && let Some(object) = value["error"].as_object_mut()
+    {
+        object.extend(
+            extra
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+    }
+    value
+}
+
 pub fn print_error(error: &CliError, format: OutputFormat) {
     if format != OutputFormat::Table {
-        let mut value = json!({"error": {"code": error.code, "message": error.message}});
-        if let Some(details) = &error.details {
-            value["error"]["details"] = json!(details);
-        }
+        let value = error_value(error);
         if let Ok(rendered) = render_structured(&value, format) {
             eprintln!("{}", rendered.trim_end_matches('\n'));
             return;
@@ -450,6 +476,32 @@ mod tests {
             render_table(&headers, &rows, false),
             "ID  TITLE\n42       \n"
         );
+    }
+
+    #[test]
+    fn error_json_includes_extra_fields_only_when_set() {
+        let plain = CliError::new("SOME_ERROR", "plain message");
+        assert_eq!(
+            error_value(&plain),
+            json!({"error": {"code": "SOME_ERROR", "message": "plain message"}})
+        );
+        let with_version = CliError::new("TERMINALS_KEEP_UNSUPPORTED", "unsupported")
+            .with_details("details")
+            .with_json_field("version", json!("0.11.0"));
+        assert_eq!(
+            error_value(&with_version),
+            json!({
+                "error": {
+                    "code": "TERMINALS_KEEP_UNSUPPORTED",
+                    "message": "unsupported",
+                    "details": "details",
+                    "version": "0.11.0"
+                }
+            })
+        );
+        let null_version = CliError::new("TERMINALS_KEEP_UNSUPPORTED", "unsupported")
+            .with_json_field("version", json!(Option::<String>::None));
+        assert_eq!(error_value(&null_version)["error"]["version"], Value::Null);
     }
 
     #[test]

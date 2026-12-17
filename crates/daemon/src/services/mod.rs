@@ -255,6 +255,7 @@ impl DaemonServices {
                 &paseo_home,
                 &launch.server_info,
                 launch.options.connected_hosts_tls_config.clone(),
+                integrations.ssh_program.clone(),
             ),
             network: network_tunnel::Network::new(
                 integrations.network_interfaces,
