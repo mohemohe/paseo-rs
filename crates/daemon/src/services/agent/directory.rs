@@ -326,7 +326,11 @@ impl<'a> ListOrder<'a> {
 
 fn lowercase_title(title: &str, language: &str) -> String {
     match language {
-        "tr" | "az" => title.replace('I', "ı").replace('İ', "i").to_lowercase(),
+        "tr" | "az" => title
+            .replace("I\u{307}", "i")
+            .replace('I', "ı")
+            .replace('İ', "i")
+            .to_lowercase(),
         _ => title.to_lowercase(),
     }
 }
@@ -1077,6 +1081,13 @@ mod tests {
             assert_eq!(ids, [*id]);
             assert_eq!(info.has_more, index + 1 < expected.len());
             request["page"]["cursor"] = json!(info.next_cursor.as_option());
+        }
+    }
+
+    #[test]
+    fn title_lowercase_consumes_turkic_combining_dot() {
+        for language in ["tr", "az"] {
+            assert_eq!(lowercase_title("I\u{307}nci", language), "inci");
         }
     }
 

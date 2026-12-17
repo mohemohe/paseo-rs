@@ -228,20 +228,9 @@ impl AgentService {
                         _ = wake.notified() => Refresh::Warm,
                     };
                     let Some(inner) = inner.upgrade() else { break };
-                    // Only active work holds the daemon alive. Teardown drains or
-                    // aborts probes alongside the other daemon-owned launches.
+                    // Keep the probe in the worker so stopping it cancels discovery too.
                     let service = AgentService { inner };
-                    let job = service.clone();
-                    if service
-                        .run_creation_task(async move {
-                            job.refresh(None, reason, interval).await;
-                            Ok(())
-                        })
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
+                    service.refresh(None, reason, interval).await;
                 }
             })
             .abort_handle()
@@ -471,6 +460,33 @@ mod tests {
         .await
         .expect("refresh worker should not consume the creation grace period");
         assert!(worker.is_finished());
+    }
+
+    #[tokio::test]
+    async fn teardown_cancels_in_flight_refresh() {
+        let home = tempfile::tempdir().unwrap();
+        let service = AgentService {
+            inner: test_inner(home.path(), default_agent_resumer()),
+        };
+        let manager = &service.inner.snapshots;
+        // Block refresh after it acquires the probe lock, without launching Claude.
+        let _state = manager.state.lock().await;
+        service.start_refresh_worker(REFRESH_INTERVAL);
+        manager.wake.notify_one();
+        bounded(async {
+            while manager.refresh.try_lock().is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            service.finish_creations(Duration::from_secs(10)),
+        )
+        .await
+        .expect("an active refresh should not consume the creation grace period");
+        assert!(manager.refresh.try_lock().is_ok());
     }
 
     #[tokio::test]
