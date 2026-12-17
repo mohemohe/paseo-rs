@@ -168,10 +168,11 @@ pub(crate) fn inactive_composer(
     let kit = theme::kit(t.dark);
     let view = composer::controls_view_for_agent(state, &owner.agent_id);
     let creating = state.compose.creating.contains_key(owner);
-    // Each pane's toolbar picks its density from its own width. Until its first layout,
-    // assume the most folded density rather than borrowing the focused composer's width.
-    let toolbar_width = Some(chrome.pane_toolbar_width(id).unwrap_or(0.0));
-    let width = toolbar_width.map(|width| width - 2.0 * TOOLBAR_OVERHANG);
+    // Each pane's toolbar picks its density from its own width and its own previous density.
+    // Until its first layout, assume the most folded width rather than borrowing the focused
+    // composer's width.
+    let pane_width = chrome.pane_toolbar_width(id);
+    let width = Some(pane_width.unwrap_or(0.0) - 2.0 * TOOLBAR_OVERHANG);
     let draft = state.composer_text(owner);
     let empty = draft.is_empty();
     let placeholder = placeholder_with_hint(lang, width, false, "").0;
@@ -239,7 +240,7 @@ pub(crate) fn inactive_composer(
     boxed.push_child(toolbar(
         state,
         view.as_ref(),
-        toolbar_width,
+        pane_width,
         t,
         &kit,
         layer,
@@ -1443,13 +1444,17 @@ fn toolbar(
     let locked = state.compose.creating.contains_key(owner);
     let mut controls = vec![attach_menu(state, t, kit, layer, keys, owner)];
     if let Some(view) = view {
+        // The focused composer keeps its own previous density; each unfocused pane remembers
+        // its own, so the focused toolbar's hysteresis cannot move an unfocused one.
+        let previous = if live {
+            state.compose.toolbar_density
+        } else {
+            keys.pane()
+                .and_then(|pane| state.pane_toolbar_density(&owner.workspace_id, pane))
+        };
         // Before the first layout the full toolbar is assumed; the next frame corrects it.
         let (density, model_width) = toolbar_width.map_or((Density::Full, 0.0), |width| {
-            density(
-                view,
-                width - actions_width - 8.0,
-                state.compose.toolbar_density,
-            )
+            density(view, width - actions_width - 8.0, previous)
         });
         let measured = toolbar_width.map(|_| density);
         let hidden_menu = (menu_is_open(state, ShellMenu::ComposerThinking, owner)
@@ -1457,15 +1462,28 @@ fn toolbar(
             && density.folded()
             || menu_is_open(state, ShellMenu::ComposerFeatures, owner)
                 && (density.folded() || !density.aggregate_toggles());
+        let changed = measured != previous;
         // Key the layout effect by step so consecutive resizes each commit their
         // density without remounting the actual controls or disturbing focus.
-        if live && (measured != state.compose.toolbar_density || hidden_menu) {
+        let commit = if live {
+            changed || hidden_menu
+        } else {
+            measured.is_some() && (changed || hidden_menu)
+        };
+        if commit {
+            let key = keys.get(&format!("composer-density-{density:?}-{hidden_menu}"));
+            let pane = keys.pane();
+            let workspace = owner.workspace_id.clone();
             left.push_child(
-                el().key(format!("composer-density-{density:?}-{hidden_menu}"))
+                el().key(key)
                     .pin(Some(0.0), None, None, Some(0.0))
                     .size(0.0, 0.0)
                     .on_mount(move |state: &mut State, tx| {
-                        state.compose.toolbar_density = measured;
+                        if live {
+                            state.compose.toolbar_density = measured;
+                        } else if let (Some(pane), Some(density)) = (pane, measured) {
+                            state.set_pane_toolbar_density(&workspace, pane, density);
+                        }
                         if hidden_menu {
                             set_open_menu(state, None);
                         } else {
@@ -2556,6 +2574,56 @@ mod tests {
         );
         assert!(rt.find("composer-thinking").is_some());
         assert!(rt.find("composer-mode").is_some());
+    }
+
+    #[test]
+    fn inactive_pane_density_ignores_the_focused_panes_hysteresis() {
+        use crate::composer::{Density, mock_agent_config};
+        use crate::state::PaneDirection::{Left, Right};
+
+        let mut state = State::default();
+        state.sidebar_open = false;
+        assert!(state.split_pane(Right));
+        assert!(state.focus_adjacent_pane(Left));
+        assert!(state.move_active_tab_to_adjacent_pane(Right));
+        state.agent_by_id_mut("agent-review").unwrap().config =
+            mock_agent_config("high", false, false);
+        assert_eq!(state.selected_agent, "agent-claude");
+        let group = match &state.selected_workspace_layout().unwrap().root {
+            crate::state::SplitNode::Group { id, .. } => *id,
+            _ => panic!("expected a split group"),
+        };
+        // The unfocused left pane is 312 pt wide (its 260 pt toolbar sits in the
+        // Tight/Compact hysteresis band); the focused right pane starts at 397 pt.
+        assert!(state.resize_split(group, &[312.0, 397.0]));
+        let mut rt = Runtime::new(state, crate::view, (714.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        assert_eq!(rt.presented("pane-0-composer-toolbar").unwrap().0[2], 260.0);
+        assert_eq!(rt.state.compose.toolbar_density, Some(Density::Tight));
+        assert!(rt.find("pane-0-composer-mode").is_some());
+        assert!(rt.find("pane-0-composer-thinking").is_some());
+
+        // Shrink only the focused pane (the left pane keeps its 312 pt width) until the
+        // focused toolbar folds to Compact.
+        rt.update(move |state, _| {
+            assert!(state.resize_split(group, &[312.0, 327.0]));
+        });
+        rt.set_viewport((644.0, 800.0), 1.0);
+        rt.frame(1.0 / 60.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.compose.toolbar_density, Some(Density::Compact));
+        assert_eq!(rt.presented("pane-0-composer-toolbar").unwrap().0[2], 260.0);
+        // The unfocused pane's own previous density and unchanged width keep it Tight.
+        assert!(rt.find("pane-0-composer-mode").is_some());
+        assert!(rt.find("pane-0-composer-thinking").is_some());
+        assert!(rt.find("pane-0-composer-model").is_some());
+        assert_eq!(
+            rt.state.pane_toolbar_density("ws-paseo", 0),
+            Some(Density::Tight)
+        );
     }
 
     #[test]

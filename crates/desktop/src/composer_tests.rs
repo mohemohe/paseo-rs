@@ -2294,8 +2294,20 @@ fn successful_image_fetch_replaces_a_failed_thumbnail() {
     assert!(thumbnail.image.as_ref().expect("fallback").wait().is_err());
     assert!(thumbnail.failed());
 
-    // Once the peer is back, showing the image or opening it requests the failed key again.
+    // A fresh failure waits before it is requested again.
     load_message_thumbnails(&mut state, Some("peer"), &entries);
+    assert!(drain(&received).is_empty());
+    // Once the peer is back and the delay has passed, showing the image requests the failed key
+    // again, and opening it replaces the failed thumbnail.
+    let failed_at = state.compose.message_thumbnails[&key]
+        .failed_at
+        .expect("failure time");
+    load_message_thumbnails_at(
+        &mut state,
+        Some("peer"),
+        &entries,
+        failed_at + FAILED_THUMBNAIL_RETRY + Duration::from_secs(1),
+    );
     assert!(matches!(
         drain(&received).as_slice(),
         [BridgeCommand::FetchMessageImage { server_id: Some(server), path: requested }]
@@ -2311,6 +2323,120 @@ fn successful_image_fetch_replaces_a_failed_thumbnail() {
     let thumbnail = &state.compose.message_thumbnails[&key];
     assert!(thumbnail.image.as_ref().expect("image").wait().is_ok());
     assert!(!thumbnail.failed());
+}
+
+#[test]
+fn successful_read_replaces_a_fallback_thumbnail_still_decoding() {
+    let (mut state, received) = live_state();
+    let path = "/shared/shot.png".to_owned();
+    let key = message_image_key(Some("peer"), &path);
+    let entries = [crate::state::TimelineEntry {
+        kind: TimelineKind::User,
+        images: vec![crate::timeline::MessageImage {
+            path: path.clone(),
+            id: "id".into(),
+            file_name: "shot.png".into(),
+        }],
+        ..Default::default()
+    }];
+    load_message_thumbnails(&mut state, Some("peer"), &entries);
+    assert!(matches!(
+        drain(&received).as_slice(),
+        [BridgeCommand::FetchMessageImage { .. }]
+    ));
+    finish_message_image(&mut state, Some("peer"), path.clone(), None);
+    // The fallback is decoding: it does not report failure yet, but is still a fallback.
+    let thumbnail = state.compose.message_thumbnails.get_mut(&key).unwrap();
+    assert!(thumbnail.fallback);
+    let pending = thumbnail.image.take();
+    assert!(!thumbnail.failed());
+
+    open_message_image(&mut state, Some("peer"), path.clone());
+    drain(&received);
+    finish_message_image(
+        &mut state,
+        Some("peer"),
+        path.clone(),
+        Some(include_bytes!("../tests/golden/default.png").to_vec()),
+    );
+    let thumbnail = &state.compose.message_thumbnails[&key];
+    assert!(thumbnail.image.as_ref().expect("image").wait().is_ok());
+    assert!(!thumbnail.failed());
+    assert!(!thumbnail.fallback);
+    drop(pending);
+}
+
+#[test]
+fn restored_queue_image_retries_a_failed_thumbnail() {
+    let (mut state, received) = live_state();
+    let path = "/remote/photo.png";
+    let key = message_image_key(crate::state::host_id(&state), path);
+    let image = state.compose.image_cache.load_scaled(
+        Arc::<[u8]>::from(&b"garbage"[..]),
+        THUMBNAIL_POINTS,
+        THUMBNAIL_SCALE,
+    );
+    assert!(image.wait().is_err());
+    state.compose.message_thumbnails.insert(
+        key,
+        Thumbnail {
+            pixels: image.pixels().clone(),
+            failure_reported: true,
+            fallback: true,
+            failed_at: Some(Instant::now() - FAILED_THUMBNAIL_RETRY - Duration::from_secs(1)),
+            image: Some(image),
+        },
+    );
+    restore_queue_image(&mut state);
+    assert!(matches!(
+        drain(&received).as_slice(),
+        [BridgeCommand::FetchMessageImage { path: requested, .. }] if requested == path
+    ));
+}
+
+#[test]
+fn failed_message_thumbnail_waits_before_retrying() {
+    let (mut state, received) = live_state();
+    let path = "/remote/shot.png".to_owned();
+    let key = message_image_key(None, &path);
+    let entries = [crate::state::TimelineEntry {
+        kind: TimelineKind::User,
+        images: vec![crate::timeline::MessageImage {
+            path: path.clone(),
+            id: "id".into(),
+            file_name: "shot.png".into(),
+        }],
+        ..Default::default()
+    }];
+    load_message_thumbnails(&mut state, None, &entries);
+    drain(&received);
+    finish_message_image(&mut state, None, path.clone(), None);
+    let thumbnail = &state.compose.message_thumbnails[&key];
+    assert!(thumbnail.image.as_ref().expect("fallback").wait().is_err());
+    assert!(thumbnail.failed());
+    let failed_at = thumbnail.failed_at.expect("failure time");
+
+    // Showing the message again within the retry delay leaves the failed image alone.
+    load_message_thumbnails(&mut state, None, &entries);
+    assert!(drain(&received).is_empty());
+    load_message_thumbnails_at(
+        &mut state,
+        None,
+        &entries,
+        failed_at + FAILED_THUMBNAIL_RETRY - Duration::from_secs(1),
+    );
+    assert!(drain(&received).is_empty());
+    // Once the delay has passed, the thumbnail is requested again.
+    load_message_thumbnails_at(
+        &mut state,
+        None,
+        &entries,
+        failed_at + FAILED_THUMBNAIL_RETRY + Duration::from_secs(1),
+    );
+    assert!(matches!(
+        drain(&received).as_slice(),
+        [BridgeCommand::FetchMessageImage { path: requested, .. }] if requested == &path
+    ));
 }
 
 #[test]

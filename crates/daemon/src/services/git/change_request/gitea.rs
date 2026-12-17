@@ -537,6 +537,31 @@ esac
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn rate_limit_without_status_line_is_deferred() {
+        use super::super::super::gitea::{StatusPoll, Tea};
+        use crate::services::change_requests::ResolvedChangeRequest;
+        let dir = tempfile::tempdir().unwrap();
+        let cli = super::super::fake_cli(dir.path(), "echo 'Too Many Requests' >&2\nexit 1");
+        let base = "https://rate-limit-497.example";
+        let poll = StatusPoll::begin(base).unwrap();
+        let tea = Tea {
+            program: &cli,
+            cwd: dir.path(),
+        };
+        let error = tea
+            .status_read(&poll)
+            .api::<Value>("login", "/repos/o/r")
+            .unwrap_err();
+        let cr = ResolvedChangeRequest {
+            forge: "gitea".into(),
+            url: format!("{base}/o/r/pulls/1"),
+        };
+        assert!(cr.gitea_deferred(&error), "{error}");
+        assert!(cr.gitea_paused_until().is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn submitted_review_includes_inline_comment() {
         let dir = tempfile::tempdir().unwrap();
         let cli = review_cli(dir.path());

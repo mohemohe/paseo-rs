@@ -61,8 +61,13 @@ pub(super) struct Resolver {
     parents: Cache<Option<Option<String>>>,
 }
 
-fn probe_key<'a>(host: &'a str, base: Option<&'a str>) -> &'a str {
-    base.unwrap_or(host)
+fn probe_key(host: &str, base: Option<&str>, repo: Option<&str>) -> String {
+    match (base, repo) {
+        (Some(base), _) => base.to_owned(),
+        // SSH probes accept a login only when the repository is reachable there.
+        (None, Some(repo)) => format!("ssh\0{host}\0{repo}"),
+        (None, None) => host.to_owned(),
+    }
 }
 
 impl Resolver {
@@ -124,9 +129,10 @@ impl Resolver {
             }
         }
         let base = super::gitea::remote_base(url);
+        let repo = super::forge::gitea_repo(url);
         self.probes
             .get(
-                probe_key(&resolved, base.as_deref()),
+                &probe_key(&resolved, base.as_deref(), repo.as_deref()),
                 |result, age| result.is_some() || age < RETRY,
                 || {
                     let cli = GhCli {
@@ -170,11 +176,26 @@ mod tests {
     fn probe_cache_is_per_installation() {
         let key = |url| {
             let base = super::super::gitea::remote_base(url);
-            probe_key("h", base.as_deref()).to_owned()
+            let repo = super::super::forge::gitea_repo(url);
+            probe_key("h", base.as_deref(), repo.as_deref())
         };
         let root = key("https://h/o/r");
         assert_eq!(root, key("https://h:443/other/repo.git"));
         assert_ne!(root, key("https://h:3000/o/r"));
         assert_ne!(root, key("https://h/gitea/o/r"));
+    }
+
+    #[test]
+    fn ssh_probe_cache_is_per_repository() {
+        let key = |url| {
+            let base = super::super::gitea::remote_base(url);
+            let repo = super::super::forge::gitea_repo(url);
+            probe_key("h", base.as_deref(), repo.as_deref())
+        };
+        let gitea = key("git@h:gitea/one.git");
+        let forgejo = key("git@h:forgejo/two.git");
+        assert_ne!(gitea, forgejo);
+        assert_ne!(gitea, key("h"));
+        assert_eq!(key("ssh://git@h/gitea/one.git"), gitea);
     }
 }

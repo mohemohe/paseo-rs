@@ -1209,9 +1209,13 @@ mod tests {
         static TEST_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
         let root = tempdir().unwrap();
         let path = root.path().canonicalize().unwrap().join("shared");
+        // Four completions spaced far enough apart that resetting the deadline
+        // after any of them would extend the total wait well past `wait`.
+        let step = Duration::from_millis(150);
+        let wait = Duration::from_millis(400);
         let fs = SearchFs {
-            timeout: Duration::from_millis(400),
-            wait: Duration::from_millis(150),
+            timeout: Duration::from_secs(5),
+            wait,
             ..SearchFs::default()
         };
         let waiters = Arc::new(Waiters {
@@ -1241,9 +1245,18 @@ mod tests {
         });
         let mut current = insert(TypeId::of::<i32>());
         for i in 0..4u32 {
-            while current.1.receiver_count() == 0 {
-                tokio::task::yield_now().await;
+            let subscribe_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+            while current.1.receiver_count() == 0 && !waiter.is_finished() {
+                assert!(
+                    tokio::time::Instant::now() < subscribe_deadline,
+                    "waiter did not subscribe within the bound"
+                );
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
+            if waiter.is_finished() {
+                break;
+            }
+            tokio::time::sleep(step).await;
             let _ = current
                 .1
                 .send(Some(Arc::new(i as i32) as Arc<dyn Any + Send + Sync>));
@@ -1254,15 +1267,15 @@ mod tests {
                 TypeId::of::<i32>()
             });
         }
-        let result = tokio::time::timeout(Duration::from_secs(2), waiter)
+        let result = tokio::time::timeout(Duration::from_secs(5), waiter)
             .await
             .unwrap()
             .unwrap();
         let elapsed = start.elapsed();
         drop(current);
         assert!(result.is_none());
-        assert!(elapsed >= Duration::from_millis(120), "{elapsed:?}");
-        assert!(elapsed < Duration::from_millis(300), "{elapsed:?}");
+        assert!(elapsed >= wait - Duration::from_millis(100), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(700), "{elapsed:?}");
     }
 
     #[tokio::test]

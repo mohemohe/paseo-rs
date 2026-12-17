@@ -867,6 +867,7 @@ pub enum BridgeCommand {
         agent_id: String,
         text: String,
         request_id: u64,
+        message_id: String,
     },
     /// Read the agent history, archived agents included.
     FetchHistory,
@@ -1141,12 +1142,14 @@ impl std::fmt::Debug for BridgeCommand {
                 server_id,
                 agent_id,
                 request_id,
+                message_id,
                 ..
             } => formatter
                 .debug_struct("SendRemoteMessage")
                 .field("server_id", server_id)
                 .field("agent_id", agent_id)
                 .field("request_id", request_id)
+                .field("message_id", message_id)
                 .finish_non_exhaustive(),
             Self::RefreshHistoryAgent { .. } => formatter.write_str("RefreshHistoryAgent"),
             Self::CollectDiagnostics { .. } => formatter.write_str("CollectDiagnostics(..)"),
@@ -7625,13 +7628,14 @@ async fn run_connected(
                             agent_id,
                             text,
                             request_id,
+                            message_id,
                         }) => {
                             let connector = checkout_connector.clone();
                             let events = events.clone();
                             let waker = waker.clone();
                             cache.host_tasks.spawn(async move {
                                 let result = remote_send_message(
-                                    &connector, &server_id, &agent_id, &text,
+                                    &connector, &server_id, &agent_id, &text, &message_id,
                                 )
                                 .await;
                                 emit(
@@ -12222,9 +12226,26 @@ async fn remote_agent_page(
     })
 }
 
+/// Upstream `AGENT_RUN_START_TIMEOUT_MS`
+/// (`packages/server/src/server/agent/agent-prompt.ts`): the daemon's outer bound on a run
+/// reaching "started" after dispatch. The desktop's send RPC timeout below leaves room for it.
+const AGENT_RUN_START_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Upstream `SEND_AGENT_MESSAGE_TIMEOUT_MS`
+/// (`packages/client/src/daemon-client-core.ts`): allow the daemon's 120-second run-start wait
+/// to finish and return its result.
+const SEND_AGENT_MESSAGE_TIMEOUT: Duration = Duration::from_secs(150);
+
+const _: () = assert!(SEND_AGENT_MESSAGE_TIMEOUT.as_secs() > AGENT_RUN_START_TIMEOUT.as_secs());
+
 /// The wire request for the remote view's plain-text message (`send_agent_message_request`,
 /// upstream 0.20.3): no images, attachments or active-turn override.
-fn remote_message_request(agent_id: &str, text: &str, request_id: &str) -> SessionInboundMessage {
+fn remote_message_request(
+    agent_id: &str,
+    text: &str,
+    request_id: &str,
+    message_id: &str,
+) -> SessionInboundMessage {
     SessionInboundMessage::SendAgentMessage(Box::new(
         paseo_protocol::SendAgentMessageRequestPayload {
             request_id: request_id.to_owned(),
@@ -12233,7 +12254,7 @@ fn remote_message_request(agent_id: &str, text: &str, request_id: &str) -> Sessi
             source_agent_id: None,
             source_agent_server_id: None,
             session_mode: None,
-            message_id: Some(crate::composer::client_message_id()),
+            message_id: Some(message_id.to_owned()),
             active_turn_behavior: None,
             images: None,
             attachments: None,
@@ -12246,6 +12267,7 @@ async fn remote_send_message(
     server_id: &str,
     agent_id: &str,
     text: &str,
+    message_id: &str,
 ) -> Result<(), String> {
     let lang = connector.lang.get();
     let mut client = host_client(connector, server_id).await?;
@@ -12253,13 +12275,9 @@ async fn remote_send_message(
         return Err(tr(lang, "接続先のホストが変更されました").into());
     }
     let request_id = new_request_id();
-    let message = remote_message_request(agent_id, text, &request_id);
+    let message = remote_message_request(agent_id, text, &request_id, message_id);
     let response = client
-        .request_with_timeout(
-            message,
-            &request_id,
-            bridge_composer::COMPOSER_REQUEST_TIMEOUT,
-        )
+        .request_with_timeout(message, &request_id, SEND_AGENT_MESSAGE_TIMEOUT)
         .await
         .map_err(|error| connected_host_error(lang, error))?;
     match response {
@@ -15432,16 +15450,13 @@ mod remote_agent_tests {
 
     #[test]
     fn remote_message_request_is_a_plain_send_agent_message() {
-        let message = remote_message_request("agent-review", "hello remote", "request-1");
+        let message = remote_message_request("agent-review", "hello remote", "request-1", "msg-1");
         let value = serde_json::to_value(message).unwrap();
         assert_eq!(value["type"], "send_agent_message_request");
         assert_eq!(value["requestId"], "request-1");
         assert_eq!(value["agentId"], "agent-review");
         assert_eq!(value["text"], "hello remote");
-        assert!(
-            value["messageId"].as_str().is_some_and(|id| !id.is_empty()),
-            "{value}"
-        );
+        assert_eq!(value["messageId"], "msg-1");
         for field in [
             "sourceAgentId",
             "sourceAgentServerId",
@@ -15458,6 +15473,12 @@ mod remote_agent_tests {
     }
 
     #[test]
+    fn remote_send_timeouts_match_upstream() {
+        assert_eq!(SEND_AGENT_MESSAGE_TIMEOUT, Duration::from_secs(150));
+        assert_eq!(AGENT_RUN_START_TIMEOUT, Duration::from_secs(120));
+    }
+
+    #[test]
     fn disconnected_remote_send_is_answered_with_a_failure() {
         let (commands, receiver) = std::sync::mpsc::channel();
         let (events, received) = std::sync::mpsc::channel();
@@ -15468,6 +15489,7 @@ mod remote_agent_tests {
                 agent_id: "agent-review".into(),
                 text: "hello".into(),
                 request_id: 7,
+                message_id: "msg-7".into(),
             })
             .unwrap();
         assert!(!drain_disconnected_commands(

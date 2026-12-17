@@ -1413,14 +1413,7 @@ impl GitPr {
         caps.and_then(|writes| writes.get(forge)) == Some(&false)
     }
 
-    // Adapt the legacy version fixtures in sidebar_tests to simulated server capabilities.
-    #[cfg(test)]
-    pub(crate) fn from_status(payload: &CheckoutPrStatusPayload, version: Option<&str>) -> Self {
-        let denied = BTreeMap::from([("gitea".into(), false), ("forgejo".into(), false)]);
-        Self::from_status_with_writes(payload, (version == Some("0.1.0")).then_some(&denied))
-    }
-
-    fn from_status_with_writes(
+    pub(crate) fn from_status_with_writes(
         payload: &CheckoutPrStatusPayload,
         caps: Option<&BTreeMap<String, bool>>,
     ) -> Self {
