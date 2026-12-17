@@ -56,8 +56,8 @@ const TOOLBAR_OVERHANG: f32 = 6.0;
 /// The default maximum rows of the composer input before it scrolls.
 const MAX_INPUT_ROWS: usize = 8;
 
-/// Key prefix for a composer's controls: the active composer keeps its bare keys, an
-/// unfocused pane's controls carry its pane id, and a remote composer carries its host.
+/// Key prefix for a composer's controls: a split pane's composer carries its pane id whether
+/// focused or not, and a remote composer carries its host.
 #[derive(Clone)]
 pub(super) struct Keys {
     pane: Option<u64>,
@@ -65,13 +65,6 @@ pub(super) struct Keys {
 }
 
 impl Keys {
-    fn active() -> Self {
-        Self {
-            pane: None,
-            remote_server: None,
-        }
-    }
-
     fn pane(id: Option<u64>) -> Self {
         Self {
             pane: id,
@@ -86,10 +79,10 @@ impl Keys {
         }
     }
 
-    fn for_owner(owner: &ComposerDraftKey) -> Self {
+    fn for_owner(owner: &ComposerDraftKey, pane: Option<u64>) -> Self {
         match owner.server_id.as_deref() {
             Some(server_id) => Self::remote(server_id),
-            None => Self::active(),
+            None => Self::pane(pane),
         }
     }
 
@@ -110,14 +103,20 @@ impl Keys {
 
 /// The composer column: pills, queue feedback, and the box. `toolbar_width` is the toolbar's
 /// width at the last layout, which picks how much of the toolbar shows.
-pub(crate) fn composer(state: &State, t: &Theme, chrome: super::Chrome, layer: &mut Vec<El>) -> El {
+pub(crate) fn composer(
+    state: &State,
+    t: &Theme,
+    chrome: super::Chrome,
+    layer: &mut Vec<El>,
+    pane: Option<u64>,
+) -> El {
     let Some(key) = state.selected_composer_key() else {
         return el();
     };
+    let keys = Keys::for_owner(&key, pane);
     if state.compose.fullscreen && !key.is_remote() {
-        return fullscreen::editor(state, t, chrome);
+        return fullscreen::editor(state, t, chrome, keys, &key);
     }
-    let keys = Keys::for_owner(&key);
     let toolbar_width = chrome.composer_toolbar;
     let kit = theme::kit(t.dark);
     let view = composer::controls_view(state);
@@ -181,7 +180,17 @@ pub(crate) fn composer(state: &State, t: &Theme, chrome: super::Chrome, layer: &
             keys.clone(),
         ));
     }
-    boxed.push_child(text_surface(state, t, creating, chrome, keys.clone(), &key));
+    boxed.push_child(text_surface(
+        state,
+        t,
+        creating,
+        chrome,
+        keys.clone(),
+        &key,
+        toolbar_width,
+        chrome.editor_rows,
+        true,
+    ));
     boxed.push_child(toolbar(
         state,
         view.as_ref(),
@@ -196,13 +205,13 @@ pub(crate) fn composer(state: &State, t: &Theme, chrome: super::Chrome, layer: &
     column.child(boxed)
 }
 
-/// An unfocused split pane's composer: the pane owner's own draft text or placeholder,
-/// attachment chips and a live toolbar whose controls target the pane's own agent, in the
-/// active composer's box and toolbar height. There is one live `TextArea` and one set of
-/// menus, so this surface displays the draft and its controls; pressing the text focuses the
-/// pane (swapping the active draft through `sync_composer_owner`) and then asks for keyboard
-/// focus on the real editor. An owner whose composer was fullscreen shows its own fullscreen
-/// panel instead (except for a remote composer, which never goes fullscreen).
+/// An unfocused split pane's composer: the pane owner's own draft in the same `TextArea` as
+/// the active composer, attachment chips and a live toolbar whose controls target the pane's
+/// own agent, in the pane's box and toolbar height. Pressing the text focuses the pane
+/// (swapping the active draft through `sync_composer_owner`) and its editor keeps the same
+/// owner-scoped key, so the click lands on that editor. An owner whose composer was fullscreen
+/// shows its own fullscreen panel instead (except for a remote composer, which never goes
+/// fullscreen).
 pub(crate) fn inactive_composer(
     state: &State,
     owner: &ComposerDraftKey,
@@ -214,27 +223,18 @@ pub(crate) fn inactive_composer(
     if !owner.is_remote() && state.compose.fullscreen_owners.contains(owner) {
         return fullscreen::inactive_editor(state, owner, id, t, chrome);
     }
-    let lang = state.settings.lang();
     let kit = theme::kit(t.dark);
     let view = composer::controls_view_for_agent(state, &owner.agent_id);
     let creating = state.compose.creating.contains_key(owner);
+    let keys = Keys::for_owner(owner, id);
     // Each pane's toolbar picks its density from its own width and its own previous density.
     // Until its first layout, assume the most folded width rather than borrowing the focused
     // composer's width.
     let pane_width = chrome.pane_toolbar_width(id);
-    let width = Some(pane_width.unwrap_or(0.0) - 2.0 * TOOLBAR_OVERHANG);
-    let draft = state.composer_text(owner);
-    let empty = draft.is_empty();
-    let placeholder = placeholder_with_hint(lang, width, false, "").0;
-    let display = if empty {
-        placeholder.to_owned()
-    } else {
-        draft.to_owned()
-    };
-    let area_key = super::pane_key(id, "composer-area");
+    let owner_press = owner.clone();
     let mut column = super::content_width(
         col()
-            .key(area_key)
+            .key(keys.get("composer-area"))
             .gap(10.0)
             .cursor(rune::Cursor::Text)
             // Act on the press itself, before the pane swap replaces this surface, so the
@@ -244,11 +244,12 @@ pub(crate) fn inactive_composer(
                 if let Some(id) = id {
                     state.focus_pane(id);
                 }
-                tx.focus(COMPOSER_INPUT_KEY, false);
+                let input_key = state.composer_input_key(&owner_press);
+                tx.focus(&input_key, false);
             }),
     );
     let mut boxed = col()
-        .key(super::pane_key(id, "composer-box"))
+        .key(keys.get("composer-box"))
         .role("form")
         .label("Prompt composer and submission controls")
         .w_full()
@@ -270,29 +271,20 @@ pub(crate) fn inactive_composer(
             attachments,
             creating,
             t,
-            Keys::pane(id),
+            keys.clone(),
         ));
     }
-    boxed.push_child(
-        row()
-            .key(super::pane_key(id, "composer-text"))
-            .w_full()
-            .min_h(46.0)
-            .items_start()
-            .child(
-                text(display)
-                    .key(super::pane_key(id, "composer-draft"))
-                    .font(type_scale::content())
-                    .color(if empty {
-                        t.foreground_extra_muted
-                    } else {
-                        t.foreground
-                    })
-                    .w_full()
-                    .wrap()
-                    .max_lines(MAX_INPUT_ROWS),
-            ),
-    );
+    boxed.push_child(text_surface(
+        state,
+        t,
+        creating,
+        chrome,
+        keys.clone(),
+        owner,
+        pane_width,
+        None,
+        false,
+    ));
     boxed.push_child(toolbar(
         state,
         view.as_ref(),
@@ -300,7 +292,7 @@ pub(crate) fn inactive_composer(
         t,
         &kit,
         layer,
-        Keys::pane(id),
+        keys,
         owner,
         false,
     ));
@@ -1210,6 +1202,7 @@ fn placeholder_with_hint(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn text_surface(
     state: &State,
     t: &Theme,
@@ -1217,26 +1210,31 @@ fn text_surface(
     chrome: super::Chrome,
     keys: Keys,
     owner: &ComposerDraftKey,
+    toolbar_width: Option<f32>,
+    editor_rows: Option<usize>,
+    live: bool,
 ) -> El {
     let lang = state.settings.lang();
-    let width = chrome.composer_toolbar;
     let kit = theme::composer_kit(t.dark);
+    let input_key = state.composer_input_key(owner);
     // The toolbar hangs into the box's padding on both sides; the text does not.
-    let width = width.map(|width| width - 2.0 * TOOLBAR_OVERHANG);
+    let width = toolbar_width.map(|width| width - 2.0 * TOOLBAR_OVERHANG);
     let focus_hint = crate::shortcuts::binding(crate::shortcuts::COMPOSER)
         .keys(&state.prefs)
         .map(|keys| crate::i18n::trf(lang, "{0}でフォーカス", &[&keys]))
         .unwrap_or_default();
+    let editor = state.composer_editor_snapshot(owner);
+    let focused = live && state.composer.focused;
     let (placeholder, hint) = placeholder_with_hint(
         lang,
         width,
-        !focus_hint.is_empty() && !state.composer.focused && state.composer.text.is_empty(),
+        !focus_hint.is_empty() && !focused && editor.text.is_empty(),
         &focus_hint,
     );
-    let (min_rows, max_rows) = chrome
-        .editor_rows
-        .map_or((1, MAX_INPUT_ROWS), |rows| (rows, rows));
-    let input = TextArea::new(&state.composer)
+    let (min_rows, max_rows) = editor_rows.map_or((1, MAX_INPUT_ROWS), |rows| (rows, rows));
+    let edit_owner = owner.clone();
+    let change_owner = owner.clone();
+    let input = TextArea::new(&editor)
         .plain()
         .auto_grow(min_rows, max_rows)
         .width(None)
@@ -1248,13 +1246,15 @@ fn text_surface(
         .return_inserts_newline(
             state.settings.send_shortcut == crate::preferences::SendShortcut::ModEnter,
         )
-        .on_edit(|state: &mut State| state.selected_composer_mut())
-        .on_change(State::composer_changed)
+        .on_edit(move |state: &mut State| state.composer_mut_for(&edit_owner))
+        .on_change(move |state: &mut State, tx: &mut Tx| {
+            state.composer_changed_for(&change_owner, tx)
+        })
         .on_submit(|state: &mut State, tx: &mut Tx| composer::submit(state, tx))
         .on_key_preview(composer_key_preview)
         .on_input_paste(composer::paste)
         .build(&kit)
-        .key(state.composer_input_key())
+        .key(input_key.clone())
         .grow(1.0)
         .shrink()
         .min_w(0.0);
@@ -1268,9 +1268,18 @@ fn text_surface(
     if chrome.window_width < 600.0 && !state.compose.fullscreen {
         surface = surface.pr(36.0);
     }
+    let lines = if live {
+        chrome.composer_lines
+    } else {
+        rune::memo::layout_with(&input_key, |rect| {
+            (rect[3] / type_scale::content().line_height).round() as usize
+        })
+        .unwrap_or(1)
+    };
     if !state.compose.fullscreen
+        && !state.compose.fullscreen_owners.contains(owner)
         && !owner.is_remote()
-        && !state.composer.text.is_empty()
+        && !editor.text.is_empty()
         && composer::can_expand(
             chrome.window_width,
             creating,
@@ -1278,10 +1287,10 @@ fn text_surface(
                 || state.command_center.is_some()
                 || state.compose.drop_hover
                 || completion::popup(state).is_some(),
-            chrome.composer_lines,
+            lines,
         )
     {
-        surface.push_child(fullscreen::toggle(lang, t, false));
+        surface.push_child(fullscreen::toggle(lang, t, false, keys.clone(), input_key));
     }
     if hint {
         surface.push_child(
@@ -1474,8 +1483,7 @@ fn density(view: &ControlsView, available: f32, current: Option<Density>) -> (De
     (Density::IconOnly, slot)
 }
 
-/// Focuses the unfocused pane whose toolbar button was clicked. The active composer's
-/// controls carry no pane id, so this is a no-op for them.
+/// Focuses the clicked composer's pane when it is not already focused.
 fn focus_toolbar_pane(state: &mut State, pane: Option<u64>) {
     if let Some(pane) = pane {
         state.focus_pane(pane);
@@ -2610,7 +2618,7 @@ mod tests {
         rt.click("pane-0-composer-model");
         rt.settle_all();
         assert_eq!(rt.state.selected_agent, "agent-review");
-        rt.click("composer-model-claude-sonnet-5-5");
+        rt.click("pane-0-composer-model-claude-sonnet-5-5");
         rt.settle_all();
         rt.frame(0.0);
 
@@ -2708,8 +2716,8 @@ mod tests {
             rt.find("pane-0-composer-mode").is_none(),
             "the narrow unfocused pane folds its mode control"
         );
-        assert!(rt.find("composer-thinking").is_some());
-        assert!(rt.find("composer-mode").is_some());
+        assert!(rt.find("pane-1-composer-thinking").is_some());
+        assert!(rt.find("pane-1-composer-mode").is_some());
     }
 
     #[test]
@@ -2835,8 +2843,8 @@ mod tests {
         rt.frame(0.0);
         assert_eq!(rt.state.selected_agent, "agent-review");
         assert_eq!(rt.state.open_menu, Some(ShellMenu::ComposerModel));
-        assert!(rt.find("composer-model-claude-sonnet-5-5").is_some());
-        rt.click("composer-model-claude-sonnet-5-5");
+        assert!(rt.find("pane-0-composer-model-claude-sonnet-5-5").is_some());
+        rt.click("pane-0-composer-model-claude-sonnet-5-5");
         rt.settle_all();
         rt.frame(0.0);
         let review = rt
@@ -2864,7 +2872,7 @@ mod tests {
         rt.frame(0.0);
         assert_eq!(rt.state.selected_agent, "agent-claude");
         assert_eq!(rt.state.open_menu, Some(ShellMenu::ComposerMode));
-        rt.click("composer-mode-plan");
+        rt.click("pane-1-composer-mode-plan");
         rt.settle_all();
         rt.frame(0.0);
         let claude = rt
@@ -2878,7 +2886,7 @@ mod tests {
     }
 
     #[test]
-    fn inactive_composer_clamps_long_drafts_to_eight_rows() {
+    fn both_split_panes_draw_their_composer_as_a_text_area() {
         use crate::state::ComposerDraftKey;
         use crate::state::PaneDirection::{Left, Right};
 
@@ -2899,13 +2907,108 @@ mod tests {
         let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
         rt.frame(0.0);
         rt.settle_all();
-        let (_, height) = rt
-            .presented("pane-0-composer-draft")
-            .expect("draft preview");
+        assert!(rt.find("pane-0-composer").is_some());
+        assert!(rt.find("pane-1-composer").is_some());
+        assert!(rt.find("pane-0-composer-draft").is_none());
+        assert!(rt.find("pane-1-composer-draft").is_none());
+        let inputs: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|el| el.key.as_deref() == Some("input") && el.role == "textbox")
+            .collect();
+        assert_eq!(inputs.len(), 2, "both panes render a real TextArea");
+        let input_text = |pane: &str| {
+            inputs
+                .iter()
+                .find(|el| el.path.split('/').any(|segment| segment == pane))
+                .and_then(|el| el.text.clone())
+        };
+        assert!(
+            input_text("pane-0")
+                .as_deref()
+                .is_some_and(|text| text.starts_with("line 1")),
+            "the unfocused pane's TextArea shows its own draft"
+        );
+        assert_eq!(input_text("pane-1").as_deref(), Some("right draft"));
         let line = type_scale::content().line_height;
+        let height = rt.presented("pane-0-composer").expect("left composer").0[3];
         assert!(
             height <= 8.0 * line + 1.0,
             "a 20-line draft should clamp to 8 rows: {height} pt (line {line} pt)"
         );
+    }
+
+    #[test]
+    fn clicking_an_unfocused_composer_focuses_its_own_editor() {
+        use crate::state::ComposerDraftKey;
+        use crate::state::PaneDirection::{Left, Right};
+        use rune::{Key, KeyEvent};
+
+        let mut state = State::default();
+        assert!(state.split_pane(Right));
+        assert!(state.focus_adjacent_pane(Left));
+        assert!(state.move_active_tab_to_adjacent_pane(Right));
+        let left_owner = ComposerDraftKey::new("ws-paseo", "agent-review");
+        let right_owner = ComposerDraftKey::new("ws-paseo", "agent-claude");
+        state.set_composer_text(&left_owner, "left draft".to_owned());
+        state.set_composer_text(&right_owner, "right draft".to_owned());
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        assert_eq!(rt.state.selected_agent, "agent-claude");
+
+        rt.click("pane-0-composer");
+        rt.settle_all();
+        rt.frame(0.0);
+        assert_eq!(rt.state.selected_agent, "agent-review");
+        assert_eq!(rt.state.composer.text, "left draft");
+        let editor = rt
+            .elements()
+            .into_iter()
+            .find(|el| el.key.as_deref() == Some("pane-0-composer"))
+            .expect("left composer editor")
+            .path;
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|el| el.focused && el.path.starts_with(&editor)),
+            "clicking the unfocused TextArea focuses its editor"
+        );
+
+        rt.key(KeyEvent::from(Key::Text("!".into())));
+        rt.frame(0.0);
+        assert_eq!(rt.state.composer_text(&left_owner), "left draft!");
+        assert_eq!(rt.state.composer_text(&right_owner), "right draft");
+        assert_eq!(rt.state.composer.text, "left draft!");
+    }
+
+    #[test]
+    fn unfocused_pane_edit_does_not_change_another_drafts() {
+        use crate::state::ComposerDraftKey;
+        use crate::state::PaneDirection::{Left, Right};
+
+        let mut state = State::default();
+        assert!(state.split_pane(Right));
+        assert!(state.focus_adjacent_pane(Left));
+        assert!(state.move_active_tab_to_adjacent_pane(Right));
+        let left_owner = ComposerDraftKey::new("ws-paseo", "agent-review");
+        let right_owner = ComposerDraftKey::new("ws-paseo", "agent-claude");
+        state.set_composer_text(&left_owner, "left draft".to_owned());
+        state.set_composer_text(&right_owner, "right draft".to_owned());
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        assert_eq!(rt.state.selected_agent, "agent-claude");
+        rt.update(|state, tx| {
+            assert_eq!(state.composer.text, "right draft");
+            state.composer_mut_for(&left_owner).insert("!");
+            assert_eq!(state.composer.text, "right draft");
+            state.composer_changed_for(&left_owner, tx);
+            assert_eq!(state.composer.text, "right draft");
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.composer_text(&left_owner), "left draft!");
+        assert_eq!(rt.state.composer_text(&right_owner), "right draft");
+        assert_eq!(rt.state.composer.text, "right draft");
     }
 }

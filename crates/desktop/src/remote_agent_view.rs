@@ -177,7 +177,9 @@ pub(crate) fn panel(
                 .px(4.0),
         ));
     }
-    composer_column.push_child(crate::view::composer::composer(state, t, chrome, layer));
+    composer_column.push_child(crate::view::composer::composer(
+        state, t, chrome, layer, None,
+    ));
     body.push_child(
         col()
             .w_full()

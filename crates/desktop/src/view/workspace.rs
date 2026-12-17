@@ -814,7 +814,7 @@ fn draft_pane(
         .gap(12.0)
         .items_center()
         .child(conversation)
-        .child(super::composer::composer(state, t, chrome, layer));
+        .child(super::composer::composer(state, t, chrome, layer, id));
     if matches!(
         state.active_tab,
         ActiveTab::Other(WorkspaceTab::NewWorkspace { .. })

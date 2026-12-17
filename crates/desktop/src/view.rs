@@ -86,14 +86,17 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let kit = theme::kit(t.dark);
     let insets = cx.chrome_insets();
     let line = theme::type_scale::content().line_height;
-    let input_key = state.composer_input_key();
+    let input_key = state
+        .selected_composer_key()
+        .map(|owner| state.composer_input_key(&owner));
     let text_key = state.composer_key("composer-text");
     let toolbar_key = state.composer_key("composer-toolbar");
     let chrome = Chrome {
         window_width: cx.window_size().0,
         // Rune's plain TextArea has zero padding and auto-grows with wrapped lines.
-        composer_lines: cx
-            .layout_with(&input_key, move |rect| (rect[3] / line).round() as usize)
+        composer_lines: input_key
+            .as_deref()
+            .and_then(|key| cx.layout_with(key, move |rect| (rect[3] / line).round() as usize))
             .unwrap_or(1),
         editor_rows: state.compose.fullscreen.then(|| {
             cx.layout_with(&text_key, move |rect| (rect[3] / line).floor() as usize)
@@ -153,10 +156,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             .layout_with("paseo-root", |rect| is_compact(rect[2]))
             .unwrap_or(false);
         let box_key = state.composer_key("composer-box");
-        let prefix = match &state.remote_agent {
-            Some(view) => format!("remote-composer-{}-", view.server_id),
-            None => String::new(),
-        };
+        let prefix = state.composer_key("");
         layer.push(composer::autocomplete(
             state.settings.lang(),
             popup,

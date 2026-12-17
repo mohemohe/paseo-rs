@@ -12,14 +12,14 @@ static MINIMIZE: Icon = Icon {
     body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M4 14h6v6m0-6-7 7M20 10h-6V4m0 6 7-7"/>"#,
 };
 
-pub(super) fn toggle(lang: Lang, t: &Theme, fullscreen: bool) -> El {
+pub(super) fn toggle(lang: Lang, t: &Theme, fullscreen: bool, keys: Keys, input_key: String) -> El {
     let (key, label, glyph) = if fullscreen {
         ("composer-collapse", tr(lang, "全画面表示を終了"), &MINIMIZE)
     } else {
         ("composer-expand", tr(lang, "全画面表示"), &MAXIMIZE)
     };
     let button = el()
-        .key(key)
+        .key(keys.get(key))
         .role("button")
         .label(label)
         .help(label)
@@ -32,7 +32,7 @@ pub(super) fn toggle(lang: Lang, t: &Theme, fullscreen: bool) -> El {
         .child(icon(glyph, metrics::ICON_MD).color(t.foreground_muted))
         .on_press_tx(move |state: &mut State, tx| {
             state.compose.fullscreen = !fullscreen;
-            tx.focus(COMPOSER_INPUT_KEY, false);
+            tx.focus(&input_key, false);
         });
     if fullscreen {
         button.self_end()
@@ -42,9 +42,9 @@ pub(super) fn toggle(lang: Lang, t: &Theme, fullscreen: bool) -> El {
 }
 
 /// The fullscreen composer of an unfocused pane, mirroring `editor()`: the same pinned panel,
-/// toggle and send silhouette, but with the pane's own draft text (no live `TextArea`) and keys
-/// scoped to the pane. Pressing the body focuses the pane (restoring its fullscreen state);
-/// pressing the toggle leaves its fullscreen state without focusing the pane.
+/// toggle, send silhouette and keyed `TextArea` with the pane's own draft and keys scoped to
+/// the pane. Pressing the body focuses the pane (restoring its fullscreen state); pressing
+/// the toggle leaves its fullscreen state without focusing the pane.
 pub(super) fn inactive_editor(
     state: &State,
     owner: &ComposerDraftKey,
@@ -53,44 +53,13 @@ pub(super) fn inactive_editor(
     chrome: super::super::Chrome,
 ) -> El {
     let lang = state.settings.lang();
-    let keys = Keys::pane(id);
+    let keys = Keys::for_owner(owner, id);
     let pane_width = chrome.pane_toolbar_width(id);
-    let width = Some(pane_width.unwrap_or(0.0) - 2.0 * TOOLBAR_OVERHANG);
-    let draft = state.composer_text(owner);
-    let empty = draft.is_empty();
-    let placeholder = placeholder_with_hint(lang, width, false, "").0;
-    let display = if empty {
-        placeholder.to_owned()
-    } else {
-        draft.to_owned()
-    };
-    let body = col()
-        .key(keys.get("composer-text"))
-        .w_full()
-        .min_h(46.0)
-        .grow(1.0)
-        .cursor(rune::Cursor::Text)
-        // Act on the press itself, before the pane swap replaces this surface, so the focus
-        // request lands on the real editor in the same interaction.
-        .press_on_down()
-        .on_press_tx(move |state: &mut State, tx: &mut Tx| {
-            if let Some(id) = id {
-                state.focus_pane(id);
-            }
-            tx.focus(COMPOSER_INPUT_KEY, false);
-        })
-        .child(
-            text(display)
-                .key(keys.get("composer-draft"))
-                .font(type_scale::content())
-                .color(if empty {
-                    t.foreground_extra_muted
-                } else {
-                    t.foreground
-                })
-                .w_full()
-                .wrap(),
-        );
+    let text_key = keys.get("composer-text");
+    let line = type_scale::content().line_height;
+    let rows = rune::memo::layout_with(&text_key, move |rect| (rect[3] / line).floor() as usize)
+        .unwrap_or(1)
+        .max(1);
     col()
         .key(keys.get("composer-box"))
         .role("form")
@@ -100,7 +69,21 @@ pub(super) fn inactive_editor(
         .padding(16.0)
         .gap(12.0)
         .child(inactive_toggle(lang, t, owner, keys.clone()))
-        .child(body)
+        .child(
+            text_surface(
+                state,
+                t,
+                false,
+                chrome,
+                keys.clone(),
+                owner,
+                pane_width,
+                Some(rows),
+                false,
+            )
+            .h(0.0)
+            .grow(1.0),
+        )
         .child(
             send_silhouette(t)
                 .key(keys.get("composer-send-silhouette"))
@@ -143,25 +126,38 @@ fn inactive_toggle(lang: Lang, t: &Theme, owner: &ComposerDraftKey, keys: Keys) 
 }
 
 // Keep the same keyed TextArea and its edit callbacks. Only the presentation changes.
-pub(super) fn editor(state: &State, t: &Theme, chrome: super::super::Chrome) -> El {
+pub(super) fn editor(
+    state: &State,
+    t: &Theme,
+    chrome: super::super::Chrome,
+    keys: Keys,
+    owner: &ComposerDraftKey,
+) -> El {
     let lang = state.settings.lang();
-    let Some(owner) = state.selected_composer_key() else {
-        return el();
-    };
-    let keys = Keys::active();
+    let input_key = state.composer_input_key(owner);
     let mut panel = col()
-        .key("composer-box")
+        .key(keys.get("composer-box"))
         .role("form")
         .label(tr(lang, "全画面表示"))
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(t.surface1)
         .padding(16.0)
         .gap(12.0)
-        .child(toggle(lang, t, true))
+        .child(toggle(lang, t, true, keys.clone(), input_key))
         .child(
-            text_surface(state, t, false, chrome, keys.clone(), &owner)
-                .h(0.0)
-                .grow(1.0),
+            text_surface(
+                state,
+                t,
+                false,
+                chrome,
+                keys.clone(),
+                owner,
+                chrome.composer_toolbar,
+                chrome.editor_rows,
+                true,
+            )
+            .h(0.0)
+            .grow(1.0),
         );
     if let Some(notice) = composer::selected_notice(state) {
         panel.push_child(

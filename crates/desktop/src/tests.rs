@@ -1396,7 +1396,7 @@ fn all_named_scenes_are_registered_and_render_deterministically() {
             assert!(rt.find("pane-1-workspace-tabs").is_some());
             assert!(rt.find("pane-0-timeline-scroll").is_some());
             assert!(rt.find("plugin-counter-panel").is_some());
-            assert!(rt.find("composer-box").is_some());
+            assert!(rt.find("pane-0-composer-box").is_some());
             continue;
         }
         if name.starts_with("schedules-") {
@@ -1756,7 +1756,7 @@ fn split_panes_focus_before_click_and_keep_menus_local() {
     assert!(rt.find("pane-0-browser-tab").is_some());
     assert!(rt.find("plugin-counter-panel").is_some());
     rt.click("pane-0-tab-agent-claude");
-    assert!(rt.find("composer-box").is_some());
+    assert!(rt.find("pane-0-composer-box").is_some());
 }
 
 #[test]
