@@ -1110,9 +1110,15 @@ impl Density {
     }
 }
 
+const PILL_CHROME: f32 = 8.0 * 2.0 + metrics::ICON_MD + 4.0;
+
+fn compact_pill_width(label: &str) -> f32 {
+    PILL_CHROME + rune::text::measure(label, &[], type_scale::base(), None).0
+}
+
 /// A labelled control's width: padding, glyph, gap, label and, with a caret, gap and caret.
 fn labelled_width(label: &str, caret: bool) -> f32 {
-    let chrome = 8.0 * 2.0 + metrics::ICON_MD + 4.0;
+    let chrome = PILL_CHROME;
     let font = type_scale::base();
     // Preserve the existing 14 pt breakpoints, including when settings fold into the model menu.
     let width = if font.size == type_scale::BASE.size {
@@ -1501,7 +1507,7 @@ fn model_menu(
             .key(format!("composer-model-{}", glyph.name))
             .color(t.foreground_muted),
         if density == Density::Compact {
-            view.compact_model_label(model_width, |label| labelled_width(label, false))
+            view.compact_model_label(model_width, compact_pill_width)
         } else {
             view.model_label.clone()
         },
@@ -2011,6 +2017,21 @@ mod tests {
         rt.click(&format!("composer-autocomplete-{index}"));
         assert_eq!(rt.state.composer.text, format!("\"{path}\""));
         assert!(crate::completion::popup(&rt.state).is_none());
+    }
+
+    #[test]
+    fn t6_compact_effort_uses_rendered_width() {
+        let mut view = super::composer::controls_view(&State::default()).unwrap();
+        view.model_label = "iiiiiiiiiiiiiiii".into();
+        let combined = format!("{} {}", view.model_label, view.thinking_label().unwrap());
+        let measured =
+            super::PILL_CHROME + rune::text::measure(&combined, &[], type_scale::base(), None).0;
+        let estimate = super::labelled_width(&combined, false);
+        assert!(measured < estimate);
+        assert_eq!(
+            view.compact_model_label((estimate + measured) / 2.0, super::compact_pill_width),
+            combined
+        );
     }
 
     #[test]
