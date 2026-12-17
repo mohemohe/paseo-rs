@@ -381,7 +381,7 @@ fn note_activity(
 fn observe(
     program: &Path,
     request: MergeRequest,
-    seen: &HashSet<String>,
+    seen: Option<&HashSet<String>>,
 ) -> Result<ChangeRequestSnapshotData, String> {
     let mut api = Api {
         program,
@@ -432,7 +432,7 @@ fn observe(
         .flatten()
         .filter_map(|note| {
             note_activity(note, mr.web_url.as_deref().unwrap_or(&url), |id| {
-                if seen.contains(id) {
+                if seen.is_none_or(|known| known.contains(id)) {
                     return String::new();
                 }
                 count
@@ -456,11 +456,11 @@ fn observe(
 pub(super) async fn fetch(
     program: &Path,
     url: &str,
-    seen: Arc<HashSet<String>>,
+    seen: Option<Arc<HashSet<String>>>,
 ) -> Result<ChangeRequestSnapshotData, String> {
     let request = MergeRequest::parse(url)?;
     let program = program.to_owned();
-    tokio::task::spawn_blocking(move || observe(&program, request, &seen))
+    tokio::task::spawn_blocking(move || observe(&program, request, seen.as_deref()))
         .await
         .map_err(|err| err.to_string())?
 }
@@ -548,7 +548,7 @@ esac
 "#,
         );
         let url = "https://gitlab.com/group/proj/-/merge_requests/7";
-        let read = |seen| observe(&cli, MergeRequest::parse(url).unwrap(), &seen).unwrap();
+        let read = |seen| observe(&cli, MergeRequest::parse(url).unwrap(), Some(&seen)).unwrap();
         let first = read(HashSet::new());
         assert_eq!(
             first.activity[0].message,
@@ -583,7 +583,7 @@ esac
 "#,
         );
         let url = "https://host/gitlab/group/proj/-/merge_requests/7";
-        let data = observe(&cli, MergeRequest::parse(url).unwrap(), &HashSet::new()).unwrap();
+        let data = observe(&cli, MergeRequest::parse(url).unwrap(), None).unwrap();
         assert_eq!(data.activity[0].url, format!("{url}#note_1"));
     }
 }

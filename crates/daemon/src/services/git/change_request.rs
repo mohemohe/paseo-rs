@@ -240,6 +240,8 @@ pub(crate) struct ForgeChangeRequests {
     github: GithubChangeRequests,
     glab: PathBuf,
     tea: PathBuf,
+    gitlab_polls: Mutex<HashSet<String>>,
+    review_caches: Mutex<HashMap<String, gitea::ReviewCache>>,
 }
 
 impl ForgeChangeRequests {
@@ -248,12 +250,23 @@ impl ForgeChangeRequests {
             github: GithubChangeRequests::new(gh),
             glab,
             tea,
+            gitlab_polls: Mutex::default(),
+            review_caches: Mutex::default(),
         }
     }
 }
 
 impl ChangeRequestFetcher for ForgeChangeRequests {
     fn paused_until(&self, cr: &ResolvedChangeRequest) -> Option<tokio::time::Instant> {
+        // The worker checks pauses immediately before fetch_known only on
+        // established watches. Registration skips this check, including when
+        // both reads would otherwise carry an empty set of activity IDs.
+        if cr.forge == "gitlab" {
+            self.gitlab_polls
+                .lock()
+                .expect("GitLab polls")
+                .insert(cr.url.clone());
+        }
         if cr.forge != "github" {
             return None;
         }
@@ -315,9 +328,29 @@ impl ChangeRequestFetcher for ForgeChangeRequests {
         let url = cr.url.clone();
         match cr.forge.as_str() {
             "github" => self.github.fetch_known(url, seen),
-            "gitlab" => Box::pin(async move { gitlab::fetch(&self.glab, &url, seen).await }),
+            "gitlab" => {
+                let poll = self.gitlab_polls.lock().expect("GitLab polls").remove(&url);
+                let known = (poll || !seen.is_empty()).then_some(seen);
+                Box::pin(async move { gitlab::fetch(&self.glab, &url, known).await })
+            }
             "gitea" | "forgejo" | "codeberg" => {
-                Box::pin(async move { gitea::fetch(&self.tea, &url).await })
+                Box::pin(async move {
+                    // Observations are serialized by canonical URL. Keep CLI I/O
+                    // outside the lock so unrelated watches can run concurrently.
+                    let mut cache = {
+                        let mut caches = self.review_caches.lock().expect("Gitea reviews");
+                        caches.retain(|_, cache| cache.has_fresh_entries());
+                        caches.remove(&url).unwrap_or_default()
+                    };
+                    let data = gitea::fetch(&self.tea, &url, seen, &mut cache).await?;
+                    if data.snapshot.state == RequestState::Open && cache.has_fresh_entries() {
+                        self.review_caches
+                            .lock()
+                            .expect("Gitea reviews")
+                            .insert(url, cache);
+                    }
+                    Ok(data)
+                })
             }
             _ => Box::pin(async { Err(INVALID_URL.into()) }),
         }
