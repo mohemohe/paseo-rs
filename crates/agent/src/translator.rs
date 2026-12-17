@@ -4555,6 +4555,10 @@ impl TimelineAssembler {
         if discarded_envelope_from.is_some() {
             suppress_snapshot_notifications(&mut fragments);
         }
+        let assistant_fragment_count = fragments
+            .iter()
+            .filter(|(kind, _)| *kind == FragmentKind::Assistant)
+            .count();
         let snapshot_text = discarded_envelope_from.map(|_| {
             fragments
                 .iter()
@@ -4618,16 +4622,11 @@ impl TimelineAssembler {
             }
         }
         if let (Some(start), Some(snapshot_text)) = (discarded_envelope_from, snapshot_text) {
-            // The snapshot arrived stripped of the notification; compare the whole
-            // snapshot text with what was actually emitted so only new trailing text
-            // is shown, regardless of how the snapshot splits its blocks.
-            let emitted = state
-                .blocks
-                .iter()
-                .filter_map(|slot| slot.as_ref())
-                .filter(|block| block.kind == FragmentKind::Assistant)
-                .map(|block| block.text.get(..block.emitted).unwrap_or(&block.text))
-                .collect::<String>();
+            // The snapshot arrived stripped of the notification. A single assistant
+            // fragment is a block-scoped snapshot: map it to its block by receive
+            // order and compare against that block's emitted prefix. Two or more
+            // fragments are a full (possibly re-split) snapshot: compare the joined
+            // snapshot text against the whole emitted text.
             let last_target = state.blocks.iter().enumerate().rev().find_map(|(i, slot)| {
                 (i >= start
                     && slot
@@ -4635,40 +4634,68 @@ impl TimelineAssembler {
                         .is_some_and(|block| block.kind == FragmentKind::Assistant))
                 .then_some(i)
             });
-            let (matched, target) = if snapshot_text.starts_with(emitted.as_str()) {
-                (emitted.len(), last_target)
-            } else if let Some((index, prefix_len)) =
-                state.blocks.iter().enumerate().rev().find_map(|(i, slot)| {
-                    let block = slot.as_ref()?;
-                    if block.kind != FragmentKind::Assistant || block.emitted == 0 {
-                        return None;
+            match assistant_fragment_count {
+                0 => {}
+                1 => {
+                    let target = state
+                        .blocks
+                        .iter()
+                        .position(|slot| {
+                            slot.as_ref().is_some_and(|block| {
+                                block.kind == FragmentKind::Assistant && !block.snapshot_applied
+                            })
+                        })
+                        .or(last_target);
+                    if let Some(block) = target
+                        .and_then(|i| state.blocks.get_mut(i))
+                        .and_then(Option::as_mut)
+                    {
+                        let prefix = block.text.get(..block.emitted).unwrap_or(&block.text);
+                        let matched = common_prefix_len(prefix, &snapshot_text);
+                        let tail = &snapshot_text[matched..];
+                        if !tail.is_empty() {
+                            block.text.push_str(tail);
+                            block.emitted = block.text.len();
+                            output.push(timeline(
+                                AgentTimelineItem::AssistantMessage {
+                                    text: tail.to_string(),
+                                    message_id: Some(message_id.to_string()),
+                                },
+                                None,
+                            ));
+                        }
+                        block.snapshot_applied = true;
                     }
-                    let prefix = block.text.get(..block.emitted)?;
-                    snapshot_text
-                        .starts_with(prefix)
-                        .then_some((i, prefix.len()))
-                })
-            {
-                // A block-scoped snapshot only carries one block, so reconcile
-                // against that block's emitted prefix instead of the whole message.
-                (prefix_len, Some(index))
-            } else {
-                (common_prefix_len(&emitted, &snapshot_text), last_target)
-            };
-            let tail = &snapshot_text[matched..];
-            if !tail.is_empty()
-                && let Some(Some(block)) = target.and_then(|i| state.blocks.get_mut(i))
-            {
-                block.text.push_str(tail);
-                block.emitted = block.text.len();
-                block.snapshot_applied = true;
-                output.push(timeline(
-                    AgentTimelineItem::AssistantMessage {
-                        text: tail.to_string(),
-                        message_id: Some(message_id.to_string()),
-                    },
-                    None,
-                ));
+                }
+                _ => {
+                    let emitted = state
+                        .blocks
+                        .iter()
+                        .filter_map(|slot| slot.as_ref())
+                        .filter(|block| block.kind == FragmentKind::Assistant)
+                        .map(|block| block.text.get(..block.emitted).unwrap_or(&block.text))
+                        .collect::<String>();
+                    let matched = common_prefix_len(&emitted, &snapshot_text);
+                    let tail = &snapshot_text[matched..];
+                    if !tail.is_empty()
+                        && let Some(Some(block)) = last_target.and_then(|i| state.blocks.get_mut(i))
+                    {
+                        block.text.push_str(tail);
+                        block.emitted = block.text.len();
+                        output.push(timeline(
+                            AgentTimelineItem::AssistantMessage {
+                                text: tail.to_string(),
+                                message_id: Some(message_id.to_string()),
+                            },
+                            None,
+                        ));
+                    }
+                    for slot in state.blocks.iter_mut().flatten() {
+                        if slot.kind == FragmentKind::Assistant {
+                            slot.snapshot_applied = true;
+                        }
+                    }
+                }
             }
         }
         state
@@ -7030,6 +7057,55 @@ mod tests {
         let mut texts = assistant_texts(&events);
         texts.extend(assistant_texts(&snapshot));
         assert_eq!(texts.concat(), "ABCDEF");
+    }
+
+    #[test]
+    fn late_block_snapshot_maps_to_block_by_receive_order() {
+        let mut assembler = TimelineAssembler::default();
+        let mut events = Vec::new();
+        for event in [
+            json!({"type":"message_start","message":{"id":"m"}}),
+            text_delta(0, "AB"),
+            json!({"type":"content_block_stop","index":0}),
+            text_delta(1, "A<task-notification>本体"),
+            json!({"type":"content_block_stop","index":1}),
+            json!({"type":"message_stop"}),
+        ] {
+            events.extend(assembler.consume_stream_event(&event));
+        }
+        let first = assembler.consume_snapshot("m", &[json!({"type":"text","text":"AB"})]);
+        assert!(assistant_texts(&first).is_empty());
+        let second = assembler.consume_snapshot("m", &[json!({"type":"text","text":"ABA!"})]);
+        assert_eq!(assistant_texts(&second).concat(), "BA!");
+        events.extend(first);
+        events.extend(second);
+        assert_eq!(assistant_texts(&events).concat(), "ABABA!");
+    }
+
+    #[test]
+    fn late_partial_multi_block_snapshot_does_not_repeat_emitted_blocks() {
+        let mut assembler = TimelineAssembler::default();
+        let mut events = Vec::new();
+        for event in [
+            json!({"type":"message_start","message":{"id":"m"}}),
+            text_delta(0, "AB"),
+            json!({"type":"content_block_stop","index":0}),
+            text_delta(1, "CD"),
+            json!({"type":"content_block_stop","index":1}),
+            text_delta(2, "EF<task-notification>本体"),
+            json!({"type":"content_block_stop","index":2}),
+            json!({"type":"message_stop"}),
+        ] {
+            events.extend(assembler.consume_stream_event(&event));
+        }
+        let snapshot = assembler.consume_snapshot(
+            "m",
+            &[
+                json!({"type":"text","text":"AB"}),
+                json!({"type":"text","text":"CD"}),
+            ],
+        );
+        assert!(assistant_texts(&snapshot).is_empty());
     }
 
     #[test]
