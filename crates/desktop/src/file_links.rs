@@ -406,9 +406,13 @@ fn normalize_token(value: &str) -> Option<String> {
 }
 
 pub(crate) fn is_absolute_link_path(value: &str) -> bool {
+    value.starts_with('/') || is_windows_absolute_path(value)
+}
+
+/// Windows host path syntax: a drive-letter (`C:/...`, `C:\...`) or UNC (`\\server\share`) path.
+fn is_windows_absolute_path(value: &str) -> bool {
     let bytes = value.as_bytes();
-    value.starts_with('/')
-        || value.starts_with("\\\\")
+    value.starts_with("\\\\")
         || (bytes.len() >= 3
             && bytes[0].is_ascii_alphabetic()
             && bytes[1] == b':'
@@ -664,15 +668,120 @@ pub(crate) fn collapse_path(path: &Path) -> PathBuf {
     collapsed
 }
 
+/// Splits a normalized (`/`-separated) Windows absolute path into its root (`C:/` or
+/// `//server/share`) and the remaining `/`-separated path.
+fn split_windows_root(value: &str) -> Option<(String, &str)> {
+    if let Some(after) = value.strip_prefix("//") {
+        let mut parts = after.splitn(3, '/');
+        let server = parts.next().filter(|part| !part.is_empty())?;
+        let share = parts.next().filter(|part| !part.is_empty())?;
+        let prefix_len = server.len() + 1 + share.len();
+        let rest = after.get(prefix_len..).unwrap_or("");
+        let rest = rest.strip_prefix('/').unwrap_or(rest);
+        Some((format!("//{server}/{share}"), rest))
+    } else {
+        let bytes = value.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'/'
+        {
+            Some((format!("{}/", &value[..2]), &value[3..]))
+        } else {
+            None
+        }
+    }
+}
+
+/// Collapses `.` and `..` in a `/`-separated Windows absolute path, keeping its root
+/// (`C:/` or `//server/share`) intact.
+fn collapse_windows_path(value: &str) -> Option<String> {
+    let (root, rest) = split_windows_root(value)?;
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in rest.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+    Some(if segments.is_empty() {
+        root
+    } else if root.ends_with('/') {
+        format!("{root}{}", segments.join("/"))
+    } else {
+        format!("{root}/{}", segments.join("/"))
+    })
+}
+
+/// Resolves `path` under Windows host rules even when the client runs on another OS: drive and
+/// UNC paths are absolute, and relative paths join `workspace` with `/` separators.
+fn resolve_windows_path(workspace: Option<&str>, path: &str) -> Option<PathBuf> {
+    let trimmed = path.trim();
+    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+        return None;
+    }
+    let workspace = workspace.map(str::trim).filter(|value| !value.is_empty());
+    let path_windows = is_windows_absolute_path(trimmed);
+    let workspace_windows = workspace.is_some_and(is_windows_absolute_path);
+    if !path_windows && !workspace_windows {
+        return None;
+    }
+    if path_windows {
+        let normalized = trimmed.replace('\\', "/");
+        return collapse_windows_path(&normalized).map(PathBuf::from);
+    }
+    let workspace = workspace?.replace('\\', "/");
+    // A Windows root-relative path (`\repo\...`, or `/repo/...` for a Windows cwd) resolves from
+    // the cwd's drive or share root rather than joining the cwd itself.
+    if (trimmed.starts_with('\\') && !trimmed.starts_with("\\\\"))
+        || (trimmed.starts_with('/') && !trimmed.starts_with("//"))
+    {
+        let (root, _) = split_windows_root(&workspace)?;
+        let rest = trimmed[1..].replace('\\', "/");
+        let combined = if root.ends_with('/') {
+            format!("{root}{rest}")
+        } else {
+            format!("{root}/{rest}")
+        };
+        return collapse_windows_path(&combined).map(PathBuf::from);
+    }
+    if trimmed.starts_with('/') {
+        // A POSIX absolute path stays under POSIX rules.
+        return None;
+    }
+    let combined = format!(
+        "{}/{}",
+        workspace.trim_end_matches('/'),
+        trimmed.replace('\\', "/")
+    );
+    collapse_windows_path(&combined).map(PathBuf::from)
+}
+
 /// The absolute path a link or tool path names, collapsed and independent of the filesystem.
 pub(crate) fn resolve_path(workspace: Option<&str>, path: &str) -> Option<PathBuf> {
+    if let Some(resolved) = resolve_windows_path(workspace, path) {
+        return Some(resolved);
+    }
     expand_path(workspace, path).map(|resolved| collapse_path(&resolved))
 }
 
 /// `resolved` relative to the workspace root, with `.` for the root itself and `/` separators;
 /// `None` when it escapes the workspace (or the root is not absolute).
 pub(crate) fn relative_to(root: &str, resolved: &Path) -> Option<String> {
-    let root = collapse_path(Path::new(root));
+    let resolved_text = resolved.to_string_lossy();
+    let (root_path, resolved_path);
+    let (root, resolved) =
+        if is_windows_absolute_path(root) || is_windows_absolute_path(&resolved_text) {
+            root_path = PathBuf::from(root.replace('\\', "/"));
+            resolved_path = PathBuf::from(resolved_text.replace('\\', "/"));
+            (root_path.as_path(), resolved_path.as_path())
+        } else {
+            (Path::new(root), resolved)
+        };
+    let root = collapse_path(root);
     let relative = resolved.strip_prefix(&root).ok()?;
     if relative.as_os_str().is_empty() {
         return Some(".".into());
@@ -984,6 +1093,60 @@ mod tests {
             }
         }
         assert_eq!(relative_lookup_query("/repo/schema/x.md", "  ", true), None);
+    }
+
+    #[test]
+    fn windows_host_paths_resolve_on_any_client() {
+        assert_eq!(
+            resolve_path(Some("C:/repo"), "Cargo.toml"),
+            Some(PathBuf::from("C:/repo/Cargo.toml"))
+        );
+        assert_eq!(
+            resolve_path(Some(r"C:\repo"), r"src\main.rs"),
+            Some(PathBuf::from("C:/repo/src/main.rs"))
+        );
+        assert_eq!(
+            resolve_path(Some(r"\\server\share\repo"), "Cargo.toml"),
+            Some(PathBuf::from("//server/share/repo/Cargo.toml"))
+        );
+        assert_eq!(
+            resolve_path(None, r"\\server\share\notes.md"),
+            Some(PathBuf::from("//server/share/notes.md"))
+        );
+        assert_eq!(
+            resolve_path(Some("C:/repo"), "../shared/notes.md"),
+            Some(PathBuf::from("C:/shared/notes.md"))
+        );
+        // POSIX paths keep their existing resolution.
+        assert_eq!(
+            resolve_path(Some("/repo"), "src/main.rs"),
+            Some(PathBuf::from("/repo/src/main.rs"))
+        );
+        assert_eq!(
+            relative_path_to_workspace("C:\\repo", Some("C:\\repo\\pkg"), "src/main.rs"),
+            Some("pkg/src/main.rs".into())
+        );
+    }
+
+    #[test]
+    fn windows_root_relative_paths_resolve_from_the_cwd_drive_root() {
+        assert_eq!(
+            resolve_path(Some("C:/repo/pkg"), r"\repo\docs\notes.md"),
+            Some(PathBuf::from("C:/repo/docs/notes.md"))
+        );
+        assert_eq!(
+            resolve_path(Some("C:/repo/pkg"), "/repo/docs/notes.md"),
+            Some(PathBuf::from("C:/repo/docs/notes.md"))
+        );
+        assert_eq!(
+            resolve_path(Some(r"\\nas\share\repo\pkg"), r"\repo\docs\notes.md"),
+            Some(PathBuf::from("//nas/share/repo/docs/notes.md"))
+        );
+        // A POSIX cwd keeps `/...` as a POSIX absolute path.
+        assert_eq!(
+            resolve_path(Some("/repo/pkg"), "/repo/docs/notes.md"),
+            Some(PathBuf::from("/repo/docs/notes.md"))
+        );
     }
 
     #[test]

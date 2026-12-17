@@ -111,12 +111,75 @@ impl<T> IdlePool<T> {
         });
         true
     }
+
+    /// Removes closed and expired entries across all hosts and drops hosts left
+    /// with no idle entries. Returns the discarded clients so the caller can drop
+    /// them after releasing the pool lock.
+    pub(super) fn prune(
+        &mut self,
+        now: time::Instant,
+        max_idle: Duration,
+        is_closed: impl Fn(&T) -> bool,
+    ) -> Vec<T> {
+        let mut removed = Vec::new();
+        self.idle.retain(|_, entries| {
+            let mut kept = Vec::with_capacity(entries.len());
+            for entry in entries.drain(..) {
+                if is_closed(&entry.client) || now.duration_since(entry.idle_since) >= max_idle {
+                    removed.push(entry.client);
+                } else {
+                    kept.push(entry);
+                }
+            }
+            *entries = kept;
+            !entries.is_empty()
+        });
+        removed
+    }
 }
+
+/// How often idle pooled connections are checked for expiry while the UI is open.
+const IDLE_POOL_PRUNE_INTERVAL: Duration = Duration::from_secs(30);
 
 pub(super) type HostClientPool = Arc<Mutex<IdlePool<DaemonClient>>>;
 
 pub(super) fn host_client_pool() -> HostClientPool {
-    Arc::new(Mutex::new(IdlePool::default()))
+    let pool = Arc::new(Mutex::new(IdlePool::default()));
+    spawn_idle_pool_pruner(&pool);
+    pool
+}
+
+/// Periodically discards expired and closed idle connections so hosts without new
+/// requests do not keep their pooled connections open. Runs only when a tokio
+/// runtime is available and stops once the pool is dropped.
+fn spawn_idle_pool_pruner(pool: &HostClientPool) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let weak = Arc::downgrade(pool);
+    handle.spawn(async move {
+        let mut interval = tokio::time::interval(IDLE_POOL_PRUNE_INTERVAL);
+        // The first tick completes immediately; wait one interval before pruning.
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let Some(pool) = weak.upgrade() else {
+                break;
+            };
+            let removed = {
+                let mut state = pool
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.prune(
+                    time::Instant::now(),
+                    HOST_CLIENT_IDLE_LIMIT,
+                    DaemonClient::is_closed,
+                )
+            };
+            drop(pool);
+            drop(removed);
+        }
+    });
 }
 
 /// A routed connection borrowed from the host's idle pool, or a dedicated manager
@@ -491,6 +554,7 @@ pub(super) async fn restart_host(
         Err(ClientError::Closed { .. } | ClientError::Timeout { .. }) if remote => {}
         Err(error) => return Err(connected_host_error(connector.lang.get(), error)),
     }
+    // The daemon restarts, so the connection is not returned to the idle pool.
     drop(client);
     if let Some(previous) = previous {
         wait_for_replacement(
@@ -524,6 +588,7 @@ pub(super) async fn update_host(
         .daemon_update_with_progress(progress)
         .await
         .map_err(|e| connected_host_error(connector.lang.get(), e))?;
+    // The daemon restarts after updating, so the connection is not returned to the idle pool.
     drop(client);
     if !result.success {
         return Err(result
@@ -835,5 +900,98 @@ mod tests {
         };
         assert_eq!(ids("host", &mut state), vec![1, 2]);
         assert_eq!(ids("other", &mut state), vec![4]);
+    }
+
+    #[test]
+    fn prune_discards_expired_and_closed_connections_across_hosts() {
+        let mut pool = IdlePool::<FakeClient>::default();
+        let start = time::Instant::now();
+        let put = |pool: &mut IdlePool<FakeClient>, host: &str, client: FakeClient, at| {
+            assert!(pool.put(
+                host,
+                client,
+                at,
+                HOST_CLIENT_IDLE_LIMIT,
+                MAX_IDLE_HOST_CLIENTS,
+                is_closed
+            ));
+        };
+        put(&mut pool, "host", fake(1), start);
+        put(&mut pool, "host", fake(3), start + Duration::from_secs(30));
+        let closed = fake(2);
+        let closed_flag = closed.closed.clone();
+        put(&mut pool, "closed-host", closed, start);
+        let closed_fresh = fake(5);
+        let closed_fresh_flag = closed_fresh.closed.clone();
+        put(
+            &mut pool,
+            "closed-fresh-host",
+            closed_fresh,
+            start + Duration::from_secs(50),
+        );
+        put(
+            &mut pool,
+            "fresh-host",
+            fake(4),
+            start + Duration::from_secs(30),
+        );
+        closed_flag.set(true);
+        closed_fresh_flag.set(true);
+
+        let now = start + Duration::from_secs(61);
+        let mut removed: Vec<u32> = pool
+            .prune(now, HOST_CLIENT_IDLE_LIMIT, is_closed)
+            .into_iter()
+            .map(|client| client.id)
+            .collect();
+        removed.sort_unstable();
+        assert_eq!(removed, vec![1, 2, 5]);
+
+        assert!(!pool.idle.contains_key("closed-host"));
+        assert!(!pool.idle.contains_key("closed-fresh-host"));
+        assert!(pool.idle.contains_key("host"));
+        assert!(pool.idle.contains_key("fresh-host"));
+        let kept: Vec<u32> = pool.idle["host"]
+            .iter()
+            .map(|entry| entry.client.id)
+            .collect();
+        assert_eq!(kept, vec![3]);
+        assert_eq!(
+            pool.take("fresh-host", now, HOST_CLIENT_IDLE_LIMIT, is_closed)
+                .map(|client| client.id),
+            Some(4)
+        );
+    }
+
+    #[test]
+    fn prune_keeps_unexpired_connections_intact() {
+        let mut pool = IdlePool::<FakeClient>::default();
+        let start = time::Instant::now();
+        assert!(pool.put(
+            "host",
+            fake(1),
+            start,
+            HOST_CLIENT_IDLE_LIMIT,
+            MAX_IDLE_HOST_CLIENTS,
+            is_closed
+        ));
+        assert!(
+            pool.prune(
+                start + Duration::from_secs(10),
+                HOST_CLIENT_IDLE_LIMIT,
+                is_closed
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            pool.take(
+                "host",
+                start + Duration::from_secs(10),
+                HOST_CLIENT_IDLE_LIMIT,
+                is_closed
+            )
+            .map(|client| client.id),
+            Some(1)
+        );
     }
 }
