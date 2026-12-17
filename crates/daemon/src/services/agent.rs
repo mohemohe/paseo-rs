@@ -700,6 +700,8 @@ impl AgentService {
                     .map_err(|e| e.to_string())?
                     .agents
                     .unwrap_or_default();
+                let candidates =
+                    super::structured_generation::resolve_generation_candidates(&config, None);
                 let provider = config
                     .providers
                     .and_then(|mut providers| providers.remove("claude"))
@@ -713,6 +715,7 @@ impl AgentService {
                         cwd,
                     },
                     config.metadata_generation.and_then(|m| m.instructions),
+                    candidates,
                 ))
             }));
         service

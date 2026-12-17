@@ -1,6 +1,7 @@
 //! Short-lived, tool-free Claude sessions for structured metadata.
 use crate::{
-    CLAUDE_MODEL_MANIFEST, ClaudeAgentSession, ClaudeCliLauncher, ClaudeError, ClaudeSessionOptions,
+    CLAUDE_MODEL_MANIFEST, ClaudeAgentSession, ClaudeCliLauncher, ClaudeError, ClaudeModelSettings,
+    ClaudeSessionOptions,
 };
 use paseo_protocol::structured_response::{base_prompt, extract, retry_prompt, validate};
 use paseo_protocol::{AgentStreamEvent, AgentTimelineItem};
@@ -17,6 +18,7 @@ pub struct StructuredGenerationSpec {
 pub struct StructuredGenerationRequest {
     pub spec: StructuredGenerationSpec,
     pub model: Option<String>,
+    pub thinking_option_id: Option<String>,
     pub prompt: String,
     pub schema_name: String,
     pub schema: Value,
@@ -81,6 +83,7 @@ async fn run(request: StructuredGenerationRequest) -> Result<Value, StructuredGe
     let StructuredGenerationRequest {
         spec,
         model,
+        thinking_option_id,
         prompt,
         schema_name,
         mut schema,
@@ -91,15 +94,20 @@ async fn run(request: StructuredGenerationRequest) -> Result<Value, StructuredGe
         schema["title"] = Value::String(schema_name);
     }
     let base = base_prompt(&prompt, &schema);
-    let mut command =
-        ClaudeCliLauncher::new(spec.executable).build_spec(&ClaudeSessionOptions {
-            cwd: spec.cwd,
-            command_args: spec.command_args,
-            env: spec.env,
-            internal: true,
-            model: model.or_else(|| preferred_metadata_model().map(str::to_owned)),
-            ..Default::default()
-        })?;
+    let mut options = ClaudeSessionOptions {
+        cwd: spec.cwd,
+        command_args: spec.command_args,
+        env: spec.env,
+        internal: true,
+        ..Default::default()
+    };
+    ClaudeModelSettings {
+        model: model.or_else(|| preferred_metadata_model().map(str::to_owned)),
+        thinking_option_id,
+        ..Default::default()
+    }
+    .apply_to_launch(&mut options)?;
+    let mut command = ClaudeCliLauncher::new(spec.executable).build_spec(&options)?;
     command.args.extend(
         [
             "--tools=",

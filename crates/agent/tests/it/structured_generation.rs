@@ -24,7 +24,7 @@ fn request() -> (TempDir, StructuredGenerationRequest) {
         cwd,
     };
     (dir,StructuredGenerationRequest {
-        spec,model:None,
+        spec,model:None,thinking_option_id:None,
         prompt:"Generate a title and a git branch name for a coding agent from the user prompt and attachments.".into(),
         schema_name:"BranchName".into(),
         schema:json!({"type":"object","required":["title","branch"],"properties":{"title":{"type":"string","minLength":1,"maxLength":80},"branch":{"type":"string","minLength":1,"maxLength":100}}}),
