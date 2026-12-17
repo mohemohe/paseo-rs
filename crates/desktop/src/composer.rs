@@ -12,11 +12,13 @@ pub(crate) mod queue;
 mod resources;
 pub mod search;
 
-pub(crate) use profiles::{apply_profile, profile_summary, update_profiles};
+pub(crate) use profiles::{
+    apply_profile, merge_creation_options, profile_summary, update_profiles,
+};
 pub use resources::PluginAttachmentItem;
 pub(crate) use resources::{attach_forge, attach_plugin};
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -673,6 +675,8 @@ pub struct DraftConfig {
     /// The model the controls were asked for, once asked.
     pub controls_provider: Option<String>,
     pub controls_model: Option<Option<String>>,
+    /// The provider options the controls were asked with, once asked.
+    pub controls_options: Option<ProviderOptions>,
     /// The model `controls` were listed for: another model's controls are not shown or sent.
     pub controls_loaded: Option<Option<String>>,
 }
@@ -1360,7 +1364,10 @@ pub(crate) enum Density {
 /// Everything the composer keeps besides its text.
 pub struct ComposerStore {
     pub(crate) profiles: Vec<paseo_core::config::AgentProfile>,
+    /// Whether the active owner's composer is fullscreen.
     pub(crate) fullscreen: bool,
+    /// Inactive owners whose composer was fullscreen when they were switched away from.
+    pub(crate) fullscreen_owners: BTreeSet<ComposerDraftKey>,
     /// An accepted interrupt stays pending until the directory reports the agent stopped.
     pub(crate) cancelling: HashSet<String>,
     /// A remote interrupt stays pending until its host answers or reports the agent stopped.
@@ -1442,6 +1449,7 @@ impl Default for ComposerStore {
             pane_toolbar_press: None,
             picker: Default::default(),
             fullscreen: false,
+            fullscreen_owners: BTreeSet::new(),
             completion: Default::default(),
             attachments: BTreeMap::new(),
             drafts: BTreeMap::new(),
@@ -1554,6 +1562,7 @@ impl ComposerStore {
 
     /// Clears what live mode must not inherit from the mock state.
     pub(crate) fn reset_for_live(&mut self) {
+        self.fullscreen_owners.clear();
         self.completion = Default::default();
         self.attachments.clear();
         self.drafts.clear();
@@ -2952,15 +2961,17 @@ pub(crate) fn ensure_draft_controls(state: &mut State) {
     let draft = state.compose.drafts.get(&key);
     let fork = draft.and_then(|draft| draft.fork.as_deref());
     let options = draft
-        .map(|draft| draft.creation_options(&view.toggles))
+        .map(|draft| draft.draft_creation_options(&view.toggles))
         .unwrap_or_default();
     if state.compose.catalogue(&view.provider).is_none() {
         return;
     }
-    let requested = draft
-        .filter(|d| d.controls_provider.as_ref() == Some(&view.provider))
-        .and_then(|draft| draft.controls_model.clone());
-    if requested.as_ref() == Some(&view.model_id) {
+    let requested = draft.is_some_and(|draft| {
+        draft.controls_provider.as_ref() == Some(&view.provider)
+            && draft.controls_model.as_ref() == Some(&view.model_id)
+            && draft.controls_options.as_ref() == Some(&options)
+    });
+    if requested {
         return;
     }
     if !state.live_mode {
@@ -2973,6 +2984,7 @@ pub(crate) fn ensure_draft_controls(state: &mut State) {
         };
         draft.controls_loaded = Some(view.model_id.clone());
         draft.controls_model = Some(view.model_id);
+        draft.controls_options = Some(options);
         return;
     }
     if !state.is_connected() || state.compose.draft_controls_failed {
@@ -2993,7 +3005,7 @@ pub(crate) fn ensure_draft_controls(state: &mut State) {
         model: view.model_id.clone(),
         mode_id: view.mode_id.clone(),
         thinking_option_id: view.thinking_id.clone(),
-        options,
+        options: options.clone(),
     };
     let sent = state.bridge_commands.as_ref().is_some_and(|commands| {
         commands
@@ -3007,6 +3019,7 @@ pub(crate) fn ensure_draft_controls(state: &mut State) {
         }
         draft.controls_provider = Some(view.provider);
         draft.controls_model = Some(view.model_id);
+        draft.controls_options = Some(options);
     }
 }
 
@@ -3165,6 +3178,7 @@ pub(crate) fn draft_controls_loaded(
     draft_id: &str,
     provider: &str,
     model: Option<String>,
+    options: ProviderOptions,
     toggles: Vec<ToggleControl>,
 ) {
     state.compose.draft_controls_retry.reset();
@@ -3172,6 +3186,7 @@ pub(crate) fn draft_controls_loaded(
     if let Some(draft) = state.compose.drafts.get_mut(&key)
         && draft.controls_provider.as_deref() == Some(provider)
         && draft.controls_model.as_ref() == Some(&model)
+        && draft.controls_options.as_ref() == Some(&options)
     {
         draft.controls = toggles;
         draft.controls_loaded = Some(model);
@@ -3186,11 +3201,13 @@ pub(crate) fn draft_controls_failed(
     draft_id: &str,
     provider: &str,
     model: Option<String>,
+    options: ProviderOptions,
 ) {
     let key = ComposerDraftKey::new(workspace_id, draft_id);
     if let Some(draft) = state.compose.drafts.get_mut(&key)
         && draft.controls_provider.as_deref() == Some(provider)
         && draft.controls_model.as_ref() == Some(&model)
+        && draft.controls_options.as_ref() == Some(&options)
     {
         draft.controls_model = None;
     }
@@ -4516,7 +4533,7 @@ fn create_agent(
         thinking_option_id: view.thinking_id.clone(),
         system_prompt: draft.and_then(|draft| draft.profile_system_prompt.clone()),
         options: draft
-            .map(|d| d.creation_options(&view.toggles))
+            .map(|d| d.draft_creation_options(&view.toggles))
             .unwrap_or_default(),
         prompt,
         images,

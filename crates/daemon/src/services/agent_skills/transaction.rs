@@ -6,6 +6,12 @@ const PREFIX: &str = ".paseo-skills-transaction-";
 const OWNER: &str = "paseo-skills-transaction";
 const JOURNAL: &str = "transaction.json";
 
+fn is_transaction_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .and_then(|name| name.strip_prefix(PREFIX))
+        .is_some_and(|id| Uuid::parse_str(id).is_ok())
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Phase {
@@ -335,28 +341,54 @@ impl Targets {
         })
     }
 
+    // Enumeration errors in the legacy root's parent are ignored: it is not a
+    // write target, and our own transactions live under active[0]'s parent.
     fn visit_transactions(
         &self,
         mut visit: impl FnMut(Transaction) -> io::Result<()>,
     ) -> io::Result<()> {
         for root in self.roots() {
+            let ignore = root == self.legacy;
             let parent = root.parent().unwrap();
             if !parent.is_dir() {
                 continue;
             }
-            for item in fs::read_dir(parent)? {
-                let item = item?;
-                if !item.file_name().to_string_lossy().starts_with(PREFIX)
-                    || !item.file_type()?.is_dir()
-                {
+            let items = match fs::read_dir(parent) {
+                Ok(items) => items,
+                Err(_) if ignore => continue,
+                Err(err) => return Err(err),
+            };
+            for item in items {
+                let item = match item {
+                    Ok(item) => item,
+                    Err(_) if ignore => break,
+                    Err(err) => return Err(err),
+                };
+                let name = item.file_name();
+                if !is_transaction_name(&name) {
+                    continue;
+                }
+                let is_dir = match item.file_type() {
+                    Ok(kind) => kind.is_dir(),
+                    Err(_) if ignore => continue,
+                    Err(err) => return Err(err),
+                };
+                if !is_dir {
                     continue;
                 }
                 let dir = item.path();
                 let path = dir.join(JOURNAL);
-                if !metadata(&path)?.is_some_and(|m| m.is_file()) {
-                    continue;
-                }
-                let Ok(journal) = serde_json::from_slice::<Journal>(&fs::read(path)?) else {
+                let bytes = match metadata(&path) {
+                    Ok(Some(meta)) if meta.is_file() => match fs::read(&path) {
+                        Ok(bytes) => bytes,
+                        Err(_) if ignore => continue,
+                        Err(err) => return Err(err),
+                    },
+                    Ok(_) => continue,
+                    Err(_) if ignore => continue,
+                    Err(err) => return Err(err),
+                };
+                let Ok(journal) = serde_json::from_slice::<Journal>(&bytes) else {
                     continue;
                 };
                 let tx = Transaction { dir, journal };
@@ -390,50 +422,60 @@ impl Targets {
             Ok(())
         })?;
         // Another home's daemon keeps its journal in its own home, so only the
-        // staged delete directory is visible through a shared root. Names of
-        // our own transactions are known from our roots' parents.
+        // staged delete directory is visible through a shared root. Only
+        // transactions whose journal is valid and owned by this home count as
+        // our own; a shared root's parent can show another home's transaction.
         let mut known = HashSet::new();
-        for root in self.roots() {
-            let parent = root.parent().unwrap();
-            if !parent.is_dir() {
-                continue;
+        self.visit_transactions(|tx| {
+            if tx.journal.version != 2 || tx.belongs_to(self)? {
+                known.insert(tx.dir.file_name().unwrap().to_os_string());
             }
-            for item in fs::read_dir(parent)? {
-                let item = item?;
-                let name = item.file_name();
-                if name.to_string_lossy().starts_with(PREFIX) && item.file_type()?.is_dir() {
-                    known.insert(name);
-                }
-            }
-        }
+            Ok(())
+        })?;
         for root in self.roots() {
+            let ignore = root == self.legacy;
             if !root.is_dir() {
                 continue;
             }
             let items = match fs::read_dir(root) {
                 Ok(items) => items,
                 Err(err)
-                    if matches!(
-                        err.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                    ) =>
+                    if ignore
+                        || matches!(
+                            err.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                        ) =>
                 {
                     continue;
                 }
                 Err(err) => return Err(err),
             };
             for item in items {
-                let item = item?;
+                let item = match item {
+                    Ok(item) => item,
+                    Err(_) if ignore => break,
+                    Err(err) => return Err(err),
+                };
                 let name = item.file_name();
-                if !name.to_string_lossy().starts_with(PREFIX)
-                    || !item.file_type()?.is_dir()
-                    || known.contains(&name)
-                {
+                if !is_transaction_name(&name) {
+                    continue;
+                }
+                let is_dir = match item.file_type() {
+                    Ok(kind) => kind.is_dir(),
+                    Err(_) if ignore => continue,
+                    Err(err) => return Err(err),
+                };
+                if !is_dir || known.contains(&name) {
                     continue;
                 }
                 let stage = root.join(&name);
                 for skill in names {
-                    if metadata(&stage.join(skill))?.is_some() {
+                    let present = match metadata(&stage.join(skill)) {
+                        Ok(meta) => meta.is_some(),
+                        Err(_) if ignore => false,
+                        Err(err) => return Err(err),
+                    };
+                    if present {
                         return Err(io::Error::other(format!(
                             "another Paseo daemon has an unfinished skills change in {}",
                             stage.display()
@@ -1561,5 +1603,94 @@ mod tests {
         assert_eq!(fs::read(shared.join(SKILL)).unwrap(), b"old");
         assert_eq!(fs::read(outside).unwrap(), b"private");
         assert!(blocked.join(SKILL).is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_legacy_root_does_not_block_active_save() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_home, targets, next) = fixture();
+        fs::create_dir_all(&targets.legacy).unwrap();
+        fs::set_permissions(&targets.legacy, fs::Permissions::from_mode(0o300)).unwrap();
+        // Running as root bypasses directory permissions; skip the assertion.
+        if fs::read_dir(&targets.legacy).is_ok() {
+            fs::set_permissions(&targets.legacy, fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+        let plan = targets.plan(String::new(), next).unwrap();
+        let result = targets.save(Selection::All, plan, &[], |_| Ok(()));
+        fs::set_permissions(&targets.legacy, fs::Permissions::from_mode(0o700)).unwrap();
+        result.unwrap();
+        assert!(targets.active[0].join("paseo").join(SKILL).is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_legacy_parent_does_not_block_recover_or_save() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_home, targets, next) = fixture();
+        let parent = targets.legacy.parent().unwrap().to_path_buf();
+        fs::create_dir_all(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o300)).unwrap();
+        // Running as root bypasses directory permissions; skip the assertion.
+        if fs::read_dir(&parent).is_ok() {
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+        let result = targets.recover(&Selection::All).and_then(|_| {
+            let plan = targets.plan(String::new(), next)?;
+            targets.save(Selection::All, plan, &[], |_| Ok(()))
+        });
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        result.unwrap();
+        assert!(targets.active[0].join("paseo").join(SKILL).is_file());
+    }
+
+    #[test]
+    fn manual_backup_directory_with_transaction_prefix_is_ignored() {
+        let (_home, targets, _) = fixture();
+        let backup = targets.active[0].join(format!("{PREFIX}backup"));
+        seed(&backup.join("paseo"), "backup");
+        let empty = Selection::Custom { skills: vec![] };
+        let idle = targets.plan(String::new(), empty).unwrap();
+        assert!(idle.status.ops.is_empty());
+        targets.save(Selection::All, idle, &[], |_| Ok(())).unwrap();
+        assert_eq!(
+            fs::read(backup.join("paseo").join(SKILL)).unwrap(),
+            b"backup"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreign_staged_delete_through_shared_agents_directory_blocks_save() {
+        use std::os::unix::fs::symlink;
+        let (_home, targets, _) = fixture();
+        let other_home = tempfile::tempdir().unwrap();
+        let other = Targets::new(other_home.path(), &other_home.path().join("config")).unwrap();
+        // Share the whole .agents directory so the other home sees this home's
+        // transaction directory as if it were its own root parent entry.
+        let agents = targets.active[0].parent().unwrap().to_path_buf();
+        fs::create_dir_all(&agents).unwrap();
+        symlink(&agents, other.active[0].parent().unwrap()).unwrap();
+        let live = targets.active[0].join("paseo");
+        seed(&live, "old");
+        let empty = Selection::Custom { skills: vec![] };
+        let plan = targets.scan(String::new(), empty.clone()).unwrap();
+        let mut tx = Transaction::capture(&targets, &Selection::All, &plan).unwrap();
+        tx.write(Phase::Converging).unwrap();
+        tx.stage_deletes().unwrap();
+        assert!(!live.exists());
+
+        let idle = other.plan(String::new(), empty).unwrap();
+        assert!(idle.status.ops.is_empty());
+        let err = other
+            .save(Selection::All, idle, &[], |_| panic!("unexpected persist"))
+            .unwrap_err();
+        assert!(err.to_string().contains("unfinished skills change"));
+
+        targets.recover(&Selection::All).unwrap();
+        assert!(!tx.dir.exists());
+        assert_eq!(fs::read(live.join(SKILL)).unwrap(), b"old");
     }
 }

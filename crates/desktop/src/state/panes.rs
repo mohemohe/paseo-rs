@@ -524,6 +524,8 @@ impl State {
                 let attachments = self.compose.attachments.remove(&key);
                 open_draft_tab(self, draft);
                 let owner = self.selected_composer_key().unwrap();
+                self.parked_composers.remove(&key);
+                self.compose.fullscreen_owners.remove(&key);
                 if let Some(text) = self.composer_drafts.remove(&key) {
                     self.composer.replace_text(text);
                 }
@@ -828,6 +830,55 @@ mod tests {
         assert!(s.focus_pane(right));
         assert_eq!(s.composer.text, "right");
         assert_eq!(s.workspace_tabs[WS].panes().filter(|(_, f)| *f).count(), 1);
+    }
+
+    #[test]
+    fn split_panes_keep_each_composer_caret_and_undo() {
+        let mut s = State::default();
+        let left = focused(&s);
+        s.selected_composer_mut().insert("left");
+        s.selected_composer_mut().set_caret(2);
+        assert!(s.split_pane(Right));
+        let right = focused(&s);
+        assert_eq!(s.composer.text, "");
+        s.selected_composer_mut().insert("right");
+        assert!(s.focus_pane(left));
+        assert_eq!(s.composer.text, "left");
+        assert_eq!((s.composer.anchor, s.composer.focus), (2, 2));
+        s.composer.undo();
+        assert_eq!(s.composer.text, "");
+        assert!(s.focus_pane(right));
+        assert_eq!(s.composer.text, "right");
+        s.composer.undo();
+        assert_eq!(s.composer.text, "");
+    }
+
+    #[test]
+    fn split_panes_keep_fullscreen_per_pane() {
+        let mut s = State::default();
+        let left = focused(&s);
+        s.compose.fullscreen = true;
+        assert!(s.split_pane(Right));
+        let right = focused(&s);
+        assert!(!s.compose.fullscreen);
+        assert!(s.focus_pane(left));
+        assert!(s.compose.fullscreen);
+        assert!(s.focus_pane(right));
+        assert!(!s.compose.fullscreen);
+    }
+
+    #[test]
+    fn externally_replaced_parked_draft_wins_over_parked_editor() {
+        let mut s = State::default();
+        let left = focused(&s);
+        s.selected_composer_mut().insert("left");
+        s.selected_composer_mut().set_caret(2);
+        assert!(s.split_pane(Right));
+        let left_key = ComposerDraftKey::new(WS, A);
+        s.set_composer_text(&left_key, "x".to_owned());
+        assert!(s.focus_pane(left));
+        assert_eq!(s.composer.text, "x");
+        assert_eq!((s.composer.anchor, s.composer.focus), (1, 1));
     }
 
     #[test]

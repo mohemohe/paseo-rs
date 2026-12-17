@@ -3063,6 +3063,7 @@ pub enum BridgeEvent {
         workspace_id: String,
         draft_id: String,
         model: Option<String>,
+        options: ProviderOptions,
         toggles: Vec<ToggleControl>,
     },
     /// A draft's toggle controls for `model` could not be read.
@@ -3071,6 +3072,7 @@ pub enum BridgeEvent {
         workspace_id: String,
         draft_id: String,
         model: Option<String>,
+        options: ProviderOptions,
     },
     /// The daemon accepted composer send `send_id`, or it failed or was withdrawn.
     /// Only failures have a separate error event.
@@ -5438,6 +5440,7 @@ fn dropped_composer_command_events(lang: Lang, command: BridgeCommand) -> Vec<Br
             workspace_id: query.workspace_id,
             draft_id: query.draft_id,
             model: query.model,
+            options: query.options,
         }],
         BridgeCommand::FetchRemoteProviders { generation, .. } => {
             vec![BridgeEvent::ProvidersFailed {
@@ -9293,6 +9296,7 @@ fn queue_control_request(
             workspace_id: query.workspace_id,
             draft_id: query.draft_id,
             model: query.model,
+            options: query.options,
         },
         _ => BridgeEvent::Error {
             title: tr(lang, "リクエストを送信できませんでした").to_owned(),

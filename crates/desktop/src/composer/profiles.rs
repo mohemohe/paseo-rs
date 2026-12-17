@@ -102,6 +102,30 @@ impl DraftConfig {
         }
         options
     }
+
+    /// The options the draft's agent will be created with, including the fork's seed options
+    /// (upstream `ownDraftOptions`), so its controls are listed with the settings it submits.
+    pub(super) fn draft_creation_options(&self, toggles: &[ToggleControl]) -> ProviderOptions {
+        merge_creation_options(
+            self.fork
+                .as_ref()
+                .map(|setup| setup.options.clone())
+                .unwrap_or_default(),
+            self.creation_options(toggles),
+        )
+    }
+}
+
+/// The options an agent is created with: `seed` (a fork's options) overlaid with `options`,
+/// with null removals dropped. Creation and the draft's controls query share this.
+pub(crate) fn merge_creation_options(
+    seed: ProviderOptions,
+    options: ProviderOptions,
+) -> ProviderOptions {
+    let mut merged = seed;
+    merged.extend(options);
+    merged.retain(|_, value| !value.is_null());
+    merged
 }
 
 pub(crate) fn apply_profile(state: &mut State, id: &str) {

@@ -3349,8 +3349,84 @@ mod tests {
         );
     }
 
+    struct IsolatedGitRunner;
+
+    fn isolate_git_env(command: &mut Command) -> &mut Command {
+        command
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("LC_ALL", "C")
+            .env("LANGUAGE", "C")
+    }
+
+    fn isolated_command(program: &str, args: &[&str], cwd: &Path) -> Command {
+        let mut command = Command::new(program);
+        command.args(args).current_dir(cwd);
+        isolate_git_env(&mut command);
+        command
+    }
+
+    impl super::ProcessRunner for IsolatedGitRunner {
+        fn run(&self, program: &str, args: &[&str], cwd: &Path) -> std::io::Result<Output> {
+            isolated_command(program, args, cwd).output()
+        }
+
+        fn run_with_stdin(
+            &self,
+            program: &str,
+            args: &[&str],
+            cwd: &Path,
+            stdin: &[u8],
+        ) -> std::io::Result<Output> {
+            use std::io::Write;
+
+            let mut child = isolated_command(program, args, cwd)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()?;
+            if let Some(mut input) = child.stdin.take()
+                && let Err(error) = input.write_all(stdin)
+                && error.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                return Err(error);
+            }
+            child.wait_with_output()
+        }
+
+        fn run_bounded(
+            &self,
+            program: &str,
+            args: &[&str],
+            cwd: &Path,
+            timeout: std::time::Duration,
+        ) -> std::io::Result<std::process::ExitStatus> {
+            let mut child = isolated_command(program, args, cwd)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()?;
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                if let Some(status) = child.try_wait()? {
+                    return Ok(status);
+                }
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("{program} did not finish within {timeout:?}"),
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
+
     fn run_test_git(cwd: &Path, args: &[&str]) -> std::io::Result<Output> {
-        Command::new("git")
+        let mut command = Command::new("git");
+        command
             .args([
                 "-c",
                 "user.name=t",
@@ -3362,10 +3438,61 @@ mod tests {
                 "init.defaultBranch=main",
             ])
             .args(args)
-            .current_dir(cwd)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .output()
+            .current_dir(cwd);
+        isolate_git_env(&mut command).output()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn isolated_git_runner_ignores_global_config_and_locale() -> std::io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let tmp = root.path();
+        let gitconfig = tmp.join("gitconfig");
+        std::fs::write(&gitconfig, "[protocol \"file\"]\n\tallow = never\n")?;
+
+        let unisolated = Command::new("git")
+            .args(["config", "--global", "--get", "protocol.file.allow"])
+            .env("GIT_CONFIG_GLOBAL", &gitconfig)
+            .current_dir(tmp)
+            .output()?;
+        assert!(
+            unisolated.status.success(),
+            "the fixture config must be readable: {}",
+            String::from_utf8_lossy(&unisolated.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&unisolated.stdout).trim(),
+            "never",
+            "the fixture config must be read without isolation"
+        );
+
+        let mut command = Command::new("git");
+        command
+            .args(["config", "--global", "--get", "protocol.file.allow"])
+            .env("GIT_CONFIG_GLOBAL", &gitconfig)
+            .env("LC_ALL", "ja_JP.UTF-8")
+            .env("LANGUAGE", "ja")
+            .current_dir(tmp);
+        let isolated = isolate_git_env(&mut command).output()?;
+        let isolated_stdout = String::from_utf8_lossy(&isolated.stdout);
+        assert!(
+            !isolated_stdout.contains("never"),
+            "isolation must ignore the injected global config: {isolated_stdout}"
+        );
+
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "printf '%s %s' \"$LC_ALL\" \"$LANGUAGE\""])
+            .env("LC_ALL", "ja_JP.UTF-8")
+            .env("LANGUAGE", "ja");
+        let locale = isolate_git_env(&mut command).output()?;
+        assert!(locale.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&locale.stdout).trim(),
+            "C C",
+            "isolation must force the C locale"
+        );
+        Ok(())
     }
 
     fn run_test_git_ok(cwd: &Path, args: &[&str]) -> std::io::Result<String> {
@@ -3398,7 +3525,7 @@ mod tests {
 
     #[test]
     fn fetch_change_request_does_not_overwrite_existing_local_branch() -> std::io::Result<()> {
-        use super::{CheckoutRef, GitClient, SystemProcessRunner};
+        use super::{CheckoutRef, GitClient};
 
         let root = tempfile::tempdir()?;
         let (remote_path, expected_sha) = init_pull_ref_remote(root.path())?;
@@ -3418,7 +3545,7 @@ mod tests {
             expected_sha: Some(expected_sha),
         }];
         let git = GitClient {
-            runner: SystemProcessRunner,
+            runner: IsolatedGitRunner,
         };
         let error = super::fetch_change_request(&git, &local, &sources, "refs/heads/feature")
             .expect_err("an existing branch must not be overwritten");
@@ -3449,7 +3576,7 @@ mod tests {
 
     #[test]
     fn fetch_change_request_does_not_create_symref_target_branch() -> std::io::Result<()> {
-        use super::{CheckoutRef, GitClient, SystemProcessRunner};
+        use super::{CheckoutRef, GitClient};
 
         let root = tempfile::tempdir()?;
         let (remote_path, expected_sha) = init_pull_ref_remote(root.path())?;
@@ -3471,7 +3598,7 @@ mod tests {
             expected_sha: Some(expected_sha),
         }];
         let git = GitClient {
-            runner: SystemProcessRunner,
+            runner: IsolatedGitRunner,
         };
         assert!(
             super::fetch_change_request(&git, &local, &sources, "refs/heads/feature").is_err(),
@@ -3504,7 +3631,7 @@ mod tests {
 
     #[test]
     fn fetch_change_request_ignores_configured_refmap_for_verified_fetch() -> std::io::Result<()> {
-        use super::{CheckoutRef, GitClient, SystemProcessRunner};
+        use super::{CheckoutRef, GitClient};
 
         let root = tempfile::tempdir()?;
         let (remote_path, expected_sha) = init_pull_ref_remote(root.path())?;
@@ -3523,7 +3650,7 @@ mod tests {
         )?;
 
         let git = GitClient {
-            runner: SystemProcessRunner,
+            runner: IsolatedGitRunner,
         };
         let matching_destination = "refs/paseo/change-requests/43";
         assert_eq!(
