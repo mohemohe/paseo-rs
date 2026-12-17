@@ -152,6 +152,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     changed |= crate::import_session::poll(state, tx);
     state.poll_composer_draft(tx);
     changed |= composer::drain_picked_files(state);
+    changed |= sidebar_actions::drain_base_refs(state);
     changed |= composer::search::poll(state, tx);
     changed |= composer::poll_thumbnail_errors(&mut state.compose);
     changed |= crate::sidebar_rows::poll_finder(state, tx);

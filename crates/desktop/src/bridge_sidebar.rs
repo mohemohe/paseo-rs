@@ -1570,6 +1570,30 @@ mod tests {
     use super::*;
     use crate::sidebar_model::CheckSummary;
 
+    #[test]
+    fn base_refs_reply_reports_one_change_per_query() {
+        use crate::bridge::{BranchQuery, BridgeCommand};
+        use crate::sidebar_actions::{drain_base_refs, query_base_refs};
+
+        let mut state = crate::State::default();
+        let (commands, received) = std::sync::mpsc::channel();
+        state.bridge_commands = Some(commands);
+        for result in [Ok(vec!["refs/heads/main".to_owned()]), Err("offline".to_owned())] {
+            state.base_refs = Default::default();
+            query_base_refs(&mut state);
+            let BridgeCommand::Branch(BranchQuery::ExactRefs { reply, .. }) =
+                received.try_recv().unwrap()
+            else {
+                panic!("expected exact refs query");
+            };
+            assert!(!drain_base_refs(&mut state));
+            reply.set(result.clone()).unwrap();
+            assert!(drain_base_refs(&mut state));
+            assert_eq!(state.base_refs.get(), Some(&result));
+            assert!(!drain_base_refs(&mut state));
+        }
+    }
+
     fn fixture(name: &str) -> String {
         let path =
             crate::test_paths::manifest_dir().join(format!("../../tests/fixtures/protocol/{name}"));

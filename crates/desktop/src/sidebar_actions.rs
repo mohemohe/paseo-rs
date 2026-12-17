@@ -1276,6 +1276,16 @@ pub(crate) fn git_pending(state: &State, workspace_id: &str) -> bool {
         .is_some_and(|entry| entry.status == GitActionStatus::Pending)
 }
 
+/// With an empty reply, base_due is the debounce deadline and dispatch clears it.
+/// With a filled reply, record when the UI consumed it so only one poll redraws.
+pub(crate) fn drain_base_refs(state: &mut State) -> bool {
+    if state.base_due.is_none() && state.base_refs.get().is_some() {
+        state.base_due = Some(std::time::Instant::now());
+        return true;
+    }
+    false
+}
+
 pub(crate) fn query_base_refs(state: &mut State) {
     state.base_due = None;
     let Some(workspace) = state.selected_workspace() else {
@@ -1381,7 +1391,9 @@ pub(crate) fn finish_git_action(
 /// Returns success captions to the plain label once their second passed, and asks to be polled
 /// again when the next one is due. `true` when a caption went away.
 pub(crate) fn expire_git_successes(state: &mut State, now: f64, tx: &mut Tx) -> bool {
-    if let Some(due) = state.base_due {
+    if let Some(due) = state.base_due
+        && state.base_refs.get().is_none()
+    {
         let delay = due.saturating_duration_since(std::time::Instant::now());
         if state.open_menu != Some(ShellMenu::GitBase) {
             state.base_due = None;
