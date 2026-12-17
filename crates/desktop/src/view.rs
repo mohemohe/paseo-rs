@@ -22,6 +22,7 @@ mod setup;
 mod sidebar;
 mod tracks;
 mod workspace;
+pub(crate) mod zoom_geometry;
 pub(crate) use sidebar::nav_row_with_icon;
 pub(crate) use workspace::provider_icon;
 

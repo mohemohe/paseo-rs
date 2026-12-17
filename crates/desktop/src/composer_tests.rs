@@ -5793,3 +5793,52 @@ fn client_slash_commands_archive_subagent_tabs() {
         }
     }
 }
+
+#[test]
+fn lightbox_wheel_pinch_drag_and_reset() {
+    use crate::view::zoom_geometry::FIT;
+    let mut state = State::default();
+    let image = state.compose.image_cache.rgba(16, 9, vec![255; 16 * 9 * 4]);
+    state.compose.lightbox = Some(Lightbox::Ready(image));
+    let mut rt = runtime(state);
+    let transform = |rt: &Runtime<State>| rt.state.compose.lightbox.as_ref().unwrap().transform();
+    rt.frame(0.0);
+    rt.wheel_event(rune::WheelEvent::new(0.0, 100.0).at(800.0, 400.0));
+    rt.frame(0.0);
+    assert_eq!(transform(&rt).scale, 1.25);
+    rt.pointer_down(640.0, 400.0);
+    rt.pointer_move(640.0, 20.0);
+    rt.pointer_up(640.0, 20.0);
+    rt.frame(0.0);
+    assert_eq!(transform(&rt).offset, [0.0; 2]);
+    rt.magnify_event(rune::MagnifyEvent::new(0.6).at(800.0, 400.0));
+    rt.frame(0.0);
+    assert_eq!(transform(&rt).scale, 2.0);
+    assert!((transform(&rt).offset[0] + 96.0).abs() < 0.01);
+    rt.pointer_down(640.0, 400.0);
+    rt.pointer_move(700.0, 430.0);
+    rt.pointer_up(700.0, 430.0);
+    rt.frame(0.0);
+    assert!((transform(&rt).offset[0] + 36.0).abs() < 0.01);
+    assert_eq!(transform(&rt).offset[1], 30.0);
+    for _ in 0..2 {
+        rt.pointer_down(600.0, 400.0);
+        rt.pointer_up(600.0, 400.0);
+        rt.frame(0.0);
+    }
+    assert_eq!(transform(&rt), FIT);
+    rt.click("lightbox-in");
+    assert_eq!(transform(&rt).scale, 1.25);
+    rt.click("lightbox-out");
+    assert_eq!(transform(&rt), FIT);
+    rt.click("lightbox-in");
+    rt.click("lightbox-fit");
+    assert_eq!(transform(&rt), FIT);
+    for _ in 0..2 {
+        rt.wheel_event(rune::WheelEvent::new(0.0, 100.0).at(800.0, 400.0));
+        rt.frame(0.0);
+    }
+    assert_eq!(transform(&rt).offset, [-40.0, 0.0]);
+    rt.click("lightbox-close");
+    assert!(rt.state.compose.lightbox.is_none());
+}

@@ -4362,6 +4362,26 @@ pub(crate) enum Lightbox {
     Fetching(String),
     Decoding(Image),
     Ready(Image),
+    Zoomed(Image, crate::view::zoom_geometry::Transform),
+}
+
+impl Lightbox {
+    pub(crate) fn transform(&self) -> crate::view::zoom_geometry::Transform {
+        match self {
+            Self::Zoomed(_, transform) => *transform,
+            _ => crate::view::zoom_geometry::FIT,
+        }
+    }
+
+    pub(crate) fn set_transform(&mut self, transform: crate::view::zoom_geometry::Transform) {
+        if let Self::Ready(image) | Self::Zoomed(image, _) = self {
+            *self = if transform == crate::view::zoom_geometry::FIT {
+                Self::Ready(image.clone())
+            } else {
+                Self::Zoomed(image.clone(), transform)
+            };
+        }
+    }
 }
 
 pub(crate) fn close_lightbox(state: &mut State) {
