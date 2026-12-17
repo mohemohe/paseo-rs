@@ -1,5 +1,5 @@
 use super::*;
-use crate::services::collation::compare_strings;
+use crate::services::collation::{compare_strings, host_locale};
 use crate::services::text_match::{
     MatchClass, TextQuery, parse_cwd_filter, path_matches_cwd_filter, whitespace,
 };
@@ -273,7 +273,7 @@ impl<'a> ListOrder<'a> {
                                 record
                                     .title
                                     .as_option()
-                                    .map(|s| s.to_lowercase())
+                                    .map(|s| lowercase_title(s, host_locale().id.language.as_str()))
                                     .unwrap_or_default(),
                             ),
                         };
@@ -321,6 +321,13 @@ impl<'a> ListOrder<'a> {
             _ => return Err(invalid()),
         }
         Ok(cursor)
+    }
+}
+
+fn lowercase_title(title: &str, language: &str) -> String {
+    match language {
+        "tr" | "az" => title.replace('I', "ı").replace('İ', "i").to_lowercase(),
+        _ => title.to_lowercase(),
     }
 }
 
@@ -373,7 +380,10 @@ impl Cursor {
             }
             _ => unreachable!("cursor mode validated against listing order"),
         };
-        order.then_with(|| compare_strings(&self.id, &other.id))
+        order
+            .then_with(|| compare_strings(&self.id, &other.id))
+            // Distinct IDs can be canonically equivalent under ICU.
+            .then_with(|| self.id.cmp(&other.id))
     }
 
     fn encode(&self) -> String {
@@ -1068,6 +1078,29 @@ mod tests {
             assert_eq!(info.has_more, index + 1 < expected.len());
             request["page"]["cursor"] = json!(info.next_cursor.as_option());
         }
+    }
+
+    #[test]
+    fn title_lowercase_respects_turkic_i() {
+        for language in ["tr", "az"] {
+            assert_eq!(lowercase_title("Işık", language), "ışık");
+            assert_eq!(lowercase_title("İnci", language), "inci");
+        }
+        assert_eq!(lowercase_title("Iİ", "en"), "ii\u{307}");
+    }
+
+    #[test]
+    fn pages_keep_collation_equivalent_ids() {
+        let mut data = fixture();
+        let template = data.records.pop().unwrap();
+        let ids = ["e\u{301}", "é"];
+        assert_eq!(compare_strings(ids[0], ids[1]), Ordering::Equal);
+        for id in ids.into_iter().rev() {
+            let mut record = template.clone();
+            record.id = id.into();
+            data.records.push(record);
+        }
+        assert_pages(&data, json!({}), &ids);
     }
 
     #[test]

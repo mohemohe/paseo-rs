@@ -164,7 +164,8 @@ fn collect_files(
     }
     entries.sort_by(|(a, _), (b, _)| {
         if snapshot {
-            paseo_core::workspace_provisioning::fixed_locale_compare(&a.path, &b.path)
+            super::super::collation::compare_strings(&a.path, &b.path)
+                .then_with(|| a.path.cmp(&b.path))
         } else {
             a.path.cmp(&b.path)
         }
@@ -311,6 +312,46 @@ fn new_file(path: &str) -> ParsedDiffFile {
     }
 }
 
+// Count Git's default --no-index output without reading the file again.
+// All new-file modes have six digits and the default abbreviated IDs have seven.
+fn untracked_patch_size(path: &str, text: &str, count: usize) -> usize {
+    // Git C-quotes the whole prefixed path if any byte needs escaping.
+    let escaped: usize = path
+        .bytes()
+        .map(|byte| match byte {
+            b'"' | b'\\' | 7..=13 => 2,
+            32..=126 => 1,
+            _ => 4,
+        })
+        .sum();
+    let quoted = escaped != path.len();
+    let name = escaped + 2 * usize::from(quoted);
+    let header =
+        "diff --git a/ b/\nnew file mode 100644\nindex 0000000..0000000\n".len() + 2 * name;
+    if text.is_empty() {
+        return header;
+    }
+    let tab = usize::from(path.contains(' '));
+    let range = if count > 1 {
+        2 + count.ilog10() as usize
+    } else {
+        0
+    };
+    let marker = if text.ends_with('\n') {
+        0
+    } else {
+        "\n\\ No newline at end of file\n".len()
+    };
+    header
+        + "--- /dev/null\n+++ b/\n@@ -0,0 +1 @@\n".len()
+        + name
+        + tab
+        + range
+        + text.len()
+        + count
+        + marker
+}
+
 fn untracked(
     git: &GitCli,
     file: &mut ParsedDiffFile,
@@ -334,31 +375,12 @@ fn untracked(
         let text = String::from_utf8_lossy(&bytes);
         let count = text.lines().count();
         file.additions = count as f64;
-        if let Some(remaining) = budget {
-            // Include Git headers, line prefixes and missing-newline markers.
-            if *remaining == 0 {
-                file.status = Some(DiffFileStatus::TooLarge);
-                return Ok(true);
-            }
-            let patch = git
-                .run(&[
-                    "diff",
-                    "--no-index",
-                    "--no-textconv",
-                    "--no-ext-diff",
-                    "--no-color",
-                    "--src-prefix=a/",
-                    "--dst-prefix=b/",
-                    "--",
-                    "/dev/null",
-                    &file.path,
-                ])
-                .filter(|out| matches!(out.code, Some(0 | 1)))
-                .ok_or_else(|| std::io::Error::other("Failed to read untracked patch"))?;
-            if !reserve(remaining, patch.stdout.len()) {
-                file.status = Some(DiffFileStatus::TooLarge);
-                return Ok(true);
-            }
+        if let Some(remaining) = budget
+            && (*remaining == 0
+                || !reserve(remaining, untracked_patch_size(&file.path, &text, count)))
+        {
+            file.status = Some(DiffFileStatus::TooLarge);
+            return Ok(true);
         }
         if bytes.is_empty() {
             return Ok(true);
@@ -382,6 +404,88 @@ fn untracked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn untracked_budget_without_git() {
+        let dir = tempfile::tempdir().unwrap();
+        if std::env::var_os("PASEO_TEST_NO_GIT").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("::untracked_budget_without_git")
+                .env("PASEO_TEST_NO_GIT", "1")
+                .env("PATH", dir.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        fs::write(dir.path().join("small"), "hello\n").unwrap();
+        let mut file = new_file("small");
+        let mut remaining = TOTAL_LIMIT;
+        untracked(&GitCli::new(dir.path()), &mut file, Some(&mut remaining)).unwrap();
+        assert_eq!(file.hunks.len(), 1);
+        assert!(remaining < TOTAL_LIMIT);
+    }
+
+    #[test]
+    fn untracked_budget_matches_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = GitCli::new(dir.path());
+        for (path, contents) in [
+            ("empty", ""),
+            ("one", "hello\n"),
+            ("no newline", "hello"),
+            ("ä b", "a\r\nb\n"),
+            ("tab\tname", "a\nb"),
+        ] {
+            fs::write(dir.path().join(path), contents).unwrap();
+            let patch = git
+                .run(&[
+                    "-c",
+                    "core.quotePath=true",
+                    "diff",
+                    "--no-index",
+                    "--no-color",
+                    "--src-prefix=a/",
+                    "--dst-prefix=b/",
+                    "--",
+                    "/dev/null",
+                    path,
+                ])
+                .unwrap();
+            assert_eq!(patch.code, Some(1));
+            let mut remaining = patch.stdout.len();
+            let mut file = new_file(path);
+            untracked(&git, &mut file, Some(&mut remaining)).unwrap();
+            assert_eq!(remaining, 0, "{path}");
+        }
+    }
+
+    #[test]
+    fn snapshot_uses_swedish_path_order() {
+        if std::env::var_os("PASEO_TEST_SWEDISH").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("::snapshot_uses_swedish_path_order")
+                .env("PASEO_TEST_SWEDISH", "1")
+                .env("LC_ALL", "sv_SE.UTF-8")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let git = GitCli::new(dir.path());
+        read(&git, &["init", "-q"]).unwrap();
+        for path in ["ä", "z"] {
+            fs::write(dir.path().join(path), "hello").unwrap();
+        }
+        let compare = CheckoutDiffCompare {
+            mode: CheckoutDiffMode::Uncommitted,
+            base_ref: None,
+            ignore_whitespace: None,
+        };
+        let files = collect_files(&git, &compare, None, true).unwrap();
+        assert_eq!(files[0].path, "z");
+    }
 
     #[test]
     fn exact_patch_and_relay_limits() {

@@ -135,11 +135,27 @@ impl Record {
     }
 }
 
-impl Drop for SnapshotManager {
-    fn drop(&mut self) {
+impl SnapshotManager {
+    fn abort_refresh_worker(&self) {
         if let Some(worker) = self.worker.get() {
             worker.abort();
         }
+    }
+
+    pub(super) async fn stop_refresh_worker(&self) {
+        self.abort_refresh_worker();
+        // abort() schedules cancellation. Let the timer task finish dropping.
+        if let Some(worker) = self.worker.get() {
+            while !worker.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+}
+
+impl Drop for SnapshotManager {
+    fn drop(&mut self) {
+        self.abort_refresh_worker();
     }
 }
 
@@ -182,6 +198,15 @@ impl AgentService {
     }
 
     fn start_refresh_worker(&self, interval: Duration) {
+        // Serialize worker registration with finish_creations closing the service.
+        let creations = self
+            .inner
+            .creations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if creations.closed {
+            return;
+        }
         let manager = &self.inner.snapshots;
         manager.worker.get_or_init(|| {
             let inner = Arc::downgrade(&self.inner);
@@ -428,6 +453,25 @@ mod tests {
     use super::super::tests::{bounded, test_inner};
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn teardown_stops_sleeping_refresh_worker_with_service_retained() {
+        let home = tempfile::tempdir().unwrap();
+        let service = AgentService {
+            inner: test_inner(home.path(), default_agent_resumer()),
+        };
+        service.start_refresh_worker(REFRESH_INTERVAL);
+        tokio::task::yield_now().await;
+        let worker = service.inner.snapshots.worker.get().unwrap();
+        assert!(!worker.is_finished());
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            service.finish_creations(Duration::from_secs(10)),
+        )
+        .await
+        .expect("refresh worker should not consume the creation grace period");
+        assert!(worker.is_finished());
+    }
 
     #[tokio::test]
     async fn periodic_refresh_discovers_installation_and_keeps_ready_on_failure() {
