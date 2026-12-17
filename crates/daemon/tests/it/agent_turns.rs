@@ -2251,7 +2251,7 @@ async fn queue_promote_dispatches_and_removes_while_turn_is_running() {
     };
     let (_home, workdir, handle) = start_fake_daemon().await;
     let (mut a, id, record) =
-        start_queue_turn(&handle, &workdir, "interrupt-delayed-receipt").await;
+        start_queue_turn(&handle, &workdir, "interrupt-delayed-receipt-queued").await;
     let mut b = QueueWatch::connect(&handle, &workdir, &id).await;
     for (message, behavior) in [
         ("steer now", ActiveTurnBehavior::Steer),
