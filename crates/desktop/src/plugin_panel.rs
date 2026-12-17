@@ -108,18 +108,21 @@ fn check_app_requirements(
 pub(crate) fn resolve_panel_location<'a>(
     locations: &'a [String],
     requested: Option<&str>,
-) -> &'a str {
-    locations
-        .iter()
-        .find(|location| Some(location.as_str()) == requested)
-        .or_else(|| {
-            locations
-                .iter()
-                .find(|location| location.as_str() == "workspace")
-        })
-        .or_else(|| locations.first())
-        .map(String::as_str)
-        .unwrap_or("workspace")
+) -> Option<&'a str> {
+    if let Some(requested) = requested {
+        return locations
+            .iter()
+            .map(String::as_str)
+            .find(|&location| location == requested);
+    }
+    Some(
+        locations
+            .iter()
+            .find(|location| location.as_str() == "workspace")
+            .or_else(|| locations.first())
+            .map(String::as_str)
+            .unwrap_or("workspace"),
+    )
 }
 
 const EVENT_POLL: Duration = Duration::from_millis(20);
@@ -145,6 +148,7 @@ pub(crate) enum PluginPanelCommand {
         agents: Vec<PluginAgent>,
         workspace_ids: BTreeSet<String>,
     },
+    CompactChanged(bool),
     NavigationChanged {
         current_screen: Option<PluginScreenRoute>,
         sidebar_visible: bool,
@@ -421,6 +425,7 @@ struct SupervisorState {
     agents: Vec<PluginAgent>,
     requested_rows: PluginRows,
     current_screen: Option<PluginScreenRoute>,
+    compact: bool,
     sidebar_visible: bool,
     workspace_input: Option<PanelRenderInput>,
     open_panels: OpenPluginPanels,
@@ -454,6 +459,7 @@ impl SupervisorState {
             agents: Vec::new(),
             requested_rows: PluginRows::new(),
             current_screen: None,
+            compact: false,
             sidebar_visible: true,
             workspace_input: None,
             open_panels: BTreeSet::new(),
@@ -538,6 +544,13 @@ impl SupervisorState {
             } => {
                 *lock(&self.workspace_ids) = workspace_ids;
                 self.replace_agents(agents, panel_workspaces);
+            }
+            PluginPanelCommand::CompactChanged(compact) => {
+                if self.compact != compact {
+                    self.compact = compact;
+                    self.render_all_panels(RenderScope::Navigation);
+                    self.emit_snapshot();
+                }
             }
             PluginPanelCommand::NavigationChanged {
                 current_screen,
@@ -1079,6 +1092,9 @@ impl SupervisorState {
                 input.workspace_id.clear();
                 input.workspace_name.clear();
             }
+            if matches!(location.as_str(), "screen" | "sidebar") {
+                input.layout.compact = self.compact;
+            }
             input.location.clone_from(location);
             input.agent_id.clone_from(&target.agent_id);
             let panel =
@@ -1311,9 +1327,15 @@ impl SupervisorState {
                         else {
                             continue;
                         };
-                        let location =
+                        let Some(resolved) =
                             resolve_panel_location(&panel.locations, location.as_deref())
-                                .to_owned();
+                        else {
+                            eprintln!(
+                                "Workspace panel {panel_id} does not support {} location",
+                                location.as_deref().unwrap_or("any")
+                            );
+                            continue;
+                        };
                         let _ = emit(
                             &self.events,
                             &self.waker,
@@ -1323,7 +1345,7 @@ impl SupervisorState {
                                 workspace_id,
                                 agent_id,
                                 agent_panel: panel.context == "agent",
-                                location,
+                                location: resolved.to_owned(),
                             },
                         );
                     }
@@ -1818,6 +1840,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn connected_without_plugins_skips_compact_layout() {
+        let mut desktop = crate::state::State::default();
+        let (commands, inputs) = channel();
+        desktop.bridge_commands = Some(commands);
+        assert!(desktop.is_connected());
+        desktop.sync_plugin_layout(599.0);
+        assert!(inputs.try_recv().is_err());
+    }
+
+    #[test]
     fn app_requirement_errors_stay_recognizable_in_both_languages() {
         let requirements = PluginRequirements {
             app: Some(">=99.0.0".into()),
@@ -2050,14 +2082,15 @@ mod tests {
         bundle["graph"]["modules"]["client.js"]["source"] = Value::from(
             r#"import {createElement} from "react";
             export default function contribute(client) {
-                client.addScreen({id:"z", title: params => params.name, Component({params}) {
+                client.addScreen({id:"z", title: params => params.name, Component({params, layout}) {
                     if (params.name === "Missing") throw new Error("missing record");
-                    return createElement("Pressable", {onPress: () => window.open("https://paseo.sh")});
+                    return createElement("Pressable", {label: String(layout.compact), onPress: () => window.open("https://paseo.sh")});
                 }});
                 for (const id of ["z", "a"]) {
-                    client.addSidebarHeaderItem({id, title:id, Component({openScreen, currentScreen}) {
+                    client.addSidebarHeaderItem({id, title:id, Component({openScreen, currentScreen, layout}) {
                         if (currentScreen?.params.name === "Missing") throw new Error("missing item");
                         return createElement("SidebarRow", {
+                            label: String(layout.compact),
                             active: currentScreen?.screenId === id,
                             onPress: () => openScreen({screenId:"z", params:{name:"Details"}})
                         });
@@ -2139,6 +2172,33 @@ mod tests {
         press(&mut state, "screen");
         assert!(updates.try_iter().any(|event| matches!(event,
             BridgeEvent::OpenPluginUrl(url) if url == "https://paseo.sh")));
+        let mut desktop = crate::state::State::default();
+        let (commands, inputs) = channel();
+        desktop.bridge_commands = Some(commands);
+        desktop.sync_plugin_layout(599.0);
+        assert!(inputs.try_recv().is_err());
+        desktop.plugin_surfaces.push(row.clone());
+        for (width, expected) in [(599.0, true), (600.0, false)] {
+            desktop.sync_plugin_layout(width);
+            desktop.sync_plugin_layout(if expected { 420.0 } else { 900.0 });
+            let crate::bridge::BridgeCommand::PluginCompact(compact) = inputs.try_recv().unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(compact, expected);
+            assert!(inputs.try_recv().is_err());
+            state.process_command(PluginPanelCommand::CompactChanged(compact));
+            for location in ["screen", "sidebar"] {
+                let tree = state.entries[ID].panels[&key(location)]
+                    .tree
+                    .as_ref()
+                    .unwrap();
+                let NeutralNode::Element { props, .. } = &tree.root else {
+                    panic!()
+                };
+                assert_eq!(props["label"], expected.to_string());
+            }
+        }
         let mut missing = route.clone();
         missing.params.insert("name".into(), "Missing".into());
         state.process_command(nav(Some(missing), true));

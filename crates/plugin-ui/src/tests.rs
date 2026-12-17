@@ -623,7 +623,7 @@ fn plugin_agent_panel_props_and_hook_state_are_scoped_to_each_agent() {
 fn plugin_open_panel_requires_workspace_except_in_workspace_commands() {
     let runtime = start_synthetic(
         r#"export default client => {
-            client.addWorkspacePanel({id: "plain", title: "Plain", Component() { return null; }});
+            client.addWorkspacePanel({id: "plain", title: "Plain", locations: ["workspace", "explorer"], Component() { return null; }});
             client.openPanel("plain");
             client.openPanel("plain", { workspaceId: "  ", agentId: "a" });
             client.openPanel("plain", { workspaceId: " ws ", agentId: "  " });
@@ -664,6 +664,15 @@ fn open_panel_normalizes_options_and_separates_location_instances() {
     let runtime = start_synthetic(r#"export default function contribute(client) {
         client.addWorkspacePanel({id:"both", title:"Both", locations:["explorer","workspace"], Component(){return null;}});
         client.addWorkspacePanel({id:"default", title:"Default", Component(){return null;}});
+        for (const location of ["explorer", "unknown", "", " workspace ", 42]) {
+            try {
+                client.openPanel("default", {workspaceId:"ws", location});
+            } catch (error) {
+                if (error.message !== `Workspace panel default does not support ${location} location`) throw error;
+                continue;
+            }
+            throw new Error("Expected openPanel to reject " + location);
+        }
         client.openPanel("missing", {workspaceId:"ws"});
         client.openPanel("both", {workspaceId:" ws ", agentId:" agent ", location:"explorer"});
         return () => {};

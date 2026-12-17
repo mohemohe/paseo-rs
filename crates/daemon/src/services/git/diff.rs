@@ -8,9 +8,16 @@ use paseo_protocol::{
     ParsedDiffFile,
 };
 
-use super::snapshot::{GitCli, resolve_best_comparison_base_ref};
+use super::snapshot::{GitCli, GitFacts, branch_name_from_ref, resolve_best_comparison_base_ref};
 
-const RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
+const TOTAL_LIMIT: usize = 2 * 1024 * 1024;
+const RESPONSE_LIMIT: usize = {
+    // Invert base64 for the 32 MiB relay frame. At this size Noise chunks
+    // (2-byte prefix, 6-byte header, 16-byte tag) cost more than legacy's 40 bytes.
+    let capacity: usize = 32 * 1024 * 1024 / 4 * 3;
+    let chunks = capacity.div_ceil(65535 - 6 - 16);
+    capacity - chunks * (2 + 6 + 16) - 1024 * 1024
+};
 const FILE_LIMIT: usize = 1024 * 1024;
 
 fn read(git: &GitCli, args: &[&str]) -> Result<String, String> {
@@ -25,26 +32,48 @@ fn read(git: &GitCli, args: &[&str]) -> Result<String, String> {
 
 pub(super) fn get(
     cwd: &str,
-    compare: &CheckoutDiffCompare,
-    snapshot_base: Option<&str>,
+    mut compare: CheckoutDiffCompare,
+    facts: &GitFacts,
 ) -> Result<(Vec<ParsedDiffFile>, Option<bool>), String> {
+    let snapshot_base = facts.base_ref_exact.as_deref();
+    if matches!(compare.mode, CheckoutDiffMode::Base | CheckoutDiffMode::All)
+        && facts.has_stored_base_ref
+        && let Some(stored) = snapshot_base
+        && let Some(requested) = compare.base_ref.as_deref()
+    {
+        // Only the stored side may be shortened. Another remote is a distinct base.
+        if !requested.is_empty() && requested != stored && requested != branch_name_from_ref(stored)
+        {
+            return Err(format!(
+                "Base ref mismatch: stored {stored}, requested {requested}"
+            ));
+        }
+        compare.base_ref = None;
+    }
     let root = read(
         &GitCli::new(Path::new(cwd)),
         &["rev-parse", "--show-toplevel"],
     )?;
     let git = GitCli::new(Path::new(root.trim_end_matches('\n')));
-    let mut files = get_at_root(&git, compare, snapshot_base)?;
+    let files = collect_files(&git, &compare, snapshot_base, true)?;
     if fits_response(&files)? {
-        return Ok((files, None));
+        Ok((files, None))
+    } else {
+        Ok((Vec::new(), Some(true)))
     }
-    for file in &mut files {
-        file.hunks = Vec::new();
-        file.status = Some(DiffFileStatus::TooLarge);
+}
+
+// All diff numbers are integral counts and offsets. JSON.stringify omits
+// the trailing .0 that serde_json normally writes for protocol f64 fields.
+struct DiffFormatter;
+impl serde_json::ser::Formatter for DiffFormatter {
+    fn write_f64<W: std::io::Write + ?Sized>(
+        &mut self,
+        writer: &mut W,
+        value: f64,
+    ) -> std::io::Result<()> {
+        self.write_u64(writer, value as u64)
     }
-    if !fits_response(&files)? {
-        return Err("Diff file summaries exceed the response limit".to_owned());
-    }
-    Ok((files, Some(true)))
 }
 
 // Count encoded bytes, including JSON escapes and per-line metadata. Stop as
@@ -52,10 +81,14 @@ pub(super) fn get(
 fn fits_response(files: &[ParsedDiffFile]) -> Result<bool, String> {
     let mut remaining = RESPONSE_LIMIT - 2;
     let mut buffer = Vec::new();
-    for file in files {
+    for (index, file) in files.iter().enumerate() {
         buffer.clear();
-        serde_json::to_writer(&mut buffer, file).map_err(|e| e.to_string())?;
-        let Some(rest) = remaining.checked_sub(buffer.len() + 1) else {
+        serde::Serialize::serialize(
+            file,
+            &mut serde_json::Serializer::with_formatter(&mut buffer, DiffFormatter),
+        )
+        .map_err(|e| e.to_string())?;
+        let Some(rest) = remaining.checked_sub(buffer.len() + usize::from(index > 0)) else {
             return Ok(false);
         };
         remaining = rest;
@@ -67,6 +100,15 @@ pub(super) fn get_at_root(
     git: &GitCli,
     compare: &CheckoutDiffCompare,
     snapshot_base: Option<&str>,
+) -> Result<Vec<ParsedDiffFile>, String> {
+    collect_files(git, compare, snapshot_base, false)
+}
+
+fn collect_files(
+    git: &GitCli,
+    compare: &CheckoutDiffCompare,
+    snapshot_base: Option<&str>,
+    snapshot: bool,
 ) -> Result<Vec<ParsedDiffFile>, String> {
     let base = match compare.mode {
         CheckoutDiffMode::Uncommitted => {
@@ -101,6 +143,9 @@ pub(super) fn get_at_root(
         "-z",
         "--patch",
     ];
+    if snapshot {
+        args.extend(["--src-prefix=a/", "--dst-prefix=b/"]);
+    }
     if compare.ignore_whitespace == Some(true) {
         args.push("-w");
     }
@@ -109,21 +154,57 @@ pub(super) fn get_at_root(
         args.push("HEAD");
     }
     args.push("--");
-    let mut files = parse(&read(git, &args)?)?;
+    let output = read(git, &args)?;
+    let mut entries = parse(&output)?;
     if compare.mode != CheckoutDiffMode::Base {
         let paths = read(git, &["ls-files", "-z", "--others", "--exclude-standard"])?;
         for path in paths.split_terminator('\0') {
-            if let Some(file) = untracked(git.cwd(), path).map_err(|e| format!("{path}: {e}"))? {
-                files.push(file);
-            }
+            entries.push((new_file(path), None));
         }
     }
-    files.sort_by(|a, b| a.path.cmp(&b.path));
-    files.dedup_by(|a, b| a.path == b.path);
+    entries.sort_by(|(a, _), (b, _)| {
+        if snapshot {
+            paseo_core::workspace_provisioning::fixed_locale_compare(&a.path, &b.path)
+        } else {
+            a.path.cmp(&b.path)
+        }
+    });
+    entries.dedup_by(|a, b| a.0.path == b.0.path);
+    // The stream omits every text body above 10,000 entries.
+    let mut remaining = if entries.len() > 10_000 {
+        0
+    } else {
+        TOTAL_LIMIT
+    };
+    let mut files = Vec::with_capacity(entries.len());
+    for (mut file, section) in entries {
+        if let Some(section) = section {
+            if file.status == Some(DiffFileStatus::Ok) {
+                if !snapshot || reserve(&mut remaining, section.len()) {
+                    file.hunks = hunks(section);
+                } else {
+                    file.status = Some(DiffFileStatus::TooLarge);
+                }
+            }
+        } else if !untracked(git, &mut file, snapshot.then_some(&mut remaining))
+            .map_err(|e| format!("{}: {e}", file.path))?
+        {
+            continue;
+        }
+        files.push(file);
+    }
     Ok(files)
 }
 
-fn parse(output: &str) -> Result<Vec<ParsedDiffFile>, String> {
+fn reserve(remaining: &mut usize, bytes: usize) -> bool {
+    if bytes <= FILE_LIMIT && bytes <= *remaining {
+        *remaining -= bytes;
+        return true;
+    }
+    false
+}
+
+fn parse(output: &str) -> Result<Vec<(ParsedDiffFile, Option<&str>)>, String> {
     // Git can emit only the numstat/patch separator when -w hides all changes.
     if output.is_empty() || output == "\0" {
         return Ok(Vec::new());
@@ -131,7 +212,7 @@ fn parse(output: &str) -> Result<Vec<ParsedDiffFile>, String> {
     const INVALID: &str = "Unexpected git diff output";
     let (stats, patch) = output.split_once("\0\0").ok_or(INVALID)?;
     let mut fields = stats.split('\0');
-    let mut sections = patch.split("\ndiff --git ");
+    let mut section_start = 0;
     let mut files = Vec::new();
     while let Some(record) = fields.next() {
         let mut columns = record.splitn(3, '\t');
@@ -143,7 +224,13 @@ fn parse(output: &str) -> Result<Vec<ParsedDiffFile>, String> {
             old_path = Some(fields.next().ok_or(INVALID)?.to_owned());
             path = fields.next().ok_or(INVALID)?;
         }
-        let section = sections.next().ok_or(INVALID)?;
+        let rest = &patch[section_start..];
+        if rest.is_empty() {
+            return Err(INVALID.into());
+        }
+        let len = rest.find("\ndiff --git ").map_or(rest.len(), |n| n + 1);
+        let section = &rest[..len];
+        section_start += len;
         let status = if added == "-" {
             DiffFileStatus::Binary
         } else if section.len() > FILE_LIMIT {
@@ -151,7 +238,7 @@ fn parse(output: &str) -> Result<Vec<ParsedDiffFile>, String> {
         } else {
             DiffFileStatus::Ok
         };
-        let mut file = ParsedDiffFile {
+        let file = ParsedDiffFile {
             path: path.to_owned(),
             old_path,
             is_new: section.contains("\nnew file mode "),
@@ -161,10 +248,7 @@ fn parse(output: &str) -> Result<Vec<ParsedDiffFile>, String> {
             status: Some(status),
             hunks: Vec::new(),
         };
-        if status == DiffFileStatus::Ok {
-            file.hunks = hunks(section);
-        }
-        files.push(file);
+        files.push((file, Some(section)));
     }
     Ok(files)
 }
@@ -214,10 +298,8 @@ fn hunks(section: &str) -> Vec<DiffHunk> {
     hunks
 }
 
-fn untracked(root: &Path, path: &str) -> std::io::Result<Option<ParsedDiffFile>> {
-    let full = root.join(path);
-    let metadata = fs::symlink_metadata(&full)?;
-    let mut file = ParsedDiffFile {
+fn new_file(path: &str) -> ParsedDiffFile {
+    ParsedDiffFile {
         path: path.to_owned(),
         old_path: None,
         is_new: true,
@@ -226,23 +308,61 @@ fn untracked(root: &Path, path: &str) -> std::io::Result<Option<ParsedDiffFile>>
         deletions: 0.0,
         hunks: Vec::new(),
         status: Some(DiffFileStatus::Ok),
-    };
+    }
+}
+
+fn untracked(
+    git: &GitCli,
+    file: &mut ParsedDiffFile,
+    budget: Option<&mut usize>,
+) -> std::io::Result<bool> {
+    let full = git.cwd().join(&file.path);
+    let metadata = fs::symlink_metadata(&full)?;
     let bytes = if metadata.is_symlink() {
         fs::read_link(full)?.into_os_string().into_encoded_bytes()
     } else if !metadata.is_file() {
-        return Ok(None);
+        return Ok(false);
     } else if metadata.len() > FILE_LIMIT as u64 {
         file.status = Some(DiffFileStatus::TooLarge);
-        return Ok(Some(file));
+        return Ok(true);
     } else {
         fs::read(full)?
     };
     if bytes.contains(&0) {
         file.status = Some(DiffFileStatus::Binary);
-    } else if !bytes.is_empty() {
+    } else {
         let text = String::from_utf8_lossy(&bytes);
         let count = text.lines().count();
         file.additions = count as f64;
+        if let Some(remaining) = budget {
+            // Include Git headers, line prefixes and missing-newline markers.
+            if *remaining == 0 {
+                file.status = Some(DiffFileStatus::TooLarge);
+                return Ok(true);
+            }
+            let patch = git
+                .run(&[
+                    "diff",
+                    "--no-index",
+                    "--no-textconv",
+                    "--no-ext-diff",
+                    "--no-color",
+                    "--src-prefix=a/",
+                    "--dst-prefix=b/",
+                    "--",
+                    "/dev/null",
+                    &file.path,
+                ])
+                .filter(|out| matches!(out.code, Some(0 | 1)))
+                .ok_or_else(|| std::io::Error::other("Failed to read untracked patch"))?;
+            if !reserve(remaining, patch.stdout.len()) {
+                file.status = Some(DiffFileStatus::TooLarge);
+                return Ok(true);
+            }
+        }
+        if bytes.is_empty() {
+            return Ok(true);
+        }
         let mut lines = vec![line(
             DiffLineType::Header,
             &format!("@@ -0,0 +1,{count} @@"),
@@ -256,12 +376,23 @@ fn untracked(root: &Path, path: &str) -> std::io::Result<Option<ParsedDiffFile>>
             lines,
         });
     }
-    Ok(Some(file))
+    Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_patch_and_relay_limits() {
+        assert_eq!(RESPONSE_LIMIT, 24_108_008);
+        let mut remaining = TOTAL_LIMIT;
+        assert!(reserve(&mut remaining, FILE_LIMIT));
+        assert!(reserve(&mut remaining, FILE_LIMIT - 1));
+        assert!(!reserve(&mut remaining, 2));
+        assert!(reserve(&mut remaining, 1));
+        assert!(!reserve(&mut remaining, 1));
+    }
 
     #[test]
     fn numstat_preserves_rename_paths_and_hunk_ranges() {
@@ -272,10 +403,10 @@ mod tests {
             "\\ No newline at end of file\n",
         ))
         .unwrap();
-        let file = &files[0];
+        let (file, section) = &files[0];
         assert_eq!(file.old_path.as_deref(), Some("old\tname"));
         assert_eq!(file.path, "new\nname");
-        let hunk = &file.hunks[0];
+        let hunk = &hunks(section.unwrap())[0];
         assert_eq!((hunk.new_start, hunk.old_count), (4.0, 2.0));
         assert_eq!(hunk.lines.len(), 4);
         assert_eq!(hunk.lines[0].content, "@@ -4,2 +4,2 @@");
@@ -288,7 +419,7 @@ mod tests {
             "-\t-\tbin\x001\t0\tlarge\0\0diff --git a/bin b/bin\ndeleted file mode 100644\nBinary files differ\ndiff --git a/large b/large\nnew file mode 100644\n@@ -0,0 +1 @@\n+{}",
             "x".repeat(FILE_LIMIT)
         );
-        let files = parse(&patch).unwrap();
+        let files: Vec<_> = parse(&patch).unwrap().into_iter().map(|(f, _)| f).collect();
         assert_eq!(files[0].status, Some(DiffFileStatus::Binary));
         assert!(files[0].is_deleted);
         assert_eq!(files[1].status, Some(DiffFileStatus::TooLarge));

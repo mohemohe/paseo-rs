@@ -96,8 +96,27 @@ fn neutralize_child(
         }
         return Ok(());
     }
+    let type_value = object.get(js_string!("type"), context)?;
+    if type_value
+        .as_symbol()
+        .and_then(|symbol| symbol.description())
+        == Some(js_string!("Paseo JSX Fragment"))
+    {
+        if let Some(props) = object.get(js_string!("props"), context)?.as_object() {
+            neutralize_child(
+                props.get(js_string!("children"), context)?,
+                instance_id,
+                context,
+                output,
+                depth + 1,
+                event_handlers,
+            )?;
+        }
+        return Ok(());
+    }
     output.push(neutralize_element(
         &object,
+        type_value,
         instance_id,
         context,
         depth + 1,
@@ -108,12 +127,12 @@ fn neutralize_child(
 
 fn neutralize_element(
     object: &JsObject,
+    type_value: JsValue,
     instance_id: u64,
     context: &mut Context,
     depth: usize,
     event_handlers: &mut BTreeMap<u64, JsFunction>,
 ) -> Result<NeutralNode, JsError> {
-    let type_value = object.get(js_string!("type"), context)?;
     let Some(type_name) = type_value.as_string() else {
         return Err(type_error(
             "unsupported component type in plugin UI: expected a host component",
@@ -256,6 +275,7 @@ fn neutralize_element(
     let mut accessibility_role = None;
     let mut accessibility_label = None;
     let mut children_values = Vec::new();
+    let mut children = Vec::new();
 
     for key_name in props_object.own_property_keys(context)? {
         let name = match &key_name {
@@ -263,8 +283,29 @@ fn neutralize_element(
             PropertyKey::Index(index) => index.get().to_string(),
             PropertyKey::Symbol(_) => continue,
         };
-        if component == HostComponentKind::SidebarRow && !matches!(name.as_str(), "id" | "onPress")
+        if component == HostComponentKind::SidebarRow
+            && !matches!(name.as_str(), "id" | "onPress" | "trailing")
         {
+            continue;
+        }
+        if component == HostComponentKind::SidebarRow && name == "trailing" {
+            // Commit optional content and its handlers only after the entire subtree succeeds.
+            let mut handlers = BTreeMap::new();
+            let result = props_object.get(key_name, context).and_then(|value| {
+                neutralize_child(
+                    value,
+                    instance_id,
+                    context,
+                    &mut children,
+                    depth,
+                    &mut handlers,
+                )
+            });
+            if result.is_ok() {
+                event_handlers.append(&mut handlers);
+            } else {
+                children.clear();
+            }
             continue;
         }
         let value = props_object.get(key_name, context)?;
@@ -324,7 +365,6 @@ fn neutralize_element(
         }
         children_values = vec![js_string!("Loading…").into()];
     }
-    let mut children = Vec::new();
     for child in children_values {
         neutralize_child(
             child,

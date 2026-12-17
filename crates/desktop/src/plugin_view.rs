@@ -333,7 +333,11 @@ fn plugin_runtime_content(
                 .label(if panel.location == "screen" {
                     panel.title.clone()
                 } else {
-                    trf(lang, "プラグインのワークスペースパネル {0}", &[&panel.title])
+                    trf(
+                        lang,
+                        "プラグインのワークスペースパネル {0}",
+                        &[&panel.title],
+                    )
                 })
                 .w_full()
                 .grow(1.0)
@@ -694,7 +698,7 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
         HostComponentKind::SidebarRow => {
             let label = style_string(props, "label").unwrap_or_default();
             let active = props.get("active") == Some(&Value::Bool(true));
-            if let Some(state) = context.sidebar {
+            let mut item = if let Some(state) = context.sidebar {
                 let glyph = props
                     .get("icon")
                     .and_then(|value| serde_json::from_value(value.clone()).ok());
@@ -705,12 +709,24 @@ fn neutral_element(parts: ElementParts<'_>, context: NeutralContext<'_>, depth: 
                 })
                 .expanded(active)
             } else {
-                row().key(path.clone()).label(label.to_owned()).child(
-                    text(label.to_owned())
-                        .font(type_scale::base())
-                        .color(context.ink),
-                )
+                row()
+                    .w_full()
+                    .key(path.clone())
+                    .label(label.to_owned())
+                    .child(
+                        text(label.to_owned())
+                            .font(type_scale::base())
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .color(context.ink),
+                    )
+            };
+            // The label grows to fill the gap. Rune targets the innermost pressable.
+            for (index, child) in children.iter().enumerate() {
+                item.push_child(neutral_node(child, child_context(index), depth + 1));
             }
+            item
         }
         HostComponentKind::View | HostComponentKind::Pressable => {
             let scroll = props.get("scrollEnabled") == Some(&Value::Bool(true));
@@ -989,8 +1005,248 @@ fn style_string<'a>(style: &'a BTreeMap<String, Value>, key: &str) -> Option<&'a
 }
 
 fn style_color(style: &BTreeMap<String, Value>, key: &str) -> Option<Color> {
-    style_string(style, key).and_then(rune::color::hex)
+    let value = style_string(style, key)?.trim();
+    if let Some(hex) = value.strip_prefix('#') {
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        if hex.len() == 4 {
+            let expanded: String = hex.chars().flat_map(|digit| [digit, digit]).collect();
+            return rune::color::hex(&format!("#{expanded}"));
+        }
+        return rune::color::hex(value);
+    }
+    let lower = value.to_ascii_lowercase();
+    if lower == "transparent" {
+        return Some(Color::TRANSPARENT);
+    }
+    let Some((name, args)) = lower.split_once('(') else {
+        let index = CSS_COLORS
+            .binary_search_by_key(&lower.as_str(), |&(name, _)| name)
+            .ok()?;
+        return rune::color::hex(CSS_COLORS[index].1);
+    };
+    let args = args.strip_suffix(')')?;
+    let legacy = args.contains(',');
+    let ([x, y, z], alpha) = if legacy {
+        let mut parts = args.split(',').map(str::trim);
+        let channels = [parts.next()?, parts.next()?, parts.next()?];
+        let alpha = parts.next();
+        if parts.next().is_some() {
+            return None;
+        }
+        (channels, alpha)
+    } else {
+        let (channels, alpha) = args
+            .split_once('/')
+            .map_or((args, None), |(c, a)| (c, Some(a.trim())));
+        let mut parts = channels.split_ascii_whitespace();
+        let channels = [parts.next()?, parts.next()?, parts.next()?];
+        if parts.next().is_some() {
+            return None;
+        }
+        (channels, alpha)
+    };
+    let a = css_fraction(alpha.unwrap_or("1"), 1.0)?;
+    let rgb = match name {
+        "rgb" | "rgba" => {
+            if legacy && [y, z].iter().any(|v| v.ends_with('%') != x.ends_with('%')) {
+                return None;
+            }
+            [
+                css_fraction(x, 255.0)?,
+                css_fraction(y, 255.0)?,
+                css_fraction(z, 255.0)?,
+            ]
+        }
+        "hsl" | "hsla" => {
+            let hue = [
+                ("deg", 360.0),
+                ("grad", 400.0),
+                ("rad", std::f32::consts::TAU),
+                ("turn", 1.0),
+            ]
+            .into_iter()
+            .find_map(|(unit, cycle)| x.strip_suffix(unit).map(|n| (n, cycle)))
+            .unwrap_or((x, 360.0));
+            let h = css_number(hue.0)?.rem_euclid(hue.1) / hue.1;
+            let s = (css_number(y.strip_suffix('%')?)? / 100.0).clamp(0.0, 1.0);
+            let l = (css_number(z.strip_suffix('%')?)? / 100.0).clamp(0.0, 1.0);
+            // CSS Color 4 HSL to sRGB conversion.
+            [0.0, 8.0, 4.0].map(|offset| {
+                let k = (offset + h * 12.0) % 12.0;
+                l - s * l.min(1.0 - l) * (k - 3.0).min(9.0 - k).clamp(-1.0, 1.0)
+            })
+        }
+        _ => return None,
+    };
+    let [r, g, b] = rgb.map(rune::color::srgb_decode);
+    Some(Color { r, g, b, a })
 }
+
+fn css_number(value: &str) -> Option<f32> {
+    let n = value.parse::<f32>().ok()?;
+    (n.is_finite() && !value.ends_with('.') && !value.contains(".e")).then_some(n)
+}
+
+fn css_fraction(value: &str, scale: f32) -> Option<f32> {
+    let (number, scale) = value
+        .strip_suffix('%')
+        .map_or((value, scale), |n| (n, 100.0));
+    Some((css_number(number)? / scale).clamp(0.0, 1.0))
+}
+
+// CSS Color Module Level 4 named colours, sorted for binary search.
+const CSS_COLORS: [(&str, &str); 148] = [
+    ("aliceblue", "#f0f8ff"),
+    ("antiquewhite", "#faebd7"),
+    ("aqua", "#00ffff"),
+    ("aquamarine", "#7fffd4"),
+    ("azure", "#f0ffff"),
+    ("beige", "#f5f5dc"),
+    ("bisque", "#ffe4c4"),
+    ("black", "#000000"),
+    ("blanchedalmond", "#ffebcd"),
+    ("blue", "#0000ff"),
+    ("blueviolet", "#8a2be2"),
+    ("brown", "#a52a2a"),
+    ("burlywood", "#deb887"),
+    ("cadetblue", "#5f9ea0"),
+    ("chartreuse", "#7fff00"),
+    ("chocolate", "#d2691e"),
+    ("coral", "#ff7f50"),
+    ("cornflowerblue", "#6495ed"),
+    ("cornsilk", "#fff8dc"),
+    ("crimson", "#dc143c"),
+    ("cyan", "#00ffff"),
+    ("darkblue", "#00008b"),
+    ("darkcyan", "#008b8b"),
+    ("darkgoldenrod", "#b8860b"),
+    ("darkgray", "#a9a9a9"),
+    ("darkgreen", "#006400"),
+    ("darkgrey", "#a9a9a9"),
+    ("darkkhaki", "#bdb76b"),
+    ("darkmagenta", "#8b008b"),
+    ("darkolivegreen", "#556b2f"),
+    ("darkorange", "#ff8c00"),
+    ("darkorchid", "#9932cc"),
+    ("darkred", "#8b0000"),
+    ("darksalmon", "#e9967a"),
+    ("darkseagreen", "#8fbc8f"),
+    ("darkslateblue", "#483d8b"),
+    ("darkslategray", "#2f4f4f"),
+    ("darkslategrey", "#2f4f4f"),
+    ("darkturquoise", "#00ced1"),
+    ("darkviolet", "#9400d3"),
+    ("deeppink", "#ff1493"),
+    ("deepskyblue", "#00bfff"),
+    ("dimgray", "#696969"),
+    ("dimgrey", "#696969"),
+    ("dodgerblue", "#1e90ff"),
+    ("firebrick", "#b22222"),
+    ("floralwhite", "#fffaf0"),
+    ("forestgreen", "#228b22"),
+    ("fuchsia", "#ff00ff"),
+    ("gainsboro", "#dcdcdc"),
+    ("ghostwhite", "#f8f8ff"),
+    ("gold", "#ffd700"),
+    ("goldenrod", "#daa520"),
+    ("gray", "#808080"),
+    ("green", "#008000"),
+    ("greenyellow", "#adff2f"),
+    ("grey", "#808080"),
+    ("honeydew", "#f0fff0"),
+    ("hotpink", "#ff69b4"),
+    ("indianred", "#cd5c5c"),
+    ("indigo", "#4b0082"),
+    ("ivory", "#fffff0"),
+    ("khaki", "#f0e68c"),
+    ("lavender", "#e6e6fa"),
+    ("lavenderblush", "#fff0f5"),
+    ("lawngreen", "#7cfc00"),
+    ("lemonchiffon", "#fffacd"),
+    ("lightblue", "#add8e6"),
+    ("lightcoral", "#f08080"),
+    ("lightcyan", "#e0ffff"),
+    ("lightgoldenrodyellow", "#fafad2"),
+    ("lightgray", "#d3d3d3"),
+    ("lightgreen", "#90ee90"),
+    ("lightgrey", "#d3d3d3"),
+    ("lightpink", "#ffb6c1"),
+    ("lightsalmon", "#ffa07a"),
+    ("lightseagreen", "#20b2aa"),
+    ("lightskyblue", "#87cefa"),
+    ("lightslategray", "#778899"),
+    ("lightslategrey", "#778899"),
+    ("lightsteelblue", "#b0c4de"),
+    ("lightyellow", "#ffffe0"),
+    ("lime", "#00ff00"),
+    ("limegreen", "#32cd32"),
+    ("linen", "#faf0e6"),
+    ("magenta", "#ff00ff"),
+    ("maroon", "#800000"),
+    ("mediumaquamarine", "#66cdaa"),
+    ("mediumblue", "#0000cd"),
+    ("mediumorchid", "#ba55d3"),
+    ("mediumpurple", "#9370db"),
+    ("mediumseagreen", "#3cb371"),
+    ("mediumslateblue", "#7b68ee"),
+    ("mediumspringgreen", "#00fa9a"),
+    ("mediumturquoise", "#48d1cc"),
+    ("mediumvioletred", "#c71585"),
+    ("midnightblue", "#191970"),
+    ("mintcream", "#f5fffa"),
+    ("mistyrose", "#ffe4e1"),
+    ("moccasin", "#ffe4b5"),
+    ("navajowhite", "#ffdead"),
+    ("navy", "#000080"),
+    ("oldlace", "#fdf5e6"),
+    ("olive", "#808000"),
+    ("olivedrab", "#6b8e23"),
+    ("orange", "#ffa500"),
+    ("orangered", "#ff4500"),
+    ("orchid", "#da70d6"),
+    ("palegoldenrod", "#eee8aa"),
+    ("palegreen", "#98fb98"),
+    ("paleturquoise", "#afeeee"),
+    ("palevioletred", "#db7093"),
+    ("papayawhip", "#ffefd5"),
+    ("peachpuff", "#ffdab9"),
+    ("peru", "#cd853f"),
+    ("pink", "#ffc0cb"),
+    ("plum", "#dda0dd"),
+    ("powderblue", "#b0e0e6"),
+    ("purple", "#800080"),
+    ("rebeccapurple", "#663399"),
+    ("red", "#ff0000"),
+    ("rosybrown", "#bc8f8f"),
+    ("royalblue", "#4169e1"),
+    ("saddlebrown", "#8b4513"),
+    ("salmon", "#fa8072"),
+    ("sandybrown", "#f4a460"),
+    ("seagreen", "#2e8b57"),
+    ("seashell", "#fff5ee"),
+    ("sienna", "#a0522d"),
+    ("silver", "#c0c0c0"),
+    ("skyblue", "#87ceeb"),
+    ("slateblue", "#6a5acd"),
+    ("slategray", "#708090"),
+    ("slategrey", "#708090"),
+    ("snow", "#fffafa"),
+    ("springgreen", "#00ff7f"),
+    ("steelblue", "#4682b4"),
+    ("tan", "#d2b48c"),
+    ("teal", "#008080"),
+    ("thistle", "#d8bfd8"),
+    ("tomato", "#ff6347"),
+    ("turquoise", "#40e0d0"),
+    ("violet", "#ee82ee"),
+    ("wheat", "#f5deb3"),
+    ("white", "#ffffff"),
+    ("whitesmoke", "#f5f5f5"),
+    ("yellow", "#ffff00"),
+    ("yellowgreen", "#9acd32"),
+];
 
 fn text_font(style: &BTreeMap<String, Value>) -> rune::TextStyle {
     let size = style_number(style, "fontSize").unwrap_or(type_scale::base().size);
@@ -1137,6 +1393,186 @@ mod tests {
     fn literal(value: &str) -> NeutralNode {
         NeutralNode::Text {
             text: value.to_owned(),
+        }
+    }
+
+    #[test]
+    fn css_colors_decode_to_linear_srgb() {
+        let parse =
+            |value: &str| style_color(&BTreeMap::from([("color".into(), json!(value))]), "color");
+        for (name, hex) in CSS_COLORS {
+            assert_eq!(parse(name), rune::color::hex(hex), "{name}");
+        }
+        for (value, hex) in [
+            ("rgb(255, 0, 0)", "#f00"),
+            (" RED ", "#ff0000"),
+            ("#abcd", "#aabbccdd"),
+            ("#abc", "#aabbcc"),
+            ("#12345678", "#12345678"),
+            ("transparent", "#00000000"),
+            ("RebeccaPurple", "#663399"),
+            ("rgb(100% 128 0 / 20%)", "#ff800033"),
+            ("rgba(0%, 100%, 0%, .2)", "#00ff0033"),
+            ("hsl(-120deg, 100%, 50%)", "#00f"),
+            ("hsla(.5turn 100% 50% / 0.2)", "#00ffff33"),
+        ] {
+            assert_eq!(parse(value), rune::color::hex(hex), "{value}");
+        }
+        assert_eq!(
+            parse("hsl(0 100% 50% / 50%)"),
+            Some(parse("red").unwrap().alpha(0.5))
+        );
+        for value in [
+            "#é1",
+            "unknown",
+            "rgb(1,2)",
+            "rgb(1 2 3 4)",
+            "rgba(0,0,0 / 1)",
+            "hsl(0 1 2)",
+            "rgb(NaN 0 0)",
+            "rgb(0 0 0 / )",
+        ] {
+            assert_eq!(parse(value), None, "{value}");
+        }
+    }
+
+    #[test]
+    fn sidebar_trailing_flattens_fragments_and_discards_invalid_content() {
+        use paseo_plugin_runtime::{RuntimeCompiledModule, RuntimeModuleGraph};
+        use paseo_plugin_ui::{
+            AgentEventSink, AgentListInvocation, ClientPluginBundle, HostCallError, HostCompletion,
+            PanelRenderInput, PluginClientHost, PluginUiRuntime, RpcInvocation,
+        };
+
+        struct Host;
+        impl PluginClientHost for Host {
+            fn invoke_rpc(
+                &self,
+                _: RpcInvocation,
+                _: HostCompletion<Result<Value, HostCallError>>,
+            ) {
+                unreachable!()
+            }
+
+            fn list_agents(
+                &self,
+                _: AgentListInvocation,
+                _: AgentEventSink,
+                _: HostCompletion<Result<(), HostCallError>>,
+            ) {
+                unreachable!()
+            }
+        }
+
+        let source = r#"
+            import {createElement as h, Fragment} from "react/jsx-runtime";
+            import {SidebarRow} from "@getpaseo/plugin/client/ui";
+            export default client => {
+                const control = label => h("Pressable", {onPress() {}}, label);
+                const row = (id, trailing) => client.addSidebarHeaderItem({
+                    id, title: id, Component: () => h(SidebarRow, {trailing, onPress() {}})
+                });
+                const cleanups = [
+                    row("valid", h(Fragment, null, control("A"), [null, false, control("B")])),
+                    row("invalid", ["partial", h("Unsupported", {})])
+                ];
+                return () => cleanups.forEach(remove => remove());
+            }"#;
+        let module = RuntimeCompiledModule {
+            source: source.into(),
+            resolved_imports: BTreeMap::new(),
+            hash: "test".into(),
+        };
+        let bundle = ClientPluginBundle {
+            plugin_id: "test".into(),
+            client: RuntimeModuleGraph {
+                entry: "index.client.tsx".into(),
+                modules: BTreeMap::from([("index.client.tsx".into(), module)]),
+            },
+        };
+        let runtime = PluginUiRuntime::start_bundle(bundle, Host).unwrap();
+        for (id, labels) in [("valid", vec!["A", "B"]), ("invalid", vec![])] {
+            let tree = runtime
+                .render_sidebar_header_item(id, PanelRenderInput::new("workspace", "Test"))
+                .unwrap();
+            let NeutralNode::Element {
+                component: HostComponentKind::SidebarRow,
+                children,
+                events,
+                props,
+                ..
+            } = tree.root
+            else {
+                panic!("missing sidebar row");
+            };
+            assert_eq!(props["label"], id);
+            assert!(events.contains_key("onPress"));
+            assert_eq!(children.len(), labels.len());
+            for (child, label) in children.iter().zip(labels) {
+                assert!(matches!(child, NeutralNode::Element {
+                    component: HostComponentKind::Pressable, children, events, ..
+                } if children == &[literal(label)] && events.contains_key("onPress")));
+            }
+        }
+    }
+
+    #[test]
+    fn sidebar_trailing_press_is_right_aligned_and_independent() {
+        let (commands, received) = std::sync::mpsc::channel();
+        let mut state = State::default();
+        state.live_mode = true;
+        state.connection = crate::state::ConnectionStatus::Connected {
+            endpoint: "test".into(),
+        };
+        state.bridge_commands = Some(commands);
+        let mut rt = rune::Runtime::new(
+            state,
+            |state, _| {
+                let pressable = |kind, style, children, id| {
+                    let mut n = node(kind, style, children);
+                    if let NeutralNode::Element { events, .. } = &mut n {
+                        events.insert("onPress".into(), id);
+                    }
+                    n
+                };
+                let trailing = pressable(
+                    HostComponentKind::Pressable,
+                    json!({"width":24,"height":20}),
+                    vec![],
+                    2,
+                );
+                let tree = NeutralUiTree {
+                    panel_id: "sidebar".into(),
+                    instance_id: 1,
+                    revision: 1,
+                    root: pressable(HostComponentKind::SidebarRow, json!({}), vec![trailing], 1),
+                };
+                render_tree(
+                    &tree,
+                    "test",
+                    &PluginPalette::new(theme::theme(true)),
+                    "root",
+                    Some(state),
+                )
+            },
+            (240.0, 40.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let [x, _, w, _] = rt.presented("root-0").unwrap().0;
+        assert_eq!(x + w, 232.0);
+        for (key, expected) in [("root-0", 2), ("root", 1)] {
+            rt.click(key);
+            let ids: Vec<_> = received
+                .try_iter()
+                .filter_map(|cmd| match cmd {
+                    crate::bridge::BridgeCommand::DispatchPluginUiEvent { handler_id, .. } => {
+                        Some(handler_id)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(ids, [expected]);
         }
     }
 

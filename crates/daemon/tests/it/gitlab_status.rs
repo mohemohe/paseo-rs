@@ -24,12 +24,22 @@ echo "$*" >> "$0.calls"
 case "$1 $2" in
  "auth status") exit 0;;
  "api projects/acme%2Fwidgets") echo '{"default_branch":"feature/one","forked_from_project":{"path_with_namespace":"org/core/widgets"}}';;
- "api projects/acme%2Fwidgets/merge_requests?source_branch=feature%2Fone&"*)
+ "mr list")
+   case "STATE" in
+     empty) echo "No merge requests match your search" >&2; exit 1;;
+     private) echo "404 Project Not Found" >&2; exit 1;;
+   esac
+   [ "$*" = "mr list --all --source-branch feature/one --order updated_at --sort desc --per-page 100 -F json" ] || exit 1
    echo '[{"iid":99,"state":"opened","source_branch":"other"},{"iid":1,"state":"closed","source_branch":"feature/one"},{"iid":2,"state":"merged","source_branch":"feature/one","sha":"HEAD_SHA"},OPEN_MR]';;
- "api projects/acme%2Fwidgets/merge_requests/IID")
-   echo '{"iid":IID,"title":"Widgets","state":"STATE","web_url":"https://gitlab.com/acme/widgets/-/merge_requests/IID","source_branch":"feature/one","target_branch":"main","sha":"HEAD_SHA","detailed_merge_status":"mergeable","blocking_discussions_resolved":false,"head_pipeline":{"id":7,"status":"success"}}';;
- "api projects/acme%2Fwidgets/merge_requests/IID/approvals") echo '{"approvals_required":3,"approvals_left":1}';;
- "api projects/acme%2Fwidgets/pipelines/7/jobs?per_page=100&page=1")
+ "mr view")
+   if [ "STATE" = vanished ]; then echo "NO OPEN MERGE REQUEST" >&2; exit 1; fi
+   [ "$*" = "mr view IID -F json" ] || exit 1
+   echo '{"iid":IID,"references":{"full":"org/core/widgets!IID"},"title":"Widgets","state":"STATE","web_url":"https://gitlab.com/org/core/widgets/-/merge_requests/IID","source_branch":"feature/one","target_branch":"main","sha":"HEAD_SHA","detailed_merge_status":"mergeable","blocking_discussions_resolved":false,"head_pipeline":{"id":7,"status":"success"}}';;
+ "api projects/org%2Fcore%2Fwidgets/merge_requests/IID/approvals") echo '{"approvals_required":3,"approvals_left":1}';;
+ "api projects/org%2Fcore%2Fwidgets/pipelines/7")
+   [ "STATE" = opened ] || exit 1
+   echo '{"id":7,"status":"failed"}';;
+ "api projects/org%2Fcore%2Fwidgets/pipelines/7/jobs?per_page=100&page=1")
    echo '[{"id":4,"status":"manual","name":"deploy"},{"id":3,"status":"failed","allow_failure":true,"name":"lint","stage":"test","web_url":"https://gitlab.com/job"}]';;
  *) exit 1;;
 esac
@@ -148,7 +158,8 @@ async fn open_mr_precedes_head_match_and_pipeline_controls_aggregate() {
     let pr = &entry["githubRuntime"]["pullRequest"];
     assert_eq!(pr["number"], 3, "{entry} {calls}");
     assert_eq!(pr["state"], "open");
-    assert_eq!(pr["repoOwner"], "acme");
+    assert_eq!(pr["projectPath"], "org/core/widgets");
+    assert_eq!(pr["repoOwner"], "org");
     assert_eq!(pr["repoName"], "widgets");
     assert_eq!(pr["mergeable"], "MERGEABLE");
     assert_eq!(pr["forgeSpecific"]["forge"], "gitlab");
@@ -160,7 +171,7 @@ async fn open_mr_precedes_head_match_and_pipeline_controls_aggregate() {
     assert_eq!(facts["pipelineStatus"], "success");
     assert_eq!(facts["pipelineId"], 7);
     assert!(status["status"].get("github").is_none());
-    assert_eq!(pr["checksStatus"], "success");
+    assert_eq!(pr["checksStatus"], "failure");
     assert_eq!(pr["checks"][0]["status"], "success");
     assert_eq!(pr["checks"][0]["traits"], json!(["warning"]));
     assert_eq!(pr["checks"][1]["status"], "pending");
@@ -175,15 +186,39 @@ async fn open_mr_precedes_head_match_and_pipeline_controls_aggregate() {
 async fn merged_mr_uses_tracked_head_on_self_managed_host() {
     let (_, entry, calls) = checkout("lab.test", "merged").await;
     let pr = &entry["githubRuntime"]["pullRequest"];
-    assert!(calls.contains("source_branch=feature%2Fone&"), "{calls}");
+    assert!(calls.contains("mr list --all --source-branch feature/one "), "{calls}");
     assert_eq!(pr["number"], 2, "{entry} {calls}");
     assert_eq!(pr["state"], "merged");
     assert_eq!(pr["isMerged"], true);
+    assert!(calls.contains("api projects/org%2Fcore%2Fwidgets/pipelines/7 --hostname lab.test"));
+    assert_eq!(pr["checksStatus"], "success");
+    assert_eq!(pr["checks"], json!([]));
     assert!(
         calls
             .lines()
             .filter(|line| line.starts_with("api "))
             .all(|line| line.ends_with("--hostname lab.test"))
+    );
+}
+
+#[tokio::test]
+async fn no_merge_request_diagnostic_is_an_empty_status() {
+    for mode in ["empty", "vanished"] {
+        let (status, entry, calls) = checkout("gitlab.com", mode).await;
+        assert!(calls.contains("mr list "), "{calls}");
+        assert_eq!(calls.contains("mr view "), mode == "vanished", "{calls}");
+        assert_eq!(status["error"], Value::Null, "{status}");
+        assert!(status["status"].is_null(), "{status}");
+        assert!(entry["githubRuntime"]["pullRequest"].is_null(), "{entry}");
+    }
+}
+
+#[tokio::test]
+async fn project_not_found_remains_a_forge_error() {
+    let (status, _, _) = checkout("gitlab.com", "private").await;
+    assert_eq!(
+        status["error"]["message"], "glab mr list failed",
+        "{status}"
     );
 }
 

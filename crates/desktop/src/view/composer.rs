@@ -576,13 +576,24 @@ pub(super) fn lightbox(
 ) {
     use composer::Lightbox;
     let content = match source {
-        Lightbox::Ready(image) => match image.size() {
-            Some([w, h]) => {
-                let (w, h) = (w as f32, h as f32);
-                let scale = ((width - 32.0).clamp(1.0, 960.0) / w)
-                    .min((height - 32.0).clamp(1.0, 640.0) / h);
-                el().size(w * scale, h * scale)
-                    .pixels_fit(image.pixels(), SurfaceFit::Fill)
+        Lightbox::Ready(image) | Lightbox::Zoomed(image, _) => match image.size() {
+            Some(size) => {
+                let view = zoom::Viewport::new([width, height], size);
+                let transform = source.transform();
+                let [x, y, w, h] = view.rect(transform);
+                let pixels = el()
+                    .size(w, h)
+                    .pin(Some(x), Some(y), None, None)
+                    .pixels_fit(image.pixels(), SurfaceFit::Fill);
+                el().size(width, height)
+                    .hover_group()
+                    .clip_rounded(0.0)
+                    .child(
+                        lightbox_canvas(view, transform)
+                            .size(width, height)
+                            .child(pixels),
+                    )
+                    .child(lightbox_toolbar(view, transform, lang, t).group_opacity(0.0, 1.0))
             }
             None => icon(&icons::IMAGE, 32.0)
                 .color(Color::WHITE)
@@ -626,18 +637,134 @@ pub(super) fn lightbox(
         .build(layer);
 }
 
-/// Upstream `AttachmentLabel` in its `AttachmentFrame`: a file's icon, name and subtitle.
-pub(crate) fn file_label(name: &str, subtitle: String, subtitle_color: Color, t: &Theme) -> El {
-    resource_label(name, subtitle, subtitle_color, t, &icons::FILE_TEXT)
+use super::zoom_geometry as zoom;
+
+fn update_zoom(state: &mut State, update: impl FnOnce(zoom::Transform) -> zoom::Transform) {
+    if let Some(source) = &mut state.compose.lightbox {
+        source.set_transform(update(source.transform()));
+    }
 }
 
-fn resource_label(
-    name: &str,
-    subtitle: String,
-    subtitle_color: Color,
-    t: &Theme,
-    glyph: &'static Icon,
-) -> El {
+fn lightbox_canvas(view: zoom::Viewport, transform: zoom::Transform) -> El {
+    let canvas = el()
+        .key("lightbox-canvas")
+        .on_layout(|state: &mut State, _| update_zoom(state, |_| zoom::FIT))
+        .on_wheel(move |state: &mut State, event, _| {
+            update_zoom(state, |t| {
+                if event.touch {
+                    view.pan(t, [event.dx, event.dy])
+                } else {
+                    // Rune reports content travel, opposite to DOM deltaY.
+                    let factor = (event.dy * 0.01).exp().clamp(zoom::OUT, zoom::IN);
+                    view.zoom(t, factor, [event.x, event.y])
+                }
+            });
+            true
+        })
+        .on_magnify(move |state: &mut State, event, _| {
+            update_zoom(state, |t| {
+                view.zoom(t, 1.0 + event.delta, [event.x, event.y])
+            });
+            true
+        })
+        .on_drag(move |state: &mut State, drag, _| {
+            use rune::Phase;
+            match drag.phase {
+                Phase::Down => drag.set_data_xy(transform.offset),
+                Phase::Move => {
+                    if drag.dx.hypot(drag.dy) > 3.0 {
+                        drag.data = 1.0;
+                    }
+                    update_zoom(state, |t| {
+                        view.pan(
+                            zoom::Transform {
+                                offset: drag.data_xy(),
+                                ..t
+                            },
+                            [drag.dx, drag.dy],
+                        )
+                    });
+                }
+                Phase::Up => {
+                    if drag.escaped() {
+                        composer::close_lightbox(state);
+                    } else if !drag.cancelled() && drag.data == 0.0 && drag.dx.hypot(drag.dy) <= 3.0
+                    {
+                        if !view.contains(transform, [drag.x, drag.y]) {
+                            composer::close_lightbox(state);
+                        } else if drag.clicks == 2 {
+                            update_zoom(state, |_| zoom::FIT);
+                        }
+                    }
+                }
+            }
+        });
+    if view.can_pan(transform) {
+        canvas.cursor(rune::Cursor::Grab)
+    } else {
+        canvas
+    }
+}
+
+fn lightbox_toolbar(view: zoom::Viewport, transform: zoom::Transform, lang: Lang, t: &Theme) -> El {
+    let above_fit = transform.scale > zoom::FIT.scale;
+    let button = |key: &str, glyph, label: &str, enabled| {
+        super::icon_button(key, glyph, label, 32., 16., t.foreground, t)
+            .fill(t.surface2)
+            .focusable(enabled)
+            .disabled(!enabled)
+            .opacity(if enabled { 1.0 } else { 0.5 })
+    };
+    let zoom_in = button(
+        "lightbox-in",
+        &icons::PLUS,
+        "+",
+        transform.scale < zoom::MAX,
+    )
+    .on_press(move |state: &mut State| {
+        update_zoom(state, |t| view.zoom(t, zoom::IN, view.center()))
+    });
+    let zoom_out = super::action_button(
+        "lightbox-out",
+        "−",
+        "−",
+        above_fit,
+        t.surface2,
+        t.foreground,
+        move |state, _| update_zoom(state, |t| view.zoom(t, zoom::OUT, view.center())),
+    )
+    .size(32., 32.)
+    .px(0.);
+    let reset = button(
+        "lightbox-fit",
+        &icons::SQUARE,
+        tr(lang, "リセット"),
+        above_fit,
+    )
+    .on_press(|state: &mut State| update_zoom(state, |_| zoom::FIT));
+    row()
+        .gap(4.0)
+        .pin(None, Some(8.0), Some(52.0), None)
+        // Absorb presses on disabled controls and gaps above the backdrop.
+        .on_press(|_: &mut State| {})
+        .focusable(false)
+        .child(zoom_in)
+        .child(zoom_out)
+        .child(reset)
+}
+
+/// Upstream `AttachmentLabel` in its `AttachmentFrame`: a file's icon, name and subtitle.
+pub(crate) fn file_label(name: &str, subtitle: String, subtitle_color: Color, t: &Theme) -> El {
+    resource_label(
+        name,
+        subtitle,
+        subtitle_color,
+        t,
+        icon(&icons::FILE_TEXT, metrics::ICON_SM).color(t.foreground_muted),
+    )
+}
+
+fn resource_label(name: &str, subtitle: String, subtitle_color: Color, t: &Theme, glyph: El) -> El {
     row()
         .h(composer::THUMBNAIL_POINTS)
         .max_w(260.0)
@@ -648,11 +775,7 @@ fn resource_label(
         .border(1.0, t.border_accent)
         .fill(t.surface1)
         // Upstream `ThemedFileText` at `ICON_SIZE.sm` in an 18 pt label slot.
-        .child(
-            el().size(18.0, 18.0)
-                .center()
-                .child(icon(glyph, metrics::ICON_SM).color(t.foreground_muted)),
-        )
+        .child(el().size(18.0, 18.0).center().child(glyph))
         .child(
             col()
                 .shrink()
@@ -672,11 +795,48 @@ fn resource_label(
         )
 }
 
+fn attachment_icon<'a>(
+    state: &'a State,
+    provider: &str,
+    source_id: Option<&str>,
+    label: &str,
+) -> Option<&'a paseo_plugin_ui::PluginIcon> {
+    let mut sources = state
+        .plugin_runtime_snapshots
+        .iter()
+        .filter(|plugin| plugin.plugin_id == provider)
+        .flat_map(|plugin| &plugin.attachment_sources);
+    let source = if let Some(id) = source_id {
+        sources.find(|source| source.id == id)?
+    } else {
+        // Queued messages retain only the label. Match the picker's ambiguity check.
+        let mut matches = sources.filter(|source| source.title == label);
+        let first = matches.next()?;
+        if matches.any(|other| other.id != first.id) {
+            return None;
+        }
+        first
+    };
+    source.icon.as_ref()
+}
+
+fn attachment_glyph(
+    state: &State,
+    source: Option<&paseo_plugin_ui::PluginIcon>,
+    size: f32,
+    t: &Theme,
+) -> El {
+    crate::plugin_icons::glyph_with_fallback(state, source, size, t.foreground_muted, &icons::PLUG)
+}
+
 /// The thumbnail or file label of an attachment shown read-only (in a sent message).
 pub(crate) fn sent_attachment(state: &State, attachment: &ComposerAttachment, t: &Theme) -> El {
     let lang = state.settings.lang();
     use paseo_protocol::AgentAttachment;
-    if let AttachmentKind::Restored { value, .. } = &attachment.kind {
+    if let AttachmentKind::Restored {
+        value, source_id, ..
+    } = &attachment.kind
+    {
         if let Some(path) = attachment.restored_image_path() {
             let path = path.to_owned();
             return image_thumbnail(lang, state.compose.message_thumbnails.get(&path), t)
@@ -688,13 +848,31 @@ pub(crate) fn sent_attachment(state: &State, attachment: &ComposerAttachment, t:
                     composer::open_message_image(state, path.clone())
                 });
         }
+        let symbol = |glyph| icon(glyph, metrics::ICON_SM).color(t.foreground_muted);
         let resource = match value.as_ref() {
-            AgentAttachment::ForgeIssue { .. } => Some((&icons::CIRCLE_DOT, tr(lang, "イシュー"))),
-            AgentAttachment::ForgeChangeRequest { .. } => Some((&icons::GIT_PULL_REQUEST, "PR")),
+            AgentAttachment::ForgeIssue { .. } => {
+                Some((symbol(&icons::CIRCLE_DOT), tr(lang, "イシュー")))
+            }
+            AgentAttachment::ForgeChangeRequest { .. } => {
+                Some((symbol(&icons::GIT_PULL_REQUEST), "PR"))
+            }
             AgentAttachment::Text {
                 external_resource: Some(meta),
                 ..
-            } => Some((&icons::PLUG, meta.provider_label.as_str())),
+            } => Some((
+                attachment_glyph(
+                    state,
+                    attachment_icon(
+                        state,
+                        &meta.provider,
+                        source_id.as_deref(),
+                        &meta.provider_label,
+                    ),
+                    metrics::ICON_SM,
+                    t,
+                ),
+                meta.provider_label.as_str(),
+            )),
             _ => None,
         };
         if let Some((glyph, label)) = resource {
@@ -1235,7 +1413,12 @@ fn attach_menu(state: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>) -> El {
                         "composer-attach-plugin-{}-{}",
                         plugin.plugin_id, source.id
                     ))
-                    .lead(menu_glyph(&icons::PLUG, t.foreground_muted))
+                    .lead(attachment_glyph(
+                        state,
+                        source.icon.as_ref(),
+                        metrics::ICON_MD,
+                        t,
+                    ))
                     .on_select_tx(move |s: &mut State, tx| {
                         search::open(s, entry.clone());
                         tx.focus("composer-picker-search", false);
@@ -1729,6 +1912,50 @@ mod tests {
     use super::{Lang, PLACEHOLDER, PLACEHOLDER_COMPACT, placeholder};
     use crate::state::State;
     use crate::theme::type_scale;
+
+    #[test]
+    fn attachment_pills_use_the_menu_source_icon() {
+        let mut state = State::default();
+        let source = paseo_plugin_ui::AttachmentSourceContribution {
+            id: "tasks".into(),
+            title: "Tasks".into(),
+            icon: Some(paseo_plugin_ui::PluginIcon::Named("search".into())),
+            picker_title: String::new(),
+            search_placeholder: String::new(),
+            method: "tasks.search".into(),
+            output: None,
+        };
+        state
+            .plugin_runtime_snapshots
+            .push(crate::state::PluginRuntimeSnapshot {
+                plugin_id: "tracker".into(),
+                error: None,
+                last_shutdown_cleanup_invoked: false,
+                timeline: Default::default(),
+                panels: vec![],
+                diagnostics: vec![],
+                command_center_items: vec![],
+                attachment_sources: vec![source.clone()],
+                composer_pills: vec![],
+            });
+        let lookup =
+            |state: &State, id| super::attachment_icon(state, "tracker", id, "Tasks").cloned();
+        assert_eq!(lookup(&state, None), source.icon);
+        assert_eq!(lookup(&state, Some("missing")), None);
+        assert_eq!(
+            super::attachment_icon(&state, "other", Some("tasks"), "Tasks"),
+            None
+        );
+        state.plugin_runtime_snapshots[0].attachment_sources.push(
+            paseo_plugin_ui::AttachmentSourceContribution {
+                id: "other".into(),
+                icon: None,
+                ..source.clone()
+            },
+        );
+        assert_eq!(lookup(&state, None), None);
+        assert_eq!(lookup(&state, Some("tasks")), source.icon);
+    }
 
     #[test]
     fn english_composer_placeholders_and_buttons() {

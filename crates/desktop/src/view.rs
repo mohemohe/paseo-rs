@@ -22,6 +22,7 @@ mod setup;
 mod sidebar;
 mod tracks;
 mod workspace;
+pub(crate) mod zoom_geometry;
 pub(crate) use sidebar::nav_row_with_icon;
 pub(crate) use workspace::provider_icon;
 
@@ -76,6 +77,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     theme::install_appearance(theme::Appearance::from_settings(&state.settings));
     let system_dark = cx.system_dark();
     let t = theme::theme(state.theme_preference.is_dark(system_dark));
+    state.sync_plugin_layout(cx.window_size().0);
     state.sync_plugin_navigation(state.sidebar_visible());
     let plugin_theme = theme::PluginTheme::new(t.dark, theme::appearance());
     if state.plugin_theme.replace(plugin_theme) != plugin_theme {

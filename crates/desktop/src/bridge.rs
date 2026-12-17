@@ -736,6 +736,7 @@ pub enum BridgeCommand {
         plugin_id: String,
     },
     PluginTimelineRows(crate::state::PluginRows),
+    PluginCompact(bool),
     PluginNavigation {
         sidebar_visible: bool,
         current_screen: Option<crate::state::PluginScreenRoute>,
@@ -954,6 +955,7 @@ impl std::fmt::Debug for BridgeCommand {
                 .debug_struct("FetchPluginLogs")
                 .field("plugin_id", plugin_id)
                 .finish(),
+            Self::PluginCompact(_) => formatter.write_str("PluginCompact"),
             Self::PluginNavigation { .. } => formatter.write_str("PluginNavigation"),
             Self::PluginTimelineRows(rows) => formatter
                 .debug_tuple("PluginTimelineRows")
@@ -1449,6 +1451,26 @@ fn download_transport(endpoint: &str) -> Option<paseo_client::DaemonTransport> {
         #[cfg(unix)]
         paseo_client::DaemonTransport::Unix { .. } => Some(target.transport),
         _ => None,
+    }
+}
+
+pub(crate) fn local_workspace_endpoint(endpoint: &str) -> bool {
+    use paseo_client::DaemonTransport;
+    match download_transport(endpoint) {
+        Some(DaemonTransport::Unix { .. }) => true,
+        Some(DaemonTransport::Tcp { authority, .. }) => {
+            // Only trust literal loopback addresses and the exact localhost name.
+            authority == "localhost"
+                || authority == "[::1]"
+                || authority
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+                || authority
+                    .parse::<std::net::SocketAddr>()
+                    .is_ok_and(|addr| addr.ip().is_loopback())
+                || authority.starts_with("localhost:")
+        }
+        _ => false,
     }
 }
 
@@ -4963,6 +4985,7 @@ fn drain_disconnected_commands(
             | Ok(BridgeCommand::DisablePlugin { .. })
             | Ok(BridgeCommand::ReloadPlugin { .. })
             | Ok(BridgeCommand::FetchPluginLogs { .. })
+            | Ok(BridgeCommand::PluginCompact(_))
             | Ok(BridgeCommand::PluginNavigation { .. })
             | Ok(BridgeCommand::PluginTimelineRows(_))
             | Ok(BridgeCommand::PluginWorkspaceInput { .. })
@@ -5454,6 +5477,7 @@ async fn run_connected(
     let (control_commands, control_command_receiver) = tokio_mpsc::channel(16);
     let (control_events, mut control_event_receiver) = tokio_mpsc::channel(16);
     let (composer_commands, composer_command_receiver) = tokio_mpsc::unbounded_channel();
+    let local = local_workspace_endpoint(&composer_connector.endpoint);
     let checkout_connector = composer_connector.clone();
     let lang = &checkout_connector.lang;
     let mut import_listings = JoinSet::new();
@@ -5574,7 +5598,7 @@ async fn run_connected(
     let _ = emit(
         events,
         waker,
-        workspace_actions::features(&events_client, &endpoint),
+        workspace_actions::features(&events_client, local),
     );
     let _ = emit(
         events,
@@ -6899,6 +6923,11 @@ async fn run_connected(
                                 events,
                                 waker,
                             );
+                        }
+                        Ok(BridgeCommand::PluginCompact(compact)) => {
+                            if let Some(supervisor) = &plugin_panels {
+                                supervisor.send(PluginPanelCommand::CompactChanged(compact));
+                            }
                         }
                         Ok(BridgeCommand::PluginNavigation { sidebar_visible, current_screen }) => {
                             if let Some(supervisor) = &plugin_panels {
@@ -11233,8 +11262,9 @@ fn permission_preview(
 
 fn append_edit_lines(lines: &mut Vec<String>, old: Option<&str>, new: Option<&str>) {
     for (prefix, value) in [('-', old), ('+', new)] {
-        if let Some(value) = value {
-            lines.extend(value.lines().map(|line| format!("{prefix}{line}")));
+        if let Some(value) = value.filter(|text| !text.is_empty()) {
+            let normalized = value.replace("\r\n", "\n");
+            lines.extend(normalized.split('\n').map(|line| format!("{prefix}{line}")));
         }
     }
 }
@@ -11922,6 +11952,30 @@ mod permission_projection_tests {
                 json!({}),
                 ToolKind::Edit,
                 "-one\n+two",
+            ),
+            (
+                "Edit",
+                json!({"type":"edit","filePath":"file","oldString":"abc","newString":"abc\n"}),
+                json!({}),
+                ToolKind::Edit,
+                "-abc\n+abc\n+",
+            ),
+            (
+                "Edit",
+                json!({"type":"edit","filePath":"file","oldString":"abc\n","newString":"abc"}),
+                json!({}),
+                ToolKind::Edit,
+                "-abc\n-\n+abc",
+            ),
+            (
+                "MultiEdit",
+                json!({"type":"edit","filePath":"file"}),
+                json!({"edits":[
+                    {"old_string":"","new_string":"a\r\nb\r\n"},
+                    {"old_string":"c\rd\r\n","new_string":""}
+                ]}),
+                ToolKind::Edit,
+                "+a\n+b\n+\n-c\rd\n-",
             ),
             (
                 "Edit",

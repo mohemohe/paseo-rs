@@ -130,8 +130,10 @@ pub(super) async fn update_activity<T: Send + 'static>(
         let record = storage
             .update_with(&id, |record| {
                 let previous = bucket(record);
+                let previous_message_at = record.last_user_message_at.clone();
                 result = Some(update(record));
-                changed = previous != bucket(record);
+                changed = previous != bucket(record)
+                    || previous_message_at != record.last_user_message_at;
             })
             .ok()??;
         Some((record, changed, result?))
