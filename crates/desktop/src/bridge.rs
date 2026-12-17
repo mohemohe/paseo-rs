@@ -2674,13 +2674,18 @@ pub(crate) fn spawn_for_window(
 }
 
 pub(crate) fn desktop_identity() -> ClientIdentity {
+    let password = paseo_client::normalize_env_password(std::env::var("PASEO_PASSWORD").ok());
+    identity_with_password(password)
+}
+
+fn identity_with_password(password: Option<String>) -> ClientIdentity {
     let mut identity = ClientIdentity::new(
         paseo_protocol::ClientType::Browser,
         "desktop",
         env!("CARGO_PKG_VERSION"),
         "desktop-client-id",
     );
-    identity.password = paseo_client::normalize_env_password(std::env::var("PASEO_PASSWORD").ok());
+    identity.password = password;
     identity.timeline_rewind_operations = true;
     identity
 }
@@ -4042,11 +4047,26 @@ const MAX_COMPOSER_CONNECTIONS: usize = 4;
 /// How many composer connections stay open between requests.
 const MAX_IDLE_COMPOSER_CONNECTIONS: usize = 1;
 
+/// Shared by all sessions of one bridge, including reconnects.
+#[derive(Clone)]
+struct ManagerIdentity(Arc<Mutex<ClientIdentity>>);
+
+impl ManagerIdentity {
+    fn new(identity: ClientIdentity) -> Self {
+        Self(Arc::new(Mutex::new(identity)))
+    }
+
+    fn snapshot(&self) -> ClientIdentity {
+        self.0.lock().expect("manager identity").clone()
+    }
+}
+
 /// Opens the extra composer connections requests of different lanes run on.
 #[derive(Clone)]
 struct ComposerConnector {
     lang: LangHandle,
     manager_id: String,
+    identity: ManagerIdentity,
     endpoint: String,
     home: PathBuf,
     timeout: Duration,
@@ -4064,7 +4084,7 @@ impl ComposerConnector {
             &self.endpoint,
             &self.home,
             self.timeout,
-            &desktop_identity(),
+            &self.identity.snapshot(),
         )
         .await
     }
@@ -4321,6 +4341,7 @@ async fn run_bridge(
     role: crate::live::WindowRole,
     lang: LangHandle,
 ) {
+    let manager_identity = ManagerIdentity::new(desktop_identity());
     let mut backoff = options.reconnect_initial;
 
     let mut viewed = ViewedAgents::default();
@@ -4342,8 +4363,15 @@ async fn run_bridge(
             break;
         }
 
-        let established =
-            establish_session(&lang, &options, &mut cache.daemon, &events, &waker).await;
+        let established = establish_session(
+            &lang,
+            &options,
+            &manager_identity,
+            &mut cache.daemon,
+            &events,
+            &waker,
+        )
+        .await;
         let session = match established {
             Ok(session) => session,
             Err(failure) => {
@@ -5097,6 +5125,7 @@ async fn resolve_endpoint(
 async fn establish_session(
     lang: &LangHandle,
     options: &BridgeOptions,
+    manager_identity: &ManagerIdentity,
     daemon: &mut DaemonLifecycle,
     events: &Sender<BridgeEvent>,
     waker: &BridgeWaker,
@@ -5112,7 +5141,7 @@ async fn establish_session(
         }),
     );
 
-    let identity = desktop_identity();
+    let identity = manager_identity.snapshot();
     let events_connection =
         DaemonClient::connect(&endpoint, &options.home, options.connect_timeout, &identity);
     let control_connection =
@@ -5138,6 +5167,7 @@ async fn establish_session(
     Ok(Box::new(ConnectedSession {
         composer_connector: ComposerConnector {
             lang: lang.clone(),
+            identity: manager_identity.clone(),
             manager_id: events_client.server_info().server_id.as_str().to_owned(),
             endpoint,
             home: options.home.clone(),
