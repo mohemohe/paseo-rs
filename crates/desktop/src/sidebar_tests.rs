@@ -2792,6 +2792,47 @@ fn git_pr_completion_toasts_and_merge_archive() {
 }
 
 #[test]
+fn git_pr_merge_toast_survives_unrelated_completions_until_archive_or_replacement() {
+    let merge = GitAction::MergePr(crate::state::PrMethod::Merge);
+    for archive in [true, false] {
+        let mut rt = runtime(git_workspace(&[]));
+        let a = rt.state.selected_workspace.clone();
+        let b = rt.state.workspaces[1].id.clone();
+        rt.update(|state, tx| {
+            sidebar_actions::finish_git_action(state, &a, merge, None);
+            sidebar_actions::expire_git_successes(state, 10.0, tx);
+        });
+        rt.frame(0.1);
+        assert_eq!(rt.state.merge_toast, Some((a.clone(), Some(15.0))));
+        for (action, error) in [
+            (GitAction::CreatePr, None),
+            (GitAction::CreatePr, Some("create failed".to_owned())),
+            (merge, Some("merge failed".to_owned())),
+        ] {
+            rt.update(|state, tx| {
+                sidebar_actions::finish_git_action(state, &b, action, error);
+                sidebar_actions::expire_git_successes(state, 11.0, tx);
+            });
+            rt.frame(0.1);
+            assert_eq!(rt.state.merge_toast, Some((a.clone(), Some(15.0))));
+        }
+        if archive {
+            rt.click("git-merge-toast-archive");
+            assert!(rt.state.merge_toast.is_none());
+            assert!(!rt.state.workspaces.iter().any(|row| row.id == a));
+            assert!(rt.state.workspaces.iter().any(|row| row.id == b));
+        } else {
+            rt.update(|state, tx| {
+                sidebar_actions::finish_git_action(state, &b, merge, None);
+                sidebar_actions::expire_git_successes(state, 12.0, tx);
+            });
+            rt.frame(0.1);
+            assert_eq!(rt.state.merge_toast, Some((b, Some(17.0))));
+        }
+    }
+}
+
+#[test]
 fn git_pr_actions_follow_status_and_checkout_readiness() {
     use crate::state::{GitSummary, PrMethod::*};
     use sidebar_actions::{git_action_unavailable, secondary_git_actions};
@@ -3872,18 +3913,25 @@ fn archived_agent_link_opens_read_only_without_restoring() {
 
     crate::internal_link::resolve(&mut state);
 
-    let BridgeCommand::FetchArchivedTimeline { agent_id, reply } = commands.try_recv().unwrap()
+    let BridgeCommand::FetchArchivedTimeline {
+        agent_id,
+        before: None,
+        reply,
+    } = commands.try_recv().unwrap()
     else {
         panic!("expected archived timeline read");
     };
     assert_eq!(agent_id, "old");
     assert!(commands.try_recv().is_err());
-    reply.send(Ok(vec![crate::state::TimelineEntry {
-        id: "saved".into(),
-        kind: crate::state::TimelineKind::User,
-        body: "Archived prompt".into(),
+    reply.send(Ok(crate::bridge::ArchivedTimelinePage {
+        entries: vec![crate::state::TimelineEntry {
+            id: "saved".into(),
+            kind: crate::state::TimelineKind::User,
+            body: "Archived prompt".into(),
+            ..Default::default()
+        }],
         ..Default::default()
-    }]));
+    }));
     assert!(state.poll_timeline_viewport());
     assert!(state.pending_agent_link.is_none());
     assert!(state.history_controls.reopening.is_none());
@@ -3893,6 +3941,135 @@ fn archived_agent_link_opens_read_only_without_restoring() {
     assert!(rt.find("archived-agent-indicator").is_some());
     assert!(rt.find("timeline-entry-saved").is_some());
     assert!(rt.find("composer-box").is_none());
+}
+
+fn open_archived_link(state: &mut State) {
+    state.pending_agent_link = crate::internal_link::parse_agent_link("paseo://h/host/agent/old");
+    crate::internal_link::resolve(state);
+}
+
+fn archived_state() -> (State, std::sync::mpsc::Receiver<BridgeCommand>) {
+    let (mut state, commands) = live_state();
+    state.server_info = Some(archive_server());
+    state.directory_loaded = true;
+    state.history = HistoryState::Loaded(vec![history_fixture("old")]);
+    open_archived_link(&mut state);
+    (state, commands)
+}
+
+#[test]
+fn archived_pages_retry_before_cursor_and_stop_at_exhaustion() {
+    let (state, commands) = archived_state();
+    let mut rt = runtime(state);
+    assert!(rt.find("archived-loading").is_some());
+    for seq in (1..=3).rev() {
+        let BridgeCommand::FetchArchivedTimeline { before, reply, .. } =
+            commands.try_recv().unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            before.map(|cursor| cursor.seq),
+            (seq < 3).then_some(seq + 1)
+        );
+        reply.send(Ok(crate::bridge::ArchivedTimelinePage {
+            entries: vec![crate::state::TimelineEntry {
+                id: seq.to_string(),
+                kind: crate::state::TimelineKind::User,
+                body: format!("prompt {seq}"),
+                position: Some(Box::new(crate::state::TimelinePosition {
+                    epoch: "e".into(),
+                    seq,
+                    seq_end: seq,
+                    covers: vec![],
+                })),
+                ..Default::default()
+            }],
+            start_cursor: Some(paseo_protocol::AgentTimelineCursor {
+                epoch: "e".into(),
+                seq,
+            }),
+            has_older: seq > 1,
+        }));
+        rt.update(|state, _| assert!(state.poll_timeline_viewport()));
+        rt.frame(0.016);
+        assert_eq!(rt.find("archived-load-older").is_some(), seq > 1);
+        let cursor = rt.state.history_controls.archived_tabs["old"]
+            .start_cursor
+            .clone();
+        if seq > 1 {
+            rt.click("archived-load-older");
+            assert!(rt.state.history_controls.archived_reads.contains_key("old"));
+        }
+        rt.state.request_archived_timeline("old", cursor);
+        if seq == 3 {
+            let BridgeCommand::FetchArchivedTimeline { before, reply, .. } =
+                commands.try_recv().unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(before.unwrap().seq, 3);
+            reply.send(Err("offline".into()));
+            rt.update(|state, _| assert!(state.poll_timeline_viewport()));
+            rt.frame(0.016);
+            assert!(rt.find("timeline-entry-3").is_some());
+            assert!(rt.find("archived-timeline-sync-error").is_some());
+            assert!(commands.try_recv().is_err());
+            rt.click("archived-timeline-sync-retry");
+        }
+    }
+    let rows = &rt.state.history_controls.archived_tabs["old"]
+        .session
+        .timeline;
+    assert_eq!(
+        rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+        ["1", "2", "3"]
+    );
+    open_archived_link(&mut rt.state);
+    assert!(commands.try_recv().is_err());
+}
+
+#[test]
+fn archived_dropped_reply_reopens_once_and_empty_success_only_focuses() {
+    let (mut state, commands) = archived_state();
+    drop(commands.try_recv().unwrap());
+    assert!(state.poll_timeline_viewport());
+    let mut rt = runtime(state);
+    assert!(rt.find("archived-timeline-sync-retry").is_some());
+    assert!(rt.find("archived-empty").is_none());
+    open_archived_link(&mut rt.state);
+    open_archived_link(&mut rt.state);
+    let BridgeCommand::FetchArchivedTimeline {
+        before: None,
+        reply,
+        ..
+    } = commands.try_recv().unwrap()
+    else {
+        panic!()
+    };
+    reply.send(Ok(Default::default()));
+    rt.update(|state, _| assert!(state.poll_timeline_viewport()));
+    rt.frame(0.016);
+    assert!(rt.find("archived-empty").is_some());
+    assert!(rt.find("archived-timeline-sync-error").is_none());
+    open_archived_link(&mut rt.state);
+    assert!(commands.try_recv().is_err());
+}
+
+#[test]
+fn archived_send_failure_keeps_retryable_tab() {
+    let (mut state, commands) = live_state();
+    drop(commands);
+    state.server_info = Some(archive_server());
+    state.directory_loaded = true;
+    state.history = HistoryState::Loaded(vec![history_fixture("old")]);
+    open_archived_link(&mut state);
+    assert!(state.history_controls.archived_reads.is_empty());
+    assert!(
+        runtime(state)
+            .find("archived-timeline-sync-retry")
+            .is_some()
+    );
 }
 
 #[test]
@@ -3937,4 +4114,99 @@ fn foreign_agent_link_notifies_without_selecting_local_namesake() {
         node.author_id() == Some("sidebar-toast")
             && node.label().is_some_and(|label| label.contains(message))
     }));
+}
+
+#[test]
+fn label_manager_update_error_and_inspected_delete() {
+    use crate::bridge::BridgeEvent;
+    use crate::bridge_sidebar::SidebarRequests;
+    use serde_json::json;
+
+    let mut state = State::default();
+    crate::sidebar_labels::scene(&mut state, "ws-paseo", false);
+    let mut rt = runtime(state);
+    let (tx, rx) = std::sync::mpsc::channel();
+    rt.state.live_mode = true;
+    rt.state.bridge_commands = Some(tx);
+    rt.click("workspace-ws-paseo-menu-button");
+    rt.click("workspace-menu-labels-ws-paseo");
+    rt.click("sidebar-label-manage");
+    rt.click("workspace-label-manager-edit-test");
+    rt.key(command('a'));
+    type_text(&mut rt, "Review");
+    rt.click("workspace-label-swatch-teal");
+    rt.click("workspace-label-manager-save");
+
+    let mut requests = SidebarRequests::new(Default::default());
+    let next = |requests: &mut SidebarRequests| {
+        let BridgeCommand::WorkspaceAction(action) = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        serde_json::to_value(requests.action_request(action)).unwrap()
+    };
+    let apply = |rt: &mut Runtime<State>, event| {
+        let BridgeEvent::WorkspaceAction(event) = event else {
+            panic!()
+        };
+        rt.update(|state, tx| crate::sidebar_rows::handle(state, event, tx));
+        rt.frame(0.016);
+    };
+    let request = next(&mut requests);
+    assert_eq!(
+        request,
+        json!({"type":"workspace.label.update.request",
+        "requestId":request["requestId"], "name":"test","newName":"Review","color":"teal"})
+    );
+    apply(
+        &mut rt,
+        requests
+            .reject(request["requestId"].as_str().unwrap(), "Name taken".into())
+            .unwrap(),
+    );
+    assert!(
+        rt.accessibility_tree()
+            .nodes
+            .iter()
+            .any(|(_, n)| n.label() == Some("Name taken"))
+    );
+    rt.click("workspace-label-manager-save");
+    let retry = next(&mut requests);
+    assert_eq!(retry["newName"], "Review");
+    assert_eq!(retry["color"], "teal");
+    let reply = |requests: &mut SidebarRequests, kind: &str, request: &serde_json::Value| {
+        let mut payload = json!({"requestId":request["requestId"],"affectedWorkspaceCount":17});
+        if kind == "update" {
+            payload["label"] = json!({"name":"Review","color":"teal"});
+        }
+        let message = serde_json::from_value(json!({
+            "type":format!("workspace.label.{kind}.response"),"payload":payload
+        }))
+        .unwrap();
+        requests.observe(&message).unwrap().events.remove(0)
+    };
+    apply(&mut rt, reply(&mut requests, "update", &retry));
+    // The catalog subscription is independent of the update acknowledgement.
+    rt.click("workspace-label-manager-edit-test");
+    rt.click("workspace-label-manager-delete");
+    let inspect = next(&mut requests);
+    assert_eq!(inspect["type"], "workspace.label.delete.inspect.request");
+    assert_eq!(inspect["name"], "test");
+    assert!(rt.find("workspace-label-manager-confirm").is_none());
+    apply(&mut rt, reply(&mut requests, "delete.inspect", &inspect));
+    assert!(
+        rt.accessibility_tree()
+            .nodes
+            .iter()
+            .any(
+                |(_, n)| n.author_id() == Some("workspace-label-manager-count")
+                    && n.label().is_some_and(|s| s.contains("17"))
+            )
+    );
+    assert!(rx.try_recv().is_err());
+    rt.click("workspace-label-manager-confirm");
+    let delete = next(&mut requests);
+    assert_eq!(delete["type"], "workspace.label.delete.request");
+    assert_eq!(delete["name"], "test");
+    apply(&mut rt, reply(&mut requests, "delete", &delete));
+    assert!(rt.find("workspace-label-manager-search").is_some());
 }

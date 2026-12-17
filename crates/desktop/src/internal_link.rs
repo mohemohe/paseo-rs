@@ -114,6 +114,7 @@ pub(crate) fn open_archived(state: &mut State, row: &crate::state::HistoryEntry)
         state.page = Page::Workspace;
         select_workspace(state, &owner);
         open_workspace_tab(state, tab);
+        state.retry_archived_timeline(&agent_id);
         return;
     }
     let workspace = state
@@ -139,24 +140,14 @@ pub(crate) fn open_archived(state: &mut State, row: &crate::state::HistoryEntry)
         ..Default::default()
     };
     session.config.cwd = row.cwd.clone();
-    state
-        .history_controls
-        .archived_tabs
-        .insert(agent_id.clone(), session);
-    let (reply, rx) = crate::bridge::ProjectReply::channel();
-    if let Some(commands) = &state.bridge_commands
-        && commands
-            .send(crate::bridge::BridgeCommand::FetchArchivedTimeline {
-                agent_id: agent_id.clone(),
-                reply,
-            })
-            .is_ok()
-    {
-        state
-            .history_controls
-            .archived_reads
-            .insert(agent_id.clone(), rx);
-    }
+    state.history_controls.archived_tabs.insert(
+        agent_id.clone(),
+        crate::state::ArchivedTab {
+            session,
+            ..Default::default()
+        },
+    );
+    state.request_archived_timeline(&agent_id, None);
     open_workspace_tab(state, tab);
 }
 

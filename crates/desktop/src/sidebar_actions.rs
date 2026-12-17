@@ -9,10 +9,10 @@ use crate::i18n::{Lang, tr, trf};
 use crate::preferences::ServiceUrlBehavior;
 use crate::sidebar_model::{self, ProjectInfo};
 use crate::state::{
-    AgentStatus, GitAction, GitActionState, GitActionStatus, GitRequest, GitSummary, HistoryEntry,
-    HistoryPhase, HistoryState, MockOutgoingAction, Page, RowMenu, SettingsSection, ShellMenu,
-    State, VisibleError, Workspace, WorkspaceKind, open_new_agent_tab, open_settings, select_agent,
-    select_settings_section, select_workspace,
+    AgentStatus, BranchStep, BranchSwitch, GitAction, GitActionState, GitActionStatus, GitRequest,
+    GitSummary, HistoryEntry, HistoryPhase, HistoryState, MockOutgoingAction, Page, RowMenu,
+    SettingsSection, ShellMenu, State, VisibleError, Workspace, WorkspaceKind, open_new_agent_tab,
+    open_settings, select_agent, select_settings_section, select_workspace,
 };
 use crate::{editors, file_links};
 
@@ -1204,7 +1204,7 @@ pub(crate) fn git_action_unavailable(git: &GitSummary, action: GitAction) -> Opt
         GitAction::ViewPr => git.pr.url.is_none().then_some("PR機能が無効です"),
         GitAction::MergePr(method) => (!can_merge_pr(git) || !git.pr.methods.contains(&method))
             .then_some("PRをマージできません"),
-        GitAction::Commit | GitAction::SetBase | GitAction::Refresh => None,
+        GitAction::Branch(_) | GitAction::Commit | GitAction::SetBase | GitAction::Refresh => None,
         GitAction::MergeLocally | GitAction::UpdateFromBase => {
             if git.base_ref.is_none() {
                 Some("ベースブランチを取得できません")
@@ -1332,7 +1332,7 @@ pub(crate) fn run_git_action(state: &mut State, action: GitAction) {
             }
         }
         GitAction::Refresh if state.host_supports("checkoutRefresh") => GitRequest::Refresh,
-        GitAction::SetBase | GitAction::Refresh => return,
+        GitAction::Branch(_) | GitAction::SetBase | GitAction::Refresh => return,
     };
     dispatch_git(state, workspace.id.clone(), workspace.path.clone(), request);
 }
@@ -1369,6 +1369,115 @@ pub(crate) fn query_base_refs(state: &mut State) {
     }
 }
 
+pub(crate) fn open_branches(state: &mut State) {
+    let Some(ws) = state.selected_workspace() else {
+        return;
+    };
+    let workspace_id = ws.id.clone();
+    let cwd = ws.path.clone();
+    crate::state::set_open_menu(state, Some(ShellMenu::GitBranch));
+    // The two pickers are mutually exclusive. Reuse the reply/redraw plumbing,
+    // but filter the switcher's plain branch names locally.
+    state.base_search = Default::default();
+    state.base_due = None;
+    state.base_refs = Default::default();
+    if !send(
+        state,
+        BridgeCommand::GitAction {
+            workspace_id,
+            cwd,
+            request: GitRequest::Branches(state.base_refs.clone()),
+        },
+    ) {
+        let _ = state.base_refs.set(Err(bridge_error_message(state)));
+    }
+}
+
+pub(crate) fn switch_branch(state: &mut State, target: &str) {
+    crate::state::set_open_menu(state, None);
+    let Some(ws) = state.selected_workspace() else {
+        return;
+    };
+    let Some(source) = ws.branch.clone() else {
+        return;
+    };
+    if source == target || state.branch_switch.is_some() || git_pending(state, &ws.id) {
+        return;
+    }
+    let switch = BranchSwitch {
+        workspace_id: ws.id.clone(),
+        cwd: ws.path.clone(),
+        source,
+        target: target.to_owned(),
+        prompt: None,
+    };
+    dispatch_branch(
+        state,
+        switch,
+        GitRequest::SwitchBranch {
+            branch: target.to_owned(),
+            retry: false,
+        },
+    );
+}
+
+fn dispatch_branch(state: &mut State, switch: BranchSwitch, request: GitRequest) {
+    let id = switch.workspace_id.clone();
+    let cwd = switch.cwd.clone();
+    state.branch_switch = Some(switch);
+    dispatch_git(state, id, cwd, request);
+}
+
+pub(crate) fn confirm_branch(state: &mut State) {
+    let Some(mut switch) = state.branch_switch.take() else {
+        return;
+    };
+    let request = match switch.prompt.take() {
+        Some(BranchStep::Save) => GitRequest::StashSave(switch.source.clone()),
+        Some(BranchStep::Restore(index)) => GitRequest::StashPop(index),
+        _ => return,
+    };
+    dispatch_branch(state, switch, request);
+}
+
+fn finish_branch(state: &mut State, id: &str, step: BranchStep, error: Option<String>) {
+    state.git_actions.remove(id);
+    let Some(mut switch) = state.branch_switch.take() else {
+        return;
+    };
+    if let Some(message) = error {
+        if step == BranchStep::Switch && message.to_ascii_lowercase().contains("uncommitted") {
+            switch.prompt = Some(BranchStep::Save);
+            state.branch_switch = Some(switch);
+        } else {
+            crate::sidebar_archive::toast(state, message);
+        }
+        return;
+    }
+    match step {
+        BranchStep::Save => {
+            let branch = switch.target.clone();
+            dispatch_branch(
+                state,
+                switch,
+                GitRequest::SwitchBranch {
+                    branch,
+                    retry: true,
+                },
+            );
+        }
+        BranchStep::Restore(_) => {
+            switch.prompt = Some(step);
+            state.branch_switch = Some(switch);
+        }
+        BranchStep::Pop => crate::sidebar_archive::toast(
+            state,
+            tr(state.settings.lang(), "スタッシュした変更を復元しました"),
+        ),
+        _ => {}
+    }
+}
+
 pub(crate) fn dispatch_git(
     state: &mut State,
     workspace_id: String,
@@ -1391,7 +1500,10 @@ pub(crate) fn dispatch_git(
                 },
             )
         {
-            if matches!(action, GitAction::Commit | GitAction::SetBase) {
+            if matches!(
+                action,
+                GitAction::Branch(_) | GitAction::Commit | GitAction::SetBase
+            ) {
                 let message = bridge_error_message(state);
                 finish_git_action(state, &workspace_id, action, Some(message));
             } else {
@@ -1432,6 +1544,14 @@ pub(crate) fn finish_git_action(
     action: GitAction,
     error: Option<String>,
 ) {
+    // Query completion wakes Rune. The picker reads its own BranchReply.
+    if action == GitAction::Branch(BranchStep::Suggestions) {
+        return;
+    }
+    if let GitAction::Branch(step) = action {
+        finish_branch(state, workspace_id, step, error);
+        return;
+    }
     if action == GitAction::SetBase {
         if state
             .base_pending
@@ -1453,7 +1573,6 @@ pub(crate) fn finish_git_action(
     }
     if matches!(action, GitAction::CreatePr | GitAction::MergePr(_)) {
         let lang = state.settings.lang();
-        state.merge_toast = None;
         if let Some(message) = error {
             state.git_actions.remove(workspace_id);
             let fallback = if action == GitAction::CreatePr {
@@ -1806,20 +1925,37 @@ pub(crate) fn open_timeline_link(state: &mut State, target: &str) {
 
 /// Tool paths are literal filenames, already free of Markdown encoding.
 pub(crate) fn open_timeline_file(state: &mut State, path: String) {
+    open_timeline_file_at(state, path, None);
+}
+
+pub(crate) fn open_timeline_file_at(
+    state: &mut State,
+    path: String,
+    cwd: Option<&std::path::Path>,
+) {
     let editor_id = preferred_editor(state).map(|editor| editor.id.clone());
-    if !state.live_mode {
-        state
-            .outgoing_actions
-            .push(MockOutgoingAction::OpenFileRequested { editor_id, path });
-        return;
-    }
-    let workspace = state.selected_workspace().map(|w| w.path.as_str());
-    let expanded = file_links::expand_path(workspace, &path);
+    let workspace = cwd
+        .and_then(std::path::Path::to_str)
+        .or_else(|| state.selected_workspace().map(|w| w.path.as_str()));
+    let expanded = if state.live_mode || cwd.is_some() {
+        file_links::expand_path(workspace, &path)
+    } else {
+        None
+    };
     // Leave existence checks and resolution errors to the editor.
     let target = expanded
         .as_deref()
         .and_then(|p| p.to_str())
         .unwrap_or(&path);
+    if !state.live_mode {
+        state
+            .outgoing_actions
+            .push(MockOutgoingAction::OpenFileRequested {
+                editor_id,
+                path: target.to_owned(),
+            });
+        return;
+    }
     if let Err(message) = editors::open_file(
         state.settings.lang(),
         editor_id.as_deref(),
