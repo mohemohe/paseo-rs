@@ -3007,7 +3007,7 @@ impl DaemonClient {
         };
         let mut file_deadline = None;
         let deadline = if matches!(mode, BinaryMode::File(_)) {
-            file_deadline = deadline.map(|duration| tokio::time::Instant::now() + duration);
+            file_deadline = deadline.and_then(deadline_after);
             None
         } else {
             deadline
@@ -3072,8 +3072,7 @@ impl DaemonClient {
                                     return Ok(Reply::File(file));
                                 }
                                 // Only progress on this download renews the idle timeout.
-                                file_deadline =
-                                    Some(tokio::time::Instant::now() + self.request_timeout);
+                                file_deadline = deadline_after(self.request_timeout);
                             }
                             continue;
                         }
@@ -3111,6 +3110,12 @@ impl DaemonClient {
             drop(runtime.spawn(transport::close(writer, self.route.take())));
         }
     }
+}
+
+/// An absolute deadline `duration` from now, or `None` when `Instant::checked_add`
+/// overflows. `None` waits without a deadline, matching `tokio::time::timeout`.
+fn deadline_after(duration: Duration) -> Option<tokio::time::Instant> {
+    tokio::time::Instant::now().checked_add(duration)
 }
 
 impl Drop for DaemonClient {
@@ -4410,6 +4415,12 @@ mod tests {
         ] {
             assert_eq!(capabilities[present], true, "{present}: {capabilities}");
         }
+    }
+
+    #[test]
+    fn file_transfer_deadline_does_not_overflow() {
+        assert_eq!(deadline_after(Duration::MAX), None);
+        assert!(deadline_after(Duration::from_secs(1)).is_some());
     }
 
     #[test]
