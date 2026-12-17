@@ -4566,21 +4566,22 @@ fn reply_links_open_urls_and_files_in_mock_mode() {
     assert!(state.file_tab("src/query/filter.rs").is_some());
 }
 
-/// A file link outside the workspace, on another host, or with no workspace keeps the editor
-/// fallback; a directory link reveals the folder in the explorer instead (upstream
-/// `openOutsideDirectory` and `openInlineDirectory`).
+/// A file link outside the workspace opens the file tab (upstream `resolveFilePreviewReadTarget`);
+/// a link on another host or with no workspace keeps the editor fallback; a directory link
+/// reveals the folder in the explorer instead (upstream `openOutsideDirectory` and
+/// `openInlineDirectory`).
 #[test]
-fn file_links_fall_back_outside_the_workspace_and_reveal_directories() {
+fn file_links_open_outside_workspace_files_in_the_tab_and_reveal_directories() {
     let mut state = State::default();
     crate::sidebar_actions::open_timeline_link(&mut state, None, "/outside/notes.md");
+    assert!(state.outgoing_actions.is_empty());
     assert_eq!(
-        state.outgoing_actions,
-        [MockOutgoingAction::OpenFileRequested {
-            editor_id: Some("vscode".to_owned()),
-            path: "/outside/notes.md".to_owned(),
-        }]
+        state.active_tab,
+        ActiveTab::Other(crate::state::WorkspaceTab::File {
+            path: "/outside/notes.md".into(),
+        })
     );
-    assert!(state.file_tab("/outside/notes.md").is_none());
+    assert!(state.file_tab("/outside/notes.md").is_some());
 
     crate::sidebar_actions::open_timeline_link(&mut state, None, "docs/");
     assert!(state.explorer_open);
@@ -4594,13 +4595,20 @@ fn file_links_fall_back_outside_the_workspace_and_reveal_directories() {
         server_id: "host".into(),
         ..Default::default()
     });
+    let actions_before = state.outgoing_actions.len();
     crate::sidebar_actions::open_timeline_link(&mut state, Some("peer"), "src/remote.rs");
-    assert!(matches!(
-        state.outgoing_actions.last(),
-        Some(MockOutgoingAction::OpenFileRequested { path, .. })
-            if path == "src/remote.rs"
-    ));
+    assert_eq!(state.outgoing_actions.len(), actions_before);
     assert!(state.file_tab("src/remote.rs").is_none());
+    assert_eq!(
+        state
+            .visible_error
+            .as_ref()
+            .map(|error| error.message.as_str()),
+        Some(crate::i18n::tr(
+            state.settings.lang(),
+            "別のホストのファイルはここでは開けません"
+        ))
+    );
 
     state.workspaces.clear();
     state.selected_workspace.clear();

@@ -11,6 +11,87 @@ type Commands<'a> = Option<&'a Sender<BridgeCommand>>;
 
 /// Padding between the source viewport and the editor text, shared with the view.
 pub(crate) const EDITOR_PADDING: f32 = 12.0;
+
+fn is_home_relative_path(value: &str) -> bool {
+    value == "~" || value.starts_with("~/") || value.starts_with("~\\")
+}
+
+fn trim_trailing_separators(value: &str) -> String {
+    let normalized = value.replace('\\', "/");
+    let bytes = normalized.as_bytes();
+    let root = normalized == "/"
+        || (bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        || (bytes.len() == 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'/');
+    if root {
+        normalized
+    } else {
+        normalized.trim_end_matches('/').to_owned()
+    }
+}
+
+fn normalize_for_path_comparison(value: &str) -> String {
+    let normalized = trim_trailing_separators(value);
+    let bytes = normalized.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/' {
+        return format!(
+            "{}{}",
+            (bytes[0] as char).to_ascii_uppercase(),
+            &normalized[1..]
+        );
+    }
+    normalized
+}
+
+fn is_path_within_root(candidate: &str, root: &str) -> bool {
+    let candidate = normalize_for_path_comparison(candidate);
+    let root = normalize_for_path_comparison(root);
+    if candidate.is_empty() || root.is_empty() {
+        return false;
+    }
+    if root == "/" {
+        return candidate.starts_with('/');
+    }
+    if candidate == root {
+        return true;
+    }
+    candidate.starts_with(&format!("{root}/"))
+}
+
+/// Upstream `resolveFilePreviewReadTarget`: the `(cwd, path)` a file tab reads its path from.
+/// Workspace-relative paths read from the workspace root; `~` paths from the home root; absolute
+/// paths inside the workspace from the workspace root and other absolute paths from their
+/// filesystem root.
+pub(crate) fn resolve_file_preview_read_target(
+    path: &str,
+    workspace_root: &str,
+) -> Option<(String, String)> {
+    let preview_path = path.trim();
+    if preview_path.is_empty() {
+        return None;
+    }
+    if is_home_relative_path(preview_path) {
+        return Some(("~".to_owned(), preview_path.to_owned()));
+    }
+    let workspace_root = workspace_root.trim();
+    if !crate::file_links::is_absolute_link_path(preview_path) {
+        if workspace_root.is_empty() || !crate::file_links::is_absolute_link_path(workspace_root) {
+            return None;
+        }
+        return Some((workspace_root.to_owned(), preview_path.to_owned()));
+    }
+    if !workspace_root.is_empty()
+        && crate::file_links::is_absolute_link_path(workspace_root)
+        && is_path_within_root(preview_path, workspace_root)
+    {
+        return Some((workspace_root.to_owned(), preview_path.to_owned()));
+    }
+    crate::sidebar_actions::filesystem_root(preview_path)
+        .map(|root| (root, preview_path.to_owned()))
+}
+
 /// Lines of context kept above a line link's target line.
 const SCROLL_MARGIN_LINES: f32 = 3.0;
 /// Frames to wait for the source panel's layout before dropping a pending line scroll.
@@ -359,6 +440,8 @@ impl State {
         );
         open_workspace_tab(self, WorkspaceTab::File { path: path.into() });
         self.ensure_file_tabs();
+        // The external editor opens files on this machine; a remote host's path must stay in the tab.
+        let local = self.row_actions.local;
         let mut external = false;
         if let Some(file) = self
             .files
@@ -376,7 +459,7 @@ impl State {
             }
             if timeline_link && !file.loaded() && file.unreadable && file.notice.is_some() {
                 file.from_timeline_link = false;
-                external = true;
+                external = local;
             }
         }
         if external {
@@ -452,10 +535,13 @@ impl State {
                 self.files
                     .entry((workspace.id.clone(), path.clone()))
                     .or_insert_with(|| {
+                        let (cwd, read_path) =
+                            resolve_file_preview_read_target(path, &workspace.path)
+                                .unwrap_or_else(|| (workspace.path.clone(), path.clone()));
                         let mut model = Model {
                             lang: self.bridge_lang.clone(),
-                            cwd: workspace.path.clone(),
-                            path: path.clone(),
+                            cwd,
+                            path: read_path,
                             ..Default::default()
                         };
                         if live {
@@ -601,6 +687,8 @@ impl State {
         result: Result<FileReply, String>,
     ) {
         let read_only = matches!(&result, Ok(FileReply::ReadOnly(_)));
+        // The external editor opens files on this machine; a remote host's path must stay in the tab.
+        let local = self.row_actions.local;
         let mut external = None;
         if let Some(((workspace, _), file)) = self
             .files
@@ -614,7 +702,7 @@ impl State {
                 file.read(self.bridge_commands.as_ref(), false);
             }
             let link_open = std::mem::take(&mut file.from_timeline_link);
-            if read_only && link_open && workspace == self.selected_workspace {
+            if read_only && link_open && workspace == self.selected_workspace && local {
                 external = Some(file.path.clone());
             }
         }
@@ -1132,6 +1220,41 @@ mod tests {
                 editor_id: Some("vscode".to_owned()),
                 path: "large.txt".to_owned(),
             }]
+        );
+    }
+
+    #[test]
+    fn remote_timeline_link_read_only_reply_shows_the_message_in_the_tab() {
+        let message = "バイナリプレビューが利用できません";
+        let mut state = State::default();
+        state.row_actions.local = false;
+        state.open_file_tab_from_link("logo.png", None);
+        let key = (state.selected_workspace.clone(), "logo.png".to_owned());
+        {
+            let file = state.files.get_mut(&key).unwrap();
+            file.subscription_id = "sub".into();
+            file.generation = 0;
+        }
+        state.apply_file("sub", 0, Ok(FileReply::ReadOnly(message)));
+        assert!(state.outgoing_actions.is_empty());
+        let file = state.file_tab("logo.png").unwrap();
+        assert_eq!(file.notice.as_deref(), Some(message));
+        assert!(!file.loaded());
+        assert!(file.unreadable);
+
+        // Reopening the same timeline link keeps it in the tab instead of handing the remote
+        // path to a local editor.
+        state.open_file_tab_from_link("logo.png", None);
+        assert!(state.outgoing_actions.is_empty());
+
+        let spec = crate::spec();
+        let mut rt = rune::Runtime::new(state, spec.view, spec.size, rune::Env::new(true, 1.0));
+        rt.frame(0.);
+        assert!(rt.find("file-panel").is_some());
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|element| { element.text.as_deref() == Some(message) })
         );
     }
 

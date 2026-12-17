@@ -1495,6 +1495,7 @@ fn assistant_message(
             let workspace = workspace.map(str::to_owned);
             let link_host = server.map(str::to_owned);
             let link_cwd = (!cwd.trim().is_empty()).then(|| std::path::PathBuf::from(cwd));
+            let link_help_cwd = link_cwd.clone();
             let resolve = images.resolver(reply_id, server, cwd, state);
             let markdown = Markdown::new(entry.body.clone())
                 .images(resolve)
@@ -1511,7 +1512,13 @@ fn assistant_message(
                         link_cwd.as_deref(),
                     );
                 })
-                .link_help(move |target| file_links::file_link_help(workspace.as_deref(), target))
+                .link_help(move |target| {
+                    file_links::file_link_help_at(
+                        workspace.as_deref(),
+                        link_help_cwd.as_deref().and_then(std::path::Path::to_str),
+                        target,
+                    )
+                })
                 .code_link(t.accent_bright, file_links::inline_code_target)
                 .text_links(0_u8, file_links::prose_links)
                 .code_frame(move |card, frame| code_card(card, frame, &reply, ink, hover, lang))
