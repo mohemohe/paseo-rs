@@ -4082,70 +4082,103 @@ async fn stop_withdraws_queued_prompt_before_starting_it() {
 
     wait_for_agent_status(&mut client, &id, "idle").await;
     send_prompt(&mut client, "send-third", &id, "third prompt").await;
+    wait_for_recorded_user_frames(&record, 3).await;
+    let third_uuid = recorded_user_frames(&record)[2]["uuid"]
+        .as_str()
+        .expect("third prompt uuid")
+        .to_owned();
     let mut third_response = None;
     let mut started_turns = Vec::new();
     let mut completed_turns = Vec::new();
-    bounded(async {
-        for attempt in 0..200 {
-            let request_id = format!("fetch-third-{attempt}");
-            send_session_message(
-                &mut client,
-                json!({
-                    "type":"fetch_agent_request",
-                    "requestId":request_id.as_str(),
-                    "agentId":id.as_str()
-                }),
-            )
-            .await;
-            loop {
-                let message = receive_session_message(&mut client).await;
-                if message.get("type").and_then(Value::as_str) == Some("fetch_agent_response")
-                    && message
-                        .pointer("/payload/requestId")
-                        .and_then(Value::as_str)
-                        == Some(request_id.as_str())
-                {
-                    let status = message
-                        .pointer("/payload/agent/status")
-                        .and_then(Value::as_str);
-                    if status == Some("idle") && third_response.is_some() {
-                        return;
-                    }
-                    break;
-                }
-                if message.get("type").and_then(Value::as_str)
-                    == Some("send_agent_message_response")
-                    && message
-                        .pointer("/payload/requestId")
-                        .and_then(Value::as_str)
-                        == Some("send-third")
-                {
-                    third_response = Some(message.clone());
-                }
-                if is_stream_event(&message, "turn_started")
-                    && let Some(turn_id) = message
-                        .pointer("/payload/event/turnId")
-                        .and_then(Value::as_str)
-                {
-                    started_turns.push(turn_id.to_owned());
-                }
-                if is_stream_event(&message, "turn_completed")
-                    && let Some(turn_id) = message
-                        .pointer("/payload/event/turnId")
-                        .and_then(Value::as_str)
-                {
-                    completed_turns.push(turn_id.to_owned());
-                }
+    let idle_status = bounded(async {
+        loop {
+            let message = receive_session_message(&mut client).await;
+            if message.get("type").and_then(Value::as_str) == Some("send_agent_message_response")
+                && message
+                    .pointer("/payload/requestId")
+                    .and_then(Value::as_str)
+                    == Some("send-third")
+            {
+                third_response = Some(message.clone());
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            if is_stream_event(&message, "turn_started")
+                && let Some(turn_id) = message
+                    .pointer("/payload/event/turnId")
+                    .and_then(Value::as_str)
+            {
+                started_turns.push(turn_id.to_owned());
+            }
+            if is_stream_event(&message, "turn_completed")
+                && let Some(turn_id) = message
+                    .pointer("/payload/event/turnId")
+                    .and_then(Value::as_str)
+            {
+                completed_turns.push(turn_id.to_owned());
+            }
+            if third_response.is_some()
+                && started_turns.contains(&third_uuid)
+                && completed_turns.contains(&third_uuid)
+            {
+                break;
+            }
         }
-        panic!("third prompt did not finish: {third_response:?}");
+        let request_id = "fetch-after-third-completed";
+        send_session_message(
+            &mut client,
+            json!({
+                "type":"fetch_agent_request",
+                "requestId":request_id,
+                "agentId":id.as_str()
+            }),
+        )
+        .await;
+        loop {
+            let message = receive_session_message(&mut client).await;
+            if message.get("type").and_then(Value::as_str) == Some("fetch_agent_response")
+                && message
+                    .pointer("/payload/requestId")
+                    .and_then(Value::as_str)
+                    == Some(request_id)
+            {
+                return message
+                    .pointer("/payload/agent/status")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+            }
+            if is_stream_event(&message, "turn_started")
+                && let Some(turn_id) = message
+                    .pointer("/payload/event/turnId")
+                    .and_then(Value::as_str)
+            {
+                started_turns.push(turn_id.to_owned());
+            }
+            if is_stream_event(&message, "turn_completed")
+                && let Some(turn_id) = message
+                    .pointer("/payload/event/turnId")
+                    .and_then(Value::as_str)
+            {
+                completed_turns.push(turn_id.to_owned());
+            }
+        }
     })
     .await;
+    assert_eq!(
+        idle_status.as_deref(),
+        Some("idle"),
+        "agent must be idle after the replacement completed: response={third_response:?} started={started_turns:?} completed={completed_turns:?}"
+    );
     let third_response = third_response.expect("third prompt response");
     assert_eq!(
         third_response["payload"]["accepted"], true,
         "{third_response}"
+    );
+    assert!(
+        started_turns.contains(&third_uuid),
+        "the replacement prompt must start: {started_turns:?}"
+    );
+    assert!(
+        completed_turns.contains(&third_uuid),
+        "the replacement prompt must complete: {completed_turns:?}"
     );
     assert!(
         !started_turns.contains(&second_uuid),
@@ -4234,72 +4267,103 @@ async fn interrupting_send_withdraws_queued_successor_and_returns_to_idle() {
         Some("interrupt"),
     )
     .await;
+    wait_for_recorded_user_frames(&record, 3).await;
+    let third_uuid = recorded_user_frames(&record)[2]["uuid"]
+        .as_str()
+        .expect("third prompt uuid")
+        .to_owned();
     let mut third_response = None;
     let mut started_turns = Vec::new();
     let mut completed_turns = Vec::new();
-    bounded(async {
-        for attempt in 0..200 {
-            let request_id = format!("fetch-idle-{attempt}");
-            send_session_message(
-                &mut client,
-                json!({
-                    "type":"fetch_agent_request",
-                    "requestId":request_id.as_str(),
-                    "agentId":id.as_str()
-                }),
-            )
-            .await;
-            loop {
-                let message = receive_session_message(&mut client).await;
-                if message.get("type").and_then(Value::as_str) == Some("fetch_agent_response")
-                    && message
-                        .pointer("/payload/requestId")
-                        .and_then(Value::as_str)
-                        == Some(request_id.as_str())
-                {
-                    let status = message
-                        .pointer("/payload/agent/status")
-                        .and_then(Value::as_str);
-                    if status == Some("idle") && third_response.is_some() {
-                        return;
-                    }
-                    break;
-                }
-                if message.get("type").and_then(Value::as_str)
-                    == Some("send_agent_message_response")
-                    && message
-                        .pointer("/payload/requestId")
-                        .and_then(Value::as_str)
-                        == Some("send-third")
-                {
-                    third_response = Some(message.clone());
-                }
-                if is_stream_event(&message, "turn_started")
-                    && let Some(turn_id) = message
-                        .pointer("/payload/event/turnId")
-                        .and_then(Value::as_str)
-                {
-                    started_turns.push(turn_id.to_owned());
-                }
-                if is_stream_event(&message, "turn_completed")
-                    && let Some(turn_id) = message
-                        .pointer("/payload/event/turnId")
-                        .and_then(Value::as_str)
-                {
-                    completed_turns.push(turn_id.to_owned());
-                }
+    let idle_status = bounded(async {
+        loop {
+            let message = receive_session_message(&mut client).await;
+            if message.get("type").and_then(Value::as_str) == Some("send_agent_message_response")
+                && message
+                    .pointer("/payload/requestId")
+                    .and_then(Value::as_str)
+                    == Some("send-third")
+            {
+                third_response = Some(message.clone());
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            if is_stream_event(&message, "turn_started")
+                && let Some(turn_id) = message
+                    .pointer("/payload/event/turnId")
+                    .and_then(Value::as_str)
+            {
+                started_turns.push(turn_id.to_owned());
+            }
+            if is_stream_event(&message, "turn_completed")
+                && let Some(turn_id) = message
+                    .pointer("/payload/event/turnId")
+                    .and_then(Value::as_str)
+            {
+                completed_turns.push(turn_id.to_owned());
+            }
+            if third_response.is_some()
+                && started_turns.contains(&third_uuid)
+                && completed_turns.contains(&third_uuid)
+            {
+                break;
+            }
         }
-        panic!(
-            "agent did not return to idle after the replacement: response={third_response:?} started={started_turns:?} completed={completed_turns:?}"
-        );
+        let request_id = "fetch-after-replacement-completed";
+        send_session_message(
+            &mut client,
+            json!({
+                "type":"fetch_agent_request",
+                "requestId":request_id,
+                "agentId":id.as_str()
+            }),
+        )
+        .await;
+        loop {
+            let message = receive_session_message(&mut client).await;
+            if message.get("type").and_then(Value::as_str) == Some("fetch_agent_response")
+                && message
+                    .pointer("/payload/requestId")
+                    .and_then(Value::as_str)
+                    == Some(request_id)
+            {
+                return message
+                    .pointer("/payload/agent/status")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+            }
+            if is_stream_event(&message, "turn_started")
+                && let Some(turn_id) = message
+                    .pointer("/payload/event/turnId")
+                    .and_then(Value::as_str)
+            {
+                started_turns.push(turn_id.to_owned());
+            }
+            if is_stream_event(&message, "turn_completed")
+                && let Some(turn_id) = message
+                    .pointer("/payload/event/turnId")
+                    .and_then(Value::as_str)
+            {
+                completed_turns.push(turn_id.to_owned());
+            }
+        }
     })
     .await;
+    assert_eq!(
+        idle_status.as_deref(),
+        Some("idle"),
+        "agent did not return to idle after the replacement: response={third_response:?} started={started_turns:?} completed={completed_turns:?}"
+    );
     let third_response = third_response.expect("third prompt response");
     assert_eq!(
         third_response["payload"]["accepted"], true,
         "{third_response}"
+    );
+    assert!(
+        started_turns.contains(&third_uuid),
+        "the replacement prompt must start: {started_turns:?}"
+    );
+    assert!(
+        completed_turns.contains(&third_uuid),
+        "the replacement prompt must complete: {completed_turns:?}"
     );
     assert!(
         !started_turns.contains(&second_uuid),
