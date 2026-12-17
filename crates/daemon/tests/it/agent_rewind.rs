@@ -233,11 +233,18 @@ async fn rewind_rejects_mismatched_legacy_prompt_text() {
 }
 
 #[tokio::test]
-async fn rewind_rejects_later_prompt_in_same_batch() {
+async fn rewind_later_prompt_uses_batch_boundary() {
+    for mode in ["conversation", "both"] {
+        exercise_batch_rewind(mode).await;
+    }
+}
+
+async fn exercise_batch_rewind(mode: &str) {
     let home = tempfile::tempdir().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let (daemon, mut client, id) = create(home.path(), dir.path(), "").await;
     client.subscribe(&id).await;
+    client.turn(&id, "previous").await;
     client.turn(&id, "first").await;
     client.turn(&id, "second").await;
     {
@@ -249,19 +256,30 @@ async fn rewind_rejects_later_prompt_in_same_batch() {
             .attach_provider_message_id(
                 &scope,
                 "second",
-                rows[0].row.provider_message_id.as_deref().unwrap(),
+                rows[1].row.provider_message_id.as_deref().unwrap(),
                 None,
             )
             .unwrap()
             .unwrap();
     }
     let before = client.history(&id, "projected").await;
-    client.rewind(&id, "second", "conversation", false).await;
+    client.rewind(&id, "second", "files", true).await;
     let after = client.history(&id, "projected").await;
     assert_eq!(before["entries"], after["entries"]);
     assert_eq!(after["retirements"], json!([]));
-    client.rewind(&id, "first", "conversation", true).await;
-    assert_eq!(client.history(&id, "projected").await["entries"], json!([]));
+
+    let rows = before["entries"].as_array().unwrap();
+    let first = rows
+        .iter()
+        .position(|row| row["item"]["messageId"] == "first")
+        .unwrap();
+    client.rewind(&id, "second", mode, true).await;
+    let after = client.history(&id, "projected").await;
+    assert_eq!(after["entries"], json!(&rows[..first]));
+    assert_eq!(
+        after["retirements"][0]["retireFromSeq"],
+        rows[first]["seqStart"]
+    );
     daemon.shutdown().await.unwrap();
 }
 
