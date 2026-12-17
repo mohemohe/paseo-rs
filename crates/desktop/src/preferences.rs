@@ -528,8 +528,7 @@ fn sidebar_host_filters(view: &Value) -> Vec<String> {
         _ => clean(
             view.get("hostFilter")
                 .and_then(Value::as_str)
-                .map(str::to_owned)
-                .into_iter(),
+                .map(str::to_owned),
         ),
     }
 }

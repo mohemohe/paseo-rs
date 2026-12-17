@@ -6293,7 +6293,7 @@ fn host_directory_fetch_includes_the_manager_while_another_host_is_displayed() {
             _ => None,
         })
         .collect();
-    assert_eq!(targets, [online.clone()]);
+    assert_eq!(targets, std::slice::from_ref(&online));
 
     // While a connected host is displayed, the manager's saved snapshot is refreshed too (#622).
     state.active_host = Some(online);

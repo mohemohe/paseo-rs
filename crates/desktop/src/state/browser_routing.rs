@@ -337,15 +337,17 @@ mod tests {
         manager_features.insert("connectedHosts".into());
         let (commands, received) = std::sync::mpsc::channel();
         let (events, incoming) = std::sync::mpsc::channel();
-        let mut state = State::default();
-        state.live_mode = true;
-        state.bridge_commands = Some(commands);
-        state.bridge_events = Some(incoming);
-        state.connection = ConnectionStatus::Connected {
-            endpoint: "manager".into(),
+        let mut state = State {
+            live_mode: true,
+            bridge_commands: Some(commands),
+            bridge_events: Some(incoming),
+            connection: ConnectionStatus::Connected {
+                endpoint: "manager".into(),
+            },
+            browser_proxy_connect_listen: Some(ConnectListen::new("http://127.0.0.1:6767")),
+            browser_proxy_home: Some(std::env::temp_dir()),
+            ..Default::default()
         };
-        state.browser_proxy_connect_listen = Some(ConnectListen::new("http://127.0.0.1:6767"));
-        state.browser_proxy_home = Some(std::env::temp_dir());
         apply_server_info(
             &mut state,
             ServerInfoView {
