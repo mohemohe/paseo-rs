@@ -1232,8 +1232,7 @@ fn git_split_button_runs_the_primary_action_and_menu_actions() {
     assert!(!rt.state.git_actions.contains_key("ws-paseo"));
 }
 
-#[test]
-fn git_base_picker_retries_in_place_after_failure() {
+fn open_git_base_picker() -> (Runtime<State>, std::sync::mpsc::Receiver<BridgeCommand>) {
     let (mut state, received) = live_state();
     state.server_info = Some(crate::state::ServerInfoView {
         features: ["workspaceBaseBranch".into()].into(),
@@ -1254,6 +1253,59 @@ fn git_base_picker_retries_in_place_after_failure() {
         s.base_search.text = "dev".into();
         s.base_refs.set(Ok(vec![branch.into()])).unwrap();
     });
+    (rt, received)
+}
+
+#[test]
+fn git_base_picker_retries_after_disconnect() {
+    use crate::bridge::BridgeEvent;
+
+    let (mut rt, received) = open_git_base_picker();
+    let connected = rt.state.connection.clone();
+    let (events, incoming) = std::sync::mpsc::channel();
+    rt.update(|s, _| s.bridge_events = Some(incoming));
+    let select = |rt: &mut Runtime<State>| {
+        rt.frame(0.016);
+        rt.click("git-base-refs/heads/dev");
+        assert!(received.try_iter().any(|cmd| matches!(
+            cmd,
+            BridgeCommand::GitAction { request: GitRequest::SetBase(branch), .. }
+                if branch == "refs/heads/dev"
+        )));
+    };
+    select(&mut rt);
+    assert!(rt.state.base_pending.is_some());
+    events
+        .send(BridgeEvent::ConnectionChanged(
+            ConnectionStatus::Disconnected {
+                reason: "lost".into(),
+            },
+        ))
+        .unwrap();
+    rt.update(|s, tx| {
+        crate::live::poll(s, 0.0, tx);
+    });
+    assert!(rt.state.base_pending.is_none());
+    events
+        .send(BridgeEvent::ConnectionChanged(connected))
+        .unwrap();
+    rt.update(|s, tx| {
+        crate::live::poll(s, 0.0, tx);
+    });
+    rt.frame(0.016);
+    assert!(rt.find("git-base-pending").is_none());
+    assert!(rt.elements().iter().any(|e| {
+        e.key.as_deref() == Some("git-base-error")
+            && e.text.as_deref().is_some_and(|text| text.contains("lost"))
+    }));
+    select(&mut rt);
+    assert!(rt.state.base_error.is_none());
+}
+
+#[test]
+fn git_base_picker_retries_in_place_after_failure() {
+    let (mut rt, received) = open_git_base_picker();
+    let branch = "refs/heads/dev";
     for error in [Some("denied"), None] {
         rt.frame(0.016);
         rt.click("git-base-refs/heads/dev");

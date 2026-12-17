@@ -2160,6 +2160,20 @@ impl State {
                 &[reason],
             ));
         }
+        if let Some((workspace_id, _)) = &self.base_pending {
+            let workspace_id = workspace_id.clone();
+            let message = trf(
+                self.settings.lang(),
+                "デーモンとの接続が切れました: {0}",
+                &[reason],
+            );
+            crate::sidebar_actions::finish_git_action(
+                self,
+                &workspace_id,
+                GitAction::SetBase,
+                Some(message),
+            );
+        }
         let mut lost_git_action = None;
         self.git_actions.retain(|_, entry| {
             let pending = entry.status == GitActionStatus::Pending;
