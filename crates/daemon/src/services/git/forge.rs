@@ -528,6 +528,18 @@ fn attach_merge_facts(pr: &mut WorkspacePullRequest, repo: &Value, node: &Value)
 
 pub(super) fn origin_repo(url: &str) -> Option<String> {
     let path = parse_git_remote_location(url)?.path;
+    repo_pair(path)
+}
+
+pub(super) fn gitea_repo(url: &str) -> Option<String> {
+    let path = parse_git_remote_location(url)?.path;
+    let mut parts = path.rsplitn(3, '/');
+    let name = parts.next()?;
+    let owner = parts.next()?;
+    repo_pair(format!("{owner}/{name}"))
+}
+
+fn repo_pair(path: String) -> Option<String> {
     let (owner, name) = path.split_once('/')?;
     (!owner.is_empty() && !owner.starts_with('-') && !name.is_empty() && !name.contains('/'))
         .then_some(path)

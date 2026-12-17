@@ -18,7 +18,7 @@ impl super::ResolvedChangeRequest {
     pub(crate) fn gitea_paused_until(&self) -> Option<tokio::time::Instant> {
         match self.forge.as_str() {
             "gitea" | "forgejo" | "codeberg" => {
-                StatusPoll::deferred_until(&self.url).map(Into::into)
+                StatusPoll::deferred_until(&Pull::parse(&self.url).ok()?.base).map(Into::into)
             }
             _ => None,
         }
@@ -104,12 +104,7 @@ impl Pull {
             .iter()
             .find_map(|login| {
                 let name = login["name"].as_str().filter(|s| !s.is_empty())?;
-                let url = parse_http_url(login["url"].as_str()?).ok()?;
-                let base = format!(
-                    "{}{}",
-                    url.origin().ascii_serialization(),
-                    url.path().trim_end_matches('/')
-                );
+                let base = super::super::gitea::installation_base(login["url"].as_str()?)?;
                 (base == self.base).then(|| name.to_owned())
             })
             .ok_or_else(|| format!("No tea login for {}", self.base))

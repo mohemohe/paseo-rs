@@ -61,6 +61,10 @@ pub(super) struct Resolver {
     parents: Cache<Option<Option<String>>>,
 }
 
+fn probe_key<'a>(host: &'a str, base: Option<&'a str>) -> &'a str {
+    base.unwrap_or(host)
+}
+
 impl Resolver {
     pub fn invalidate_auth(&self, host: &str) {
         self.auth.0.lock().expect("auth cache").remove(host);
@@ -119,9 +123,10 @@ impl Resolver {
                 }
             }
         }
+        let base = super::gitea::remote_base(url);
         self.probes
             .get(
-                &resolved,
+                probe_key(&resolved, base.as_deref()),
                 |result, age| result.is_some() || age < RETRY,
                 || {
                     let cli = GhCli {
@@ -130,7 +135,8 @@ impl Resolver {
                         host: &resolved,
                     };
                     let (github, gitlab, family) = std::thread::scope(|scope| {
-                        let family = scope.spawn(|| super::gitea::probe(tea, cwd, &resolved));
+                        let family = scope
+                            .spawn(|| super::gitea::probe(tea, cwd, &resolved, base.as_deref()));
                         let lab = scope.spawn(|| gitlab::auth_state(glab, cwd, &resolved));
                         (
                             self.github_auth(&cli) == ForgeAuthState::Authenticated,
@@ -154,5 +160,22 @@ impl Resolver {
                 },
             )
             .unwrap_or(target)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_cache_is_per_installation() {
+        let key = |url| {
+            let base = super::super::gitea::remote_base(url);
+            probe_key("h", base.as_deref()).to_owned()
+        };
+        let root = key("https://h/o/r");
+        assert_eq!(root, key("https://h:443/other/repo.git"));
+        assert_ne!(root, key("https://h:3000/o/r"));
+        assert_ne!(root, key("https://h/gitea/o/r"));
     }
 }
