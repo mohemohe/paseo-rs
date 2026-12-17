@@ -4923,6 +4923,27 @@ fn applying_a_profile_copies_choices_and_options_to_both_creation_requests() {
 }
 
 #[test]
+fn draft_controls_query_carries_the_drafts_selected_options() {
+    let (mut state, received) = live_state();
+    state.compose.catalogs.push(codex_catalog());
+    state.compose.profiles = saved_profiles();
+    open_new_agent_tab(&mut state);
+    drain(&received);
+    apply_profile(&mut state, "review");
+    let query = drain(&received)
+        .into_iter()
+        .find_map(|command| match command {
+            BridgeCommand::FetchDraftControls(query) => Some(query),
+            _ => None,
+        })
+        .expect("a draft controls query");
+    assert_eq!(
+        serde_json::json!(query.options),
+        serde_json::json!({"legacy":1,"tier":"fast","opaque":{"keys":[1,2]}})
+    );
+}
+
+#[test]
 fn profile_edits_override_seed_and_manual_model_or_provider_picks_clear_it() {
     let mut state = State::default();
     state.compose.catalogs.push(codex_catalog());

@@ -614,6 +614,7 @@ pub struct DraftControlsQuery {
     pub model: Option<String>,
     pub mode_id: Option<String>,
     pub thinking_option_id: Option<String>,
+    pub options: ProviderOptions,
 }
 
 /// A provider notice a control change returned (`AgentProviderNotice`).
@@ -2950,6 +2951,9 @@ pub(crate) fn ensure_draft_controls(state: &mut State) {
     };
     let draft = state.compose.drafts.get(&key);
     let fork = draft.and_then(|draft| draft.fork.as_deref());
+    let options = draft
+        .map(|draft| draft.creation_options(&view.toggles))
+        .unwrap_or_default();
     if state.compose.catalogue(&view.provider).is_none() {
         return;
     }
@@ -2989,6 +2993,7 @@ pub(crate) fn ensure_draft_controls(state: &mut State) {
         model: view.model_id.clone(),
         mode_id: view.mode_id.clone(),
         thinking_option_id: view.thinking_id.clone(),
+        options,
     };
     let sent = state.bridge_commands.as_ref().is_some_and(|commands| {
         commands
@@ -3066,6 +3071,7 @@ pub(crate) fn ensure_remote_controls(state: &mut State) {
         model: view.model_id.clone(),
         mode_id: view.mode_id.clone(),
         thinking_option_id: view.thinking_id.clone(),
+        options: ProviderOptions::new(),
     };
     let sent = state.bridge_commands.as_ref().is_some_and(|commands| {
         commands

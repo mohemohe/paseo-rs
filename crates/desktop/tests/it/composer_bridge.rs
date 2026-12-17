@@ -691,6 +691,7 @@ async fn bridge_changes_controls_and_sends_messages_with_attachments() {
         model: Some("claude-opus-5-5".to_owned()),
         mode_id: None,
         thinking_option_id: None,
+        options: Default::default(),
     }));
     match wait_for_event(&fixture.bridge.events, |event| {
         matches!(event, BridgeEvent::DraftControlsLoaded { .. })
