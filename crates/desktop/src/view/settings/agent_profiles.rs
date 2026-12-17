@@ -280,11 +280,20 @@ fn reorder(state: &mut State, from: usize, to: usize) {
     state.set_host_daemon_config(json!({"agentProfiles":list}));
 }
 
+fn visible_profile_drop(card: [f32; 4], viewport: [f32; 4], x: f32, y: f32) -> bool {
+    [card, viewport]
+        .into_iter()
+        .all(|[left, top, width, height]| {
+            (left..left + width).contains(&x) && (top..top + height).contains(&y)
+        })
+}
+
 fn drag_handle(index: usize, bottoms: std::rc::Rc<Vec<(usize, f32)>>, t: &Theme) -> El {
     let key = format!("agent-profile-drag-{index}");
     // Drag coordinates are local to the handle. Row heights vary with wrapped actions.
     let [origin_x, origin_y, _, _] = rune::memo::layout(&key).unwrap_or_default();
-    let bounds = rune::memo::layout("agent-profile-list");
+    let bounds =
+        rune::memo::layout("agent-profile-list").zip(rune::memo::layout("settings-scroll"));
     row()
         .key(key)
         .size(24., 24.)
@@ -308,9 +317,13 @@ fn drag_handle(index: usize, bottoms: std::rc::Rc<Vec<(usize, f32)>>, t: &Theme)
                 rune::Phase::Up => {
                     if let Some((from, to)) = active.take()
                         && !drag.cancelled()
-                        && let Some([x, y, w, h]) = bounds
-                        && (x..x + w).contains(&(origin_x + drag.x))
-                        && (y..y + h).contains(&(origin_y + drag.y))
+                        && let Some((card, viewport)) = bounds
+                        && visible_profile_drop(
+                            card,
+                            viewport,
+                            origin_x + drag.x,
+                            origin_y + drag.y,
+                        )
                     {
                         reorder(s, from, to);
                     }
@@ -1012,6 +1025,16 @@ mod tests {
             rt.click(&format!("agent-profile-{key}"));
             assert_eq!(patch(&rx), json!({"agentProfiles":expected}));
         }
+    }
+
+    #[test]
+    fn scrolled_profile_card_excludes_fixed_header() {
+        let card = [20., -120., 400., 900.];
+        let viewport = [0., 48., 500., 500.];
+        assert!(!visible_profile_drop(card, viewport, 50., 47.));
+        assert!(visible_profile_drop(card, viewport, 50., 48.));
+        assert!(!visible_profile_drop(card, viewport, 50., 548.));
+        assert!(!visible_profile_drop(card, viewport, 19., 100.));
     }
 
     #[test]
