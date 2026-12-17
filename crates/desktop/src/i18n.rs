@@ -370,6 +370,8 @@ static EN: &[(&str, &str)] = &[
     ("もっと見る", "Show more"),
     ("ようこそガイドをもう一度開く", "Run the welcome guide again"),
     ("アイコン", "Icon"),
+    ("アイコンをリセット", "Reset icon"),
+    ("アイコンを変更…", "Change icon…"),
     ("アイドル", "Idle"),
     ("アイドル状態のエージェントを解放", "Release idle agents"),
     ("アクション", "Actions"),

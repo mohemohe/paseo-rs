@@ -23,7 +23,7 @@ pub(crate) struct ProjectActions {
     confirmation: Option<(String, String)>,
     supported: bool,
     support: Option<Receiver<ProjectHeaders>>,
-    headers: ProjectHeaders,
+    pub(crate) headers: ProjectHeaders,
     pub(crate) icons: Icons,
     editing: Option<String>,
     input: TextEdit,
@@ -173,7 +173,7 @@ pub(crate) fn button(
                 {
                     let key = id.clone();
                     menu = menu.item(
-                        MenuItem::new(tr(lang, "Change icon…"))
+                        MenuItem::new(tr(lang, "アイコンを変更…"))
                             .key(format!("project-menu-change-icon-{id}"))
                             .disabled(busy)
                             .on_select_tx(move |s: &mut State, tx| {
@@ -187,7 +187,7 @@ pub(crate) fn button(
                 if project.headers.revisions.get(&id).is_some_and(|v| v.1) {
                     let key = id.clone();
                     menu = menu.item(
-                        MenuItem::new(tr(lang, "Reset icon"))
+                        MenuItem::new(tr(lang, "アイコンをリセット"))
                             .key(format!("project-menu-reset-icon-{id}"))
                             .disabled(busy)
                             .on_select_tx(move |s: &mut State, tx| {
@@ -222,7 +222,7 @@ pub(crate) fn button(
     menu.on_close(close).build(kit, layer)
 }
 
-fn save(s: &mut State, id: String, action: ProjectAction, tx: &mut Tx) {
+pub(crate) fn save(s: &mut State, id: String, action: ProjectAction, tx: &mut Tx) {
     s.row_actions.project.saving = Some(project_icons::request(
         s.bridge_commands.as_ref(),
         id,
@@ -389,8 +389,8 @@ fn confirm(s: &mut State, tx: &mut Tx) {
 
 pub(crate) fn poll(s: &mut State, tx: &mut Tx) -> bool {
     let lang = s.settings.lang();
+    let mut changed = s.poll_settings_icon(tx);
     let project = &mut s.row_actions.project;
-    let mut changed = false;
     if let Some(rx) = &project.support
         && let Some(headers) = rx.try_iter().last()
     {

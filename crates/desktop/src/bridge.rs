@@ -196,6 +196,8 @@ impl ProjectHeaders {
     }
 }
 
+pub type HostIconResult = Result<(Option<String>, bool), String>;
+
 #[derive(Clone, PartialEq, Eq)]
 pub enum ProjectAction {
     Rename(Option<String>),
@@ -777,6 +779,12 @@ pub enum BridgeCommand {
         action: AddProjectAction,
         reply: ProjectReply<Result<AddProjectResult, String>>,
     },
+    HostProjectIcon {
+        server_id: String,
+        project_id: String,
+        action: ProjectAction,
+        reply: ProjectReply<HostIconResult>,
+    },
     ProjectAction {
         project_id: String,
         action: ProjectAction,
@@ -992,6 +1000,7 @@ impl std::fmt::Debug for BridgeCommand {
             Self::RenameAgent { .. } => formatter.write_str("RenameAgent"),
             Self::WatchProjectHeaders(_) => formatter.write_str("WatchProjectHeaders"),
             Self::AddProject { .. } => formatter.write_str("AddProject(..)"),
+            Self::HostProjectIcon { .. } => formatter.write_str("HostProjectIcon(..)"),
             Self::ProjectAction { .. } => formatter.write_str("ProjectAction(..)"),
             Self::RemoveProject { .. } => formatter.write_str("RemoveProject(..)"),
             BridgeCommand::Schedule(..) => formatter.write_str("Schedule(..)"),
@@ -4932,7 +4941,8 @@ fn drain_disconnected_commands(
                 );
             }
             Ok(
-                BridgeCommand::ProjectAction { .. }
+                BridgeCommand::HostProjectIcon { .. }
+                | BridgeCommand::ProjectAction { .. }
                 | BridgeCommand::Setup(_)
                 | BridgeCommand::WatchSetup(_)
                 | BridgeCommand::WatchProjectHeaders(_)
@@ -6995,6 +7005,14 @@ async fn run_connected(
                             if let Err(error) = events_client.send(message).await {
                                 break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
                             }
+                        }
+                        Ok(BridgeCommand::HostProjectIcon {server_id, project_id, action, reply}) => {
+                            let connector = checkout_connector.clone();
+                            let waker = waker.clone();
+                            cache.host_tasks.spawn(async move {
+                                reply.send(host_projects::icon(&connector, &server_id, &project_id, action).await);
+                                waker();
+                            });
                         }
                         Ok(BridgeCommand::ProjectAction {project_id, action, reply}) => {
                             let message = sidebar.project_request(project_id, action, reply);

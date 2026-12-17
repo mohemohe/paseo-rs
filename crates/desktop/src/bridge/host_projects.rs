@@ -139,3 +139,64 @@ pub(super) async fn run(connector: &ComposerConnector, command: BridgeCommand) -
         result,
     }
 }
+
+// Remote settings have no sidebar subscription. Read the effective image after a write.
+pub(super) async fn icon(
+    connector: &ComposerConnector,
+    server: &str,
+    project: &str,
+    action: ProjectAction,
+) -> HostIconResult {
+    use SessionOutboundMessage::*;
+    let mut client = host_client(connector, server).await?;
+    let error = |e| connected_host_error(connector.lang.get(), e);
+    if !client.supports_project_custom_icon() {
+        return Err(UNEXPECTED.into());
+    }
+    let id = new_request_id();
+    let custom = match action {
+        ProjectAction::SetIcon(source) => {
+            let custom = !matches!(source, paseo_protocol::ProjectIconSource::Automatic);
+            let request = paseo_client::project_icon_set_request(&id, project, source);
+            let ProjectIconSetResponse { payload } =
+                client.request(request, &id).await.map_err(error)?
+            else {
+                return Err(UNEXPECTED.into());
+            };
+            if let Some(message) = payload.error.as_option() {
+                return Err(message.clone());
+            }
+            if !payload.accepted || payload.project_id != project {
+                return Err(tr(connector.lang.get(), "プロジェクトの操作に失敗しました").into());
+            }
+            custom
+        }
+        ProjectAction::GetIcon if client.supports_project_list() => {
+            let request = paseo_client::project_list_request(&id, None);
+            let ProjectListResponse { payload } =
+                client.request(request, &id).await.map_err(error)?
+            else {
+                return Err(UNEXPECTED.into());
+            };
+            payload.projects.iter().any(|p| {
+                p.project_id == project && p.project_custom_icon_revision.as_value().is_some()
+            })
+        }
+        ProjectAction::GetIcon => false,
+        ProjectAction::Rename(_) => return Err(UNEXPECTED.into()),
+    };
+    let id = new_request_id();
+    let request = paseo_client::project_icon_get_request(&id, project);
+    match client.request(request, &id).await.map_err(error)? {
+        ProjectIconGetResponse { payload } if payload.project_id == project => {
+            if let Some(message) = payload.error.as_option() {
+                return Err(message.clone());
+            }
+            Ok((
+                payload.icon.as_option().map(|icon| icon.data.clone()),
+                custom,
+            ))
+        }
+        _ => Err(UNEXPECTED.into()),
+    }
+}
