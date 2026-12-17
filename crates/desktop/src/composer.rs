@@ -4346,6 +4346,7 @@ pub(crate) fn message_send_finished(state: &mut State, send_id: u64, accepted: b
             pending.accepted = true;
         }
         forget_recorded_sends(state);
+        state.prune_unfocused_additions();
     } else {
         restore_pending_send(state, send_id);
     }

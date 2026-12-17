@@ -1233,6 +1233,76 @@ fn git_split_button_runs_the_primary_action_and_menu_actions() {
 }
 
 #[test]
+fn git_base_picker_retries_in_place_after_failure() {
+    let (mut state, received) = live_state();
+    state.server_info = Some(crate::state::ServerInfoView {
+        features: ["workspaceBaseBranch".into()].into(),
+        ..Default::default()
+    });
+    let ws = state
+        .workspaces
+        .iter_mut()
+        .find(|w| w.id == "ws-paseo")
+        .unwrap();
+    ws.kind = crate::state::WorkspaceKind::Worktree;
+    ws.git.as_mut().unwrap().base_ref = Some("refs/heads/main".into());
+    let mut rt = runtime(state);
+    rt.click("changes-primary-cta-caret");
+    rt.click("git-base-picker");
+    let branch = "refs/heads/dev";
+    rt.update(|s, _| {
+        s.base_search.text = "dev".into();
+        s.base_refs.set(Ok(vec![branch.into()])).unwrap();
+    });
+    for error in [Some("denied"), None] {
+        rt.frame(0.016);
+        rt.click("git-base-refs/heads/dev");
+        rt.frame(0.016);
+        let request = received
+            .try_iter()
+            .find_map(|cmd| match cmd {
+                BridgeCommand::GitAction { request, .. } => Some(request),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(request, GitRequest::SetBase(branch.into()));
+        assert!(rt.find("git-base-search").is_some());
+        assert!(rt.find("git-base-pending").is_some());
+        rt.click("git-base-refs/heads/dev");
+        assert!(
+            !received
+                .try_iter()
+                .any(|cmd| matches!(cmd, BridgeCommand::GitAction { .. }))
+        );
+        rt.update(|s, _| {
+            sidebar_actions::finish_git_action(s, "ws-paseo", GitAction::Refresh, None);
+            sidebar_actions::finish_git_action(s, "other", request.action(), None);
+        });
+        rt.frame(0.016);
+        assert!(rt.find("git-base-pending").is_some());
+        rt.update(|s, _| {
+            sidebar_actions::finish_git_action(
+                s,
+                "ws-paseo",
+                request.action(),
+                error.map(String::from),
+            );
+        });
+        rt.frame(0.016);
+        assert!(rt.find("git-base-pending").is_none());
+        if error.is_some() {
+            assert!(rt.state.visible_error.is_none());
+            assert_eq!(rt.state.base_search.text, "dev");
+            assert!(rt.find("git-base-search").is_some());
+            assert!(rt.elements().iter().any(|e| {
+                e.key.as_deref() == Some("git-base-error") && e.text.as_deref() == error
+            }));
+        }
+    }
+    assert!(rt.state.open_menu.is_none());
+}
+
+#[test]
 fn git_success_caption_returns_to_the_label_after_a_second() {
     let (state, _received) = live_state();
     let mut rt = runtime(state);
@@ -2993,16 +3063,96 @@ fn hosts_button_add_opens_form() {
 }
 
 #[test]
+fn t3_provider_save_stays_locked_across_reconnect() {
+    use crate::bridge::BridgeEvent;
+    use crate::state::ConnectionStatus;
+    let mut state = State::default();
+    crate::scenes::provider_detail_scene(&mut state);
+    let (tx, commands) = std::sync::mpsc::channel();
+    let (events, incoming) = std::sync::mpsc::channel();
+    state.live_mode = true;
+    state.bridge_commands = Some(tx);
+    state.bridge_events = Some(incoming);
+    state.provider_settings.model_id = rune::TextEdit::new("saved");
+    let connected = state.connection.clone();
+    let original = state.provider_settings.config.clone().unwrap();
+    let entries = state.host_providers.clone().unwrap();
+    let snapshot = |generation, config| BridgeEvent::HostProviders {
+        server_id: "demo".into(),
+        generation,
+        entries: entries.clone(),
+        config: Ok(config),
+    };
+    let fetch = || {
+        commands
+            .try_iter()
+            .find_map(|command| match command {
+                BridgeCommand::FetchHostProviders { generation, .. } => Some(generation),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert!(crate::state::fetch_host_providers(&state, "demo".into()));
+    let old = fetch();
+    let mut rt = Runtime::new(state, crate::view, (1280., 1100.), Env::new(true, 1.));
+    let deliver = |rt: &mut Runtime<State>, event| {
+        events.send(event).unwrap();
+        rt.update(|state, tx| {
+            crate::live::poll(state, 0.0, tx);
+        });
+    };
+    rt.frame(0.0);
+    rt.click("add-model");
+    assert!(rt.state.provider_settings.busy);
+    assert!(crate::state::fetch_host_providers(&rt.state, "demo".into()));
+    let dispatched = fetch();
+    deliver(
+        &mut rt,
+        BridgeEvent::ConnectionChanged(ConnectionStatus::Disconnected {
+            reason: "lost".into(),
+        }),
+    );
+    assert!(rt.state.provider_settings.busy);
+    assert!(dispatched > old);
+    deliver(&mut rt, BridgeEvent::ConnectionChanged(connected));
+    let reconnected = fetch();
+    assert!(reconnected > dispatched);
+    deliver(&mut rt, snapshot(old, original.clone()));
+    assert!(rt.state.provider_settings.busy);
+    let saved = serde_json::json!({"studio":{"additionalModels":[{"id":"saved","label":"Saved"}]}});
+    deliver(
+        &mut rt,
+        BridgeEvent::HostProviderChange {
+            server_id: "demo".into(),
+            result: Ok(Some(saved.clone())),
+            removed: false,
+        },
+    );
+    deliver(&mut rt, snapshot(reconnected, original));
+    assert!(rt.state.provider_settings.busy);
+    assert_eq!(rt.state.provider_settings.config.as_ref(), Some(&saved));
+    deliver(&mut rt, snapshot(fetch(), saved.clone()));
+    assert!(!rt.state.provider_settings.busy);
+    assert_eq!(rt.state.provider_settings.config, Some(saved));
+}
+
+#[test]
 fn t3_provider_push_cannot_finish_save() {
     use crate::bridge::BridgeEvent;
-    let (mut state, commands) = live_state();
+    let mut state = State::default();
+    let (tx, commands) = std::sync::mpsc::channel();
+    crate::scenes::provider_detail_scene(&mut state);
+    state.live_mode = true;
+    state.bridge_commands = Some(tx);
+    let entries = state.host_providers.clone().unwrap();
     state.server_info.get_or_insert_default().server_id = "here".into();
     let (events, incoming) = std::sync::mpsc::channel();
     state.bridge_events = Some(incoming);
     state.provider_settings.busy = true;
     state.provider_settings.config = Some(serde_json::json!({"draft":true}));
-    let mut rt = runtime(state);
-    let mut deliver = |event| {
+    let mut rt = Runtime::new(state, crate::view, (1280., 1100.), Env::new(true, 1.));
+    rt.frame(0.0);
+    let deliver = |rt: &mut Runtime<State>, event| {
         events.send(event).unwrap();
         rt.update(|state, tx| {
             crate::live::poll(state, 0.0, tx);
@@ -3012,36 +3162,86 @@ fn t3_provider_push_cannot_finish_save() {
             rt.state.provider_settings.config.clone(),
         )
     };
-    deliver(BridgeEvent::ProvidersUpdated {
-        server_id: "here".into(),
-        payload: Box::new(paseo_protocol::ProvidersSnapshotUpdatePayload {
-            subscription_id: None,
-            cwd: None,
-            entries: vec![],
-            compact_snapshot: None,
-            snapshot_hash: Some("changed".into()),
-            fetched_at: None,
-            generated_at: "now".into(),
-        }),
-    });
-    assert!(commands.try_iter().any(|command| matches!(command,
-        BridgeCommand::FetchHostProviders { server_id } if server_id == "here")));
-    assert_eq!(
-        deliver(BridgeEvent::HostProviders {
+    deliver(
+        &mut rt,
+        BridgeEvent::ProvidersUpdated {
             server_id: "here".into(),
-            entries: Ok(vec![]),
-            config: Ok(serde_json::json!({})),
-        }),
+            payload: Box::new(paseo_protocol::ProvidersSnapshotUpdatePayload {
+                subscription_id: None,
+                cwd: None,
+                entries: vec![],
+                compact_snapshot: None,
+                snapshot_hash: Some("changed".into()),
+                fetched_at: None,
+                generated_at: "now".into(),
+            }),
+        },
+    );
+    let fetch_generation = || {
+        commands
+            .try_iter()
+            .find_map(|command| match command {
+                BridgeCommand::FetchHostProviders {
+                    server_id,
+                    generation,
+                } if server_id == "here" => Some(generation),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let old = fetch_generation();
+    let snapshot = |generation, config| BridgeEvent::HostProviders {
+        server_id: "here".into(),
+        generation,
+        entries: entries.clone(),
+        config,
+    };
+    let stale = || snapshot(old, Ok(serde_json::json!({"studio":{}})));
+    assert_eq!(
+        deliver(&mut rt, stale()),
         (true, Some(serde_json::json!({"draft":true})))
     );
+    let saved = serde_json::json!({"studio":{"additionalModels":[{"id":"saved","label":"Saved"}]}});
+    let ack = || BridgeEvent::HostProviderChange {
+        server_id: "here".into(),
+        result: Ok(Some(saved.clone())),
+        removed: false,
+    };
+    assert_eq!(deliver(&mut rt, ack()), (true, Some(saved.clone())));
+    let fresh = fetch_generation();
+    assert!(fresh > old);
+    assert_eq!(deliver(&mut rt, stale()), (true, Some(saved.clone())));
     assert_eq!(
-        deliver(BridgeEvent::HostProviderChange {
-            server_id: "here".into(),
-            result: Ok(Some(serde_json::json!({"saved":true}))),
-            removed: false,
-        }),
-        (false, Some(serde_json::json!({"saved":true})))
+        deliver(&mut rt, snapshot(fresh, Ok(saved.clone()))),
+        (false, Some(saved.clone()))
     );
+    assert_eq!(deliver(&mut rt, stale()), (false, Some(saved.clone())));
+
+    rt.update(|s, _| s.provider_settings.model_id = rune::TextEdit::new("next"));
+    rt.frame(0.0);
+    rt.click("add-model");
+    let patch = commands
+        .try_iter()
+        .find_map(|command| match command {
+            BridgeCommand::PatchHostProviders { patch, .. } => {
+                Some(serde_json::to_value(patch).unwrap())
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        patch["providers"]["studio"]["additionalModels"],
+        serde_json::json!([{"id":"saved","label":"Saved"},{"id":"next","label":"next"}])
+    );
+    let config = patch["providers"].clone();
+    let change = BridgeEvent::HostProviderChange {
+        server_id: "here".into(),
+        result: Ok(Some(config.clone())),
+        removed: false,
+    };
+    assert_eq!(deliver(&mut rt, change), (true, Some(config.clone())));
+    let failed = snapshot(fetch_generation(), Err("offline".into()));
+    assert_eq!(deliver(&mut rt, failed), (false, Some(config)));
 }
 
 #[test]
@@ -3196,5 +3396,215 @@ fn f4_archived_peer_without_history() {
     assert!(rt.accessibility_tree().nodes.iter().any(|(_, node)| {
         node.label() == Some("Archived sender から送信") && node.author_id().is_some()
     }));
+    assert!(reads().is_empty());
+}
+
+#[test]
+fn remote_peer_fetches_metadata_without_schedules() {
+    check_remote_peer(false);
+}
+
+#[test]
+fn remote_peer_retries_once_when_worker_returns() {
+    check_remote_peer(true);
+}
+
+fn check_remote_peer(interrupted: bool) {
+    use crate::bridge::BridgeEvent;
+    use crate::state::{TimelineEntry, TimelineKind};
+
+    let (mut state, commands) = live_state();
+    let (sender, events) = std::sync::mpsc::channel();
+    state.bridge_events = Some(events);
+    state.server_info.get_or_insert_default().server_id = "here".into();
+    assert!(state.schedules.hosts.is_empty());
+    assert!(state.agent_by_id_mut("agent-review").is_some());
+    state.connected_hosts.push(
+        serde_json::from_value(serde_json::json!({
+            "registrationId":"r", "serverId":"remote", "label":"Build",
+            "source":{"id":"test","key":"test"}, "metadata":{}, "enabled":true,
+            "status":"online", "targetDescription":"remote", "lastOnlineAt":null,
+            "nextRetryAt":null, "error":null
+        }))
+        .unwrap(),
+    );
+    let entry = TimelineEntry {
+        id: "remote-message".into(),
+        kind: TimelineKind::User,
+        body: "Hello".into(),
+        sender: Some(
+            serde_json::from_value(serde_json::json!({
+                "id":"agent-review", "serverId":"remote"
+            }))
+            .unwrap(),
+        ),
+        ..Default::default()
+    };
+    state.agent_by_id_mut("agent-claude").unwrap().timeline = vec![entry.clone()];
+    let mut rt = runtime(state);
+    let reads = || {
+        commands
+            .try_iter()
+            .filter_map(|cmd| match cmd {
+                BridgeCommand::FetchPeer {
+                    server_id,
+                    agent_id,
+                } => Some((server_id, agent_id)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    rt.frame(0.0);
+    assert_eq!(
+        reads(),
+        [("remote".to_string(), "agent-review".to_string())]
+    );
+    if interrupted {
+        rt.update(|state, _| {
+            state
+                .server_info
+                .as_mut()
+                .unwrap()
+                .features
+                .insert("connectedHosts".into());
+        });
+        sender
+            .send(BridgeEvent::PeerFetchFailed {
+                server_id: "remote".into(),
+                agent_id: "agent-review".into(),
+            })
+            .unwrap();
+        let mut worker = rt.state.connected_hosts[0].clone();
+        use paseo_protocol::HostStatus::{Offline, Online};
+        for (status, retry) in [
+            (Online, false),
+            (Online, false),
+            (Offline, false),
+            (Online, true),
+            (Online, false),
+        ] {
+            worker.status = status;
+            sender
+                .send(BridgeEvent::ConnectedHosts {
+                    server_id: "here".into(),
+                    result: Ok(paseo_protocol::HostDirectory {
+                        self_host: paseo_protocol::HostDirectorySelf {
+                            server_id: "here".into(),
+                            label: "Manager".into(),
+                        },
+                        hosts: vec![worker.clone()],
+                    }),
+                })
+                .unwrap();
+            rt.update(|state, tx| {
+                crate::live::poll(state, 0.0, tx);
+            });
+            rt.frame(0.01);
+            if retry {
+                assert_eq!(
+                    reads(),
+                    [("remote".to_string(), "agent-review".to_string())]
+                );
+            } else {
+                assert!(reads().is_empty());
+            }
+        }
+    }
+    let mut row = history_fixture("agent-review");
+    row.archived = false;
+    row.title = "Remote sender".into();
+    sender
+        .send(BridgeEvent::PeerFetched {
+            server_id: "remote".into(),
+            agent_id: row.agent_id.clone(),
+            row: Some(Box::new(row)),
+        })
+        .unwrap();
+    rt.update(|state, tx| {
+        crate::live::poll(state, 0.0, tx);
+    });
+    rt.frame(0.1);
+    assert!(rt.accessibility_tree().nodes.iter().any(|(_, node)| {
+        node.label() == Some("Remote sender から送信") && node.author_id().is_some()
+    }));
+    assert_eq!(
+        crate::view::session::peer_provider_for_test(&rt.state, &entry).as_deref(),
+        Some("Claude Code")
+    );
+    assert!(reads().is_empty());
+}
+
+#[test]
+fn peer_reconnect_retries_only_pending_once() {
+    use crate::bridge::BridgeEvent;
+    use crate::state::{TimelineEntry, TimelineKind};
+
+    let (mut state, commands) = live_state();
+    let (sender, events) = std::sync::mpsc::channel();
+    state.bridge_events = Some(events);
+    state.server_info.get_or_insert_default().server_id = "here".into();
+    state.agent_by_id_mut("agent-claude").unwrap().timeline = ["old", "missing", "old"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, id)| TimelineEntry {
+            id: format!("message-{i}"),
+            kind: TimelineKind::User,
+            body: "Hello".into(),
+            sender: Some(serde_json::from_value(serde_json::json!({"id":id})).unwrap()),
+            ..Default::default()
+        })
+        .collect();
+    let mut rt = runtime(state);
+    let reads = || {
+        let mut ids = commands
+            .try_iter()
+            .filter_map(|cmd| match cmd {
+                BridgeCommand::FetchPeer {
+                    server_id,
+                    agent_id,
+                } => {
+                    assert_eq!(server_id, "here");
+                    Some(agent_id)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        ids.sort();
+        ids
+    };
+    assert_eq!(reads(), ["missing", "old"]);
+    sender
+        .send(BridgeEvent::PeerFetched {
+            server_id: "here".into(),
+            agent_id: "missing".into(),
+            row: None,
+        })
+        .unwrap();
+    for status in [
+        ConnectionStatus::Disconnected {
+            reason: "lost".into(),
+        },
+        ConnectionStatus::Connected {
+            endpoint: "test".into(),
+        },
+    ] {
+        sender.send(BridgeEvent::ConnectionChanged(status)).unwrap();
+        rt.update(|state, tx| {
+            crate::live::poll(state, 0.0, tx);
+        });
+        rt.frame(0.0);
+    }
+    assert_eq!(reads(), ["old"]);
+    sender
+        .send(BridgeEvent::PeerFetched {
+            server_id: "here".into(),
+            agent_id: "old".into(),
+            row: Some(Box::new(history_fixture("old"))),
+        })
+        .unwrap();
+    rt.update(|state, tx| {
+        crate::live::poll(state, 0.0, tx);
+    });
+    rt.frame(0.1);
     assert!(reads().is_empty());
 }

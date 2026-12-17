@@ -670,6 +670,7 @@ pub enum BridgeCommand {
         enabled: bool,
     },
     FetchHostProviders {
+        generation: u64,
         server_id: String,
     },
     FetchHostProviderControls {
@@ -2314,6 +2315,7 @@ pub enum BridgeEvent {
         config: Result<Value, String>,
     },
     HostProviders {
+        generation: u64,
         server_id: String,
         entries: Result<Vec<crate::state::HostProviderView>, String>,
         config: Result<serde_json::Value, String>,
@@ -2509,6 +2511,10 @@ pub enum BridgeEvent {
     },
     WorkspaceCreateFailed {
         message: String,
+    },
+    PeerFetchFailed {
+        server_id: String,
+        agent_id: String,
     },
     PeerFetched {
         server_id: String,
@@ -5025,7 +5031,11 @@ fn drain_disconnected_commands(
                         request_id,
                         result: Err(message),
                     },
-                    BridgeCommand::FetchHostProviders { server_id } => BridgeEvent::HostProviders {
+                    BridgeCommand::FetchHostProviders {
+                        server_id,
+                        generation,
+                    } => BridgeEvent::HostProviders {
+                        generation,
                         server_id,
                         entries: Err(message.clone()),
                         config: Err(message),
@@ -5556,7 +5566,10 @@ async fn settings_command(connector: &ComposerConnector, command: BridgeCommand)
             request_id,
             draft_config,
         } => host_profiles::fetch(connector, server_id, request_id, draft_config).await,
-        BridgeCommand::FetchHostProviders { server_id } => {
+        BridgeCommand::FetchHostProviders {
+            server_id,
+            generation,
+        } => {
             let (entries, config) = match host_client(connector, &server_id).await {
                 Ok(mut client) => {
                     let entries = host_providers(&connector.lang, &mut client).await;
@@ -5570,6 +5583,7 @@ async fn settings_command(connector: &ComposerConnector, command: BridgeCommand)
                 Err(error) => (Err(error.clone()), Err(error)),
             };
             BridgeEvent::HostProviders {
+                generation,
                 server_id,
                 entries,
                 config,
@@ -5988,21 +6002,7 @@ async fn run_connected(
                         if let SessionOutboundMessage::FetchAgentResponse { payload } = &message
                             && let Some(agent_id) = peer_reads.remove(&payload.request_id)
                         {
-                            let row = payload.agent.as_option()
-                                .filter(|agent| agent.id == agent_id && agent.archived_at.as_value().is_some())
-                                .map(|agent| Box::new(HistoryEntry {
-                                    agent_id: agent.id.clone(),
-                                    title: agent.title.as_option().cloned().unwrap_or_default(),
-                                    provider: provider_label(&agent.provider),
-                                    archived: true,
-                                    workspace_id: agent.workspace_id.clone(),
-                                    has_workspace_placement: payload.project.as_value()
-                                        .is_some_and(|project| project.workspace_name.as_value().is_some()),
-                                    cwd: agent.cwd.clone(),
-                                    updated: agent.updated_at.clone(),
-                                    status_label: String::new(),
-                                    archive: None,
-                                }));
+                            let row = peer_row(payload, &agent_id, true);
                             emit(events, waker, BridgeEvent::PeerFetched {
                                 server_id: directory.server_id.clone(), agent_id, row,
                             });
@@ -7395,6 +7395,16 @@ async fn run_connected(
                         }
                         Ok(BridgeCommand::FetchPeer { server_id, agent_id }) => {
                             if server_id != directory.server_id {
+                                let connector = checkout_connector.clone();
+                                let events = events.clone();
+                                let waker = waker.clone();
+                                cache.host_tasks.spawn(async move {
+                                    let event = match remote_peer(&connector, &server_id, &agent_id).await {
+                                        Ok(row) => BridgeEvent::PeerFetched { server_id, agent_id, row },
+                                        Err(()) => BridgeEvent::PeerFetchFailed { server_id, agent_id },
+                                    };
+                                    emit(&events, &waker, event);
+                                });
                                 continue;
                             }
                             let request_id = new_request_id();
@@ -11674,6 +11684,60 @@ pub(crate) fn provider_label(provider: &str) -> String {
     match provider {
         "claude" => "Claude Code".to_owned(),
         other => other.to_owned(),
+    }
+}
+
+fn peer_row(
+    payload: &paseo_protocol::FetchAgentResponsePayload,
+    agent_id: &str,
+    archived_only: bool,
+) -> Option<Box<HistoryEntry>> {
+    payload
+        .agent
+        .as_option()
+        .filter(|agent| {
+            agent.id == agent_id && (!archived_only || agent.archived_at.as_value().is_some())
+        })
+        .map(|agent| {
+            Box::new(HistoryEntry {
+                agent_id: agent.id.clone(),
+                title: agent.title.as_option().cloned().unwrap_or_default(),
+                provider: provider_label(&agent.provider),
+                archived: agent.archived_at.as_value().is_some(),
+                workspace_id: agent.workspace_id.clone(),
+                has_workspace_placement: payload
+                    .project
+                    .as_value()
+                    .is_some_and(|project| project.workspace_name.as_value().is_some()),
+                cwd: agent.cwd.clone(),
+                updated: agent.updated_at.clone(),
+                status_label: String::new(),
+                archive: None,
+            })
+        })
+}
+
+async fn remote_peer(
+    connector: &ComposerConnector,
+    server_id: &str,
+    agent_id: &str,
+) -> Result<Option<Box<HistoryEntry>>, ()> {
+    let mut client = host_client(connector, server_id).await.map_err(|_| ())?;
+    if client.server_info().server_id.as_str() != server_id {
+        return Err(());
+    }
+    let request_id = new_request_id();
+    let message = SessionInboundMessage::FetchAgent {
+        request_id: request_id.clone(),
+        agent_id: agent_id.to_owned(),
+    };
+    match client.request(message, &request_id).await.map_err(|_| ())? {
+        SessionOutboundMessage::FetchAgentResponse { payload }
+            if payload.request_id == request_id =>
+        {
+            Ok(peer_row(&payload, agent_id, false))
+        }
+        _ => Err(()),
     }
 }
 

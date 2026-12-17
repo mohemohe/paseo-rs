@@ -926,6 +926,32 @@ fn explorer_overlay_and_dock_at_compact_breakpoint() {
 }
 
 #[test]
+fn explorer_sheet_discard_restores_agent() {
+    use rune::{Env, Runtime};
+
+    let mut state = State::default();
+    crate::scenes::explorer_files(&mut state);
+    state.sidebar_open = false;
+    state.open_file_tab("other.rs");
+    state.active_tab = ActiveTab::Agent;
+    let mut rt = Runtime::new(state, crate::spec().view, (599., 720.), Env::new(true, 1.));
+    rt.frame(0.);
+    rt.settle_all();
+    rt.frame(0.016);
+    rt.click("explorer-row-src/main.rs");
+    rt.frame(0.016);
+    assert!(rt.find("explorer-sheet").is_some());
+    let state = &mut rt.state;
+    crate::state::file_tab::open_dirty_file(state, "src/main.rs");
+    state.close_explorer_sheet();
+    assert!(state.file_discard.is_some());
+    state.resolve_file_discard(true);
+    assert_eq!(state.active_tab, ActiveTab::Agent);
+    assert!(state.file_tab("src/main.rs").is_none());
+    assert!(state.file_tab("other.rs").is_some());
+}
+
+#[test]
 fn explorer_sheet_keeps_files_and_changes_open_at_compact_width() {
     use rune::{Env, Runtime};
 

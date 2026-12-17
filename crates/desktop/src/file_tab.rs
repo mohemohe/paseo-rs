@@ -265,6 +265,7 @@ impl State {
         let tab = WorkspaceTab::File { path: pending.path };
         if discard {
             super::finish_workspace_tab_close(self, &tab);
+            self.finish_explorer_sheet_discard(&tab);
         } else if pending.was_active {
             super::select_workspace_tab(self, &tab);
         }

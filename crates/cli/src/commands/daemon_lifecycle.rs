@@ -178,8 +178,82 @@ pub(super) async fn start(args: &ArgMatches, global: &GlobalOptions) -> Result<(
     })
 }
 
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn native_process_start(pid: u64) -> Option<String> {
+    use std::ffi::c_void;
+
+    const PROC_PIDTBSDINFO: i32 = 3;
+    // sys/proc_info.h: proc_bsdinfo, with MAXCOMLEN = 16.
+    #[repr(C)]
+    #[derive(Default)]
+    struct ProcBsdInfo {
+        pbi_flags: u32,
+        pbi_status: u32,
+        pbi_xstatus: u32,
+        pbi_pid: u32,
+        pbi_ppid: u32,
+        pbi_uid: u32,
+        pbi_gid: u32,
+        pbi_ruid: u32,
+        pbi_rgid: u32,
+        pbi_svuid: u32,
+        pbi_svgid: u32,
+        rfu_1: u32,
+        pbi_comm: [u8; 16],
+        pbi_name: [u8; 32],
+        pbi_nfiles: u32,
+        pbi_pgid: u32,
+        pbi_pjobc: u32,
+        e_tdev: u32,
+        e_tpgid: u32,
+        pbi_nice: i32,
+        pbi_start_tvsec: u64,
+        pbi_start_tvusec: u64,
+    }
+
+    unsafe extern "C" {
+        fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut c_void, size: i32) -> i32;
+    }
+
+    let pid = i32::try_from(pid).ok()?;
+    let mut info = ProcBsdInfo::default();
+    let size = size_of::<ProcBsdInfo>() as i32;
+    // SAFETY: info is writable for exactly size bytes and matches PROC_PIDTBSDINFO.
+    let written = unsafe { proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
+    (written == size).then(|| format!("{}.{:06}", info.pbi_start_tvsec, info.pbi_start_tvusec))
+}
+
+#[cfg(target_os = "linux")]
+fn native_process_start(pid: u64) -> Option<String> {
+    let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
+    // The command can contain ')' and non-UTF8 bytes. Field 3 follows the last ')'.
+    let end = stat.iter().rposition(|&byte| byte == b')')?;
+    let fields = std::str::from_utf8(&stat[end + 1..]).ok()?;
+    Some(fields.split_ascii_whitespace().nth(22 - 3)?.to_owned())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn native_process_start(_: u64) -> Option<String> {
+    None
+}
+
 fn process_start(pid: u64) -> Option<String> {
-    let output = Process::new("ps")
+    #[cfg(debug_assertions)]
+    if let Some(command) = std::env::var_os("PASEO_TEST_PS_COMMAND") {
+        return if command.is_empty() {
+            native_process_start(pid)
+        } else {
+            ps_process_start(pid, Path::new(&command))
+        };
+    }
+    native_process_start(pid)
+        .or_else(|| ps_process_start(pid, Path::new("/bin/ps")))
+        .or_else(|| ps_process_start(pid, Path::new("ps")))
+}
+
+fn ps_process_start(pid: u64, command: &Path) -> Option<String> {
+    let output = Process::new(command)
         .args(["-o", "lstart=", "-p", &pid.to_string()])
         .env("LC_ALL", "C")
         .output()
@@ -322,13 +396,30 @@ pub(super) async fn restart(args: &ArgMatches, global: &GlobalOptions) -> Result
                             &current.terminal_cleanup_unconfirmed
                         && !unconfirmed.is_empty()
                     {
-                        return Err(CliError::new(
+                        let details = unconfirmed
+                            .iter()
+                            .map(|entry| {
+                                format!(
+                                    "  pid {} ({}): {} ({})",
+                                    entry["pid"],
+                                    entry["role"].as_str().unwrap_or_default(),
+                                    entry["reason"].as_str().unwrap_or_default(),
+                                    entry["detail"].as_str().unwrap_or_default(),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let error = CliError::new(
                             "TERMINAL_CLEANUP_NOT_CONFIRMED",
                             format!(
-                                "Terminal cleanup could not be confirmed for {} terminal(s).",
-                                unconfirmed.len()
+                                "Terminal cleanup was not confirmed.\nThese processes may still be running:\n{details}\nTheir record is kept; the next `paseo daemon stop` retries the cleanup."
                             ),
-                        ));
+                        );
+                        return Err(if global.json {
+                            error.with_details(details)
+                        } else {
+                            error
+                        });
                     }
                     return Ok((previous.pid, current.pid));
                 }

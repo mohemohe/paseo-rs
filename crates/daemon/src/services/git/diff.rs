@@ -1,5 +1,6 @@
 //! Structured checkout diffs. Git emits NUL-delimited numstat records and
 //! patches in the same order, so paths never need to be parsed from headers.
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
@@ -162,8 +163,7 @@ fn collect_files(
             entries.push((new_file(path), None));
         }
     }
-    sort_entries(&mut entries, snapshot);
-    entries.dedup_by(|a, b| a.0.path == b.0.path);
+    dedup_and_sort_entries(&mut entries, snapshot);
     // The stream omits every text body above 10,000 entries.
     let mut remaining = if entries.len() > 10_000 {
         0
@@ -200,7 +200,10 @@ fn collect_files(
     Ok(files)
 }
 
-fn sort_entries(entries: &mut [(ParsedDiffFile, Option<&str>)], snapshot: bool) {
+fn dedup_and_sort_entries(entries: &mut Vec<(ParsedDiffFile, Option<&str>)>, snapshot: bool) {
+    // Distinct spellings can collate equally and separate exact duplicates.
+    let mut seen = HashSet::new();
+    entries.retain(|(file, _)| seen.insert(file.path.clone()));
     // Stable sorting keeps tracked entries first when localeCompare ties.
     entries.sort_by(|(a, _), (b, _)| {
         if snapshot {
@@ -338,11 +341,29 @@ impl PatchOptions {
                 .stdout(&["config", "--bool", "core.quotePath"])
                 .as_deref()
                 != Some("false"),
-            abbrev: git
-                .stdout(&["config", "--get", "core.abbrev"])
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(7),
+            abbrev: effective_abbrev(git),
         }
+    }
+}
+
+fn effective_abbrev(git: &GitCli) -> usize {
+    // Git resolves both auto and no when shortening an existing object ID.
+    if let Some(id) = git.stdout(&["rev-parse", "--short", "HEAD"]) {
+        return id.len();
+    }
+    // An unborn branch has no HEAD to measure.
+    match git.stdout(&["config", "--get", "core.abbrev"]) {
+        Some(value) if value.eq_ignore_ascii_case("no") => {
+            match git
+                .stdout(&["rev-parse", "--show-object-format"])
+                .as_deref()
+            {
+                Some("sha256") => 64,
+                _ => 40,
+            }
+        }
+        Some(value) => value.parse::<usize>().unwrap_or(7).max(4),
+        None => 7,
     }
 }
 
@@ -529,12 +550,50 @@ mod tests {
     }
 
     #[test]
+    fn untracked_budget_uses_full_hash_when_abbrev_is_no() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = GitCli::new(dir.path());
+        read(&git, &["init", "-q"]).unwrap();
+        read(&git, &["config", "core.abbrev", "no"]).unwrap();
+        fs::write(dir.path().join("file"), "hello\n").unwrap();
+        let patch = git
+            .run(&[
+                "diff",
+                "--no-index",
+                "--no-color",
+                "--",
+                "/dev/null",
+                "file",
+            ])
+            .unwrap();
+        assert_eq!(patch.code, Some(1));
+        let options = PatchOptions::read(&git);
+        assert_eq!(
+            untracked_patch_size("file", "hello\n", 1, &options),
+            patch.stdout.len()
+        );
+    }
+
+    #[test]
+    fn snapshot_deduplicates_paths_across_collation_ties() {
+        let mut entries = vec![
+            (new_file("é"), Some("tracked patch")),
+            (new_file("e\u{301}"), None),
+            (new_file("é"), None),
+        ];
+        dedup_and_sort_entries(&mut entries, true);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].1, Some("tracked patch"));
+        assert_eq!(entries[1].0.path, "e\u{301}");
+    }
+
+    #[test]
     fn snapshot_keeps_tracked_first_on_collation_ties() {
-        let mut entries = [
+        let mut entries = vec![
             (new_file("é"), Some("tracked patch")),
             (new_file("e\u{301}"), None),
         ];
-        sort_entries(&mut entries, true);
+        dedup_and_sort_entries(&mut entries, true);
         assert_eq!(entries[0].1, Some("tracked patch"));
     }
 

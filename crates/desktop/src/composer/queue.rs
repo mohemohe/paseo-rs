@@ -93,6 +93,33 @@ impl Queue {
 }
 
 impl State {
+    pub(crate) fn queue_item_busy(&self, agent_id: &str, id: &str) -> bool {
+        self.queues.get(agent_id).is_some_and(|queue| {
+            queue.additions.iter().any(|item| item.id == id)
+                || queue.items.iter().any(|item| {
+                    item.id == id && item.state == paseo_protocol::QueuedMessageState::Dispatching
+                })
+        })
+    }
+
+    // Accepted sends leave pending_sends. Without a subscription we can miss
+    // both admission and removal, so only keep uploads still awaiting a reply.
+    pub(crate) fn prune_unfocused_additions(&mut self) {
+        let focused = self.focused_queue_agent().map(str::to_owned);
+        for (agent, queue) in &mut self.queues {
+            if focused.as_ref() == Some(agent) || queue.additions.is_empty() {
+                continue;
+            }
+            queue.additions.retain(|item| {
+                self.compose
+                    .pending_sends
+                    .values()
+                    .any(|send| send.queued && &send.agent_id == agent && send.sent_id == item.id)
+            });
+            queue.refresh();
+        }
+    }
+
     pub fn supports_agent_message_queue(&self) -> bool {
         self.queue_supported
     }
@@ -160,6 +187,7 @@ impl State {
             .chain(delta.upserts.iter().map(|v| &v.value.id))
             .collect();
         queue.items.retain(|item| !changed.contains(&item.id));
+        queue.additions.retain(|item| !changed.contains(&item.id));
         queue
             .items
             .extend(delta.upserts.into_iter().map(|v| v.value));
@@ -184,6 +212,9 @@ impl State {
     }
 
     pub fn withdraw_queued(&mut self, agent_id: &str, id: &str, edit: bool) {
+        if self.queue_item_busy(agent_id, id) {
+            return;
+        }
         if !self.live_mode {
             if let Some(queue) = self.queues.get_mut(agent_id)
                 && let Some(index) = queue.items.iter().position(|item| item.id == id)
@@ -208,6 +239,9 @@ impl State {
     }
 
     pub fn promote_queued(&mut self, agent_id: &str, id: &str) {
+        if self.queue_item_busy(agent_id, id) {
+            return;
+        }
         if !self.live_mode {
             if let Some(queue) = self.queues.get_mut(agent_id)
                 && let Some(index) = queue.items.iter().position(|item| item.id == id)

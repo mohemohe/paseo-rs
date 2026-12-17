@@ -494,6 +494,7 @@ pub enum GitAction {
     Push,
     /// `checkout_pull_request`, then `checkout_push_request` once the pull succeeded.
     PullAndPush,
+    SetBase,
     UpdateFromBase,
     MergeLocally,
     Refresh,
@@ -521,7 +522,8 @@ impl GitRequest {
             Self::PullAndPush => GitAction::PullAndPush,
             Self::UpdateFromBase(_) => GitAction::UpdateFromBase,
             Self::MergeLocally(_) => GitAction::MergeLocally,
-            Self::SetBase(_) | Self::Refresh => GitAction::Refresh,
+            Self::SetBase(_) => GitAction::SetBase,
+            Self::Refresh => GitAction::Refresh,
         }
     }
 }
@@ -535,6 +537,7 @@ impl GitAction {
             Self::PullAndPush => "pull-and-push",
             Self::UpdateFromBase => "update-from-base",
             Self::MergeLocally => "merge-locally",
+            Self::SetBase => "set-base",
             Self::Refresh => "refresh",
         }
     }
@@ -548,7 +551,7 @@ impl GitAction {
             Self::PullAndPush => "プルしてプッシュ",
             Self::UpdateFromBase => "ベースから更新",
             Self::MergeLocally => "ローカルでマージ",
-            Self::Refresh => "更新",
+            Self::SetBase | Self::Refresh => "更新",
         }
     }
 
@@ -560,7 +563,7 @@ impl GitAction {
             Self::PullAndPush => "プルしてプッシュ中...",
             Self::UpdateFromBase => "更新中...",
             Self::MergeLocally => "マージ中...",
-            Self::Refresh => "更新中...",
+            Self::SetBase | Self::Refresh => "更新中...",
         }
     }
 
@@ -572,7 +575,7 @@ impl GitAction {
             Self::PullAndPush => "プルしてプッシュしました",
             Self::UpdateFromBase => "更新しました",
             Self::MergeLocally => "マージしました",
-            Self::Refresh => "更新しました",
+            Self::SetBase | Self::Refresh => "更新しました",
         }
     }
 
@@ -584,7 +587,7 @@ impl GitAction {
             Self::PullAndPush => "プルしてプッシュに失敗しました",
             Self::UpdateFromBase => "ベースからの更新に失敗しました",
             Self::MergeLocally => "マージに失敗しました",
-            Self::Refresh => "更新に失敗しました",
+            Self::SetBase | Self::Refresh => "更新に失敗しました",
         }
     }
 }
@@ -655,6 +658,13 @@ pub struct EditorTarget {
     pub icon_path: Option<std::path::PathBuf>,
     pub id: String,
     pub label: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum PeerLookup {
+    Pending,
+    Failed,
+    Resolved(Option<Box<HistoryEntry>>),
 }
 
 /// One row of the 履歴 list: an agent, archived or not.
@@ -1525,6 +1535,8 @@ pub struct State {
     pub(crate) base_search: TextEdit,
     pub(crate) base_due: Option<std::time::Instant>,
     pub(crate) base_refs: crate::bridge::BranchReply<Vec<String>>,
+    pub(crate) base_pending: Option<(String, String)>,
+    pub(crate) base_error: Option<(String, String)>,
     /// The latest git action per workspace id.
     pub git_actions: BTreeMap<String, GitActionState>,
     pub(crate) add_project_dialog: Option<crate::view::add_project::Form>,
@@ -1543,6 +1555,9 @@ pub struct State {
     pub(crate) daemon_action: DaemonAction,
     /// Set by the restart acknowledgement while waiting for a fresh handshake.
     pub(crate) restart_deadline: Option<std::time::Instant>,
+    pub(crate) provider_generation: Cell<u64>,
+    /// Pending writes by host. The flag records reads sent before acknowledgement.
+    pub(crate) provider_writes: std::cell::RefCell<BTreeMap<String, bool>>,
     pub(crate) provider_settings: ProviderSettings,
     pub host_providers: Option<Result<Vec<HostProviderView>, String>>,
     pub(crate) editor_icons: BTreeMap<String, rune::Image>,
@@ -1555,7 +1570,7 @@ pub struct State {
     pub preferred_editor: Option<String>,
     /// The 履歴 page's list.
     pub history: HistoryState,
-    pub(crate) peer_senders: std::cell::RefCell<BTreeMap<(String, String), Option<HistoryEntry>>>,
+    pub(crate) peer_senders: std::cell::RefCell<BTreeMap<(String, String), PeerLookup>>,
     pub schedules: crate::schedules::Schedules,
     pub(crate) timeline_pages: BTreeMap<String, TimelinePage>,
     next_timeline_request: u64,
@@ -1944,6 +1959,8 @@ impl Default for State {
             base_search: Default::default(),
             base_due: None,
             base_refs: Default::default(),
+            base_pending: None,
+            base_error: None,
             git_actions: BTreeMap::new(),
             add_project_dialog: None,
             selected_project: None,
@@ -1959,6 +1976,8 @@ impl Default for State {
             confirm_restart: false,
             daemon_action: DaemonAction::Idle,
             restart_deadline: None,
+            provider_generation: Cell::new(0),
+            provider_writes: Default::default(),
             provider_settings: ProviderSettings::default(),
             host_providers: None,
             editor_icons: BTreeMap::new(),
@@ -2193,6 +2212,7 @@ impl State {
             if self.split_timelines.as_ref() != Some(&viewed) {
                 let _ = commands.send(BridgeCommand::ViewAgents(viewed.clone()));
                 self.split_timelines = Some(viewed);
+                self.prune_unfocused_additions();
             }
         } else if self.split_timelines.take().is_some() || notify_single {
             let _ = commands.send(
@@ -2203,6 +2223,14 @@ impl State {
                     None => BridgeCommand::DeselectAgent,
                 },
             );
+            self.prune_unfocused_additions();
+        }
+    }
+
+    pub(crate) fn focused_queue_agent(&self) -> Option<&str> {
+        match &self.split_timelines {
+            Some(viewed) => viewed.focused.as_deref(),
+            None => self.selected_agent().map(|agent| agent.id.as_str()),
         }
     }
 
@@ -5067,11 +5095,23 @@ pub(crate) fn supports_daemon_update(state: &State) -> bool {
 }
 
 pub(crate) fn send_host_command(state: &State, command: BridgeCommand) -> bool {
-    state.is_connected()
+    let write = match &command {
+        BridgeCommand::PatchHostProviders { server_id, .. }
+        | BridgeCommand::RefreshHostProvider { server_id, .. } => Some(server_id.clone()),
+        _ => None,
+    };
+    let sent = state.is_connected()
         && state
             .bridge_commands
             .as_ref()
-            .is_some_and(|commands| commands.send(command).is_ok())
+            .is_some_and(|commands| commands.send(command).is_ok());
+    if sent && let Some(server_id) = write {
+        state
+            .provider_generation
+            .set(state.provider_generation.get() + 1);
+        state.provider_writes.borrow_mut().insert(server_id, false);
+    }
+    sent
 }
 
 pub(crate) fn request_daemon_restart(state: &mut State, kill_terminals: bool) {
@@ -5122,6 +5162,7 @@ pub(crate) struct ProviderSettings {
     pub config: Option<serde_json::Value>,
     pub error: Option<String>,
     pub busy: bool,
+    pub awaiting_refresh: bool,
     pub confirm_remove: bool,
     pub model_id: TextEdit,
     pub model_label: TextEdit,
@@ -5138,19 +5179,38 @@ impl ProviderSettings {
 
 pub(crate) fn request_host_providers(state: &mut State) {
     state.provider_settings = ProviderSettings::default();
+    state.provider_settings.busy = state
+        .settings_target_server_id()
+        .is_some_and(|id| state.provider_writes.borrow().contains_key(id));
     state.host_providers = None;
-    fetch_host_providers(state);
+    load_host_providers(state);
 }
 
 /// Reconnects keep the editor for the current host. Host switches reset it separately.
 pub(crate) fn refresh_host_providers(state: &mut State) {
+    if state.provider_settings.awaiting_refresh {
+        *state.provider_generation.get_mut() += 1;
+    }
     if state.managed_host.is_some() {
         state.request_remote_settings(None);
     }
-    fetch_host_providers(state);
+    load_host_providers(state);
 }
 
-fn fetch_host_providers(state: &mut State) {
+pub(crate) fn fetch_host_providers(state: &State, server_id: String) -> bool {
+    if let Some(read_pending) = state.provider_writes.borrow_mut().get_mut(&server_id) {
+        *read_pending = true;
+    }
+    send_host_command(
+        state,
+        BridgeCommand::FetchHostProviders {
+            server_id,
+            generation: state.provider_generation.get(),
+        },
+    )
+}
+
+fn load_host_providers(state: &mut State) {
     state.host_providers = if !state.live_mode {
         state.provider_settings.config = Some(serde_json::json!({}));
         Some(Ok(vec![HostProviderView {
@@ -5166,7 +5226,7 @@ fn fetch_host_providers(state: &mut State) {
         }]))
     } else if let Some(server_id) = state.settings_target_server_id().map(str::to_owned)
         && state.settings_online()
-        && send_host_command(state, BridgeCommand::FetchHostProviders { server_id })
+        && fetch_host_providers(state, server_id)
     {
         // Keep the current detail rendered until the new snapshot arrives.
         return;
@@ -5669,6 +5729,7 @@ mod host_tests {
         assert_eq!(
             received.try_recv().unwrap(),
             BridgeCommand::FetchHostProviders {
+                generation: 0,
                 server_id: "test".into()
             }
         );

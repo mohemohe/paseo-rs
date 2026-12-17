@@ -6033,3 +6033,120 @@ fn t2_optimistic_queue_until_sync_and_rollback() {
     });
     assert_eq!(rt.state.queued_items(&agent), [canonical]);
 }
+
+#[test]
+fn optimistic_queue_actions_wait_for_admission() {
+    let (mut state, received) = live_state();
+    let agent = state.selected_agent.clone();
+    state.mock_queue(agent.clone(), vec![]);
+    state.settings.send_behavior = crate::preferences::SendBehavior::Queue;
+    stream_selected(&mut state);
+    let mut rt = runtime(state);
+    rt.update(|s, tx| {
+        add_image_bytes(s, Arc::from(tiny_png()));
+        s.selected_composer_mut().replace_text("upload");
+        submit(s, tx);
+    });
+    rt.frame(0.);
+    drain(&received);
+    let row = rt.state.queued_items(&agent)[0].clone();
+    for action in ["cancel", "edit", "send"] {
+        let key = format!("queue-{action}-{}", row.id);
+        assert!(
+            rt.elements().iter().any(|element| {
+                element.key.as_deref() == Some(key.as_str()) && !element.focusable
+            })
+        );
+        rt.click(&key);
+    }
+    rt.state.withdraw_queued(&agent, &row.id, false);
+    rt.state.withdraw_queued(&agent, &row.id, true);
+    rt.state.promote_queued(&agent, &row.id);
+    assert!(drain(&received).is_empty());
+    assert_eq!(rt.state.queued_items(&agent), std::slice::from_ref(&row));
+
+    rt.state.queue_snapshot(
+        agent.clone(),
+        paseo_protocol::AgentQueueSnapshot {
+            items: vec![paseo_protocol::VersionedQueuedItem {
+                seq: 1,
+                value: row.clone(),
+            }],
+            ..Default::default()
+        },
+        paseo_protocol::SyncCursor {
+            epoch: "a".into(),
+            after_seq: 1,
+        },
+    );
+    rt.frame(0.);
+    for action in ["send", "edit", "cancel"] {
+        rt.click(&format!("queue-{action}-{}", row.id));
+    }
+    assert!(matches!(
+        drain(&received).as_slice(),
+        [
+            BridgeCommand::PromoteQueued { .. },
+            BridgeCommand::WithdrawQueued { edit: true, .. },
+            BridgeCommand::WithdrawQueued { edit: false, .. },
+        ]
+    ));
+}
+
+#[test]
+fn optimistic_queue_switch_drops_only_committed_additions() {
+    let (mut state, received) = live_state();
+    let agent = state.selected_agent.clone();
+    state.mock_queue(agent.clone(), vec![]);
+    state.settings.send_behavior = crate::preferences::SendBehavior::Queue;
+    stream_selected(&mut state);
+    let mut rt = runtime(state);
+    drain(&received);
+    let mut send = |text: &'static str| {
+        rt.update(move |s, tx| {
+            s.selected_composer_mut().replace_text(text);
+            submit(s, tx);
+        });
+        match drain(&received).as_slice() {
+            [BridgeCommand::SendMessage(message)] => message.send_id.unwrap(),
+            other => panic!("{other:?}"),
+        }
+    };
+    let before = send("before");
+    let away = send("away");
+    send("pending");
+    assert_eq!(rt.state.queued_items(&agent).len(), 3);
+    message_send_finished(&mut rt.state, before, true);
+    select_agent(&mut rt.state, "ws-paseo", "agent-review");
+    assert_eq!(rt.state.queued_items(&agent).len(), 2);
+    message_send_finished(&mut rt.state, away, true);
+    assert_eq!(rt.state.queued_items(&agent).len(), 1);
+    select_agent(&mut rt.state, "ws-paseo", &agent);
+    rt.state.queue_snapshot(
+        agent.clone(),
+        Default::default(),
+        paseo_protocol::SyncCursor {
+            epoch: "a".into(),
+            after_seq: 1,
+        },
+    );
+    let rows = rt.state.queued_items(&agent);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].text, "pending");
+    let mut update = paseo_protocol::AgentQueueUpdatePayload {
+        subscription_id: None,
+        epoch: "a".into(),
+        prev_seq: 1,
+        seq: 2,
+        event: Default::default(),
+    };
+    update
+        .event
+        .removals
+        .push(paseo_protocol::VersionedRemoval {
+            id: rows[0].id.clone(),
+            seq: 2,
+        });
+    rt.state.queue_update(agent.clone(), update);
+    assert!(rt.state.queued_items(&agent).is_empty());
+}

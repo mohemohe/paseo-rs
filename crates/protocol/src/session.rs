@@ -3064,9 +3064,8 @@ pub enum ActivityLogEntryType {
 
 /// Upstream `ActivityLogPayloadSchema` (`packages/protocol/src/messages.ts`).
 ///
-/// Upstream parses `timestamp` with `z.coerce.date()`; its daemon always emits
-/// `new Date()`, which JSON-serializes as an ISO UTC string, so this codec keeps
-/// the wire string and validates that ISO form.
+/// Upstream uses `z.coerce.date()`. Normalize epoch milliseconds and date-only
+/// strings to UTC while preserving validated ISO timestamps.
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ActivityLogPayload {
@@ -3081,6 +3080,59 @@ pub struct ActivityLogPayload {
     pub metadata: Option<BTreeMap<String, Value>>,
 }
 
+fn deserialize_activity_timestamp<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<crate::validated::IsoDateTimeString, D::Error> {
+    use serde::de::Error;
+
+    let timestamp = match Value::deserialize(deserializer)? {
+        Value::String(date) if date.len() == 10 => format!("{date}T00:00:00.000Z"),
+        Value::String(timestamp) => timestamp,
+        Value::Number(number) => {
+            let millis = number
+                .as_f64()
+                .ok_or_else(|| D::Error::custom("invalid epoch millis"))?;
+            iso8601_utc_from_unix_ms(millis as i64)
+        }
+        _ => {
+            return Err(D::Error::custom(
+                "expected a date string or epoch milliseconds",
+            ));
+        }
+    };
+    crate::validated::IsoDateTimeString::new(timestamp).map_err(D::Error::custom)
+}
+
+// Same UTC conversion as the daemon router.
+fn iso8601_utc_from_unix_ms(milliseconds: i64) -> String {
+    let seconds = milliseconds.div_euclid(1_000);
+    let milliseconds = milliseconds.rem_euclid(1_000);
+    let days = seconds.div_euclid(86_400);
+    let seconds_of_day = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let hour = seconds_of_day / 3_600;
+    let minute = seconds_of_day % 3_600 / 60;
+    let second = seconds_of_day % 60;
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        year, month, day, hour, minute, second, milliseconds
+    )
+}
+
+fn civil_from_days(days_since_epoch: i64) -> (i64, i64, i64) {
+    let days = days_since_epoch + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    (year + if month <= 2 { 1 } else { 0 }, month, day)
+}
+
 impl<'de> Deserialize<'de> for ActivityLogPayload {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
@@ -3092,6 +3144,7 @@ impl<'de> Deserialize<'de> for ActivityLogPayload {
             )]
             subscription_id: Option<String>,
             id: String,
+            #[serde(deserialize_with = "deserialize_activity_timestamp")]
             timestamp: crate::validated::IsoDateTimeString,
             #[serde(rename = "type")]
             kind: ActivityLogEntryType,
@@ -6193,6 +6246,28 @@ mod daemon_ops {
             };
             assert_eq!(&rebuilt, payload.as_ref());
             assert_eq!(serde_json::to_value(decoded).unwrap(), frame);
+        }
+    }
+}
+
+#[cfg(test)]
+mod activity_log {
+    use super::ActivityLogPayload;
+    use serde_json::{from_value, json, to_value};
+
+    #[test]
+    fn accepts_epoch_millis_and_preserves_iso_timestamp() {
+        let iso = "2023-11-14T22:13:20.123Z";
+        for timestamp in [json!(1700000000123_i64), json!(1700000000123.5), json!(iso)] {
+            let payload: ActivityLogPayload = from_value(json!({
+                "id": "log",
+                "timestamp": timestamp,
+                "type": "system",
+                "content": "ready"
+            }))
+            .unwrap();
+            assert_eq!(payload.timestamp.as_str(), iso);
+            assert_eq!(to_value(payload).unwrap()["timestamp"], iso);
         }
     }
 }

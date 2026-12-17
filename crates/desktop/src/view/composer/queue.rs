@@ -166,10 +166,11 @@ fn queue_row(state: &State, agent_id: &str, item: &QueuedItem, t: &Theme) -> El 
         ));
     }
 
+    let busy = state.queue_item_busy(agent_id, &item.id);
     let button = |action: &str, glyph, label: &str, invoke: fn(&mut State, &str, &str)| {
         let key = format!("queue-{action}-{}", item.id);
         let button = super::toolbar_icon(&key, glyph, label, t.foreground_muted, t);
-        if item.state == QueuedMessageState::Dispatching {
+        if busy {
             return button.disabled(true).focusable(false).opacity(0.45);
         }
         let owner = agent_id.to_owned();

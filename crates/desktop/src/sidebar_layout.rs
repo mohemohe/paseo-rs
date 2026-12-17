@@ -194,6 +194,56 @@ fn last_prompt(w: &Workspace) -> Option<i64> {
         .or_else(|| activity_time(w))
 }
 
+// Approximate localeCompare for Latin names. Digits stay lexical, and accents
+// only break ties after comparing the entire case-insensitive base string.
+fn status_name_key(name: &str) -> (String, Vec<(Reverse<usize>, char)>) {
+    let mut base = String::new();
+    let mut accents = Vec::new();
+    for c in name.chars().flat_map(char::to_lowercase) {
+        let folded = match c {
+            'à'..='å' | 'ā' | 'ă' | 'ą' => "a",
+            'æ' => "ae",
+            'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => "c",
+            'ð' | 'ď' | 'đ' => "d",
+            'è'..='ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => "e",
+            'ĝ' | 'ğ' | 'ġ' | 'ģ' => "g",
+            'ĥ' | 'ħ' => "h",
+            'ì'..='ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => "i",
+            'ĳ' => "ij",
+            'ĵ' => "j",
+            'ķ' | 'ĸ' => "k",
+            'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => "l",
+            'ñ' | 'ń' | 'ņ' | 'ň' | 'ŉ' | 'ŋ' => "n",
+            'ò'..='ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => "o",
+            'œ' => "oe",
+            'ŕ' | 'ŗ' | 'ř' => "r",
+            'ś' | 'ŝ' | 'ş' | 'š' | 'ſ' => "s",
+            'ß' => "ss",
+            'ţ' | 'ť' | 'ŧ' => "t",
+            'þ' => "th",
+            'ù'..='ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => "u",
+            'ŵ' => "w",
+            'ý' | 'ÿ' | 'ŷ' => "y",
+            'ź' | 'ż' | 'ž' => "z",
+            '\u{0300}'..='\u{036f}' => "",
+            _ => {
+                base.push(c);
+                continue;
+            }
+        };
+        base.push_str(folded);
+        // At the first differing position, the unaccented letter sorts first.
+        accents.push((Reverse(base.len()), c));
+    }
+    (base, accents)
+}
+
+fn compare_status_names(a: &str, b: &str) -> std::cmp::Ordering {
+    status_name_key(a)
+        .cmp(&status_name_key(b))
+        .then_with(|| b.cmp(a))
+}
+
 fn sort_rows(rows: &mut [&Workspace], sort: Sort) {
     if sort != Sort::Status {
         rows.sort_by(|a, b| compare_created_desc(a, b));
@@ -205,12 +255,6 @@ fn sort_rows(rows: &mut [&Workspace], sort: Sort) {
             rows.sort_by_cached_key(|w| Reverse(status_time(w).or_else(|| activity_time(w))))
         }
         Sort::Status => {
-            // English localeCompare sorts lexically, with lowercase first on case ties.
-            let compare_status_names = |a: &str, b: &str| {
-                a.to_lowercase()
-                    .cmp(&b.to_lowercase())
-                    .then_with(|| b.cmp(a))
-            };
             let project = |w: &Workspace| {
                 if w.project_id.is_empty() {
                     String::new()
@@ -643,6 +687,21 @@ mod tests {
             assert_eq!(current.header(Lang::En), (key, en));
             previous = Some(current);
         }
+    }
+
+    #[test]
+    fn status_ties_compare_accents_after_base_letters() {
+        let entries = ["zebra", "éclair", "eclair", "école", "Ecole"].map(|name| {
+            let mut row = workspace(name, StatusBucket::Running, 1);
+            row.project_name = name.into();
+            row
+        });
+        let mut rows = entries.each_ref();
+        sort_rows(&mut rows, Sort::Status);
+        assert_eq!(
+            rows.map(|w| w.id.as_str()),
+            ["eclair", "éclair", "Ecole", "école", "zebra"]
+        );
     }
 
     #[test]
