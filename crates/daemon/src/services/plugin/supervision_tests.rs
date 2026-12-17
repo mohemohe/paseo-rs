@@ -273,8 +273,10 @@ async fn explicit_reload_after_crash_uses_a_new_supervisor() {
 
 #[tokio::test]
 async fn shutdown_kills_and_reaps_busy_process_before_replacement() {
-    let mut controller = PluginRuntimeController::default();
-    controller.shutdown_timeout = Duration::from_millis(200);
+    let controller = PluginRuntimeController {
+        shutdown_timeout: Duration::from_millis(200),
+        ..Default::default()
+    };
     let pid = start_busy(&controller).await;
     let call = busy(&controller).await;
     let old = process(&controller);
