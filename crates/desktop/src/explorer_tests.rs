@@ -822,7 +822,7 @@ fn explorer_overlay_and_dock_at_compact_breakpoint() {
 }
 
 #[test]
-fn desktop_t1_explorer_reveals_files_and_changes_only_dismissing_overlay() {
+fn explorer_sheet_keeps_files_and_changes_open_at_compact_width() {
     use rune::{Env, Runtime};
 
     for width in [599., 600.] {
@@ -843,7 +843,19 @@ fn desktop_t1_explorer_reveals_files_and_changes_only_dismissing_overlay() {
             rt.frame(0.016);
             rt.click(key);
             rt.frame(0.016);
-            assert_eq!(rt.find("explorer").is_some(), width >= 600., "{key}");
+            assert!(rt.find("explorer").is_some(), "{key}");
+            assert_eq!(rt.find("explorer-sheet").is_some(), width < 600., "{key}");
+            let panel = if changes { "working-diff-header-src/lib.rs" } else { "file-panel" };
+            assert!(rt.find(panel).is_some());
+            if width < 600. {
+                rt.click("explorer-sheet-close");
+                rt.frame(0.016);
+                assert!(rt.find("explorer-sheet").is_none());
+                assert!(rt.state.explorer_open);
+                rt.click(key);
+                rt.frame(0.016);
+                assert!(rt.find("explorer-sheet").is_some());
+            }
         }
     }
 }
