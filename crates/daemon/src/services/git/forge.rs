@@ -182,7 +182,7 @@ pub(crate) struct GhCli<'a> {
 
 impl GhCli<'_> {
     pub(super) fn run(&self, args: &[&str]) -> Result<String, GhError> {
-        command_result(self.output(args)?)
+        command_result(args, self.output(args)?)
     }
 
     fn output(&self, args: &[&str]) -> Result<CommandOutput, GhError> {
@@ -193,7 +193,7 @@ impl GhCli<'_> {
                 io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => GhError::Missing,
                 _ => GhError::Command {
                     stderr: String::new(),
-                    message: format!("gh failed: {error}"),
+                    message: format!("{} failed: {error}", gh_command(args)),
                 },
             }
         })
@@ -389,22 +389,32 @@ impl GhCli<'_> {
     }
 }
 
-fn command_result(output: CommandOutput) -> Result<String, GhError> {
+fn gh_command(args: &[&str]) -> &'static str {
+    match args {
+        ["api", ..] => "gh api",
+        ["issue", "list", ..] => "gh issue list",
+        ["pr", "create", ..] => "gh pr create",
+        ["pr", "list", ..] => "gh pr list",
+        ["pr", "merge", ..] => "gh pr merge",
+        ["pr", "view", ..] => "gh pr view",
+        ["repo", "set-default", ..] => "gh repo set-default",
+        ["repo", "view", ..] => "gh repo view",
+        _ => "gh",
+    }
+}
+
+fn command_result(args: &[&str], output: CommandOutput) -> Result<String, GhError> {
     if output.success {
         return Ok(output.stdout);
     }
     let stderr = output.stderr.trim().to_owned();
     Err(GhError::Command {
         message: format!(
-            "gh failed (exit code: {}): {}",
+            "{} failed (exit code: {})",
+            gh_command(args),
             output
                 .code
                 .map_or_else(|| "none".to_owned(), |code| code.to_string()),
-            if stderr.is_empty() {
-                "(no stderr)"
-            } else {
-                &stderr
-            }
         ),
         stderr,
     })
@@ -1209,6 +1219,21 @@ pub(crate) fn format_duration_seconds(total_seconds: i64) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn gh_failure_reports_subcommand_without_echoed_input() {
+        let error = command_result(
+            &["pr", "create", "--title", "private title"],
+            CommandOutput {
+                success: false,
+                code: Some(1),
+                stdout: String::new(),
+                stderr: "invalid title: private title".into(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.message(), "gh pr create failed (exit code: 1)");
+    }
 
     #[test]
     fn forge_targets_follow_upstream_hosts() {

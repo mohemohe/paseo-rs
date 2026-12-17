@@ -34,7 +34,7 @@ case "$1 $2" in
   "api repos/upstream/widgets/pulls?"*) echo '[{"number":7}]' ;;
   "api -X")
     if test -f "$dir/fail-create"; then
-      echo 'creation rejected' >&2
+      echo "creation rejected: $*" >&2
       exit 1
     fi
     git --git-dir="$dir/origin.git" show-ref --verify --quiet refs/heads/feature
@@ -173,7 +173,8 @@ async fn github_create_failure_omits_title_and_body() {
     )
     .await;
     let message = reply["error"]["message"].as_str().unwrap();
-    assert!(message.contains("creation rejected"));
+    assert!(message.contains("gh api failed"));
+    assert!(!message.contains("creation rejected"));
     assert!(!message.contains("private title"));
     assert!(!message.contains("private body"));
 }
