@@ -8,6 +8,9 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 
+pub(crate) const NOTIFICATION_OPEN: &str = "<task-notification>";
+pub(crate) const NOTIFICATION_CLOSE: &str = "</task-notification>";
+
 #[derive(Default)]
 pub(crate) struct Tracker {
     announced: bool,
@@ -108,6 +111,23 @@ fn legacy_label(value: &str) -> String {
     }
 }
 
+fn open_workflow_output(path: &str) -> Option<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "macos")]
+        const FLAGS: i32 = 0x0004 | 0x0100;
+        #[cfg(target_os = "linux")]
+        const FLAGS: i32 = 0o4000 | 0o400000;
+        // O_NONBLOCK | O_NOFOLLOW protects against replacement after symlink_metadata.
+        options.custom_flags(FLAGS);
+    }
+    let file = options.open(path).ok()?;
+    file.metadata().ok()?.is_file().then_some(file)
+}
+
 fn workflow_result(path: &str) -> Option<String> {
     const LIMIT: u64 = 1024 * 1024;
     let path = path.trim();
@@ -115,8 +135,7 @@ fn workflow_result(path: &str) -> Option<String> {
         return None;
     }
     let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .ok()?
+    open_workflow_output(path)?
         .take(LIMIT + 1)
         .read_to_end(&mut bytes)
         .ok()?;
@@ -565,8 +584,6 @@ impl Tracker {
             ClaudeInboundFrame::User(u) => (&u.message["content"], u.uuid.as_deref()),
             _ => return None,
         };
-        const OPEN: &str = "<task-notification>";
-        const CLOSE: &str = "</task-notification>";
         let blocks = content
             .as_array()
             .map(Vec::as_slice)
@@ -589,12 +606,12 @@ impl Tracker {
         }
         let mut notices = Vec::new();
         let mut cursor = 0;
-        while let Some(offset) = joined[cursor..].find(OPEN) {
+        while let Some(offset) = joined[cursor..].find(NOTIFICATION_OPEN) {
             let start = cursor + offset;
-            let Some(end) = joined[start..].find(CLOSE) else {
+            let Some(end) = joined[start..].find(NOTIFICATION_CLOSE) else {
                 break;
             };
-            cursor = start + end + CLOSE.len();
+            cursor = start + end + NOTIFICATION_CLOSE.len();
             notices.push(start..cursor);
         }
         if notices.is_empty() {
@@ -1187,6 +1204,72 @@ mod tests {
             t,
             json!({"type":"system","subtype":"task_started","task_id":"job",
             "tool_use_id":"call","task_type":kind}),
+        );
+    }
+
+    #[test]
+    fn split_notification_deltas_match_filtered_snapshot() {
+        let mut t = ClaudeEventTranslator::new();
+        let stream = |event: Value| {
+            json!({"type":"stream_event","uuid":uuid::Uuid::new_v4().to_string(),
+            "session_id":"s","parent_tool_use_id":null,"event":event})
+        };
+        send(
+            &mut t,
+            stream(json!({"type":"message_start","message":{"id":"m"}})),
+        );
+        let mut events = Vec::new();
+        for text in ["前<task-noti", "fication>hidden</task-notification>後"] {
+            events.extend(send(
+                &mut t,
+                stream(json!({"type":"content_block_delta",
+                "index":0,"delta":{"type":"text_delta","text":text}})),
+            ));
+        }
+        let visible = |events: &[Event]| {
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::Timeline { item, .. } => match &**item {
+                        Item::AssistantMessage { text, .. } => Some(text.as_str()),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect::<String>()
+        };
+        assert_eq!(visible(&events), "前後");
+        events.extend(send(
+            &mut t,
+            assistant(
+                None,
+                json!([{"type":"text",
+            "text":"前<task-notification>hidden</task-notification>後"}]),
+            ),
+        ));
+        assert_eq!(visible(&events), "前後");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn workflow_open_rejects_fifo_after_precheck() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("output");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let path = path.to_str().unwrap();
+            let _ = tx.send((workflow_result(path), open_workflow_output(path).is_none()));
+        });
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
+            (None, true)
         );
     }
 
