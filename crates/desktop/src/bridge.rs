@@ -6073,18 +6073,24 @@ async fn run_connected(
                 }
             }
             Some(finished) = checkout_tasks.join_next() => {
-                match finished {
+                let completion = match finished {
                     Ok(Ok(payload)) => {
                         let reply = SessionOutboundMessage::CheckoutStatusResponse { payload };
-                        if let Some(status) = sidebar.checkout_status(&reply)
-                            && directory.update_checkout(status) && directory.ready()
+                        let Some(status) = sidebar.checkout_status(&reply) else {
+                            continue 'connected;
+                        };
+                        if directory.update_checkout(status) && directory.ready()
                             && !emit_directory(&mut directory, events, waker)
                         {
                             break 'connected LoopExit::Shutdown;
                         }
+                        sidebar.finish_commit(&status.cwd)
                     }
                     Ok(Err(id)) => sidebar.checkout_rejected(&id),
                     Err(error) => break 'connected LoopExit::Disconnected(trf(lang.get(), "チェックアウト処理に失敗しました: {0}", &[&error.to_string()])),
+                };
+                if let Some(event) = completion && !emit(events, waker, event) {
+                    break 'connected LoopExit::Shutdown;
                 }
             }
             control_event = async {
