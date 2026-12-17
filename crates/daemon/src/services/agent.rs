@@ -7875,18 +7875,6 @@ async fn flush_agent_queue(
     session: &mut ClaudeAgentSession,
     ack: &mut Option<oneshot::Sender<QueueFlushOutcome>>,
 ) -> QueueFlushOutcome {
-    // A queued batch that was submitted still owns the recipient's dispatch until the
-    // provider admits or rejects its run start. A later flush must not release the next
-    // batch before that outcome is known (upstream delivery.ts serializes per recipient).
-    if inner
-        .state
-        .lock()
-        .await
-        .queued_dispatches_in_flight
-        .contains(agent_id)
-    {
-        return QueueFlushOutcome::Owned;
-    }
     'prepare: loop {
         let running = matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
         let items = match peer_window::ready_rows(&inner, agent_id, running).await {
@@ -7896,6 +7884,20 @@ async fn flush_agent_queue(
         };
         let (items, urgency, deferred) = queue_release(items, running);
         if items.is_empty() {
+            return QueueFlushOutcome::Owned;
+        }
+        // A queued batch that was submitted still owns the recipient's dispatch until the
+        // provider admits or rejects its run start (upstream delivery.ts serializes per
+        // recipient). A steer or interrupt may join the run that start wait is watching -
+        // and can be what starts it - so it still releases now.
+        if urgency.is_none()
+            && inner
+                .state
+                .lock()
+                .await
+                .queued_dispatches_in_flight
+                .contains(agent_id)
+        {
             return QueueFlushOutcome::Owned;
         }
         let mut submitted = Vec::with_capacity(items.len());
