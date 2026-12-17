@@ -3122,3 +3122,63 @@ fn t3_peer_links_resolve_host_and_archive() {
             .any(|cmd| matches!(cmd, BridgeCommand::RefreshHistoryAgent { .. }))
     );
 }
+
+#[test]
+fn f4_archived_peer_without_history() {
+    use crate::bridge::BridgeEvent;
+    use crate::state::{TimelineEntry, TimelineKind};
+
+    let (mut state, commands) = live_state();
+    let (sender, events) = std::sync::mpsc::channel();
+    state.bridge_events = Some(events);
+    state.server_info.get_or_insert_default().server_id = "here".into();
+    state.agent_by_id_mut("agent-claude").unwrap().timeline = ["old", "missing", "old"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, id)| TimelineEntry {
+            id: format!("message-{i}"),
+            kind: TimelineKind::User,
+            body: "Hello".into(),
+            sender: Some(serde_json::from_value(serde_json::json!({"id":id})).unwrap()),
+            ..Default::default()
+        })
+        .collect();
+    let mut rt = runtime(state);
+    let reads = || {
+        commands
+            .try_iter()
+            .filter_map(|command| match command {
+                BridgeCommand::FetchPeer {
+                    server_id,
+                    agent_id,
+                } => {
+                    assert_eq!(server_id, "here");
+                    Some(agent_id)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut ids = reads();
+    ids.sort();
+    assert_eq!(ids, ["missing", "old"]);
+    let mut row = history_fixture("old");
+    row.title = "Archived sender".into();
+    for (id, row) in [("old", Some(Box::new(row))), ("missing", None)] {
+        sender
+            .send(BridgeEvent::PeerFetched {
+                server_id: "here".into(),
+                agent_id: id.into(),
+                row,
+            })
+            .unwrap();
+    }
+    rt.update(|state, tx| {
+        crate::live::poll(state, 0.0, tx);
+    });
+    rt.frame(0.0);
+    assert!(rt.accessibility_tree().nodes.iter().any(|(_, node)| {
+        node.label() == Some("Archived sender から送信") && node.author_id().is_some()
+    }));
+    assert!(reads().is_empty());
+}

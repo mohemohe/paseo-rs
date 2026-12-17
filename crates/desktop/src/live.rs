@@ -732,6 +732,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 sidebar_actions::workspace_create_failed(state, message);
             }
             BridgeEvent::Schedule(id, request, result) => state.schedules_received(&id, request, result),
+            BridgeEvent::PeerFetched { server_id, agent_id, row } => {
+                state.peer_senders.get_mut().insert((server_id, agent_id), row.map(|row| *row));
+            }
             BridgeEvent::History {
                 request_id,
                 entries,

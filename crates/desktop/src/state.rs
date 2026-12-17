@@ -1545,6 +1545,7 @@ pub struct State {
     pub preferred_editor: Option<String>,
     /// The 履歴 page's list.
     pub history: HistoryState,
+    pub(crate) peer_senders: std::cell::RefCell<BTreeMap<(String, String), Option<HistoryEntry>>>,
     pub schedules: crate::schedules::Schedules,
     pub(crate) timeline_pages: BTreeMap<String, TimelinePage>,
     next_timeline_request: u64,
@@ -1957,6 +1958,7 @@ impl Default for State {
             xcode_available: false,
             preferred_editor: Some("vscode".to_owned()),
             history: HistoryState::NotLoaded,
+            peer_senders: Default::default(),
             schedules: crate::schedules::Schedules::default(),
             timeline_pages: BTreeMap::new(),
             next_timeline_request: 0,
