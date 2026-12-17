@@ -53,7 +53,7 @@ fn http_status(output: &CommandOutput) -> Option<u16> {
 }
 
 fn retry_delay(value: &str, now: u64) -> Option<u64> {
-    use paseo_core::home::time::{PrimitiveDateTime, format_description};
+    use paseo_core::home::time::{OffsetDateTime, PrimitiveDateTime, format_description};
     if let Ok(seconds) = value.parse::<u64>() {
         return Some(seconds);
     }
@@ -77,9 +77,17 @@ fn retry_delay(value: &str, now: u64) -> Option<u64> {
         if year.len() != 2 || !year.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
-        let century = if year < "70" { "20" } else { "19" };
+        let current_year: i32 = i64::try_from(now)
+            .ok()
+            .and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok())
+            .map_or(1970, |date| date.year());
+        let two_digit: i32 = year.parse().ok()?;
+        let mut resolved = current_year.div_euclid(100) * 100 + two_digit;
+        if resolved > current_year + 50 {
+            resolved -= 100;
+        }
         parse(
-            &format!("{prefix}-{century}{year} {clock}"),
+            &format!("{prefix}-{resolved:04} {clock}"),
             "[weekday repr:long], [day]-[month repr:short]-[year] [hour]:[minute]:[second] GMT",
         )
     })?;
@@ -828,7 +836,7 @@ impl Tea<'_> {
         let remote =
             super::snapshot::GitCli::new(self.cwd).stdout(&["remote", "get-url", "origin"]);
         let base = remote.as_deref().and_then(remote_base);
-        let (login, endpoint) = self
+        let (login, _) = self
             .login_with_origin(host, base.as_deref())
             .map_err(|_| "Gitea login unavailable")?;
         let read = TeaRead {
@@ -864,8 +872,8 @@ impl Tea<'_> {
                 .number
             }
         };
-        let view = read.view(number, endpoint.is_some().then_some(login.as_str()))?;
-        let sha = view["headSha"]
+        let pull: Value = read.api(&login, &format!("{path}/pulls/{number}"))?;
+        let sha = pull["head"]["sha"]
             .as_str()
             .filter(|s| !s.is_empty())
             .ok_or_else(|| format!("Gitea pull request #{number} did not include a head SHA"))?;
@@ -957,8 +965,9 @@ impl TeaRead<'_> {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .or_else(|| {
+                let path = format!("{}/pulls/{}", repo_path(&owner, &repo), pr.number);
                 Some(
-                    self.view(pr.number, Some(login)).ok()?["headSha"]
+                    self.api::<Value>(login, &path).ok()?["head"]["sha"]
                         .as_str()?
                         .to_owned(),
                 )
@@ -1078,22 +1087,70 @@ pub(super) fn checkout_target(
 ) -> Result<ChangeRequestCheckoutTarget, String> {
     let tea = Tea { program, cwd };
     let base = remote_base(remote);
-    let login = tea
-        .login(host, base.as_deref())
-        .map_err(|_| "Gitea login unavailable")?;
     let read = TeaRead {
         tea: &tea,
         status_origin: None,
     };
-    let (pr, branch, base_ref) = if base.is_some() {
+    // In a fork checkout the pull request lives in the upstream repository.
+    let upstream = base.as_ref().and_then(|_| {
+        let url = super::snapshot::GitCli::new(cwd).stdout(&["remote", "get-url", "upstream"])?;
+        let base = remote_base(&url)?;
+        let project = super::forge::gitea_repo(&url)?;
+        let remote_host = parse_git_remote_location(&url)?.host;
+        Some((url, base, project, remote_host))
+    });
+    let (pr, branch, base_ref, selected_remote) = if base.is_some() {
         let project = super::forge::gitea_repo(remote).ok_or("Invalid Gitea origin")?;
-        let (owner, repo) = project.split_once('/').ok_or("Invalid Gitea origin")?;
-        let path = format!("{}/pulls/{number}", repo_path(owner, repo));
-        let pr: Value = read.api(&login, &path)?;
-        let branch = pr["head"]["ref"].as_str().unwrap_or_default().to_owned();
-        let base_ref = pr["base"]["ref"].as_str().unwrap_or_default().to_owned();
-        (pr, branch, base_ref)
+        let origin_host = parse_git_remote_location(remote)
+            .map(|location| location.host)
+            .unwrap_or_else(|| host.to_owned());
+        let origin_base = base.unwrap_or_default();
+        let mut candidates = Vec::new();
+        if let Some((url, remote_base, project, remote_host)) = upstream {
+            candidates.push(("upstream", url, remote_base, project, remote_host));
+        }
+        candidates.push((
+            "origin",
+            remote.to_owned(),
+            origin_base,
+            project,
+            origin_host,
+        ));
+        let mut resolved = None;
+        let mut login_error = false;
+        let mut api_error = None;
+        for (name, _url, remote_base, project, remote_host) in candidates {
+            let Ok(login) = tea.login(&remote_host, Some(&remote_base)) else {
+                login_error = true;
+                continue;
+            };
+            let (owner, repo) = project.split_once('/').ok_or("Invalid Gitea origin")?;
+            let path = format!("{}/pulls/{number}", repo_path(owner, repo));
+            match read.api::<Value>(&login, &path) {
+                Ok(pr) => {
+                    let branch = pr["head"]["ref"].as_str().unwrap_or_default().to_owned();
+                    let base_ref = pr["base"]["ref"].as_str().unwrap_or_default().to_owned();
+                    resolved = Some((pr, branch, base_ref, name));
+                    break;
+                }
+                Err(error) => api_error = Some(error),
+            }
+        }
+        match resolved {
+            Some(found) => found,
+            None => {
+                return Err(api_error.unwrap_or_else(|| {
+                    if login_error {
+                        "Gitea login unavailable".into()
+                    } else {
+                        "Gitea pull request lookup failed".into()
+                    }
+                }));
+            }
+        }
     } else {
+        tea.login(host, None)
+            .map_err(|_| "Gitea login unavailable")?;
         // SSH has no web base. Let tea infer the repository after checking host uniqueness.
         let view = read.view(number, None)?;
         let (owner, repo) = view["url"]
@@ -1106,7 +1163,7 @@ pub(super) fn checkout_target(
         ])?;
         let branch = view["head"].as_str().unwrap_or_default().to_owned();
         let base_ref = view["base"].as_str().unwrap_or_default().to_owned();
-        (pr, branch, base_ref)
+        (pr, branch, base_ref, "origin")
     };
     let pull = format!("refs/pull/{number}/head");
     let pull_only = pr["flow"] == 1 || pr["head"]["ref"] == pull;
@@ -1124,17 +1181,22 @@ pub(super) fn checkout_target(
         return Err("Missing Gitea PR head".into());
     }
     let mut checkout_refs = vec![CheckoutRef {
-        remote_name: Some("origin".into()),
+        remote_name: Some(selected_remote.into()),
         remote_ref: pull.clone(),
     }];
     if !cross && !pull_only && !branch.is_empty() {
         checkout_refs.push(CheckoutRef {
-            remote_name: Some("origin".into()),
+            remote_name: Some(selected_remote.into()),
             remote_ref: format!("refs/heads/{branch}"),
         });
     }
+    let fallback = if selected_remote == "upstream" {
+        "origin"
+    } else {
+        "upstream"
+    };
     checkout_refs.push(CheckoutRef {
-        remote_name: Some("upstream".into()),
+        remote_name: Some(fallback.into()),
         remote_ref: pull,
     });
     let login = source["owner"]["login"].as_str();
@@ -1244,6 +1306,131 @@ mod tests {
         assert!(StatusPoll::begin(other).is_ok());
         probe.success();
         assert!(StatusPoll::begin(base).is_ok());
+    }
+
+    #[test]
+    fn rfc850_two_digit_year_is_relative_to_now() {
+        let now = 1_797_465_600; // 2026-12-17T00:00:00Z
+        assert_eq!(
+            retry_delay("Saturday, 06-Dec-70 08:49:37 GMT", now),
+            Some(1_387_615_777)
+        );
+        assert_eq!(retry_delay("Tuesday, 06-Dec-77 08:49:37 GMT", now), Some(0));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn check_details_reads_head_sha_from_explicit_repository() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("tea");
+        fs::write(
+            &program,
+            r#"#!/bin/sh
+echo "$*" >> calls
+case "$*" in
+  "login list -o json") printf '[{"name":"alice","url":"https://forge.example"}]\n';;
+  "api --login alice -i repos/o/r/pulls/7") printf '{"head":{"sha":"goodsha"}}\n';;
+  "api --login alice -i repos/o/r/commits/goodsha/status") printf '{"statuses":[{"id":5,"status":"success","context":"ci"}]}\n';;
+  *) exit 1;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let tea = Tea {
+            program: &program,
+            cwd: dir.path(),
+        };
+        let request = CheckoutForgeGetCheckDetailsRequest {
+            cwd: dir.path().to_string_lossy().into_owned(),
+            repo_owner: Some("o".into()),
+            repo_name: Some("r".into()),
+            check_run_id: Some(5),
+            workflow_run_id: None,
+            change_request_number: Some(7),
+            request_id: "req".into(),
+        };
+        let details = tea
+            .check_details("forge.example", dir.path(), &request)
+            .unwrap();
+        assert_eq!(details.check_run_id, 5);
+        let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert!(
+            calls
+                .lines()
+                .any(|line| line == "api --login alice -i repos/o/r/pulls/7"),
+            "{calls}"
+        );
+        assert!(
+            !calls.lines().any(|line| line.starts_with("pr ")),
+            "{calls}"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn checkout_target_prefers_upstream_remote_for_fork() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(dir.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(
+            dir.path().join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://forge.example/forker/app.git\n[remote \"upstream\"]\n\turl = https://forge.example/acme/app.git\n",
+        )
+        .unwrap();
+        let program = dir.path().join("tea");
+        fs::write(
+            &program,
+            r#"#!/bin/sh
+echo "$*" >> calls
+case "$*" in
+  "login list -o json") printf '[{"name":"alice","url":"https://forge.example"}]\n';;
+  "api --login alice -i repos/acme/app/pulls/42") printf '{"head":{"ref":"feature","repo":{"id":2,"owner":{"login":"forker"},"ssh_url":"git@forge.example:forker/app.git","html_url":"https://forge.example/forker/app"}},"base":{"ref":"main","repo":{"id":1}},"flow":0}\n';;
+  *) exit 1;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let target = checkout_target(
+            &program,
+            dir.path(),
+            "gitea",
+            "forge.example",
+            "https://forge.example/forker/app.git",
+            42,
+            None,
+        )
+        .unwrap();
+        assert_eq!(target.head_ref, "feature");
+        assert_eq!(target.base_ref, "main");
+        assert_eq!(
+            target
+                .checkout_refs
+                .iter()
+                .map(|r| (r.remote_name.as_deref(), r.remote_ref.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (Some("upstream"), "refs/pull/42/head"),
+                (Some("origin"), "refs/pull/42/head"),
+            ]
+        );
+        let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert!(
+            calls
+                .lines()
+                .any(|line| line == "api --login alice -i repos/acme/app/pulls/42"),
+            "{calls}"
+        );
+        assert!(!calls.contains("repos/forker/app/pulls/42"), "{calls}");
     }
 
     #[test]
