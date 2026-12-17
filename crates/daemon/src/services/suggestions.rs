@@ -1,10 +1,10 @@
 //! Directory picker and composer search (upstream utils/directory-suggestions.ts).
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::file_explorer::readable_path;
@@ -43,32 +43,58 @@ pub(crate) async fn handle(
     home: PathBuf,
     request: DirectorySuggestionsRequest,
 ) -> DirectorySuggestionsResponse {
-    let request_id = request.request_id.clone();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let progress = Arc::new(Mutex::new(Some(Progress::default())));
+    let worker_progress = Arc::clone(&progress);
+    let worker_request = request.clone();
     let worker = tokio::task::spawn_blocking(move || {
-        suggestions_at(request, &home, std::env::home_dir(), deadline)
+        search(
+            &worker_request,
+            &home,
+            std::env::home_dir(),
+            &worker_progress,
+        )
     });
-    match tokio::time::timeout(Duration::from_secs(5), worker).await {
-        Ok(Ok(response)) => response,
-        result => DirectorySuggestionsResponse {
-            request_id,
-            entries: vec![],
-            directories: vec![],
-            error: result
-                .ok()
-                .map(|_| "Directory search failed".to_owned())
-                .into(),
-        },
-    }
+    finish_search(request, &progress, worker, Duration::from_secs(5)).await
 }
 
-fn suggestions_at(
+#[derive(Default)]
+struct Progress {
+    exact: Option<Entry>,
+    matches: Vec<(Rank, Entry)>,
+}
+
+type SharedProgress = Mutex<Option<Progress>>;
+
+async fn finish_search(
     request: DirectorySuggestionsRequest,
-    daemon_home: &Path,
-    user_home: Option<PathBuf>,
-    deadline: Instant,
+    progress: &SharedProgress,
+    worker: tokio::task::JoinHandle<Option<()>>,
+    deadline: Duration,
 ) -> DirectorySuggestionsResponse {
-    let entries = search(&request, daemon_home, user_home, deadline).unwrap_or_default();
+    let outcome = tokio::time::timeout(deadline, worker).await;
+    // Taking the snapshot also stops the walk once any pending filesystem read returns.
+    let found = progress.lock().unwrap().take().unwrap();
+    if let Ok(Err(_)) = outcome {
+        return DirectorySuggestionsResponse {
+            request_id: request.request_id,
+            entries: vec![],
+            directories: vec![],
+            error: Some("Directory search failed".to_owned()).into(),
+        };
+    }
+    response(request, found)
+}
+
+fn response(request: DirectorySuggestionsRequest, found: Progress) -> DirectorySuggestionsResponse {
+    let limit = usize::from(request.limit.unwrap_or(30).clamp(1, 100));
+    let mut matches = found.matches;
+    matches.sort_by(|(a, x), (b, y)| a.cmp(b).then_with(|| collator().compare(&x.path, &y.path)));
+    let entries: Vec<_> = found
+        .exact
+        .into_iter()
+        .chain(matches.into_iter().map(|(_, entry)| entry))
+        .take(limit)
+        .collect();
     let directories = entries
         .iter()
         .filter(|e| e.kind == Kind::Directory)
@@ -82,7 +108,67 @@ fn suggestions_at(
     }
 }
 
-fn ignored_paths(root: &Path, deadline: Instant) -> HashSet<PathBuf> {
+const CACHE_TTL: Duration = Duration::from_secs(8);
+
+// Preserve insertion order on refresh, as in the upstream Map caches.
+struct Cache<T> {
+    entries: HashMap<PathBuf, (Instant, Arc<T>)>,
+    order: VecDeque<PathBuf>,
+}
+
+impl<T> Cache<T> {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&self, path: &Path) -> Option<Arc<T>> {
+        let (expires, value) = self.entries.get(path)?;
+        (*expires > Instant::now()).then(|| Arc::clone(value))
+    }
+
+    fn insert(&mut self, path: &Path, value: Arc<T>, limit: usize, prune_expired: bool) {
+        let now = Instant::now();
+        if self
+            .entries
+            .insert(path.to_owned(), (now + CACHE_TTL, value))
+            .is_none()
+        {
+            self.order.push_back(path.to_owned());
+        }
+        if prune_expired && self.entries.len() > limit {
+            self.entries.retain(|_, (expires, _)| *expires > now);
+            self.order.retain(|key| self.entries.contains_key(key));
+        }
+        while self.entries.len() > limit {
+            let oldest = self.order.pop_front().unwrap();
+            self.entries.remove(&oldest);
+        }
+    }
+}
+
+type IgnoredPaths = Arc<HashSet<PathBuf>>;
+static IGNORED: LazyLock<Mutex<Cache<OnceLock<IgnoredPaths>>>> =
+    LazyLock::new(|| Mutex::new(Cache::new()));
+
+fn ignored_paths(root: &Path) -> IgnoredPaths {
+    // Share an in-flight git invocation without locking other roots.
+    let result = {
+        let mut cache = IGNORED.lock().unwrap();
+        cache.get(root).unwrap_or_else(|| {
+            let result = Arc::new(OnceLock::new());
+            cache.insert(root, result.clone(), 256, true);
+            result
+        })
+    };
+    result
+        .get_or_init(|| Arc::new(load_ignored_paths(root)))
+        .clone()
+}
+
+fn load_ignored_paths(root: &Path) -> HashSet<PathBuf> {
     let Ok(output) = super::process::run_bounded(
         Path::new("git"),
         &[
@@ -98,7 +184,7 @@ fn ignored_paths(root: &Path, deadline: Instant) -> HashSet<PathBuf> {
         root,
         &[("GIT_OPTIONAL_LOCKS", "0")],
         None,
-        deadline.saturating_duration_since(Instant::now()),
+        Duration::from_secs(10),
     ) else {
         return HashSet::new();
     };
@@ -127,9 +213,8 @@ struct Search {
     workspace: bool,
     files: bool,
     dirs: bool,
-    ignored: HashSet<PathBuf>,
+    ignored: IgnoredPaths,
     visited: HashSet<PathBuf>,
-    deadline: Instant,
     children_only: bool,
 }
 
@@ -166,8 +251,8 @@ fn search(
     req: &DirectorySuggestionsRequest,
     daemon_home: &Path,
     user_home: Option<PathBuf>,
-    deadline: Instant,
-) -> Option<Vec<Entry>> {
+    progress: &SharedProgress,
+) -> Option<()> {
     let cwd = req.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let workspace = cwd.is_some();
     let configured = Path::new(cwd.unwrap_or("~"));
@@ -228,19 +313,19 @@ fn search(
         workspace,
         files,
         dirs,
-        ignored: HashSet::new(),
+        ignored: Arc::default(),
         visited: HashSet::new(),
-        deadline,
         children_only: query.is_empty() || browse_absolute,
     };
-    let mut results = Vec::new();
+    let mut exact_entry = None;
     if !query.is_empty()
         && (browse_absolute || path_query && (suffix || !workspace))
         && let Some(exact) = search.exact(Path::new(query.trim_end_matches('/')))
     {
-        results.push(exact);
+        progress.lock().unwrap().as_mut()?.exact = Some(exact.clone());
+        exact_entry = Some(exact);
         if limit == 1 {
-            return Some(results);
+            return Some(());
         }
     }
     let mut start = PathBuf::new();
@@ -259,20 +344,19 @@ fn search(
         }
     }
     if workspace {
-        search.ignored = ignored_paths(&search.root, deadline);
+        search.ignored = ignored_paths(&search.root);
     }
     let mut tree = Branch::new(start, 0);
     let query = query.to_lowercase();
-    let mut matches = Vec::new();
     let mut confident = false;
     let mut scanned = 0;
     let confidence_threshold = query.encode_utf16().count() * 2;
-    while let Some((relative, dir)) = tree.next(&mut search) {
+    while let Some((relative, dir)) = tree.next(&mut search, progress) {
         scanned += 1;
         if let Some(name) = relative.file_name().and_then(|n| n.to_str())
             && !name.starts_with('.')
             && let Some(entry) = search.entry(&relative, dir)
-            && !results.contains(&entry)
+            && exact_entry.as_ref() != Some(&entry)
             && let Some(rank) = rank(
                 &query,
                 &relative.to_string_lossy().to_lowercase(),
@@ -282,7 +366,12 @@ fn search(
             )
         {
             confident |= rank.tier < 4 || rank.spread <= confidence_threshold;
-            matches.push((rank, entry));
+            progress
+                .lock()
+                .unwrap()
+                .as_mut()?
+                .matches
+                .push((rank, entry));
         }
         if !search.children_only
             && (scanned >= 20_000 || !workspace && scanned >= 5000 && confident)
@@ -290,14 +379,58 @@ fn search(
             break;
         }
     }
-    matches.sort_by(|(a, x), (b, y)| a.cmp(b).then_with(|| collator().compare(&x.path, &y.path)));
-    results.extend(
-        matches
-            .into_iter()
-            .take(limit - results.len())
-            .map(|(_, e)| e),
-    );
-    Some(results)
+    Some(())
+}
+
+struct Listing {
+    #[cfg(unix)]
+    stamp: (i64, i64, i64, i64),
+    children: Vec<(String, fs::FileType)>,
+}
+
+#[cfg(unix)]
+static LISTINGS: LazyLock<Mutex<Cache<Listing>>> = LazyLock::new(|| Mutex::new(Cache::new()));
+
+fn listing(parent: &Path) -> Option<Arc<Listing>> {
+    // Windows directory timestamps cannot reliably validate child changes.
+    #[cfg(unix)]
+    let stamp = {
+        use std::os::unix::fs::MetadataExt;
+        let meta = parent.metadata().ok()?;
+        let stamp = (
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+        );
+        if let Some(hit) = LISTINGS.lock().unwrap().get(parent)
+            && hit.stamp == stamp
+        {
+            return Some(hit);
+        }
+        stamp
+    };
+    let mut children = Vec::new();
+    for entry in fs::read_dir(parent).ok()? {
+        let entry = entry.ok()?;
+        if let (Ok(name), Ok(kind)) = (entry.file_name().into_string(), entry.file_type())
+            && (kind.is_dir() || kind.is_file() || kind.is_symlink())
+        {
+            children.push((name, kind));
+        }
+    }
+    children.sort_by(|a, b| collator().compare(&a.0, &b.0));
+    let listing = Arc::new(Listing {
+        #[cfg(unix)]
+        stamp,
+        children,
+    });
+    #[cfg(unix)]
+    LISTINGS
+        .lock()
+        .unwrap()
+        .insert(parent, listing.clone(), 4_000, false);
+    Some(listing)
 }
 
 // Give each sibling subtree one turn per round, recursively, so a large
@@ -305,7 +438,7 @@ fn search(
 struct Branch {
     relative: PathBuf,
     depth: usize,
-    children: Option<(PathBuf, std::vec::IntoIter<String>)>,
+    children: Option<(PathBuf, Arc<Listing>, usize)>,
     branches: VecDeque<Branch>,
 }
 impl Branch {
@@ -317,31 +450,20 @@ impl Branch {
             branches: VecDeque::new(),
         }
     }
-    fn next(&mut self, search: &mut Search) -> Option<(PathBuf, bool)> {
-        if Instant::now() >= search.deadline {
-            return None;
-        }
+    fn next(&mut self, search: &mut Search, progress: &SharedProgress) -> Option<(PathBuf, bool)> {
+        progress.lock().unwrap().as_ref()?;
         if self.children.is_none() {
             let parent = search.root.join(&self.relative).canonicalize().ok()?;
             if !search.allowed(&parent) || !search.visited.insert(parent.clone()) {
                 return None;
             }
-            let mut names = fs::read_dir(&parent)
-                .ok()?
-                .filter_map(|e| e.ok()?.file_name().into_string().ok())
-                .collect::<Vec<_>>();
-            names.sort_by(|a, b| collator().compare(a, b));
-            self.children = Some((parent, names.into_iter()));
+            let entries = listing(&parent)?;
+            self.children = Some((parent, entries, 0));
         }
-        let (parent, children) = self.children.as_mut()?;
-        for name in children {
-            if Instant::now() >= search.deadline {
-                return None;
-            }
-            let path = parent.join(&name);
-            let Ok(meta) = path.symlink_metadata() else {
-                continue;
-            };
+        let (parent, entries, index) = self.children.as_mut()?;
+        while let Some((name, meta)) = entries.children.get(*index) {
+            *index += 1;
+            let path = parent.join(name);
             let dir = if meta.is_symlink() {
                 let Ok(real) = path.canonicalize() else {
                     continue;
@@ -387,7 +509,8 @@ impl Branch {
             return Some((relative, dir));
         }
         while let Some(mut child) = self.branches.pop_front() {
-            if let Some(entry) = child.next(search) {
+            progress.lock().unwrap().as_ref()?;
+            if let Some(entry) = child.next(search, progress) {
                 self.branches.push_back(child);
                 return Some(entry);
             }
@@ -550,6 +673,25 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn large_tree_reuses_listing_across_requests() {
+        let tmp = tempdir().unwrap();
+        let state = tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        for i in 0..128 {
+            fs::create_dir(root.join(format!("folder{i:03}"))).unwrap();
+        }
+        fs::write(root.join("folder127/needle.txt"), "").unwrap();
+        let cached = || LISTINGS.lock().unwrap().get(&root).unwrap();
+        let first = handle(state.path().to_owned(), request(&root, "folder")).await;
+        assert!(!first.directories.is_empty());
+        let before = cached();
+        let second = handle(state.path().to_owned(), request(&root, "needle")).await;
+        assert_eq!(second.entries[0].path, "folder127/needle.txt");
+        assert!(Arc::ptr_eq(&before, &cached()));
+    }
+
     #[test]
     fn workspace_fuzzy_and_suffix() {
         let tmp = tempdir().unwrap();
@@ -656,13 +798,36 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn deadline_returns_ranked_partial_results() {
+        let root = tempdir().unwrap();
+        let state = tempdir().unwrap();
+        for name in ["afoo", "foo"] {
+            fs::create_dir(root.path().join(name)).unwrap();
+        }
+        let mut req = request(root.path(), "foo");
+        req.limit = Some(1);
+        let progress = Mutex::new(Some(Progress::default()));
+        search(&req, state.path(), None, &progress).unwrap();
+        // Model a walk stalled on the next read after publishing two matches.
+        let worker = tokio::spawn(std::future::pending());
+        let result = finish_search(req, &progress, worker, Duration::ZERO).await;
+        assert_eq!(result.directories, ["foo"]);
+        assert!(progress.lock().unwrap().is_none());
+    }
+
+    fn suggestions_at(
+        req: DirectorySuggestionsRequest,
+        state: &Path,
+        home: Option<PathBuf>,
+    ) -> DirectorySuggestionsResponse {
+        let progress = Mutex::new(Some(Progress::default()));
+        search(&req, state, home, &progress);
+        response(req, progress.into_inner().unwrap().unwrap())
+    }
+
     fn suggestions(req: DirectorySuggestionsRequest, state: &Path) -> DirectorySuggestionsResponse {
-        suggestions_at(
-            req,
-            state,
-            std::env::home_dir(),
-            Instant::now() + Duration::from_secs(5),
-        )
+        suggestions_at(req, state, std::env::home_dir())
     }
 
     #[test]
@@ -683,8 +848,7 @@ mod tests {
         };
         for q in ["", "~", "~/Wo", "Wrk", "../Work", "/outside"] {
             req.query = q.to_owned();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let entries = search(&req, &state, Some(root.to_owned()), deadline).unwrap_or_default();
+            let entries = suggestions_at(req.clone(), &state, Some(root.to_owned())).entries;
             if matches!(q, "" | "../Work" | "/outside") {
                 assert!(entries.is_empty());
             } else {
