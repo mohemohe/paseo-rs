@@ -1364,8 +1364,16 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 workspace_id,
                 draft_id,
                 model,
+                options,
             } => {
-                composer::draft_controls_failed(state, &workspace_id, &draft_id, &provider, model);
+                composer::draft_controls_failed(
+                    state,
+                    &workspace_id,
+                    &draft_id,
+                    &provider,
+                    model,
+                    options,
+                );
             }
             BridgeEvent::MessageSendFinished { send_id, accepted } => {
                 composer::message_send_finished(state, send_id, accepted);
@@ -1375,6 +1383,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 workspace_id,
                 draft_id,
                 model,
+                options,
                 toggles,
             } => {
                 composer::draft_controls_loaded(
@@ -1383,6 +1392,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     &draft_id,
                     &provider,
                     model,
+                    options,
                     toggles,
                 );
             }

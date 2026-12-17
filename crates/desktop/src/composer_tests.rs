@@ -86,6 +86,11 @@ fn fork_tab_seeds_before_controls_and_keeps_its_history_on_retry() {
             .selected_composer_mut()
             .replace_text("continue".to_owned());
     });
+    // Changing an option re-asks for the model's controls with the new options.
+    assert!(matches!(
+        drain(&received).as_slice(),
+        [BridgeCommand::FetchDraftControls(query)] if query.options["fast_mode"] == false
+    ));
     let mut sent_id = None;
     for attempt in 0..2 {
         rt.update(submit);
@@ -1297,6 +1302,7 @@ fn live_draft_send_creates_the_agent_and_selects_it_once_listed() {
             &query.draft_id,
             &query.provider,
             query.model.clone(),
+            query.options.clone(),
             mock_controls(query.model.as_deref()),
         );
         toggle_option(state, "fast_mode");
@@ -2954,6 +2960,7 @@ fn a_failed_draft_controls_request_is_asked_again() {
             &query.draft_id,
             &query.provider,
             query.model,
+            query.options,
         );
         ensure_draft_controls(state);
     });
@@ -4943,6 +4950,72 @@ fn draft_controls_query_carries_the_drafts_selected_options() {
         serde_json::json!(query.options),
         serde_json::json!({"legacy":1,"tier":"fast","opaque":{"keys":[1,2]}})
     );
+}
+
+#[test]
+fn changing_only_the_draft_options_asks_for_controls_again() {
+    let (mut state, received) = live_state();
+    state.compose.catalogs.push(codex_catalog());
+    state.compose.profiles = saved_profiles();
+    let extra: paseo_core::config::AgentProfile = serde_json::from_value(
+        serde_json::json!({"id":"review-default","name":"Review default","provider":"codex",
+             "model":"gpt-b","modeId":"sandbox","options":{"tier":"default"}}),
+    )
+    .unwrap();
+    state.compose.profiles.push(extra);
+    open_new_agent_tab(&mut state);
+    drain(&received);
+    apply_profile(&mut state, "review");
+    let first = drain(&received)
+        .into_iter()
+        .find_map(|command| match command {
+            BridgeCommand::FetchDraftControls(query) => Some(query),
+            _ => None,
+        })
+        .expect("a draft controls query");
+    assert_eq!(
+        serde_json::json!(first.options),
+        serde_json::json!({"legacy":1,"tier":"fast","opaque":{"keys":[1,2]}})
+    );
+
+    apply_profile(&mut state, "review-default");
+    let second = drain(&received)
+        .into_iter()
+        .find_map(|command| match command {
+            BridgeCommand::FetchDraftControls(query) => Some(query),
+            _ => None,
+        })
+        .expect("a controls query for the new options");
+    assert_eq!(second.provider, "codex");
+    assert_eq!(second.model.as_deref(), Some("gpt-b"));
+    assert_eq!(
+        serde_json::json!(second.options),
+        serde_json::json!({"tier":"default"})
+    );
+}
+
+#[test]
+fn draft_controls_query_includes_the_forks_seed_options() {
+    let (mut state, received) = live_state();
+    let source = state.selected_workspace.clone();
+    let mut config = mock_agent_config("high", true, false);
+    config
+        .options
+        .insert("service_tier".into(), serde_json::json!("priority"));
+    config
+        .options
+        .insert("opaque".into(), serde_json::json!({"keys":[1,2]}));
+    open_fork_draft(&mut state, &source, config.clone(), fork_history(), false);
+    let query = drain(&received)
+        .into_iter()
+        .find_map(|command| match command {
+            BridgeCommand::FetchDraftControls(query) => Some(query),
+            _ => None,
+        })
+        .expect("a draft controls query");
+    assert_eq!(query.options, config.options);
+    assert_eq!(query.options["service_tier"], "priority");
+    assert_eq!(query.options["opaque"], serde_json::json!({"keys":[1,2]}));
 }
 
 #[test]

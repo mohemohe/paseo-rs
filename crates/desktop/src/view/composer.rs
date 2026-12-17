@@ -201,7 +201,8 @@ pub(crate) fn composer(state: &State, t: &Theme, chrome: super::Chrome, layer: &
 /// active composer's box and toolbar height. There is one live `TextArea` and one set of
 /// menus, so this surface displays the draft and its controls; pressing the text focuses the
 /// pane (swapping the active draft through `sync_composer_owner`) and then asks for keyboard
-/// focus on the real editor.
+/// focus on the real editor. An owner whose composer was fullscreen shows its own fullscreen
+/// panel instead (except for a remote composer, which never goes fullscreen).
 pub(crate) fn inactive_composer(
     state: &State,
     owner: &ComposerDraftKey,
@@ -210,6 +211,9 @@ pub(crate) fn inactive_composer(
     chrome: super::Chrome,
     layer: &mut Vec<El>,
 ) -> El {
+    if !owner.is_remote() && state.compose.fullscreen_owners.contains(owner) {
+        return fullscreen::inactive_editor(state, owner, id, t, chrome);
+    }
     let lang = state.settings.lang();
     let kit = theme::kit(t.dark);
     let view = composer::controls_view_for_agent(state, &owner.agent_id);
