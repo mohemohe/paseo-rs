@@ -324,7 +324,7 @@ async fn observe_once(
 }
 
 /// Checkout directories of active, non-directory workspaces.
-pub(super) async fn active_git_cwds(inner: &Arc<WorkspaceServiceInner>) -> Vec<String> {
+async fn active_git_cwds(inner: &Arc<WorkspaceServiceInner>) -> Vec<String> {
     let registries = Arc::clone(inner);
     tokio::task::spawn_blocking(move || {
         let archived_projects: BTreeSet<String> = registries
@@ -354,10 +354,8 @@ pub(super) async fn active_git_cwds(inner: &Arc<WorkspaceServiceInner>) -> Vec<S
     .unwrap_or_default()
 }
 
-/// Reads every listed checkout that has no fresh snapshot, within
-/// [`GIT_WARM_BUDGET`] overall, so a listing carries git data. Reads still
-/// running afterwards announce their result.
-pub(super) async fn warm_cwds(git: &GitRuntimeService, cwds: Vec<String>) {
+/// Startup runs in a detached task, so only individual reads need a budget.
+async fn warm_cwds(git: &GitRuntimeService, cwds: Vec<String>) {
     let stale: Vec<String> = cwds
         .into_iter()
         .filter(|cwd| {
@@ -368,28 +366,17 @@ pub(super) async fn warm_cwds(git: &GitRuntimeService, cwds: Vec<String>) {
             !fresh
         })
         .collect();
-    if stale.is_empty() {
-        return;
-    }
-    // At most [`OBSERVER_CONCURRENCY`] reads at once, like the observer; the
-    // budget covers the whole batch and the rest keeps running detached.
-    let reads = tokio::spawn({
-        let git = git.clone();
-        async move {
-            let mut tasks = JoinSet::new();
-            for cwd in stale {
-                while tasks.len() >= OBSERVER_CONCURRENCY {
-                    let _ = tasks.join_next().await;
-                }
-                let git = git.clone();
-                tasks.spawn(async move {
-                    git.warm(&cwd, GIT_WARM_BUDGET).await;
-                });
-            }
-            while tasks.join_next().await.is_some() {}
+    let mut tasks = JoinSet::new();
+    for cwd in stale {
+        while tasks.len() >= OBSERVER_CONCURRENCY {
+            let _ = tasks.join_next().await;
         }
-    });
-    let _ = tokio::time::timeout(GIT_WARM_BUDGET + Duration::from_millis(100), reads).await;
+        let git = git.clone();
+        tasks.spawn(async move {
+            git.warm(&cwd, GIT_WARM_BUDGET).await;
+        });
+    }
+    while tasks.join_next().await.is_some() {}
 }
 
 /// Fills a just-built descriptor with its checkout's snapshot, reading git
