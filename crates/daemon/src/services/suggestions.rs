@@ -1,9 +1,11 @@
 //! Directory picker and composer search (upstream utils/directory-suggestions.ts).
+use std::any::{Any, TypeId};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -41,29 +43,126 @@ const SKIP: &[&str] = &[
 
 type Children = Vec<(String, fs::FileType)>;
 
-struct SearchFs {
-    timeout: Duration,
-    read: fn(&Path) -> Option<Children>,
+const MAX_CALLS: usize = 16;
+type CallResult = Option<Arc<dyn Any + Send + Sync>>;
+static IN_FLIGHT: LazyLock<Mutex<HashMap<PathBuf, Flight>>> = LazyLock::new(Default::default);
+
+struct Flight {
+    kind: TypeId,
+    result: tokio::sync::watch::Sender<CallResult>,
+    waiters: std::sync::Weak<Waiters>,
 }
 
-const SEARCH_FS: SearchFs = SearchFs {
-    timeout: Duration::from_secs(2),
-    read: read_children,
-};
+// A search can expire while another search still needs the same operation.
+struct Waiters(Arc<AtomicBool>);
+
+impl Drop for Waiters {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+// The blocking closure owns the reservation even after its last waiter times out.
+struct Reservation(PathBuf);
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        IN_FLIGHT.lock().unwrap().remove(&self.0);
+    }
+}
+
+#[derive(Clone)]
+struct SearchFs {
+    timeout: Duration,
+    read: fn(&Path, &AtomicBool) -> Option<Children>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Default for SearchFs {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(2),
+            read: read_children,
+            cancelled: Arc::default(),
+        }
+    }
+}
 
 impl SearchFs {
+    async fn call<T: Clone + Send + Sync + 'static>(
+        &self,
+        path: &Path,
+        operation: impl FnOnce(&Path, &AtomicBool) -> Option<T> + Send + 'static,
+    ) -> Option<T> {
+        tokio::time::timeout(self.timeout, async {
+            loop {
+                if self.cancelled.load(Ordering::Relaxed) {
+                    return None;
+                }
+                // Each filesystem operation has a distinct result type.
+                let kind = TypeId::of::<T>();
+                let (mut rx, waiters, start) = {
+                    let mut paths = IN_FLIGHT.lock().unwrap();
+                    if let Some(active) = paths.get(path) {
+                        // No remaining waiters means this path already stalled.
+                        let live = active.waiters.upgrade()?;
+                        (
+                            active.result.subscribe(),
+                            (active.kind == kind).then_some(live),
+                            None,
+                        )
+                    } else {
+                        if paths.len() >= MAX_CALLS {
+                            return None;
+                        }
+                        let waiters = Arc::new(Waiters(Arc::default()));
+                        let (result, rx) = tokio::sync::watch::channel(None);
+                        paths.insert(
+                            path.to_owned(),
+                            Flight {
+                                kind,
+                                result: result.clone(),
+                                waiters: Arc::downgrade(&waiters),
+                            },
+                        );
+                        (
+                            rx,
+                            Some(waiters),
+                            Some((Reservation(path.to_owned()), result)),
+                        )
+                    }
+                };
+                let Some(waiters) = waiters else {
+                    // A different operation holds the path. Retry within our original budget.
+                    let _ = rx.changed().await;
+                    continue;
+                };
+                if let Some((slot, result)) = start {
+                    let cancelled = waiters.0.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let value = if cancelled.load(Ordering::Relaxed) {
+                            None
+                        } else {
+                            operation(&slot.0, &cancelled).map(|v| Arc::new(v) as Arc<_>)
+                        };
+                        drop(slot);
+                        let _ = result.send(value);
+                    });
+                }
+                rx.changed().await.ok()?;
+                return rx.borrow().as_ref()?.downcast_ref::<T>().cloned();
+            }
+        })
+        .await
+        .ok()?
+    }
+
     async fn resolve(&self, path: &Path) -> Option<PathBuf> {
-        tokio::time::timeout(self.timeout, tokio::fs::canonicalize(path))
-            .await
-            .ok()?
-            .ok()
+        self.call(path, |p, _| fs::canonicalize(p).ok()).await
     }
 
     async fn metadata(&self, path: &Path) -> Option<fs::Metadata> {
-        tokio::time::timeout(self.timeout, tokio::fs::metadata(path))
-            .await
-            .ok()?
-            .ok()
+        self.call(path, |p, _| fs::metadata(p).ok()).await
     }
 }
 
@@ -71,7 +170,7 @@ pub(crate) async fn handle(
     home: PathBuf,
     request: DirectorySuggestionsRequest,
 ) -> DirectorySuggestionsResponse {
-    handle_with_fs(home, request, SEARCH_FS).await
+    handle_with_fs(home, request, SearchFs::default()).await
 }
 
 async fn handle_with_fs(
@@ -82,6 +181,7 @@ async fn handle_with_fs(
     let progress = Arc::new(Mutex::new(Some(Progress::default())));
     let worker_progress = Arc::clone(&progress);
     let worker_request = request.clone();
+    let cancelled = filesystem.cancelled.clone();
     let worker = tokio::spawn(async move {
         search(
             &worker_request,
@@ -92,7 +192,14 @@ async fn handle_with_fs(
         )
         .await
     });
-    finish_search(request, &progress, worker, Duration::from_secs(5)).await
+    finish_search(
+        request,
+        &progress,
+        worker,
+        cancelled,
+        Duration::from_secs(5),
+    )
+    .await
 }
 
 #[derive(Default)]
@@ -107,10 +214,19 @@ async fn finish_search(
     request: DirectorySuggestionsRequest,
     progress: &SharedProgress,
     worker: tokio::task::JoinHandle<Option<()>>,
+    cancelled: Arc<AtomicBool>,
     deadline: Duration,
 ) -> DirectorySuggestionsResponse {
+    struct CancelOnDrop(Arc<AtomicBool>, tokio::task::AbortHandle);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+            self.1.abort();
+        }
+    }
+    let guard = CancelOnDrop(cancelled, worker.abort_handle());
     let outcome = tokio::time::timeout(deadline, worker).await;
-    // Taking the snapshot also stops the walk once any pending filesystem read returns.
+    drop(guard);
     let found = progress.lock().unwrap().take().unwrap();
     if let Ok(Err(_)) = outcome {
         return DirectorySuggestionsResponse {
@@ -392,10 +508,14 @@ async fn search(
         }
     }
     if workspace {
-        let root = search.root.clone();
-        search.ignored = tokio::task::spawn_blocking(move || ignored_paths(&root))
-            .await
-            .ok()?;
+        // Git has its own process timeout and remains subject to the overall deadline.
+        let git = SearchFs {
+            timeout: Duration::from_secs(10),
+            ..search.fs.clone()
+        };
+        search.ignored = git
+            .call(&search.root, |root, _| Some(ignored_paths(root)))
+            .await?;
     }
     let mut tree = Branch::new(start, 0);
     let query = query.to_lowercase();
@@ -461,14 +581,7 @@ async fn listing(parent: &Path, filesystem: &SearchFs) -> Option<Arc<Listing>> {
         }
         stamp
     };
-    let path = parent.to_owned();
-    let read = filesystem.read;
-    // Like upstream readdir with file types, bound the entire directory enumeration.
-    let task = tokio::task::spawn_blocking(move || read(&path));
-    let mut children = tokio::time::timeout(filesystem.timeout, task)
-        .await
-        .ok()?
-        .ok()??;
+    let mut children = filesystem.call(parent, filesystem.read).await?;
     children.sort_by(|a, b| collator().compare(&a.0, &b.0));
     let listing = Arc::new(Listing {
         #[cfg(unix)]
@@ -483,17 +596,24 @@ async fn listing(parent: &Path, filesystem: &SearchFs) -> Option<Arc<Listing>> {
     Some(listing)
 }
 
-fn read_children(parent: &Path) -> Option<Children> {
+fn read_children(parent: &Path, cancelled: &AtomicBool) -> Option<Children> {
     let mut children = Vec::new();
-    for entry in fs::read_dir(parent).ok()? {
+    let mut entries = fs::read_dir(parent).ok()?;
+    while !cancelled.load(Ordering::Relaxed) {
+        let Some(entry) = entries.next() else {
+            return Some(children);
+        };
         let entry = entry.ok()?;
+        if cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
         if let (Ok(name), Ok(kind)) = (entry.file_name().into_string(), entry.file_type())
             && (kind.is_dir() || kind.is_file() || kind.is_symlink())
         {
             children.push((name, kind));
         }
     }
-    Some(children)
+    None
 }
 
 // Give each sibling subtree one turn per round, recursively, so a large
@@ -529,6 +649,9 @@ impl Branch {
         }
         let (parent, entries, index) = self.children.as_mut()?;
         while let Some((name, meta)) = entries.children.get(*index) {
+            if search.fs.cancelled.load(Ordering::Relaxed) {
+                return None;
+            }
             *index += 1;
             let path = parent.join(name);
             let dir = if meta.is_symlink() {
@@ -871,6 +994,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn overlapping_searches_share_daemon_home_lookup() {
+        let state = tempdir().unwrap();
+        let home = state.path().to_owned();
+        let roots = [tempdir().unwrap(), tempdir().unwrap()];
+        for root in &roots {
+            fs::write(root.path().join("needle.txt"), "").unwrap();
+        }
+
+        // Hold one canonicalization until both searches subscribe to that task.
+        let filesystem = SearchFs::default();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let mut lookup = Box::pin(filesystem.call(&home, move |path, _| {
+            started.send(()).unwrap();
+            wait.recv().ok()?;
+            fs::canonicalize(path).ok()
+        }));
+        tokio::select! {
+            result = &mut lookup => panic!("unexpected completion: {result:?}"),
+            result = ready => result.unwrap(),
+        }
+        let searches = roots
+            .each_ref()
+            .map(|root| tokio::spawn(handle(home.clone(), request(root.path(), "needle"))));
+        tokio::time::timeout(filesystem.timeout, async {
+            while IN_FLIGHT.lock().unwrap()[&home].result.receiver_count() != 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        release.send(()).unwrap();
+        assert!(lookup.await.is_some());
+        for search in searches {
+            let result = search.await.unwrap();
+            assert_eq!(result.entries.len(), 1);
+            assert_eq!(result.entries[0].path, "needle.txt");
+        }
+    }
+
+    #[tokio::test]
+    async fn timed_out_call_keeps_path_reserved_until_return() {
+        let root = tempdir().unwrap();
+        let fs = SearchFs::default();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let mut call = Box::pin(fs.call(root.path(), move |_, _| {
+            started.send(()).unwrap();
+            wait.recv().ok()
+        }));
+        tokio::select! {
+            result = &mut call => panic!("unexpected completion: {result:?}"),
+            result = ready => result.unwrap(),
+        }
+        assert!(tokio::time::timeout(Duration::ZERO, call).await.is_err());
+        let retry = SearchFs::default().metadata(root.path()).await;
+        release.send(()).unwrap();
+        assert!(retry.is_none());
+    }
+
+    #[tokio::test]
+    async fn deadline_prevents_followup_filesystem_calls() {
+        let root = tempdir().unwrap();
+        let fs = SearchFs::default();
+        let progress = Mutex::new(Some(Progress::default()));
+        let worker = tokio::spawn(std::future::pending());
+        finish_search(
+            request(root.path(), ""),
+            &progress,
+            worker,
+            fs.cancelled.clone(),
+            Duration::ZERO,
+        )
+        .await;
+        assert!(fs.resolve(root.path()).await.is_none());
+        assert!(fs.metadata(root.path()).await.is_none());
+        assert!(fs.call(root.path(), fs.read).await.is_none());
+    }
+
+    #[tokio::test]
     async fn stalled_read_skips_to_healthy_sibling() {
         let root = tempdir().unwrap();
         let state = tempdir().unwrap();
@@ -881,12 +1084,13 @@ mod tests {
         }
         let filesystem = SearchFs {
             timeout: Duration::from_millis(100),
-            read: |path| {
+            read: |path, cancelled| {
                 if path.ends_with("a-stalled") {
                     std::thread::sleep(Duration::from_millis(500));
                 }
-                read_children(path)
+                read_children(path, cancelled)
             },
+            ..SearchFs::default()
         };
         let result = tokio::time::timeout(
             Duration::from_secs(4),
@@ -912,12 +1116,12 @@ mod tests {
         let mut req = request(root.path(), "foo");
         req.limit = Some(1);
         let progress = Mutex::new(Some(Progress::default()));
-        search(&req, state.path(), None, &progress, SEARCH_FS)
+        search(&req, state.path(), None, &progress, SearchFs::default())
             .await
             .unwrap();
         // Model a walk stalled on the next read after publishing two matches.
         let worker = tokio::spawn(std::future::pending());
-        let result = finish_search(req, &progress, worker, Duration::ZERO).await;
+        let result = finish_search(req, &progress, worker, Arc::default(), Duration::ZERO).await;
         assert_eq!(result.directories, ["foo"]);
         assert!(progress.lock().unwrap().is_none());
     }
@@ -932,7 +1136,7 @@ mod tests {
             .enable_time()
             .build()
             .unwrap()
-            .block_on(search(&req, state, home, &progress, SEARCH_FS));
+            .block_on(search(&req, state, home, &progress, SearchFs::default()));
         response(req, progress.into_inner().unwrap().unwrap())
     }
 

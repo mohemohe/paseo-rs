@@ -111,12 +111,22 @@ fn agent_url(server: &str, agent: &str) -> String {
     )
 }
 
+fn macos_app_candidates(applications: &Path) -> [PathBuf; 2] {
+    ["Paseo.rs.app", "Paseo.app"].map(|name| applications.join(name))
+}
+
 fn desktop_app() -> Option<PathBuf> {
     let (system, user): (&[&str], Option<PathBuf>) = match std::env::consts::OS {
-        "macos" => (
-            &["/Applications/Paseo.app"],
-            std::env::home_dir().map(|p| p.join("Applications/Paseo.app")),
-        ),
+        "macos" => {
+            return macos_app_candidates(Path::new("/Applications"))
+                .into_iter()
+                .chain(
+                    std::env::home_dir()
+                        .into_iter()
+                        .flat_map(|home| macos_app_candidates(&home.join("Applications"))),
+                )
+                .find(|path| path.exists());
+        }
         "linux" => (
             &["/usr/bin/Paseo", "/opt/Paseo/Paseo"],
             std::env::home_dir().map(|p| p.join("Applications/Paseo.AppImage")),
@@ -642,6 +652,15 @@ mod tests {
         assert_eq!(
             agent_url("Az09", "-_.!~*'()"),
             "paseo://h/Az09/agent/-_.!~*'()"
+        );
+    }
+
+    #[test]
+    fn macos_prefers_rust_bundle_before_upstream() {
+        let apps = Path::new("Applications");
+        assert_eq!(
+            macos_app_candidates(apps),
+            [apps.join("Paseo.rs.app"), apps.join("Paseo.app")]
         );
     }
 
