@@ -501,14 +501,14 @@ fn parse_partial_version(input: &str) -> Result<PartialVersion, String> {
         return Err("missing version".to_owned());
     }
 
-    let (without_build, had_build) = if let Some((version, build)) = input.split_once('+') {
+    let without_build = if let Some((version, build)) = input.split_once('+') {
         if build.is_empty() {
             return Err("build metadata is empty".to_owned());
         }
         BuildMetadata::new(build).map_err(|error| format!("invalid build metadata: {error}"))?;
-        (version, true)
+        version
     } else {
-        (input, false)
+        input
     };
     let (core, prerelease) = if let Some((version, prerelease)) = without_build.split_once('-') {
         if prerelease.is_empty() {
@@ -541,8 +541,8 @@ fn parse_partial_version(input: &str) -> Result<PartialVersion, String> {
         return Err("numeric patch cannot follow a wildcard minor version".to_owned());
     }
     let full = major.number().is_some() && minor.number().is_some() && patch.number().is_some();
-    if (!prerelease.is_empty() || had_build) && !full {
-        return Err("prerelease and build metadata require a full version".to_owned());
+    if !prerelease.is_empty() && !full {
+        return Err("prerelease requires a full version".to_owned());
     }
     Ok(PartialVersion {
         major,
@@ -953,6 +953,30 @@ mod tests {
         assert!(!requirement("<0.21.1").matches_app_version(&beta));
         assert!(requirement(">=0.21.1-beta.0 <0.21.1").matches_app_version(&beta));
         assert!(SemverRequirement::parse_npm("a,b").is_err());
+    }
+
+    #[test]
+    fn wildcard_build_metadata_does_not_change_app_matching() {
+        for source in ["1.2.x+build", "1.2.X+ci.42", "1.2.*+build"] {
+            let range = requirement(source);
+            assert!(range.matches_app_version(&Version::parse("1.2.3-beta.1").unwrap()));
+            assert!(range.matches_app_version(&Version::new(1, 2, 0)));
+            assert!(!range.matches_app_version(&Version::new(1, 3, 0)));
+        }
+        for source in ["1.x+build", "1+build", "1.2+build", "^1.2+meta"] {
+            let range = requirement(source);
+            let plain = requirement(source.split_once('+').unwrap().0);
+            for version in ["1.0.0", "1.2.0", "1.3.0", "2.0.0"] {
+                assert_eq!(
+                    matches(&range, version),
+                    matches(&plain, version),
+                    "{source} at {version}"
+                );
+            }
+        }
+        for source in ["1.x+", "1+bad..build", "1.2.x+", "1.2.x+bad..build"] {
+            assert!(SemverRequirement::parse_npm(source).is_err());
+        }
     }
 
     #[test]

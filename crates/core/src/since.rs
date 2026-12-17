@@ -1,7 +1,15 @@
-/// Parse an ISO date or timestamp into Unix milliseconds for a `since` filter.
+/// Parse an ISO date, ISO timestamp, or RFC 2822 date into Unix milliseconds for a `since` filter.
 /// Dates use UTC midnight. Zone-less datetimes invoke /bin/date synchronously
 /// to resolve the host's local time, so async callers should use a blocking task.
 pub fn parse_since(raw: &str) -> Option<i64> {
+    parse_iso(raw).or_else(|| {
+        let date = time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc2822)
+            .ok()?;
+        Some(date.unix_timestamp() * 1000)
+    })
+}
+
+fn parse_iso(raw: &str) -> Option<i64> {
     let number = |s: &str| {
         s.bytes()
             .all(|b| b.is_ascii_digit())
@@ -102,4 +110,26 @@ fn local_seconds(local: &str) -> Option<i64> {
         .trim()
         .parse()
         .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_since;
+
+    #[test]
+    fn absolute_dates_respect_offsets() {
+        let midnight = Some(1_767_225_600_000);
+        assert_eq!(parse_since("2026-01-01T00:00:00Z"), midnight);
+        assert_eq!(parse_since("Thu, 01 Jan 2026 00:00:00 GMT"), midnight);
+        assert_eq!(
+            parse_since("Thu, 01 Jan 2026 00:00:00 +0900"),
+            Some(1_767_193_200_000)
+        );
+    }
+
+    #[test]
+    fn rejects_relative_and_invalid_dates() {
+        assert_eq!(parse_since("5m"), None);
+        assert_eq!(parse_since("Thu, 32 Jan 2026 00:00:00 GMT"), None);
+    }
 }

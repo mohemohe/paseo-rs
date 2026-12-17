@@ -1,7 +1,7 @@
 use super::{connect, projected_page, resolve_agent};
 use crate::{
     client::{ClientError, DEFAULT_REQUEST_TIMEOUT, DaemonClient, Liveness, new_request_id},
-    commands::agent_support::format_activity,
+    commands::agent_activity::{format_activity, project},
     home::GlobalOptions,
     output::{CliError, OutputFormat, print_json},
 };
@@ -299,55 +299,6 @@ fn select(mut items: Vec<Item>, opts: &Options, default: usize) -> Vec<Item> {
     let start = items.len().saturating_sub(opts.tail.unwrap_or(default));
     items.drain(..start);
     items
-}
-
-// Re-project after filters remove intervening rows, before applying the human tail.
-fn project(items: Vec<Item>) -> Vec<Item> {
-    let mut rows: Vec<Item> = Vec::new();
-    let mut identities = HashMap::new();
-    for item in items {
-        let identity = match &item {
-            Item::ToolCall { call_id, .. } => Some(call_id.clone()),
-            Item::Plugin { plugin_id, id, .. } => Some(format!("{}/{id}", plugin_id.as_str())),
-            _ => None,
-        };
-        if let Some(key) = identity {
-            let index = *identities.entry(key).or_insert(rows.len());
-            if index < rows.len() {
-                rows[index] = item;
-                continue;
-            }
-        }
-        match &item {
-            Item::AssistantMessage { text, message_id } => {
-                let previous = if message_id.is_some() {
-                    rows.iter_mut()
-                        .rev()
-                        .find(|i| !matches!(i, Item::UserMessage { .. }))
-                } else {
-                    rows.last_mut()
-                };
-                if let Some(Item::AssistantMessage {
-                    text: prev,
-                    message_id: id,
-                }) = previous
-                    && (message_id.is_none() || message_id == id)
-                {
-                    prev.push_str(text);
-                    continue;
-                }
-            }
-            Item::Reasoning { text } => {
-                if let Some(Item::Reasoning { text: prev }) = rows.last_mut() {
-                    prev.push_str(text);
-                    continue;
-                }
-            }
-            _ => {}
-        }
-        rows.push(item);
-    }
-    rows
 }
 
 #[derive(Default)]

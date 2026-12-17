@@ -1,3 +1,5 @@
+#[cfg(unix)]
+use crate::services::plugin::supervisor::test_host;
 use std::{fs, sync::Arc, time::Duration};
 
 use serde_json::json;
@@ -46,7 +48,10 @@ async fn in_process_agent_tools() {
 #[cfg(unix)]
 #[tokio::test]
 async fn supervised_agent_tools() {
-    exercise_service(PluginRuntimeController::default()).await;
+    let Some(host) = test_host("supervised_agent_tools") else {
+        return;
+    };
+    exercise_service(PluginRuntimeController::with_test_host(host)).await;
 }
 
 async fn exercise_service(runtime: PluginRuntimeController) {

@@ -226,6 +226,14 @@ impl Default for PluginRuntimeController {
 }
 
 impl PluginRuntimeController {
+    #[cfg(all(test, unix))]
+    pub(super) fn with_test_host(path: std::path::PathBuf) -> Self {
+        Self {
+            host: Host::Search(vec![path]),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn new(
         events: Arc<EventSources>,
         agent: Option<crate::services::agent::AgentService>,

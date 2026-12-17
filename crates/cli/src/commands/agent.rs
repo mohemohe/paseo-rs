@@ -2110,7 +2110,7 @@ async fn recent_activity(client: &mut DaemonClient, id: &str) -> Option<String> 
     let page = projected_page(client, id, None, 0, Duration::from_secs(2))
         .await
         .ok()?;
-    format_recent_activity(&page.entries)
+    Some(format_recent_activity(page.entries))
 }
 
 async fn projected_page(
