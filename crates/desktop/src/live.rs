@@ -182,6 +182,8 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 crate::import_session::disconnected(state);
                 state.attention.disconnected();
                 state.support.disconnected();
+                state.provider_settings.busy = false;
+                state.provider_settings.awaiting_refresh = false;
                 state.connection = ConnectionStatus::Disconnected {
                     reason: stopped.to_owned(),
                 };
@@ -563,19 +565,23 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 }
             }
             BridgeEvent::HostProviders {
+                generation,
                 server_id,
                 entries,
                 config,
             } => {
                 if state.settings_target_server_id() == Some(&server_id) {
-                    // Snapshot reads (including pushes) never complete a write.
-                    // HostProviderChange owns the editor until the save settles.
-                    if state.provider_settings.busy {
+                    let settings = &mut state.provider_settings;
+                    if generation != state.provider_generation
+                        || (settings.busy && !settings.awaiting_refresh)
+                    {
                         continue;
                     }
+                    settings.awaiting_refresh = false;
+                    settings.busy = false;
                     match config {
-                        Ok(config) => state.provider_settings.config = Some(config),
-                        Err(error) => state.provider_settings.error = Some(error),
+                        Ok(config) => settings.config = Some(config),
+                        Err(error) => settings.error = Some(error),
                     }
                     state.host_providers = Some(entries);
                 }
@@ -593,9 +599,11 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             } => {
                 if state.settings_target_server_id() == Some(&server_id) {
                     let settings = &mut state.provider_settings;
-                    settings.busy = false;
                     match result {
-                        Err(error) => settings.error = Some(error),
+                        Err(error) => {
+                            settings.busy = false;
+                            settings.error = Some(error);
+                        }
                         Ok(config) => {
                             if let Some(config) = config {
                                 if let Some(id) = &settings.selected
@@ -615,12 +623,15 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                             if removed {
                                 settings.select(None);
                             }
-                            if !state.settings_online()
-                                || !crate::state::send_host_command(
-                                    state,
-                                    BridgeCommand::FetchHostProviders { server_id },
-                                )
+                            // Reads dispatched before acknowledgement can still contain the old array.
+                            state.provider_generation += 1;
+                            if state.settings_online()
+                                && crate::state::fetch_host_providers(state, server_id)
                             {
+                                state.provider_settings.awaiting_refresh = true;
+                                state.provider_settings.busy = true;
+                            } else {
+                                state.provider_settings.busy = false;
                                 state.provider_settings.error = Some(
                                     tr(state.settings.lang(), "ホストが利用できません").into(),
                                 );
@@ -649,6 +660,8 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     crate::import_session::disconnected(state);
                     state.attention.disconnected();
                     state.support.disconnected();
+                    state.provider_settings.busy = false;
+                    state.provider_settings.awaiting_refresh = false;
                     state.confirm_restart = false;
                 }
                 if connected {
@@ -1042,12 +1055,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 // Pushes can be cwd-specific or hash-only. Fetch the host-wide snapshot
                 // without resetting the settings editor or clearing the previous entries.
                 if state.settings_target_server_id() == Some(&server_id) {
-                    crate::state::send_host_command(
-                        state,
-                        BridgeCommand::FetchHostProviders {
-                            server_id: server_id.clone(),
-                        },
-                    );
+                    crate::state::fetch_host_providers(state, server_id.clone());
                 }
                 composer::catalog_update(state, &server_id, *payload)
             }
@@ -1532,7 +1540,7 @@ mod host_tests {
             poll(state, 0.0, tx);
         });
         assert!(requests.try_iter().any(|command| matches!(
-            command, BridgeCommand::FetchHostProviders { server_id } if server_id == "manager"
+            command, BridgeCommand::FetchHostProviders { server_id, .. } if server_id == "manager"
         )));
         let providers = rt.state.host_providers.as_ref().unwrap().as_ref().unwrap();
         assert!(providers.iter().any(|provider| provider.id == "claude"));
@@ -1657,7 +1665,7 @@ mod host_tests {
             poll(state, 0.0, tx);
         });
         assert!(requests.try_iter().any(|command| matches!(
-            command, BridgeCommand::FetchHostProviders { server_id } if server_id == "server"
+            command, BridgeCommand::FetchHostProviders { server_id, .. } if server_id == "server"
         )));
     }
 
@@ -1684,6 +1692,7 @@ mod host_tests {
         };
         deliver(&mut rt, BridgeEvent::ServerInfo(info.clone()));
         let response = |id: &str| BridgeEvent::HostProviders {
+            generation: 0,
             server_id: id.into(),
             entries: snapshot.clone(),
             config: Ok(serde_json::json!({})),

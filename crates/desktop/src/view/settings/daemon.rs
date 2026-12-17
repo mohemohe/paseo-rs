@@ -642,6 +642,7 @@ mod tests {
         assert_eq!(
             next().unwrap(),
             BridgeCommand::FetchHostProviders {
+                generation: 0,
                 server_id: "test-host".into()
             }
         );
@@ -656,20 +657,22 @@ mod tests {
         assert_eq!(
             next().unwrap(),
             BridgeCommand::FetchHostProviders {
+                generation: 0,
                 server_id: id.clone()
             }
         );
 
         let mut mock = State::default();
         crate::state::request_host_providers(&mut mock);
-        let response = |server_id: String| BridgeEvent::HostProviders {
+        let response = |server_id: String, generation| BridgeEvent::HostProviders {
+            generation,
             server_id,
             entries: mock.host_providers.clone().unwrap(),
             config: Ok(serde_json::json!({"claude": {}})),
         };
-        deliver(&mut rt, response("test-host".into()));
+        deliver(&mut rt, response("test-host".into(), 0));
         assert!(rt.state.host_providers.is_none());
-        deliver(&mut rt, response(id.clone()));
+        deliver(&mut rt, response(id.clone(), 0));
         rt.click("settings-provider-claude");
         rt.click("provider-enabled");
         assert!(
@@ -685,7 +688,7 @@ mod tests {
         );
         assert!(rt.state.provider_settings.busy);
         assert!(next().is_none());
-        deliver(&mut rt, response(id.clone()));
+        deliver(&mut rt, response(id.clone(), 0));
         assert!(rt.state.provider_settings.busy);
         deliver(
             &mut rt,
@@ -695,13 +698,16 @@ mod tests {
                 removed: false,
             },
         );
-        assert!(!rt.state.provider_settings.busy);
+        assert!(rt.state.provider_settings.busy);
         assert_eq!(
             next().unwrap(),
             BridgeCommand::FetchHostProviders {
+                generation: 1,
                 server_id: id.clone()
             }
         );
+        deliver(&mut rt, response(id.clone(), 1));
+        assert!(!rt.state.provider_settings.busy);
         rt.click("provider-refresh");
         assert_eq!(
             next().unwrap(),
@@ -798,7 +804,7 @@ mod tests {
         assert_eq!(rt.state.managed_host, None);
         assert!(rt.state.host_name.text.is_empty());
         assert!(rt.find("settings-daemon-update").is_none());
-        deliver(&mut rt, response(id.clone()));
+        deliver(&mut rt, response(id.clone(), 0));
         deliver(
             &mut rt,
             BridgeEvent::HostDaemonConfig {

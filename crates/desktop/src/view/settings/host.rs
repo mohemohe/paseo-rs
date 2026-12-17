@@ -347,6 +347,7 @@ mod tests {
         assert_eq!(
             rx.try_recv().unwrap(),
             BridgeCommand::FetchHostProviders {
+                generation: 0,
                 server_id: offline_id
             }
         );

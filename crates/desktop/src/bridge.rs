@@ -670,6 +670,7 @@ pub enum BridgeCommand {
         enabled: bool,
     },
     FetchHostProviders {
+        generation: u64,
         server_id: String,
     },
     FetchHostProviderControls {
@@ -2314,6 +2315,7 @@ pub enum BridgeEvent {
         config: Result<Value, String>,
     },
     HostProviders {
+        generation: u64,
         server_id: String,
         entries: Result<Vec<crate::state::HostProviderView>, String>,
         config: Result<serde_json::Value, String>,
@@ -5025,7 +5027,11 @@ fn drain_disconnected_commands(
                         request_id,
                         result: Err(message),
                     },
-                    BridgeCommand::FetchHostProviders { server_id } => BridgeEvent::HostProviders {
+                    BridgeCommand::FetchHostProviders {
+                        server_id,
+                        generation,
+                    } => BridgeEvent::HostProviders {
+                        generation,
                         server_id,
                         entries: Err(message.clone()),
                         config: Err(message),
@@ -5556,7 +5562,10 @@ async fn settings_command(connector: &ComposerConnector, command: BridgeCommand)
             request_id,
             draft_config,
         } => host_profiles::fetch(connector, server_id, request_id, draft_config).await,
-        BridgeCommand::FetchHostProviders { server_id } => {
+        BridgeCommand::FetchHostProviders {
+            server_id,
+            generation,
+        } => {
             let (entries, config) = match host_client(connector, &server_id).await {
                 Ok(mut client) => {
                     let entries = host_providers(&connector.lang, &mut client).await;
@@ -5570,6 +5579,7 @@ async fn settings_command(connector: &ComposerConnector, command: BridgeCommand)
                 Err(error) => (Err(error.clone()), Err(error)),
             };
             BridgeEvent::HostProviders {
+                generation,
                 server_id,
                 entries,
                 config,

@@ -1548,6 +1548,7 @@ pub struct State {
     pub(crate) daemon_action: DaemonAction,
     /// Set by the restart acknowledgement while waiting for a fresh handshake.
     pub(crate) restart_deadline: Option<std::time::Instant>,
+    pub(crate) provider_generation: u64,
     pub(crate) provider_settings: ProviderSettings,
     pub host_providers: Option<Result<Vec<HostProviderView>, String>>,
     pub(crate) editor_icons: BTreeMap<String, rune::Image>,
@@ -1966,6 +1967,7 @@ impl Default for State {
             confirm_restart: false,
             daemon_action: DaemonAction::Idle,
             restart_deadline: None,
+            provider_generation: 0,
             provider_settings: ProviderSettings::default(),
             host_providers: None,
             editor_icons: BTreeMap::new(),
@@ -5138,6 +5140,7 @@ pub(crate) struct ProviderSettings {
     pub config: Option<serde_json::Value>,
     pub error: Option<String>,
     pub busy: bool,
+    pub awaiting_refresh: bool,
     pub confirm_remove: bool,
     pub model_id: TextEdit,
     pub model_label: TextEdit,
@@ -5155,7 +5158,7 @@ impl ProviderSettings {
 pub(crate) fn request_host_providers(state: &mut State) {
     state.provider_settings = ProviderSettings::default();
     state.host_providers = None;
-    fetch_host_providers(state);
+    load_host_providers(state);
 }
 
 /// Reconnects keep the editor for the current host. Host switches reset it separately.
@@ -5163,10 +5166,20 @@ pub(crate) fn refresh_host_providers(state: &mut State) {
     if state.managed_host.is_some() {
         state.request_remote_settings(None);
     }
-    fetch_host_providers(state);
+    load_host_providers(state);
 }
 
-fn fetch_host_providers(state: &mut State) {
+pub(crate) fn fetch_host_providers(state: &State, server_id: String) -> bool {
+    send_host_command(
+        state,
+        BridgeCommand::FetchHostProviders {
+            server_id,
+            generation: state.provider_generation,
+        },
+    )
+}
+
+fn load_host_providers(state: &mut State) {
     state.host_providers = if !state.live_mode {
         state.provider_settings.config = Some(serde_json::json!({}));
         Some(Ok(vec![HostProviderView {
@@ -5182,7 +5195,7 @@ fn fetch_host_providers(state: &mut State) {
         }]))
     } else if let Some(server_id) = state.settings_target_server_id().map(str::to_owned)
         && state.settings_online()
-        && send_host_command(state, BridgeCommand::FetchHostProviders { server_id })
+        && fetch_host_providers(state, server_id)
     {
         // Keep the current detail rendered until the new snapshot arrives.
         return;
@@ -5685,6 +5698,7 @@ mod host_tests {
         assert_eq!(
             received.try_recv().unwrap(),
             BridgeCommand::FetchHostProviders {
+                generation: 0,
                 server_id: "test".into()
             }
         );

@@ -3065,14 +3065,20 @@ fn hosts_button_add_opens_form() {
 #[test]
 fn t3_provider_push_cannot_finish_save() {
     use crate::bridge::BridgeEvent;
-    let (mut state, commands) = live_state();
+    let mut state = State::default();
+    let (tx, commands) = std::sync::mpsc::channel();
+    crate::scenes::provider_detail_scene(&mut state);
+    state.live_mode = true;
+    state.bridge_commands = Some(tx);
+    let entries = state.host_providers.clone().unwrap();
     state.server_info.get_or_insert_default().server_id = "here".into();
     let (events, incoming) = std::sync::mpsc::channel();
     state.bridge_events = Some(incoming);
     state.provider_settings.busy = true;
     state.provider_settings.config = Some(serde_json::json!({"draft":true}));
-    let mut rt = runtime(state);
-    let mut deliver = |event| {
+    let mut rt = Runtime::new(state, crate::view, (1280., 1100.), Env::new(true, 1.));
+    rt.frame(0.0);
+    let deliver = |rt: &mut Runtime<State>, event| {
         events.send(event).unwrap();
         rt.update(|state, tx| {
             crate::live::poll(state, 0.0, tx);
@@ -3082,36 +3088,86 @@ fn t3_provider_push_cannot_finish_save() {
             rt.state.provider_settings.config.clone(),
         )
     };
-    deliver(BridgeEvent::ProvidersUpdated {
-        server_id: "here".into(),
-        payload: Box::new(paseo_protocol::ProvidersSnapshotUpdatePayload {
-            subscription_id: None,
-            cwd: None,
-            entries: vec![],
-            compact_snapshot: None,
-            snapshot_hash: Some("changed".into()),
-            fetched_at: None,
-            generated_at: "now".into(),
-        }),
-    });
-    assert!(commands.try_iter().any(|command| matches!(command,
-        BridgeCommand::FetchHostProviders { server_id } if server_id == "here")));
-    assert_eq!(
-        deliver(BridgeEvent::HostProviders {
+    deliver(
+        &mut rt,
+        BridgeEvent::ProvidersUpdated {
             server_id: "here".into(),
-            entries: Ok(vec![]),
-            config: Ok(serde_json::json!({})),
-        }),
+            payload: Box::new(paseo_protocol::ProvidersSnapshotUpdatePayload {
+                subscription_id: None,
+                cwd: None,
+                entries: vec![],
+                compact_snapshot: None,
+                snapshot_hash: Some("changed".into()),
+                fetched_at: None,
+                generated_at: "now".into(),
+            }),
+        },
+    );
+    let fetch_generation = || {
+        commands
+            .try_iter()
+            .find_map(|command| match command {
+                BridgeCommand::FetchHostProviders {
+                    server_id,
+                    generation,
+                } if server_id == "here" => Some(generation),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let old = fetch_generation();
+    let snapshot = |generation, config| BridgeEvent::HostProviders {
+        server_id: "here".into(),
+        generation,
+        entries: entries.clone(),
+        config,
+    };
+    let stale = || snapshot(old, Ok(serde_json::json!({"studio":{}})));
+    assert_eq!(
+        deliver(&mut rt, stale()),
         (true, Some(serde_json::json!({"draft":true})))
     );
+    let saved = serde_json::json!({"studio":{"additionalModels":[{"id":"saved","label":"Saved"}]}});
+    let ack = || BridgeEvent::HostProviderChange {
+        server_id: "here".into(),
+        result: Ok(Some(saved.clone())),
+        removed: false,
+    };
+    assert_eq!(deliver(&mut rt, ack()), (true, Some(saved.clone())));
+    let fresh = fetch_generation();
+    assert!(fresh > old);
+    assert_eq!(deliver(&mut rt, stale()), (true, Some(saved.clone())));
     assert_eq!(
-        deliver(BridgeEvent::HostProviderChange {
-            server_id: "here".into(),
-            result: Ok(Some(serde_json::json!({"saved":true}))),
-            removed: false,
-        }),
-        (false, Some(serde_json::json!({"saved":true})))
+        deliver(&mut rt, snapshot(fresh, Ok(saved.clone()))),
+        (false, Some(saved.clone()))
     );
+    assert_eq!(deliver(&mut rt, stale()), (false, Some(saved.clone())));
+
+    rt.update(|s, _| s.provider_settings.model_id = rune::TextEdit::new("next"));
+    rt.frame(0.0);
+    rt.click("add-model");
+    let patch = commands
+        .try_iter()
+        .find_map(|command| match command {
+            BridgeCommand::PatchHostProviders { patch, .. } => {
+                Some(serde_json::to_value(patch).unwrap())
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        patch["providers"]["studio"]["additionalModels"],
+        serde_json::json!([{"id":"saved","label":"Saved"},{"id":"next","label":"next"}])
+    );
+    let config = patch["providers"].clone();
+    let change = BridgeEvent::HostProviderChange {
+        server_id: "here".into(),
+        result: Ok(Some(config.clone())),
+        removed: false,
+    };
+    assert_eq!(deliver(&mut rt, change), (true, Some(config.clone())));
+    let failed = snapshot(fetch_generation(), Err("offline".into()));
+    assert_eq!(deliver(&mut rt, failed), (false, Some(config)));
 }
 
 #[test]
