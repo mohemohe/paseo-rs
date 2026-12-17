@@ -38,38 +38,45 @@ fn trigger(key: String, label: &str, glyph: &'static Icon, open: bool, t: &Theme
 pub(super) fn fork_menu(
     state: &State,
     key: &str,
-    agent_id: &str,
+    session: super::SessionPane<'_>,
     t: &Theme,
     layer: &mut Vec<El>,
 ) -> El {
     let lang = state.settings.lang();
     let fork = tr(lang, FORK);
-    let open = matches!(&state.turn_overlay, TurnOverlay::Fork(active) if active == key);
+    let agent_id = session.agent_id;
+    // Two panes can share a turn key (e.g. `stream-indicator-pending` with no rows yet).
+    // Scope the overlay and element keys by pane, but keep `key` for the fork lookup.
+    let menu_key = session.key(key);
+    let open = matches!(&state.turn_overlay, TurnOverlay::Fork(active) if active == &menu_key);
     let pending = state.pending_fork.as_ref().map(|fork| fork.target);
-    let mut button = trigger(format!("{key}-fork"), fork, &icons::SPLIT, open, t);
+    let mut button = trigger(format!("{menu_key}-fork"), fork, &icons::SPLIT, open, t);
     if pending.is_some() {
         button = button.disabled(true).opacity(0.5);
     } else {
-        let footer = key.to_owned();
+        let menu_key = menu_key.clone();
         button = button.on_press(move |state: &mut State| {
             state.turn_overlay = if open {
                 TurnOverlay::Closed
             } else {
-                TurnOverlay::Fork(footer.clone())
+                TurnOverlay::Fork(menu_key.clone())
             };
         });
         if !open {
             button = button.help(fork).help_above().help_delay(0.25);
         }
     }
-    let mut menu = Menu::new(format!("{key}-fork-menu"))
+    let owner = menu_key.clone();
+    let mut menu = Menu::new(format!("{menu_key}-fork-menu"))
         .label(fork)
         .trigger(button)
         .open(open)
         .min_width(220.0)
         .placement(Placement::BottomStart)
-        .on_close(|state: &mut State| {
-            if state.pending_fork.is_none() {
+        .on_close(move |state: &mut State| {
+            if state.pending_fork.is_none()
+                && matches!(&state.turn_overlay, TurnOverlay::Fork(active) if active == &owner)
+            {
                 state.turn_overlay.dismiss();
             }
         });
@@ -91,7 +98,7 @@ pub(super) fn fork_menu(
             };
             menu = menu.item(
                 MenuItem::new(label)
-                    .key(format!("{key}-fork-{suffix}"))
+                    .key(format!("{menu_key}-fork-{suffix}"))
                     .lead(leading)
                     .disabled(pending.is_some() && pending != Some(target))
                     .on_select(move |state: &mut State| {

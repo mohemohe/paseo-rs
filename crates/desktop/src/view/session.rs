@@ -2466,7 +2466,7 @@ fn turn_footer(
         content.push_child(turn_actions::fork_menu(
             state,
             &footer.key,
-            session.agent_id,
+            session,
             t,
             layer,
         ));
@@ -2595,13 +2595,7 @@ fn running_indicator(
         .center_y()
         .child(synced_loader(lang, metrics::ICON_SM, t.foreground).ml(-2.0));
     if session.interactive && session.child.is_none() {
-        content.push_child(turn_actions::fork_menu(
-            state,
-            key,
-            session.agent_id,
-            t,
-            layer,
-        ));
+        content.push_child(turn_actions::fork_menu(state, key, session, t, layer));
     }
     // Mock mode draws no elapsed time: its scenes must not depend on the wall clock.
     if let Some(started) = started_ms.filter(|_| state.live_mode) {
@@ -2787,7 +2781,7 @@ mod tests {
         let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
         rt.frame(0.0);
         rt.settle_all();
-        let footer = "turn-footer-review-reply";
+        let footer = "pane-0-turn-footer-review-reply";
         rt.click(&format!("{footer}-fork"));
         rt.settle_all();
         rt.frame(0.0);
@@ -2893,7 +2887,7 @@ mod tests {
         assert_eq!(rt.state.selected_agent, "agent-claude");
         press(&mut rt, "permission-approve-12:agent-review-perm-review");
         assert_eq!(rt.state.selected_agent, "agent-claude");
-        let footer = "turn-footer-review-reply";
+        let footer = "pane-0-turn-footer-review-reply";
         press(&mut rt, &format!("{footer}-fork"));
         assert_eq!(rt.state.selected_agent, "agent-claude");
         press(&mut rt, &format!("{footer}-fork-new-tab"));
@@ -2920,6 +2914,56 @@ mod tests {
             } if agent_id == "agent-review"
                 && boundary_message_id.as_deref() == Some("review-message")
         )));
+    }
+
+    #[test]
+    fn fork_menus_in_split_panes_with_pending_indicators_stay_separate() {
+        use crate::bridge::BridgeCommand;
+        use crate::state::PaneDirection::{Left, Right};
+
+        let mut state = State::default();
+        assert!(state.split_pane(Right));
+        assert!(state.focus_adjacent_pane(Left));
+        assert!(state.move_active_tab_to_adjacent_pane(Right));
+        for id in ["agent-review", "agent-claude"] {
+            let agent = state.agent_by_id_mut(id).unwrap();
+            agent.timeline.clear();
+            agent.turn_open = true;
+        }
+        let (commands, received) = std::sync::mpsc::channel();
+        state.bridge_commands = Some(commands);
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        let left = "pane-0-stream-indicator-pending-fork";
+        let right = "pane-1-stream-indicator-pending-fork";
+        assert!(rt.find(left).is_some());
+        assert!(rt.find(right).is_some());
+        rt.click(left);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(
+            rt.find("pane-0-stream-indicator-pending-fork-new-tab")
+                .is_some()
+        );
+        assert!(
+            rt.find("pane-1-stream-indicator-pending-fork-new-tab")
+                .is_none()
+        );
+        rt.click("pane-0-stream-indicator-pending-fork-new-tab");
+        rt.settle_all();
+        let BridgeCommand::ForkContext {
+            agent_id,
+            boundary_cursor,
+            boundary_message_id,
+            ..
+        } = received.try_recv().expect("fork command")
+        else {
+            panic!("expected a fork command");
+        };
+        assert_eq!(agent_id, "agent-review");
+        assert!(boundary_cursor.is_none());
+        assert!(boundary_message_id.is_none());
     }
 
     #[test]
