@@ -2885,7 +2885,9 @@ impl AgentServiceInner {
     async fn dispatch_failed(&self, agent_id: &str, message_id: &str, reason: &'static str) {
         let key = direct_message_receipt_key(agent_id, message_id);
         let mut state = self.state.lock().await;
-        let removed = state.finish_subscriptions.reject(&key);
+        let removed = state
+            .finish_subscriptions
+            .reject_queued(&key, agent_id, message_id);
         if let Some(handoff) = state.queued_handoffs.get_mut(&key) {
             handoff.dispatch_failure = Some(reason);
         }
@@ -7937,6 +7939,13 @@ async fn flush_agent_queue(
                 } else {
                     None
                 };
+                // Activate finish watches at submit, as upstream publishes the prompt before
+                // the run start: a result-only turn settles before the start wait resolves.
+                let watch_turn = steered_turn.as_deref().unwrap_or(&turn_id);
+                for item in &items {
+                    activate_queued_subscription(&inner, agent_id, item.id.lossy(), watch_turn)
+                        .await;
+                }
                 // Mark running before a wait can observe the dispatch as settled, even if
                 // receipt persistence or removal failed. Never revert a submitted row.
                 let user_text = items
@@ -7945,12 +7954,7 @@ async fn flush_agent_queue(
                     .find(|(item, _)| item.source.is_none())
                     .map(|(_, prompt)| prompt.text.as_str());
                 record_user_message(inner.clone(), agent_id, user_text).await;
-                let batch = QueuedDispatchDelivery {
-                    items,
-                    disposition,
-                    turn_id,
-                    steered_turn,
-                };
+                let batch = QueuedDispatchDelivery { items, disposition };
                 match started {
                     Some(started) => {
                         // The actor must keep processing events for the start wait to settle;
@@ -7988,8 +7992,30 @@ async fn flush_agent_queue(
 struct QueuedDispatchDelivery {
     items: Vec<PersistedQueuedMessage>,
     disposition: PromptDisposition,
-    turn_id: String,
-    steered_turn: Option<String>,
+}
+
+/// Activates the queued finish watch when the provider accepts the prompt (upstream
+/// `publishPromptBeforeTurnStart`). A turn that completes before the run start wait settles
+/// must still find its watch active.
+async fn activate_queued_subscription(
+    inner: &Arc<AgentServiceInner>,
+    agent_id: &str,
+    message_id: &str,
+    turn_id: &str,
+) {
+    let key = direct_message_receipt_key(agent_id, message_id);
+    let mut state = inner.state.lock().await;
+    let (accepted, removed) = state.finish_subscriptions.accept(&key, turn_id);
+    let permission = accepted
+        && state
+            .live
+            .get(agent_id)
+            .is_some_and(|live| !live.pending_permissions.is_empty());
+    drop(state);
+    inner.forget_subscriptions(removed).await;
+    if permission {
+        messaging::notify(inner, agent_id, messaging::Notice::Permission).await;
+    }
 }
 
 /// Records a submitted queue batch as delivered once the provider admits it. Kept in the
@@ -8000,22 +8026,10 @@ async fn complete_queued_dispatch(
     agent_id: &str,
     batch: QueuedDispatchDelivery,
 ) {
-    let QueuedDispatchDelivery {
-        items,
-        disposition,
-        turn_id,
-        steered_turn,
-    } = batch;
+    let QueuedDispatchDelivery { items, disposition } = batch;
     let mut receipt_failed = false;
     for item in &items {
-        note_queued_message_delivered(
-            &inner,
-            agent_id,
-            item.id.lossy(),
-            disposition,
-            steered_turn.as_deref().unwrap_or(&turn_id),
-        )
-        .await;
+        note_queued_message_delivered(&inner, agent_id, item.id.lossy(), disposition).await;
         if let Some(fingerprint) = &item.fingerprint {
             receipt_failed |= complete_agent_message_receipt(
                 inner.clone(),
@@ -8232,30 +8246,18 @@ async fn hold_agent_queue(
         })
 }
 
-/// The session actor submitted `message_id`: a hand-off still waiting on it is accepted.
+/// The provider admitted `message_id`: a hand-off still waiting on it is accepted.
 async fn note_queued_message_delivered(
     inner: &Arc<AgentServiceInner>,
     agent_id: &str,
     message_id: &str,
     disposition: PromptDisposition,
-    turn_id: &str,
 ) {
     let key = direct_message_receipt_key(agent_id, message_id);
     let mut state = inner.state.lock().await;
     state.queue_listeners.remove(&key);
     if let Some(handoff) = state.queued_handoffs.get_mut(&key) {
         handoff.disposition = Some(disposition);
-    }
-    let (accepted, removed) = state.finish_subscriptions.accept(&key, turn_id);
-    let permission = accepted
-        && state
-            .live
-            .get(agent_id)
-            .is_some_and(|live| !live.pending_permissions.is_empty());
-    drop(state);
-    inner.forget_subscriptions(removed).await;
-    if permission {
-        messaging::notify(inner, agent_id, messaging::Notice::Permission).await;
     }
 }
 
@@ -9612,7 +9614,6 @@ mod tests {
                 LIFECYCLE_AGENT,
                 "survives",
                 PromptDisposition::TurnStarted,
-                "test-turn",
             )
             .await;
             finish_queue_rows(&owner, LIFECYCLE_AGENT, ids, false).await;
@@ -9671,6 +9672,18 @@ mod tests {
             .expect("live agent")
             .run_start_waiters
             .register("turn-rejected".to_owned());
+        activate_queued_subscription(&inner, LIFECYCLE_AGENT, "rejected-queued", "turn-rejected")
+            .await;
+        {
+            let state = inner.state.lock().await;
+            assert!(!state.finish_subscriptions.has_pending());
+            assert!(
+                state
+                    .finish_subscriptions
+                    .has_active_watch(LIFECYCLE_AGENT, "caller"),
+                "the queued finish watch activates when the prompt is submitted"
+            );
+        }
         inner
             .state
             .lock()
@@ -9687,8 +9700,6 @@ mod tests {
             QueuedDispatchDelivery {
                 items,
                 disposition: PromptDisposition::TurnStarted,
-                turn_id: "turn-rejected".to_owned(),
-                steered_turn: None,
             },
             started,
         )
@@ -9709,10 +9720,17 @@ mod tests {
                 handoff.dispatch_failure,
                 Some("Claude could not start the queued turn")
             );
+            assert!(!state.finish_subscriptions.has_pending());
+            assert!(
+                !state
+                    .finish_subscriptions
+                    .has_active_watch(LIFECYCLE_AGENT, "caller"),
+                "a refused start cancels the finish watch activated at submit"
+            );
         }
         assert!(
             inner.load_subscriptions().await.unwrap().is_empty(),
-            "the queued finish subscription is rejected rather than activated"
+            "the rejected queued finish subscription is forgotten"
         );
         let rows = list_agent_queue(inner.clone(), LIFECYCLE_AGENT)
             .await
@@ -10003,7 +10021,6 @@ mod tests {
                     LIFECYCLE_AGENT,
                     message_id,
                     PromptDisposition::TurnStarted,
-                    "test-turn",
                 )
                 .await;
             }

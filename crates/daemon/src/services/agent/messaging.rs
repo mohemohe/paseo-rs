@@ -297,6 +297,43 @@ impl FinishSubscriptions {
             .collect()
     }
 
+    /// Rejects a queued message whose watch was already activated before the run start
+    /// was refused. Only the watch for this message is removed, so a later prompt from
+    /// the same caller keeps its own watch.
+    pub(super) fn reject_queued(
+        &mut self,
+        key: &str,
+        child_agent_id: &str,
+        message_id: &str,
+    ) -> Vec<String> {
+        let mut removed = self.reject(key);
+        if let Some(callers) = self.active.get_mut(child_agent_id) {
+            callers.retain(|_, watch| {
+                let rejected = watch.record.message_id.as_deref() == Some(message_id);
+                if rejected {
+                    removed.push(watch.record.id.clone());
+                }
+                !rejected
+            });
+            if callers.is_empty() {
+                self.active.remove(child_agent_id);
+            }
+        }
+        removed
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_active_watch(&self, child_agent_id: &str, caller_agent_id: &str) -> bool {
+        self.active
+            .get(child_agent_id)
+            .is_some_and(|callers| callers.contains_key(caller_agent_id))
+    }
+
     pub(super) fn accept(&mut self, key: &str, turn: &str) -> (bool, Vec<String>) {
         let Some(record) = self.pending.remove(key) else {
             return (false, Vec::new());
