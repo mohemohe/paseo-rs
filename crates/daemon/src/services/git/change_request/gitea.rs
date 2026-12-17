@@ -146,7 +146,7 @@ pub(super) async fn fetch(
     let pull = Pull::parse(url)?;
     let program = program.to_owned();
     let mut reviews = std::mem::take(cache);
-    let (snapshot, updated) = tokio::task::spawn_blocking(move || {
+    let (snapshot, updated) = crate::services::change_requests::spawn_poll_blocking(move || {
         let tea = Tea {
             program: &program,
             cwd: Path::new("."),
