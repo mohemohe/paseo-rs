@@ -572,7 +572,7 @@ impl Snapshots {
             applied.insert("daemon.auth.password".to_owned());
         }
         // Empty provider overrides have no leaves for diff to visit.
-        if self.view["providers"] != doc.view["providers"] {
+        if self.last["agents"]["providers"] != persisted["agents"]["providers"] {
             applied.insert("agents.providers".to_owned());
         }
         diff(&self.last, &persisted, "", &mut paths);
