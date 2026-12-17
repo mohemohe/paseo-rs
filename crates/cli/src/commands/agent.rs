@@ -54,6 +54,7 @@ pub fn shortcut_commands() -> Vec<Command> {
         agent_stream::attach_command(),
         ls_command(),
         run_command(),
+        import_command(),
         send_command(),
         stop_command(),
         wait_command(),
@@ -524,6 +525,7 @@ pub async fn run_shortcut(
 ) -> Result<(), CliError> {
     match name {
         "ls" => list(submatches, global).await,
+        "import" => import_agent(submatches, global).await,
         "run" => run_agent(submatches, global).await,
         "send" => send_message(submatches, global).await,
         "reload" => reload_agent(submatches, global).await,
@@ -731,11 +733,13 @@ async fn list(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), 
             .flatten()
             .map(String::as_str),
     )?;
+    let mut client = connect(global).await?;
     let thinking = matches.get_one::<String>("thinking").map(|id| id.trim());
     if thinking == Some("") {
+        client.close().await;
         return Err(CliError::new(
-            "INVALID_THINKING_OPTION",
-            "--thinking cannot be empty",
+            "LIST_AGENTS_FAILED",
+            "Failed to list agents: [object Object]",
         ));
     }
     let filter =
@@ -748,7 +752,6 @@ async fn list(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), 
             ..directory_filter(all)
         });
     let scope = (!all && !matches.get_flag("global")).then_some(ActiveScope::Active);
-    let mut client = connect(global).await?;
     if inclusive && !supports_background(&client) {
         client.close().await;
         return Err(CliError::new(
@@ -1276,6 +1279,110 @@ fn build_create_fields(
         labels,
         metadata: None,
     })
+}
+
+fn import_command() -> Command {
+    Command::new("import")
+        .about("Import an existing provider session as a Paseo agent")
+        .arg(
+            Arg::new("id")
+                .required(true)
+                .help("Provider session/thread ID to import"),
+        )
+        .arg(
+            Arg::new("provider")
+                .long("provider")
+                .required(true)
+                .help("Agent provider id"),
+        )
+        .arg(
+            Arg::new("cwd")
+                .long("cwd")
+                .value_name("path")
+                .help("Working directory for providers that require it"),
+        )
+        .arg(
+            Arg::new("label")
+                .long("label")
+                .value_name("key=value")
+                .action(ArgAction::Append)
+                .help("Add label(s) to the agent (can be used multiple times)"),
+        )
+}
+
+async fn import_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
+    const USAGE: &str = "Usage: paseo import --provider <provider> <id>";
+    let session_id = option(matches, "id").unwrap_or_default().trim();
+    if session_id.is_empty() {
+        return Err(
+            CliError::new("MISSING_SESSION_ID", "Session ID is required").with_details(USAGE),
+        );
+    }
+    let provider = option(matches, "provider").unwrap_or_default().trim();
+    if provider.is_empty() {
+        return Err(CliError::new("MISSING_PROVIDER", "Provider is required").with_details(USAGE));
+    }
+    let cwd = match option(matches, "cwd").map(str::trim) {
+        Some("") => {
+            return Err(CliError::new("INVALID_CWD", "--cwd cannot be empty")
+                .with_details("Provide a working directory path or omit --cwd"));
+        }
+        Some(path) => path.to_owned(),
+        None => std::env::current_dir()
+            .map_err(|e| CliError::unknown(e.to_string()))?
+            .to_string_lossy()
+            .into_owned(),
+    };
+    let mut labels = BTreeMap::new();
+    for label in repeated(matches, "label") {
+        let invalid = || CliError::new("INVALID_LABEL", format!("Invalid label format: {label}"));
+        let (key, value) = label
+            .split_once('=')
+            .ok_or_else(|| invalid().with_details("Labels must be in key=value format"))?;
+        if key.trim().is_empty() {
+            return Err(
+                invalid().with_details("Labels must include a non-empty key in key=value format")
+            );
+        }
+        labels.insert(key.trim().to_owned(), value.to_owned());
+    }
+    let target = connection_target(global)?;
+    let mut client = paseo_client::DaemonClient::connect(
+        &target.listen,
+        &target.client_home,
+        DEFAULT_REQUEST_TIMEOUT,
+        &crate::client::cli_identity(),
+    )
+    .await?;
+    let result = client
+        .import_agent(paseo_protocol::ImportAgentOptions {
+            provider: Some(provider.to_owned()),
+            session_id: Some(session_id.to_owned()),
+            cwd: Some(cwd),
+            labels: (!labels.is_empty()).then_some(labels),
+            ..Default::default()
+        })
+        .await;
+    client.close().await;
+    let agent = result.map_err(|error| match error {
+        paseo_client::ClientError::Rpc { code: Some(_), .. } => CliError::from(error),
+        _ => CliError::new(
+            "AGENT_IMPORT_FAILED",
+            format!("Failed to import agent: {error}"),
+        ),
+    })?;
+    let status = if agent.status == AgentStatus::Running {
+        "running"
+    } else {
+        "created"
+    };
+    print_run_result(
+        &agent.id,
+        status,
+        &agent.provider,
+        &agent.cwd,
+        agent.title.as_option().map(String::as_str),
+    )
 }
 
 async fn run_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
