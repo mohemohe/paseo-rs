@@ -53,6 +53,8 @@ const RING_WARNING: &str = "#f59e0b";
 const DISC: f32 = 28.0;
 /// Upstream `POINTER_OVERHANG` (`composer/input/toolbar-rails.ts`).
 const TOOLBAR_OVERHANG: f32 = 6.0;
+/// The default maximum rows of the composer input before it scrolls.
+const MAX_INPUT_ROWS: usize = 8;
 
 /// The composer column: pills, queue feedback, and the box. `toolbar_width` is the toolbar's
 /// width at the last layout, which picks how much of the toolbar shows.
@@ -200,7 +202,8 @@ pub(crate) fn inactive_composer(
                         t.foreground
                     })
                     .w_full()
-                    .wrap(),
+                    .wrap()
+                    .max_lines(MAX_INPUT_ROWS),
             ),
     );
     boxed.push_child(inactive_toolbar(id, t));
@@ -1118,7 +1121,9 @@ fn text_surface(state: &State, t: &Theme, creating: bool, chrome: super::Chrome)
         !focus_hint.is_empty() && !state.composer.focused && state.composer.text.is_empty(),
         &focus_hint,
     );
-    let (min_rows, max_rows) = chrome.editor_rows.map_or((1, 8), |rows| (rows, rows));
+    let (min_rows, max_rows) = chrome
+        .editor_rows
+        .map_or((1, MAX_INPUT_ROWS), |rows| (rows, rows));
     let input = TextArea::new(&state.composer)
         .plain()
         .auto_grow(min_rows, max_rows)
@@ -2267,5 +2272,37 @@ mod tests {
         assert_eq!(shown_placeholder(820.0).1, (PLACEHOLDER_COMPACT, true));
         assert_eq!(shown_placeholder(700.0).1, (PLACEHOLDER_COMPACT, false));
         assert_eq!(placeholder(Lang::Ja, None, true), (PLACEHOLDER, true));
+    }
+
+    #[test]
+    fn inactive_composer_clamps_long_drafts_to_eight_rows() {
+        use crate::state::ComposerDraftKey;
+        use crate::state::PaneDirection::{Left, Right};
+
+        let mut state = State::default();
+        assert!(state.split_pane(Right));
+        assert!(state.focus_adjacent_pane(Left));
+        assert!(state.move_active_tab_to_adjacent_pane(Right));
+        let left_owner = ComposerDraftKey::new("ws-paseo", "agent-review");
+        let right_owner = ComposerDraftKey::new("ws-paseo", "agent-claude");
+        state.set_composer_text(&right_owner, "right draft".to_owned());
+        state.set_composer_text(
+            &left_owner,
+            (1..=20)
+                .map(|line| format!("line {line}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        let (_, height) = rt
+            .presented("pane-0-composer-draft")
+            .expect("draft preview");
+        let line = type_scale::content().line_height;
+        assert!(
+            height <= 8.0 * line + 1.0,
+            "a 20-line draft should clamp to 8 rows: {height} pt (line {line} pt)"
+        );
     }
 }
