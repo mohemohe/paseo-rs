@@ -666,10 +666,7 @@ impl ProviderInstallationService {
             tokio::task::spawn_blocking(move || latest_release(&executable, &dir, &*fetch))
                 .await
                 .map_err(|error| error.to_string())?;
-        let value = match release {
-            Ok(latest) => compare_versions(&key.1, latest.trim()),
-            Err(message) => unknown(message),
-        };
+        let value = release_check(&key.1, release);
         let ttl = if matches!(value, Check::Current | Check::Available { .. }) {
             CHECK_TTL
         } else {
@@ -921,6 +918,13 @@ fn unknown(message: impl Into<String>) -> Check {
     }
 }
 
+fn release_check(installed: &str, release: Result<String, String>) -> Check {
+    match release {
+        Ok(latest) => compare_versions(installed, latest.trim()),
+        Err(message) => Check::Error { message },
+    }
+}
+
 fn compare_versions(installed: &str, latest: &str) -> Check {
     let Some(current) = parse_claude_code_version(installed) else {
         return unknown("The installed version is not readable");
@@ -941,6 +945,18 @@ fn compare_versions(installed: &str, latest: &str) -> Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_failure_preserves_message_and_distinguishes_unknown_versions() {
+        assert!(matches!(release_check("2.0.0", Err("offline".into())),
+            Check::Error { message } if message == "offline"));
+        for (installed, latest) in [("bad", "2.0.0"), ("2.0.0", "bad")] {
+            assert!(matches!(
+                release_check(installed, Ok(latest.into())),
+                Check::Unknown { .. }
+            ));
+        }
+    }
 
     #[test]
     fn cache_coalesces_in_flight_reads_and_expires_by_outcome() {
