@@ -335,3 +335,102 @@ async fn run_and_send_images() {
     wait_for_turn(h, &run).await;
     shutdown(daemon).await;
 }
+
+#[tokio::test]
+async fn output_schema_validation() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    fs::write(h.join("array.json"), "[]").unwrap();
+    for (source, message) in [
+        (" ", "--output-schema cannot be empty"),
+        ("{", "Failed to parse output schema JSON"),
+        ("array.json", "Output schema must be a JSON object"),
+        ("missing", "Failed to read output schema file: missing"),
+    ] {
+        let error = failure(
+            h,
+            &["run", "hi", "--output-schema", source],
+            "INVALID_OUTPUT_SCHEMA",
+        )
+        .await;
+        assert_eq!(error["error"]["message"], message);
+    }
+    for flag in ["--no-wait", "--background", "--detach"] {
+        let result = cli(h, &["agent", "run", "hi", "--output-schema", "{}", flag], 1).await;
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert!(stderr.contains("INVALID_OPTIONS"), "{stderr}");
+        assert!(stderr.contains("--output-schema cannot be used with --no-wait"));
+    }
+}
+
+const ANSWER_SCHEMA: &str =
+    r#"{"type":"object","required":["answer"],"properties":{"answer":{"type":"string"}}}"#;
+
+#[tokio::test]
+async fn output_schema_returns_only_the_answer() {
+    let Some((home, daemon)) = setup("output_schema_returns_only_the_answer").await else {
+        return;
+    };
+    let h = home.path();
+    fs::write(h.join("schema.json"), ANSWER_SCHEMA).unwrap();
+    for (mut args, schema) in [
+        (vec!["run"], ANSWER_SCHEMA),
+        (vec!["agent", "run"], "schema.json"),
+    ] {
+        args.extend([
+            "answer me",
+            "--output-schema",
+            schema,
+            "--wait-timeout",
+            "10s",
+            "--env",
+            r#"PASEO_FAKE_CLAUDE_REPLY=Here is the result: {"answer":"yes"}"#,
+        ]);
+        let (value, _) = success(h, &args).await;
+        assert_eq!(value, json!({"answer":"yes"}));
+    }
+    shutdown(daemon).await;
+}
+
+#[tokio::test]
+async fn output_schema_retries_twice() {
+    let Some((home, daemon)) = setup("output_schema_retries_twice").await else {
+        return;
+    };
+    let h = home.path();
+    let schema = json!({
+        "type": "object", "required": ["answer"],
+        "properties": {
+            "answer": {"type": "string"},
+            "rows": {"type": "array", "items": {"type": "integer"}}
+        }
+    })
+    .to_string();
+    let output = cli(
+        h,
+        &[
+            "run",
+            "answer me",
+            "--output-schema",
+            &schema,
+            "--wait-timeout",
+            "10s",
+            "--env",
+            r#"PASEO_FAKE_CLAUDE_REPLY={"answer":42,"rows":[false]}"#,
+        ],
+        1,
+    )
+    .await;
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("OUTPUT_SCHEMA_FAILED"), "{stderr}");
+    assert!(stderr.contains("/answer: must be string"), "{stderr}");
+    assert!(stderr.contains("/rows/0: must be integer"), "{stderr}");
+    let log = fs::read_to_string(h.join("records/stdin.jsonl")).unwrap();
+    assert_eq!(log.matches("answer me").count(), 3);
+    assert_eq!(
+        log.matches("Previous response was invalid with validation errors:")
+            .count(),
+        2
+    );
+    shutdown(daemon).await;
+}
