@@ -15,6 +15,7 @@ pub(crate) struct Tracker {
     aliases: HashMap<String, String>,
     task_tools: HashMap<String, String>,
     launches: HashMap<String, Launch>,
+    pending_async: HashMap<String, Option<String>>,
     inventory: Vec<ClaudeBackgroundTask>,
     published: Option<Vec<ProviderBackgroundTask>>,
 }
@@ -216,6 +217,16 @@ impl Tracker {
             .or_else(|| self.children.contains_key(id).then(|| id.into()))
     }
 
+    fn take_pending_async(&mut self, tool: &str, id: &str) -> bool {
+        let Some(alias) = self.pending_async.remove(tool) else {
+            return false;
+        };
+        if let Some(task) = alias {
+            self.aliases.entry(task).or_insert_with(|| id.into());
+        }
+        true
+    }
+
     pub fn observe_hook(&mut self, input: &serde_json::Value) -> Option<Event> {
         let task = input["agent_id"].as_str()?.trim();
         let level = input["effort"]["level"].as_str()?.trim();
@@ -300,6 +311,7 @@ impl Tracker {
                     self.aliases.insert(task_id.clone(), id.clone());
                 }
                 self.aliases.insert(tool.clone(), id.clone());
+                let pending = self.take_pending_async(&tool, &id);
                 let launch = self.launches.get(&tool);
                 let old = self.children.get(&id).map(|c| &c.state);
                 let description =
@@ -344,7 +356,7 @@ impl Tracker {
                         legacy: false,
                         workflow_task: workflow.then(|| task_id.clone()),
                         last_result: None,
-                        backgrounded: is_backgrounded.unwrap_or(false),
+                        backgrounded: is_backgrounded.unwrap_or(pending),
                         stream,
                     },
                 );
@@ -384,7 +396,6 @@ impl Tracker {
                     if !task_id.is_empty() {
                         self.aliases.insert(task_id.clone(), id.clone());
                     }
-                    child.legacy = false;
                     // Only a structured notification for a declared workflow may read a file.
                     if child.workflow_task.as_ref() == Some(task_id)
                         && let Some(text) = output_file.as_deref().and_then(workflow_result)
@@ -615,6 +626,11 @@ impl Tracker {
                 } else {
                     *content = json!([]);
                 }
+            } else if content.is_string()
+                && matches!(frame, ClaudeInboundFrame::User(_))
+                && !kept.trim().is_empty()
+            {
+                *content = json!([{"type":"text","text":kept}]);
             } else {
                 let block = if content.is_array() {
                     &mut content[index]
@@ -738,10 +754,16 @@ impl Tracker {
             if block["type"] != "tool_result" {
                 continue;
             }
-            let Some(id) = block["tool_use_id"]
-                .as_str()
-                .and_then(|id| self.resolve(id))
-            else {
+            let Some(tool) = block["tool_use_id"].as_str() else {
+                continue;
+            };
+            let asynchronous = result.is_some_and(|r| r["status"] == "async_launched");
+            let alias = result.and_then(|r| r["agentId"].as_str());
+            let Some(id) = self.resolve(tool) else {
+                if asynchronous && block["is_error"] != true {
+                    self.pending_async
+                        .insert(tool.into(), alias.map(String::from));
+                }
                 continue;
             };
             let Some(child) = self.children.get_mut(&id) else {
@@ -752,11 +774,9 @@ impl Tracker {
             }
             if block["is_error"] == true {
                 events.extend(child.update(Status::Failed));
-            } else if result.is_some_and(|r| r["status"] == "async_launched")
-                || self.launches.get(&id).is_some_and(|l| l.background)
-            {
+            } else if asynchronous || self.launches.get(&id).is_some_and(|l| l.background) {
                 child.backgrounded = true;
-                if let Some(task) = result.and_then(|r| r["agentId"].as_str()) {
+                if let Some(task) = alias {
                     self.aliases.entry(task.into()).or_insert(id);
                 }
             } else {
@@ -777,6 +797,7 @@ impl Tracker {
             Some(id) => id,
             None if self.announced => return events,
             None => {
+                let backgrounded = self.take_pending_async(parent, parent);
                 let launch = self.launches.get(parent);
                 let state = State {
                     id: parent.into(),
@@ -804,7 +825,7 @@ impl Tracker {
                         legacy: true,
                         workflow_task: None,
                         last_result: None,
-                        backgrounded: false,
+                        backgrounded,
                         stream: None,
                     },
                 );
@@ -1268,24 +1289,57 @@ mod tests {
     }
 
     #[test]
+    fn string_user_notification_preserves_surrounding_text() {
+        let mut t = ClaudeEventTranslator::new();
+        let events = send(
+            &mut t,
+            json!({"type":"user","message":{"content":"前文<task-notification><task-id>job</task-id></task-notification>後文"}}),
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Timeline { item, .. }
+            if matches!(&**item, Item::ToolCall { .. })))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Timeline { item, .. }
+            if matches!(&**item, Item::UserMessage { text, .. } if text == "前文後文")))
+        );
+    }
+
+    #[test]
     fn structured_child_ignores_conflicting_xml_result() {
-        for started in [true, false] {
-            let mut t = ClaudeEventTranslator::new();
-            if started {
-                start_child(&mut t, "local_agent");
-            } else {
-                send(
-                    &mut t,
-                    assistant(Some("call"), json!([{"type":"text","text":"working"}])),
-                );
-            }
-            let events = send(
-                &mut t,
-                json!({"type":"system","subtype":"task_notification","task_id":"job","tool_use_id":"call","status":"completed"}),
-            );
-            assert_eq!(state(&events).status, Status::Completed);
-            assert!(send(&mut t, json!({"type":"user","message":{"content":"<task-notification><task-id>job</task-id><status>failed</status><result>duplicate</result></task-notification>"}})).is_empty());
-        }
+        let mut t = ClaudeEventTranslator::new();
+        start_child(&mut t, "local_agent");
+        let events = send(
+            &mut t,
+            json!({"type":"system","subtype":"task_notification","task_id":"job","tool_use_id":"call","status":"completed"}),
+        );
+        assert_eq!(state(&events).status, Status::Completed);
+        assert!(send(&mut t, json!({"type":"user","message":{"content":"<task-notification><task-id>job</task-id><status>failed</status><result>duplicate</result></task-notification>"}})).is_empty());
+    }
+
+    #[test]
+    fn legacy_child_accepts_xml_result_after_completion_receipt() {
+        let mut t = ClaudeEventTranslator::new();
+        send(
+            &mut t,
+            assistant(Some("call"), json!([{"type":"text","text":"working"}])),
+        );
+        let events = send(
+            &mut t,
+            json!({"type":"system","subtype":"task_notification","task_id":"job","tool_use_id":"call","status":"completed"}),
+        );
+        assert_eq!(state(&events).status, Status::Completed);
+        let events = send(
+            &mut t,
+            json!({"type":"user","message":{"content":"<task-notification><task-id>job</task-id><status>completed</status><result>details</result></task-notification>"}}),
+        );
+        assert!(matches!(&events[..], [Event::ProviderSubagentTimeline {
+            subagent_id, item: Item::AssistantMessage { text, .. }, ..
+        }] if subagent_id == "call" && text == "details"));
     }
 
     #[test]
@@ -1515,6 +1569,22 @@ mod tests {
             assert!(send(&mut t, update).is_empty());
             assert!(t.finish_subagents().is_empty());
         }
+    }
+
+    #[test]
+    fn async_launch_before_first_sidechain_survives_interrupt() {
+        let mut tracker = Tracker::default();
+        let decode =
+            |value: Value| crate::ClaudeWireCodec::decode_line(&value.to_string()).unwrap();
+        let result = decode(json!({"type":"user","message":{"content":[
+            {"type":"tool_result","tool_use_id":"call","content":"ok"}]},
+            "tool_use_result":{"status":"async_launched","agentId":"job"}}));
+        tracker.observe(&result, None, &[], &HashMap::new());
+        tracker.sidechain("call", &decode(assistant(Some("call"), json!([]))), None);
+        assert_eq!(tracker.resolve("job").as_deref(), Some("call"));
+        assert!(tracker.children["call"].backgrounded);
+        assert!(tracker.interrupt().is_empty());
+        assert_eq!(tracker.children["call"].state.status, Status::Running);
     }
 
     #[test]
