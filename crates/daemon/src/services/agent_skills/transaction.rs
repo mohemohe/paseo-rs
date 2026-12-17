@@ -319,7 +319,11 @@ impl Transaction {
         let result = (|| {
             tx.write(Phase::Capturing)?;
             let mut seen = HashSet::new();
-            for (index, root) in targets.roots().into_iter().enumerate() {
+            // A shared root must be journaled under its active writer. Keep
+            // the original backup indices, visiting legacy Codex last.
+            let roots = targets.roots();
+            for index in [0, 1, 3, 2] {
+                let root = roots[index];
                 if !seen.insert(root.canonicalize().unwrap_or_else(|_| root.to_owned())) {
                     continue;
                 }
@@ -392,6 +396,7 @@ impl Transaction {
 
     fn restore(&self, targets: &Targets) -> io::Result<()> {
         let names = catalog();
+        let mut restored = HashSet::new();
         for entry in &self.journal.entries {
             let live = &entry.live_path;
             let name = live.file_name().unwrap().to_str().unwrap();
@@ -406,6 +411,15 @@ impl Transaction {
             };
             let backup = entry.backup_path.as_ref().map(|p| self.dir.join(p));
             let info = metadata(live)?;
+            // Distinct active roots can also link to the same skill directory.
+            if entry.kind != Kind::Delete
+                && entry.live_path.parent() != Some(&targets.legacy)
+                && names[name].is_some()
+                && info.as_ref().is_some_and(|m| m.is_dir())
+                && !restored.insert(live.canonicalize()?)
+            {
+                continue;
+            }
             let mut original_dir = false;
             if let Some(path) = &backup {
                 let Some(original) = metadata(path)? else {
@@ -651,6 +665,30 @@ mod tests {
         assert_eq!(fs::read(live.join(SKILL)).unwrap(), BUNDLE[0].1);
         targets.recover(&Selection::All).unwrap();
         assert_eq!(fs::read(live.join(SKILL)).unwrap(), b"old");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_save_restores_linked_skill_in_shared_codex_gemini_root() {
+        use std::os::unix::fs::symlink;
+        let (home, targets, next) = fixture();
+        let original = home.path().join("original");
+        seed(&original, "old");
+        fs::create_dir_all(&targets.legacy).unwrap();
+        let gemini = &targets.active[2];
+        fs::create_dir_all(gemini.parent().unwrap()).unwrap();
+        symlink(&targets.legacy, gemini).unwrap();
+        symlink(&original, targets.legacy.join("paseo")).unwrap();
+
+        let plan = targets.plan(String::new(), next).unwrap();
+        let result = targets.save(Selection::All, plan, &[], |_| {
+            assert_eq!(fs::read(original.join(SKILL))?, BUNDLE[0].1);
+            Err(io::Error::other("save failed"))
+        });
+        assert_eq!(result.unwrap_err().to_string(), "save failed");
+        assert_eq!(fs::read_link(gemini.join("paseo")).unwrap(), original);
+        assert_eq!(fs::read(original.join(SKILL)).unwrap(), b"old");
+        assert!(!original.join(MANIFEST).exists());
     }
 
     #[cfg(unix)]
