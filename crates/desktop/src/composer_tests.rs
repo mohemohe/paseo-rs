@@ -4274,15 +4274,19 @@ fn autocomplete_commands_filter_in_flight_and_cache_per_composer() {
     let draft = drain(&received)
         .into_iter()
         .find_map(|command| match command {
-            BridgeCommand::ListCommands(q) => q.draft_config,
+            BridgeCommand::ListCommands(q) => Some(q),
             _ => None,
         })
         .unwrap();
+    let draft_id = draft.request_id;
+    let draft = draft.draft_config.unwrap();
     assert_eq!(draft.cwd, state.selected_workspace().unwrap().path);
     assert_eq!(draft.provider, PROVIDER_CLAUDE);
     assert_eq!(draft.model, view_of(&state).model_id);
     commands_loaded(&mut state, &q.request_id, Some(vec![]));
     assert!(popup(&state).is_none());
+    commands_loaded(&mut state, &draft_id, Some(vec![]));
+    assert!(popup(&state).unwrap().rows.is_empty());
 }
 
 #[test]
@@ -5616,4 +5620,100 @@ fn explorer_d1_workspace_file_normalization_dedup_and_wire_roundtrip() {
     for (item, value) in list.iter().zip(ready) {
         assert_eq!(ComposerAttachment::from_wire(item.id, value, None), *item);
     }
+}
+
+#[test]
+fn client_slash_commands_submit_locally_and_seed_a_clean_draft() {
+    for name in ["exit", "quit", "q", "clear", "new"] {
+        let (mut state, received) = live_state();
+        let key = state.selected_composer_key().unwrap();
+        let config = &mut state.agent_by_id_mut(&key.agent_id).unwrap().config;
+        config.cwd = "/custom".into();
+        config.model = Some("custom-model".into());
+        config.mode_id = Some("plan".into());
+        config.thinking_option_id = Some("high".into());
+        let provider = config.provider.clone();
+        state
+            .selected_composer_mut()
+            .replace_text(format!("  /{name}\n"));
+        submit(&mut state, &mut Tx::default());
+        let commands = drain(&received);
+        assert!(
+            commands.contains(&BridgeCommand::ArchiveAgents(vec![key.agent_id.clone()])),
+            "{commands:?}"
+        );
+        assert!(
+            !commands
+                .iter()
+                .any(|c| matches!(c, BridgeCommand::SendMessage(_)))
+        );
+        assert!(state.composer_text(&key).is_empty());
+        if matches!(name, "clear" | "new") {
+            let draft_key = state.selected_composer_key().unwrap();
+            assert!(draft_key.is_draft());
+            let draft = &state.compose.drafts[&draft_key];
+            let setup = draft.fork.as_ref().unwrap();
+            assert_eq!(setup.provider, provider);
+            assert_eq!(setup.cwd, "/custom");
+            assert!(setup.history.is_none());
+            assert_eq!(draft.model.as_deref(), Some("custom-model"));
+            assert_eq!(draft.mode_id.as_deref(), Some("plan"));
+            assert_eq!(draft.thinking_option_id.as_deref(), Some("high"));
+        }
+    }
+}
+
+#[test]
+fn client_slash_commands_win_root_collisions_but_leave_inline_skills() {
+    use crate::completion::{Row, accept, commands_loaded, popup};
+    let (mut state, received) = live_state();
+    let mut tx = Tx::default();
+    state.composer.replace_text("/");
+    state.composer_changed(&mut tx);
+    let BridgeCommand::ListCommands(q) = received.try_recv().unwrap() else {
+        panic!()
+    };
+    let names = ["exit", "quit", "q", "clear", "new"];
+    let commands = names.map(|name| paseo_protocol::AgentSlashCommand {
+        name: name.into(),
+        description: "provider".into(),
+        argument_hint: String::new(),
+        kind: Some(paseo_protocol::SlashCommandKind::Skill),
+    });
+    commands_loaded(&mut state, &q.request_id, Some(commands.to_vec()));
+    let rows = &popup(&state).unwrap().rows;
+    assert_eq!(rows.len(), names.len());
+    for name in names {
+        assert!(
+            rows.iter()
+                .any(|row| matches!(row, Row::Command(c) if c.name == name && c.kind.is_none()))
+        );
+    }
+    state.composer.replace_text("use /quit");
+    state.composer_changed(&mut tx);
+    accept(&mut state, 0, &mut tx);
+    assert_eq!(state.composer.text, "use /quit ");
+    state.composer.replace_text("/qui");
+    state.composer_changed(&mut tx);
+    accept(&mut state, 0, &mut tx);
+    assert!(
+        received
+            .try_iter()
+            .any(|c| matches!(c, BridgeCommand::ArchiveAgents(_)))
+    );
+}
+
+#[test]
+fn client_slash_commands_send_arguments_and_attachments_normally() {
+    for text in ["/exit now", "/NEW", "/clear\nmore"] {
+        let (mut state, received) = live_state();
+        state.selected_composer_mut().replace_text(text);
+        submit(&mut state, &mut Tx::default());
+        assert!(matches!(
+            received.try_recv(),
+            Ok(BridgeCommand::SendMessage(_))
+        ));
+    }
+    let (state, received) = live_state();
+    send_with_file(&mut runtime(state), &received, "/q");
 }

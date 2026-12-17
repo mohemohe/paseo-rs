@@ -674,6 +674,16 @@ pub(crate) fn open_fork_draft(
     attachment: TextAttachment,
     new_workspace: bool,
 ) {
+    open_agent_draft(state, workspace_id, config, Some(attachment), new_workspace);
+}
+
+fn open_agent_draft(
+    state: &mut State,
+    workspace_id: &str,
+    config: AgentConfig,
+    history: Option<TextAttachment>,
+    new_workspace: bool,
+) {
     let Some(workspace) = state.workspaces.iter().find(|w| w.id == workspace_id) else {
         return;
     };
@@ -709,7 +719,9 @@ pub(crate) fn open_fork_draft(
     let model = config.model.or(config.runtime_model);
     let draft = DraftConfig {
         model: model.clone(),
-        mode_id: config.mode_id.filter(|mode| mode != BYPASS_PERMISSIONS),
+        mode_id: config
+            .mode_id
+            .filter(|mode| history.is_none() || mode != BYPASS_PERMISSIONS),
         thinking_option_id: config
             .thinking_option_id
             .or(config.runtime_thinking_option_id),
@@ -728,7 +740,7 @@ pub(crate) fn open_fork_draft(
             cwd,
             options: config.options,
             new_workspace: form,
-            history: Some(attachment),
+            history,
         })),
         ..DraftConfig::default()
     };
@@ -3683,6 +3695,37 @@ fn send_behavior(state: &State, agent: &AgentSession, alternate: bool) -> SendBe
     }
 }
 
+pub(crate) fn run_client_command(
+    state: &mut State,
+    key: &ComposerDraftKey,
+    command: crate::completion::ClientCommand,
+) -> bool {
+    if key.is_draft()
+        || state
+            .compose
+            .attachments
+            .get(key)
+            .is_some_and(|list| !list.is_empty())
+    {
+        return false;
+    }
+    let Some(agent) = state.selected_agent() else {
+        return false;
+    };
+    let config =
+        matches!(command, crate::completion::ClientCommand::Clear).then(|| agent.config.clone());
+    exit_fullscreen(state);
+    state.compose.completion.close();
+    state.clear_composer_draft(key);
+    state.compose.restored.remove(key);
+    state.compose.notices.remove(&key.agent_id);
+    crate::tab_menu::close(state, WorkspaceTabSlot::Agent(key.agent_id.clone()));
+    if let Some(config) = config {
+        open_agent_draft(state, &key.workspace_id, config, None, false);
+    }
+    true
+}
+
 fn submit_with_action(state: &mut State, tx: &mut Tx, alternate: bool) {
     state.sync_composer_owner();
     if !can_send(state) {
@@ -3691,6 +3734,16 @@ fn submit_with_action(state: &mut State, tx: &mut Tx, alternate: bool) {
     let Some(key) = state.selected_composer_key() else {
         return;
     };
+    if let Some(command) = state
+        .composer
+        .text
+        .trim()
+        .strip_prefix('/')
+        .and_then(crate::completion::client_command)
+        && run_client_command(state, &key, command)
+    {
+        return;
+    }
     exit_fullscreen(state);
     let text = state.composer.text.trim();
     let list = state
