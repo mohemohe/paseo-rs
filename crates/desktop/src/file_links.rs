@@ -328,6 +328,289 @@ fn file_location(target: &str) -> Option<(String, &str)> {
     })
 }
 
+/// Upstream `encodeURI`: escapes everything outside the URI unescaped set as UTF-8 percent
+/// escapes, leaving the path's `/` and common punctuation intact.
+fn encode_uri(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        let unescaped = byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b';' | b','
+                    | b'/'
+                    | b'?'
+                    | b':'
+                    | b'@'
+                    | b'&'
+                    | b'='
+                    | b'+'
+                    | b'$'
+                    | b'-'
+                    | b'_'
+                    | b'.'
+                    | b'!'
+                    | b'~'
+                    | b'*'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'#'
+            );
+        if unescaped {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+/// Upstream `normalizePathToken`: trim, strip one surrounding quote and use `/` separators.
+fn normalize_token(value: &str) -> Option<String> {
+    let mut trimmed = value.trim();
+    if trimmed
+        .chars()
+        .next()
+        .is_some_and(|character| matches!(character, '\'' | '"' | '`'))
+    {
+        trimmed = &trimmed[1..];
+    }
+    if trimmed
+        .chars()
+        .next_back()
+        .is_some_and(|character| matches!(character, '\'' | '"' | '`'))
+    {
+        trimmed = &trimmed[..trimmed.len() - 1];
+    }
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.replace('\\', "/"))
+}
+
+pub(crate) fn is_absolute_link_path(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    value.starts_with('/')
+        || value.starts_with("\\\\")
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'/' | b'\\'))
+}
+
+/// Upstream `INLINE_LINE_FRAGMENT` (`#L12`, `#L12C3-L20`).
+fn is_line_fragment(fragment: &str) -> bool {
+    let bytes = fragment.as_bytes();
+    if bytes.len() < 2 || !matches!(bytes[0], b'L' | b'l') {
+        return false;
+    }
+    let mut index = 1;
+    let digits = |index: &mut usize| {
+        let start = *index;
+        while *index < bytes.len() && bytes[*index].is_ascii_digit() {
+            *index += 1;
+        }
+        *index > start
+    };
+    if !digits(&mut index) {
+        return false;
+    }
+    if index < bytes.len() && matches!(bytes[index], b'C' | b'c') {
+        index += 1;
+        if !digits(&mut index) {
+            return false;
+        }
+    }
+    if index < bytes.len() && bytes[index] == b'-' {
+        index += 1;
+        if index < bytes.len() && matches!(bytes[index], b'L' | b'l') {
+            index += 1;
+        }
+        if !digits(&mut index) {
+            return false;
+        }
+        if index < bytes.len() && matches!(bytes[index], b'C' | b'c') {
+            index += 1;
+            if !digits(&mut index) {
+                return false;
+            }
+        }
+    }
+    index == bytes.len()
+}
+
+/// Upstream `getHeuristicLocalPath`: the path part of a token after its fragment and line suffix.
+fn heuristic_local_path(value: &str) -> Option<String> {
+    let before = match value.find('#') {
+        Some(index) => {
+            let fragment = &value[index + 1..];
+            if !fragment.is_empty() && !is_line_fragment(fragment) {
+                return None;
+            }
+            &value[..index]
+        }
+        None => value,
+    };
+    let (path, suffix) = split_line_suffix(before);
+    if !suffix.is_empty() && !path.is_empty() && !path.contains("://") {
+        return Some(path.to_owned());
+    }
+    if before.is_empty() || before.contains(':') {
+        return None;
+    }
+    Some(before.to_owned())
+}
+
+fn is_plausible_file_name(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    if name.starts_with('.') && name.len() > 1 {
+        return true;
+    }
+    name.rsplit_once('.').is_some_and(|(_, extension)| {
+        FILE_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
+    })
+}
+
+fn is_domain_like_segment(segment: &str) -> bool {
+    let parts: Vec<&str> = segment.split('.').collect();
+    parts.len() >= 2
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+}
+
+fn is_plausible_local_path(value: &str) -> bool {
+    let Some(normalized) = normalize_token(value) else {
+        return false;
+    };
+    if is_absolute_link_path(&normalized)
+        || normalized.starts_with("./")
+        || normalized.starts_with("../")
+        || normalized.starts_with("~/")
+    {
+        return true;
+    }
+    let segments: Vec<&str> = normalized
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    let Some(first) = segments.first() else {
+        return false;
+    };
+    if segments.len() > 1 {
+        let last = segments[segments.len() - 1];
+        !is_domain_like_segment(first) && is_plausible_file_name(last)
+    } else {
+        is_plausible_file_name(first)
+    }
+}
+
+/// Upstream `isFileLookingAssistantToken`.
+fn is_file_looking_assistant_token(value: &str) -> bool {
+    let Some(normalized) = normalize_token(value) else {
+        return false;
+    };
+    if normalized.chars().any(char::is_whitespace)
+        || normalized.contains('?')
+        || normalized.contains("://")
+    {
+        return false;
+    }
+    let Some(path) = heuristic_local_path(&normalized) else {
+        return false;
+    };
+    is_plausible_local_path(&path)
+}
+
+/// Upstream `nestedRelativeLookupQuery`: the workspace-relative query for a nested path that
+/// needs the daemon's suffix lookup, or `None` when the path is bare, outside the root or not
+/// file-looking.
+pub(crate) fn nested_relative_lookup_query(target_path: &str, root: &str) -> Option<String> {
+    let root = root.trim();
+    if root.is_empty() {
+        return None;
+    }
+    let normalized_root = root.replace('\\', "/");
+    let normalized_root = normalized_root.trim_end_matches('/');
+    let normalized_path = target_path.replace('\\', "/");
+    let prefix = format!("{normalized_root}/");
+    let relative = normalized_path.strip_prefix(&prefix)?;
+    if !relative.contains('/') || !is_file_looking_assistant_token(&encode_uri(relative)) {
+        return None;
+    }
+    Some(relative.to_owned())
+}
+
+/// Binary extensions the daemon never serves as text (upstream `binary_mime`).
+fn is_binary_extension(extension: &str) -> bool {
+    matches!(
+        extension,
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "svg"
+            | "pdf"
+            | "zip"
+            | "gz"
+            | "mp3"
+            | "mp4"
+            | "woff2"
+    )
+}
+
+/// The daemon's binary sniff: control bytes or a NUL.
+fn looks_binary(bytes: &[u8]) -> bool {
+    let controls = bytes
+        .iter()
+        .filter(|&&byte| byte.is_ascii_control() && !matches!(byte, b'\t' | b'\n' | b'\r'))
+        .count();
+    controls * 10 > bytes.len() * 3 || bytes.contains(&0)
+}
+
+/// Whether the workspace file tab cannot display this existing local file (image, binary or
+/// larger than the daemon's display budget), matching the daemon's file classification.
+pub(crate) fn unreadable_for_file_tab(path: &Path, max_display_bytes: u64) -> bool {
+    use std::io::Read;
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    if metadata.len() > max_display_bytes {
+        return true;
+    }
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if is_binary_extension(&extension) {
+        return true;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut sample = Vec::new();
+    if file.by_ref().take(8192).read_to_end(&mut sample).is_err() {
+        return false;
+    }
+    // A sniff sample can end mid-character; complete reads stay strict, like the daemon.
+    if let Err(error) = std::str::from_utf8(&sample)
+        && error.error_len().is_none()
+    {
+        sample.truncate(error.valid_up_to());
+    }
+    looks_binary(&sample) || std::str::from_utf8(&sample).is_err()
+}
+
 /// Expand without stat or canonicalization. Leave symlink traversal to the editor.
 pub(crate) fn expand_path(workspace: Option<&str>, path: &str) -> Option<PathBuf> {
     let resolved = if let Some(rest) = path.strip_prefix("~/") {
@@ -575,6 +858,74 @@ mod tests {
         assert!(is_web_link("hTtP://Example.com"));
         assert!(!is_web_link("file://example.com"));
         assert!(!is_web_link("src/a.rs"));
+    }
+
+    #[test]
+    fn nested_suffix_queries_follow_upstream_conditions() {
+        let root = "/Users/test/project";
+        assert_eq!(
+            nested_relative_lookup_query("/Users/test/project/schema/x.md", root).as_deref(),
+            Some("schema/x.md")
+        );
+        assert_eq!(
+            nested_relative_lookup_query("/Users/test/project/docs/my file.md", root).as_deref(),
+            Some("docs/my file.md")
+        );
+        // Bare names, paths outside the root, folders and domain-looking first segments skip.
+        for path in [
+            "/Users/test/project/file.ts",
+            "/tmp/schema/x.md",
+            "/Users/test/project/docs/guides",
+            "/Users/test/project/example.com/guide.md",
+        ] {
+            assert_eq!(nested_relative_lookup_query(path, root), None, "{path}");
+        }
+        assert_eq!(
+            nested_relative_lookup_query("/repo/schema/x.md", "  "),
+            None
+        );
+        assert_eq!(
+            nested_relative_lookup_query("C:/repo/schema/x.md", "C:\\repo\\").as_deref(),
+            Some("schema/x.md")
+        );
+    }
+
+    #[test]
+    fn file_looking_tokens_match_upstream_heuristics() {
+        assert!(is_file_looking_assistant_token("schema/x.md"));
+        assert!(is_file_looking_assistant_token("docs/my%20file.md"));
+        assert!(is_file_looking_assistant_token("./scripts/run"));
+        for token in [
+            "docs/guides",
+            "schema/x",
+            "example.com/guide.md",
+            "a b.txt",
+            "note.md?x=1",
+            "https://example.com/x.md",
+        ] {
+            assert!(!is_file_looking_assistant_token(token), "{token}");
+        }
+    }
+
+    #[test]
+    fn unreadable_files_match_daemon_classification() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = dir.path().join("notes.txt");
+        std::fs::write(&text, "hello\n").unwrap();
+        assert!(!unreadable_for_file_tab(&text, 1024));
+        let image = dir.path().join("logo.png");
+        std::fs::write(&image, "not really an image").unwrap();
+        assert!(unreadable_for_file_tab(&image, 1024));
+        let binary = dir.path().join("data.dat");
+        std::fs::write(&binary, [0_u8, 1, 2, 3]).unwrap();
+        assert!(unreadable_for_file_tab(&binary, 1024));
+        let large = dir.path().join("large.txt");
+        std::fs::write(&large, "1234567890").unwrap();
+        assert!(unreadable_for_file_tab(&large, 5));
+        assert!(!unreadable_for_file_tab(
+            &dir.path().join("missing.txt"),
+            1024
+        ));
     }
 
     #[test]

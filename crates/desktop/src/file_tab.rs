@@ -1,13 +1,39 @@
 //! Workspace-relative file buffers. Only the tab identity goes into the layout.
-use super::{ActiveTab, State, WorkspaceTab, WorkspaceTabSlot, open_workspace_tab};
+use super::{ActiveTab, Page, State, WorkspaceTab, WorkspaceTabSlot, open_workspace_tab};
 use crate::bridge::{BridgeCommand, FileOperation, FileReply, FileRequest, MAX_EDITABLE_BYTES};
 use crate::i18n::{LangHandle, tr};
 use paseo_protocol::{FileVersion, FileVersionKind, FileWriteResult, FsFileUpdatePayload};
-use rune::TextEdit;
-use std::{collections::BTreeMap, sync::mpsc::Sender};
+use rune::{TextEdit, Tx};
+use std::{cell::Cell, collections::BTreeMap, rc::Rc, sync::mpsc::Sender};
 
 pub(crate) type Files = BTreeMap<(String, String), Model>;
 type Commands<'a> = Option<&'a Sender<BridgeCommand>>;
+
+/// Padding between the source viewport and the editor text, shared with the view.
+pub(crate) const EDITOR_PADDING: f32 = 12.0;
+/// Lines of context kept above a line link's target line.
+const SCROLL_MARGIN_LINES: f32 = 3.0;
+
+/// The source editor viewport's vertical extent, reported by the view.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FileViewport {
+    pub(crate) offset: f32,
+    pub(crate) height: f32,
+}
+
+/// A line link's scroll into the source viewport, consumed once it is laid out.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ScrollTarget {
+    /// 1-based line to reveal, clamped to the document.
+    line: u64,
+    /// Vertical offset of the source viewport.
+    offset: f32,
+}
+
+/// The scroll container key of the open file's source panel.
+pub(crate) fn source_viewport_key(workspace: &str, path: &str) -> String {
+    format!("file-source-{workspace}-{path}")
+}
 
 #[derive(PartialEq)]
 pub(crate) struct Stamp {
@@ -37,6 +63,13 @@ pub(crate) struct Model {
     pub(crate) notice: Option<String>,
     /// A line range from a link, selected once the content arrives.
     pending_line: Option<(u64, u64)>,
+    /// Opened from a timeline link: a file the tab cannot display opens in the preferred editor.
+    from_timeline_link: bool,
+    unreadable: bool,
+    /// Measured source viewport, shared with the view's scroll observer.
+    pub(crate) viewport: Rc<Cell<Option<FileViewport>>>,
+    /// A line link's scroll target waiting for the source panel to lay out.
+    scroll_target: Option<ScrollTarget>,
 }
 
 impl Model {
@@ -177,6 +210,25 @@ impl Model {
         let to = self.edit.line_range(last).end;
         let head = if last > first { to } else { from };
         self.edit.set_selection(from, head);
+        self.request_scroll(first + 1);
+    }
+
+    /// Reveals the linked line unless it already sits fully inside the measured viewport.
+    fn request_scroll(&mut self, line: usize) {
+        let line_height = crate::theme::type_scale::code().line_px();
+        let top = EDITOR_PADDING + (line - 1) as f32 * line_height;
+        if let Some(viewport) = self.viewport.get()
+            && viewport.height > 0.0
+            && top >= viewport.offset
+            && top + line_height <= viewport.offset + viewport.height
+        {
+            self.scroll_target = None;
+            return;
+        }
+        self.scroll_target = Some(ScrollTarget {
+            line: line as u64,
+            offset: (top - SCROLL_MARGIN_LINES * line_height).max(0.0),
+        });
     }
 
     fn load(&mut self, stamp: Stamp, text: String) {
@@ -209,6 +261,7 @@ impl Model {
         self.notice = None;
         match result {
             Ok(FileReply::Content(file)) => {
+                self.unreadable = false;
                 self.load(
                     Stamp {
                         modified_at: file.modified_at,
@@ -218,6 +271,7 @@ impl Model {
                 );
             }
             Ok(FileReply::ReadOnly(message)) => {
+                self.unreadable = true;
                 if self.dirty() && !self.reloading {
                     self.conflict = Some(Conflict::Changed(None));
                 } else {
@@ -302,12 +356,22 @@ impl State {
     pub(crate) fn open_file_tab_at(&mut self, path: &str, line: Option<(u64, u64)>) {
         open_workspace_tab(self, WorkspaceTab::File { path: path.into() });
         self.ensure_file_tabs();
-        if let Some((start, end)) = line
-            && let Some(file) = self
-                .files
-                .get_mut(&(self.selected_workspace.clone(), path.into()))
+        let mut external = false;
+        if let Some(file) = self
+            .files
+            .get_mut(&(self.selected_workspace.clone(), path.into()))
         {
-            file.select_line(start, end);
+            file.from_timeline_link = true;
+            if let Some((start, end)) = line {
+                file.select_line(start, end);
+            }
+            if !file.loaded() && file.unreadable && file.notice.is_some() {
+                file.from_timeline_link = false;
+                external = true;
+            }
+        }
+        if external {
+            crate::sidebar_actions::open_file_external(self, path.to_owned(), None);
         }
     }
 
@@ -406,6 +470,26 @@ impl State {
             .get(&(self.selected_workspace.clone(), path.into()))
     }
 
+    /// Sends a line link's pending scroll to the visible source viewport.
+    pub(crate) fn poll_file_scroll(&mut self, tx: &mut Tx) -> bool {
+        if self.page != Page::Workspace || self.remote_agent.is_some() {
+            return false;
+        }
+        let ActiveTab::Other(WorkspaceTab::File { path }) = &self.active_tab else {
+            return false;
+        };
+        let workspace = self.selected_workspace.clone();
+        let path = path.clone();
+        let Some(file) = self.files.get_mut(&(workspace.clone(), path.clone())) else {
+            return false;
+        };
+        let Some(target) = file.scroll_target.take() else {
+            return false;
+        };
+        tx.scroll_to_y(source_viewport_key(&workspace, &path), target.offset);
+        true
+    }
+
     pub(super) fn poll_files(&mut self) -> bool {
         use crate::bridge::FileBridgeEvent;
         if !self.is_connected() || self.files.is_empty() {
@@ -467,16 +551,26 @@ impl State {
         generation: u64,
         result: Result<FileReply, String>,
     ) {
-        if let Some(file) = self
+        let read_only = matches!(&result, Ok(FileReply::ReadOnly(_)));
+        let mut external = None;
+        if let Some(((workspace, _), file)) = self
             .files
-            .values_mut()
-            .find(|f| f.subscription_id == id && f.generation == generation)
+            .iter_mut()
+            .find(|(_, f)| f.subscription_id == id && f.generation == generation)
         {
+            let workspace = workspace.clone();
             file.generation += 1;
             file.reply(result);
             if std::mem::take(&mut file.refresh_after_save) {
                 file.read(self.bridge_commands.as_ref(), false);
             }
+            let link_open = std::mem::take(&mut file.from_timeline_link);
+            if read_only && link_open && workspace == self.selected_workspace {
+                external = Some(file.path.clone());
+            }
+        }
+        if let Some(path) = external {
+            crate::sidebar_actions::open_file_external(self, path, None);
         }
         self.quit_guard.publish(&self.files);
     }
@@ -891,6 +985,22 @@ mod tests {
             ..Default::default()
         };
         crate::sidebar_actions::open_timeline_link(&mut state, None, "src/query/filter.rs:2-3");
+        let suggestions = rx
+            .try_iter()
+            .find_map(|command| match command {
+                BridgeCommand::DirectorySuggestions(request) => Some(request),
+                _ => None,
+            })
+            .expect("suffix lookup for a nested relative link");
+        assert_eq!(suggestions.query, "src/query/filter.rs");
+        assert!(crate::sidebar_actions::finish_link_suggestions(
+            &mut state,
+            &suggestions.request_id,
+            &[paseo_protocol::DirectorySuggestionEntry {
+                path: "src/query/filter.rs".into(),
+                kind: paseo_protocol::DirectorySuggestionKind::File,
+            }],
+        ));
         assert_eq!(
             state.active_tab,
             ActiveTab::Other(WorkspaceTab::File {
@@ -930,6 +1040,70 @@ mod tests {
                 .selected(),
             "two\nthree"
         );
+    }
+
+    #[test]
+    fn timeline_link_read_only_reply_opens_the_editor() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("large.txt"), "hello").unwrap();
+        let mut state = State::default();
+        state.workspaces[0].path = dir.path().to_string_lossy().into_owned();
+        crate::sidebar_actions::open_timeline_link(&mut state, None, "large.txt");
+        let key = (state.selected_workspace.clone(), "large.txt".to_owned());
+        {
+            let file = state.files.get_mut(&key).unwrap();
+            file.subscription_id = "sub".into();
+            file.generation = 0;
+        }
+        state.apply_file(
+            "sub",
+            0,
+            Ok(FileReply::ReadOnly("バイナリプレビューが利用できません")),
+        );
+        assert_eq!(
+            state.outgoing_actions,
+            [crate::state::MockOutgoingAction::OpenFileRequested {
+                editor_id: Some("vscode".to_owned()),
+                path: "large.txt".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn line_link_requests_a_scroll_to_the_linked_line() {
+        let text = (1..=200)
+            .map(|line| format!("line {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let stamp = || Stamp {
+            modified_at: "now".into(),
+            revision: None,
+        };
+        let mut file = Model::default();
+        // The link target arrives before the content: it is applied once the read completes.
+        file.select_line(120, 130);
+        assert_eq!(file.pending_line, Some((120, 130)));
+        file.load(stamp(), text);
+        let target = file.scroll_target.expect("pending line scroll target");
+        let line_height = crate::theme::type_scale::code().line_px();
+        assert_eq!(target.line, 120);
+        assert_eq!(
+            target.offset,
+            (EDITOR_PADDING + 119.0 * line_height - SCROLL_MARGIN_LINES * line_height).max(0.0)
+        );
+
+        // Selecting another line on the loaded tab retargets the scroll.
+        file.select_line(150, 150);
+        assert_eq!(file.scroll_target.expect("select scroll target").line, 150);
+
+        // A line already inside the measured viewport does not scroll.
+        let offset = file.scroll_target.unwrap().offset;
+        file.viewport.set(Some(FileViewport {
+            offset,
+            height: 400.0,
+        }));
+        file.select_line(151, 151);
+        assert!(file.scroll_target.is_none());
     }
 
     #[test]

@@ -1928,7 +1928,24 @@ pub(crate) fn open_plugin_link(state: &mut State, tx: &mut Tx, url: &str) {
 /// selected workspace, outside it, or another host) keeps opening in the preferred editor. A
 /// loopback URL on a remote host opens in that host's proxied workspace browser tab (upstream
 /// `shouldOpenUrlInProxiedWorkspaceBrowser`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn open_timeline_link(state: &mut State, server_id: Option<&str>, target: &str) {
+    let cwd = state
+        .selected_agent()
+        .map(|agent| agent.config.cwd.trim().to_owned())
+        .filter(|cwd| !cwd.is_empty())
+        .map(std::path::PathBuf::from);
+    open_timeline_link_at(state, server_id, target, cwd.as_deref());
+}
+
+/// A reply link opened from a timeline row, whose relative paths resolve from the originating
+/// agent's `cwd` when known (upstream `agent-stream/view.tsx`).
+pub(crate) fn open_timeline_link_at(
+    state: &mut State,
+    server_id: Option<&str>,
+    target: &str,
+    cwd: Option<&std::path::Path>,
+) {
     if file_links::is_web_link(target) {
         let host = state.resolve_browser_host(server_id.unwrap_or(""));
         if crate::browser_proxy::classify::should_open_url_in_proxied_workspace_browser(
@@ -1956,7 +1973,7 @@ pub(crate) fn open_timeline_link(state: &mut State, server_id: Option<&str>, tar
     let Some((path, lines)) = file_links::file_link_location(target) else {
         return;
     };
-    open_timeline_path(state, server_id, path, lines, None);
+    open_timeline_path(state, server_id, path, lines, cwd);
 }
 
 /// Tool paths are literal filenames, already free of Markdown encoding.
@@ -2017,6 +2034,35 @@ fn directory_label(path: &str) -> String {
     }
 }
 
+#[derive(Clone, Debug)]
+struct TimelineLink {
+    workspace_id: String,
+    workspace_root: Option<String>,
+    path: String,
+    lines: Option<(u64, u64)>,
+    cwd: Option<std::path::PathBuf>,
+    base: Option<String>,
+    resolved: Option<std::path::PathBuf>,
+    relative: Option<String>,
+    same_host: bool,
+}
+
+enum PendingTimelineLinkStage {
+    DirectoryProbe { generation: u64, probe_path: String },
+    Suggestions { request_id: String, root: String },
+}
+
+/// A reply link waiting on the daemon: a remote directory probe or a suffix suggestions lookup.
+pub(crate) struct PendingTimelineLink {
+    link: TimelineLink,
+    stage: PendingTimelineLinkStage,
+}
+
+fn next_link_generation(state: &mut State) -> u64 {
+    state.next_timeline_link_generation = state.next_timeline_link_generation.wrapping_add(1);
+    state.next_timeline_link_generation
+}
+
 fn open_timeline_path(
     state: &mut State,
     server_id: Option<&str>,
@@ -2024,44 +2070,297 @@ fn open_timeline_path(
     lines: Option<(u64, u64)>,
     cwd: Option<&std::path::Path>,
 ) {
+    state.pending_timeline_link = None;
     let workspace = state
         .selected_workspace()
-        .map(|workspace| workspace.path.clone());
+        .map(|workspace| (workspace.id.clone(), workspace.path.clone()));
     let base = cwd
         .and_then(std::path::Path::to_str)
         .map(str::to_owned)
-        .or_else(|| workspace.clone());
+        .or_else(|| workspace.as_ref().map(|(_, path)| path.clone()));
     let resolved = file_links::resolve_path(base.as_deref(), path.trim());
     let same_host = path_host_matches(state, server_id);
     let relative = if same_host {
         workspace
-            .as_deref()
-            .and_then(|root| file_relative_to(root, base.as_deref(), &path))
+            .as_ref()
+            .and_then(|(_, root)| file_relative_to(root, base.as_deref(), &path))
     } else {
         None
     };
-    let directory = is_explicit_directory(&path)
-        || (lines.is_none()
-            && (relative.as_deref() == Some(".")
-                || resolved
-                    .as_deref()
-                    .is_some_and(|target| is_directory_probe(state, target))));
-    if directory {
+    let link = TimelineLink {
+        workspace_id: workspace
+            .as_ref()
+            .map(|(id, _)| id.clone())
+            .unwrap_or_default(),
+        workspace_root: workspace.map(|(_, path)| path),
+        path,
+        lines,
+        cwd: cwd.map(std::path::Path::to_owned),
+        base,
+        resolved,
+        relative,
+        same_host,
+    };
+    begin_timeline_link(state, link);
+}
+
+fn begin_timeline_link(state: &mut State, link: TimelineLink) {
+    let open_directory = |state: &mut State, link: &TimelineLink| {
         open_directory_link(
             state,
-            &path,
-            resolved.as_deref(),
-            relative.as_deref(),
-            same_host,
+            &link.path,
+            link.resolved.as_deref(),
+            link.relative.as_deref(),
+            link.same_host,
         );
+    };
+    if is_explicit_directory(&link.path)
+        || (link.lines.is_none() && link.same_host && link.relative.as_deref() == Some("."))
+    {
+        open_directory(state, &link);
         return;
     }
-    let relative = if same_host { relative } else { None };
-    if let Some(relative) = relative.filter(|relative| relative != ".") {
-        state.open_file_tab_at(&relative, lines);
+    if link.lines.is_none() && link.same_host {
+        let local_probe = !state.live_mode || state.row_actions.local;
+        if local_probe {
+            if link
+                .resolved
+                .as_deref()
+                .is_some_and(|target| is_directory_probe(state, target))
+            {
+                open_directory(state, &link);
+                return;
+            }
+        } else if link.same_host {
+            let relative = link
+                .relative
+                .as_deref()
+                .filter(|relative| *relative != ".")
+                .map(str::to_owned);
+            if let Some(relative) = relative
+                && let Some(root) = link
+                    .workspace_root
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|root| !root.is_empty())
+                && !link.workspace_id.is_empty()
+                && link.server_id_matches_connection(state)
+            {
+                let generation = next_link_generation(state);
+                let command = BridgeCommand::ExplorerList {
+                    workspace: link.workspace_id.clone(),
+                    cwd: root.to_owned(),
+                    path: relative.clone(),
+                    generation,
+                };
+                if send(state, command) {
+                    state.pending_timeline_link = Some(PendingTimelineLink {
+                        link,
+                        stage: PendingTimelineLinkStage::DirectoryProbe {
+                            generation,
+                            probe_path: relative,
+                        },
+                    });
+                    return;
+                }
+            }
+        }
+    }
+    finish_timeline_file(state, link);
+}
+
+impl TimelineLink {
+    fn server_id_matches_connection(&self, state: &State) -> bool {
+        // The link's host is the displayed host when `same_host`; the connection serves it.
+        self.same_host && state.is_connected()
+    }
+}
+
+fn finish_timeline_file(state: &mut State, link: TimelineLink) {
+    let local_probe = !state.live_mode || state.row_actions.local;
+    if local_probe
+        && link.same_host
+        && let Some(resolved) = link.resolved.as_deref()
+        && file_links::unreadable_for_file_tab(resolved, crate::bridge::MAX_DISPLAY_BYTES)
+    {
+        open_file_external(state, link.path.clone(), link.cwd.as_deref());
         return;
     }
-    open_file_external(state, path, cwd);
+    let trimmed = link.path.trim();
+    let excluded = file_links::is_absolute_link_path(trimmed)
+        || trimmed.starts_with("~/")
+        || trimmed.starts_with("~\\")
+        || trimmed.ends_with('/')
+        || trimmed.ends_with('\\');
+    let lookup = if !excluded
+        && link.same_host
+        && state.live_mode
+        && link.server_id_matches_connection(state)
+    {
+        link.base
+            .as_deref()
+            .map(str::trim)
+            .filter(|base| !base.is_empty())
+            .and_then(|base| {
+                let resolved = link.resolved.as_deref()?;
+                let query = file_links::nested_relative_lookup_query(
+                    &resolved.to_string_lossy().replace('\\', "/"),
+                    base,
+                )?;
+                Some((base.to_owned(), query))
+            })
+    } else {
+        None
+    };
+    if let Some((base, query)) = lookup {
+        let request_id = paseo_client::new_request_id();
+        let request = paseo_protocol::DirectorySuggestionsRequest {
+            request_id: request_id.clone(),
+            cwd: Some(base.clone()),
+            query,
+            include_files: Some(true),
+            include_directories: Some(false),
+            match_mode: Some(paseo_protocol::DirectorySuggestionMatchMode::Suffix),
+            limit: Some(1),
+        };
+        if send(state, BridgeCommand::DirectorySuggestions(request)) {
+            state.pending_timeline_link = Some(PendingTimelineLink {
+                link,
+                stage: PendingTimelineLinkStage::Suggestions {
+                    request_id,
+                    root: base,
+                },
+            });
+            return;
+        }
+    }
+    open_timeline_link_file(state, &link, None);
+}
+
+/// Handles a daemon's list-directory reply for a pending directory probe. Returns whether the
+/// event belonged to the pending link.
+pub(crate) fn finish_link_directory_probe(
+    state: &mut State,
+    workspace: &str,
+    path: &str,
+    generation: u64,
+    is_directory: bool,
+) -> bool {
+    let matches = state.pending_timeline_link.as_ref().is_some_and(|pending| {
+        matches!(
+            &pending.stage,
+            PendingTimelineLinkStage::DirectoryProbe {
+                generation: pending_generation,
+                probe_path,
+            } if *pending_generation == generation
+                && pending.link.workspace_id == workspace
+                && probe_path == path
+        )
+    });
+    if !matches {
+        return false;
+    }
+    let Some(pending) = state.pending_timeline_link.take() else {
+        return false;
+    };
+    let link = pending.link;
+    if link.workspace_id != state.selected_workspace {
+        return true;
+    }
+    if is_directory {
+        open_directory_link(
+            state,
+            &link.path,
+            link.resolved.as_deref(),
+            link.relative.as_deref(),
+            link.same_host,
+        );
+    } else {
+        finish_timeline_file(state, link);
+    }
+    true
+}
+
+/// Handles a daemon's directory-suggestions reply for a pending suffix lookup. Returns whether
+/// the event belonged to the pending link.
+pub(crate) fn finish_link_suggestions(
+    state: &mut State,
+    request_id: &str,
+    entries: &[paseo_protocol::DirectorySuggestionEntry],
+) -> bool {
+    let matches = state.pending_timeline_link.as_ref().is_some_and(|pending| {
+        matches!(
+            &pending.stage,
+            PendingTimelineLinkStage::Suggestions {
+                request_id: pending_id,
+                ..
+            } if pending_id == request_id
+        )
+    });
+    if !matches {
+        return false;
+    }
+    let Some(pending) = state.pending_timeline_link.take() else {
+        return false;
+    };
+    let root = match &pending.stage {
+        PendingTimelineLinkStage::Suggestions { root, .. } => root.clone(),
+        PendingTimelineLinkStage::DirectoryProbe { .. } => return true,
+    };
+    let link = pending.link;
+    if link.workspace_id != state.selected_workspace {
+        return true;
+    }
+    let Some(entry) = entries
+        .iter()
+        .find(|entry| entry.kind == paseo_protocol::DirectorySuggestionKind::File)
+    else {
+        open_timeline_link_file(state, &link, None);
+        return true;
+    };
+    let joined = join_workspace_path(&root, &entry.path);
+    open_timeline_link_file(state, &link, Some(&joined));
+    true
+}
+
+fn join_workspace_path(root: &str, child: &str) -> String {
+    let root = root.replace('\\', "/");
+    let root = root.trim_end_matches('/').to_owned();
+    let child = child.replace('\\', "/");
+    let child = child.trim_start_matches('/').to_owned();
+    if root.is_empty() {
+        child
+    } else {
+        format!("{root}/{child}")
+    }
+}
+
+fn open_timeline_link_file(state: &mut State, link: &TimelineLink, resolved_path: Option<&str>) {
+    if let Some(path) = resolved_path {
+        let resolved = file_links::resolve_path(link.base.as_deref(), path);
+        let relative = link.same_host.then(|| {
+            link.workspace_root
+                .as_deref()
+                .zip(resolved.as_deref())
+                .and_then(|(root, resolved)| file_links::relative_to(root, resolved))
+        });
+        if let Some(relative) = relative.flatten().filter(|relative| relative != ".") {
+            state.open_file_tab_at(&relative, link.lines);
+        } else {
+            open_file_external(state, path.to_owned(), link.cwd.as_deref());
+        }
+        return;
+    }
+    if let Some(relative) = link
+        .same_host
+        .then_some(link.relative.as_deref())
+        .flatten()
+        .filter(|relative| *relative != ".")
+    {
+        state.open_file_tab_at(relative, link.lines);
+        return;
+    }
+    open_file_external(state, link.path.clone(), link.cwd.as_deref());
 }
 
 fn open_directory_link(
@@ -2264,5 +2563,285 @@ mod commit_tests {
                 workspace_id, action: GitAction::Commit, error: None
             }] if workspace_id == "ws"
         ));
+    }
+}
+
+#[cfg(test)]
+mod timeline_link_tests {
+    use super::*;
+    use crate::bridge::{BridgeEvent, ExplorerReply};
+    use crate::state::{ActiveTab, ConnectionStatus, WorkspaceTab};
+    use std::sync::mpsc::{Receiver, Sender, channel};
+
+    fn live_link_state() -> (State, Receiver<BridgeCommand>, Sender<BridgeEvent>) {
+        let (commands, received) = channel();
+        let (events, incoming) = channel();
+        let mut state = State::default();
+        state.live_mode = true;
+        state.connection = ConnectionStatus::Connected {
+            endpoint: "test".to_owned(),
+        };
+        state.bridge_commands = Some(commands);
+        state.bridge_events = Some(incoming);
+        (state, received, events)
+    }
+
+    fn file_request(rx: &Receiver<BridgeCommand>) -> crate::bridge::FileRequest {
+        rx.try_iter()
+            .find_map(|command| match command {
+                BridgeCommand::File(request) => Some(request),
+                _ => None,
+            })
+            .expect("file read request")
+    }
+
+    fn poll(state: &mut State) {
+        crate::live::poll(state, 0.0, &mut rune::Tx::default());
+    }
+
+    #[test]
+    fn timeline_links_resolve_relative_paths_from_the_agent_cwd() {
+        let mut state = State::default();
+        open_timeline_link_at(
+            &mut state,
+            None,
+            "src/main.rs:2-3",
+            Some(std::path::Path::new(
+                "/workspaces/awayuki-desktop/packages/app",
+            )),
+        );
+        assert_eq!(
+            state.active_tab,
+            ActiveTab::Other(WorkspaceTab::File {
+                path: "packages/app/src/main.rs".into(),
+            })
+        );
+        // Without an agent cwd the workspace root stays the base.
+        let mut state = State::default();
+        open_timeline_link(&mut state, None, "src/main.rs:2-3");
+        assert_eq!(
+            state.active_tab,
+            ActiveTab::Other(WorkspaceTab::File {
+                path: "src/main.rs".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn timeline_links_open_image_binary_and_oversized_files_in_the_editor() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("logo.png"), "png").unwrap();
+        std::fs::write(dir.path().join("data.dat"), [0_u8, 1, 2, 3]).unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "hello\n").unwrap();
+        let mut state = State::default();
+        state.workspaces[0].path = dir.path().to_string_lossy().into_owned();
+        open_timeline_link(&mut state, None, "logo.png");
+        open_timeline_link(&mut state, None, "data.dat");
+        assert_eq!(
+            state.outgoing_actions,
+            [
+                MockOutgoingAction::OpenFileRequested {
+                    editor_id: Some("vscode".to_owned()),
+                    path: "logo.png".to_owned(),
+                },
+                MockOutgoingAction::OpenFileRequested {
+                    editor_id: Some("vscode".to_owned()),
+                    path: "data.dat".to_owned(),
+                },
+            ]
+        );
+        assert_eq!(state.active_tab, ActiveTab::Agent);
+        // Displayable text still opens in the file tab.
+        open_timeline_link(&mut state, None, "notes.txt");
+        assert_eq!(
+            state.active_tab,
+            ActiveTab::Other(WorkspaceTab::File {
+                path: "notes.txt".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn timeline_link_suffix_lookup_opens_the_unique_nested_file_and_keeps_its_line() {
+        let (mut state, commands, events) = live_link_state();
+        open_timeline_link(&mut state, None, "schema/x.md:20-21");
+        let request = commands
+            .try_iter()
+            .find_map(|command| match command {
+                BridgeCommand::DirectorySuggestions(request) => Some(request),
+                _ => None,
+            })
+            .expect("suffix lookup");
+        assert_eq!(request.query, "schema/x.md");
+        assert_eq!(request.cwd.as_deref(), Some("/workspaces/awayuki-desktop"));
+        assert_eq!(request.include_files, Some(true));
+        assert_eq!(request.include_directories, Some(false));
+        assert_eq!(
+            request.match_mode,
+            Some(paseo_protocol::DirectorySuggestionMatchMode::Suffix)
+        );
+        assert_eq!(request.limit, Some(1));
+        assert_eq!(state.active_tab, ActiveTab::Agent);
+
+        events
+            .send(BridgeEvent::DirectorySuggestions {
+                request_id: request.request_id,
+                entries: vec![paseo_protocol::DirectorySuggestionEntry {
+                    path: "repo-a/schema/x.md".into(),
+                    kind: paseo_protocol::DirectorySuggestionKind::File,
+                }],
+            })
+            .unwrap();
+        poll(&mut state);
+        assert_eq!(
+            state.active_tab,
+            ActiveTab::Other(WorkspaceTab::File {
+                path: "repo-a/schema/x.md".into(),
+            })
+        );
+        let read = file_request(&commands);
+        let text = (1..=25)
+            .map(|line| format!("line {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let file = paseo_protocol::FileExplorerFile {
+            path: "repo-a/schema/x.md".into(),
+            kind: "text".into(),
+            encoding: "utf-8".into(),
+            content: Some(text.clone()),
+            size: text.len() as u64,
+            modified_at: "1".into(),
+            revision: Some("r1".into()),
+            mime_type: None,
+        };
+        state.apply_file(
+            &read.subscription_id,
+            read.generation,
+            Ok(crate::bridge::FileReply::Content(file)),
+        );
+        assert_eq!(
+            state
+                .file_tab("repo-a/schema/x.md")
+                .unwrap()
+                .edit
+                .selected(),
+            "line 20\nline 21"
+        );
+    }
+
+    #[test]
+    fn timeline_link_suffix_lookup_falls_back_when_no_file_matches() {
+        let (mut state, commands, events) = live_link_state();
+        open_timeline_link(&mut state, None, "schema/x.md:20");
+        let request = commands
+            .try_iter()
+            .find_map(|command| match command {
+                BridgeCommand::DirectorySuggestions(request) => Some(request),
+                _ => None,
+            })
+            .expect("suffix lookup");
+        events
+            .send(BridgeEvent::DirectorySuggestions {
+                request_id: request.request_id,
+                entries: Vec::new(),
+            })
+            .unwrap();
+        poll(&mut state);
+        assert_eq!(
+            state.active_tab,
+            ActiveTab::Other(WorkspaceTab::File {
+                path: "schema/x.md".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn remote_timeline_directory_links_probe_the_host_list_directory() {
+        let (mut state, commands, events) = live_link_state();
+        state.row_actions.local = false;
+        state.server_info = Some(crate::state::ServerInfoView {
+            server_id: "peer".into(),
+            ..Default::default()
+        });
+        open_timeline_link(&mut state, Some("peer"), "docs/api.v2");
+        let (workspace, cwd, path, generation) = commands
+            .try_iter()
+            .find_map(|command| match command {
+                BridgeCommand::ExplorerList {
+                    workspace,
+                    cwd,
+                    path,
+                    generation,
+                } => Some((workspace, cwd, path, generation)),
+                _ => None,
+            })
+            .expect("list directory probe");
+        assert_eq!(workspace, state.selected_workspace);
+        assert_eq!(cwd, "/workspaces/awayuki-desktop");
+        assert_eq!(path, "docs/api.v2");
+        assert!(state.file_tab("docs/api.v2").is_none());
+
+        events
+            .send(BridgeEvent::Explorer {
+                workspace,
+                path: "docs/api.v2".into(),
+                generation,
+                result: Ok(ExplorerReply::Listed(vec![])),
+            })
+            .unwrap();
+        poll(&mut state);
+        assert!(state.explorer_open);
+        assert_eq!(
+            state.explorer_model().unwrap().selected.as_deref(),
+            Some("docs/api.v2")
+        );
+        assert!(state.file_tab("docs/api.v2").is_none());
+
+        // A failed probe treats the path as a file.
+        let (mut state, commands, events) = live_link_state();
+        state.row_actions.local = false;
+        open_timeline_link(&mut state, None, "docs/api.v2");
+        let (workspace, path, generation) = commands
+            .try_iter()
+            .find_map(|command| match command {
+                BridgeCommand::ExplorerList {
+                    workspace,
+                    path,
+                    generation,
+                    ..
+                } => Some((workspace, path, generation)),
+                _ => None,
+            })
+            .expect("list directory probe");
+        events
+            .send(BridgeEvent::Explorer {
+                workspace,
+                path,
+                generation,
+                result: Err("Requested path is not a directory".into()),
+            })
+            .unwrap();
+        poll(&mut state);
+        assert_eq!(
+            state.active_tab,
+            ActiveTab::Other(WorkspaceTab::File {
+                path: "docs/api.v2".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn local_timeline_directory_links_still_use_the_filesystem() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("docs/api.v2")).unwrap();
+        let mut state = State::default();
+        state.workspaces[0].path = dir.path().to_string_lossy().into_owned();
+        open_timeline_link(&mut state, None, "docs/api.v2");
+        assert!(state.explorer_open);
+        assert_eq!(
+            state.explorer_model().unwrap().selected.as_deref(),
+            Some("docs/api.v2")
+        );
+        assert!(state.file_tab("docs/api.v2").is_none());
     }
 }
