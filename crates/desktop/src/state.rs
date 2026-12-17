@@ -1533,6 +1533,9 @@ pub struct State {
     pub pending_permission: Option<PendingPermission>,
     pub(crate) permission_responses: BTreeSet<PermissionKey>,
     pub(crate) permission_drafts: BTreeMap<PermissionKey, PermissionDraft>,
+    /// The pane whose permission requests `selected_permissions` exposes for one render pass.
+    /// `None` uses the selected agent.
+    permission_render_target: std::cell::RefCell<Option<(String, String)>>,
     pub plugins: Vec<PluginInstallation>,
     pub selected_plugin: String,
     selected_settings_screen: Option<(String, String)>,
@@ -1945,6 +1948,7 @@ impl Default for State {
             pending_permission: None,
             permission_responses: BTreeSet::new(),
             permission_drafts: BTreeMap::new(),
+            permission_render_target: std::cell::RefCell::new(None),
             plugins: vec![PluginInstallation {
                 id: "local-example".to_owned(),
                 registry_id: None,
@@ -4138,16 +4142,46 @@ impl State {
         &mut self.composer
     }
 
+    /// Runs `render` with `selected_permissions` reading `agent_id` in `workspace_id`, then
+    /// restores the selected agent. Used to draw an unfocused pane's permission cards.
+    pub(crate) fn with_permission_target<T>(
+        &self,
+        workspace_id: &str,
+        agent_id: &str,
+        render: impl FnOnce() -> T,
+    ) -> T {
+        let previous = self
+            .permission_render_target
+            .replace(Some((workspace_id.to_owned(), agent_id.to_owned())));
+        let result = render();
+        self.permission_render_target.replace(previous);
+        result
+    }
+
     pub(crate) fn selected_permissions(&self) -> impl Iterator<Item = &PendingPermission> {
-        let agent = self.selected_agent();
+        let render_target = self.permission_render_target.borrow().clone();
+        let agent = match &render_target {
+            Some((workspace_id, agent_id)) => self
+                .workspaces
+                .iter()
+                .find(|workspace| &workspace.id == workspace_id)
+                .and_then(|workspace| workspace.agents.iter().find(|agent| &agent.id == agent_id)),
+            None => self.selected_agent(),
+        };
+        let target = render_target.or_else(|| {
+            self.selected_agent()
+                .map(|agent| (self.selected_workspace.clone(), agent.id.clone()))
+        });
         let requests = if self.live_mode {
             agent.map_or(&[][..], |a| &a.pending_permissions[..])
         } else {
             self.pending_permission.as_slice()
         };
-        requests
-            .iter()
-            .filter(move |r| agent.is_some_and(|a| r.belongs_to(&self.selected_workspace, &a.id)))
+        requests.iter().filter(move |r| {
+            target
+                .as_ref()
+                .is_some_and(|(workspace_id, agent_id)| r.belongs_to(workspace_id, agent_id))
+        })
     }
 
     pub(crate) fn agent_mut(
