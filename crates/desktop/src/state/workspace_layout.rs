@@ -289,6 +289,7 @@ impl State {
             return false;
         }
         let fallback_host = super::displayed_host_id(self);
+        let mut restored_hosts = BTreeSet::new();
         let Some(store) = &mut self.layout.store else {
             return false;
         };
@@ -359,6 +360,9 @@ impl State {
                             };
                             let mut browser = BrowserState::new(&ws.id, &host, Some(url.clone()));
                             browser.profile = normalize_profile(profile).into();
+                            if !host.is_empty() && host != fallback_host {
+                                restored_hosts.insert(host);
+                            }
                             browsers.insert(browser_id.clone(), browser);
                         }
                         _ => (),
@@ -417,6 +421,11 @@ impl State {
                 }
             }
             *previous = layout;
+        }
+        // Webviews open each tab through its own host's proxy; restore also needs the proxy
+        // routes for hosts other than the displayed one.
+        for host in restored_hosts {
+            self.ensure_browser_proxy_for_host(&host);
         }
         !self.layout.explicit
     }
@@ -924,6 +933,61 @@ mod tests {
         let restored = restart();
         assert_eq!(restored.browsers[&browser_id].server_id, "peer");
         assert_eq!(restored.browsers[&browser_id].url, "http://localhost:5173/");
+    }
+
+    #[test]
+    fn browser_restore_establishes_proxy_for_another_host() {
+        let capable: BTreeSet<String> =
+            ["networkTunnel".into(), "routedNetworkTunnel".into()].into();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-layout.json");
+        let restart = || {
+            let mut s = State::default();
+            let mut rows = s.workspaces.clone();
+            let (commands, _received) = std::sync::mpsc::channel();
+            s.live_mode = true;
+            s.bridge_commands = Some(commands);
+            s.connection = ConnectionStatus::Connected {
+                endpoint: "manager".into(),
+            };
+            s.browser_proxy_connect_listen = Some(crate::bridge::ConnectListen::new(
+                "http://127.0.0.1:6767",
+            ));
+            s.browser_proxy_home = Some(std::env::temp_dir());
+            crate::state::apply_server_info(
+                &mut s,
+                ServerInfoView {
+                    server_id: "manager".into(),
+                    features: capable.clone(),
+                    ..Default::default()
+                },
+                ServerInfoRole::Manager,
+            );
+            s.connected_hosts = vec![
+                serde_json::from_value(serde_json::json!({
+                    "registrationId": "reg-peer", "serverId": "peer", "label": "peer",
+                    "source": {"id": "test", "key": "test"}, "metadata": {}, "enabled": true,
+                    "status": "online", "targetDescription": "remote",
+                    "lastOnlineAt": null, "nextRetryAt": null, "error": null
+                }))
+                .unwrap(),
+            ];
+            s.remote_host_features.insert("peer".into(), capable.clone());
+            s.set_layout_store_path(&path);
+            s.connect_layout("manager", "local mock endpoint");
+            rows[0].server_id = "manager".into();
+            s.replace_live_workspaces(rows);
+            s
+        };
+        let mut s = restart();
+        assert!(s.open_browser_tab_for_host("peer", Some("http://127.0.0.1:8080/".into())));
+        let ActiveTab::Other(WorkspaceTab::Browser { browser_id }) = s.active_tab.clone() else {
+            panic!("expected active browser");
+        };
+        s.flush_layout();
+        let restored = restart();
+        assert_eq!(restored.browsers[&browser_id].server_id, "peer");
+        assert!(restored.browser_proxies.contains_key("peer"));
     }
 
     #[test]
