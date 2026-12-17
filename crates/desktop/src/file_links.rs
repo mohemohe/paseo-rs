@@ -303,11 +303,15 @@ fn file_location(target: &str) -> Option<(String, &str)> {
         None => target.strip_prefix("file:").unwrap_or(target),
     };
     let (target, fragment) = target.split_once('#').unwrap_or((target, ""));
-    if !explicit_file && has_scheme(target) {
-        return None;
-    }
     let (path, suffix) = split_line_suffix(target);
-    if (explicit_file && has_scheme(path)) || path.contains("://") {
+    // A dotted filename can look like a URI scheme in `README.md:12`.
+    // Keep checking the original target for bare numeric URIs like `tel:123`.
+    let scheme_target = if explicit_file || (!suffix.is_empty() && path.contains('.')) {
+        path
+    } else {
+        target
+    };
+    if has_scheme(scheme_target) || path.contains("://") {
         return None;
     }
     (!path.is_empty()).then(|| {
@@ -385,6 +389,16 @@ pub(crate) fn file_link_help(workspace: Option<&str>, target: &str) -> Option<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn authored_line_links_distinguish_filenames_from_schemes() {
+        for target in ["tel:123456789", "sms:123", "mailto:x@y"] {
+            assert_eq!(file_link_path(target), None, "{target}");
+        }
+        for path in ["README.md", "src/a.rs", r"C:\foo\a.rs"] {
+            assert_eq!(file_link_path(&format!("{path}:12")).as_deref(), Some(path));
+        }
+    }
 
     #[test]
     fn t8_numeric_scheme_target_is_not_a_file() {
