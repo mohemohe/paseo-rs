@@ -1,0 +1,62 @@
+use super::*;
+
+/// The sidebar-visible directory of a host that is not currently displayed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HostWorkspaceDirectory {
+    pub workspaces: Vec<Workspace>,
+    pub projects: Vec<ProjectInfo>,
+    pub loaded: bool,
+}
+
+impl State {
+    /// Fetches the workspace directory of every connected host except the displayed one.
+    pub(crate) fn fetch_host_workspace_directories(&mut self) {
+        if !self.is_connected() {
+            return;
+        }
+        let displayed = displayed_host_id(self);
+        let manager = host_id(self).map(str::to_owned);
+        let targets: Vec<String> = self
+            .connected_hosts
+            .iter()
+            .filter(|host| host.enabled && host.status == paseo_protocol::HostStatus::Online)
+            .filter_map(|host| host.server_id.as_option().cloned())
+            .filter(|id| *id != displayed && manager.as_deref() != Some(id.as_str()))
+            .collect();
+        for server_id in targets {
+            let _ = send_host_command(
+                self,
+                BridgeCommand::FetchHostWorkspaceDirectory { server_id },
+            );
+        }
+    }
+
+    pub(crate) fn apply_host_workspace_directory(
+        &mut self,
+        server_id: String,
+        result: Result<HostWorkspaceDirectory, String>,
+    ) {
+        // The displayed host's session directory is authoritative while it is shown.
+        if displayed_host_id(self) == server_id {
+            return;
+        }
+        if let Ok(directory) = result {
+            self.host_directories.insert(server_id, directory);
+        }
+    }
+
+    /// Selects a workspace requested before its host's directory arrived.
+    pub(crate) fn resolve_pending_host_workspace(&mut self) {
+        let Some((server_id, workspace_id)) = self.pending_host_workspace.clone() else {
+            return;
+        };
+        if displayed_host_id(self) != server_id || !self.directory_loaded {
+            return;
+        }
+        self.pending_host_workspace = None;
+        if self.workspaces.iter().any(|w| w.id == workspace_id) {
+            self.page = Page::Workspace;
+            select_workspace(self, &workspace_id);
+        }
+    }
+}

@@ -34,10 +34,12 @@ mod browser_events;
 mod browser_host;
 mod connected_hosts;
 mod host_devices;
+mod host_directories;
 pub(crate) mod host_remote_data;
 pub(crate) use connected_hosts::*;
 pub use host_devices::DevicePart;
 pub(crate) use host_devices::HostDevices;
+pub use host_directories::HostWorkspaceDirectory;
 #[path = "file_tab.rs"]
 pub(crate) mod file_tab;
 mod fork;
@@ -225,6 +227,8 @@ pub struct GitSyncRemotes {
 /// A workspace and its agent sessions, with the descriptor data the sidebar shows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Workspace {
+    /// The host that owns the workspace; empty means the displayed host.
+    pub server_id: String,
     pub id: String,
     /// The descriptor's `name` (usually derived from the branch or directory).
     pub name: String,
@@ -1919,6 +1923,10 @@ pub struct State {
     manager_server_info: Option<ServerInfoView>,
     /// The connected host whose session the window displays; `None` shows the manager.
     pub(crate) active_host: Option<String>,
+    /// Sidebar directories of hosts that are not currently displayed, by server id.
+    pub(crate) host_directories: BTreeMap<String, HostWorkspaceDirectory>,
+    /// A workspace to select once the host switched to for it delivers its directory.
+    pub(crate) pending_host_workspace: Option<(String, String)>,
     pub(crate) support: crate::diagnostics::Support,
     pub(crate) host_name: TextEdit,
     pub connected_hosts: Vec<paseo_protocol::ConnectedHost>,
@@ -2371,6 +2379,8 @@ impl Default for State {
             server_info: None,
             manager_server_info: None,
             active_host: None,
+            host_directories: BTreeMap::new(),
+            pending_host_workspace: None,
             support: Default::default(),
             host_name: TextEdit::new(""),
             connected_hosts: Vec::new(),
@@ -6634,6 +6644,55 @@ pub(crate) fn displayed_host_label(state: &State) -> String {
         .unwrap_or(id)
 }
 
+/// The label of any host: the displayed one, a custom name, a connected host's label, or its id.
+pub(crate) fn host_label_for(state: &State, server_id: &str) -> String {
+    if server_id.is_empty() || displayed_host(state) == Some(server_id) {
+        return displayed_host_label(state);
+    }
+    if let Some(label) = custom_host_label(state, server_id) {
+        return label.to_owned();
+    }
+    if let Some(label) = state
+        .connected_hosts
+        .iter()
+        .find(|host| host.server_id.as_option().is_some_and(|id| id == server_id))
+        .and_then(|host| host.label.as_option().map(|label| label.trim().to_owned()))
+        .filter(|label| !label.is_empty())
+    {
+        return label;
+    }
+    if host_id(state) == Some(server_id)
+        && let Some(hostname) = manager_info(state)
+            .and_then(|info| info.hostname.as_deref())
+            .map(str::trim)
+            .filter(|hostname| !hostname.is_empty())
+    {
+        return hostname.to_owned();
+    }
+    server_id.to_owned()
+}
+
+/// Whether the sidebar shows workspaces from more than one host.
+pub(crate) fn multiple_hosts_visible(state: &State) -> bool {
+    let displayed = displayed_host_id(state);
+    let mut hosts = BTreeSet::new();
+    let has_rows = |workspaces: &[Workspace], projects: &[ProjectInfo]| {
+        workspaces.iter().any(|workspace| !workspace.background) || !projects.is_empty()
+    };
+    if has_rows(&state.workspaces, &state.projects) {
+        hosts.insert(displayed.clone());
+    }
+    for (server_id, directory) in &state.host_directories {
+        if *server_id != displayed
+            && directory.loaded
+            && has_rows(&directory.workspaces, &directory.projects)
+        {
+            hosts.insert(server_id.clone());
+        }
+    }
+    hosts.len() >= 2
+}
+
 /// Switches the window to the session of a connected host; the manager id or an empty id
 /// returns to the manager session.
 pub(crate) fn select_host(state: &mut State, server_id: &str) {
@@ -6651,6 +6710,19 @@ pub(crate) fn select_host(state: &mut State, server_id: &str) {
     if state.active_host.is_none() && state.manager_server_info.is_none() {
         state.manager_server_info = state.server_info.clone();
     }
+    // Keep the host being left in the sidebar until its directory is fetched again.
+    if state.directory_loaded
+        && let Some(previous) = displayed_host(state).map(str::to_owned)
+    {
+        state.host_directories.insert(
+            previous,
+            HostWorkspaceDirectory {
+                workspaces: state.workspaces.clone(),
+                projects: state.projects.clone(),
+                loaded: true,
+            },
+        );
+    }
     let requested = target.clone().unwrap_or_default();
     state.active_host = target;
     state.close_remote_agent();
@@ -6660,11 +6732,13 @@ pub(crate) fn select_host(state: &mut State, server_id: &str) {
             server_id: requested,
         });
     }
+    state.fetch_host_workspace_directories();
 }
 
 /// Drops the displayed host's directory and selection; the next host's directory replaces them.
 fn reset_displayed_host(state: &mut State) {
     state.fail_remote_agent_request();
+    state.pending_host_workspace = None;
     state.replace_live_workspaces(Vec::new());
     state.directory_loaded = false;
     state.projects.clear();

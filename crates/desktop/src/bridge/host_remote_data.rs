@@ -1,6 +1,8 @@
 //! Read-only snapshots on a short-lived route. No manager subscriptions or cursors.
 use super::*;
+use crate::state::HostWorkspaceDirectory;
 use crate::state::host_remote_data::{HostRemoteData, RemoteProject, TIMEOUT, UNEXPECTED};
+use paseo_protocol::FetchAgentsResponsePayload;
 use paseo_protocol::workspace::FetchWorkspacesResponsePayload;
 
 pub(super) async fn fetch(connector: &ComposerConnector, server_id: String) -> BridgeEvent {
@@ -30,6 +32,130 @@ pub(super) async fn fetch(connector: &ComposerConnector, server_id: String) -> B
         server_id,
         data: Box::new(data),
     }
+}
+
+/// The sidebar directory (workspaces, their agents and projects) of a host that is not
+/// currently displayed, read on a short-lived route.
+pub(super) async fn directory(connector: &ComposerConnector, server_id: String) -> BridgeEvent {
+    let result = match host_client(connector, &server_id).await {
+        Ok(mut client) => match workspaces(&connector.lang, &mut client).await {
+            Ok(page) => {
+                let workspaces = page
+                    .entries
+                    .iter()
+                    .filter(|workspace| workspace.background != Some(true));
+                let projects = match listed_projects(&connector.lang, &mut client, Ok(&page)).await
+                {
+                    Ok(listed) => project_infos(&server_id, &listed, workspaces.clone()),
+                    // A failed project list still leaves the workspace's own project fields.
+                    Err(_) => project_infos(&server_id, &[], workspaces.clone()),
+                }
+                .into_iter()
+                .map(|project| ProjectInfo {
+                    id: project.id,
+                    name: project.name,
+                    root_path: project.root_path,
+                    view_key: project.view_key,
+                })
+                .collect();
+                let agents = agent_snapshots(&connector.lang, &mut client)
+                    .await
+                    .unwrap_or_default();
+                let lang = connector.lang.get();
+                let mut by_workspace: BTreeMap<String, Vec<&AgentSnapshot>> = BTreeMap::new();
+                for snapshot in &agents {
+                    if snapshot.archived_at.as_value().is_some() {
+                        continue;
+                    }
+                    if let Some(workspace_id) = agent_workspace(snapshot, &page) {
+                        by_workspace.entry(workspace_id).or_default().push(snapshot);
+                    }
+                }
+                let workspaces = page
+                    .entries
+                    .iter()
+                    .map(|descriptor| {
+                        let mut snapshots = by_workspace.remove(&descriptor.id).unwrap_or_default();
+                        snapshots.sort_by_cached_key(|snapshot| {
+                            (
+                                crate::sidebar_model::iso_millis(&snapshot.created_at),
+                                snapshot.id.as_str(),
+                            )
+                        });
+                        let agents = snapshots
+                            .into_iter()
+                            .map(|snapshot| agent_session(lang, snapshot))
+                            .collect();
+                        workspace_from_descriptor(&server_id, descriptor, agents)
+                    })
+                    .collect();
+                Ok(HostWorkspaceDirectory {
+                    workspaces,
+                    projects,
+                    loaded: true,
+                })
+            }
+            Err(error) => Err(error),
+        },
+        Err(message) => Err(message),
+    };
+    BridgeEvent::HostWorkspaceDirectory { server_id, result }
+}
+
+fn workspace_from_descriptor(
+    server_id: &str,
+    workspace: &WorkspaceDescriptor,
+    agents: Vec<AgentSession>,
+) -> Workspace {
+    let facts = descriptor_facts(workspace);
+    Workspace {
+        server_id: server_id.to_owned(),
+        id: workspace.id.clone(),
+        name: workspace.name.clone(),
+        project_name: facts.project_name,
+        forge: workspace.forge.clone(),
+        forge_host: workspace.forge_web.as_ref().map(|web| web.host.clone()),
+        git_project: workspace.project_kind == paseo_protocol::workspace::ProjectKind::Git,
+        project_id: workspace.project_id.clone(),
+        project_root_path: workspace.project_root_path.clone(),
+        path: workspace.workspace_directory.clone(),
+        title: facts.title,
+        branch: facts.branch,
+        kind: facts.kind,
+        pinned_at: workspace.pinned_at.as_value().cloned(),
+        labels: workspace.labels.clone().unwrap_or_default(),
+        archiving_at: workspace.archiving_at.clone(),
+        server_status: facts.server_status,
+        status_entered_at: workspace.status_entered_at.clone(),
+        last_user_message_at: workspace.last_user_message_at.clone(),
+        created_at: workspace.created_at.clone(),
+        activity_at: workspace.activity_at.as_option().cloned(),
+        diff_stat: facts.diff_stat,
+        pull_request: facts.pull_request,
+        git: facts.git,
+        background: workspace.background.unwrap_or(false),
+        agents,
+    }
+}
+
+fn agent_workspace(
+    snapshot: &AgentSnapshot,
+    page: &FetchWorkspacesResponsePayload,
+) -> Option<String> {
+    if let Some(id) = snapshot
+        .workspace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        && page.entries.iter().any(|workspace| workspace.id == id)
+    {
+        return Some(id.to_owned());
+    }
+    page.entries
+        .iter()
+        .filter(|workspace| workspace.workspace_directory == snapshot.cwd)
+        .min_by_key(|workspace| workspace.background == Some(true))
+        .map(|workspace| workspace.id.clone())
 }
 
 fn count(total: Option<u64>, returned: usize) -> usize {
@@ -63,6 +189,26 @@ async fn workspaces(
 }
 
 async fn agents(lang: &LangHandle, client: &mut DaemonClient) -> Result<usize, String> {
+    let payload = agents_payload(lang, client).await?;
+    Ok(count(payload.page_info.total_count, payload.entries.len()))
+}
+
+async fn agent_snapshots(
+    lang: &LangHandle,
+    client: &mut DaemonClient,
+) -> Result<Vec<AgentSnapshot>, String> {
+    Ok(agents_payload(lang, client)
+        .await?
+        .entries
+        .into_iter()
+        .map(|entry| entry.agent)
+        .collect())
+}
+
+async fn agents_payload(
+    lang: &LangHandle,
+    client: &mut DaemonClient,
+) -> Result<FetchAgentsResponsePayload, String> {
     let request_id = new_request_id();
     let request = SessionInboundMessage::FetchAgents(Box::new(FetchAgentsRequestPayload {
         request_id: request_id.clone(),
@@ -80,10 +226,32 @@ async fn agents(lang: &LangHandle, client: &mut DaemonClient) -> Result<usize, S
         .await
         .map_err(|e| connected_host_error(lang.get(), e))?
     {
-        SessionOutboundMessage::FetchAgentsResponse { payload } => {
-            Ok(count(payload.page_info.total_count, payload.entries.len()))
-        }
+        SessionOutboundMessage::FetchAgentsResponse { payload } => Ok(*payload),
         _ => Err(UNEXPECTED.into()),
+    }
+}
+
+async fn listed_projects(
+    lang: &LangHandle,
+    client: &mut DaemonClient,
+    snapshot: Result<&FetchWorkspacesResponsePayload, &String>,
+) -> Result<Vec<WorkspaceProjectDescriptor>, String> {
+    if client.supports_project_list() {
+        let request_id = new_request_id();
+        let request = paseo_client::project_list_request(&request_id, None);
+        match client
+            .request(request, &request_id)
+            .await
+            .map_err(|e| connected_host_error(lang.get(), e))?
+        {
+            SessionOutboundMessage::ProjectListResponse { payload } => Ok(payload.projects),
+            _ => Err(UNEXPECTED.into()),
+        }
+    } else {
+        // Older hosts only list project parents in the workspace snapshot.
+        snapshot
+            .map(|page| page.empty_projects.clone())
+            .map_err(Clone::clone)
     }
 }
 
@@ -93,21 +261,7 @@ async fn projects(
     server_id: &str,
     snapshot: Result<&FetchWorkspacesResponsePayload, &String>,
 ) -> Result<Vec<RemoteProject>, String> {
-    let listed = if client.supports_project_list() {
-        let request_id = new_request_id();
-        let request = paseo_client::project_list_request(&request_id, None);
-        match client
-            .request(request, &request_id)
-            .await
-            .map_err(|e| connected_host_error(lang.get(), e))?
-        {
-            SessionOutboundMessage::ProjectListResponse { payload } => payload.projects,
-            _ => return Err(UNEXPECTED.into()),
-        }
-    } else {
-        // Older hosts only list project parents in the workspace snapshot.
-        snapshot.map_err(Clone::clone)?.empty_projects.clone()
-    };
+    let listed = listed_projects(lang, client, snapshot).await?;
     let page = snapshot.ok();
     let workspaces = page.map_or(&[][..], |p| p.entries.as_slice());
     // Neither a partial page nor a failed directory fetch proves a project is empty.

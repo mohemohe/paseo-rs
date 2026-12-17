@@ -551,6 +551,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     }
                 }
             }
+            BridgeEvent::HostWorkspaceDirectory { server_id, result } => {
+                state.apply_host_workspace_directory(server_id, result);
+            }
             BridgeEvent::HostRemoteData { server_id, data } => {
                 if state.managed_host.as_ref() == Some(&server_id) && state.settings_online() {
                     state.remote_settings.data = data.localized(state.settings.lang());
@@ -851,6 +854,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 crate::sidebar_rows::reconcile(state);
                 crate::sidebar_archive::reconcile(state);
                 sidebar_actions::open_created_workspace_if_listed(state);
+                state.resolve_pending_host_workspace();
                 composer::select_pending_agent(state);
                 crate::import_session::focus_imported(state);
                 sidebar_actions::reconcile_history_open(state, None);

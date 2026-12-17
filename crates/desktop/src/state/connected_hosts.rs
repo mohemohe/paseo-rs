@@ -334,6 +334,16 @@ pub(crate) fn apply_connected_hosts(
         Ok(directory) => {
             let was_online = state.settings_online();
             state.connected_hosts = directory.hosts;
+            let manager = host_id(state).map(str::to_owned);
+            let connected = state.connected_hosts.clone();
+            state.host_directories.retain(|id, _| {
+                manager.as_deref() == Some(id.as_str())
+                    || connected.iter().any(|host| {
+                        host.server_id
+                            .as_option()
+                            .is_some_and(|server| server == id)
+                    })
+            });
             state.reconcile_schedules(false);
             if let Some(id) = &state.host_management.removing
                 && !state
@@ -356,6 +366,7 @@ pub(crate) fn apply_connected_hosts(
                     state.refresh_settings_host();
                 }
             }
+            state.fetch_host_workspace_directories();
         }
         Err(error) => state.host_management.error = Some(error),
     }

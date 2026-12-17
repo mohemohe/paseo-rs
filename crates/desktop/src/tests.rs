@@ -5711,3 +5711,156 @@ fn select_host_switches_the_displayed_host_and_returns_to_the_manager() {
     assert_eq!(displayed_host_id(&state), "manager");
     assert_eq!(next_host(&received).as_deref(), Some(""));
 }
+
+#[test]
+fn choosing_another_hosts_workspace_switches_host_and_selects_it_after_directory() {
+    let (commands, received) = std::sync::mpsc::channel();
+    let (events, event_rx) = std::sync::mpsc::channel();
+    let mut state = State::default();
+    state.live_mode = true;
+    state.bridge_commands = Some(commands);
+    state.bridge_events = Some(event_rx);
+    state.connection = crate::state::ConnectionStatus::Connected {
+        endpoint: "test".into(),
+    };
+    state.server_info = Some(crate::state::ServerInfoView {
+        server_id: "manager".into(),
+        ..Default::default()
+    });
+    state.workspaces = vec![Workspace {
+        id: "ws-local".into(),
+        name: "local".into(),
+        project_id: "local-project".into(),
+        project_name: "Local".into(),
+        server_id: "manager".into(),
+        ..Default::default()
+    }];
+    state.directory_loaded = true;
+    state.host_directories.insert(
+        "remote".into(),
+        crate::state::HostWorkspaceDirectory {
+            workspaces: vec![Workspace {
+                id: "ws-remote".into(),
+                name: "remote".into(),
+                project_id: "remote-project".into(),
+                project_name: "Remote".into(),
+                server_id: "remote".into(),
+                ..Default::default()
+            }],
+            projects: Vec::new(),
+            loaded: true,
+        },
+    );
+    let mut rt = Runtime::new(state, view, (1280.0, 800.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.click("workspace-ws-remote");
+    rt.frame(0.0);
+
+    let commands: Vec<_> = received.try_iter().collect();
+    assert!(
+        commands
+            .iter()
+            .any(|command| matches!(command, BridgeCommand::SelectHost { server_id } if server_id == "remote")),
+        "{commands:?}"
+    );
+    assert_eq!(
+        rt.state.pending_host_workspace,
+        Some(("remote".into(), "ws-remote".into()))
+    );
+    assert_eq!(rt.state.selected_workspace, "");
+
+    events
+        .send(BridgeEvent::Directory {
+            workspaces: vec![Workspace {
+                id: "ws-remote".into(),
+                name: "remote".into(),
+                project_id: "remote-project".into(),
+                project_name: "Remote".into(),
+                server_id: "remote".into(),
+                ..Default::default()
+            }],
+        })
+        .unwrap();
+    rt.update(|state, tx| {
+        crate::live::poll(state, 0.0, tx);
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.pending_host_workspace, None);
+    assert_eq!(rt.state.selected_workspace, "ws-remote");
+    assert_eq!(rt.state.page, Page::Workspace);
+}
+
+#[test]
+fn remote_agent_link_opens_its_workspace_and_falls_back_when_missing() {
+    let remote_workspace = |agents: &[&str]| Workspace {
+        server_id: "remote".into(),
+        id: "ws-remote".into(),
+        name: "remote".into(),
+        project_id: "remote-project".into(),
+        project_name: "Remote".into(),
+        agents: agents
+            .iter()
+            .map(|id| crate::state::AgentSession {
+                id: (*id).into(),
+                title: (*id).into(),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let linked = || {
+        let (commands, received) = std::sync::mpsc::channel();
+        let mut state = State::default();
+        state.live_mode = true;
+        state.bridge_commands = Some(commands);
+        state.connection = crate::state::ConnectionStatus::Connected {
+            endpoint: "test".into(),
+        };
+        state.server_info = Some(crate::state::ServerInfoView {
+            server_id: "manager".into(),
+            features: ["connectedHosts".into()].into(),
+            ..Default::default()
+        });
+        state.connected_hosts.push(
+            serde_json::from_value(serde_json::json!({
+                "registrationId":"r", "serverId":"remote", "label":"Build",
+                "source":{"id":"test","key":"test"}, "metadata":{}, "enabled":true,
+                "status":"online", "targetDescription":"remote", "lastOnlineAt":null,
+                "nextRetryAt":null, "error":null
+            }))
+            .unwrap(),
+        );
+        state.pending_agent_link =
+            crate::internal_link::parse_agent_link("paseo://h/remote/agent/agent-review");
+        (state, received)
+    };
+
+    let (mut state, commands) = linked();
+    crate::internal_link::resolve(&mut state);
+    let commands: Vec<_> = commands.try_iter().collect();
+    assert!(
+        commands
+            .iter()
+            .any(|command| matches!(command, BridgeCommand::SelectHost { server_id } if server_id == "remote")),
+        "{commands:?}"
+    );
+    assert!(state.pending_agent_link.is_some());
+    assert!(state.remote_agent.is_none());
+
+    state.replace_live_workspaces(vec![remote_workspace(&["agent-review"])]);
+    crate::internal_link::resolve(&mut state);
+    assert!(state.pending_agent_link.is_none());
+    assert!(state.remote_agent.is_none());
+    assert_eq!(state.selected_workspace, "ws-remote");
+    assert_eq!(state.selected_agent, "agent-review");
+
+    // A missing agent or workspace id keeps the dedicated remote agent view.
+    let (mut state, _commands) = linked();
+    crate::internal_link::resolve(&mut state);
+    state.replace_live_workspaces(vec![remote_workspace(&["someone-else"])]);
+    crate::internal_link::resolve(&mut state);
+    assert!(state.pending_agent_link.is_none());
+    let view = state.remote_agent.as_ref().expect("remote agent view");
+    assert_eq!(view.server_id, "remote");
+    assert_eq!(view.agent_id, "agent-review");
+}

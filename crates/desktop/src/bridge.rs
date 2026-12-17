@@ -667,6 +667,10 @@ pub enum BridgeCommand {
     FetchHostRemoteData {
         server_id: String,
     },
+    /// Fetch the sidebar directory (workspaces and projects) of a host that is not displayed.
+    FetchHostWorkspaceDirectory {
+        server_id: String,
+    },
     FetchRemoteSettings {
         server_id: String,
     },
@@ -1201,6 +1205,9 @@ impl std::fmt::Debug for BridgeCommand {
             Self::HostPluginUpdatePreview { .. } => formatter.write_str("HostPluginUpdatePreview"),
             Self::HostPluginUpdateApply { .. } => formatter.write_str("HostPluginUpdateApply"),
             Self::FetchHostRemoteData { .. } => formatter.write_str("FetchHostRemoteData"),
+            Self::FetchHostWorkspaceDirectory { .. } => {
+                formatter.write_str("FetchHostWorkspaceDirectory")
+            }
             Self::FetchRemoteSettings { .. } => formatter.write_str("FetchRemoteSettings"),
             Self::SetRemotePluginsEnabled { .. } => formatter.write_str("SetRemotePluginsEnabled"),
             Self::FetchHostProviders { .. } => formatter.write_str("FetchHostProviders"),
@@ -2540,6 +2547,10 @@ pub enum BridgeEvent {
     HostRemoteData {
         server_id: String,
         data: Box<crate::state::host_remote_data::HostRemoteData>,
+    },
+    HostWorkspaceDirectory {
+        server_id: String,
+        result: Result<crate::state::HostWorkspaceDirectory, String>,
     },
     HostDaemonConfig {
         server_id: String,
@@ -5583,6 +5594,7 @@ fn drain_disconnected_commands(
                 | BridgeCommand::HostPluginUpdateApply { .. }
                 | BridgeCommand::SetHostDaemonConfig { .. }
                 | BridgeCommand::FetchHostRemoteData { .. }
+                | BridgeCommand::FetchHostWorkspaceDirectory { .. }
                 | BridgeCommand::FetchRemoteSettings { .. }
                 | BridgeCommand::SetHostDaemonPassword { .. }
                 | BridgeCommand::FetchHostDevices { .. }
@@ -5679,6 +5691,12 @@ fn drain_disconnected_commands(
                             data: Box::new(crate::state::host_remote_data::HostRemoteData::failed(
                                 message,
                             )),
+                        }
+                    }
+                    BridgeCommand::FetchHostWorkspaceDirectory { server_id } => {
+                        BridgeEvent::HostWorkspaceDirectory {
+                            server_id,
+                            result: Err(message),
                         }
                     }
                     BridgeCommand::FetchRemoteSettings { server_id }
@@ -6242,6 +6260,9 @@ async fn settings_command(connector: &ComposerConnector, command: BridgeCommand)
         } => host_plugins::apply(connector, server_id, proposals).await,
         BridgeCommand::FetchHostRemoteData { server_id } => {
             host_remote_data::fetch(connector, server_id).await
+        }
+        BridgeCommand::FetchHostWorkspaceDirectory { server_id } => {
+            host_remote_data::directory(connector, server_id).await
         }
         BridgeCommand::FetchRemoteSettings { server_id } => {
             remote_settings(connector, server_id, None).await
@@ -7714,7 +7735,7 @@ async fn run_connected(
                         Ok(command @ (BridgeCommand::UpdateDaemon { .. } | BridgeCommand::RestartDaemon { .. }
                             | BridgeCommand::HostProjectRename { .. } | BridgeCommand::HostProjectRemove { .. } | BridgeCommand::HostProjectConfigRead { .. } | BridgeCommand::HostProjectConfigWrite { .. }
                             | BridgeCommand::HostPluginInstallSource { .. } | BridgeCommand::HostPluginRemove { .. } | BridgeCommand::HostPluginUpdatePreview { .. } | BridgeCommand::HostPluginUpdateApply { .. }
-                            | BridgeCommand::SetHostDaemonConfig { .. } | BridgeCommand::FetchHostRemoteData { .. } | BridgeCommand::FetchRemoteSettings { .. } | BridgeCommand::SetRemotePluginsEnabled { .. }
+                            | BridgeCommand::SetHostDaemonConfig { .. } | BridgeCommand::FetchHostRemoteData { .. } | BridgeCommand::FetchHostWorkspaceDirectory { .. } | BridgeCommand::FetchRemoteSettings { .. } | BridgeCommand::SetRemotePluginsEnabled { .. }
                             | BridgeCommand::SetHostDaemonPassword { .. } | BridgeCommand::FetchHostDevices { .. } | BridgeCommand::SetHostTailscale { .. }
                             | BridgeCommand::FetchHostProviders { .. }
                             | BridgeCommand::FetchHostProviderControls { .. }
@@ -12777,6 +12798,7 @@ fn directory_snapshot(directory: &DirectoryState) -> Vec<Workspace> {
             );
             directory.prs.project(workspace, &mut facts);
             Workspace {
+                server_id: directory.server_id.clone(),
                 id: workspace.id.clone(),
                 name: workspace.name.clone(),
                 project_name: facts.project_name,

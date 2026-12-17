@@ -1,4 +1,6 @@
-use crate::state::{HistoryState, Page, PeerLookup, State, displayed_host, select_agent};
+use crate::state::{
+    HistoryState, Page, PeerLookup, State, displayed_host, host_id, select_agent, select_host,
+};
 
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct AgentLink {
@@ -67,12 +69,23 @@ pub(crate) fn resolve(state: &mut State) {
         return;
     };
     if link.server_id != server {
-        let known_host = state.connected_hosts.iter().any(|host| {
+        let is_manager = host_id(state) == Some(link.server_id.as_str());
+        let connected = state.connected_hosts.iter().find(|host| {
             host.server_id
                 .as_option()
                 .is_some_and(|id| id == &link.server_id)
         });
-        if known_host {
+        let online = connected
+            .is_some_and(|host| host.enabled && host.status == paseo_protocol::HostStatus::Online);
+        if is_manager || online {
+            // Switch to the agent's host; the workspace is selected once its directory arrives.
+            let server_id = link.server_id.clone();
+            state.page = Page::Workspace;
+            select_host(state, &server_id);
+            return;
+        }
+        if connected.is_some() {
+            // A known host that is offline falls back to the remote agent view.
             let server_id = link.server_id.clone();
             let agent_id = link.agent_id.clone();
             state.pending_agent_link = None;
@@ -89,9 +102,10 @@ pub(crate) fn resolve(state: &mut State) {
         crate::sidebar_archive::toast(state, message);
         return;
     }
-    let message = if !state.directory_loaded {
+    if !state.directory_loaded {
         return;
-    } else if let Some(workspace) = state
+    }
+    if let Some(workspace) = state
         .workspaces
         .iter()
         .find(|w| w.agents.iter().any(|a| a.id == link.agent_id))
@@ -102,16 +116,24 @@ pub(crate) fn resolve(state: &mut State) {
         state.page = Page::Workspace;
         select_agent(state, &workspace, &agent);
         return;
-    } else {
-        match history_target(state, link) {
-            PeerLookup::Pending => return,
-            PeerLookup::Resolved(Some(row)) if row.archived => {
-                state.pending_agent_link = None;
-                open_archived(state, &row);
-                return;
-            }
-            _ => "エージェントを開けませんでした",
+    }
+    // A remote agent that is missing locally keeps the dedicated remote agent view.
+    if host_id(state) != Some(link.server_id.as_str()) {
+        let server_id = link.server_id.clone();
+        let agent_id = link.agent_id.clone();
+        state.pending_agent_link = None;
+        state.page = Page::Workspace;
+        crate::sidebar_actions::open_peer_link(state, &server_id, &agent_id);
+        return;
+    }
+    let message = match history_target(state, link) {
+        PeerLookup::Pending => return,
+        PeerLookup::Resolved(Some(row)) if row.archived => {
+            state.pending_agent_link = None;
+            open_archived(state, &row);
+            return;
         }
+        _ => "エージェントを開けませんでした",
     };
     state.pending_agent_link = None;
     crate::sidebar_archive::toast(state, crate::i18n::tr(state.settings.lang(), message));
@@ -234,8 +256,36 @@ mod tests {
         }
     }
 
-    #[test]
-    fn remote_host_agent_link_opens_remote_agent_view() {
+    fn connected_host(server_id: &str, label: &str) -> paseo_protocol::ConnectedHost {
+        serde_json::from_value(serde_json::json!({
+            "registrationId": format!("reg-{server_id}"), "serverId": server_id, "label": label,
+            "source":{"id":"test","key":"test"}, "metadata":{}, "enabled":true,
+            "status":"online", "targetDescription":"remote", "lastOnlineAt":null,
+            "nextRetryAt":null, "error":null
+        }))
+        .unwrap()
+    }
+
+    fn remote_workspace(id: &str, agents: &[&str]) -> crate::state::Workspace {
+        crate::state::Workspace {
+            server_id: "remote".into(),
+            id: id.into(),
+            name: id.into(),
+            project_id: "remote-project".into(),
+            project_name: "Remote".into(),
+            agents: agents
+                .iter()
+                .map(|agent| crate::state::AgentSession {
+                    id: (*agent).into(),
+                    title: (*agent).into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn remote_link_state() -> (State, std::sync::mpsc::Receiver<BridgeCommand>) {
         let (commands, received) = std::sync::mpsc::channel();
         let mut state = State::default();
         state.live_mode = true;
@@ -245,56 +295,77 @@ mod tests {
         };
         state.server_info = Some(crate::state::ServerInfoView {
             server_id: "here".into(),
+            features: ["connectedHosts".into()].into(),
             ..Default::default()
         });
-        state.connected_hosts.push(
-            serde_json::from_value(serde_json::json!({
-                "registrationId":"r", "serverId":"remote", "label":"Build",
-                "source":{"id":"test","key":"test"}, "metadata":{}, "enabled":true,
-                "status":"online", "targetDescription":"remote", "lastOnlineAt":null,
-                "nextRetryAt":null, "error":null
-            }))
-            .unwrap(),
-        );
+        state
+            .connected_hosts
+            .push(connected_host("remote", "Build"));
         state.page = Page::History;
         state.pending_agent_link = Some(AgentLink {
             server_id: "remote".into(),
             agent_id: "agent-review".into(),
         });
+        (state, received)
+    }
+
+    fn next_select_host(received: &std::sync::mpsc::Receiver<BridgeCommand>) -> Option<String> {
+        received.try_iter().find_map(|command| match command {
+            BridgeCommand::SelectHost { server_id } if !server_id.is_empty() => Some(server_id),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn remote_host_agent_link_switches_host_and_opens_its_workspace() {
+        let (mut state, commands) = remote_link_state();
 
         resolve(&mut state);
 
         assert_eq!(state.page, Page::Workspace);
+        assert_eq!(next_select_host(&commands).as_deref(), Some("remote"));
+        assert!(state.pending_agent_link.is_some());
+        assert!(state.remote_agent.is_none());
+        // The link waits for the switched host's directory and agent list.
+        resolve(&mut state);
+        assert!(state.pending_agent_link.is_some());
+        assert!(state.remote_agent.is_none());
+
+        state.replace_live_workspaces(vec![
+            crate::state::Workspace {
+                id: "ws-other".into(),
+                name: "other".into(),
+                ..Default::default()
+            },
+            remote_workspace("ws-remote", &["agent-review"]),
+        ]);
+        assert_ne!(state.selected_workspace, "ws-remote");
+        resolve(&mut state);
+
         assert!(state.pending_agent_link.is_none());
-        let view = state.remote_agent.as_ref().expect("remote agent view");
+        assert!(state.remote_agent.is_none());
+        assert_eq!(state.selected_workspace, "ws-remote");
+        assert_eq!(state.selected_agent, "agent-review");
+        assert_eq!(state.page, Page::Workspace);
+    }
+
+    #[test]
+    fn remote_host_agent_link_falls_back_when_agent_is_missing() {
+        let (mut state, commands) = remote_link_state();
+        resolve(&mut state);
+        assert_eq!(next_select_host(&commands).as_deref(), Some("remote"));
+
+        state.replace_live_workspaces(vec![remote_workspace("ws-remote", &["someone-else"])]);
+        resolve(&mut state);
+
+        assert!(state.pending_agent_link.is_none());
+        let view = state
+            .remote_agent
+            .as_ref()
+            .expect("remote agent view fallback");
         assert_eq!(view.server_id, "remote");
         assert_eq!(view.agent_id, "agent-review");
         assert_eq!(view.host_label, "Build");
-        assert!(view.loading);
-        let commands: Vec<_> = received.try_iter().collect();
-        assert!(
-            commands.iter().any(|command| matches!(
-                command,
-                BridgeCommand::WatchRemoteAgent { server_id, agent_id }
-                    if server_id == "remote" && agent_id == "agent-review"
-            )),
-            "{commands:?}"
-        );
-        let fetch = commands
-            .iter()
-            .find_map(|command| match command {
-                BridgeCommand::FetchRemoteAgent {
-                    server_id,
-                    agent_id,
-                    before,
-                    ..
-                } => Some((server_id, agent_id, before)),
-                _ => None,
-            })
-            .expect("expected remote agent fetch");
-        assert_eq!(fetch.0.as_str(), "remote");
-        assert_eq!(fetch.1.as_str(), "agent-review");
-        assert!(fetch.2.is_none());
     }
 
     #[test]
@@ -332,13 +403,6 @@ mod tests {
         );
         assert!(state.remote_agent.is_none());
 
-        let host = serde_json::from_value(serde_json::json!({
-            "registrationId":"r", "serverId":"remote", "label":"Build",
-            "source":{"id":"test","key":"test"}, "metadata":{}, "enabled":true,
-            "status":"online", "targetDescription":"remote", "lastOnlineAt":null,
-            "nextRetryAt":null, "error":null
-        }))
-        .unwrap();
         crate::state::apply_connected_hosts(
             &mut state,
             "here".into(),
@@ -347,38 +411,22 @@ mod tests {
                     server_id: "here".into(),
                     label: "Manager".into(),
                 },
-                hosts: vec![host],
+                hosts: vec![connected_host("remote", "Build")],
             }),
         );
         resolve(&mut state);
 
         assert_eq!(state.page, Page::Workspace);
+        assert!(state.pending_agent_link.is_some());
+        assert!(state.remote_agent.is_none());
+        assert_eq!(next_select_host(&received).as_deref(), Some("remote"));
+
+        state.replace_live_workspaces(vec![remote_workspace("ws-remote", &["agent-review"])]);
+        resolve(&mut state);
+        assert_eq!(state.selected_workspace, "ws-remote");
+        assert_eq!(state.selected_agent, "agent-review");
         assert!(state.pending_agent_link.is_none());
-        let view = state.remote_agent.as_ref().expect("remote agent view");
-        assert_eq!(view.server_id, "remote");
-        assert_eq!(view.agent_id, "agent-review");
-        let commands: Vec<_> = received.try_iter().collect();
-        assert!(
-            commands.iter().any(|command| matches!(
-                command,
-                BridgeCommand::WatchRemoteAgent { server_id, agent_id }
-                    if server_id == "remote" && agent_id == "agent-review"
-            )),
-            "{commands:?}"
-        );
-        let fetch = commands
-            .iter()
-            .find_map(|command| match command {
-                BridgeCommand::FetchRemoteAgent {
-                    server_id,
-                    agent_id,
-                    ..
-                } => Some((server_id, agent_id)),
-                _ => None,
-            })
-            .expect("expected remote agent fetch");
-        assert_eq!(fetch.0.as_str(), "remote");
-        assert_eq!(fetch.1.as_str(), "agent-review");
+        assert!(state.remote_agent.is_none());
 
         // A failed first directory also ends the wait and drops the link.
         let (failed_commands, _failed_received) = std::sync::mpsc::channel();

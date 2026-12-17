@@ -4796,3 +4796,89 @@ fn row_menu_has_no_label_manager_and_display_menu_opens_modal() {
     rt.frame(1.0 / 60.0);
     assert!(rt.find("workspace-label-manager-edit-test").is_some());
 }
+
+#[test]
+fn sidebar_lists_workspaces_from_other_hosts_with_their_server_id() {
+    use crate::sidebar_layout::{Header, blocks};
+    use crate::sidebar_model::ProjectInfo;
+    use crate::state::{HostWorkspaceDirectory, ServerInfoView, Workspace};
+
+    let mut state = State::default();
+    state.server_info = Some(ServerInfoView {
+        server_id: "manager".into(),
+        hostname: Some("This Mac".into()),
+        ..Default::default()
+    });
+    state.workspaces = vec![Workspace {
+        id: "ws-local".into(),
+        name: "local".into(),
+        project_id: "local-project".into(),
+        project_name: "Local".into(),
+        project_root_path: "/src/local".into(),
+        server_id: "manager".into(),
+        ..Default::default()
+    }];
+    state.projects = vec![ProjectInfo {
+        id: "local-project".into(),
+        name: "Local".into(),
+        root_path: "/src/local".into(),
+        view_key: "local-view-key".into(),
+    }];
+    state.host_directories.insert(
+        "remote".into(),
+        HostWorkspaceDirectory {
+            workspaces: vec![Workspace {
+                id: "ws-remote".into(),
+                name: "remote".into(),
+                project_id: "remote-project".into(),
+                project_name: "Remote".into(),
+                project_root_path: "/src/remote".into(),
+                server_id: "remote".into(),
+                ..Default::default()
+            }],
+            projects: vec![ProjectInfo {
+                id: "remote-project".into(),
+                name: "Remote".into(),
+                root_path: "/src/remote".into(),
+                view_key: "remote-view-key".into(),
+            }],
+            loaded: true,
+        },
+    );
+
+    let projects: Vec<(String, String, Vec<String>)> = blocks(&state)
+        .into_iter()
+        .filter_map(|block| match block.header {
+            Header::Project(group) => Some((
+                group.name.clone(),
+                group.server_id.clone(),
+                group
+                    .workspaces
+                    .iter()
+                    .map(|workspace| workspace.id.clone())
+                    .collect(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        projects.iter().any(|(name, host, rows)| name == "Local"
+            && host == "manager"
+            && rows == &["ws-local"]),
+        "{projects:?}"
+    );
+    assert!(
+        projects.iter().any(|(name, host, rows)| name == "Remote"
+            && host == "remote"
+            && rows == &["ws-remote"]),
+        "{projects:?}"
+    );
+
+    let rt = runtime(state);
+    assert!(rt.find("workspace-ws-local").is_some());
+    assert!(rt.find("workspace-ws-remote").is_some());
+    assert!(rt.find("workspace-ws-remote-host").is_some());
+    // Other hosts' rows expose selection only.
+    assert!(rt.find("workspace-ws-remote-menu-button").is_none());
+    assert!(rt.find("workspace-ws-remote-archive").is_none());
+}

@@ -61,6 +61,20 @@ pub(crate) fn open_workspace(state: &mut State, workspace_id: &str) {
     select_workspace(state, workspace_id);
 }
 
+/// Selects a sidebar row from another host: switches to that host and selects the workspace once
+/// its directory arrives.
+pub(crate) fn open_host_workspace(state: &mut State, server_id: &str, workspace_id: &str) {
+    if server_id.is_empty() || server_id == crate::state::displayed_host_id(state) {
+        return open_workspace(state, workspace_id);
+    }
+    crate::state::close_settings(state);
+    state.row_menu = None;
+    crate::state::select_host(state, server_id);
+    if crate::state::displayed_host_id(state) == server_id {
+        state.pending_host_workspace = Some((server_id.to_owned(), workspace_id.to_owned()));
+    }
+}
+
 pub(crate) fn open_project_window(state: &mut State, project_id: String) {
     let workspace_id = crate::sidebar_layout::first_project_workspace(state, &project_id);
     if state.live_mode {
