@@ -4563,6 +4563,12 @@ impl TimelineAssembler {
                 .collect::<String>()
         });
         for (kind, text) in fragments {
+            // A late snapshot after a discarded envelope can replay already shown
+            // text as differently split blocks. Reconcile all assistant fragments
+            // as one snapshot text below without rewriting the emitted blocks.
+            if kind == FragmentKind::Assistant && discarded_envelope_from.is_some() {
+                continue;
+            }
             let index = state
                 .blocks
                 .iter()
@@ -4571,14 +4577,6 @@ impl TimelineAssembler {
                         .is_some_and(|block| block.kind == kind && !block.snapshot_applied)
                 })
                 .unwrap_or(state.blocks.len());
-            // A late snapshot can replay the discarded suffix as new text blocks.
-            // Those fragments are reconciled as one snapshot text below.
-            if kind == FragmentKind::Assistant
-                && let Some(start) = discarded_envelope_from
-                && index >= start
-            {
-                continue;
-            }
             let block = state
                 .slot(index)
                 .get_or_insert_with(|| BlockState::new(kind, String::new()));
@@ -4621,7 +4619,7 @@ impl TimelineAssembler {
         }
         if let (Some(start), Some(snapshot_text)) = (discarded_envelope_from, snapshot_text) {
             // The snapshot arrived stripped of the notification; compare the whole
-            // snapshot text with what was already emitted so only new trailing text
+            // snapshot text with what was actually emitted so only new trailing text
             // is shown, regardless of how the snapshot splits its blocks.
             let emitted = state
                 .blocks
@@ -4630,33 +4628,47 @@ impl TimelineAssembler {
                 .filter(|block| block.kind == FragmentKind::Assistant)
                 .map(|block| block.text.get(..block.emitted).unwrap_or(&block.text))
                 .collect::<String>();
-            let matched = common_prefix_len(&emitted, &snapshot_text);
+            let last_target = state.blocks.iter().enumerate().rev().find_map(|(i, slot)| {
+                (i >= start
+                    && slot
+                        .as_ref()
+                        .is_some_and(|block| block.kind == FragmentKind::Assistant))
+                .then_some(i)
+            });
+            let (matched, target) = if snapshot_text.starts_with(emitted.as_str()) {
+                (emitted.len(), last_target)
+            } else if let Some((index, prefix_len)) =
+                state.blocks.iter().enumerate().rev().find_map(|(i, slot)| {
+                    let block = slot.as_ref()?;
+                    if block.kind != FragmentKind::Assistant || block.emitted == 0 {
+                        return None;
+                    }
+                    let prefix = block.text.get(..block.emitted)?;
+                    snapshot_text
+                        .starts_with(prefix)
+                        .then_some((i, prefix.len()))
+                })
+            {
+                // A block-scoped snapshot only carries one block, so reconcile
+                // against that block's emitted prefix instead of the whole message.
+                (prefix_len, Some(index))
+            } else {
+                (common_prefix_len(&emitted, &snapshot_text), last_target)
+            };
             let tail = &snapshot_text[matched..];
-            if !tail.is_empty() {
-                let target = state
-                    .blocks
-                    .iter_mut()
-                    .enumerate()
-                    .rev()
-                    .find_map(|(i, slot)| {
-                        (i >= start
-                            && slot
-                                .as_ref()
-                                .is_some_and(|block| block.kind == FragmentKind::Assistant))
-                        .then_some(slot)
-                    });
-                if let Some(Some(block)) = target {
-                    block.text.push_str(tail);
-                    block.emitted = block.text.len();
-                    block.snapshot_applied = true;
-                    output.push(timeline(
-                        AgentTimelineItem::AssistantMessage {
-                            text: tail.to_string(),
-                            message_id: Some(message_id.to_string()),
-                        },
-                        None,
-                    ));
-                }
+            if !tail.is_empty()
+                && let Some(Some(block)) = target.and_then(|i| state.blocks.get_mut(i))
+            {
+                block.text.push_str(tail);
+                block.emitted = block.text.len();
+                block.snapshot_applied = true;
+                output.push(timeline(
+                    AgentTimelineItem::AssistantMessage {
+                        text: tail.to_string(),
+                        message_id: Some(message_id.to_string()),
+                    },
+                    None,
+                ));
             }
         }
         state
@@ -6863,6 +6875,64 @@ mod tests {
             ],
         );
         assert_eq!(assistant_texts(&snapshot).concat(), "After");
+    }
+
+    #[test]
+    fn late_block_snapshot_after_discarded_envelope_does_not_repeat_emitted_text() {
+        let mut assembler = TimelineAssembler::default();
+        let mut events = Vec::new();
+        for event in [
+            json!({"type":"message_start","message":{"id":"m"}}),
+            text_delta(0, "前文"),
+        ] {
+            events.extend(assembler.consume_stream_event(&event));
+        }
+        // The SDK sends one snapshot per completed block, carrying only that block.
+        assert!(
+            assembler
+                .consume_snapshot("m", &[json!({"type":"text","text":"前文"})])
+                .is_empty()
+        );
+        for event in [
+            json!({"type":"content_block_stop","index":0}),
+            text_delta(1, "補足<task-notification>本体"),
+            json!({"type":"content_block_stop","index":1}),
+            json!({"type":"message_stop"}),
+        ] {
+            events.extend(assembler.consume_stream_event(&event));
+        }
+        // extract_notifications strips the closed envelope from the late snapshot.
+        let snapshot = assembler.consume_snapshot("m", &[json!({"type":"text","text":"補足後文"})]);
+        let mut texts = assistant_texts(&events);
+        texts.extend(assistant_texts(&snapshot));
+        assert_eq!(texts.concat(), "前文補足後文");
+    }
+
+    #[test]
+    fn resplit_full_snapshot_after_discarded_envelope_emits_only_new_tail() {
+        let mut assembler = TimelineAssembler::default();
+        let mut events = Vec::new();
+        for event in [
+            json!({"type":"message_start","message":{"id":"m"}}),
+            text_delta(0, "AB"),
+            json!({"type":"content_block_stop","index":0}),
+            text_delta(1, "CD<task-notification>本体"),
+            json!({"type":"content_block_stop","index":1}),
+            json!({"type":"message_stop"}),
+        ] {
+            events.extend(assembler.consume_stream_event(&event));
+        }
+        // extract_notifications strips the closed envelope, re-splitting the blocks.
+        let snapshot = assembler.consume_snapshot(
+            "m",
+            &[
+                json!({"type":"text","text":"A"}),
+                json!({"type":"text","text":"BCDEF"}),
+            ],
+        );
+        let mut texts = assistant_texts(&events);
+        texts.extend(assistant_texts(&snapshot));
+        assert_eq!(texts.concat(), "ABCDEF");
     }
 
     #[test]
