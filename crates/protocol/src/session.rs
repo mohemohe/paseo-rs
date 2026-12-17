@@ -1731,6 +1731,10 @@ pub enum SessionInboundMessage {
     ForgeSearch(Box<crate::forge::ForgeSearchRequest>),
     #[serde(rename = "github_search_request")]
     GithubSearch(Box<crate::forge::ForgeSearchRequest>),
+    #[serde(rename = "checkout.forge.get_check_details.request")]
+    CheckoutForgeGetCheckDetails(Box<crate::forge::CheckoutForgeGetCheckDetailsRequest>),
+    #[serde(rename = "checkout.github.get_check_details.request")]
+    CheckoutGithubGetCheckDetails(Box<crate::forge::CheckoutForgeGetCheckDetailsRequest>),
     #[serde(rename = "checkout_pr_status_request")]
     CheckoutPrStatus { cwd: String, request_id: String },
     #[serde(rename = "checkout_commit_request")]
@@ -2461,6 +2465,14 @@ pub enum SessionOutboundMessage {
     #[serde(rename = "github_search_response")]
     GithubSearchResponse {
         payload: Box<crate::forge::GithubSearchResponse>,
+    },
+    #[serde(rename = "checkout.forge.get_check_details.response")]
+    CheckoutForgeGetCheckDetailsResponse {
+        payload: Box<crate::forge::CheckoutForgeGetCheckDetailsResponse>,
+    },
+    #[serde(rename = "checkout.github.get_check_details.response")]
+    CheckoutGithubGetCheckDetailsResponse {
+        payload: Box<crate::forge::CheckoutForgeGetCheckDetailsResponse>,
     },
     #[serde(rename = "checkout_pr_status_response")]
     CheckoutPrStatusResponse {
@@ -5207,6 +5219,8 @@ pub fn read_ws_inbound(text: &str) -> WireDecodeResult<WireRead<WSInboundMessage
                         | "checkout_status_request"
                         | "forge.search.request"
                         | "github_search_request"
+                        | "checkout.forge.get_check_details.request"
+                        | "checkout.github.get_check_details.request"
                         | "checkout_pr_status_request"
                         | "checkout_commit_request"
                         | "checkout.refresh.request"
@@ -5471,6 +5485,8 @@ pub fn read_ws_outbound(text: &str) -> WireDecodeResult<WireRead<WSOutboundMessa
                     | "checkout_status_update"
                     | "forge.search.response"
                     | "github_search_response"
+                    | "checkout.forge.get_check_details.response"
+                    | "checkout.github.get_check_details.response"
                     | "checkout_pr_status_response"
                     | "checkout_commit_response"
                     | "checkout.refresh.response"
@@ -5799,6 +5815,10 @@ pub fn request_id(message: &SessionInboundMessage) -> Option<&str> {
         SessionInboundMessage::UsageListReports(payload) => Some(&payload.request_id),
         SessionInboundMessage::ForgeSearch(payload)
         | SessionInboundMessage::GithubSearch(payload) => Some(&payload.request_id),
+        SessionInboundMessage::CheckoutForgeGetCheckDetails(payload)
+        | SessionInboundMessage::CheckoutGithubGetCheckDetails(payload) => {
+            Some(&payload.request_id)
+        }
         SessionInboundMessage::CheckoutSwitchBranch(payload) => Some(&payload.request_id),
         SessionInboundMessage::StashSave(payload) => Some(&payload.request_id),
         SessionInboundMessage::StashPop(payload) => Some(&payload.request_id),

@@ -1189,6 +1189,8 @@ fn build_server_info(startup: &StartupLock) -> ServerInfoStatusPayload {
                 ("importSessionSearch".into(), Value::Bool(true)),
                 ("pushTokenRevocation".into(), Value::Bool(true)),
                 ("pushNotificationPreferences".into(), Value::Bool(true)),
+                ("githubCheckDetails".to_owned(), Value::Bool(true)),
+                ("forgeCheckDetails".to_owned(), Value::Bool(true)),
                 ("forgeSearch".to_owned(), Value::Bool(true)),
                 ("daemonDiagnostics".to_owned(), Value::Bool(true)),
                 ("agentDetach".to_owned(), Value::Bool(true)),

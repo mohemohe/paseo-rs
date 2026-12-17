@@ -1091,6 +1091,8 @@ fn required_permission_for_inbound(
         | SessionInboundMessage::UnsubscribeCheckoutDiffRequest(_)
         | SessionInboundMessage::StashList(_)
         | SessionInboundMessage::CheckoutStatus { .. }
+        | SessionInboundMessage::CheckoutForgeGetCheckDetails(_)
+        | SessionInboundMessage::CheckoutGithubGetCheckDetails(_)
         | SessionInboundMessage::ForgeSearch(_)
         | SessionInboundMessage::GithubSearch(_)
         | SessionInboundMessage::CheckoutPrStatus { .. } => {
@@ -1321,6 +1323,12 @@ fn inbound_message_type(message: &SessionInboundMessage) -> &'static str {
         SessionInboundMessage::UsageListReports(_) => "usage.list_reports.request",
         SessionInboundMessage::CheckoutStatus { .. } => "checkout_status_request",
         SessionInboundMessage::CheckoutPrStatus { .. } => "checkout_pr_status_request",
+        SessionInboundMessage::CheckoutForgeGetCheckDetails(_) => {
+            "checkout.forge.get_check_details.request"
+        }
+        SessionInboundMessage::CheckoutGithubGetCheckDetails(_) => {
+            "checkout.github.get_check_details.request"
+        }
         SessionInboundMessage::ForgeSearch(_) => "forge.search.request",
         SessionInboundMessage::GithubSearch(_) => "github_search_request",
         SessionInboundMessage::CheckoutCommit(_) => "checkout_commit_request",
@@ -2387,6 +2395,12 @@ fn request_handler(
                 .git()
                 .handle_pr_status_request(&ctx, cwd, request_id)
                 .await;
+        }
+        SessionInboundMessage::CheckoutForgeGetCheckDetails(payload) => {
+            services.workspace.git().handle_check_details(&ctx, *payload, false).await;
+        }
+        SessionInboundMessage::CheckoutGithubGetCheckDetails(payload) => {
+            services.workspace.git().handle_check_details(&ctx, *payload, true).await;
         }
         SessionInboundMessage::ForgeSearch(payload) => {
             services
