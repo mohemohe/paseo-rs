@@ -439,12 +439,21 @@ pub(crate) fn code_colors(t: &Theme, background: Color) -> (Color, Color) {
     }
 }
 
-pub(crate) fn preview_syntax(t: &Theme, kit: &Kit) -> rune_kit::syntax::SyntaxTheme {
+fn syntax_theme_for(id: SyntaxThemeId, dark: bool, kit: &Kit) -> rune_kit::syntax::SyntaxTheme {
     let mut syntax = rune_kit::syntax::SyntaxTheme::from_kit(kit);
-    for (kind, value) in syntax_palette(appearance().syntax_theme, t.dark) {
+    for (kind, value) in syntax_palette(id, dark) {
         syntax = syntax.with(kind, color(value));
     }
     syntax
+}
+
+pub(crate) fn preview_syntax(t: &Theme, kit: &Kit) -> rune_kit::syntax::SyntaxTheme {
+    syntax_theme_for(appearance().syntax_theme, t.dark, kit)
+}
+
+/// The diff view always uses the GitHub palette, whatever the syntax theme setting.
+pub(crate) fn diff_syntax(t: &Theme, kit: &Kit) -> rune_kit::syntax::SyntaxTheme {
+    syntax_theme_for(SyntaxThemeId::Github, t.dark, kit)
 }
 
 /// Upstream's assistant Markdown (`components/markdown/styles.ts` and the enriched-markdown web

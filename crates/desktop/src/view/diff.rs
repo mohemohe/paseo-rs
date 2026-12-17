@@ -69,7 +69,7 @@ fn document(state: &State, layout: DiffLayout, t: &Theme) -> El {
     if files.is_empty() && !model.diff_too_large {
         return document.child(message(tr(lang, "表示する変更はありません"), t));
     }
-    let palette = crate::theme::preview_syntax(t, &crate::theme::kit(t.dark));
+    let palette = crate::theme::diff_syntax(t, &crate::theme::kit(t.dark));
     for file in files {
         let collapsed = model.collapsed_diffs.contains(&file.path);
         document.push_child(header(lang, file, collapsed, t));
@@ -273,6 +273,8 @@ fn line_spans(line: &DiffLine, palette: &SyntaxTheme, dark: bool) -> Vec<Span> {
             "attribute" => palette.color(Syntax::Attribute),
             "property" => palette.color(Syntax::Property),
             "operator" => palette.color(Syntax::Operator),
+            "variable" => palette.color(Syntax::Variable),
+            "punctuation" => palette.color(Syntax::Punctuation),
             "heading" => palette.color(Syntax::Heading),
             "class" => rune::color::hex(if dark { "#ffa657" } else { "#953800" }).unwrap(),
             "tag" => rune::color::hex(if dark { "#7ee787" } else { "#116329" }).unwrap(),
@@ -387,5 +389,54 @@ mod tests {
                 (None, Some(6)),
             ]
         );
+    }
+
+    #[test]
+    fn diff_syntax_uses_github_palette_regardless_of_setting() {
+        use crate::preferences::{AppSettings, SyntaxThemeId};
+        use crate::theme::{self, appearance, install_appearance};
+
+        let original = appearance();
+        let mut settings = AppSettings::default();
+        settings.syntax_theme = SyntaxThemeId::One;
+        install_appearance(theme::Appearance::from_settings(&settings));
+        let tokens = [
+            ("kw ", "keyword"),
+            ("var ", "variable"),
+            ("pun ", "punctuation"),
+            ("cls ", "class"),
+            ("tag", "tag"),
+        ];
+        for dark in [false, true] {
+            let palette = theme::diff_syntax(theme::theme(dark), &theme::kit(dark));
+            let line = DiffLine {
+                r#type: Add,
+                content: tokens.iter().map(|(text, _)| *text).collect(),
+                tokens: Some(
+                    tokens
+                        .iter()
+                        .map(|(text, style)| paseo_protocol::checkout::HighlightToken {
+                            text: (*text).into(),
+                            style: Some((*style).into()).into(),
+                        })
+                        .collect(),
+                ),
+            };
+            let spans = line_spans(&line, &palette, dark);
+            let expected: &[&str] = if dark {
+                &["#ff7b72", "#c9d1d9", "#c9d1d9", "#ffa657", "#7ee787"]
+            } else {
+                &["#cf222e", "#24292f", "#24292f", "#953800", "#116329"]
+            };
+            assert_eq!(spans.len(), expected.len(), "dark={dark}");
+            for (span, hex) in spans.iter().zip(expected) {
+                assert_eq!(
+                    span.color,
+                    Some(rune::color::hex(hex).unwrap()),
+                    "{hex} (dark={dark})"
+                );
+            }
+        }
+        install_appearance(original);
     }
 }
