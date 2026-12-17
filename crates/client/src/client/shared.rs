@@ -490,14 +490,20 @@ async fn reader_task(
 }
 
 fn route_text(state: &SharedState, text: String) {
-    if let Some((request_id, final_response)) = inspect_incoming_text(&text)
-        && let Some(owner) = state.request_owner(&request_id)
-    {
-        if final_response {
-            state.remove_request(&request_id);
+    if let Some(incoming) = inspect_incoming_text(&text) {
+        if let Some(owner) = state.request_owner(&incoming.request_id) {
+            if incoming.final_response {
+                state.remove_request(&incoming.request_id);
+            }
+            state.send_to(owner, Message::text(text));
+            return;
         }
-        state.send_to(owner, Message::text(text));
-        return;
+        // A response whose request was never tracked here, timed out, or whose
+        // handle is gone belongs to nobody; broadcasting it would hand one
+        // handle's `rpc_error` or response to unrelated request loops.
+        if incoming.is_response {
+            return;
+        }
     }
     state.broadcast(Message::text(text));
 }
@@ -525,7 +531,10 @@ fn outgoing_request_id(message: &LogicalMessage) -> Option<String> {
     }
     let message = value.get("message")?;
     let message_type = message.get("type").and_then(Value::as_str)?;
-    if message_type == "agent_permission_response" || is_response_message_type(message_type) {
+    // `agent_permission_response` ends with `_response`, but it opens a request:
+    // the daemon answers it with `rpc_error` on failure and
+    // `agent_permission_resolved` on success, both keyed by the permission id.
+    if message_type != "agent_permission_response" && is_response_message_type(message_type) {
         return None;
     }
     let request_id = message
@@ -536,7 +545,15 @@ fn outgoing_request_id(message: &LogicalMessage) -> Option<String> {
     (!request_id.is_empty()).then(|| request_id.to_owned())
 }
 
-fn inspect_incoming_text(text: &str) -> Option<(String, bool)> {
+struct IncomingText {
+    request_id: String,
+    /// Response-shaped (`*_response` or `rpc_error`); unowned ones are dropped.
+    is_response: bool,
+    /// Finishes the tracked request owned by the receiving handle.
+    final_response: bool,
+}
+
+fn inspect_incoming_text(text: &str) -> Option<IncomingText> {
     let value = paseo_protocol::json::parse_wire_json(text).ok()?;
     if value.get("type").and_then(Value::as_str) != Some("session") {
         return None;
@@ -550,10 +567,12 @@ fn inspect_incoming_text(text: &str) -> Option<(String, bool)> {
     if request_id.is_empty() {
         return None;
     }
-    Some((
-        request_id.to_owned(),
-        is_response_message_type(message_type),
-    ))
+    let is_response = is_response_message_type(message_type);
+    Some(IncomingText {
+        request_id: request_id.to_owned(),
+        is_response,
+        final_response: is_response || message_type == "agent_permission_resolved",
+    })
 }
 
 fn binary_route_info(bytes: &[u8]) -> Option<(String, bool)> {
@@ -606,6 +625,45 @@ mod tests {
             },
         })
         .to_string()
+    }
+
+    fn rpc_error_frame(request_id: &str) -> String {
+        serde_json::json!({
+            "type": "session",
+            "message": {
+                "type": "rpc_error",
+                "payload": {
+                    "requestId": request_id,
+                    "requestType": "agent_permission_response",
+                    "error": "Request failed: Unknown agent",
+                },
+            },
+        })
+        .to_string()
+    }
+
+    fn activity_log_frame(content: &str) -> String {
+        serde_json::json!({
+            "type": "session",
+            "message": {
+                "type": "activity_log",
+                "payload": {
+                    "id": "log-1",
+                    "timestamp": "2026-12-07T10:41:57.123Z",
+                    "type": "error",
+                    "content": content,
+                },
+            },
+        })
+        .to_string()
+    }
+
+    fn permission_response(request_id: &str) -> SessionInboundMessage {
+        SessionInboundMessage::AgentPermissionResponse {
+            agent_id: "agent-1".into(),
+            request_id: request_id.to_owned(),
+            response: serde_json::from_value(serde_json::json!({ "behavior": "allow" })).unwrap(),
+        }
     }
 
     async fn accept_client(
@@ -674,6 +732,228 @@ mod tests {
         };
         assert_eq!(one.request_id, "req-a");
         assert_eq!(two.request_id, "req-b");
+        drop(first);
+        drop(second);
+        drop(shared);
+        server.await.expect("fake daemon task");
+    }
+
+    #[tokio::test]
+    async fn unowned_rpc_error_is_not_broadcast_to_other_handles() {
+        let home = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen = listener.local_addr().unwrap().to_string();
+        let server = tokio::spawn(async move {
+            let mut socket = accept_client(&listener).await;
+            let Some(Ok(Message::Text(_))) = socket.next().await else {
+                panic!("expected request frame");
+            };
+            socket
+                .send(Message::text(rpc_error_frame("req-orphan")))
+                .await
+                .expect("send orphan rpc_error");
+            socket
+                .send(Message::text(activity_log_frame("after orphan")))
+                .await
+                .expect("send event");
+            socket
+                .send(Message::text(pong_frame("req-a")))
+                .await
+                .expect("send pong");
+            while let Some(Ok(message)) = socket.next().await {
+                if matches!(message, Message::Close(_)) {
+                    break;
+                }
+            }
+        });
+        let client = DaemonClient::connect(&listen, home.path(), TEST_TIMEOUT, &identity())
+            .await
+            .expect("connect");
+        let shared = client.into_shared().expect("shared");
+        let mut first = shared.client();
+        let mut second = shared.client();
+        let (response, event) = tokio::join!(
+            first.request(ping_request("req-a"), "req-a"),
+            second.next_session_message(),
+        );
+        assert!(
+            matches!(response, Ok(SessionOutboundMessage::Pong { .. })),
+            "expected pong, got {response:?}"
+        );
+        assert!(
+            matches!(event, Ok(SessionOutboundMessage::ActivityLog { .. })),
+            "other handle received the orphan response instead of the event: {event:?}"
+        );
+        drop(first);
+        drop(second);
+        drop(shared);
+        server.await.expect("fake daemon task");
+    }
+
+    #[test]
+    fn outgoing_request_id_tracks_agent_permission_response() {
+        let permission = LogicalMessage::Text(
+            serde_json::json!({
+                "type": "session",
+                "message": {
+                    "type": "agent_permission_response",
+                    "agentId": "agent-1",
+                    "requestId": "perm-1",
+                    "response": { "behavior": "allow" },
+                },
+            })
+            .to_string(),
+        );
+        assert_eq!(outgoing_request_id(&permission).as_deref(), Some("perm-1"));
+        let response = LogicalMessage::Text(
+            serde_json::json!({
+                "type": "session",
+                "message": {
+                    "type": "fetch_agents_response",
+                    "payload": { "requestId": "req-1" },
+                },
+            })
+            .to_string(),
+        );
+        assert_eq!(outgoing_request_id(&response), None);
+    }
+
+    #[test]
+    fn agent_permission_resolved_clears_the_tracked_request() {
+        let (stop_tx, _stop_rx) = watch::channel(false);
+        let state = SharedState::new(stop_tx);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let handle_id = state.register_handle(tx).expect("register handle");
+        assert!(state.register_request("perm-2", handle_id));
+        let frame = serde_json::json!({
+            "type": "session",
+            "message": {
+                "type": "agent_permission_resolved",
+                "payload": {
+                    "agentId": "agent-1",
+                    "requestId": "perm-2",
+                    "resolution": { "behavior": "allow" },
+                },
+            },
+        })
+        .to_string();
+        route_text(&state, frame);
+        assert!(matches!(rx.try_recv(), Ok(Message::Text(_))));
+        assert_eq!(state.request_owner("perm-2"), None);
+    }
+
+    #[tokio::test]
+    async fn permission_response_rpc_error_reaches_only_its_owner() {
+        let home = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen = listener.local_addr().unwrap().to_string();
+        let server = tokio::spawn(async move {
+            let mut socket = accept_client(&listener).await;
+            let Some(Ok(Message::Text(text))) = socket.next().await else {
+                panic!("expected permission response frame");
+            };
+            let value: Value = serde_json::from_str(text.as_str()).unwrap();
+            assert_eq!(
+                value["message"]["type"].as_str(),
+                Some("agent_permission_response")
+            );
+            assert_eq!(value["message"]["requestId"].as_str(), Some("perm-1"));
+            socket
+                .send(Message::text(rpc_error_frame("perm-1")))
+                .await
+                .expect("send rpc_error");
+            socket
+                .send(Message::text(activity_log_frame("after permission error")))
+                .await
+                .expect("send event");
+            while let Some(Ok(message)) = socket.next().await {
+                if matches!(message, Message::Close(_)) {
+                    break;
+                }
+            }
+        });
+        let client = DaemonClient::connect(&listen, home.path(), TEST_TIMEOUT, &identity())
+            .await
+            .expect("connect");
+        let shared = client.into_shared().expect("shared");
+        let mut first = shared.client();
+        let mut second = shared.client();
+        let (response, other) = tokio::join!(
+            first.request_with_timeout(
+                permission_response("perm-1"),
+                "perm-1",
+                Duration::from_secs(2),
+            ),
+            second.next_session_message(),
+        );
+        assert!(
+            matches!(
+                &response,
+                Err(ClientError::Rpc { request_id, .. }) if request_id == "perm-1"
+            ),
+            "owner should receive its rpc_error, got {response:?}"
+        );
+        assert!(
+            matches!(other, Ok(SessionOutboundMessage::ActivityLog { .. })),
+            "other handle received the permission rpc_error instead of the event: {other:?}"
+        );
+        drop(first);
+        drop(second);
+        drop(shared);
+        server.await.expect("fake daemon task");
+    }
+
+    #[tokio::test]
+    async fn events_without_request_id_are_broadcast_to_every_handle() {
+        let home = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen = listener.local_addr().unwrap().to_string();
+        let server = tokio::spawn(async move {
+            let mut socket = accept_client(&listener).await;
+            let Some(Ok(Message::Text(_))) = socket.next().await else {
+                panic!("expected request frame");
+            };
+            socket
+                .send(Message::text(activity_log_frame("broadcast event")))
+                .await
+                .expect("send event");
+            socket
+                .send(Message::text(pong_frame("req-a")))
+                .await
+                .expect("send pong");
+            while let Some(Ok(message)) = socket.next().await {
+                if matches!(message, Message::Close(_)) {
+                    break;
+                }
+            }
+        });
+        let client = DaemonClient::connect(&listen, home.path(), TEST_TIMEOUT, &identity())
+            .await
+            .expect("connect");
+        let shared = client.into_shared().expect("shared");
+        let mut first = shared.client();
+        let mut second = shared.client();
+        let response = first
+            .request(ping_request("req-a"), "req-a")
+            .await
+            .expect("pong");
+        assert!(matches!(response, SessionOutboundMessage::Pong { .. }));
+        let first_event = tokio::time::timeout(TEST_TIMEOUT, first.next_session_message())
+            .await
+            .expect("first handle event in time")
+            .expect("first handle event");
+        let second_event = tokio::time::timeout(TEST_TIMEOUT, second.next_session_message())
+            .await
+            .expect("second handle event in time")
+            .expect("second handle event");
+        assert!(matches!(
+            first_event,
+            SessionOutboundMessage::ActivityLog { .. }
+        ));
+        assert!(matches!(
+            second_event,
+            SessionOutboundMessage::ActivityLog { .. }
+        ));
         drop(first);
         drop(second);
         drop(shared);
