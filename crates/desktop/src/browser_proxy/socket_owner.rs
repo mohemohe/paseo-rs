@@ -92,36 +92,50 @@ pub(crate) fn find_darwin_loopback_socket_uid(
 static CURRENT_UID: tokio::sync::OnceCell<u32> = tokio::sync::OnceCell::const_new();
 
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
-async fn cached_uid<F, Fut>(cell: &tokio::sync::OnceCell<u32>, fetch: F) -> Option<u32>
+async fn cached_uid<F, Fut>(
+    cell: &tokio::sync::OnceCell<u32>,
+    fetch: F,
+    timeout: std::time::Duration,
+) -> Option<u32>
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Option<u32>>,
 {
-    cell.get_or_try_init(|| async move { fetch().await.ok_or(()) })
-        .await
-        .ok()
-        .copied()
+    tokio::time::timeout(
+        timeout,
+        cell.get_or_try_init(|| async move { fetch().await.ok_or(()) }),
+    )
+    .await
+    .ok()?
+    .ok()
+    .copied()
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 async fn current_uid() -> Option<u32> {
-    cached_uid(&CURRENT_UID, || async {
-        let output = tokio::time::timeout(
-            LOOKUP_TIMEOUT,
-            tokio::process::Command::new("id")
-                .arg("-u")
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await;
-        match output {
-            Ok(Ok(output)) if output.status.success() => String::from_utf8_lossy(&output.stdout)
-                .trim()
-                .parse::<u32>()
-                .ok(),
-            _ => None,
-        }
-    })
+    cached_uid(
+        &CURRENT_UID,
+        || async {
+            let output = tokio::time::timeout(
+                LOOKUP_TIMEOUT,
+                tokio::process::Command::new("id")
+                    .arg("-u")
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await;
+            match output {
+                Ok(Ok(output)) if output.status.success() => {
+                    String::from_utf8_lossy(&output.stdout)
+                        .trim()
+                        .parse::<u32>()
+                        .ok()
+                }
+                _ => None,
+            }
+        },
+        LOOKUP_TIMEOUT,
+    )
     .await
 }
 
@@ -246,10 +260,35 @@ mod tests {
             (attempt > 0).then_some(501)
         };
 
-        assert_eq!(cached_uid(&cell, lookup).await, None);
-        assert_eq!(cached_uid(&cell, lookup).await, Some(501));
-        assert_eq!(cached_uid(&cell, lookup).await, Some(501));
+        let timeout = std::time::Duration::from_secs(3);
+
+        assert_eq!(cached_uid(&cell, lookup, timeout).await, None);
+        assert_eq!(cached_uid(&cell, lookup, timeout).await, Some(501));
+        assert_eq!(cached_uid(&cell, lookup, timeout).await, Some(501));
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn browser_proxy_socket_owner_tests_bounds_concurrent_waits_by_timeout() {
+        let cell = tokio::sync::OnceCell::const_new();
+        let timeout = std::time::Duration::from_millis(200);
+        let started = std::time::Instant::now();
+        let fetch = || std::future::pending::<Option<u32>>();
+
+        let results = tokio::join!(
+            cached_uid(&cell, fetch, timeout),
+            cached_uid(&cell, fetch, timeout),
+            cached_uid(&cell, fetch, timeout),
+            cached_uid(&cell, fetch, timeout),
+            cached_uid(&cell, fetch, timeout),
+        );
+        let elapsed = started.elapsed();
+
+        assert_eq!(results, (None, None, None, None, None));
+        assert!(
+            elapsed < std::time::Duration::from_millis(600),
+            "elapsed: {elapsed:?}"
+        );
     }
 
     #[test]
