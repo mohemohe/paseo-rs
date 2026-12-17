@@ -1408,14 +1408,11 @@ async fn run_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result
         option(matches, "wait-timeout").or(option(matches, "timeout")),
         "Invalid wait timeout value",
     )?;
-    let cwd_input = matches
-        .get_one::<String>("cwd")
-        .map(String::as_str)
-        .unwrap_or(".");
     let target = select_daemon_target(global, false)?;
-    let cwd = match &target {
-        DaemonTarget::Instance { .. } => resolve_path_string(&expand_user_path(cwd_input)),
-        DaemonTarget::Endpoint { .. } => resolve_caller_path(cwd_input, &target),
+    let cwd = match (matches.get_one::<String>("cwd"), &target) {
+        (None, _) => resolve_path_string("."),
+        (Some(path), DaemonTarget::Instance { .. }) => resolve_path_string(&expand_user_path(path)),
+        (Some(path), DaemonTarget::Endpoint { .. }) => resolve_caller_path(path, &target),
     };
     let workspace_source = run_workspace_source(matches, &cwd)?;
     let mut fields = build_create_fields(matches, cwd)?;

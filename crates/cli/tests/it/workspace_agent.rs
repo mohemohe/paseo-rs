@@ -1127,8 +1127,9 @@ mod upstream_wait_for_finish {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn run_preserves_remote_workspace_paths() {
-        for path in ["repo", "~/repo"] {
+        for path in [Some("repo"), Some("~/repo"), Some("."), None] {
             let home = tempfile::tempdir().unwrap();
+            let cwd = home.path().canonicalize().unwrap();
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap().to_string();
             let received = Received::default();
@@ -1151,7 +1152,12 @@ mod upstream_wait_for_finish {
                 .env_remove("PASEO_AGENT_ID")
                 .env_remove("PASEO_WORKSPACE_ID")
                 .env("PASEO_HOST", address)
-                .args(["agent", "run", "--no-wait", "--cwd", path, "hello"]);
+                .current_dir(&cwd)
+                .args(["agent", "run", "--no-wait"]);
+            if let Some(path) = path {
+                command.args(["--cwd", path]);
+            }
+            command.arg("hello");
             let output = super::run_to_completion(command, "remote agent run");
             assert!(output.status.success(), "{output:?}");
             host.await.unwrap();
@@ -1160,7 +1166,8 @@ mod upstream_wait_for_finish {
                 .iter()
                 .find(|r| r["type"] == "workspace.create.request")
                 .unwrap();
-            assert_eq!(workspace["source"]["path"], path);
+            let expected = path.unwrap_or_else(|| cwd.to_str().unwrap());
+            assert_eq!(workspace["source"]["path"], expected);
         }
     }
 
