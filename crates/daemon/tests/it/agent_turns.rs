@@ -4197,6 +4197,100 @@ async fn stop_withdraws_queued_prompt_before_starting_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_before_first_turn_start_auto_archives_agent() {
+    let Some(_) = require_fake_claude("stop_before_first_turn_start_auto_archives_agent") else {
+        return;
+    };
+    let (_home, workdir, handle) = start_fake_daemon().await;
+    let mut client = connect_with_hello(handle.local_addr()).await;
+    let cwd = workdir.path().to_string_lossy().into_owned();
+    let record = workdir.path().join("fake-claude-record");
+    let mut create = create_agent_message(
+        "create-auto-archive-stop",
+        &cwd,
+        "interrupt-before-start",
+        None,
+    );
+    create["autoArchive"] = json!(true);
+    create["env"]["PASEO_FAKE_CLAUDE_RECORD_DIR"] = json!(record);
+    let id = create_agent_with_message(&mut client, "create-auto-archive-stop", create).await;
+
+    // The fake holds the first prompt before its turn starts, so Stop withdraws it
+    // instead of interrupting Claude.
+    send_prompt(&mut client, "send-first", &id, "held before start").await;
+    wait_for_recorded_user_frames(&record, 1).await;
+    wait_for_agent_status(&mut client, &id, "running").await;
+
+    send_session_message(
+        &mut client,
+        json!({
+            "type":"cancel_agent_request","requestId":"stop-before-start","agentId":id.as_str()
+        }),
+    )
+    .await;
+    bounded(async {
+        let mut cancel_seen = false;
+        let mut turn_canceled = false;
+        while !(cancel_seen && turn_canceled) {
+            let message = receive_session_message(&mut client).await;
+            if message.get("type").and_then(Value::as_str) == Some("cancel_agent_response")
+                && message
+                    .pointer("/payload/requestId")
+                    .and_then(Value::as_str)
+                    == Some("stop-before-start")
+            {
+                assert!(
+                    message
+                        .pointer("/payload/error")
+                        .is_some_and(Value::is_null),
+                    "{message}"
+                );
+                cancel_seen = true;
+            }
+            turn_canceled |= is_stream_event(&message, "turn_canceled");
+        }
+    })
+    .await;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let request_id = "fetch-after-auto-archive";
+            send_session_message(
+                &mut client,
+                json!({
+                    "type":"fetch_agent_request",
+                    "requestId":request_id,
+                    "agentId":id.as_str()
+                }),
+            )
+            .await;
+            loop {
+                let message = receive_session_message(&mut client).await;
+                if message.get("type").and_then(Value::as_str) == Some("fetch_agent_response")
+                    && message
+                        .pointer("/payload/requestId")
+                        .and_then(Value::as_str)
+                        == Some(request_id)
+                {
+                    if message
+                        .pointer("/payload/agent/archivedAt")
+                        .and_then(Value::as_str)
+                        .is_some()
+                    {
+                        return;
+                    }
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("stopping the unstarted first prompt must auto-archive the agent");
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interrupting_send_withdraws_queued_successor_and_returns_to_idle() {
     let Some(_) =
         require_fake_claude("interrupting_send_withdraws_queued_successor_and_returns_to_idle")
