@@ -45,8 +45,8 @@ use crate::sidebar_model::{
     check_summary, pr_number_from_url,
 };
 use crate::state::{
-    GitAction, GitRequest, GitSummary, GitSyncRemotes, GitUpstreamState, HistoryEntry,
-    WorkspaceKind,
+    GitAction, GitPr, GitRequest, GitSummary, GitSyncRemotes, GitUpstreamState, HistoryEntry,
+    PrMethod, WorkspaceKind,
 };
 
 /// Upstream's history page size (`AGENT_HISTORY_PAGE_LIMIT`).
@@ -663,6 +663,22 @@ impl SidebarRequests {
         let request_id = new_request_id();
         let action = request.action();
         let message = match request {
+            GitRequest::CreatePr => SessionInboundMessage::CheckoutPrCreate(Box::new(
+                paseo_protocol::checkout::CheckoutPrCreateRequestPayload {
+                    cwd: cwd.clone(),
+                    request_id: request_id.clone(),
+                    title: None,
+                    body: None,
+                    base_ref: None,
+                },
+            )),
+            GitRequest::MergePr(merge_method) => SessionInboundMessage::CheckoutPrMerge(Box::new(
+                paseo_protocol::checkout::CheckoutPrMergeRequestPayload {
+                    cwd: cwd.clone(),
+                    request_id: request_id.clone(),
+                    merge_method,
+                },
+            )),
             GitRequest::Commit => checkout_commit_request(&request_id, &cwd, None, Some(true)),
             GitRequest::MergeLocally(base) => checkout_merge_request(
                 &request_id,
@@ -847,7 +863,25 @@ impl SidebarRequests {
                     error,
                 });
             }
-            SessionOutboundMessage::CheckoutRefreshResponse { payload }
+            SessionOutboundMessage::CheckoutPrCreateResponse { payload } => {
+                let Pending::Git {
+                    workspace_id,
+                    action,
+                    cwd,
+                    ..
+                } = self.pending.remove(&payload.request_id)?
+                else {
+                    return None;
+                };
+                self.refresh_checkout = Some(cwd);
+                observed.events.push(BridgeEvent::GitActionFinished {
+                    workspace_id,
+                    action,
+                    error: payload.error.as_option().map(|e| e.message.clone()),
+                });
+            }
+            SessionOutboundMessage::CheckoutPrMergeResponse { payload }
+            | SessionOutboundMessage::CheckoutRefreshResponse { payload }
             | SessionOutboundMessage::CheckoutMergeResponse { payload }
             | SessionOutboundMessage::CheckoutMergeFromBaseResponse { payload }
             | SessionOutboundMessage::CheckoutCommitResponse { payload }
@@ -1240,6 +1274,79 @@ pub(crate) fn usage_report_view(entry: &UsageReportEntry, lang: Lang) -> UsageRe
     }
 }
 
+impl GitPr {
+    pub(crate) fn from_status(payload: &CheckoutPrStatusPayload) -> Self {
+        use PrMethod::*;
+        use paseo_protocol::forge::{CheckoutPrGithubStatus, PullRequestMergeable};
+        let mut pr = Self {
+            enabled: payload.github_features_enabled,
+            ..Default::default()
+        };
+        let Some(status) = payload.status.as_option() else {
+            return pr;
+        };
+        pr.url = (!status.url.is_empty()).then(|| status.url.clone());
+        if status.state != PullRequestState::Open
+            || status.is_draft
+            || status.is_merged
+            || status.mergeable == PullRequestMergeable::Conflicting
+        {
+            return pr;
+        }
+        let facts = status.forge_specific.as_value();
+        let forge = facts.and_then(|f| f["forge"].as_str());
+        let github = match facts {
+            Some(f) if forge == Some("github") => {
+                serde_json::from_value::<CheckoutPrGithubStatus>(f.clone()).ok()
+            }
+            Some(_) => None,
+            None => status.github.clone(),
+        };
+        if let Some(gh) = github {
+            if matches!(
+                gh.merge_state_status.as_deref(),
+                Some("CLEAN" | "HAS_HOOKS")
+            ) && gh.auto_merge_request.is_none()
+                && !gh.is_merge_queue_enabled
+                && !gh.is_in_merge_queue
+            {
+                let repo = gh.repository;
+                pr.methods
+                    .extend(repo.squash_merge_allowed.then_some(Squash));
+                pr.methods
+                    .extend(repo.merge_commit_allowed.then_some(Merge));
+                pr.methods
+                    .extend(repo.rebase_merge_allowed.then_some(Rebase));
+                pr.preferred = match repo.viewer_default_merge_method.as_deref() {
+                    Some("SQUASH") => Some(Squash),
+                    Some("MERGE") => Some(Merge),
+                    Some("REBASE") => Some(Rebase),
+                    _ => None,
+                };
+            }
+            return pr;
+        }
+        let ready = match (forge, facts) {
+            (Some("gitlab"), Some(f)) => {
+                let mergeable = match f["detailedMergeStatus"].as_str() {
+                    Some(value) => value == "mergeable",
+                    None => f["mergeStatus"] == "can_be_merged" && f["hasConflicts"] != true,
+                };
+                mergeable && f["mergeWhenPipelineSucceeds"] != true
+            }
+            (Some("gitea"), Some(f)) => f["mergeable"] == true && f["hasMerged"] != true,
+            _ => {
+                pr.requires_sync = true;
+                status.mergeable == PullRequestMergeable::Mergeable
+            }
+        };
+        if ready {
+            pr.methods = vec![Squash, Merge, Rebase];
+        }
+        pr
+    }
+}
+
 /// Per-connection PR reads. A negative reply also satisfies the read until the
 /// checkout changes. An inline update supersedes any older request for this cwd.
 #[derive(Default)]
@@ -1253,7 +1360,7 @@ struct PrEntry {
     hint: Option<PullRequestHint>,
     last_update: Option<CheckoutStatusPayload>,
     pending: Option<String>,
-    needs_fallback: bool,
+    actions: Option<GitPr>,
     loaded: bool,
 }
 
@@ -1263,31 +1370,36 @@ fn descriptor_pr(workspace: &WorkspaceDescriptor) -> Option<&WorkspacePullReques
 
 impl SidebarPrs {
     pub(crate) fn observe(&mut self, workspaces: &BTreeMap<String, WorkspaceDescriptor>) {
-        let mut observed = BTreeMap::new();
-        for ws in workspaces.values() {
-            if ws.project_kind == paseo_protocol::workspace::ProjectKind::Git
-                || ws.workspace_kind != paseo_protocol::workspace::WorkspaceKind::Directory
-            {
-                *observed
-                    .entry(ws.workspace_directory.as_str())
-                    .or_insert(false) |= descriptor_pr(ws).is_none();
-            }
-        }
+        let observed: BTreeSet<_> = workspaces
+            .values()
+            .filter(|ws| {
+                ws.project_kind == paseo_protocol::workspace::ProjectKind::Git
+                    || ws.workspace_kind != paseo_protocol::workspace::WorkspaceKind::Directory
+            })
+            .map(|ws| ws.workspace_directory.as_str())
+            .collect();
         self.entries
-            .retain(|cwd, _| observed.contains_key(cwd.as_str()));
-        for (cwd, needs_fallback) in observed {
+            .retain(|cwd, _| observed.contains(cwd.as_str()));
+        // Descriptor hints lack merge capabilities, even when a PR is known.
+        for cwd in observed {
             let entry = self.entries.entry(cwd.to_owned()).or_default();
-            entry.needs_fallback = needs_fallback;
-            if needs_fallback && !entry.loaded && entry.pending.is_none() {
+            if !entry.loaded && entry.pending.is_none() {
                 self.queued.insert(cwd.to_owned());
             }
+        }
+    }
+
+    pub(crate) fn refresh(&mut self, cwd: &str) {
+        if let Some(entry) = self.entries.get_mut(cwd) {
+            entry.pending = None;
+            entry.loaded = false;
+            self.queued.insert(cwd.to_owned());
         }
     }
 
     pub(crate) fn next_request(&mut self) -> Option<SessionInboundMessage> {
         while let Some(cwd) = self.queued.pop_first() {
             if let Some(entry) = self.entries.get_mut(&cwd)
-                && entry.needs_fallback
                 && !entry.loaded
                 && entry.pending.is_none()
             {
@@ -1315,10 +1427,11 @@ impl SidebarPrs {
         if changed {
             entry.pending = None;
             entry.loaded = !update.status.is_git;
-            if entry.needs_fallback && !entry.loaded {
+            if !entry.loaded {
                 self.queued.insert(cwd.clone());
             }
-            return entry.hint.take().is_some() && entry.needs_fallback;
+            let changed = entry.actions.take().is_some();
+            return entry.hint.take().is_some() || changed;
         }
         false
     }
@@ -1330,6 +1443,14 @@ impl SidebarPrs {
     }
 
     pub(crate) fn project(&self, workspace: &WorkspaceDescriptor, facts: &mut DescriptorFacts) {
+        if let Some(git) = &mut facts.git
+            && let Some(actions) = self
+                .entries
+                .get(&workspace.workspace_directory)
+                .and_then(|e| e.actions.as_ref())
+        {
+            git.pr.clone_from(actions);
+        }
         if descriptor_pr(workspace).is_none() {
             facts.pull_request = self
                 .entries
@@ -1344,9 +1465,11 @@ impl PrEntry {
         self.pending = None;
         self.loaded = true;
         let hint = pr.status.as_option().and_then(checkout_pr_hint);
-        let changed = self.hint != hint;
+        let actions = GitPr::from_status(pr);
+        let changed = self.hint != hint || self.actions.as_ref() != Some(&actions);
+        self.actions = Some(actions);
         self.hint = hint;
-        changed && self.needs_fallback
+        changed
     }
 }
 
@@ -1490,6 +1613,17 @@ pub(crate) fn descriptor_facts(workspace: &WorkspaceDescriptor) -> DescriptorFac
         }),
         pull_request,
         git: git_runtime.map(|runtime| GitSummary {
+            pr: GitPr {
+                enabled: workspace
+                    .github_runtime
+                    .as_value()
+                    .and_then(|r| r.features_enabled)
+                    .unwrap_or(false),
+                url: descriptor_pr(workspace)
+                    .filter(|p| !p.url.is_empty())
+                    .map(|p| p.url.clone()),
+                ..Default::default()
+            },
             is_dirty: runtime.is_dirty.as_value().copied().unwrap_or(false),
             ahead: runtime
                 .ahead_of_origin
@@ -2523,6 +2657,40 @@ mod tests {
             base_relation(&payload, "refs/remotes/fork/main"),
             (false, false)
         );
+    }
+
+    #[test]
+    fn git_pr_requests_and_completions() {
+        let mut sidebar = SidebarRequests::default();
+        for request in [GitRequest::CreatePr, GitRequest::MergePr(PrMethod::Rebase)] {
+            for success in [true, false] {
+                let message = sidebar.git_request("ws".into(), "/repo".into(), request.clone());
+                let id = request_id(&message);
+                let (expected, mut reply) = if request == GitRequest::CreatePr {
+                    (
+                        json!({"type":"checkout_pr_create_request","cwd":"/repo","requestId":id}),
+                        json!({"type":"checkout_pr_create_response","payload":{"cwd":"/repo","requestId":id,"number":null,"url":null,"error":null}}),
+                    )
+                } else {
+                    (
+                        json!({"type":"checkout_pr_merge_request","cwd":"/repo","requestId":id,"mergeMethod":"rebase"}),
+                        json!({"type":"checkout_pr_merge_response","payload":{"cwd":"/repo","requestId":id,"success":success,"error":null}}),
+                    )
+                };
+                assert_eq!(serde_json::to_value(message).unwrap(), expected);
+                if !success {
+                    reply["payload"]["error"] = json!({"code":"UNKNOWN","message":"failed"});
+                }
+                let observed = sidebar
+                    .observe(&serde_json::from_value(reply).unwrap())
+                    .unwrap();
+                assert!(matches!(observed.events.as_slice(),
+                    [BridgeEvent::GitActionFinished { workspace_id, action, error }]
+                        if workspace_id == "ws" && *action == request.action()
+                            && error.as_deref() == (!success).then_some("failed")));
+                assert_eq!(sidebar.refresh_checkout.take().as_deref(), Some("/repo"));
+            }
+        }
     }
 
     #[test]

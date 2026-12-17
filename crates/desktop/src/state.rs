@@ -161,9 +161,22 @@ pub enum WorkspaceKind {
     Worktree,
 }
 
+pub use paseo_protocol::checkout::CheckoutPrMergeMethod as PrMethod;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GitPr {
+    pub enabled: bool,
+    pub url: Option<String>,
+    /// Ready methods in menu order, before checkout-specific checks.
+    pub methods: Vec<PrMethod>,
+    pub preferred: Option<PrMethod>,
+    pub requires_sync: bool,
+}
+
 /// The git facts the header's git actions read from the descriptor and checkout status.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GitSummary {
+    pub pr: GitPr,
     pub is_dirty: bool,
     /// Commits the upstream branch does not have (`aheadOfOrigin`); none without an upstream.
     pub ahead: Option<u64>,
@@ -489,6 +502,9 @@ pub enum ShellMenu {
 /// A git action the header's split button runs on the selected workspace's checkout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GitAction {
+    CreatePr,
+    ViewPr,
+    MergePr(PrMethod),
     Commit,
     Pull,
     Push,
@@ -503,6 +519,8 @@ pub enum GitAction {
 /// Fully specified operation, captured before handing control to the bridge.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GitRequest {
+    CreatePr,
+    MergePr(PrMethod),
     Commit,
     Pull,
     Push,
@@ -516,6 +534,8 @@ pub enum GitRequest {
 impl GitRequest {
     pub fn action(&self) -> GitAction {
         match self {
+            Self::CreatePr => GitAction::CreatePr,
+            Self::MergePr(method) => GitAction::MergePr(*method),
             Self::Commit => GitAction::Commit,
             Self::Pull => GitAction::Pull,
             Self::Push => GitAction::Push,
@@ -531,6 +551,11 @@ impl GitRequest {
 impl GitAction {
     pub fn key(self) -> &'static str {
         match self {
+            Self::CreatePr => "create-pr",
+            Self::ViewPr => "view-pr",
+            Self::MergePr(PrMethod::Squash) => "merge-pr-squash",
+            Self::MergePr(PrMethod::Merge) => "merge-pr-merge",
+            Self::MergePr(PrMethod::Rebase) => "merge-pr-rebase",
             Self::Commit => "commit",
             Self::Pull => "pull",
             Self::Push => "push",
@@ -545,6 +570,11 @@ impl GitAction {
     /// Upstream ja `workspace.git.actions.*.label`.
     pub fn label(self) -> &'static str {
         match self {
+            Self::CreatePr => "PRを作成",
+            Self::ViewPr => "PRを表示",
+            Self::MergePr(PrMethod::Squash) => "PRをマージ（スカッシュ）",
+            Self::MergePr(PrMethod::Merge) => "PRをマージ（マージ）",
+            Self::MergePr(PrMethod::Rebase) => "PRをマージ（リベース）",
             Self::Commit => "コミット",
             Self::Pull => "プル",
             Self::Push => "プッシュ",
@@ -557,6 +587,9 @@ impl GitAction {
 
     pub fn pending_label(self) -> &'static str {
         match self {
+            Self::CreatePr => "PRを作成中...",
+            Self::ViewPr => "PRを表示",
+            Self::MergePr(_) => "PRをマージ中...",
             Self::Commit => "コミット中...",
             Self::Pull => "プル中...",
             Self::Push => "プッシュ中...",
@@ -569,6 +602,9 @@ impl GitAction {
 
     pub fn success_label(self) -> &'static str {
         match self {
+            Self::CreatePr => "PRが作成されました",
+            Self::ViewPr => "PRを表示",
+            Self::MergePr(_) => "PRがマージされました",
             Self::Commit => "コミットしました",
             Self::Pull => "プルしました",
             Self::Push => "プッシュしました",
@@ -581,6 +617,9 @@ impl GitAction {
 
     pub fn failure_title(self) -> &'static str {
         match self {
+            Self::CreatePr => "PRの作成に失敗しました",
+            Self::ViewPr => "PRを表示",
+            Self::MergePr(_) => "PRのマージに失敗しました",
             Self::Commit => "コミットに失敗しました",
             Self::Pull => "プルに失敗しました",
             Self::Push => "プッシュに失敗しました",

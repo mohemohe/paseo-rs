@@ -2701,6 +2701,58 @@ fn git_menu_without_primary_gates_refresh_and_expires_mock_success() {
 }
 
 #[test]
+fn git_pr_actions_follow_status_and_checkout_readiness() {
+    use crate::state::{GitSummary, PrMethod::*};
+    use sidebar_actions::{git_action_unavailable, secondary_git_actions};
+    let state = git_workspace(&[]);
+    let mut git = GitSummary {
+        ahead_of_base: 1,
+        ..Default::default()
+    };
+    let menu = |git: &GitSummary| secondary_git_actions(&state, git).collect::<Vec<_>>();
+    assert!(menu(&git).contains(&GitAction::CreatePr));
+    assert!(git_action_unavailable(&git, GitAction::CreatePr).is_some());
+    git.pr.enabled = true;
+    assert_eq!(git_action_unavailable(&git, GitAction::CreatePr), None);
+    git.ahead_of_base = 0;
+    assert!(git_action_unavailable(&git, GitAction::CreatePr).is_some());
+    git.ahead_of_base = 1;
+    let mut payload: paseo_protocol::forge::CheckoutPrStatusPayload = serde_json::from_value(serde_json::json!({
+        "cwd":"/repo", "githubFeaturesEnabled":true, "error":null, "requestId":"r",
+        "status":{
+            "url":"https://github.com/org/repo/pull/1","title":"Feature","state":"open",
+            "headRefName":"feature","baseRefName":"main","isDraft":false,"isMerged":false,
+            "mergeable":"MERGEABLE",
+            "github":{"mergeStateStatus":"CLEAN","repository":{
+                "squashMergeAllowed":true,"rebaseMergeAllowed":true,"viewerDefaultMergeMethod":"REBASE"
+            }}
+        }
+    })).unwrap();
+    git.pr = crate::state::GitPr::from_status(&payload);
+    let actions = menu(&git);
+    assert!(actions.windows(3).any(|w| w
+        == [
+            GitAction::ViewPr,
+            GitAction::MergePr(Squash),
+            GitAction::MergePr(Rebase)
+        ]));
+    assert!(!actions.contains(&GitAction::MergePr(Merge)));
+    assert!(!actions.contains(&GitAction::CreatePr));
+    assert_eq!(
+        git_primary_for(git.clone()),
+        Some(GitAction::MergePr(Rebase))
+    );
+    git.is_dirty = true;
+    assert!(!menu(&git).contains(&GitAction::MergePr(Squash)));
+    git.is_dirty = false;
+    payload.status.0.as_mut().unwrap().github = None;
+    git.pr = crate::state::GitPr::from_status(&payload);
+    assert!(menu(&git).contains(&GitAction::MergePr(Merge)));
+    git.behind = Some(1);
+    assert!(!menu(&git).contains(&GitAction::MergePr(Rebase)));
+}
+
+#[test]
 fn git_menu_uses_base_counts_and_disallows_dirty_or_same_branch_merges() {
     use crate::sidebar_actions::git_action_unavailable;
     use crate::state::GitSummary;
@@ -3374,9 +3426,23 @@ fn t3_peer_links_resolve_host_and_archive() {
     };
     let remote = key("Remote title から送信");
     let archived = key("old から送信");
+    let workspace = rt.state.selected_workspace.clone();
+    let agent = rt.state.selected_agent.clone();
+    assert_ne!(agent, "agent-review");
     rt.click(&remote);
-    assert!(rt.state.outgoing_actions.iter().any(|action| matches!(action,
-        MockOutgoingAction::ExternalUrlRequested { url } if url == "paseo://h/remote/agent/agent-review")));
+    assert_eq!(rt.state.selected_workspace, workspace);
+    assert_eq!(rt.state.selected_agent, agent);
+    assert!(
+        !rt.state
+            .outgoing_actions
+            .iter()
+            .any(|action| matches!(action, MockOutgoingAction::ExternalUrlRequested { .. }))
+    );
+    let message = crate::i18n::tr(rt.state.settings.lang(), "別のホストの会話は開けません");
+    assert!(rt.accessibility_tree().nodes.iter().any(|(_, node)| {
+        node.author_id() == Some("sidebar-toast")
+            && node.label().is_some_and(|label| label.contains(message))
+    }));
     let (commands, received) = std::sync::mpsc::channel();
     rt.state.live_mode = true;
     rt.state.connection = ConnectionStatus::Connected {
@@ -3659,6 +3725,25 @@ fn peer_reconnect_retries_only_pending_once() {
     });
     rt.frame(0.1);
     assert!(reads().is_empty());
+}
+
+#[test]
+fn pending_agent_link_returns_to_workspace() {
+    for page in [Page::Settings, Page::History, Page::Schedules] {
+        let (mut state, _commands) = live_state();
+        state.server_info = Some(archive_server());
+        state.directory_loaded = true;
+        state.page = page;
+        state.pending_agent_link =
+            crate::internal_link::parse_agent_link("paseo://h/host/agent/agent-review");
+
+        crate::internal_link::resolve(&mut state);
+
+        assert_eq!(state.page, Page::Workspace);
+        assert_eq!(state.selected_workspace, "ws-paseo");
+        assert_eq!(state.selected_agent, "agent-review");
+        assert!(state.pending_agent_link.is_none());
+    }
 }
 
 #[test]

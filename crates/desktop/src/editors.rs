@@ -326,11 +326,6 @@ pub(crate) fn open_browser_url(lang: Lang, url: &str) -> Result<(), String> {
     spawn_url(lang, &url)
 }
 
-pub(crate) fn open_peer_url(lang: Lang, url: &str) -> Result<(), String> {
-    assert!(url.starts_with("paseo://h/"));
-    spawn_url(lang, url)
-}
-
 fn spawn_url(lang: Lang, url: &str) -> Result<(), String> {
     let mut child = Command::new("open").arg(url).spawn().map_err(|error| {
         trf(

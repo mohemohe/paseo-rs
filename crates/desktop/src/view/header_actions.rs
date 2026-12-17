@@ -153,7 +153,8 @@ fn git_icon(action: GitAction) -> &'static Icon {
         GitAction::Pull => &icons::DOWNLOAD,
         GitAction::Push => &icons::UPLOAD,
         GitAction::PullAndPush => &icons::ARROW_DOWN_UP,
-        GitAction::MergeLocally => &icons::GIT_MERGE,
+        GitAction::CreatePr | GitAction::ViewPr => &icons::GIT_BRANCH,
+        GitAction::MergeLocally | GitAction::MergePr(_) => &icons::GIT_MERGE,
         GitAction::UpdateFromBase => &icons::GIT_BRANCH,
         GitAction::SetBase | GitAction::Refresh => &icons::ROTATE_CW,
     }
