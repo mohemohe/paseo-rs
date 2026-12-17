@@ -453,7 +453,7 @@ struct AgentServiceState {
     /// Agents whose submitted queue batch is awaiting the provider's run start. Upstream
     /// `delivery.ts` serializes dispatches per recipient: the next flush waits until the
     /// outcome of the in-flight batch is known.
-    queued_dispatches_in_flight: HashSet<String>,
+    queued_dispatches_in_flight: HashMap<String, QueuedDispatchInFlight>,
 }
 
 /// What a queued message's hand-off settled as: accepted once a live session took the queue.
@@ -549,6 +549,10 @@ struct LiveAgentState {
     // The Claude init frame can omit the prompt id even when the result includes it.
     // Keep submission order when a successor is dispatched before the previous result.
     pending_turn_ids: VecDeque<String>,
+    // Prompts in `pending_turn_ids` that an interrupting send replaced. They stay pending
+    // so a late cancellation still settles them instead of the replacement, but they no
+    // longer own the next run or absorb a steer.
+    interrupted_pending_turns: HashSet<String>,
     // Waiters for the run a direct prompt opens (upstream `waitForAgentRunStart`).
     run_start_waiters: run_start::RunStartWaiters,
     // Claude can name a steer as the primary ID of a merged result.
@@ -588,6 +592,9 @@ impl LiveAgentState {
             .position(|pending| pending == primary)
         {
             for pending in self.pending_turn_ids.iter().take(position + 1) {
+                if pending != primary && self.interrupted_pending_turns.contains(pending) {
+                    continue;
+                }
                 push_unique(&mut turns, pending);
             }
         }
@@ -617,6 +624,7 @@ impl Clone for LiveAgentState {
             active_turn: self.active_turn.clone(),
             first_turn_canceled: self.first_turn_canceled,
             pending_turn_ids: self.pending_turn_ids.clone(),
+            interrupted_pending_turns: self.interrupted_pending_turns.clone(),
             // Snapshots never carry live waiters.
             run_start_waiters: run_start::RunStartWaiters::default(),
             steer_origins: self.steer_origins.clone(),
@@ -4675,6 +4683,7 @@ async fn invalidate_missing_resumed_conversation(
         if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
             live.queued_successor_turns.clear();
             live.pending_turn_ids.clear();
+            live.interrupted_pending_turns.clear();
             live.run_start_waiters
                 .fail(turn_id.as_deref(), waiter_error);
             live.steer_origins.clear();
@@ -6276,6 +6285,70 @@ fn tool_policy_response(
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionEventOutcome {
+    Continue,
+    Exit,
+}
+
+/// Applies one provider event exactly as the session actor does. Received events are drained
+/// through this before a command that decides from run state, so a start or terminal event
+/// already delivered by the provider is reflected first.
+async fn process_session_event(
+    inner: &Weak<AgentServiceInner>,
+    agent_id: &str,
+    session: &mut ClaudeAgentSession,
+    event: AgentStreamEvent,
+    policy: Option<&paseo_core::agent_storage::SerializableToolPolicy>,
+    commands: &mut mpsc::Receiver<SessionCommand>,
+) -> SessionEventOutcome {
+    let terminal = is_terminal_turn_event(&event);
+    let Some(inner) = inner.upgrade() else {
+        return SessionEventOutcome::Exit;
+    };
+    if invalidate_missing_resumed_conversation(inner.clone(), agent_id, &event).await {
+        // Make retries wait for teardown before publishing the failure. The
+        // monitor wrapper removes this generation and wakes waiting senders.
+        commands.close();
+        handle_session_event(inner, agent_id, event, false).await;
+        let _ = session.close().await;
+        // Ignore shutdown diagnostics so they cannot replace Claude's error.
+        return SessionEventOutcome::Exit;
+    }
+    if let AgentStreamEvent::PermissionRequested { request, .. } = &event
+        && let Some(response) = policy.and_then(|p| tool_policy_response(p, &request.name))
+    {
+        if let Err(error) = session.respond_permission(&request.id, response).await {
+            eprintln!("Claude automatic permission response failed: {error}");
+        } else {
+            return SessionEventOutcome::Continue;
+        }
+    }
+    let mut settled = messaging::SettledTerminal::default();
+    if terminal {
+        // Dispatch can activate a new watch and keep the agent running.
+        let in_turn = matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
+        settled = messaging::settle_turn(&inner, agent_id, &event, in_turn).await;
+        if matches!(event, AgentStreamEvent::TurnCompleted { .. }) {
+            // Settle the in-flight queued delivery before the flush so the successor
+            // it releases is dispatched before the lifecycle can publish idle.
+            complete_in_flight_queued_dispatch(&inner, agent_id, &settled.completed_waiters).await;
+        }
+        flush_agent_queue(inner.clone(), agent_id, session, &mut None).await;
+    }
+    let terminal_provider_in_turn =
+        terminal && matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
+    publish_session_event(
+        inner,
+        agent_id,
+        event,
+        terminal_provider_in_turn,
+        settled.turn.as_deref(),
+    )
+    .await;
+    SessionEventOutcome::Continue
+}
+
 async fn monitor_session(
     inner: Weak<AgentServiceInner>,
     agent_id: String,
@@ -6309,6 +6382,28 @@ async fn monitor_session(
         idle.store(false, Ordering::Release);
         let flush_queue = match io {
             SessionIo::Command(Some(command)) => {
+                if matches!(
+                    command,
+                    SessionCommand::Interrupt { .. } | SessionCommand::SendPrompt { .. }
+                ) {
+                    // Events already received (like a run start or an interrupt's cancellation)
+                    // decide the command, so apply them before handling it.
+                    while let Some(event) = session.try_next_event() {
+                        if process_session_event(
+                            &inner,
+                            &agent_id,
+                            &mut session,
+                            event,
+                            policy.as_ref(),
+                            &mut commands,
+                        )
+                        .await
+                            == SessionEventOutcome::Exit
+                        {
+                            return;
+                        }
+                    }
+                }
                 let Some(inner) = inner.upgrade() else {
                     return;
                 };
@@ -6327,40 +6422,19 @@ async fn monitor_session(
             }
             SessionIo::Command(None) => break,
             SessionIo::Event(Some(event)) => {
-                let terminal = is_terminal_turn_event(&event);
-                let Some(inner) = inner.upgrade() else {
-                    return;
-                };
-                if invalidate_missing_resumed_conversation(inner.clone(), &agent_id, &event).await {
-                    // Make retries wait for teardown before publishing the failure. The
-                    // monitor wrapper removes this generation and wakes waiting senders.
-                    commands.close();
-                    handle_session_event(inner, &agent_id, event, false).await;
-                    let _ = session.close().await;
-                    // Ignore shutdown diagnostics so they cannot replace Claude's error.
-                    return;
-                }
-                if let AgentStreamEvent::PermissionRequested { request, .. } = &event
-                    && let Some(response) = policy
-                        .as_ref()
-                        .and_then(|p| tool_policy_response(p, &request.name))
+                if process_session_event(
+                    &inner,
+                    &agent_id,
+                    &mut session,
+                    event,
+                    policy.as_ref(),
+                    &mut commands,
+                )
+                .await
+                    == SessionEventOutcome::Exit
                 {
-                    if let Err(error) = session.respond_permission(&request.id, response).await {
-                        eprintln!("Claude automatic permission response failed: {error}");
-                    } else {
-                        continue;
-                    }
+                    return;
                 }
-                if terminal {
-                    // Dispatch can activate a new watch and keep the agent running.
-                    let in_turn =
-                        matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
-                    messaging::settle_turn(&inner, &agent_id, &event, in_turn).await;
-                    flush_agent_queue(inner.clone(), &agent_id, &mut session, &mut None).await;
-                }
-                let terminal_provider_in_turn = terminal
-                    && matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
-                publish_session_event(inner, &agent_id, event, terminal_provider_in_turn).await;
                 None
             }
             SessionIo::Event(None) => break,
@@ -6580,12 +6654,14 @@ async fn handle_session_command(
             if running {
                 hold_agent_queue(inner.clone(), agent_id).await;
             }
-            // A Stop cancels a run the provider has not admitted yet. Settle its start wait
-            // now so the queued rows leave Dispatching and no late timeout re-holds them.
-            if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
-                live.run_start_waiters.cancel_all();
-            }
             let result = interrupt_active_turn(session).await;
+            if result.is_ok() {
+                // A Stop cancels a run the provider has not admitted yet. Settle its start wait
+                // now so the queued rows leave Dispatching and no late timeout re-holds them.
+                if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
+                    live.run_start_waiters.cancel_all();
+                }
+            }
             let _ = respond.send(result.map(|()| running));
             None
         }
@@ -6670,9 +6746,32 @@ async fn steered_run_turn(inner: &AgentServiceInner, agent_id: &str) -> Option<S
     let state = inner.state.lock().await;
     let live = state.live.get(agent_id)?;
     live.pending_turn_ids
-        .front()
+        .iter()
+        .find(|turn| !live.interrupted_pending_turns.contains(*turn))
         .cloned()
-        .or_else(|| live.active_turn.as_ref().map(|turn| turn.turn_id.clone()))
+        .or_else(|| {
+            live.active_turn
+                .as_ref()
+                .filter(|turn| !live.interrupted_pending_turns.contains(&turn.turn_id))
+                .map(|turn| turn.turn_id.clone())
+        })
+}
+
+/// Records the prompts an interrupting send replaces before submitting the replacement.
+/// Their start waits fail before starting: the provider will not run them, and the
+/// replacement must not have to wait for their start timeout.
+async fn note_interrupting_send(inner: &AgentServiceInner, agent_id: &str) {
+    if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
+        let replaced = live.pending_turn_ids.iter().cloned().collect::<Vec<_>>();
+        live.interrupted_pending_turns
+            .extend(replaced.iter().cloned());
+        for turn_id in replaced {
+            live.run_start_waiters.rejected(
+                &turn_id,
+                format!("Agent {agent_id} run finished before starting"),
+            );
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6755,6 +6854,7 @@ async fn dispatch_direct_prompt(
             } else {
                 relaunch_session(&inner, agent_id, session, None).await?;
             }
+            note_interrupting_send(&inner, agent_id).await;
             submit_turn(&inner, agent_id, session, content).await
         }
         AgentActiveTurnBehavior::Queue => unreachable!("queue behavior returned before dispatch"),
@@ -6945,8 +7045,15 @@ async fn handle_session_event(
     event: AgentStreamEvent,
     terminal_provider_in_turn: bool,
 ) {
-    messaging::settle_turn(&inner, agent_id, &event, terminal_provider_in_turn).await;
-    publish_session_event(inner, agent_id, event, terminal_provider_in_turn).await;
+    let settled = messaging::settle_turn(&inner, agent_id, &event, terminal_provider_in_turn).await;
+    publish_session_event(
+        inner,
+        agent_id,
+        event,
+        terminal_provider_in_turn,
+        settled.turn.as_deref(),
+    )
+    .await;
 }
 
 async fn publish_session_event(
@@ -6954,6 +7061,7 @@ async fn publish_session_event(
     agent_id: &str,
     mut event: AgentStreamEvent,
     terminal_provider_in_turn: bool,
+    resolved_turn: Option<&str>,
 ) {
     if event.is_internal_provider_event() {
         provider_work::consume(inner, agent_id, event).await;
@@ -6974,8 +7082,14 @@ async fn publish_session_event(
     }
 
     let timestamp = iso8601_utc_now();
-    let first_permission =
-        update_live_agent_state(inner.clone(), agent_id, &mut event, &timestamp).await;
+    let first_permission = update_live_agent_state(
+        inner.clone(),
+        agent_id,
+        &mut event,
+        &timestamp,
+        resolved_turn,
+    )
+    .await;
     let footer = turn_metrics::stamp(&inner, agent_id, &mut event).await;
     let queued_successor_pending = inner
         .state
@@ -7181,6 +7295,7 @@ async fn update_live_agent_state(
     agent_id: &str,
     event: &mut AgentStreamEvent,
     timestamp: &str,
+    resolved_turn: Option<&str>,
 ) -> bool {
     let mut state = inner.state.lock().await;
     state.finish_subscriptions.observe(agent_id, event);
@@ -7222,6 +7337,9 @@ async fn update_live_agent_state(
             let started_turns = live.run_start_turns(&id);
             live.pending_turn_ids
                 .retain(|pending| !started_turns.contains(pending));
+            let pending = &live.pending_turn_ids;
+            live.interrupted_pending_turns
+                .retain(|turn| pending.contains(turn));
             live.active_turn = Some(AgentActiveTurn {
                 turn_id: id,
                 started_at: RequiredNullable::value(timestamp.to_owned()),
@@ -7257,7 +7375,8 @@ async fn update_live_agent_state(
             live.first_turn_canceled.get_or_insert(false);
             // A completed turn proves the provider accepted and ran the prompt even
             // when it never sent TurnStarted (a success `result` without init).
-            live.run_start_waiters.completed(turn_id.as_deref());
+            live.run_start_waiters
+                .completed(resolved_turn.or(turn_id.as_deref()));
             live.active_turn = None;
         }
         AgentStreamEvent::PermissionRequested { request, .. } => {
@@ -7896,7 +8015,7 @@ async fn flush_agent_queue(
                 .lock()
                 .await
                 .queued_dispatches_in_flight
-                .contains(agent_id)
+                .contains_key(agent_id)
         {
             return QueueFlushOutcome::Owned;
         }
@@ -8011,16 +8130,10 @@ async fn flush_agent_queue(
                 };
                 let started = if matches!(disposition, PromptDisposition::TurnStarted) {
                     let mut state = inner.state.lock().await;
-                    let started = state.live.get_mut(agent_id).map(|live| {
+                    state.live.get_mut(agent_id).map(|live| {
                         live.run_start_waiters
                             .register_queued(turn_id.clone(), stop_generation)
-                    });
-                    if started.is_some() {
-                        state
-                            .queued_dispatches_in_flight
-                            .insert(agent_id.to_owned());
-                    }
-                    started
+                    })
                 } else {
                     None
                 };
@@ -8048,10 +8161,19 @@ async fn flush_agent_queue(
                     Some(started) => {
                         // The actor must keep processing events for the start wait to settle;
                         // delivery is recorded only when the provider admits the turn.
+                        let batch = Arc::new(Mutex::new(Some(batch)));
+                        inner.state.lock().await.queued_dispatches_in_flight.insert(
+                            agent_id.to_owned(),
+                            QueuedDispatchInFlight {
+                                turn_id: turn_id.clone(),
+                                batch: batch.clone(),
+                            },
+                        );
                         let agent_id = agent_id.to_owned();
                         let inner = Arc::downgrade(&inner);
                         tokio::spawn(async move {
-                            settle_queued_dispatch_start(inner, &agent_id, batch, started).await;
+                            settle_queued_dispatch_start(inner, &agent_id, turn_id, batch, started)
+                                .await;
                         });
                     }
                     None => {
@@ -8084,6 +8206,61 @@ struct QueuedDispatchDelivery {
     /// Queue stop generation captured before the batch was submitted, so an explicit
     /// Stop that canceled the start is handed back without reporting a delivery failure.
     stop_generation: u64,
+}
+
+/// A queued batch awaiting its run start. The session actor and the spawned start
+/// watcher share the batch so whoever settles the delivery first records it once.
+struct QueuedDispatchInFlight {
+    turn_id: String,
+    batch: Arc<Mutex<Option<QueuedDispatchDelivery>>>,
+}
+
+/// Settles the in-flight queued delivery whose run start this terminal event resolved.
+/// Completion runs before the turn-end flush so a successor the queue holds is dispatched
+/// before the lifecycle can publish idle.
+async fn complete_in_flight_queued_dispatch(
+    inner: &Arc<AgentServiceInner>,
+    agent_id: &str,
+    completed_waiters: &[String],
+) {
+    let Some((turn_id, batch)) = inner
+        .state
+        .lock()
+        .await
+        .queued_dispatches_in_flight
+        .get(agent_id)
+        .filter(|in_flight| completed_waiters.contains(&in_flight.turn_id))
+        .map(|in_flight| (in_flight.turn_id.clone(), in_flight.batch.clone()))
+    else {
+        return;
+    };
+    // A watcher that already claimed the batch finishes recording it while holding
+    // this lock; waiting for it here keeps the flush behind its settlement.
+    let mut guard = batch.lock().await;
+    let Some(delivery) = guard.take() else {
+        return;
+    };
+    complete_queued_dispatch(inner.clone(), agent_id, delivery).await;
+    remove_queued_dispatch_in_flight(inner, agent_id, &turn_id, &batch).await;
+    drop(guard);
+}
+
+async fn remove_queued_dispatch_in_flight(
+    inner: &AgentServiceInner,
+    agent_id: &str,
+    turn_id: &str,
+    batch: &Arc<Mutex<Option<QueuedDispatchDelivery>>>,
+) {
+    let mut state = inner.state.lock().await;
+    let current = state
+        .queued_dispatches_in_flight
+        .get(agent_id)
+        .is_some_and(|in_flight| {
+            in_flight.turn_id == turn_id && Arc::ptr_eq(&in_flight.batch, batch)
+        });
+    if current {
+        state.queued_dispatches_in_flight.remove(agent_id);
+    }
 }
 
 /// Activates the queued finish watch when the provider accepts the prompt (upstream
@@ -8145,7 +8322,8 @@ async fn complete_queued_dispatch(
 async fn settle_queued_dispatch_start(
     inner: Weak<AgentServiceInner>,
     agent_id: &str,
-    batch: QueuedDispatchDelivery,
+    turn_id: String,
+    batch: Arc<Mutex<Option<QueuedDispatchDelivery>>>,
     started: run_start::RunStart,
 ) {
     let failure = run_start::wait_for_run_start_detailed(
@@ -8159,38 +8337,41 @@ async fn settle_queued_dispatch_start(
     let Some(inner) = inner.upgrade() else {
         return;
     };
+    // Keep the batch lock until the delivery is recorded and the in-flight marker is
+    // released: a turn-end flush waits on this lock before dispatching its successor.
+    let mut guard = batch.lock().await;
+    let Some(delivery) = guard.take() else {
+        // The session actor settled this delivery at the turn's terminal event.
+        return;
+    };
     let canceled_by_stop = matches!(failure, Err(run_start::RunStartFailure::Canceled))
-        && current_queue_stop_generation(inner.clone(), agent_id).await != batch.stop_generation;
+        && current_queue_stop_generation(inner.clone(), agent_id).await != delivery.stop_generation;
     match failure {
-        Ok(()) => complete_queued_dispatch(inner.clone(), agent_id, batch).await,
+        Ok(()) => complete_queued_dispatch(inner.clone(), agent_id, delivery).await,
         Err(run_start::RunStartFailure::Canceled) if canceled_by_stop => {
             // Upstream `handleDispatchError` when a Stop reached the recipient first: the
             // Stop already held the queue, so only hand the rows back to queued.
-            let ids = batch.items.iter().map(|item| item.id.clone()).collect();
+            let ids = delivery.items.iter().map(|item| item.id.clone()).collect();
             if let Err(error) = revert_agent_queue_dispatching(inner.clone(), agent_id, ids).await {
                 eprintln!("queued message hand-back failed: agent_id={agent_id} error={error}");
             }
         }
         Err(run_start::RunStartFailure::Canceled) => {
             eprintln!("Agent message delivery canceled: agent_id={agent_id}");
-            let ids = batch.items.iter().map(|item| item.id.clone()).collect();
+            let ids = delivery.items.iter().map(|item| item.id.clone()).collect();
             settle_unanswered_queue_dispatch_failure(inner.clone(), agent_id, ids).await;
         }
         Err(run_start::RunStartFailure::Rejected(error))
         | Err(run_start::RunStartFailure::TimedOut(error)) => {
             eprintln!("Agent message delivery failed: agent_id={agent_id} error={error}");
-            let ids = batch.items.iter().map(|item| item.id.clone()).collect();
+            let ids = delivery.items.iter().map(|item| item.id.clone()).collect();
             settle_unanswered_queue_dispatch_failure(inner.clone(), agent_id, ids).await;
         }
     }
     // The outcome is settled: release the recipient's dispatch and let a waiting batch
     // proceed now that a failure has already held the queue (upstream clears `releasing`).
-    inner
-        .state
-        .lock()
-        .await
-        .queued_dispatches_in_flight
-        .remove(agent_id);
+    remove_queued_dispatch_in_flight(&inner, agent_id, &turn_id, &batch).await;
+    drop(guard);
     if let Some(commands) = session_command_sender(inner, agent_id).await {
         let _ = commands.send(SessionCommand::FlushPersistedQueue).await;
     }
@@ -8903,6 +9084,7 @@ mod tests {
             agent_id,
             &mut event,
             "2026-01-01T00:00:00.000Z",
+            None,
         )
         .await;
         assert_eq!(
@@ -8946,6 +9128,216 @@ mod tests {
         assert_eq!(
             run_start::wait_for_run_start(
                 waiter,
+                "claude",
+                agent_id,
+                std::time::Duration::from_secs(1)
+            )
+            .await,
+            Ok(())
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_completion_settles_in_flight_queue_delivery_once() {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let inner = test_inner(home.path(), default_agent_resumer());
+        enqueue_test_message(&inner, "queued-successor").await;
+        let ids = vec![Utf16Text::from("queued-successor")];
+        let rows = mark_agent_queue_dispatching(inner.clone(), LIFECYCLE_AGENT, ids)
+            .await
+            .expect("mark the queued row dispatching");
+        let started = {
+            let mut state = inner.state.lock().await;
+            let live = state.live.entry(LIFECYCLE_AGENT.to_owned()).or_default();
+            live.run_start_waiters
+                .register_queued("turn-a".to_owned(), 0)
+        };
+        let batch = Arc::new(Mutex::new(Some(QueuedDispatchDelivery {
+            items: rows,
+            disposition: PromptDisposition::TurnStarted,
+            stop_generation: 0,
+        })));
+        {
+            let mut state = inner.state.lock().await;
+            state.queued_dispatches_in_flight.insert(
+                LIFECYCLE_AGENT.to_owned(),
+                QueuedDispatchInFlight {
+                    turn_id: "turn-a".to_owned(),
+                    batch: batch.clone(),
+                },
+            );
+            state
+                .live
+                .get_mut(LIFECYCLE_AGENT)
+                .expect("live agent")
+                .run_start_waiters
+                .completed(Some("turn-a"));
+        }
+
+        complete_in_flight_queued_dispatch(&inner, LIFECYCLE_AGENT, &["turn-a".to_owned()]).await;
+        assert!(
+            batch.lock().await.is_none(),
+            "the actor takes the delivery on the terminal event"
+        );
+        assert!(
+            inner
+                .state
+                .lock()
+                .await
+                .queued_dispatches_in_flight
+                .is_empty(),
+            "the terminal event releases the recipient's dispatch"
+        );
+        assert!(
+            queued_message_ids(&inner).await.is_empty(),
+            "the delivered row leaves the queue before the turn-end flush"
+        );
+
+        // The spawned start watcher waking after the actor settled the delivery must not
+        // record it or release the dispatch again.
+        settle_queued_dispatch_start(
+            Arc::downgrade(&inner),
+            LIFECYCLE_AGENT,
+            "turn-a".to_owned(),
+            batch,
+            started,
+        )
+        .await;
+        assert!(queued_message_ids(&inner).await.is_empty());
+        assert!(
+            inner
+                .state
+                .lock()
+                .await
+                .queued_dispatches_in_flight
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn unnamed_turn_completion_resolves_only_its_own_start_waiter() {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let inner = test_inner(home.path(), default_agent_resumer());
+        let agent_id = LIFECYCLE_AGENT;
+        let (first, second) = {
+            let mut state = inner.state.lock().await;
+            let live = state.live.entry(agent_id.to_owned()).or_default();
+            live.pending_turn_ids.push_back("turn-a".to_owned());
+            live.pending_turn_ids.push_back("turn-b".to_owned());
+            (
+                live.run_start_waiters.register("turn-a".to_owned()),
+                live.run_start_waiters.register("turn-b".to_owned()),
+            )
+        };
+        handle_session_event(
+            inner.clone(),
+            agent_id,
+            AgentStreamEvent::TurnCompleted {
+                provider: "claude".to_owned(),
+                turn_id: None,
+                usage: None,
+                metrics: None,
+            },
+            false,
+        )
+        .await;
+        assert_eq!(
+            run_start::wait_for_run_start(
+                first,
+                "claude",
+                agent_id,
+                std::time::Duration::from_secs(1)
+            )
+            .await,
+            Ok(())
+        );
+        {
+            let state = inner.state.lock().await;
+            let live = state.live.get(agent_id).expect("live agent");
+            assert_eq!(
+                live.run_start_waiters.pending_turns(),
+                ["turn-b"],
+                "a second waiter must stay unresolved for the same completed event"
+            );
+        }
+        drop(second);
+    }
+
+    #[tokio::test]
+    async fn interrupted_pending_prompt_does_not_take_steer_or_start_replacement_run() {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let inner = test_inner(home.path(), default_agent_resumer());
+        let agent_id = LIFECYCLE_AGENT;
+        let replaced = {
+            let mut state = inner.state.lock().await;
+            let live = state.live.entry(agent_id.to_owned()).or_default();
+            live.pending_turn_ids.push_back("prompt-a".to_owned());
+            live.run_start_waiters.register("prompt-a".to_owned())
+        };
+        note_interrupting_send(&inner, agent_id).await;
+        let replacement = {
+            let mut state = inner.state.lock().await;
+            let live = state.live.entry(agent_id.to_owned()).or_default();
+            live.pending_turn_ids.push_back("prompt-c".to_owned());
+            live.run_start_waiters.register("prompt-c".to_owned())
+        };
+        assert_eq!(
+            run_start::wait_for_run_start(
+                replaced,
+                "claude",
+                agent_id,
+                std::time::Duration::from_secs(1)
+            )
+            .await,
+            Err(format!("Agent {agent_id} run finished before starting"))
+        );
+        assert_eq!(
+            steered_run_turn(&inner, agent_id).await.as_deref(),
+            Some("prompt-c"),
+            "a steer must join the interrupting replacement, not the prompt it replaced"
+        );
+        {
+            let mut state = inner.state.lock().await;
+            let live = state.live.entry(agent_id.to_owned()).or_default();
+            live.steer_origins
+                .insert("steer-b".to_owned(), "prompt-c".to_owned());
+        }
+
+        // The replaced prompt's unnamed cancellation arrives after the steer was routed:
+        // it settles that prompt and must leave the replacement pending and its waiter open.
+        handle_session_event(
+            inner.clone(),
+            agent_id,
+            AgentStreamEvent::TurnCanceled {
+                provider: "claude".to_owned(),
+                turn_id: None,
+                reason: "Turn interrupted".to_owned(),
+            },
+            false,
+        )
+        .await;
+        {
+            let state = inner.state.lock().await;
+            let live = state.live.get(agent_id).expect("live agent");
+            assert_eq!(live.pending_turn_ids, ["prompt-c"]);
+            assert!(live.interrupted_pending_turns.is_empty());
+        }
+
+        let mut event = AgentStreamEvent::TurnStarted {
+            provider: "claude".to_owned(),
+            turn_id: Some("steer-b".to_owned()),
+        };
+        update_live_agent_state(
+            inner.clone(),
+            agent_id,
+            &mut event,
+            "2026-01-01T00:00:00.000Z",
+            None,
+        )
+        .await;
+        assert_eq!(
+            run_start::wait_for_run_start(
+                replacement,
                 "claude",
                 agent_id,
                 std::time::Duration::from_secs(1)
@@ -9904,11 +10296,12 @@ mod tests {
         settle_queued_dispatch_start(
             Arc::downgrade(&inner),
             LIFECYCLE_AGENT,
-            QueuedDispatchDelivery {
+            "turn-rejected".to_owned(),
+            Arc::new(Mutex::new(Some(QueuedDispatchDelivery {
                 items,
                 disposition: PromptDisposition::TurnStarted,
                 stop_generation: 0,
-            },
+            }))),
             started,
         )
         .await;
