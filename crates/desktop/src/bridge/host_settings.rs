@@ -119,30 +119,15 @@ pub(super) fn host_client_pool() -> HostClientPool {
     Arc::new(Mutex::new(IdlePool::default()))
 }
 
-struct HostTarget {
-    endpoint: String,
-    home: PathBuf,
-    timeout: Duration,
-    identity: ClientIdentity,
-    server_id: String,
-}
-
 /// A routed connection borrowed from the host's idle pool, or a dedicated manager
-/// connection. Returning it to the pool happens on drop unless the connection closed.
+/// connection. Returning it to the pool happens on drop only when every use finished
+/// normally; a request cancelled mid-flight (timeout, `select!`, abort) leaves the
+/// connection discarded instead.
 pub(super) struct HostClientLease {
     client: Option<DaemonClient>,
     pool: Option<HostClientPool>,
     server_id: Option<String>,
-    target: Option<HostTarget>,
-    reused: bool,
-}
-
-fn should_retry_reused(reused: bool, error: &ClientError) -> bool {
-    reused
-        && matches!(
-            error,
-            ClientError::Closed { .. } | ClientError::Connect { .. }
-        )
+    discard: bool,
 }
 
 impl HostClientLease {
@@ -151,24 +136,16 @@ impl HostClientLease {
             client: Some(client),
             pool: None,
             server_id: None,
-            target: None,
-            reused: false,
+            discard: false,
         }
     }
 
-    fn pooled(
-        client: DaemonClient,
-        pool: &HostClientPool,
-        server_id: &str,
-        target: HostTarget,
-        reused: bool,
-    ) -> Self {
+    fn pooled(client: DaemonClient, pool: &HostClientPool, server_id: &str) -> Self {
         Self {
             client: Some(client),
             pool: Some(pool.clone()),
             server_id: Some(server_id.to_owned()),
-            target: Some(target),
-            reused,
+            discard: false,
         }
     }
 
@@ -178,62 +155,39 @@ impl HostClientLease {
             .expect("host client lease holds a connection")
     }
 
-    async fn reconnect(&mut self) -> Result<(), ClientError> {
-        let target = self
-            .target
-            .as_ref()
-            .expect("only pooled routed connections are reconnected");
-        let client = DaemonClient::connect_routed(
-            &target.endpoint,
-            &target.home,
-            target.timeout,
-            &target.identity,
-            &target.server_id,
-        )
-        .await?;
-        self.client = Some(client);
-        Ok(())
+    /// Marks every use through [`std::ops::DerefMut`] as unfinished until
+    /// [`Self::completed`] confirms the last operation returned normally. A future
+    /// dropped while awaiting leaves the mark set, so its connection is not pooled.
+    pub(super) fn completed(&mut self) {
+        self.discard = false;
     }
 
-    /// The first request on a reused idle connection retries once on a fresh
-    /// connection when the old one turns out to have been closed while idle.
     pub(super) async fn request(
         &mut self,
         message: SessionInboundMessage,
         request_id: &str,
     ) -> Result<SessionOutboundMessage, ClientError> {
-        let reused = std::mem::take(&mut self.reused);
-        let result = self.connection().request(message.clone(), request_id).await;
-        if let Err(error) = &result
-            && should_retry_reused(reused, error)
-        {
-            self.reconnect().await?;
-            return self.connection().request(message, request_id).await;
-        }
+        let previous = self.discard;
+        self.discard = true;
+        let result = self.connection().request(message, request_id).await;
+        self.discard = previous;
         result
     }
 
-    /// [`Self::request`] with its own deadline; the same one-shot retry applies.
+    /// [`Self::request`] with its own deadline.
     pub(super) async fn request_with_timeout(
         &mut self,
         message: SessionInboundMessage,
         request_id: &str,
         deadline: Duration,
     ) -> Result<SessionOutboundMessage, ClientError> {
-        let reused = std::mem::take(&mut self.reused);
+        let previous = self.discard;
+        self.discard = true;
         let result = self
             .connection()
-            .request_with_timeout(message.clone(), request_id, deadline)
+            .request_with_timeout(message, request_id, deadline)
             .await;
-        if let Err(error) = &result
-            && should_retry_reused(reused, error)
-        {
-            self.reconnect().await?;
-            return self
-                .connection()
-                .request_with_timeout(message, request_id, deadline)
-                .await;
-        }
+        self.discard = previous;
         result
     }
 }
@@ -250,6 +204,7 @@ impl std::ops::Deref for HostClientLease {
 
 impl std::ops::DerefMut for HostClientLease {
     fn deref_mut(&mut self) -> &mut DaemonClient {
+        self.discard = true;
         self.connection()
     }
 }
@@ -276,6 +231,22 @@ fn return_to_idle_pool<T>(
         )
 }
 
+/// Returns a dropped lease's connection to the pool only when its last use finished
+/// normally and the connection is still open.
+fn release_dropped_lease<T>(
+    pool: &Mutex<IdlePool<T>>,
+    server_id: &str,
+    client: T,
+    discard: bool,
+    now: time::Instant,
+    is_closed: impl Fn(&T) -> bool,
+) -> bool {
+    if discard {
+        return false;
+    }
+    return_to_idle_pool(pool, server_id, client, now, is_closed)
+}
+
 impl Drop for HostClientLease {
     fn drop(&mut self) {
         let Some(client) = self.client.take() else {
@@ -284,10 +255,11 @@ impl Drop for HostClientLease {
         let (Some(pool), Some(server_id)) = (self.pool.take(), self.server_id.take()) else {
             return;
         };
-        return_to_idle_pool(
+        release_dropped_lease(
             &pool,
             &server_id,
             client,
+            self.discard,
             time::Instant::now(),
             DaemonClient::is_closed,
         );
@@ -303,13 +275,6 @@ pub(super) async fn host_client(
             .await
             .map(HostClientLease::unpooled);
     }
-    let target = HostTarget {
-        endpoint: connector.endpoint.clone(),
-        home: connector.home.clone(),
-        timeout: connector.timeout,
-        identity: connector.identity.snapshot(),
-        server_id: server_id.to_owned(),
-    };
     let idle = {
         let mut pool = connector
             .host_clients
@@ -327,16 +292,14 @@ pub(super) async fn host_client(
             client,
             &connector.host_clients,
             server_id,
-            target,
-            true,
         ));
     }
     // Route admission checks the live registration, including during restart retries.
     let client = DaemonClient::connect_routed(
-        &target.endpoint,
-        &target.home,
-        target.timeout,
-        &target.identity,
+        &connector.endpoint,
+        &connector.home,
+        connector.timeout,
+        &connector.identity.snapshot(),
         server_id,
     )
     .await
@@ -345,8 +308,6 @@ pub(super) async fn host_client(
         client,
         &connector.host_clients,
         server_id,
-        target,
-        false,
     ))
 }
 
@@ -392,6 +353,7 @@ pub(super) async fn remote_settings(
                 .await
                 .map_err(|e| connected_host_error(connector.lang.get(), e))?,
         };
+        client.completed();
         serde_json::to_value(config).map_err(|e| e.to_string())
     }
     .await;
@@ -470,17 +432,22 @@ async fn wait_for_replacement(
     time::timeout(Duration::from_secs(600), async {
         loop {
             time::sleep(Duration::from_millis(250)).await;
-            if let Ok(mut client) = host_client(connector, server_id).await
-                && let Ok(worker) = status(&connector.lang, &mut client).await
-                && restart_complete(
-                    server_id,
-                    &worker.server_id,
-                    RestartEvidence::Routed {
-                        previous,
-                        current: WorkerInstance::from_status(&worker),
-                    },
-                )
-                .map_err(|key| tr(connector.lang.get(), key))?
+            let Ok(mut client) = host_client(connector, server_id).await else {
+                continue;
+            };
+            let Ok(worker) = status(&connector.lang, &mut client).await else {
+                continue;
+            };
+            client.completed();
+            if restart_complete(
+                server_id,
+                &worker.server_id,
+                RestartEvidence::Routed {
+                    previous,
+                    current: WorkerInstance::from_status(&worker),
+                },
+            )
+            .map_err(|key| tr(connector.lang.get(), key))?
             {
                 if let Some(expected) = expected_version {
                     let actual = worker.version.as_value().map(String::as_str);
@@ -674,6 +641,41 @@ mod tests {
                 .unwrap()
                 .take("host", start, HOST_CLIENT_IDLE_LIMIT, is_closed)
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn a_lease_marked_discard_is_not_returned_to_the_pool() {
+        let pool = Mutex::new(IdlePool::<FakeClient>::default());
+        let start = time::Instant::now();
+        assert!(!release_dropped_lease(
+            &pool,
+            "host",
+            fake(1),
+            true,
+            start,
+            is_closed
+        ));
+        assert!(
+            pool.lock()
+                .unwrap()
+                .take("host", start, HOST_CLIENT_IDLE_LIMIT, is_closed)
+                .is_none()
+        );
+        assert!(release_dropped_lease(
+            &pool,
+            "host",
+            fake(2),
+            false,
+            start,
+            is_closed
+        ));
+        assert_eq!(
+            pool.lock()
+                .unwrap()
+                .take("host", start, HOST_CLIENT_IDLE_LIMIT, is_closed)
+                .map(|client| client.id),
+            Some(2)
         );
     }
 

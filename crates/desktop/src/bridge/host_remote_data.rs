@@ -16,9 +16,16 @@ pub(super) async fn fetch(connector: &ComposerConnector, server_id: String) -> B
                 snapshot.map(|page| count(page.page_info.total_count, page.entries.len()));
             let agents = agents(&connector.lang, &mut client).await;
             let plugins = plugins(&connector.lang, &mut client).await;
-            let usage = time::timeout(connector.timeout, usage(&connector.lang, &mut client))
-                .await
-                .unwrap_or_else(|_| Err(TIMEOUT.into()));
+            // An outer timeout can cancel the send itself; only a completed exchange
+            // lets the connection return to the idle pool.
+            let usage =
+                match time::timeout(connector.timeout, usage(&connector.lang, &mut client)).await {
+                    Ok(usage) => {
+                        client.completed();
+                        usage
+                    }
+                    Err(_) => Err(TIMEOUT.into()),
+                };
             HostRemoteData {
                 projects: Some(projects),
                 workspaces: Some(workspaces),
