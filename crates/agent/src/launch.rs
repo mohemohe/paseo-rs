@@ -2,7 +2,7 @@ use crate::error::ClaudeError;
 use crate::wire::{CLAUDE_AGENT_SDK_VERSION, FIXED_STREAMING_ARGV_PREFIX, JsonMap};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Claude permission modes the provider can launch with or switch to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -253,29 +253,19 @@ impl ClaudeSessionOptions {
     }
 
     fn read_cli_settings(&self, value: &str) -> Result<JsonMap, ClaudeError> {
-        let value = value.trim();
-        let file;
-        let contents = if value.starts_with('{') {
-            value
-        } else {
-            let path = value
-                .strip_prefix("~/")
-                .and_then(|relative| std::env::home_dir().map(|home| home.join(relative)))
-                .unwrap_or_else(|| self.cwd.join(value));
-            file = std::fs::read_to_string(&path).map_err(|err| ClaudeError::InvalidState {
-                expected: "readable Claude settings file",
-                actual: format!("{}: {err}", path.display()),
-            })?;
-            &file
-        };
-        serde_json::from_str(contents).map_err(|err| ClaudeError::InvalidState {
-            expected: "JSON object in Claude extraArgs.settings",
-            actual: err.to_string(),
-        })
+        read_settings_object(value, &self.cwd)
     }
 
-    fn push_extra_args(&self, args: &mut Vec<String>) -> Result<(), ClaudeError> {
-        let mut settings = JsonMap::new();
+    fn push_extra_args(
+        &self,
+        args: &mut Vec<String>,
+        command_settings: CommandSettings,
+    ) -> Result<(), ClaudeError> {
+        let unreadable_command_settings = matches!(command_settings, CommandSettings::Unreadable);
+        let mut settings = match command_settings {
+            CommandSettings::Merged(map) => map,
+            CommandSettings::Absent | CommandSettings::Unreadable => JsonMap::new(),
+        };
         let mut explicit_settings = false;
         if let Some(extra) = self
             .provider_options
@@ -325,11 +315,120 @@ impl ClaudeSessionOptions {
                 .entry("failIfUnavailable")
                 .or_insert(Value::Bool(true));
         }
-        if explicit_settings || !settings.is_empty() {
+        if (explicit_settings || !settings.is_empty()) && !unreadable_command_settings {
             push_extra_arg(args, "--settings", &Value::Object(settings).to_string());
         }
         Ok(())
     }
+}
+
+/// How the `--settings` values already present in configured command
+/// arguments were resolved.
+enum CommandSettings {
+    /// The command arguments carry no `--settings`.
+    Absent,
+    /// Every existing `--settings` value parsed and merged in order.
+    Merged(JsonMap),
+    /// One existing `--settings` value could not be read; keep it untouched.
+    Unreadable,
+}
+
+/// Claude CLI accepts either a JSON object or a path to a JSON settings file
+/// (expanded relative to the process cwd, `~/` relative to home).
+fn read_settings_object(value: &str, cwd: &Path) -> Result<JsonMap, ClaudeError> {
+    let value = value.trim();
+    let file;
+    let contents = if value.starts_with('{') {
+        value
+    } else {
+        let path = value
+            .strip_prefix("~/")
+            .and_then(|relative| std::env::home_dir().map(|home| home.join(relative)))
+            .unwrap_or_else(|| cwd.join(value));
+        file = std::fs::read_to_string(&path).map_err(|err| ClaudeError::InvalidState {
+            expected: "readable Claude settings file",
+            actual: format!("{}: {err}", path.display()),
+        })?;
+        &file
+    };
+    serde_json::from_str(contents).map_err(|err| ClaudeError::InvalidState {
+        expected: "JSON object in Claude settings",
+        actual: err.to_string(),
+    })
+}
+
+/// Remove every `--settings <value>` / `--settings=<value>` from configured
+/// command arguments. Returns [`CommandSettings::Unreadable`] without touching
+/// `args` when any value cannot be read as a JSON object or settings file.
+fn take_command_settings(args: &mut Vec<String>, cwd: &Path) -> CommandSettings {
+    let mut merged = JsonMap::new();
+    let mut indices = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--settings" {
+            let Some(value) = args.get(index + 1) else {
+                return CommandSettings::Unreadable;
+            };
+            let Ok(parsed) = read_settings_object(value, cwd) else {
+                return CommandSettings::Unreadable;
+            };
+            merged.extend(parsed);
+            indices.extend([index, index + 1]);
+            index += 2;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--settings=") {
+            let Ok(parsed) = read_settings_object(value, cwd) else {
+                return CommandSettings::Unreadable;
+            };
+            merged.extend(parsed);
+            indices.push(index);
+        }
+        index += 1;
+    }
+    if indices.is_empty() {
+        return CommandSettings::Absent;
+    }
+    for index in indices.into_iter().rev() {
+        args.remove(index);
+    }
+    CommandSettings::Merged(merged)
+}
+
+/// Merge `generated` settings over an existing `--settings` in `command_args`
+/// (later keys win) and emit `--settings` once. When the existing value cannot
+/// be read, keep the user's arguments untouched and omit the generated
+/// settings so their configuration is not lost.
+pub fn merge_command_settings(
+    command_args: &[String],
+    cwd: &Path,
+    generated: &ClaudeFlagSettings,
+) -> Vec<String> {
+    let generated = generated.to_json_map();
+    if generated.is_empty() {
+        return command_args.to_vec();
+    }
+    let mut args = command_args.to_vec();
+    match take_command_settings(&mut args, cwd) {
+        CommandSettings::Absent => {
+            push_extra_arg(
+                &mut args,
+                "--settings",
+                &Value::Object(generated).to_string(),
+            );
+        }
+        CommandSettings::Merged(mut existing) => {
+            existing.extend(generated);
+            push_extra_arg(
+                &mut args,
+                "--settings",
+                &Value::Object(existing).to_string(),
+            );
+        }
+        CommandSettings::Unreadable => return command_args.to_vec(),
+    }
+    args
 }
 
 // SDK sandbox settings merge recursively. Deny lists accumulate, while
@@ -457,6 +556,7 @@ impl ClaudeCliLauncher {
         }
 
         let mut args = options.command_args.clone();
+        let command_settings = take_command_settings(&mut args, &options.cwd);
         args.extend(
             FIXED_STREAMING_ARGV_PREFIX
                 .iter()
@@ -513,7 +613,7 @@ impl ClaudeCliLauncher {
         if let ClaudeSessionSelection::FreshWithId(session_id) = &options.session {
             args.push(joined_flag("--session-id", session_id));
         }
-        options.push_extra_args(&mut args)?;
+        options.push_extra_args(&mut args, command_settings)?;
 
         if options.command_args.iter().any(|arg| {
             matches!(
@@ -707,6 +807,34 @@ mod tests {
         assert_eq!(args.iter().filter(|arg| *arg == "--settings").count(), 1);
         assert_eq!(args[args.len() - 2], "--settings");
         serde_json::from_str(args.last().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn merges_command_arg_settings_once_and_keeps_unreadable_values() {
+        let mut options = ClaudeSessionOptions {
+            cwd: PathBuf::from("/tmp"),
+            command_args: vec!["--settings".into(), r#"{"a":1}"#.into()],
+            settings: ClaudeFlagSettings {
+                effort_level: None,
+                fast_mode: Some(false),
+                ultracode: None,
+            },
+            ..Default::default()
+        };
+        let args = spec(&options);
+        assert_eq!(args.iter().filter(|arg| *arg == "--settings").count(), 1);
+        assert_eq!(args[args.len() - 2], "--settings");
+        let merged: Value = serde_json::from_str(args.last().unwrap()).unwrap();
+        assert_eq!(merged, serde_json::json!({"a":1,"fastMode":false}));
+
+        options.command_args = vec!["--settings".into(), "missing-settings.json".into()];
+        let args = spec(&options);
+        assert_eq!(args.iter().filter(|arg| *arg == "--settings").count(), 1);
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--settings", "missing-settings.json"])
+        );
+        assert!(!args.iter().any(|arg| arg.contains("fastMode")));
     }
 
     #[test]
