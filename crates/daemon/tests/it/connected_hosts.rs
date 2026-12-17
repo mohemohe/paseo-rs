@@ -156,6 +156,58 @@ async fn trusted_tls_forwards_with_password() {
     b.shutdown().await.unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_socket_target_connects_and_routes() {
+    let ah = tempfile::tempdir_in("/tmp").unwrap();
+    let bh = tempfile::tempdir_in("/tmp").unwrap();
+    let a = start(ah.path()).await;
+    let socket = ah.path().join("b.sock");
+    let (mut config, integrations) = crate::workspace_rpc::offline(bh.path());
+    config.listen = format!("unix://{}", socket.display());
+    let b = paseo_daemon::start_daemon_with_integrations(config, integrations)
+        .await
+        .unwrap();
+    let mut client = Client::connect(&a, None).await;
+    let sid = observe(&mut client).await;
+    let connection = format!("unix://{}", socket.display());
+    let id = add(&mut client, connection.clone()).await;
+    let online = wait(&mut client, &sid, &id, "online").await;
+    assert_eq!(online["targetDescription"], connection);
+    let route = open(&mut client, &online["serverId"], "unix").await;
+    assert_eq!(
+        handshake(&mut client, &route).await["status"],
+        "server_info"
+    );
+    rpc(&mut client, &route, json!({"type":"ping"}), "pong").await;
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bare_unix_socket_path_target_connects() {
+    let ah = tempfile::tempdir_in("/tmp").unwrap();
+    let bh = tempfile::tempdir_in("/tmp").unwrap();
+    let a = start(ah.path()).await;
+    let socket = ah.path().join("c.sock");
+    let (mut config, integrations) = crate::workspace_rpc::offline(bh.path());
+    config.listen = format!("unix://{}", socket.display());
+    let b = paseo_daemon::start_daemon_with_integrations(config, integrations)
+        .await
+        .unwrap();
+    let mut client = Client::connect(&a, None).await;
+    let sid = observe(&mut client).await;
+    let id = add(&mut client, socket.display().to_string()).await;
+    let online = wait(&mut client, &sid, &id, "online").await;
+    assert_eq!(
+        online["targetDescription"],
+        format!("unix://{}", socket.display())
+    );
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn untrusted_tls_stays_offline_and_retries() {
     let (ah, bh) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
