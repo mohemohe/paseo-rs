@@ -240,6 +240,7 @@ pub(crate) struct ForgeChangeRequests {
     github: GithubChangeRequests,
     glab: PathBuf,
     tea: PathBuf,
+    review_caches: Mutex<HashMap<String, gitea::ReviewCache>>,
 }
 
 impl ForgeChangeRequests {
@@ -248,6 +249,7 @@ impl ForgeChangeRequests {
             github: GithubChangeRequests::new(gh),
             glab,
             tea,
+            review_caches: Mutex::default(),
         }
     }
 }
@@ -304,20 +306,37 @@ impl ChangeRequestFetcher for ForgeChangeRequests {
         &self,
         cr: &ResolvedChangeRequest,
     ) -> BoxFuture<'_, Result<ChangeRequestSnapshotData, String>> {
-        self.fetch_known(cr, Arc::default())
+        self.fetch_known(cr, None)
     }
 
     fn fetch_known(
         &self,
         cr: &ResolvedChangeRequest,
-        seen: Arc<HashSet<String>>,
+        seen: Option<Arc<HashSet<String>>>,
     ) -> BoxFuture<'_, Result<ChangeRequestSnapshotData, String>> {
         let url = cr.url.clone();
         match cr.forge.as_str() {
-            "github" => self.github.fetch_known(url, seen),
+            "github" => self.github.fetch_known(url, seen.unwrap_or_default()),
             "gitlab" => Box::pin(async move { gitlab::fetch(&self.glab, &url, seen).await }),
             "gitea" | "forgejo" | "codeberg" => {
-                Box::pin(async move { gitea::fetch(&self.tea, &url).await })
+                Box::pin(async move {
+                    // Observations are serialized by canonical URL. Keep CLI I/O
+                    // outside the lock so unrelated watches can run concurrently.
+                    let mut cache = {
+                        let mut caches = self.review_caches.lock().expect("Gitea reviews");
+                        caches.retain(|_, cache| cache.has_fresh_entries());
+                        caches.remove(&url).unwrap_or_default()
+                    };
+                    let data =
+                        gitea::fetch(&self.tea, &url, seen.unwrap_or_default(), &mut cache).await?;
+                    if data.snapshot.state == RequestState::Open && cache.has_fresh_entries() {
+                        self.review_caches
+                            .lock()
+                            .expect("Gitea reviews")
+                            .insert(url, cache);
+                    }
+                    Ok(data)
+                })
             }
             _ => Box::pin(async { Err(INVALID_URL.into()) }),
         }

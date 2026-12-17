@@ -478,16 +478,8 @@ fn measured_patch_size(git: &GitCli, path: &str, estimate: usize) -> usize {
     };
     if metadata.is_symlink() {
         // Git can compare /dev/null with <link>/null for directory links.
-        // Mode 120000 has the same byte width as 100644 in the patch header.
-        let Ok(target) = fs::read_link(full) else {
-            return estimate;
-        };
-        let text = target.to_string_lossy();
-        let options = PatchOptions {
-            quote_path: true,
-            abbrev: 7,
-        };
-        return untracked_patch_size(path, &text, text.lines().count(), &options);
+        // The estimate already uses the link target and Git's path and hash settings.
+        return estimate;
     }
     // Even after --, Git interprets a lone dash as stdin.
     let operand = if path == "-" { "./-" } else { path };
@@ -742,10 +734,34 @@ mod tests {
         fs::write(dir.path().join("d/null"), "x".repeat(128 * 1024)).unwrap();
         std::os::unix::fs::symlink("d", dir.path().join("link")).unwrap();
 
-        assert_eq!(
-            measured_patch_size(&git, "link", 0),
-            untracked_patch_size("link", "d", 1, &DEFAULT_OPTIONS)
-        );
+        let estimate = untracked_patch_size("link", "d", 1, &DEFAULT_OPTIONS);
+        assert_eq!(measured_patch_size(&git, "link", estimate), estimate);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_fits_exact_unquoted_patch_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = GitCli::new(dir.path());
+        read(&git, &["init", "-q"]).unwrap();
+        read(&git, &["config", "core.quotePath", "false"]).unwrap();
+        read(&git, &["config", "core.abbrev", "12"]).unwrap();
+        let path = "リンク";
+        std::os::unix::fs::symlink("target", dir.path().join(path)).unwrap();
+        let patch = git
+            .run(&["diff", "--no-index", "--no-color", "--", "/dev/null", path])
+            .unwrap();
+        assert_eq!(patch.code, Some(1));
+        let mut budget = PatchBudget::new(patch.stdout.len());
+        let mut file = new_file(path);
+        untracked(
+            &git,
+            &mut file,
+            Some((&mut budget, &PatchOptions::read(&git))),
+        )
+        .unwrap();
+        assert_eq!(file.status, Some(DiffFileStatus::Ok));
+        assert_eq!(budget.remaining, 0);
     }
 
     #[cfg(unix)]

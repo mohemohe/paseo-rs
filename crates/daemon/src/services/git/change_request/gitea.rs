@@ -5,7 +5,12 @@ use super::{
     RequestState, parse_http_url,
 };
 use serde_json::Value;
-use std::{collections::HashSet, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 const INVALID: &str = "Enter a Gitea, Forgejo, or Codeberg pull request URL.";
 
@@ -113,10 +118,35 @@ pub(super) async fn resolve_forge(program: &Path, url: &str) -> Option<String> {
     .flatten()
 }
 
-pub(super) async fn fetch(program: &Path, url: &str) -> Result<ChangeRequestSnapshotData, String> {
+const REVIEW_TTL: Duration = Duration::from_secs(300);
+
+struct ReviewComments {
+    count: u64,
+    fetched_at: Instant,
+    items: Vec<Activity>,
+}
+
+#[derive(Default)]
+pub(super) struct ReviewCache(HashMap<u64, ReviewComments>);
+
+impl ReviewCache {
+    pub(super) fn has_fresh_entries(&self) -> bool {
+        self.0
+            .values()
+            .any(|entry| entry.fetched_at.elapsed() < REVIEW_TTL)
+    }
+}
+
+pub(super) async fn fetch(
+    program: &Path,
+    url: &str,
+    seen: Arc<HashSet<String>>,
+    cache: &mut ReviewCache,
+) -> Result<ChangeRequestSnapshotData, String> {
     let pull = Pull::parse(url)?;
     let program = program.to_owned();
-    tokio::task::spawn_blocking(move || {
+    let mut reviews = std::mem::take(cache);
+    let (snapshot, updated) = tokio::task::spawn_blocking(move || {
         let tea = Tea {
             program: &program,
             cwd: Path::new("."),
@@ -160,20 +190,45 @@ pub(super) async fn fetch(program: &Path, url: &str) -> Result<ChangeRequestSnap
             }
         }
         for review in pages(&api, &format!("pulls/{number}/reviews"), "")? {
-            let state = text(&review, "state").ok_or("Missing Gitea review state")?;
+            let review_state = text(&review, "state").ok_or("Missing Gitea review state")?;
             if matches!(
-                state.trim().to_ascii_uppercase().as_str(),
+                review_state.trim().to_ascii_uppercase().as_str(),
                 "PENDING" | "REQUEST_REVIEW"
             ) {
                 continue;
             }
             activity.push(event(&review, web, ActivityKind::Review)?);
-            let path = format!("pulls/{number}/reviews/{}/comments", review["id"]);
-            for comment in pages(&api, &path, "")? {
-                activity.push(event(&comment, web, ActivityKind::InlineComment)?);
+            let id = review["id"].as_u64().ok_or("Missing Gitea review id")?;
+            let count = review["comments_count"].as_u64().unwrap_or_default();
+            if count == 0 {
+                reviews.0.remove(&id);
+                continue;
             }
+            if state == RequestState::Open
+                && let Some(cached) = reviews.0.get(&id)
+                && cached.count == count
+                && cached.fetched_at.elapsed() < REVIEW_TTL
+                && cached.items.iter().all(|item| seen.contains(&item.id))
+            {
+                activity.extend_from_slice(&cached.items);
+                continue;
+            }
+            let path = format!("pulls/{number}/reviews/{id}/comments");
+            let items = pages(&api, &path, "")?
+                .iter()
+                .map(|comment| event(comment, web, ActivityKind::InlineComment))
+                .collect::<Result<Vec<_>, _>>()?;
+            activity.extend_from_slice(&items);
+            reviews.0.insert(
+                id,
+                ReviewComments {
+                    count,
+                    fetched_at: Instant::now(),
+                    items,
+                },
+            );
         }
-        Ok(ChangeRequestSnapshotData {
+        let data = ChangeRequestSnapshotData {
             snapshot: ChangeRequestStatus {
                 state,
                 head_sha: head_sha.to_owned(),
@@ -182,10 +237,13 @@ pub(super) async fn fetch(program: &Path, url: &str) -> Result<ChangeRequestSnap
                 review_decision: None,
             },
             activity,
-        })
+        };
+        Ok::<_, String>((data, reviews))
     })
     .await
-    .map_err(|err| err.to_string())?
+    .map_err(|err| err.to_string())??;
+    *cache = updated;
+    Ok(snapshot)
 }
 
 fn pages(
@@ -386,11 +444,9 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn submitted_review_includes_inline_comment() {
-        let dir = tempfile::tempdir().unwrap();
-        let cli = super::super::fake_cli(
-            dir.path(),
+    fn review_cli(dir: &Path) -> std::path::PathBuf {
+        super::super::fake_cli(
+            dir,
             r#"
 if [ "$1" = login ]; then
     echo '[{"name":"work","url":"https://codeberg.org"}]'
@@ -399,16 +455,44 @@ fi
 case "${5%%\?*}" in
     repos/o/r/pulls/7) echo '{"number":7,"state":"open","head":{"sha":"abc"}}' ;;
     */status|*/tasks) echo '{}' ;;
-    */reviews) echo '[{"id":4,"state":"APPROVED"},{"id":5,"state":"PENDING"}]' ;;
-    repos/o/r/pulls/7/reviews/4/comments) echo '[{"id":9}]' ;;
+    */reviews) echo '[{"id":4,"state":"APPROVED","comments_count":1},{"id":5,"state":"PENDING","comments_count":1},{"id":6,"state":"COMMENT","comments_count":0}]' ;;
+    */reviews/*/comments)
+        echo "${5%%\?*}" >> "$0.calls"
+        echo '[{"id":9}]' ;;
     */issues/7/comments) echo '[]' ;;
     *) exit 1 ;;
 esac
 "#,
-        );
+        )
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unchanged_reviews_reuse_known_comments_and_skip_empty_reviews() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = review_cli(dir.path());
         let url = "https://codeberg.org/o/r/pulls/7";
-        let data = fetch(&cli, url).await.unwrap();
-        assert_eq!(data.activity.len(), 2);
+        let mut cache = ReviewCache::default();
+        let first = fetch(&cli, url, Arc::default(), &mut cache).await.unwrap();
+        let seen = first.activity.iter().map(|item| item.id.clone()).collect();
+        let next = fetch(&cli, url, Arc::new(seen), &mut cache).await.unwrap();
+        assert_eq!(next.activity[1].id, "inline:9");
+        assert_eq!(
+            std::fs::read_to_string(cli.with_extension("calls")).unwrap(),
+            "repos/o/r/pulls/7/reviews/4/comments\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn submitted_review_includes_inline_comment() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = review_cli(dir.path());
+        let url = "https://codeberg.org/o/r/pulls/7";
+        let data = fetch(&cli, url, Arc::default(), &mut ReviewCache::default())
+            .await
+            .unwrap();
+        assert_eq!(data.activity.len(), 3);
         assert_eq!(data.activity[1].id, "inline:9");
         assert_eq!(data.activity[1].kind, ActivityKind::InlineComment);
         assert_eq!(data.activity[1].url, format!("{url}#issuecomment-9"));

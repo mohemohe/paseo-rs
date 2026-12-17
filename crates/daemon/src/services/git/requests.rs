@@ -103,6 +103,7 @@ impl GitRuntimeService {
         request_id: String,
     ) {
         let resolved = expand_tilde(&cwd);
+        self.invalidate_check_details(&resolved);
         self.invalidate_forge(&resolved);
         let snapshot = self.refresh_git(&resolved, None).await;
         let result = if snapshot.git.is_some() {
@@ -126,6 +127,7 @@ impl GitRuntimeService {
 
     async fn after_mutation(&self, cwd: &str, invalidate: bool) {
         if invalidate {
+            self.invalidate_check_details(cwd);
             self.invalidate_forge(cwd);
         }
         self.refresh_git(cwd, None).await;

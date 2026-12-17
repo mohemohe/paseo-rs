@@ -25,8 +25,13 @@ case "${endpoint%%\?*}" in
         exit 1 ;;
     projects/org%2Fteam%2Frepo/pipelines/42/jobs)
         echo '[{"id":9,"name":"build","status":"success"}]' ;;
-    */discussions) echo '[]' ;;
-    */approvals) echo '{"approved_by":[]}' ;;
+    */discussions)
+        if [ -f "$0.history" ]; then
+            echo '[{"notes":[{"id":3,"system":true,"body":"approved this merge request","author":{"username":"sam"}}]}]'
+        else
+            echo '[]'
+        fi ;;
+    */approvals) echo called >> "$0.calls"; echo '{"approved_by":[]}' ;;
     *) exit 1 ;;
 esac
 "#;
@@ -165,4 +170,19 @@ async fn codeberg_pull_request() {
         "tea.merged",
     )
     .await;
+}
+
+#[tokio::test]
+async fn gitlab_registration_skips_historical_approval_counts() {
+    let mut f = Fixture::with_launch(None, fake_forges).await;
+    fs::write(f.home.path().join("glab.history"), "").unwrap();
+    let result = f
+        .call_tool(
+            &f.id.clone(),
+            "subscribe_change_request",
+            json!({"url":"https://gitlab.com/org/team/repo/-/merge_requests/7"}),
+        )
+        .await;
+    assert_eq!(result["isError"], false, "{result}");
+    assert!(!f.home.path().join("glab.calls").exists());
 }
