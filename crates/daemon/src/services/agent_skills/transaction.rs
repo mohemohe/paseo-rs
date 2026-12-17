@@ -348,7 +348,7 @@ impl Targets {
         &self,
         visit: impl FnMut(Transaction) -> io::Result<()>,
     ) -> io::Result<()> {
-        self.visit_transaction_journals(JOURNAL, visit)
+        self.visit_transaction_journals(JOURNAL, false, visit)
     }
 
     // A recovered v1 journal keeps its staged delete copies without
@@ -358,12 +358,15 @@ impl Targets {
         &self,
         visit: impl FnMut(Transaction) -> io::Result<()>,
     ) -> io::Result<()> {
-        self.visit_transaction_journals(RECOVERED_V1_JOURNAL, visit)
+        // Unreadable recovered journals are skipped: their stage then falls
+        // through to the unknown-stage check instead of failing the save.
+        self.visit_transaction_journals(RECOVERED_V1_JOURNAL, true, visit)
     }
 
     fn visit_transaction_journals(
         &self,
         journal_name: &str,
+        skip_journal_errors: bool,
         mut visit: impl FnMut(Transaction) -> io::Result<()>,
     ) -> io::Result<()> {
         for root in self.roots() {
@@ -397,14 +400,15 @@ impl Targets {
                 }
                 let dir = item.path();
                 let path = dir.join(journal_name);
+                let skip = ignore || skip_journal_errors;
                 let bytes = match metadata(&path) {
                     Ok(Some(meta)) if meta.is_file() => match fs::read(&path) {
                         Ok(bytes) => bytes,
-                        Err(_) if ignore => continue,
+                        Err(_) if skip => continue,
                         Err(err) => return Err(err),
                     },
                     Ok(_) => continue,
-                    Err(_) if ignore => continue,
+                    Err(_) if skip => continue,
                     Err(err) => return Err(err),
                 };
                 let Ok(journal) = serde_json::from_slice::<Journal>(&bytes) else {
@@ -1095,6 +1099,94 @@ mod tests {
         targets
             .save(Selection::All, plan, &["paseo-help".into()], |_| Ok(()))
             .unwrap();
+        assert_eq!(fs::read(stage.join(SKILL)).unwrap(), b"old");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_recovered_v1_journal_does_not_block_unrelated_save() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_home, targets, next) = fixture();
+        let id = format!("{PREFIX}{}", Uuid::new_v4());
+        let dir = targets.active[0].parent().unwrap().join(&id);
+        fs::create_dir_all(&dir).unwrap();
+        let bundle = BUNDLE
+            .iter()
+            .find(|(name, _)| *name == "paseo-help")
+            .unwrap()
+            .1;
+        let live = targets.active[0].join("paseo-help");
+        for root in &targets.active {
+            sync(&root.join("paseo-help"), Some(bundle)).unwrap();
+        }
+        let stage = targets.active[0].join(&id).join("paseo-help");
+        seed(&stage, "old");
+        let journal = serde_json::json!({
+            "owner": OWNER, "version": 1, "phase": "converging",
+            "previousSelection": Selection::All, "nextSelection": next, "entries": [{
+                "kind": Kind::Delete, "livePath": live, "backupPath": stage
+            }]
+        });
+        fs::write(dir.join(JOURNAL), journal.to_string()).unwrap();
+        targets.recover(&next).unwrap();
+        let recovered = dir.join(RECOVERED_V1_JOURNAL);
+        assert!(recovered.is_file());
+        assert_eq!(fs::read(stage.join(SKILL)).unwrap(), b"old");
+        fs::set_permissions(&recovered, fs::Permissions::from_mode(0o000)).unwrap();
+        // Running as root bypasses file permissions; skip the assertion.
+        if fs::read(&recovered).is_ok() {
+            fs::set_permissions(&recovered, fs::Permissions::from_mode(0o644)).unwrap();
+            return;
+        }
+        let selection = Selection::Custom {
+            skills: vec!["paseo".into(), "paseo-help".into()],
+        };
+        let result = targets
+            .plan(String::new(), selection.clone())
+            .and_then(|plan| targets.save(selection, plan, &[], |_| Ok(())));
+        fs::set_permissions(&recovered, fs::Permissions::from_mode(0o644)).unwrap();
+        result.unwrap();
+        assert!(targets.active[0].join("paseo").join(SKILL).is_file());
+        assert_eq!(fs::read(stage.join(SKILL)).unwrap(), b"old");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_recovered_v1_journal_still_blocks_overlapping_save() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_home, targets, next) = fixture();
+        let id = format!("{PREFIX}{}", Uuid::new_v4());
+        let dir = targets.active[0].parent().unwrap().join(&id);
+        fs::create_dir_all(&dir).unwrap();
+        let live = targets.active[0].join("paseo-help");
+        seed(&live, "new");
+        let stage = targets.active[0].join(&id).join("paseo-help");
+        seed(&stage, "old");
+        let journal = serde_json::json!({
+            "owner": OWNER, "version": 1, "phase": "converging",
+            "previousSelection": Selection::All, "nextSelection": next, "entries": [{
+                "kind": Kind::Delete, "livePath": live, "backupPath": stage
+            }]
+        });
+        fs::write(dir.join(JOURNAL), journal.to_string()).unwrap();
+        targets.recover(&next).unwrap();
+        let recovered = dir.join(RECOVERED_V1_JOURNAL);
+        assert!(recovered.is_file());
+        fs::set_permissions(&recovered, fs::Permissions::from_mode(0o000)).unwrap();
+        // Running as root bypasses file permissions; skip the assertion.
+        if fs::read(&recovered).is_ok() {
+            fs::set_permissions(&recovered, fs::Permissions::from_mode(0o644)).unwrap();
+            return;
+        }
+        let selection = Selection::Custom {
+            skills: vec!["paseo".into(), "paseo-help".into()],
+        };
+        let result = targets
+            .plan(String::new(), selection.clone())
+            .and_then(|plan| targets.save(selection, plan, &[], |_| Ok(())));
+        fs::set_permissions(&recovered, fs::Permissions::from_mode(0o644)).unwrap();
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("another Paseo daemon"));
         assert_eq!(fs::read(stage.join(SKILL)).unwrap(), b"old");
     }
 
