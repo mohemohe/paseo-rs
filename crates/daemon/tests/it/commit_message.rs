@@ -568,6 +568,9 @@ async fn settings_fifo_stop_while_writer_blocks_in_open_leaves_regular_file() {
         std::thread::sleep(Duration::from_millis(1));
     }
     // Give the writer time to enter open(2) and block on the reader-less FIFO.
+    // Waiting is not proof that open(2) blocks: a stalled thread can also leave
+    // open_returned unset. The assert below still rejects an open that returned,
+    // so a fast writer cannot pass this test by accident.
     std::thread::sleep(Duration::from_millis(100));
     assert!(
         !open_returned.load(Ordering::SeqCst),
@@ -599,11 +602,16 @@ async fn settings_fifo_stop_while_writer_blocks_in_open_leaves_regular_file() {
     assert_eq!(fs::read_to_string(&path).unwrap(), contents);
 }
 
-#[tokio::test]
-async fn settings_fifo_stop_releases_reader_blocked_in_open() {
-    let dir = tempfile::tempdir().unwrap();
-    let contents = r#"{"marker":"rescued"}"#;
-    let path = dir.path().join("settings.json");
+/// One attempt at stopping the settings FIFO while a reader is blocked in
+/// open(2) on it. Returns false when the reader opened the replacement regular
+/// file instead, which means stop ran before the reader entered open(2) and so
+/// proves nothing about releasing a blocked reader.
+fn stop_settings_fifo_with_reader_blocked(
+    dir: &Path,
+    contents: &'static str,
+    delay: Duration,
+) -> bool {
+    let path = dir.join("settings.json");
     assert!(create_fifo(&path), "mkfifo failed");
     let mut fifo = SettingsFifo {
         path: path.clone(),
@@ -633,12 +641,13 @@ async fn settings_fifo_stop_releases_reader_blocked_in_open() {
         file.read_to_string(&mut text).unwrap();
         let _ = read_tx.send((text, is_fifo));
     });
-    // Wait until the reader is about to enter open(2), then give it time to
+    // The reader only signals just before open(2), and opening the write end
+    // to confirm the block would release it. Give it time to enter open(2) and
     // block on the writer-less FIFO before stopping.
     entering_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("reader never reached open(2)");
-    std::thread::sleep(Duration::from_millis(150));
+    std::thread::sleep(delay);
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let stopper = std::thread::spawn(move || {
         fifo.stop();
@@ -652,10 +661,11 @@ async fn settings_fifo_stop_releases_reader_blocked_in_open() {
         .recv_timeout(Duration::from_secs(5))
         .expect("reader stayed blocked after the settings FIFO stopped");
     reader.join().unwrap();
-    assert!(
-        is_fifo,
-        "reader opened the replacement regular file instead of the FIFO"
-    );
+    if !is_fifo {
+        // The reader opened the replacement regular file, so stop beat it to
+        // the FIFO and this attempt cannot show the reader was blocked.
+        return false;
+    }
     assert_eq!(text, contents);
     let metadata = fs::metadata(&path).unwrap();
     assert!(
@@ -663,6 +673,33 @@ async fn settings_fifo_stop_releases_reader_blocked_in_open() {
         "settings FIFO was not replaced with a regular file"
     );
     assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+    true
+}
+
+#[tokio::test]
+async fn settings_fifo_stop_releases_reader_blocked_in_open() {
+    let contents = r#"{"marker":"rescued"}"#;
+    // A reader stalled before open(2) can race stop and open the replacement
+    // regular file. Treat that attempt as inconclusive and retry on a fresh
+    // FIFO with a longer grace period instead of failing on timing.
+    let delays = [
+        Duration::from_millis(50),
+        Duration::from_millis(150),
+        Duration::from_millis(500),
+        Duration::from_millis(1500),
+        Duration::from_millis(3000),
+    ];
+    let mut attempts = 0;
+    for delay in delays {
+        attempts += 1;
+        let dir = tempfile::tempdir().unwrap();
+        if stop_settings_fifo_with_reader_blocked(dir.path(), contents, delay) {
+            return;
+        }
+    }
+    panic!(
+        "reader opened the replacement regular file instead of the FIFO in all {attempts} attempts"
+    );
 }
 
 struct GenerationGate {

@@ -450,6 +450,10 @@ struct AgentServiceState {
     /// recipient's inbox, delivery.ts:1134). It outlives the agent's provider sessions, so a
     /// replacement session does not reset it.
     queue_stop_generations: HashMap<String, u64>,
+    /// Agents whose submitted queue batch is awaiting the provider's run start. Upstream
+    /// `delivery.ts` serializes dispatches per recipient: the next flush waits until the
+    /// outcome of the in-flight batch is known.
+    queued_dispatches_in_flight: HashSet<String>,
 }
 
 /// What a queued message's hand-off settled as: accepted once a live session took the queue.
@@ -564,6 +568,44 @@ struct LiveAgentState {
     background: background::Inventory,
     mode: Option<RequiredNullable<String>>,
     modes: Vec<paseo_protocol::AgentMode>,
+}
+
+impl LiveAgentState {
+    /// The prompts a started run consumed: the turn it names, every earlier prompt still
+    /// awaiting its start (the provider keeps stdin submission order and can merge them into
+    /// one run tagged with a later prompt id), and the turns a steer was steered into.
+    fn run_start_turns(&self, primary: &str) -> Vec<String> {
+        fn push_unique(turns: &mut Vec<String>, turn: &str) {
+            if !turns.iter().any(|known| known == turn) {
+                turns.push(turn.to_owned());
+            }
+        }
+        let mut turns = Vec::new();
+        push_unique(&mut turns, primary);
+        if let Some(position) = self
+            .pending_turn_ids
+            .iter()
+            .position(|pending| pending == primary)
+        {
+            for pending in self.pending_turn_ids.iter().take(position + 1) {
+                push_unique(&mut turns, pending);
+            }
+        }
+        let mut index = 0;
+        while index < turns.len() {
+            let turn = turns[index].clone();
+            index += 1;
+            if let Some(origin) = self.steer_origins.get(&turn) {
+                push_unique(&mut turns, origin);
+            }
+            for (steer, origin) in &self.steer_origins {
+                if origin == &turn {
+                    push_unique(&mut turns, steer);
+                }
+            }
+        }
+        turns
+    }
 }
 
 impl Clone for LiveAgentState {
@@ -6538,6 +6580,11 @@ async fn handle_session_command(
             if running {
                 hold_agent_queue(inner.clone(), agent_id).await;
             }
+            // A Stop cancels a run the provider has not admitted yet. Settle its start wait
+            // now so the queued rows leave Dispatching and no late timeout re-holds them.
+            if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
+                live.run_start_waiters.cancel_all();
+            }
             let result = interrupt_active_turn(session).await;
             let _ = respond.send(result.map(|()| running));
             None
@@ -6616,6 +6663,18 @@ async fn steering_turn(inner: &AgentServiceInner, agent_id: &str) -> Option<Stri
         .or_else(|| live.pending_turn_ids.front().cloned())
 }
 
+/// The run a steer joins. A submitted prompt still awaiting its start owns the next run:
+/// the active turn can already be interrupted or canceled on the provider side while its
+/// terminal event is still queued for the actor.
+async fn steered_run_turn(inner: &AgentServiceInner, agent_id: &str) -> Option<String> {
+    let state = inner.state.lock().await;
+    let live = state.live.get(agent_id)?;
+    live.pending_turn_ids
+        .front()
+        .cloned()
+        .or_else(|| live.active_turn.as_ref().map(|turn| turn.turn_id.clone()))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DirectPromptDisposition {
     /// The provider accepted the prompt as a new turn.
@@ -6670,7 +6729,7 @@ async fn dispatch_direct_prompt(
     let in_turn = matches!(session.process_state(), ClaudeProcessState::InTurn { .. });
     let content = prompt.to_claude();
     if behavior == AgentActiveTurnBehavior::Steer && in_turn {
-        let turn = steering_turn(&inner, agent_id).await;
+        let turn = steered_run_turn(&inner, agent_id).await;
         return session
             .steer(content)
             .await
@@ -7151,20 +7210,25 @@ async fn update_live_agent_state(
     }
     match event {
         AgentStreamEvent::TurnStarted { turn_id, .. } => {
-            if let Some(id) = turn_id.as_ref() {
-                live.pending_turn_ids.retain(|pending| pending != id);
-            }
-            let id = turn_id.get_or_insert_with(|| {
-                live.pending_turn_ids
+            let id = match turn_id.as_ref() {
+                Some(id) => id.clone(),
+                None => live
+                    .pending_turn_ids
                     .pop_front()
                     .or_else(active)
-                    .unwrap_or_else(|| format!("autonomous-{}", uuid::Uuid::new_v4()))
-            });
+                    .unwrap_or_else(|| format!("autonomous-{}", uuid::Uuid::new_v4())),
+            };
+            *turn_id = Some(id.clone());
+            let started_turns = live.run_start_turns(&id);
+            live.pending_turn_ids
+                .retain(|pending| !started_turns.contains(pending));
             live.active_turn = Some(AgentActiveTurn {
-                turn_id: id.clone(),
+                turn_id: id,
                 started_at: RequiredNullable::value(timestamp.to_owned()),
             });
-            live.run_start_waiters.started(Some(id.as_str()));
+            for started_turn in &started_turns {
+                live.run_start_waiters.started(Some(started_turn.as_str()));
+            }
         }
         AgentStreamEvent::Timeline {
             turn_id: Some(id),
@@ -7822,6 +7886,20 @@ async fn flush_agent_queue(
         if items.is_empty() {
             return QueueFlushOutcome::Owned;
         }
+        // A queued batch that was submitted still owns the recipient's dispatch until the
+        // provider admits or rejects its run start (upstream delivery.ts serializes per
+        // recipient). A steer or interrupt may join the run that start wait is watching -
+        // and can be what starts it - so it still releases now.
+        if urgency.is_none()
+            && inner
+                .state
+                .lock()
+                .await
+                .queued_dispatches_in_flight
+                .contains(agent_id)
+        {
+            return QueueFlushOutcome::Owned;
+        }
         let mut submitted = Vec::with_capacity(items.len());
         for item in &items {
             match prompt::queued_prompt(inner.paseo_home.clone(), item).await {
@@ -7897,13 +7975,14 @@ async fn flush_agent_queue(
         };
         // Keep history reads behind submission and persistence, but never behind
         // an interrupt or process restart.
+        let stop_generation = current_queue_stop_generation(inner.clone(), agent_id).await;
         let mut steered_turn = None;
         let result = if let Err(error) = ready {
             Err(error)
         } else {
             let _publication = queue_publication(&inner, agent_id).await;
             let result = if urgency == Some(QueuedMessageUrgency::Steer) {
-                steered_turn = steering_turn(&inner, agent_id).await;
+                steered_turn = steered_run_turn(&inner, agent_id).await;
                 session.steer(text).await.map_err(|error| error.to_string())
             } else {
                 submit_turn(&inner, agent_id, session, text).await
@@ -7932,10 +8011,16 @@ async fn flush_agent_queue(
                 };
                 let started = if matches!(disposition, PromptDisposition::TurnStarted) {
                     let mut state = inner.state.lock().await;
-                    state
-                        .live
-                        .get_mut(agent_id)
-                        .map(|live| live.run_start_waiters.register(turn_id.clone()))
+                    let started = state.live.get_mut(agent_id).map(|live| {
+                        live.run_start_waiters
+                            .register_queued(turn_id.clone(), stop_generation)
+                    });
+                    if started.is_some() {
+                        state
+                            .queued_dispatches_in_flight
+                            .insert(agent_id.to_owned());
+                    }
+                    started
                 } else {
                     None
                 };
@@ -7954,7 +8039,11 @@ async fn flush_agent_queue(
                     .find(|(item, _)| item.source.is_none())
                     .map(|(_, prompt)| prompt.text.as_str());
                 record_user_message(inner.clone(), agent_id, user_text).await;
-                let batch = QueuedDispatchDelivery { items, disposition };
+                let batch = QueuedDispatchDelivery {
+                    items,
+                    disposition,
+                    stop_generation,
+                };
                 match started {
                     Some(started) => {
                         // The actor must keep processing events for the start wait to settle;
@@ -7992,6 +8081,9 @@ async fn flush_agent_queue(
 struct QueuedDispatchDelivery {
     items: Vec<PersistedQueuedMessage>,
     disposition: PromptDisposition,
+    /// Queue stop generation captured before the batch was submitted, so an explicit
+    /// Stop that canceled the start is handed back without reporting a delivery failure.
+    stop_generation: u64,
 }
 
 /// Activates the queued finish watch when the provider accepts the prompt (upstream
@@ -8026,7 +8118,9 @@ async fn complete_queued_dispatch(
     agent_id: &str,
     batch: QueuedDispatchDelivery,
 ) {
-    let QueuedDispatchDelivery { items, disposition } = batch;
+    let QueuedDispatchDelivery {
+        items, disposition, ..
+    } = batch;
     let mut receipt_failed = false;
     for item in &items {
         note_queued_message_delivered(&inner, agent_id, item.id.lossy(), disposition).await;
@@ -8065,14 +8159,40 @@ async fn settle_queued_dispatch_start(
     let Some(inner) = inner.upgrade() else {
         return;
     };
+    let canceled_by_stop = matches!(failure, Err(run_start::RunStartFailure::Canceled))
+        && current_queue_stop_generation(inner.clone(), agent_id).await != batch.stop_generation;
     match failure {
-        Ok(()) => complete_queued_dispatch(inner, agent_id, batch).await,
+        Ok(()) => complete_queued_dispatch(inner.clone(), agent_id, batch).await,
+        Err(run_start::RunStartFailure::Canceled) if canceled_by_stop => {
+            // Upstream `handleDispatchError` when a Stop reached the recipient first: the
+            // Stop already held the queue, so only hand the rows back to queued.
+            let ids = batch.items.iter().map(|item| item.id.clone()).collect();
+            if let Err(error) = revert_agent_queue_dispatching(inner.clone(), agent_id, ids).await {
+                eprintln!("queued message hand-back failed: agent_id={agent_id} error={error}");
+            }
+        }
+        Err(run_start::RunStartFailure::Canceled) => {
+            eprintln!("Agent message delivery canceled: agent_id={agent_id}");
+            let ids = batch.items.iter().map(|item| item.id.clone()).collect();
+            settle_unanswered_queue_dispatch_failure(inner.clone(), agent_id, ids).await;
+        }
         Err(run_start::RunStartFailure::Rejected(error))
         | Err(run_start::RunStartFailure::TimedOut(error)) => {
             eprintln!("Agent message delivery failed: agent_id={agent_id} error={error}");
             let ids = batch.items.iter().map(|item| item.id.clone()).collect();
-            settle_unanswered_queue_dispatch_failure(inner, agent_id, ids).await;
+            settle_unanswered_queue_dispatch_failure(inner.clone(), agent_id, ids).await;
         }
+    }
+    // The outcome is settled: release the recipient's dispatch and let a waiting batch
+    // proceed now that a failure has already held the queue (upstream clears `releasing`).
+    inner
+        .state
+        .lock()
+        .await
+        .queued_dispatches_in_flight
+        .remove(agent_id);
+    if let Some(commands) = session_command_sender(inner, agent_id).await {
+        let _ = commands.send(SessionCommand::FlushPersistedQueue).await;
     }
 }
 
@@ -8746,6 +8866,93 @@ mod tests {
             DirectDelivery::Background,
             DirectPromptDisposition::TurnStarted
         ));
+    }
+
+    #[tokio::test]
+    async fn merged_steer_run_start_resolves_pending_prompt_waiter() {
+        let home = tempfile::tempdir().expect("temp PASEO_HOME");
+        let inner = test_inner(home.path(), default_agent_resumer());
+        let agent_id = LIFECYCLE_AGENT;
+        {
+            let mut state = inner.state.lock().await;
+            let live = state.live.entry(agent_id.to_owned()).or_default();
+            live.active_turn = Some(AgentActiveTurn {
+                turn_id: "interrupted-turn".to_owned(),
+                started_at: RequiredNullable::value("2026-01-01T00:00:00.000Z".to_owned()),
+            });
+            live.pending_turn_ids.push_back("prompt-a".to_owned());
+        }
+        assert_eq!(
+            steered_run_turn(&inner, agent_id).await.as_deref(),
+            Some("prompt-a"),
+            "a steer must join the pending replacement prompt, not the stale active turn"
+        );
+        let waiter = {
+            let mut state = inner.state.lock().await;
+            let live = state.live.entry(agent_id.to_owned()).or_default();
+            live.steer_origins
+                .insert("steer-b".to_owned(), "prompt-a".to_owned());
+            live.run_start_waiters.register("prompt-a".to_owned())
+        };
+        let mut event = AgentStreamEvent::TurnStarted {
+            provider: "claude".to_owned(),
+            turn_id: Some("steer-b".to_owned()),
+        };
+        update_live_agent_state(
+            inner.clone(),
+            agent_id,
+            &mut event,
+            "2026-01-01T00:00:00.000Z",
+        )
+        .await;
+        assert_eq!(
+            run_start::wait_for_run_start(
+                waiter,
+                "claude",
+                agent_id,
+                std::time::Duration::from_secs(1)
+            )
+            .await,
+            Ok(())
+        );
+        {
+            let state = inner.state.lock().await;
+            assert!(
+                state
+                    .live
+                    .get(agent_id)
+                    .is_some_and(|live| live.pending_turn_ids.is_empty())
+            );
+        }
+
+        // A merged run that completes without TurnStarted still settles the prompt it consumed.
+        let waiter = {
+            let mut state = inner.state.lock().await;
+            let live = state.live.entry(agent_id.to_owned()).or_default();
+            live.pending_turn_ids.clear();
+            live.steer_origins.clear();
+            live.pending_turn_ids.push_back("prompt-a2".to_owned());
+            live.steer_origins
+                .insert("steer-b2".to_owned(), "prompt-a2".to_owned());
+            live.run_start_waiters.register("prompt-a2".to_owned())
+        };
+        let event = AgentStreamEvent::TurnCompleted {
+            provider: "claude".to_owned(),
+            turn_id: Some("steer-b2".to_owned()),
+            usage: None,
+            metrics: None,
+        };
+        messaging::settle_turn(&inner, agent_id, &event, false).await;
+        assert_eq!(
+            run_start::wait_for_run_start(
+                waiter,
+                "claude",
+                agent_id,
+                std::time::Duration::from_secs(1)
+            )
+            .await,
+            Ok(())
+        );
     }
 
     #[tokio::test]
@@ -9700,6 +9907,7 @@ mod tests {
             QueuedDispatchDelivery {
                 items,
                 disposition: PromptDisposition::TurnStarted,
+                stop_generation: 0,
             },
             started,
         )

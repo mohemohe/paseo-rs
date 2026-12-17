@@ -90,6 +90,8 @@ pub(crate) struct ExtraListener {
 
 pub(crate) struct LaunchState {
     pub(crate) main_tcp: Option<(String, u16)>,
+    /// IPv6 `::` dual-stack mode recorded right after the main listener bound.
+    pub(crate) main_dual_stack: bool,
     pub(crate) password: Arc<password::PasswordStore>,
     pub(crate) local_credential: String,
     pub(crate) options: crate::DaemonLaunchOptions,
@@ -257,6 +259,7 @@ impl DaemonServices {
             network: network_tunnel::Network::new(
                 integrations.network_interfaces,
                 listen.parse().ok(),
+                launch.main_dual_stack,
             ),
             clients: Arc::clone(&launch.password.clients),
             password: Arc::clone(&launch.password),

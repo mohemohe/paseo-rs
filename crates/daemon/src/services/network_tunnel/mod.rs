@@ -152,11 +152,15 @@ impl ListenerCheck {
 }
 
 impl Network {
-    pub(super) fn new(interfaces: Arc<dyn NetworkInterfaces>, main: Option<SocketAddr>) -> Self {
+    pub(super) fn new(
+        interfaces: Arc<dyn NetworkInterfaces>,
+        main: Option<SocketAddr>,
+        main_dual_stack: bool,
+    ) -> Self {
         Self {
             tickets: Mutex::default(),
             interfaces,
-            listeners: Arc::new(Manager::new(main)),
+            listeners: Arc::new(Manager::with_main_dual_stack(main, main_dual_stack)),
             changes: Mutex::default(),
         }
     }
@@ -403,6 +407,22 @@ fn updated_listen(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn network_uses_main_dual_stack_recorded_at_bind() {
+        let interfaces = || Arc::new(crate::integrations::OfflineNetworkInterfaces::default());
+        let listener = SocketAddr::new("::".parse().unwrap(), 8080);
+        let v4 = SocketAddr::new("127.0.0.1".parse().unwrap(), 8080);
+        let v6 = SocketAddr::new("::1".parse().unwrap(), 8080);
+
+        let v6only = Network::new(interfaces(), Some(listener), false);
+        assert!(!v6only.listeners.owns_destination(&[v4]));
+        assert!(v6only.listeners.owns_destination(&[v6]));
+
+        let dual_stack = Network::new(interfaces(), Some(listener), true);
+        assert!(dual_stack.listeners.owns_destination(&[v4]));
+        assert!(dual_stack.listeners.owns_destination(&[v6]));
+    }
 
     fn store(password: Option<&str>, home: &std::path::Path) -> Arc<PasswordStore> {
         if let Some(password) = password {

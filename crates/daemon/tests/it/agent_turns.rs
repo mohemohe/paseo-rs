@@ -3294,3 +3294,159 @@ async fn invalid_question_answer_reports_actionable_error_and_allows_retry() {
     wait_for_agent_status(&mut client, &id, "idle").await;
     shutdown_cleanly(handle).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_start_of_first_batch_holds_later_mode_batch_before_it_dispatches() {
+    let Some(_) = require_fake_claude(
+        "rejected_start_of_first_batch_holds_later_mode_batch_before_it_dispatches",
+    ) else {
+        return;
+    };
+    let (home, workdir, handle) = start_fake_daemon().await;
+    handle
+        .set_peer_window_for_tests(Duration::from_millis(500), Duration::from_millis(1000))
+        .await;
+    let (mut client, id, record) =
+        create_queue_recipient(&handle, &workdir, "reject-first-turn").await;
+    for (request, text, mode) in [
+        ("first", "first mode prompt", "plan"),
+        ("second", "second mode prompt", "default"),
+    ] {
+        send_session_message(
+            &mut client,
+            json!({
+                "type":"send_agent_message_request","agentId":id,"requestId":request,
+                "messageId":request,"sourceAgentId":"peer","text":text,
+                "activeTurnBehavior":"queue","sessionMode":mode
+            }),
+        )
+        .await;
+        let response = receive_send_response(&mut client, request).await;
+        assert_eq!(
+            response["payload"]["deliveryStatus"], "queued",
+            "{response}"
+        );
+    }
+    wait_for_recorded_user_frames(&record, 1).await;
+    let frames = recorded_user_frames(&record);
+    let first_text = frames[0]["message"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(first_text.contains("first mode prompt"), "{first_text}");
+    let database = open_paseo_database(home.path(), &[AGENT_MESSAGE_QUEUE_SCHEMA]).unwrap();
+    let queue = create_sqlite_agent_message_queue_store(&database);
+    bounded(async {
+        loop {
+            let rows = queue.list_by_recipient(&id).unwrap();
+            if rows.len() == 2
+                && rows
+                    .iter()
+                    .all(|row| row.held && row.state == QueuedMessageState::Queued)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let frames = recorded_user_frames(&record);
+    assert_eq!(
+        frames.len(),
+        1,
+        "the later mode batch must wait for the first batch's start failure: {frames:?}"
+    );
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_before_queued_start_hands_the_row_back_held_without_waiting_for_the_start_timeout() {
+    let Some(_) = require_fake_claude(
+        "stop_before_queued_start_hands_the_row_back_held_without_waiting_for_the_start_timeout",
+    ) else {
+        return;
+    };
+    let (home, workdir, handle) = start_fake_daemon().await;
+    let (mut client, id, record) =
+        create_queue_recipient(&handle, &workdir, "interrupt-before-start").await;
+    send_prompt_with_message_id_and_behavior(
+        &mut client,
+        "queued-before-start",
+        &id,
+        "wait for start",
+        Some("before-start"),
+        Some("queue"),
+    )
+    .await;
+    let response = receive_send_response(&mut client, "queued-before-start").await;
+    assert_eq!(response["payload"]["accepted"], true, "{response}");
+    assert_eq!(
+        response["payload"]["deliveryStatus"], "queued",
+        "{response}"
+    );
+    wait_for_recorded_user_frames(&record, 1).await;
+
+    let database = open_paseo_database(home.path(), &[AGENT_MESSAGE_QUEUE_SCHEMA]).unwrap();
+    let queue = create_sqlite_agent_message_queue_store(&database);
+    let rows = queue.list_by_recipient(&id).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].state,
+        QueuedMessageState::Dispatching,
+        "the queued prompt should await its run start"
+    );
+
+    send_session_message(
+        &mut client,
+        json!({
+            "type":"cancel_agent_request","requestId":"cancel-before-start","agentId":id.as_str()
+        }),
+    )
+    .await;
+    let cancel = loop {
+        let message = receive_session_message(&mut client).await;
+        if message.get("type").and_then(Value::as_str) == Some("cancel_agent_response")
+            && message
+                .pointer("/payload/requestId")
+                .and_then(Value::as_str)
+                == Some("cancel-before-start")
+        {
+            break message;
+        }
+    };
+    assert!(
+        cancel.pointer("/payload/error").is_some_and(Value::is_null),
+        "{cancel}"
+    );
+
+    // The row must leave Dispatching promptly instead of waiting for the 120s start timeout.
+    bounded(async {
+        loop {
+            let rows = queue.list_by_recipient(&id).unwrap();
+            if rows.len() == 1 && rows[0].state == QueuedMessageState::Queued && rows[0].held {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert_eq!(recorded_user_prompts(&record, "wait for start"), 1);
+    wait_for_agent_status(&mut client, &id, "idle").await;
+
+    // A later direct prompt reopens the held queue and the row dispatches normally.
+    send_prompt(&mut client, "reopen", &id, "reopen queue").await;
+    wait_for_recorded_user_frames(&record, 3).await;
+    wait_for_agent_status(&mut client, &id, "idle").await;
+    assert_eq!(recorded_user_prompts(&record, "reopen queue"), 1);
+    assert_eq!(recorded_user_prompts(&record, "wait for start"), 2);
+    bounded(async {
+        loop {
+            if queue.list_by_recipient(&id).unwrap().is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    shutdown_cleanly(handle).await;
+}
