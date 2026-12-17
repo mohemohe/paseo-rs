@@ -276,6 +276,7 @@ async fn register(
         record.title = optional_string_to_stored(history.title);
     }
     persist_agent_record(inner.clone(), record.clone()).await?;
+    target.remember_recovery();
     provider_work::apply_history(&inner, &record, history.children).await;
     if let Some(commit) = history.append {
         resume::publish_append(&inner, id, commit).await?;
