@@ -61,10 +61,16 @@ impl TimelineLayout {
 /// keyboard shortcuts; another split pane shows the same controls backed by its own agent
 /// and a display-only composer; archived panes stay passive and read-only.
 #[derive(Clone, Copy)]
-pub(super) enum SessionAccess<'a> {
+pub(crate) enum SessionAccess<'a> {
     Focused,
-    Unfocused { composer: &'a ComposerDraftKey },
+    Unfocused {
+        composer: &'a ComposerDraftKey,
+    },
     ReadOnly,
+    /// A read-only conversation from another host, keyed apart from local panes.
+    Remote {
+        key_prefix: &'a str,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -73,6 +79,8 @@ struct SessionPane<'a> {
     id: Option<u64>,
     focused: bool,
     interactive: bool,
+    remote: bool,
+    prefix: Option<&'a str>,
     agent: &'a AgentSession,
     agent_id: &'a str,
     cwd: &'a str,
@@ -82,11 +90,14 @@ struct SessionPane<'a> {
 
 impl SessionPane<'_> {
     fn key(self, key: &str) -> String {
-        super::pane_key(self.id, key)
+        match self.prefix {
+            Some(prefix) => format!("{prefix}-{key}"),
+            None => super::pane_key(self.id, key),
+        }
     }
 }
 
-pub(super) fn session_content(
+pub(crate) fn session_content(
     state: &State,
     agent: &AgentSession,
     t: &Theme,
@@ -97,10 +108,18 @@ pub(super) fn session_content(
 ) -> El {
     let lang = state.settings.lang();
     let focused = matches!(access, SessionAccess::Focused);
-    let interactive = !matches!(access, SessionAccess::ReadOnly);
+    let interactive = !matches!(
+        access,
+        SessionAccess::ReadOnly | SessionAccess::Remote { .. }
+    );
+    let remote = matches!(access, SessionAccess::Remote { .. });
+    let prefix = match access {
+        SessionAccess::Remote { key_prefix } => Some(key_prefix),
+        _ => None,
+    };
     let composer_owner = match access {
         SessionAccess::Unfocused { composer } => Some(composer),
-        SessionAccess::Focused | SessionAccess::ReadOnly => None,
+        SessionAccess::Focused | SessionAccess::ReadOnly | SessionAccess::Remote { .. } => None,
     };
     let child = state.child_timeline().filter(|_| focused);
     let viewport_rect = rune::Live::new([0.0; 4]);
@@ -114,6 +133,8 @@ pub(super) fn session_content(
         id: pane_id,
         focused,
         interactive,
+        remote,
+        prefix,
         child,
     };
     let (pane_key, pane_label, scroll_key, scroll_label) = match child {
@@ -133,7 +154,7 @@ pub(super) fn session_content(
     let page = state
         .timeline_pages
         .get(&agent.id)
-        .filter(|_| child.is_none());
+        .filter(|_| child.is_none() && !remote);
     let status = page.map(|page| page.status()).unwrap_or_default();
     let mut layout = page.map(|_| TimelineLayout {
         viewport: viewport_rect.clone(),
@@ -307,7 +328,7 @@ pub(super) fn session_content(
     super::composer::file_drop_zone(pane, state, t)
 }
 
-fn history_spinner(key: String, label: &'static str, t: &Theme) -> El {
+pub(crate) fn history_spinner(key: String, label: &'static str, t: &Theme) -> El {
     el().key(key)
         .role("progressbar")
         .label(label)
@@ -412,7 +433,11 @@ fn timeline_entries(
                 state.settings.turn_display_mode,
                 &state.timeline_expanded,
             ),
-            composer::pending_rows(state, &agent.id),
+            if session.remote {
+                Vec::new()
+            } else {
+                composer::pending_rows(state, &agent.id)
+            },
         ),
     };
     let mut entries = super::content_width(col().key(session.key("timeline-entries")))
@@ -489,6 +514,7 @@ fn timeline_entries(
         }
     }
     if child.is_none()
+        && !session.remote
         && state
             .timeline_pages
             .get(&agent.id)
@@ -516,7 +542,7 @@ fn timeline_entries(
     let mut gaps = state
         .timeline_pages
         .get(&agent.id)
-        .filter(|_| child.is_none())
+        .filter(|_| child.is_none() && !session.remote)
         .into_iter()
         .flat_map(|page| page.gaps())
         .peekable();

@@ -798,6 +798,21 @@ pub(crate) struct ArchivedTab {
     pub error: Option<String>,
 }
 
+/// A read-only agent conversation opened from a peer link on another host. It is kept apart
+/// from the local workspace tabs, history list and timeline caches.
+pub(crate) struct RemoteAgentView {
+    pub server_id: String,
+    pub agent_id: String,
+    pub host_label: String,
+    pub request_id: u64,
+    pub loading: bool,
+    pub pending_before: Option<AgentTimelineCursor>,
+    pub error: Option<String>,
+    pub session: AgentSession,
+    pub start_cursor: Option<AgentTimelineCursor>,
+    pub has_older: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct HistoryControls {
     pub archived_tabs: BTreeMap<String, ArchivedTab>,
@@ -1689,6 +1704,9 @@ pub struct State {
     next_timeline_request: u64,
     pub(crate) find: crate::find::Find,
     pub(crate) history_controls: HistoryControls,
+    /// The remote agent view opened from a peer link, while shown.
+    pub(crate) remote_agent: Option<RemoteAgentView>,
+    next_remote_request: u64,
     pub(crate) sidebar_archived: Vec<paseo_protocol::ArchivedWorkspacePayload>,
     pub(crate) sidebar_archive_background: bool,
     pub(crate) sidebar_archive_request:
@@ -2112,6 +2130,8 @@ impl Default for State {
             next_timeline_request: 0,
             find: Default::default(),
             history_controls: Default::default(),
+            remote_agent: None,
+            next_remote_request: 0,
             sidebar_archived: Vec::new(),
             sidebar_archive_background: false,
             sidebar_archive_request: None,
@@ -3210,6 +3230,163 @@ impl State {
             .flat_map(|workspace| workspace.agents.iter_mut())
             .find(|agent| agent.id == agent_id)
             .map(|agent| &mut agent.timeline)
+    }
+
+    /// Opens a read-only view of an agent on another host, keeping the local workspace
+    /// selection and timeline caches untouched.
+    pub(crate) fn open_remote_agent(&mut self, server_id: &str, agent_id: &str) {
+        let host_label = self
+            .connected_hosts
+            .iter()
+            .find(|host| host.server_id.as_option().is_some_and(|id| id == server_id))
+            .and_then(|host| host.label.as_option().cloned())
+            .filter(|label| !label.trim().is_empty())
+            .unwrap_or_else(|| server_id.to_owned());
+        let mut session = AgentSession {
+            id: agent_id.to_owned(),
+            title: agent_id.to_owned(),
+            ..Default::default()
+        };
+        if let Some((title, provider)) = self
+            .schedules
+            .hosts
+            .get(server_id)
+            .and_then(|host| host.agents.as_ref()?.get(agent_id))
+        {
+            session.title = title.clone();
+            session.provider = crate::bridge::provider_label(provider);
+        } else if let Some(PeerLookup::Resolved(Some(row))) = self
+            .peer_senders
+            .borrow()
+            .get(&(server_id.to_owned(), agent_id.to_owned()))
+        {
+            session.title = row.title.clone();
+            session.provider = row.provider.clone();
+            session.config.cwd = row.cwd.clone();
+        }
+        self.remote_agent = Some(RemoteAgentView {
+            server_id: server_id.to_owned(),
+            agent_id: agent_id.to_owned(),
+            host_label,
+            request_id: 0,
+            loading: false,
+            pending_before: None,
+            error: None,
+            session,
+            start_cursor: None,
+            has_older: false,
+        });
+        self.request_remote_agent(None);
+    }
+
+    pub(crate) fn close_remote_agent(&mut self) {
+        self.remote_agent = None;
+    }
+
+    fn request_remote_agent(&mut self, before: Option<AgentTimelineCursor>) {
+        self.next_remote_request = self.next_remote_request.wrapping_add(1);
+        let request_id = self.next_remote_request;
+        let Some(view) = self.remote_agent.as_mut() else {
+            return;
+        };
+        view.request_id = request_id;
+        view.loading = true;
+        view.error = None;
+        view.pending_before = before.clone();
+        let server_id = view.server_id.clone();
+        let agent_id = view.agent_id.clone();
+        let connected = self.is_connected();
+        let sent = connected
+            && self.bridge_commands.as_ref().is_some_and(|commands| {
+                commands
+                    .send(crate::bridge::BridgeCommand::FetchRemoteAgent {
+                        server_id,
+                        agent_id,
+                        request_id,
+                        before,
+                    })
+                    .is_ok()
+            });
+        if !sent {
+            let message = tr(self.settings.lang(), "ホストが接続されていません").to_owned();
+            if let Some(view) = self.remote_agent.as_mut() {
+                view.loading = false;
+                view.error = Some(message);
+            }
+        }
+    }
+
+    pub(crate) fn load_older_remote_agent(&mut self) {
+        let Some(view) = &self.remote_agent else {
+            return;
+        };
+        if view.loading || !view.has_older {
+            return;
+        }
+        let Some(cursor) = view.start_cursor.clone() else {
+            return;
+        };
+        self.request_remote_agent(Some(cursor));
+    }
+
+    pub(crate) fn retry_remote_agent(&mut self) {
+        let Some(view) = &self.remote_agent else {
+            return;
+        };
+        if view.loading || view.error.is_none() {
+            return;
+        }
+        let before = view.pending_before.clone();
+        self.request_remote_agent(before);
+    }
+
+    /// Applies a remote agent read, ignoring replies for a superseded request or another view.
+    pub(crate) fn apply_remote_agent(
+        &mut self,
+        server_id: String,
+        agent_id: String,
+        request_id: u64,
+        result: Result<crate::bridge::RemoteAgentPage, String>,
+    ) {
+        let Some(view) = self.remote_agent.as_mut() else {
+            return;
+        };
+        if view.request_id != request_id || view.server_id != server_id || view.agent_id != agent_id
+        {
+            return;
+        }
+        view.loading = false;
+        match result {
+            Ok(page) => {
+                let older = view.pending_before.take().is_some();
+                if older && !page.reset {
+                    timeline::Retention::default().merge_history(
+                        &mut view.session.timeline,
+                        page.entries,
+                        true,
+                    );
+                } else {
+                    view.session.timeline = page.entries;
+                }
+                view.start_cursor = page.start_cursor;
+                view.has_older = page.has_older && view.start_cursor.is_some();
+                view.error = None;
+                if let Some(title) = page.title.filter(|title| !title.trim().is_empty()) {
+                    view.session.title = title;
+                }
+                if let Some(provider) = page.provider.filter(|provider| !provider.trim().is_empty())
+                {
+                    view.session.provider = provider;
+                }
+                if let Some(status) = page.status {
+                    view.session.status = status;
+                }
+                if let Some(cwd) = page.cwd {
+                    view.session.config.cwd = cwd;
+                }
+            }
+            Err(message) => view.error = Some(message),
+        }
     }
 
     pub(crate) fn request_archived_timeline(

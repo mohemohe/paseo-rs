@@ -820,6 +820,14 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                     crate::state::PeerLookup::Resolved(row),
                 );
             }
+            BridgeEvent::RemoteAgent {
+                server_id,
+                agent_id,
+                request_id,
+                result,
+            } => {
+                state.apply_remote_agent(server_id, agent_id, request_id, result);
+            }
             BridgeEvent::History {
                 request_id,
                 entries,

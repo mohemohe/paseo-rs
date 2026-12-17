@@ -45,7 +45,7 @@ pub(crate) fn pane_key(id: Option<u64>, key: &str) -> String {
     }
 }
 
-fn content_width(element: El) -> El {
+pub(crate) fn content_width(element: El) -> El {
     let element = element.w_full();
     match metrics::content_max_width() {
         Some(width) => element.max_w(width),
@@ -112,7 +112,11 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 .sidebar_visible()
                 .then(|| sidebar::sidebar(state, t, &kit, chrome, &mut layer));
             let content = if state.page == Page::Workspace {
-                workspace::main_pane(state, t, &kit, chrome, &mut layer)
+                if let Some(remote) = &state.remote_agent {
+                    crate::remote_agent_view::panel(state, remote, t, chrome, &mut layer)
+                } else {
+                    workspace::main_pane(state, t, &kit, chrome, &mut layer)
+                }
             } else {
                 let pane = if let Page::PluginScreen(route) = &state.page {
                     plugin_screen(state, route, t, chrome)
@@ -142,6 +146,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     };
     if state.page == Page::Workspace
         && state.open_menu.is_none()
+        && state.remote_agent.is_none()
         && let Some(popup) = crate::completion::popup(state)
         && let Some(width) = cx.layout_with("composer-box", |rect| rect[2].round())
     {

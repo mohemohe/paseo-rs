@@ -43,6 +43,7 @@ mod plugin_panel;
 mod plugin_view;
 mod preferences;
 mod project_icons;
+mod remote_agent_view;
 mod provider_catalog_cache;
 mod qr;
 mod scenes;
