@@ -1,5 +1,5 @@
 use super::{Network, TunnelAccess, destination_policy, listeners::Manager};
-use crate::router::OutboundSender;
+use crate::{router::OutboundSender, services::password::PasswordStore};
 use futures_util::{Stream, StreamExt, future::BoxFuture};
 use paseo_protocol::{
     DaemonPermission, TunnelMessage,
@@ -54,7 +54,10 @@ impl Network {
         let identity = tickets.redeem(ticket, now);
         drop(tickets);
         let write = DaemonPermission::WorkspaceWrite;
-        let mut block_self_listener = false;
+        let mut policy = SelfListenerPolicy {
+            restricted: false,
+            password: Arc::clone(&access.password),
+        };
         let failure = match identity {
             None => Some((
                 "invalid_ticket",
@@ -70,7 +73,7 @@ impl Network {
                 ))
             }
             Some(id) => {
-                block_self_listener = blocks_self_listener(&id.permissions, access);
+                policy.restricted = restricts_self_listener(&id.permissions, &access);
                 tracing::debug!(principal = %id.principal_id, session = id.session_id, "Opening network tunnel");
                 None
             }
@@ -92,7 +95,7 @@ impl Network {
         if !out.send_text(serde_json::to_string(&ready).unwrap()).await {
             return;
         }
-        let mut session = Session::new(out, DEFAULTS, self.listeners.clone(), block_self_listener);
+        let mut session = Session::new(out, DEFAULTS, self.listeners.clone(), policy);
         tokio::select! {
             _ = shutdown.changed() => {
                 out.send_close(1001, "Server shutting down").await;
@@ -116,14 +119,28 @@ impl Network {
 type Failure = (Reason, String);
 type SessionResult = Result<(), (u16, String)>;
 
-fn blocks_self_listener(permissions: &[DaemonPermission], access: TunnelAccess<'_>) -> bool {
+fn restricts_self_listener(permissions: &[DaemonPermission], access: &TunnelAccess<'_>) -> bool {
     let restricted = |candidate: &[DaemonPermission]| {
         !access
             .unprotected_permissions
             .iter()
             .all(|permission| candidate.contains(permission))
     };
-    access.password_unset && (restricted(permissions) || access.ceiling.is_some_and(restricted))
+    restricted(permissions) || access.ceiling.is_some_and(restricted)
+}
+
+/// Fixed permission verdict for the tunnel plus the live password state,
+/// evaluated at each dial so a password change applies to new streams.
+#[derive(Clone)]
+struct SelfListenerPolicy {
+    restricted: bool,
+    password: Arc<PasswordStore>,
+}
+
+impl SelfListenerPolicy {
+    fn blocks_dial(&self) -> bool {
+        self.restricted && !self.password.configured()
+    }
 }
 
 fn socket_error(err: io::Error) -> Failure {
@@ -143,10 +160,10 @@ async fn dial(
     port: u16,
     timeout: Duration,
     listeners: Arc<Manager>,
-    block_self_listener: bool,
+    policy: SelfListenerPolicy,
 ) -> Result<TcpStream, Failure> {
     let addresses = destination_policy::resolve(&host, port).await?;
-    if block_self_listener && listeners.owns_destination(&addresses) {
+    if policy.blocks_dial() && listeners.owns_destination(&addresses) {
         return Err((
             Reason::PolicyDenied,
             "Daemon listener is blocked by tunnel policy".into(),
@@ -237,17 +254,11 @@ impl Channel {
         port: u16,
         timeout: Duration,
         listeners: Arc<Manager>,
-        block_self_listener: bool,
+        policy: SelfListenerPolicy,
     ) -> Self {
         Self {
             id,
-            socket: Socket::Connecting(Box::pin(dial(
-                host,
-                port,
-                timeout,
-                listeners,
-                block_self_listener,
-            ))),
+            socket: Socket::Connecting(Box::pin(dial(host, port, timeout, listeners, policy))),
             window: Window::new(STREAM_WINDOW),
             upload: VecDeque::new(),
             download: VecDeque::new(),
@@ -316,7 +327,7 @@ struct Session<'a> {
     streams: Vec<Channel>,
     next_stream: usize,
     listeners: Arc<Manager>,
-    block_self_listener: bool,
+    self_listener: SelfListenerPolicy,
     connection: Window,
     timeouts: Timeouts,
 }
@@ -357,14 +368,14 @@ impl<'a> Session<'a> {
         out: &'a OutboundSender,
         timeouts: Timeouts,
         listeners: Arc<Manager>,
-        block_self_listener: bool,
+        self_listener: SelfListenerPolicy,
     ) -> Self {
         Self {
             out,
             streams: Vec::new(),
             next_stream: 0,
             listeners,
-            block_self_listener,
+            self_listener,
             connection: Window::new(CONNECTION_WINDOW),
             timeouts,
         }
@@ -517,7 +528,7 @@ impl<'a> Session<'a> {
                     port,
                     self.timeouts.connect,
                     self.listeners.clone(),
-                    self.block_self_listener,
+                    self.self_listener.clone(),
                 ));
             }
             Close { .. } => {
@@ -606,35 +617,126 @@ mod tests {
         DaemonPermission::HubExecute,
     ];
 
-    #[test]
-    fn self_listener_policy_requires_unprotected_password_and_narrow_permissions() {
-        let access = |ceiling: Option<&'static [DaemonPermission]>, password_unset| TunnelAccess {
+    fn password_hash() -> String {
+        paseo_core::auth::bcrypt_hash("secret", 4).unwrap()
+    }
+
+    fn password_store(configured: bool) -> Arc<PasswordStore> {
+        let home = tempfile::tempdir().unwrap();
+        let store = PasswordStore::load(home.path(), None).unwrap();
+        if configured {
+            store.install(Some(password_hash()), None);
+        }
+        Arc::new(store)
+    }
+
+    fn policy(
+        permissions: &[DaemonPermission],
+        ceiling: Option<&[DaemonPermission]>,
+        password: Arc<PasswordStore>,
+    ) -> SelfListenerPolicy {
+        let access = TunnelAccess {
             ceiling,
             unprotected_permissions: ALL_PERMISSIONS,
-            password_unset,
+            password,
         };
+        SelfListenerPolicy {
+            restricted: restricts_self_listener(permissions, &access),
+            password: Arc::clone(&access.password),
+        }
+    }
+
+    fn unblocked() -> SelfListenerPolicy {
+        SelfListenerPolicy {
+            restricted: false,
+            password: password_store(false),
+        }
+    }
+
+    #[test]
+    fn self_listener_policy_requires_unprotected_password_and_narrow_permissions() {
         let write = &[DaemonPermission::WorkspaceWrite];
-        assert!(blocks_self_listener(
-            write,
-            access(Some(ALL_PERMISSIONS), true)
-        ));
-        assert!(!blocks_self_listener(
-            write,
-            access(Some(ALL_PERMISSIONS), false)
-        ));
-        assert!(!blocks_self_listener(
-            ALL_PERMISSIONS,
-            access(Some(ALL_PERMISSIONS), true)
-        ));
-        assert!(!blocks_self_listener(ALL_PERMISSIONS, access(None, true)));
-        assert!(blocks_self_listener(
-            ALL_PERMISSIONS,
-            access(Some(write), true)
-        ));
-        assert!(!blocks_self_listener(
-            ALL_PERMISSIONS,
-            access(Some(write), false)
-        ));
+        assert!(policy(write, Some(ALL_PERMISSIONS), password_store(false)).blocks_dial());
+        assert!(!policy(write, Some(ALL_PERMISSIONS), password_store(true)).blocks_dial());
+        assert!(
+            !policy(
+                ALL_PERMISSIONS,
+                Some(ALL_PERMISSIONS),
+                password_store(false)
+            )
+            .blocks_dial()
+        );
+        assert!(!policy(ALL_PERMISSIONS, None, password_store(false)).blocks_dial());
+        assert!(policy(ALL_PERMISSIONS, Some(write), password_store(false)).blocks_dial());
+        assert!(!policy(ALL_PERMISSIONS, Some(write), password_store(true)).blocks_dial());
+    }
+
+    #[tokio::test]
+    async fn self_listener_policy_reads_password_state_per_dial() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let listeners = Arc::new(Manager::new(Some(addr)));
+        let write = &[DaemonPermission::WorkspaceWrite];
+        let accept = |listener: tokio::net::TcpListener| async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            (listener, stream)
+        };
+
+        // Started while a password was set: restricted access may dial.
+        let password = password_store(true);
+        let active = policy(write, Some(ALL_PERMISSIONS), Arc::clone(&password));
+        assert!(!active.blocks_dial());
+        let accepting = tokio::spawn(accept(listener));
+        let socket = dial(
+            addr.ip().to_string(),
+            addr.port(),
+            DEFAULTS.connect,
+            listeners.clone(),
+            active.clone(),
+        )
+        .await
+        .unwrap();
+        drop(socket);
+        let (listener, _stream) = accepting.await.unwrap();
+
+        // Clearing the password after the tunnel started blocks the next dial.
+        password.install(None, None);
+        assert!(active.blocks_dial());
+        let failure = dial(
+            addr.ip().to_string(),
+            addr.port(),
+            DEFAULTS.connect,
+            listeners.clone(),
+            active,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            failure,
+            (
+                Reason::PolicyDenied,
+                "Daemon listener is blocked by tunnel policy".into()
+            )
+        );
+
+        // Reverse: started without a password, then a password is configured.
+        let password = password_store(false);
+        let reversed = policy(write, Some(ALL_PERMISSIONS), Arc::clone(&password));
+        assert!(reversed.blocks_dial());
+        password.install(Some(password_hash()), None);
+        assert!(!reversed.blocks_dial());
+        let accepting = tokio::spawn(accept(listener));
+        let socket = dial(
+            addr.ip().to_string(),
+            addr.port(),
+            DEFAULTS.connect,
+            listeners,
+            reversed,
+        )
+        .await
+        .unwrap();
+        drop(socket);
+        accepting.await.unwrap();
     }
 
     #[tokio::test]
@@ -649,7 +751,7 @@ mod tests {
                 ..DEFAULTS
             },
             Default::default(),
-            false,
+            unblocked(),
         );
         let mut input = futures_util::stream::pending::<Result<Message, ()>>();
         assert_eq!(
@@ -662,7 +764,7 @@ mod tests {
     async fn busy_stream_yields_to_open() {
         let (_cancel, rx) = watch::channel(false);
         let (out, _messages) = outbound_channel(4, rx);
-        let mut session = Session::new(&out, DEFAULTS, Default::default(), false);
+        let mut session = Session::new(&out, DEFAULTS, Default::default(), unblocked());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let channel = |id| {
@@ -672,7 +774,7 @@ mod tests {
                 addr.port(),
                 DEFAULTS.connect,
                 Default::default(),
-                false,
+                unblocked(),
             )
         };
         let mut busy = channel(1);
@@ -700,7 +802,7 @@ mod tests {
             addr.port(),
             DEFAULTS.connect,
             Default::default(),
-            false,
+            unblocked(),
         )
         .await
         .unwrap();
@@ -713,12 +815,17 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let listeners = Arc::new(Manager::new(Some(addr)));
+        let blocked = policy(
+            &[DaemonPermission::WorkspaceWrite],
+            Some(ALL_PERMISSIONS),
+            password_store(false),
+        );
         let failure = dial(
             addr.ip().to_string(),
             addr.port(),
             DEFAULTS.connect,
             listeners,
-            true,
+            blocked,
         )
         .await
         .unwrap_err();
@@ -730,7 +837,7 @@ mod tests {
     async fn reserve_before_dns() {
         let (_cancel, rx) = watch::channel(false);
         let (out, mut messages) = outbound_channel(4, rx);
-        let mut session = Session::new(&out, DEFAULTS, Default::default(), false);
+        let mut session = Session::new(&out, DEFAULTS, Default::default(), unblocked());
         let open = |stream_id| Frame {
             stream_id,
             flags: 0,
@@ -773,7 +880,7 @@ mod tests {
             80,
             DEFAULTS.connect,
             Default::default(),
-            false,
+            unblocked(),
         );
         stream.socket = Socket::Open(client);
         stream.window.send = 3;
