@@ -689,11 +689,13 @@ fn transformed_intent(request: &Value) -> WorktreeSource {
                     .map(|r| CheckoutRef {
                         remote_name: r["remoteName"].as_str().map(str::to_owned),
                         remote_ref: r["remoteRef"].as_str().unwrap_or_default().to_owned(),
+                        expected_sha: None,
                     })
                     .collect(),
                 None => vec![CheckoutRef {
                     remote_name: Some("origin".into()),
                     remote_ref: format!("refs/pull/{number}/head"),
+                    expected_sha: None,
                 }],
             };
             WorktreeSource::ChangeRequest {

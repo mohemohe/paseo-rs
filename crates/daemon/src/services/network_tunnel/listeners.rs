@@ -16,11 +16,15 @@ use tokio::{
 
 pub(crate) type Accepted = (Incoming, watch::Receiver<()>);
 
-fn is_local_ip(ip: std::net::IpAddr) -> bool {
+enum ProbeOutcome {
+    Local(std::net::IpAddr),
+    BindFailed,
+    ConnectFailed(std::io::Error),
+    LocalAddrFailed,
+}
+
+fn probe_local_address(ip: std::net::IpAddr) -> ProbeOutcome {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket};
-    if ip.is_unspecified() || ip.is_loopback() {
-        return true;
-    }
     // A UDP connect to a local address routes via loopback and picks that
     // address as the source; a non-local address does not. UDP connect does
     // not send packets, and unlike bind it is not fooled by ip_nonlocal_bind.
@@ -29,15 +33,38 @@ fn is_local_ip(ip: std::net::IpAddr) -> bool {
         IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
     };
     let Ok(socket) = UdpSocket::bind(SocketAddr::new(unspecified, 0)) else {
-        return false;
+        return ProbeOutcome::BindFailed;
     };
-    if socket.connect(SocketAddr::new(ip, 9)).is_err() {
-        return false;
+    if let Err(err) = socket.connect(SocketAddr::new(ip, 9)) {
+        return ProbeOutcome::ConnectFailed(err);
     }
-    socket.local_addr().is_ok_and(|local| local.ip() == ip)
+    match socket.local_addr() {
+        Ok(local) => ProbeOutcome::Local(local.ip()),
+        Err(_) => ProbeOutcome::LocalAddrFailed,
+    }
 }
 
-fn ipv6_wildcard_is_dual_stack() -> bool {
+fn classify_probe(ip: std::net::IpAddr, outcome: ProbeOutcome) -> bool {
+    match outcome {
+        ProbeOutcome::Local(local) => local == ip,
+        // No route to the destination means it is not one of our addresses.
+        // Every other connect failure is inconclusive, so treat it as local.
+        ProbeOutcome::ConnectFailed(err) => !matches!(
+            err.kind(),
+            std::io::ErrorKind::NetworkUnreachable | std::io::ErrorKind::HostUnreachable
+        ),
+        ProbeOutcome::BindFailed | ProbeOutcome::LocalAddrFailed => true,
+    }
+}
+
+fn is_local_ip(ip: std::net::IpAddr) -> bool {
+    if ip.is_unspecified() || ip.is_loopback() {
+        return true;
+    }
+    classify_probe(ip, probe_local_address(ip))
+}
+
+pub(crate) fn ipv6_wildcard_is_dual_stack() -> bool {
     #[cfg(target_os = "linux")]
     {
         // The daemon binds via tokio without setting IPV6_V6ONLY, so the
@@ -52,10 +79,6 @@ fn ipv6_wildcard_is_dual_stack() -> bool {
         // macOS defaults to v6only=0, and Node/libuv binds `::` dual-stack.
         true
     }
-}
-
-fn owns_address(listener: SocketAddr, dest: SocketAddr) -> bool {
-    owns_address_with(listener, dest, ipv6_wildcard_is_dual_stack())
 }
 
 fn owns_address_with(listener: SocketAddr, dest: SocketAddr, dual_stack: bool) -> bool {
@@ -87,18 +110,30 @@ struct Active {
     removed: watch::Sender<()>,
 }
 
-#[derive(Default)]
 pub(super) struct Manager {
     pub main: Option<SocketAddr>,
+    main_dual_stack: bool,
     active: RwLock<Vec<Active>>,
     pub sender: std::sync::OnceLock<mpsc::Sender<Accepted>>,
 }
 
+impl Default for Manager {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
 impl Manager {
     pub fn new(main: Option<SocketAddr>) -> Self {
+        Self::with_main_dual_stack(main, ipv6_wildcard_is_dual_stack())
+    }
+
+    fn with_main_dual_stack(main: Option<SocketAddr>, main_dual_stack: bool) -> Self {
         Self {
             main,
-            ..Default::default()
+            main_dual_stack,
+            active: RwLock::default(),
+            sender: std::sync::OnceLock::new(),
         }
     }
     pub fn status(&self) -> Vec<paseo_protocol::ExtraListener> {
@@ -126,17 +161,35 @@ impl Manager {
             .collect()
     }
 
-    fn bound_addresses(&self) -> impl Iterator<Item = SocketAddr> {
-        self.main.into_iter().chain(self.extras())
+    fn extras_with_dual_stack(&self) -> Vec<(SocketAddr, bool)> {
+        self.active
+            .read()
+            .unwrap()
+            .iter()
+            .filter_map(|l| {
+                let addr = *l.extra.bound.get()?;
+                // bind_extra records dual_stack right before bound.
+                let dual_stack = l.extra.dual_stack.get().copied().unwrap_or(true);
+                Some((addr, dual_stack))
+            })
+            .collect()
+    }
+
+    fn bound_addresses(&self) -> impl Iterator<Item = (SocketAddr, bool)> {
+        let main = self.main.map(|addr| (addr, self.main_dual_stack));
+        main.into_iter().chain(self.extras_with_dual_stack())
     }
 
     pub fn has_port(&self, port: u16) -> bool {
-        self.bound_addresses().any(|addr| addr.port() == port)
+        self.bound_addresses().any(|(addr, _)| addr.port() == port)
     }
 
     pub fn owns_destination(&self, addresses: &[SocketAddr]) -> bool {
-        self.bound_addresses()
-            .any(|listener| addresses.iter().any(|addr| owns_address(listener, *addr)))
+        self.bound_addresses().any(|(listener, dual_stack)| {
+            addresses
+                .iter()
+                .any(|addr| owns_address_with(listener, *addr, dual_stack))
+        })
     }
 
     pub fn removing_endpoint(&self, endpoint: SocketAddr, desired: &[String]) -> bool {
@@ -153,6 +206,7 @@ impl Manager {
         let extra = Arc::new(ExtraListener {
             address,
             bound: Default::default(),
+            dual_stack: Default::default(),
         });
         let bound = bind_extra(&extra).await;
         let removed = watch::channel(()).0;
@@ -275,6 +329,69 @@ mod tests {
         ));
         assert!(owns_address_with(listener, addr("::1", 8080), true));
         assert!(!owns_address_with(listener, addr("192.0.2.1", 8080), true));
+    }
+
+    #[test]
+    fn probe_failures_are_treated_as_local_except_unreachable() {
+        let ip: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+        assert!(classify_probe(ip, ProbeOutcome::BindFailed));
+        assert!(classify_probe(ip, ProbeOutcome::LocalAddrFailed));
+        assert!(!classify_probe(
+            ip,
+            ProbeOutcome::ConnectFailed(std::io::Error::from(ErrorKind::NetworkUnreachable))
+        ));
+        assert!(!classify_probe(
+            ip,
+            ProbeOutcome::ConnectFailed(std::io::Error::from(ErrorKind::HostUnreachable))
+        ));
+        assert!(classify_probe(
+            ip,
+            ProbeOutcome::ConnectFailed(std::io::Error::from(ErrorKind::PermissionDenied))
+        ));
+        assert!(classify_probe(
+            ip,
+            ProbeOutcome::ConnectFailed(std::io::Error::from(ErrorKind::AddrInUse))
+        ));
+        assert!(classify_probe(
+            ip,
+            ProbeOutcome::Local("192.0.2.1".parse().unwrap())
+        ));
+        assert!(!classify_probe(
+            ip,
+            ProbeOutcome::Local("198.51.100.1".parse().unwrap())
+        ));
+    }
+
+    #[test]
+    fn ipv6_wildcard_uses_dual_stack_recorded_at_bind() {
+        let listener = addr("::", 8080);
+        let v6only = Manager::with_main_dual_stack(Some(listener), false);
+        assert!(!v6only.owns_destination(&[addr("127.0.0.1", 8080)]));
+        assert!(!v6only.owns_destination(&[addr("::ffff:127.0.0.1", 8080)]));
+        assert!(v6only.owns_destination(&[addr("::1", 8080)]));
+
+        let dual_stack = Manager::with_main_dual_stack(Some(listener), true);
+        assert!(dual_stack.owns_destination(&[addr("127.0.0.1", 8080)]));
+        assert!(dual_stack.owns_destination(&[addr("::ffff:127.0.0.1", 8080)]));
+        assert!(dual_stack.owns_destination(&[addr("::1", 8080)]));
+    }
+
+    #[tokio::test]
+    async fn extra_listener_records_dual_stack_at_bind() {
+        let extra = ExtraListener {
+            address: "[::]:0".into(),
+            bound: Default::default(),
+            dual_stack: Default::default(),
+        };
+        let Some(listener) = bind_extra(&extra).await else {
+            return;
+        };
+        assert!(extra.bound.get().is_some());
+        assert_eq!(
+            extra.dual_stack.get().copied(),
+            Some(ipv6_wildcard_is_dual_stack())
+        );
+        drop(listener);
     }
 
     #[test]

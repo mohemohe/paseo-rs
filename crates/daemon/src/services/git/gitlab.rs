@@ -94,11 +94,13 @@ pub(super) fn checkout_target(
     let mut checkout_refs = vec![CheckoutRef {
         remote_name: Some(remote.into()),
         remote_ref: format!("refs/merge-requests/{number}/head"),
+        expected_sha: None,
     }];
     if !cross {
         checkout_refs.push(CheckoutRef {
             remote_name: Some(remote.into()),
             remote_ref: format!("refs/heads/{}", mr.source_branch),
+            expected_sha: None,
         });
     }
     let head = supplied

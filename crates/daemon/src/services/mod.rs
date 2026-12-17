@@ -84,6 +84,8 @@ mod password_attempts;
 pub(crate) struct ExtraListener {
     pub(crate) address: String,
     pub(crate) bound: std::sync::OnceLock<std::net::SocketAddr>,
+    /// IPv6 `::` dual-stack mode recorded when the listener was bound.
+    pub(crate) dual_stack: std::sync::OnceLock<bool>,
 }
 
 pub(crate) struct LaunchState {

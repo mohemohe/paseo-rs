@@ -869,6 +869,12 @@ pub(crate) async fn bind_extra(extra: &ExtraListener) -> Option<Listener> {
     match Listener::bind(target).await {
         Ok(listener) => {
             let addr = listener.address().1.expect("extras are TCP");
+            let dual_stack =
+                crate::services::network_tunnel::listeners::ipv6_wildcard_is_dual_stack();
+            extra
+                .dual_stack
+                .set(dual_stack)
+                .expect("extra listener bound twice");
             extra.bound.set(addr).expect("extra listener bound twice");
             Some(listener)
         }

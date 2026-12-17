@@ -171,6 +171,7 @@ impl OriginPause {
 }
 
 // Reserve a whole poll, including all of its individual tea requests.
+#[derive(Debug)]
 enum StatusLoginError {
     Auth(ForgeAuthState),
     Paused(String),
@@ -403,11 +404,22 @@ impl Tea<'_> {
                 )));
             }
         }
-        let probe = |name: &str, project: &str| self.probe_repo(name, project);
+        let probe =
+            |name: &str, project: &str, origin: Option<&str>| -> Result<bool, StatusLoginError> {
+                if pause_aware
+                    && let Some(origin) = origin
+                    && StatusPoll::deferred_until(origin).is_some()
+                {
+                    return Err(StatusLoginError::Paused(format!(
+                        "Gitea rate limit reached for {origin}."
+                    )));
+                }
+                Ok(self.probe_repo(name, project))
+            };
         let selected = if write {
-            Self::select_login_for_write_with(logins, host, preferred_origin, project, probe)
+            Self::select_login_for_write_with(logins, host, preferred_origin, project, probe)?
         } else {
-            Self::select_login_with(logins, host, preferred_origin, project, probe)
+            Self::select_login_with_paused(logins, host, preferred_origin, project, probe)?
         };
         selected.ok_or(StatusLoginError::Auth(Unauthenticated))
     }
@@ -431,6 +443,7 @@ impl Tea<'_> {
         Self::select_login_with(logins, host, preferred_origin, None, |_, _| false)
     }
 
+    #[cfg(test)]
     fn select_login_with(
         logins: Vec<Value>,
         host: &str,
@@ -438,6 +451,45 @@ impl Tea<'_> {
         project: Option<&str>,
         probe: impl Fn(&str, &str) -> bool,
     ) -> Option<(String, Option<String>)> {
+        Self::select_login_probed(
+            logins,
+            host,
+            preferred_origin,
+            project,
+            false,
+            |name, project, _| Ok(probe(name, project)),
+        )
+        .ok()
+        .flatten()
+    }
+
+    fn select_login_with_paused(
+        logins: Vec<Value>,
+        host: &str,
+        preferred_origin: Option<&str>,
+        project: Option<&str>,
+        probe: impl Fn(&str, &str, Option<&str>) -> Result<bool, StatusLoginError>,
+    ) -> Result<Option<(String, Option<String>)>, StatusLoginError> {
+        Self::select_login_probed(logins, host, preferred_origin, project, false, probe)
+    }
+
+    fn select_login_probed(
+        logins: Vec<Value>,
+        host: &str,
+        preferred_origin: Option<&str>,
+        project: Option<&str>,
+        write: bool,
+        probe: impl Fn(&str, &str, Option<&str>) -> Result<bool, StatusLoginError>,
+    ) -> Result<Option<(String, Option<String>)>, StatusLoginError> {
+        if write && preferred_origin.is_some() {
+            let mut matched = logins.into_iter().filter_map(|login| {
+                let name = login["name"].as_str().filter(|s| !s.is_empty())?;
+                let origin = login["url"].as_str().and_then(installation_base);
+                (origin.as_deref() == preferred_origin).then(|| (name.into(), origin))
+            });
+            let selected = matched.next();
+            return Ok(selected.filter(|_| matched.next().is_none()));
+        }
         let host = normalized(host);
         let mut candidates = Vec::new();
         for login in logins {
@@ -446,7 +498,7 @@ impl Tea<'_> {
             };
             let origin = login["url"].as_str().and_then(installation_base);
             if origin.is_some() && origin.as_deref() == preferred_origin {
-                return Some((name.into(), origin));
+                return Ok(Some((name.into(), origin)));
             }
             let url = login["url"]
                 .as_str()
@@ -463,43 +515,46 @@ impl Tea<'_> {
                 candidates.push((name.into(), origin));
             }
         }
-        match candidates.len() {
-            0 => None,
-            1 => candidates.pop(),
-            // Without an HTTP base (SSH remotes), probe the repository on each
-            // candidate and accept the login only when exactly one succeeds.
-            _ => {
-                if preferred_origin.is_some() {
-                    return None;
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        // Reads keep the unique host candidate without probing. Writes always probe
+        // SSH candidates so a stale `--login` cannot override tea's inference.
+        if !write && candidates.len() == 1 {
+            return Ok(candidates.pop());
+        }
+        if preferred_origin.is_some() {
+            return Ok(None);
+        }
+        // Without an HTTP base (SSH remotes), probe the repository on each
+        // candidate and accept the login only when exactly one succeeds.
+        let Some(project) = project else {
+            return Ok(None);
+        };
+        let mut selected = None;
+        for (name, origin) in candidates {
+            if probe(&name, project, origin.as_deref())? {
+                if selected.is_some() {
+                    return Ok(None);
                 }
-                let project = project?;
-                let mut matched = candidates
-                    .into_iter()
-                    .filter(|(name, _)| probe(name, project));
-                let selected = matched.next()?;
-                matched.next().is_none().then_some(selected)
+                selected = Some((name, origin));
             }
         }
+        Ok(selected)
     }
 
     // For PR writes, an HTTPS remote may only pin a login whose installation base
-    // matches exactly; a same-host login at another base URL must be left to tea.
-    // SSH remotes keep the probe-based uniqueness check from `select_login_with`.
+    // matches exactly and uniquely; otherwise tea's inference is left in charge.
+    // SSH remotes probe every candidate, even a single one, and pin only a
+    // unique successful login.
     fn select_login_for_write_with(
         logins: Vec<Value>,
         host: &str,
         preferred_origin: Option<&str>,
         project: Option<&str>,
-        probe: impl Fn(&str, &str) -> bool,
-    ) -> Option<(String, Option<String>)> {
-        if preferred_origin.is_some() {
-            return logins.into_iter().find_map(|login| {
-                let name = login["name"].as_str().filter(|s| !s.is_empty())?;
-                let origin = login["url"].as_str().and_then(installation_base);
-                (origin.as_deref() == preferred_origin).then(|| (name.into(), origin))
-            });
-        }
-        Self::select_login_with(logins, host, None, project, probe)
+        probe: impl Fn(&str, &str, Option<&str>) -> Result<bool, StatusLoginError>,
+    ) -> Result<Option<(String, Option<String>)>, StatusLoginError> {
+        Self::select_login_probed(logins, host, preferred_origin, project, true, probe)
     }
 
     pub(crate) fn json<T: DeserializeOwned>(&self, args: &[&str]) -> Result<T, String> {
@@ -1458,14 +1513,20 @@ pub(super) fn checkout_target(
     if head.is_empty() {
         return Err("Missing Gitea PR head".into());
     }
+    let head_sha = pr["head"]["sha"]
+        .as_str()
+        .filter(|sha| !sha.is_empty())
+        .map(str::to_owned);
     let mut checkout_refs = vec![CheckoutRef {
         remote_name: Some(selected_remote.into()),
         remote_ref: pull.clone(),
+        expected_sha: None,
     }];
     if !cross && !pull_only && !branch.is_empty() {
         checkout_refs.push(CheckoutRef {
             remote_name: Some(selected_remote.into()),
             remote_ref: format!("refs/heads/{branch}"),
+            expected_sha: None,
         });
     }
     let fallback = if selected_remote == "upstream" {
@@ -1491,6 +1552,7 @@ pub(super) fn checkout_target(
         checkout_refs.push(CheckoutRef {
             remote_name: Some(fallback.into()),
             remote_ref: pull,
+            expected_sha: head_sha,
         });
     }
     let login = source["owner"]["login"].as_str();
@@ -1562,6 +1624,68 @@ mod tests {
                 .unwrap()
                 .0,
             "root"
+        );
+    }
+
+    #[test]
+    fn write_login_requires_unique_exact_https_installation() {
+        let logins = vec![
+            json!({"name":"personal","url":"https://h/forgejo"}),
+            json!({"name":"bot","url":"https://h/forgejo"}),
+        ];
+        let select = |logins: Vec<Value>| {
+            Tea::select_login_for_write_with(
+                logins,
+                "h",
+                Some("https://h/forgejo"),
+                Some("o/r"),
+                |_, _, _| panic!("HTTPS write selection must not probe"),
+            )
+            .unwrap()
+        };
+        assert_eq!(select(logins), None);
+        assert_eq!(
+            select(vec![json!({"name":"personal","url":"https://h/forgejo"})]),
+            Some(("personal".into(), Some("https://h/forgejo".into())))
+        );
+    }
+
+    #[test]
+    fn write_login_probes_unique_ssh_candidate() {
+        let logins = vec![json!({"name":"g","url":"https://h/gitea","ssh_host":"h"})];
+        let write = |succeeds: bool| {
+            Tea::select_login_for_write_with(
+                logins.clone(),
+                "h",
+                None,
+                Some("o/r"),
+                move |name, project, origin| {
+                    assert_eq!(
+                        (name, project, origin),
+                        ("g", "o/r", Some("https://h/gitea"))
+                    );
+                    Ok(succeeds)
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(write(false), None);
+        assert_eq!(
+            write(true),
+            Some(("g".into(), Some("https://h/gitea".into())))
+        );
+        assert_eq!(
+            Tea::select_login_for_write_with(logins.clone(), "h", None, None, |_, _, _| panic!(
+                "probe must not run without a project"
+            ),)
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            Tea::select_login_with(logins, "h", None, Some("o/r"), |_, _| panic!(
+                "probe must not run for a unique read candidate"
+            ),),
+            Some(("g".into(), Some("https://h/gitea".into())))
         );
     }
 
@@ -1742,6 +1866,71 @@ esac
     }
 
     #[test]
+    #[cfg(unix)]
+    fn status_probe_rechecks_candidate_pause_before_probing() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let host = "paused-candidate-541.example";
+        let program = dir.path().join("tea");
+        let script = r#"#!/bin/sh
+echo "$*" >> calls
+case "$*" in
+  "login list -o json") printf '[{"name":"g","url":"https://HOST/gitea","ssh_host":"HOST"},{"name":"f","url":"https://HOST/forgejo","ssh_host":"HOST"}]\n';;
+  "api --login g -i repos/o/r") : > probing; i=0; while [ ! -f resume ]; do sleep 0.05; i=$((i+1)); [ $i -ge 200 ] && exit 1; done; printf 'HTTP/1.1 200 OK\r\n\r\n{}';;
+  "api --login f -i repos/o/r") printf 'HTTP/1.1 200 OK\r\n\r\n{}';;
+  *) exit 1;;
+esac
+"#
+        .replace("HOST", host);
+        fs::write(&program, script).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let tea = Tea {
+            program: &program,
+            cwd: dir.path(),
+        };
+        let second = installation_base(&format!("https://{host}/forgejo")).unwrap();
+        let (result, probing_started) = std::thread::scope(|scope| {
+            let handle = scope
+                .spawn(|| tea.login_with_selection_paused(host, None, Some("o/r"), false, true));
+            let probing = dir.path().join("probing");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !probing.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let started = probing.exists();
+            if started {
+                pause_status_origin(&second, Some(60));
+            }
+            fs::write(dir.path().join("resume"), b"").unwrap();
+            let result = handle.join().unwrap();
+            (result, started)
+        });
+        STATUS_PAUSES.lock().unwrap().remove(&second);
+        assert!(probing_started, "first candidate probe never started");
+        match result {
+            Err(StatusLoginError::Paused(message)) => {
+                assert_eq!(message, format!("Gitea rate limit reached for {second}."))
+            }
+            Err(StatusLoginError::Auth(_)) | Ok(_) => {
+                panic!("expected paused login error")
+            }
+        }
+        let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert!(
+            calls
+                .lines()
+                .any(|line| line == "api --login g -i repos/o/r"),
+            "{calls}"
+        );
+        assert!(
+            !calls
+                .lines()
+                .any(|line| line == "api --login f -i repos/o/r"),
+            "{calls}"
+        );
+    }
+
+    #[test]
     fn retry_after_accepts_http_date_and_seconds() {
         let date = "Wed, 21 Oct 2015 07:28:00 GMT";
         assert_eq!(retry_delay(date, 1_445_412_420), Some(60));
@@ -1915,6 +2104,14 @@ esac
                 (Some("upstream"), "refs/pull/42/head"),
                 (Some("origin"), "refs/pull/42/head"),
             ]
+        );
+        assert_eq!(
+            target
+                .checkout_refs
+                .iter()
+                .map(|r| (r.remote_name.as_deref(), r.expected_sha.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![(Some("upstream"), None), (Some("origin"), Some("abc"))]
         );
         let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
         let first_pull = calls

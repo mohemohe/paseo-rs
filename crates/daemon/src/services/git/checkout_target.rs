@@ -179,6 +179,7 @@ fn checkout_refs(git: &GitCli, repo: &str, number: u64) -> Vec<CheckoutRef> {
         .map(|name| CheckoutRef {
             remote_name: Some(name.into()),
             remote_ref: format!("refs/pull/{number}/head"),
+            expected_sha: None,
         })
         .collect()
 }
@@ -355,7 +356,8 @@ esac
             target.checkout_refs,
             ["origin", "upstream"].map(|name| CheckoutRef {
                 remote_name: Some(name.into()),
-                remote_ref: "refs/pull/42/head".into()
+                remote_ref: "refs/pull/42/head".into(),
+                expected_sha: None,
             })
         );
         assert_eq!(
