@@ -6002,10 +6002,9 @@ async fn run_connected(
                         if let SessionOutboundMessage::FetchAgentResponse { payload } = &message
                             && let Some(agent_id) = peer_reads.remove(&payload.request_id)
                         {
-                            let row = peer_row(payload, &agent_id, true);
-                            emit(events, waker, BridgeEvent::PeerFetched {
-                                server_id: directory.server_id.clone(), agent_id, row,
-                            });
+                            if !handle_peer_response(&mut directory, payload, agent_id, events, waker) {
+                                break 'connected LoopExit::Shutdown;
+                            }
                             continue;
                         }
                         let mut actions = match live.observe(&message) {
@@ -6152,6 +6151,11 @@ async fn run_connected(
                             continue 'connected;
                         }
                         if let Some(observed) = sidebar.observe(&message) {
+                            match &message {
+                                SessionOutboundMessage::CheckoutPrCreateResponse { payload } => directory.prs.refresh(&payload.cwd),
+                                SessionOutboundMessage::CheckoutPrMergeResponse { payload } => directory.prs.refresh(&payload.cwd),
+                                _ => {}
+                            }
                             if let Some(follow_up) = observed.follow_up
                                 && let Err(error) = events_client.send(follow_up).await
                             {
@@ -11176,12 +11180,12 @@ fn directory_snapshot(directory: &DirectoryState) -> Vec<Workspace> {
                     .map(crate::composer::ForkProject::from);
             }
             let mut facts = descriptor_facts(workspace);
-            directory.prs.project(workspace, &mut facts);
             facts.git = projected_git(
                 workspace,
                 facts.git,
                 directory.checkouts.get(&workspace.workspace_directory),
             );
+            directory.prs.project(workspace, &mut facts);
             Workspace {
                 id: workspace.id.clone(),
                 name: workspace.name.clone(),
@@ -11685,6 +11689,43 @@ pub(crate) fn provider_label(provider: &str) -> String {
         "claude" => "Claude Code".to_owned(),
         other => other.to_owned(),
     }
+}
+
+fn handle_peer_response(
+    directory: &mut DirectoryState,
+    payload: &paseo_protocol::FetchAgentResponsePayload,
+    agent_id: String,
+    events: &Sender<BridgeEvent>,
+    waker: &BridgeWaker,
+) -> bool {
+    // A deep link can target an active agent outside the initial directory page.
+    // Publish its workspace before completing the archived-only peer lookup.
+    if let Some(agent) = payload.agent.as_option()
+        && agent.id == agent_id
+        && agent.archived_at.as_value().is_none()
+    {
+        let record = BridgeAgentRecord {
+            snapshot: (**agent).clone(),
+            project: payload.project.as_value().cloned(),
+        };
+        if agent_workspace_id(&record, &directory.workspaces).is_some() {
+            upsert_agent(directory, record.snapshot, record.project);
+            if !emit_directory(directory, events, waker) {
+                return false;
+            }
+            flush_pending_timeline(directory, &agent_id, events, waker);
+        }
+    }
+    let row = peer_row(payload, &agent_id, true);
+    emit(
+        events,
+        waker,
+        BridgeEvent::PeerFetched {
+            server_id: directory.server_id.clone(),
+            agent_id,
+            row,
+        },
+    )
 }
 
 fn peer_row(
@@ -14395,6 +14436,39 @@ mod sidebar_projection_tests {
             directory.workspaces.insert(id.to_owned(), descriptor);
         }
         directory
+    }
+
+    #[test]
+    fn active_peer_outside_first_page_is_listed_before_peer_completion() {
+        let mut directory = shared_checkout_directory();
+        let mut agent = projection_agent();
+        agent.workspace_id = Some("wks_b".into());
+        assert!(!directory.agents.contains_key(&agent.id));
+        let payload = paseo_protocol::FetchAgentResponsePayload {
+            request_id: "peer".into(),
+            agent: paseo_protocol::RequiredNullable::value(Box::new(agent)),
+            project: Default::default(),
+            error: paseo_protocol::RequiredNullable::null(),
+        };
+        let (events, received) = std::sync::mpsc::channel();
+        let waker: BridgeWaker = Arc::new(|| {});
+        assert!(handle_peer_response(
+            &mut directory,
+            &payload,
+            "agt_1".into(),
+            &events,
+            &waker,
+        ));
+        assert_eq!(directory_members(&directory).next().unwrap().0, "wks_b");
+        let BridgeEvent::Directory { workspaces } = received.try_recv().unwrap() else {
+            panic!("expected directory before peer completion");
+        };
+        let workspace = workspaces.iter().find(|w| w.id == "wks_b").unwrap();
+        assert_eq!(workspace.agents[0].id, "agt_1");
+        assert!(matches!(
+            received.try_recv().unwrap(),
+            BridgeEvent::PeerFetched { agent_id, row: None, .. } if agent_id == "agt_1"
+        ));
     }
 
     #[test]

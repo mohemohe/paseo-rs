@@ -1106,6 +1106,18 @@ fn can_push(git: &GitSummary) -> bool {
     has_push_remote(git) && has_pushable_commits(git) && git.behind.unwrap_or(0) == 0
 }
 
+fn can_merge_pr(git: &GitSummary) -> bool {
+    git.pr.enabled
+        && !git.on_base
+        && !git.is_dirty
+        && git.ahead_of_base > 0
+        && !git.pr.methods.is_empty()
+        && (!git.pr.requires_sync
+            || (git.ahead.unwrap_or_default() == 0
+                && git.behind.unwrap_or_default() == 0
+                && (git.base_ref.is_none() || git.behind_of_base == 0)))
+}
+
 /// Upstream primary priority for the actions supported by this desktop.
 pub(crate) fn primary_git_action(workspace: &Workspace) -> Option<GitAction> {
     let git = workspace.git.as_ref()?;
@@ -1115,10 +1127,21 @@ pub(crate) fn primary_git_action(workspace: &Workspace) -> Option<GitAction> {
         Some(GitAction::Pull)
     } else if can_push(git) {
         Some(GitAction::Push)
+    } else if can_merge_pr(git) {
+        Some(GitAction::MergePr(
+            git.pr
+                .preferred
+                .filter(|m| git.pr.methods.contains(m))
+                .unwrap_or(git.pr.methods[0]),
+        ))
     } else {
-        [GitAction::MergeLocally, GitAction::UpdateFromBase]
-            .into_iter()
-            .find(|action| git_action_unavailable(git, *action).is_none())
+        [
+            GitAction::MergeLocally,
+            GitAction::UpdateFromBase,
+            GitAction::ViewPr,
+        ]
+        .into_iter()
+        .find(|action| git_action_unavailable(git, *action).is_none())
     }
 }
 
@@ -1133,17 +1156,43 @@ pub(crate) fn secondary_git_actions(
         Some(PullAndPush),
         (!git.on_base).then_some(UpdateFromBase),
         (!git.on_base && git.can_merge_locally).then_some(MergeLocally),
-        git.is_dirty.then_some(Commit),
-        state.host_supports("checkoutRefresh").then_some(Refresh),
+        (!git.on_base).then_some(if git.pr.url.is_some() {
+            ViewPr
+        } else {
+            CreatePr
+        }),
     ]
     .into_iter()
     .flatten()
+    .chain(
+        git.pr
+            .methods
+            .iter()
+            .copied()
+            .filter(|_| can_merge_pr(git))
+            .map(MergePr),
+    )
+    .chain(
+        [
+            git.is_dirty.then_some(Commit),
+            state.host_supports("checkoutRefresh").then_some(Refresh),
+        ]
+        .into_iter()
+        .flatten(),
+    )
 }
 
 /// Why an action cannot run now (upstream `get*UnavailableMessage`, ja copy). The menu shows such
 /// actions muted, and choosing one shows the message instead of running it.
 pub(crate) fn git_action_unavailable(git: &GitSummary, action: GitAction) -> Option<&'static str> {
     match action {
+        GitAction::CreatePr | GitAction::ViewPr if !git.pr.enabled => Some("PR機能が無効です"),
+        GitAction::CreatePr => {
+            (git.ahead_of_base == 0).then_some("PRを作成するコミットがありません")
+        }
+        GitAction::ViewPr => git.pr.url.is_none().then_some("PR機能が無効です"),
+        GitAction::MergePr(method) => (!can_merge_pr(git) || !git.pr.methods.contains(&method))
+            .then_some("PRをマージできません"),
         GitAction::Commit | GitAction::SetBase | GitAction::Refresh => None,
         GitAction::MergeLocally | GitAction::UpdateFromBase => {
             if git.base_ref.is_none() {
@@ -1249,6 +1298,14 @@ pub(crate) fn run_git_action(state: &mut State, action: GitAction) {
         return;
     }
     let request = match action {
+        GitAction::CreatePr => GitRequest::CreatePr,
+        GitAction::ViewPr => {
+            if let Some(url) = git.pr.url.clone() {
+                open_pr_link(state, &url);
+            }
+            return;
+        }
+        GitAction::MergePr(method) => GitRequest::MergePr(method),
         GitAction::Commit => GitRequest::Commit,
         GitAction::Pull => GitRequest::Pull,
         GitAction::Push => GitRequest::Push,
@@ -1576,21 +1633,12 @@ pub(crate) fn open_pr_link(state: &mut State, url: &str) {
     }
 }
 
-pub(crate) fn open_peer_link(state: &mut State, server: &str, agent: &str) {
-    // Only the primary host has a workspace runtime. Use Paseo's host-agent deep link.
-    let segment = |value: &str| {
-        value.bytes().fold(String::new(), |mut result, byte| {
-            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_') {
-                result.push(byte as char);
-            } else {
-                use std::fmt::Write;
-                write!(result, "%{byte:02X}").unwrap();
-            }
-            result
-        })
-    };
-    let url = format!("paseo://h/{}/agent/{}", segment(server), segment(agent));
-    open_sidebar_link(state, &url, editors::open_peer_url);
+pub(crate) fn open_peer_link(state: &mut State, _server: &str, _agent: &str) {
+    state.open_menu = None;
+    crate::sidebar_archive::toast(
+        state,
+        tr(state.settings.lang(), "別のホストの会話は開けません"),
+    );
 }
 
 fn open_sidebar_link(

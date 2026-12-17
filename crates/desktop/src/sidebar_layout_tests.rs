@@ -8,36 +8,52 @@ use rune::{Env, Runtime};
 
 #[test]
 fn status_ties_use_workspace_name_for_equivalent_project_accents() {
-    use crate::sidebar_layout::{blocks, compare_status_names};
+    use crate::sidebar_layout::blocks;
     use crate::state::Workspace;
+    use paseo_core::workspace_provisioning::fixed_locale_compare;
 
     assert_eq!(
-        compare_status_names("Café", "Cafe\u{0301}"),
+        fixed_locale_compare("Café", "Cafe\u{0301}"),
         std::cmp::Ordering::Equal
     );
     let mut state = State::default();
     state.projects.clear();
     state.set_sidebar_grouping(Grouping::Status);
     state.set_sidebar_sort(Sort::Status);
-    state.workspaces = [("a", "Café", "Zulu"), ("b", "Cafe\u{0301}", "Alpha")]
-        .into_iter()
-        .map(|(id, project, name)| Workspace {
-            id: id.into(),
-            project_id: id.into(),
-            project_name: project.into(),
-            name: name.into(),
-            server_status: crate::sidebar_model::StatusBucket::Running,
-            status_entered_at: Some("2026-01-01T00:00:00Z".into()),
-            ..Default::default()
-        })
-        .collect();
+    assert_eq!(
+        fixed_locale_compare("が", "か\u{3099}"),
+        std::cmp::Ordering::Equal
+    );
+    assert_eq!(
+        fixed_locale_compare("Sóren", "Søren"),
+        std::cmp::Ordering::Less
+    );
+    state.workspaces = [
+        ("a", "Café", "Zulu"),
+        ("b", "Cafe\u{0301}", "Alpha"),
+        ("c", "が", "Zulu"),
+        ("d", "か\u{3099}", "Alpha"),
+        ("e", "Søren", "Alpha"),
+        ("f", "Sóren", "Zulu"),
+    ]
+    .into_iter()
+    .map(|(id, project, name)| Workspace {
+        id: id.into(),
+        project_id: id.into(),
+        project_name: project.into(),
+        name: name.into(),
+        server_status: crate::sidebar_model::StatusBucket::Running,
+        status_entered_at: Some("2026-01-01T00:00:00Z".into()),
+        ..Default::default()
+    })
+    .collect();
     for _ in 0..2 {
         let ids = blocks(&state)
             .into_iter()
             .flat_map(|block| block.rows.visible)
             .map(|row| row.id.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(ids, ["b", "a"]);
+        assert_eq!(ids, ["b", "a", "f", "e", "d", "c"]);
         state.workspaces.reverse();
     }
 }
