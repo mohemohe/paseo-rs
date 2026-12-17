@@ -7,8 +7,8 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use paseo_daemon::{DaemonConfig, DaemonHandle, start_daemon};
 use paseo_protocol::{
-    PluginLogStream, PluginStatus, RpcErrorPayload, SessionOutboundMessage, WSOutboundMessage,
-    decode_ws_outbound,
+    PluginLogStream, PluginSourceIdentity, PluginSourceKind, PluginStatus, RpcErrorPayload,
+    SessionOutboundMessage, WSOutboundMessage, decode_ws_outbound,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -182,6 +182,25 @@ fn copy_local_plugin(destination: &Path) -> String {
     destination.to_string_lossy().into_owned()
 }
 
+fn run_git_in(directory: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .arg("-c")
+        .arg("user.name=Paseo Tests")
+        .arg("-c")
+        .arg("user.email=paseo@example.test")
+        .args(args)
+        .current_dir(directory)
+        .output()
+        .expect("git should run");
+    assert!(
+        output.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
 fn plugin_request(request_type: &str, request_id: &str) -> Value {
     json!({
         "type": request_type,
@@ -232,11 +251,20 @@ async fn send_catalog_mutation(
     client: &mut ClientWebSocket,
     request: Value,
 ) {
+    send_catalog_mutation_for(handle, client, "local-example", request).await;
+}
+
+async fn send_catalog_mutation_for(
+    handle: &DaemonHandle,
+    client: &mut ClientWebSocket,
+    plugin_id: &str,
+    request: Value,
+) {
     let (mut observer, id) = observe_plugin_event(handle, "status.plugin_catalog_changed").await;
     send_session_message(client, request).await;
     expect_status(
         &mut observer,
-        json!({"status": "plugin_catalog_changed", "pluginId": "local-example", "subscriptionId": id}),
+        json!({"status": "plugin_catalog_changed", "pluginId": plugin_id, "subscriptionId": id}),
     )
     .await;
 }
@@ -866,7 +894,7 @@ async fn invalid_manifest_returns_rpc_error_without_writing_config() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn remote_source_install_returns_mvp_rpc_error() {
+async fn source_install_invalid_source_returns_rpc_error() {
     let home = tempfile::tempdir().expect("temp PASEO_HOME");
     write_config(
         &home,
@@ -883,7 +911,7 @@ async fn remote_source_install_returns_mvp_rpc_error() {
         json!({
             "type": "plugin.source.install.request",
             "requestId": "remote-install-1",
-            "source": "git:https://example.com/example/plugin.git",
+            "source": "not-a-source/extra/more",
         }),
     )
     .await;
@@ -894,7 +922,9 @@ async fn remote_source_install_returns_mvp_rpc_error() {
         Some("plugin.source.install.request")
     );
     assert_eq!(error.code.as_deref(), Some("handler_error"));
-    assert_eq!(error.error, "Request failed: not supported by paseo-rs MVP");
+    assert!(error.error.contains(
+        "Plugin source is neither an existing directory nor a Git URL: not-a-source/extra/more"
+    ));
     assert!(!read_config(&home)["plugins"].is_object());
 
     shutdown_cleanly(handle).await;
@@ -980,5 +1010,231 @@ async fn directory_inspection_only_requires_a_valid_manifest() {
         }
     }
     drop(client);
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn source_install_git_repository_tracks_installation_and_removes() {
+    let home = tempfile::tempdir().expect("temp PASEO_HOME");
+    write_config(
+        &home,
+        json!({
+            "version": 1,
+            "pluginsEnabled": true,
+        }),
+    );
+    let repo_root = tempfile::tempdir().expect("temp git repository root");
+    let repo = repo_root.path().join("repo");
+    fs::create_dir_all(&repo).expect("create repository directory");
+    run_git_in(&repo, &["init", "-q", "-b", "main"]);
+    fs::write(
+        repo.join("paseo-plugin.json"),
+        serde_json::to_string(&json!({
+            "id": "managed-git",
+            "requirements": {"paseo": ">=0.8.0"},
+        }))
+        .unwrap(),
+    )
+    .expect("write plugin manifest");
+    fs::write(
+        repo.join("index.server.ts"),
+        "export default function contribute() { return () => {}; }\n",
+    )
+    .expect("write plugin entry");
+    run_git_in(&repo, &["add", "-A"]);
+    run_git_in(&repo, &["commit", "-qm", "initial"]);
+    let commit = run_git_in(&repo, &["rev-parse", "HEAD"]);
+    let remote = format!("file://{}", repo.to_string_lossy());
+
+    let handle = start_test_daemon(&home).await;
+    let mut client = connect_client(&handle).await;
+    send_session_message(
+        &mut client,
+        json!({
+            "type": "plugin.source.install.request",
+            "requestId": "git-install-1",
+            "source": remote,
+            "id": "managed-git",
+        }),
+    )
+    .await;
+    match receive_session_message(&mut client).await {
+        SessionOutboundMessage::PluginSourceInstallResponse { payload } => {
+            assert_eq!(payload.request_id, "git-install-1");
+            assert_eq!(payload.plugin.id.as_str(), "managed-git");
+            assert!(payload.plugin.enabled);
+            assert_eq!(payload.plugin.status, PluginStatus::Running);
+            assert_eq!(payload.plugin.source, Some(PluginSourceKind::Git));
+            assert_eq!(payload.plugin.remote.as_deref(), Some(remote.as_str()));
+            assert_eq!(payload.plugin.commit.as_deref(), Some(commit.as_str()));
+            let installation = payload.plugin.installation.expect("installation identity");
+            assert_eq!(
+                installation.identity,
+                PluginSourceIdentity::Git {
+                    remote: remote.clone(),
+                    plugin_path: ".".into(),
+                    registry: None,
+                }
+            );
+            assert_eq!(
+                installation.current_revision.as_deref(),
+                Some(commit.as_str())
+            );
+        }
+        other => panic!("expected source install response, received {other:?}"),
+    }
+
+    let config = read_config(&home);
+    assert_eq!(
+        config["plugins"]["managed-git"]["source"],
+        json!("directory")
+    );
+    assert_eq!(config["plugins"]["managed-git"]["enabled"], json!(true));
+    let installed_path = config["plugins"]["managed-git"]["path"]
+        .as_str()
+        .expect("configured installation path")
+        .to_owned();
+    assert!(
+        installed_path.starts_with(&format!("{}/plugins/managed-git/", home.path().display())),
+        "unexpected installation path: {installed_path}"
+    );
+    assert!(
+        Path::new(&installed_path)
+            .join("paseo-plugin.json")
+            .is_file()
+    );
+    let records: Value = serde_json::from_str(
+        &fs::read_to_string(home.path().join("plugins/sources.json"))
+            .expect("read managed source records"),
+    )
+    .expect("records should be valid JSON");
+    assert_eq!(
+        records["managed-git"],
+        json!({"kind": "git", "remote": remote})
+    );
+
+    send_session_message(
+        &mut client,
+        plugin_request("plugin.list.request", "list-git"),
+    )
+    .await;
+    match receive_session_message(&mut client).await {
+        SessionOutboundMessage::PluginListResponse { payload } => {
+            assert_eq!(payload.plugins.len(), 1);
+            let plugin = &payload.plugins[0];
+            assert_eq!(plugin.source, Some(PluginSourceKind::Git));
+            assert_eq!(plugin.remote.as_deref(), Some(remote.as_str()));
+            assert_eq!(plugin.commit.as_deref(), Some(commit.as_str()));
+            let installation = plugin.installation.as_ref().expect("installation identity");
+            assert_eq!(
+                installation.current_revision.as_deref(),
+                Some(commit.as_str())
+            );
+        }
+        other => panic!("expected plugin list response, received {other:?}"),
+    }
+
+    send_catalog_mutation_for(
+        &handle,
+        &mut client,
+        "managed-git",
+        plugin_id_request("plugin.remove.request", "remove-git", "managed-git"),
+    )
+    .await;
+    match receive_session_message(&mut client).await {
+        SessionOutboundMessage::PluginRemoveResponse { payload } => {
+            assert_eq!(payload.request_id, "remove-git");
+        }
+        other => panic!("expected plugin remove response, received {other:?}"),
+    }
+    let config = read_config(&home);
+    assert!(
+        config["plugins"]
+            .as_object()
+            .is_some_and(|plugins| !plugins.contains_key("managed-git")),
+        "remove should delete the managed plugin config entry: {config}"
+    );
+    assert!(!home.path().join("plugins/managed-git").exists());
+    let records: Value = serde_json::from_str(
+        &fs::read_to_string(home.path().join("plugins/sources.json"))
+            .expect("read managed source records"),
+    )
+    .expect("records should be valid JSON");
+    assert!(records.get("managed-git").is_none());
+
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn source_install_rejects_invalid_npm_and_registry_requests_without_network() {
+    let home = tempfile::tempdir().expect("temp PASEO_HOME");
+    write_config(
+        &home,
+        json!({
+            "version": 1,
+            "pluginsEnabled": true,
+        }),
+    );
+    let handle = start_test_daemon(&home).await;
+    let mut client = connect_client(&handle).await;
+
+    let cases = [
+        (
+            "npm-ref",
+            json!({
+                "type": "plugin.source.install.request",
+                "requestId": "npm-ref",
+                "source": "npm:demo-plugin@1.0.0",
+                "ref": "main",
+            }),
+            "Plugin --ref is only valid for Git sources; use npm:package@version for npm",
+        ),
+        (
+            "npm-invalid",
+            json!({
+                "type": "plugin.source.install.request",
+                "requestId": "npm-invalid",
+                "source": "npm:INVALID",
+            }),
+            "Invalid npm plugin source: npm:INVALID.",
+        ),
+        (
+            "registry-ref",
+            json!({
+                "type": "plugin.source.install.request",
+                "requestId": "registry-ref",
+                "source": "acme/example",
+                "ref": "main",
+            }),
+            "Registry installs pin the reviewed revision. Drop --ref, or install from an explicit github:owner/repository source to choose a revision.",
+        ),
+        (
+            "registry-path",
+            json!({
+                "type": "plugin.source.install.request",
+                "requestId": "registry-path",
+                "source": "acme/example",
+                "pluginPath": "nested",
+            }),
+            "Registry sources use their reviewed artifact path and revision",
+        ),
+    ];
+    for (request_id, request, expected) in cases {
+        send_session_message(&mut client, request).await;
+        let error = receive_rpc_error_and_activity(&mut client).await;
+        assert_eq!(error.request_id, request_id);
+        assert_eq!(
+            error.request_type.as_deref(),
+            Some("plugin.source.install.request")
+        );
+        assert_eq!(error.code.as_deref(), Some("handler_error"));
+        assert!(
+            error.error.contains(expected),
+            "expected {expected:?}, got {:?}",
+            error.error
+        );
+        assert!(!read_config(&home)["plugins"].is_object());
+    }
+
     shutdown_cleanly(handle).await;
 }
