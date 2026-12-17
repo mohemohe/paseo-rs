@@ -2705,7 +2705,10 @@ fn git_pr_actions_follow_status_and_checkout_readiness() {
     use crate::state::{GitSummary, PrMethod::*};
     use sidebar_actions::{git_action_unavailable, secondary_git_actions};
     let state = git_workspace(&[]);
-    let mut git = GitSummary { ahead_of_base: 1, ..Default::default() };
+    let mut git = GitSummary {
+        ahead_of_base: 1,
+        ..Default::default()
+    };
     let menu = |git: &GitSummary| secondary_git_actions(&state, git).collect::<Vec<_>>();
     assert!(menu(&git).contains(&GitAction::CreatePr));
     assert!(git_action_unavailable(&git, GitAction::CreatePr).is_some());
@@ -2727,10 +2730,18 @@ fn git_pr_actions_follow_status_and_checkout_readiness() {
     })).unwrap();
     git.pr = crate::state::GitPr::from_status(&payload);
     let actions = menu(&git);
-    assert!(actions.windows(3).any(|w| w == [GitAction::ViewPr, GitAction::MergePr(Squash), GitAction::MergePr(Rebase)]));
+    assert!(actions.windows(3).any(|w| w
+        == [
+            GitAction::ViewPr,
+            GitAction::MergePr(Squash),
+            GitAction::MergePr(Rebase)
+        ]));
     assert!(!actions.contains(&GitAction::MergePr(Merge)));
     assert!(!actions.contains(&GitAction::CreatePr));
-    assert_eq!(git_primary_for(git.clone()), Some(GitAction::MergePr(Rebase)));
+    assert_eq!(
+        git_primary_for(git.clone()),
+        Some(GitAction::MergePr(Rebase))
+    );
     git.is_dirty = true;
     assert!(!menu(&git).contains(&GitAction::MergePr(Squash)));
     git.is_dirty = false;
