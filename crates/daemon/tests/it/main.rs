@@ -77,6 +77,7 @@ mod paseo_tools_workspaces;
 mod paseo_worktree;
 mod plugin_catalog;
 mod plugin_management;
+mod plugin_paseo_api;
 mod plugin_rpc_timeout;
 mod plugin_runtime;
 mod pr_actions;

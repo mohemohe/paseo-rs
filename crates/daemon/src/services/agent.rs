@@ -6681,6 +6681,11 @@ async fn handle_session_command(
                     drop_withdrawn_turns(live, &withdrawn);
                     live.run_start_waiters.cancel_turns(&withdrawn);
                 }
+                // The withdrawn queued rows are handed back for a later dispatch; keep their
+                // finish subscriptions pending so the cancellation below does not consume them.
+                state
+                    .finish_subscriptions
+                    .suspend_withdrawn_turns(agent_id, &withdrawn);
             }
             let result = interrupt_active_turn(session).await;
             if matches!(result, Ok(None))

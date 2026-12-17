@@ -38,6 +38,36 @@ fn supervisor_changed_message(home: &Path) -> String {
     format!("Supervisor exited or was replaced for {}.", home.display())
 }
 
+fn supervisor_refusing_stop_message(home: &Path, pid: u64) -> String {
+    format!(
+        "Supervisor changed for {}; refusing to stop PID {pid}.",
+        home.display()
+    )
+}
+
+fn supervisor_refusing_follow_message(home: &Path, pid: u64) -> String {
+    format!(
+        "Supervisor changed for {}; refusing to follow PID {pid}.",
+        home.display()
+    )
+}
+
+fn supervisor_stop_unconfirmed_message(home: &Path, pid: u64) -> String {
+    format!(
+        "Supervisor changed for {}; stop of PID {pid} was not confirmed.",
+        home.display()
+    )
+}
+
+fn daemon_not_running_message(home: &Path) -> String {
+    let quoted = serde_json::to_string(home.to_string_lossy().as_ref())
+        .unwrap_or_else(|_| format!("{:?}", home.display().to_string()));
+    format!(
+        "Daemon is not running for {}. Start with: paseo daemon start --home {quoted}",
+        home.display()
+    )
+}
+
 fn supervisor_matches(original: &PidLockInfo, current: Option<&PidLockInfo>) -> bool {
     current.is_some_and(|lock| is_same_pid_lock(original, lock))
 }
@@ -51,6 +81,36 @@ fn ensure_same_supervisor(home: &Path, original: &PidLockInfo) -> Result<(), Cli
             "DAEMON_REPLACED",
             supervisor_changed_message(home),
         ))
+    }
+}
+
+// Upstream `stopDaemonInstance` refuses a captured supervisor that the lock has replaced
+// before touching the process.
+fn refuse_replaced_supervisor(home: &Path, original: &PidLockInfo) -> Result<(), CliError> {
+    if let Some(current) = live_lock(home)?
+        && !is_same_pid_lock(original, &current)
+    {
+        return Err(CliError::new(
+            "DAEMON_REPLACED",
+            supervisor_refusing_stop_message(home, current.pid),
+        ));
+    }
+    Ok(())
+}
+
+// Upstream `waitForDaemonReady(home, { instance })` checks the pinned instance before
+// connecting to the daemon that carries the shutdown request.
+fn ensure_followed_supervisor(home: &Path, original: &PidLockInfo) -> Result<(), CliError> {
+    match live_lock(home)? {
+        None => Err(CliError::new(
+            "DAEMON_NOT_RUNNING",
+            daemon_not_running_message(home),
+        )),
+        Some(current) if is_same_pid_lock(original, &current) => Ok(()),
+        Some(current) => Err(CliError::new(
+            "DAEMON_REPLACED",
+            supervisor_refusing_follow_message(home, current.pid),
+        )),
     }
 }
 
@@ -534,6 +594,9 @@ async fn request_shutdown(
     deadline: Instant,
     expected_supervisor: Option<(&Path, &PidLockInfo)>,
 ) -> Result<(), CliError> {
+    if let Some((home, original)) = expected_supervisor {
+        ensure_followed_supervisor(home, original)?;
+    }
     let id = paseo_client::new_request_id();
     let response = tokio::time::timeout(rpc_remaining(deadline, Instant::now()), async {
         let mut client =
@@ -541,7 +604,7 @@ async fn request_shutdown(
                 .await
                 .map_err(ClientError::into_cli_error)?;
         if let Some((home, original)) = expected_supervisor
-            && let Err(error) = ensure_same_supervisor(home, original)
+            && let Err(error) = ensure_followed_supervisor(home, original)
         {
             client.close().await;
             return Err(error);
@@ -611,6 +674,7 @@ pub(super) async fn stop(args: &ArgMatches, global: &GlobalOptions) -> Result<()
     let mut forced = false;
     let mut used_lifecycle_rpc = false;
     if let Some(record) = &lock {
+        refuse_replaced_supervisor(&home, record)?;
         let pid = u32::try_from(record.pid)
             .ok()
             .filter(|p| *p > 1 && *p != std::process::id())
@@ -712,10 +776,7 @@ async fn wait_exit(
         if current.is_some_and(|r| !is_same_pid_lock(&r, record)) {
             return Err(CliError::new(
                 "DAEMON_REPLACED",
-                format!(
-                    "Supervisor changed for {}; stop of PID {pid} was not confirmed.",
-                    home.display()
-                ),
+                supervisor_stop_unconfirmed_message(home, u64::from(pid)),
             ));
         }
         let remaining = remaining_until(deadline, Instant::now());
@@ -767,6 +828,31 @@ mod tests {
         assert!(!supervisor_matches(&original, Some(&lock(11, "started-a"))));
         assert!(!supervisor_matches(&original, Some(&lock(10, "started-b"))));
         assert!(!supervisor_matches(&original, None));
+    }
+
+    #[test]
+    fn stop_supervisor_messages_match_upstream_stages() {
+        let home = Path::new("/tmp/paseo-home");
+        assert_eq!(
+            supervisor_changed_message(home),
+            "Supervisor exited or was replaced for /tmp/paseo-home."
+        );
+        assert_eq!(
+            supervisor_refusing_stop_message(home, 4321),
+            "Supervisor changed for /tmp/paseo-home; refusing to stop PID 4321."
+        );
+        assert_eq!(
+            supervisor_refusing_follow_message(home, 4321),
+            "Supervisor changed for /tmp/paseo-home; refusing to follow PID 4321."
+        );
+        assert_eq!(
+            supervisor_stop_unconfirmed_message(home, 4321),
+            "Supervisor changed for /tmp/paseo-home; stop of PID 4321 was not confirmed."
+        );
+        assert_eq!(
+            daemon_not_running_message(home),
+            "Daemon is not running for /tmp/paseo-home. Start with: paseo daemon start --home \"/tmp/paseo-home\""
+        );
     }
 
     #[test]

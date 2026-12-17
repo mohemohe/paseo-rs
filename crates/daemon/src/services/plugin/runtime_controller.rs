@@ -474,6 +474,49 @@ impl PluginRuntimeController {
                             let _ = worker.timeline_append_result(request_id, append.await);
                         });
                     }
+                    PluginHostEvent::TimelineRefetch {
+                        request_id,
+                        agent_id,
+                        options,
+                    } => {
+                        let refetch =
+                            super::supervisor::refetch_timeline(agent.clone(), agent_id, options);
+                        handle.spawn(async move {
+                            let _ = worker.timeline_refetch_result(request_id, refetch.await);
+                        });
+                    }
+                    PluginHostEvent::AgentSend {
+                        request_id,
+                        agent_id,
+                        text,
+                        options,
+                    } => {
+                        let send = super::supervisor::send_agent_message(
+                            agent.clone(),
+                            agent_id,
+                            text,
+                            options,
+                        );
+                        handle.spawn(async move {
+                            let _ = worker.agent_send_result(request_id, send.await);
+                        });
+                    }
+                    PluginHostEvent::RespondToPermission {
+                        request_id,
+                        agent_id,
+                        permission_request_id,
+                        response,
+                    } => {
+                        let respond = super::supervisor::respond_to_permission(
+                            agent.clone(),
+                            agent_id,
+                            permission_request_id,
+                            response,
+                        );
+                        handle.spawn(async move {
+                            let _ = worker.respond_to_permission_result(request_id, respond.await);
+                        });
+                    }
                     _ => {}
                 }
             }))
