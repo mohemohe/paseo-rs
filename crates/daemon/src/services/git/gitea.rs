@@ -18,9 +18,9 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{fmt::Write, io, path::Path, time::Duration};
 
-struct Tea<'a> {
-    program: &'a Path,
-    cwd: &'a Path,
+pub(crate) struct Tea<'a> {
+    pub(crate) program: &'a Path,
+    pub(crate) cwd: &'a Path,
 }
 
 fn http_status(output: &CommandOutput) -> Option<u16> {
@@ -96,7 +96,7 @@ impl Tea<'_> {
         Err(Unauthenticated)
     }
 
-    fn json<T: DeserializeOwned>(&self, args: &[&str]) -> Result<T, String> {
+    pub(crate) fn json<T: DeserializeOwned>(&self, args: &[&str]) -> Result<T, String> {
         let out = self
             .run(args)
             .map_err(|e| format!("tea {} failed: {e}", args[0]))?;
@@ -119,7 +119,7 @@ impl Tea<'_> {
         serde_json::from_str(body).map_err(|e| format!("Invalid tea response: {e}"))
     }
 
-    fn api<T: DeserializeOwned>(&self, login: &str, path: &str) -> Result<T, String> {
+    pub(crate) fn api<T: DeserializeOwned>(&self, login: &str, path: &str) -> Result<T, String> {
         self.json(&["api", "--login", login, "-i", path])
     }
 
@@ -135,18 +135,22 @@ impl Tea<'_> {
 pub(super) fn probe(program: &Path, cwd: &Path, host: &str) -> Option<&'static str> {
     let tea = Tea { program, cwd };
     let login = tea.login(host).ok()?;
+    Some(probe_brand(&tea, &login))
+}
+
+pub(crate) fn probe_brand(tea: &Tea<'_>, login: &str) -> &'static str {
     let status = tea
-        .run(&["api", "--login", &login, "-i", "/api/forgejo/v1/version"])
+        .run(&["api", "--login", login, "-i", "/api/forgejo/v1/version"])
         .ok()
         .and_then(|out| http_status(&out));
-    Some(if matches!(status, Some(200..=299)) {
+    if matches!(status, Some(200..=299)) {
         "forgejo"
     } else {
         "gitea"
-    })
+    }
 }
 
-fn encode(value: &str) -> String {
+pub(crate) fn encode(value: &str) -> String {
     let mut result = String::new();
     for b in value.bytes() {
         if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
@@ -158,7 +162,7 @@ fn encode(value: &str) -> String {
     result
 }
 
-fn repo_path(owner: &str, repo: &str) -> String {
+pub(crate) fn repo_path(owner: &str, repo: &str) -> String {
     format!("repos/{}/{}", encode(owner), encode(repo))
 }
 

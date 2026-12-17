@@ -1,4 +1,7 @@
-//! GitHub change-request watches (upstream github-change-requests.ts).
+//! Forge routing and GitHub change-request watches.
+
+mod gitea;
+mod gitlab;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
@@ -66,6 +69,12 @@ impl PullRequest {
 }
 
 pub(crate) fn canonical_url(input: &str) -> Result<String, String> {
+    github_url(input)
+        .or_else(|_| gitlab::canonical(input.trim()))
+        .or_else(|_| gitea::canonical(input.trim()))
+}
+
+fn github_url(input: &str) -> Result<String, String> {
     let pr = PullRequest::parse(input).ok_or(INVALID_PR)?;
     Ok(format!(
         "https://{}/{}/{}/pull/{}",
@@ -159,7 +168,7 @@ impl HostPauses {
     }
 }
 
-pub(crate) struct GithubChangeRequests {
+struct GithubChangeRequests {
     pauses: Arc<HostPauses>,
     program: PathBuf,
     probes: Mutex<HashMap<String, Arc<Probe>>>,
@@ -227,9 +236,29 @@ impl GithubChangeRequests {
     }
 }
 
-impl ChangeRequestFetcher for GithubChangeRequests {
+pub(crate) struct ForgeChangeRequests {
+    github: GithubChangeRequests,
+    glab: PathBuf,
+    tea: PathBuf,
+}
+
+impl ForgeChangeRequests {
+    pub(crate) fn new(gh: PathBuf, glab: PathBuf, tea: PathBuf) -> Self {
+        Self {
+            github: GithubChangeRequests::new(gh),
+            glab,
+            tea,
+        }
+    }
+}
+
+impl ChangeRequestFetcher for ForgeChangeRequests {
     fn paused_until(&self, cr: &ResolvedChangeRequest) -> Option<tokio::time::Instant> {
-        self.pauses
+        if cr.forge != "github" {
+            return None;
+        }
+        self.github
+            .pauses
             .until(&PullRequest::parse(&cr.url)?.host)
             .map(Into::into)
     }
@@ -248,23 +277,26 @@ impl ChangeRequestFetcher for GithubChangeRequests {
             if host.is_empty() {
                 return Err(INVALID_URL.into());
             }
-            if host != "github.com" {
-                if host == "gitlab.com" {
-                    return Err("Change request watches are not supported for gitlab yet.".into());
-                }
-                if host == "gitea.com" {
-                    return Err("Change request watches are not supported for gitea yet.".into());
-                }
-                if self.authenticate(host).await.is_err() {
-                    return Err(format!(
-                        "Could not recognize a supported forge for host {host}. Authenticate the forge CLI for this host first."
-                    ));
-                }
-            }
-            Ok(ResolvedChangeRequest {
-                forge: "github".into(),
-                url: canonical_url(&input)?,
-            })
+            let authority = parsed
+                .port()
+                .map_or_else(|| host.to_owned(), |port| format!("{host}:{port}"));
+            let forge = match host {
+                "github.com" => "github".to_owned(),
+                "gitlab.com" => "gitlab".to_owned(),
+                "gitea.com" => "gitea".to_owned(),
+                "codeberg.org" => "codeberg".to_owned(),
+                _ if self.github.authenticate(&authority).await.is_ok() => "github".to_owned(),
+                _ if gitlab::authenticated(&self.glab, &authority).await => "gitlab".to_owned(),
+                _ => gitea::resolve_forge(&self.tea, &input).await.ok_or_else(|| format!(
+                    "Could not recognize a supported forge for host {host}. Authenticate the forge CLI for this host first."
+                ))?,
+            };
+            let url = match forge.as_str() {
+                "github" => github_url(&input)?,
+                "gitlab" => gitlab::canonical(&input)?,
+                _ => gitea::canonical(&input)?,
+            };
+            Ok(ResolvedChangeRequest { forge, url })
         })
     }
 
@@ -281,6 +313,23 @@ impl ChangeRequestFetcher for GithubChangeRequests {
         seen: Arc<HashSet<String>>,
     ) -> BoxFuture<'_, Result<ChangeRequestSnapshotData, String>> {
         let url = cr.url.clone();
+        match cr.forge.as_str() {
+            "github" => self.github.fetch_known(url, seen),
+            "gitlab" => Box::pin(async move { gitlab::fetch(&self.glab, &url).await }),
+            "gitea" | "forgejo" | "codeberg" => {
+                Box::pin(async move { gitea::fetch(&self.tea, &url).await })
+            }
+            _ => Box::pin(async { Err(INVALID_URL.into()) }),
+        }
+    }
+}
+
+impl GithubChangeRequests {
+    fn fetch_known(
+        &self,
+        url: String,
+        seen: Arc<HashSet<String>>,
+    ) -> BoxFuture<'_, Result<ChangeRequestSnapshotData, String>> {
         Box::pin(async move {
             let pr = PullRequest::parse(&url).ok_or(INVALID_PR)?;
             let pauses = self.pauses.clone();
@@ -624,7 +673,8 @@ mod tests {
     #[tokio::test]
     async fn routes_before_validating_the_github_path() {
         let home = tempfile::tempdir().unwrap();
-        let github = GithubChangeRequests::new(home.path().join("missing-cli"));
+        let missing = home.path().join("missing-cli");
+        let github = ForgeChangeRequests::new(missing.clone(), missing.clone(), missing);
         let cr = github
             .resolve("  HTTPS://GitHub.Com./Org/App/PULL/009/?a=b#comment  ")
             .await
@@ -668,20 +718,79 @@ mod tests {
                 .unwrap_err(),
             "Could not recognize a supported forge for host git.corp. Authenticate the forge CLI for this host first."
         );
-        assert_eq!(
+        for (input, forge, url) in [
+            (
+                "https://gitlab.com/a/b/c/-/merge_requests/9#note",
+                "gitlab",
+                "https://gitlab.com/a/b/c/-/merge_requests/9",
+            ),
+            (
+                "https://gitea.com/O/R/pulls/9",
+                "gitea",
+                "https://gitea.com/o/r/pulls/9",
+            ),
+            (
+                "https://codeberg.org/O/R/pulls/9",
+                "codeberg",
+                "https://codeberg.org/o/r/pulls/9",
+            ),
+        ] {
+            let cr = github.resolve(input).await.unwrap();
+            assert_eq!(cr.forge, forge);
+            assert_eq!(cr.url, url);
+        }
+        assert!(
             github
                 .resolve("https://gitlab.com/o/r/pull/9")
                 .await
-                .unwrap_err(),
-            "Change request watches are not supported for gitlab yet."
+                .is_err()
         );
-        assert_eq!(
-            github
-                .resolve("https://gitea.com/o/r/pulls/9")
-                .await
-                .unwrap_err(),
-            "Change request watches are not supported for gitea yet."
-        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn routes_authenticated_hosts_and_matches_the_full_tea_base() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let program = home.path().join("forge");
+        std::fs::write(
+            &program,
+            r#"#!/bin/sh
+case "$*" in
+    "auth status --hostname lab.example") exit 0 ;;
+    "login list -o json") echo '[{"name":"work","url":"https://git.example:8888/src/"}]' ;;
+    "api --login work -i /api/forgejo/v1/version") echo "HTTP/1.1 200 OK" ;;
+    *) exit 1 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let router =
+            ForgeChangeRequests::new(home.path().join("missing"), program.clone(), program);
+        let mr = router
+            .resolve("https://lab.example/o/r/-/merge_requests/3")
+            .await
+            .unwrap();
+        assert_eq!(mr.forge, "gitlab");
+        let pr = router
+            .resolve("https://git.example:8888/src/O/R/pulls/3")
+            .await
+            .unwrap();
+        assert_eq!(pr.forge, "forgejo");
+        assert_eq!(pr.url, "https://git.example:8888/src/o/r/pulls/3");
+        for base in [
+            "https://git.example:8888",
+            "https://git.example/src",
+            "http://git.example:8888/src",
+        ] {
+            assert!(
+                router
+                    .resolve(&format!("{base}/o/r/pulls/3"))
+                    .await
+                    .is_err()
+            );
+        }
     }
 
     fn page(nodes: Value, next: Option<&str>) -> Value {
@@ -813,7 +922,7 @@ esac
         )
         .unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let github = GithubChangeRequests::new(program);
+        let github = ForgeChangeRequests::new(program, PathBuf::new(), PathBuf::new());
         let url = "https://git.corp/o/r/pull/7";
         assert_eq!(
             github
@@ -851,7 +960,7 @@ case "$GH_HOST $2" in
 esac
 "#).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let github = GithubChangeRequests::new(program);
+        let github = ForgeChangeRequests::new(program, PathBuf::new(), PathBuf::new());
         for host in ["github.com", "git.corp"] {
             let first = github
                 .resolve(&format!("https://{host}/o/r/pull/1"))

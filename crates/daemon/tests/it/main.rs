@@ -37,6 +37,7 @@ mod branch_queries;
 mod browser_host;
 mod browser_tools;
 mod browser_tools_agent;
+mod change_request_forges;
 mod check_details;
 mod checkout_actions;
 mod checkout_diff_subscription;
