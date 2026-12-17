@@ -20,6 +20,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until};
 
 use super::SubscriptionRelease;
+use super::paseo::PaseoDelivery;
 use super::runtime_controller::WorktreeCall;
 use super::subscriptions::Events;
 use crate::router::{DeliveryCapabilities, OutboundFrame, SessionContext, outbound_channel};
@@ -651,9 +652,10 @@ pub(super) async fn refetch_timeline(
     let request = AgentRequest::FetchTimeline(Box::new(request));
     let messages = match timeout {
         Some((duration, milliseconds)) => {
+            let started = tokio::time::Instant::now();
             match tokio::time::timeout(duration, plugin_agent_messages(&agent, request)).await {
-                Ok(result) => result?,
-                Err(_) => {
+                Ok(result) if started.elapsed() < duration => result?,
+                Ok(_) | Err(_) => {
                     return Err(format!(
                         "No response to fetch_agent_timeline_request after {milliseconds}ms"
                     ));
@@ -844,6 +846,39 @@ impl Supervisor {
         // A slow database or subscriber must not stall the child watchdog.
         // Dropping the set cancels outstanding work when the worker exits.
         let mut host_calls = tokio::task::JoinSet::new();
+        let paseo_host = {
+            let delivery_commands = commands.clone();
+            Arc::new(super::paseo::PaseoHost::new(
+                Arc::clone(&self.services),
+                self.bundle.plugin_id.clone(),
+                Arc::new(move |delivery| {
+                    let command = match delivery {
+                        PaseoDelivery::Subscribed {
+                            subscription_id,
+                            result,
+                        } => PluginHostCommand::PaseoSubscribeResult {
+                            subscription_id,
+                            result,
+                        },
+                        PaseoDelivery::Event {
+                            subscription_id,
+                            event,
+                        } => PluginHostCommand::PaseoEvent {
+                            subscription_id,
+                            event,
+                        },
+                        PaseoDelivery::Closed {
+                            subscription_id,
+                            error,
+                        } => PluginHostCommand::PaseoSubscriptionClosed {
+                            subscription_id,
+                            error,
+                        },
+                    };
+                    delivery_commands.send(command).is_ok()
+                }),
+            ))
+        };
         let mut subscriptions = BTreeMap::<u64, Events>::new();
         let init_deadline = Instant::now() + INITIALIZE_TIMEOUT;
         let mut reason = None;
@@ -1006,6 +1041,14 @@ impl Supervisor {
                                 });
                                 PluginHostCommand::PaseoCallResult { request_id, result }
                             });
+                        }
+                        Some(PluginHostEvent::PaseoSubscribe { request_id, method, payload })
+                            if initialized && stopping.is_none() => {
+                            paseo_host.subscribe(request_id, method, payload);
+                        }
+                        Some(PluginHostEvent::PaseoSubscribe { .. }) => {}
+                        Some(PluginHostEvent::PaseoRelease { subscription_id }) => {
+                            paseo_host.release(subscription_id);
                         }
                         Some(PluginHostEvent::Log { entry }) => self.log.emit(entry.stream, entry.message),
                         Some(PluginHostEvent::Result { request_id, output }) => {

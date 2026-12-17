@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 
+use super::paseo::PaseoDelivery;
 use super::subscriptions::Events;
 use super::supervisor::{Host, Process};
 use super::{EventSources, SubscriptionRelease, validate_manifest_compatibility};
@@ -452,6 +453,36 @@ impl PluginRuntimeController {
         let services = Arc::clone(&self.services);
         let handle = tokio::runtime::Handle::current();
         let notifications = Mutex::new(super::notifications::Dispatcher::default());
+        let paseo_host = {
+            let delivery_worker = worker.clone();
+            Arc::new(super::paseo::PaseoHost::new(
+                Arc::clone(&self.services),
+                plugin_id.clone(),
+                Arc::new(move |delivery| {
+                    let Some(delivery_runtime) = delivery_worker.upgrade() else {
+                        return false;
+                    };
+                    match delivery {
+                        PaseoDelivery::Subscribed {
+                            subscription_id,
+                            result,
+                        } => delivery_runtime
+                            .paseo_subscribe_result(subscription_id, result)
+                            .is_ok(),
+                        PaseoDelivery::Event {
+                            subscription_id,
+                            event,
+                        } => delivery_runtime.paseo_event(subscription_id, event).is_ok(),
+                        PaseoDelivery::Closed {
+                            subscription_id,
+                            error,
+                        } => delivery_runtime
+                            .paseo_subscription_closed(subscription_id, error)
+                            .is_ok(),
+                    }
+                }),
+            ))
+        };
         runtime
             .set_daemon_sink(Arc::new(move |event| {
                 let Some(worker) = worker.upgrade() else {
@@ -546,6 +577,16 @@ impl PluginRuntimeController {
                                 let _ = worker.paseo_call_result(request_id, result);
                             }
                         });
+                    }
+                    PluginHostEvent::PaseoSubscribe {
+                        request_id,
+                        method,
+                        payload,
+                    } => {
+                        paseo_host.subscribe(request_id, method, payload);
+                    }
+                    PluginHostEvent::PaseoRelease { subscription_id } => {
+                        paseo_host.release(subscription_id);
                     }
                     _ => {}
                 }
