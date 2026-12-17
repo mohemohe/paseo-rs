@@ -399,6 +399,24 @@ pub(crate) fn open_add_host(state: &mut State) {
     }
 }
 
+fn decode_query_component(value: &str) -> String {
+    let mut bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    while let Some((&byte, rest)) = bytes.split_first() {
+        if byte == b'%'
+            && let [hi, lo, tail @ ..] = rest
+            && let (Some(h), Some(l)) = ((*hi as char).to_digit(16), (*lo as char).to_digit(16))
+        {
+            decoded.push((h * 16 + l) as u8);
+            bytes = tail;
+        } else {
+            decoded.push(if byte == b'+' { b' ' } else { byte });
+            bytes = rest;
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
 fn normalize_connected_host(input: &str) -> String {
     let Some((scheme, rest)) = input.trim().split_once("://") else {
         return input.to_owned();
@@ -426,17 +444,23 @@ fn normalize_connected_host(input: &str) -> String {
         target.push_str(&format!(":{port}"));
     }
 
-    // Leave percent escapes for the client to decode once. In userinfo, + and &
-    // are literal characters, whereas in the query they have special meaning.
+    // Match URLSearchParams.get before falling back to literal userinfo.
     let password = query
         .split('&')
         .map(|pair| pair.split_once('=').unwrap_or((pair, "")))
-        .find(|(key, _)| *key == "password")
-        .map(|(_, value)| value)
+        .find(|(key, _)| decode_query_component(key) == "password")
+        .map(|(_, value)| decode_query_component(value))
         .filter(|value| !value.is_empty());
     if let Some(value) = password {
         target.push_str("?password=");
-        target.push_str(value);
+        use std::fmt::Write;
+        for byte in value.bytes() {
+            if byte.is_ascii_alphanumeric() || b"*-._".contains(&byte) {
+                target.push(byte as char);
+            } else {
+                write!(target, "%{byte:02X}").unwrap();
+            }
+        }
     } else if let Some((_, value)) = userinfo.split_once(':').filter(|(_, v)| !v.is_empty()) {
         target.push_str("?password=");
         target.push_str(
@@ -543,6 +567,16 @@ mod tests {
             assert_eq!(target, expected);
             assert!(parse_daemon_endpoint(&target).is_ok());
         }
+    }
+
+    #[test]
+    fn encoded_password_key_and_spaces_round_trip() {
+        let uri = normalize_connected_host("https://host?%70assword=a b+c%2B%26%2520");
+        assert_eq!(uri, "wss://host:443?password=a%20b%20c%2B%26%2520");
+        assert_eq!(
+            parse_daemon_endpoint(&uri).unwrap().password.as_deref(),
+            Some("a b c+&%20")
+        );
     }
 
     #[test]
