@@ -93,7 +93,8 @@ mod schedule_host;
 mod tls_endpoints;
 pub(crate) use host_settings::{RestartEvidence, restart_complete};
 use host_settings::{
-    host_client, manager_client, remote_settings, restart_host, server_info_view, update_host,
+    host_client, host_dedicated_client, manager_client, remote_settings, restart_host,
+    server_info_view, update_host,
 };
 mod queue;
 
@@ -4842,6 +4843,8 @@ struct ComposerConnector {
     timeout: Duration,
     /// Live workspace subscriptions for the other hosts' sidebar directories.
     host_directories: host_remote_data::HostDirectories,
+    /// Idle routed connections to other hosts, reused across requests (#587).
+    host_clients: host_settings::HostClientPool,
 }
 
 impl ComposerConnector {
@@ -6373,6 +6376,7 @@ async fn establish_session(
             home: options.home.clone(),
             timeout: options.connect_timeout,
             host_directories: host_remote_data::HostDirectories::new(events.clone(), waker.clone()),
+            host_clients: host_settings::host_client_pool(),
         },
         connect_listen: ConnectListen::new(endpoint),
         local_daemon: local_daemon && host.is_none(),

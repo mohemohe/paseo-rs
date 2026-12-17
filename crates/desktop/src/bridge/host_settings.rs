@@ -35,14 +35,330 @@ pub(super) async fn manager_client(
     Ok(client)
 }
 
+/// How long an idle routed connection may sit in the pool before it is discarded.
+const HOST_CLIENT_IDLE_LIMIT: Duration = Duration::from_secs(60);
+/// Idle routed connections kept per host; concurrent requests open their own.
+const MAX_IDLE_HOST_CLIENTS: usize = 2;
+
+pub(super) struct IdleEntry<T> {
+    client: T,
+    idle_since: time::Instant,
+}
+
+/// Idle routed connections keyed by host server id. A connection is handed to one
+/// request at a time and returned by its [`HostClientLease`].
+pub(super) struct IdlePool<T> {
+    idle: HashMap<String, Vec<IdleEntry<T>>>,
+}
+
+impl<T> Default for IdlePool<T> {
+    fn default() -> Self {
+        Self {
+            idle: HashMap::new(),
+        }
+    }
+}
+
+impl<T> IdlePool<T> {
+    /// Takes the most recently returned usable client for `server_id`, discarding
+    /// closed or expired entries. Callers must not hold the pool lock across awaits.
+    pub(super) fn take(
+        &mut self,
+        server_id: &str,
+        now: time::Instant,
+        max_idle: Duration,
+        is_closed: impl Fn(&T) -> bool,
+    ) -> Option<T> {
+        let entries = self.idle.get_mut(server_id)?;
+        let mut taken = None;
+        while let Some(entry) = entries.pop() {
+            if is_closed(&entry.client) || now.duration_since(entry.idle_since) >= max_idle {
+                continue;
+            }
+            taken = Some(entry.client);
+            break;
+        }
+        if entries.is_empty() {
+            self.idle.remove(server_id);
+        }
+        taken
+    }
+
+    /// Returns a client to the pool unless it is closed, the host already has `limit`
+    /// idle clients, or after pruning expired and closed entries there is no room.
+    pub(super) fn put(
+        &mut self,
+        server_id: &str,
+        client: T,
+        now: time::Instant,
+        max_idle: Duration,
+        limit: usize,
+        is_closed: impl Fn(&T) -> bool,
+    ) -> bool {
+        if is_closed(&client) {
+            return false;
+        }
+        let entries = self.idle.entry(server_id.to_owned()).or_default();
+        entries.retain(|entry| {
+            !is_closed(&entry.client) && now.duration_since(entry.idle_since) < max_idle
+        });
+        if entries.len() >= limit {
+            return false;
+        }
+        entries.push(IdleEntry {
+            client,
+            idle_since: now,
+        });
+        true
+    }
+}
+
+pub(super) type HostClientPool = Arc<Mutex<IdlePool<DaemonClient>>>;
+
+pub(super) fn host_client_pool() -> HostClientPool {
+    Arc::new(Mutex::new(IdlePool::default()))
+}
+
+struct HostTarget {
+    endpoint: String,
+    home: PathBuf,
+    timeout: Duration,
+    identity: ClientIdentity,
+    server_id: String,
+}
+
+/// A routed connection borrowed from the host's idle pool, or a dedicated manager
+/// connection. Returning it to the pool happens on drop unless the connection closed.
+pub(super) struct HostClientLease {
+    client: Option<DaemonClient>,
+    pool: Option<HostClientPool>,
+    server_id: Option<String>,
+    target: Option<HostTarget>,
+    reused: bool,
+}
+
+fn should_retry_reused(reused: bool, error: &ClientError) -> bool {
+    reused
+        && matches!(
+            error,
+            ClientError::Closed { .. } | ClientError::Connect { .. }
+        )
+}
+
+impl HostClientLease {
+    fn unpooled(client: DaemonClient) -> Self {
+        Self {
+            client: Some(client),
+            pool: None,
+            server_id: None,
+            target: None,
+            reused: false,
+        }
+    }
+
+    fn pooled(
+        client: DaemonClient,
+        pool: &HostClientPool,
+        server_id: &str,
+        target: HostTarget,
+        reused: bool,
+    ) -> Self {
+        Self {
+            client: Some(client),
+            pool: Some(pool.clone()),
+            server_id: Some(server_id.to_owned()),
+            target: Some(target),
+            reused,
+        }
+    }
+
+    fn connection(&mut self) -> &mut DaemonClient {
+        self.client
+            .as_mut()
+            .expect("host client lease holds a connection")
+    }
+
+    async fn reconnect(&mut self) -> Result<(), ClientError> {
+        let target = self
+            .target
+            .as_ref()
+            .expect("only pooled routed connections are reconnected");
+        let client = DaemonClient::connect_routed(
+            &target.endpoint,
+            &target.home,
+            target.timeout,
+            &target.identity,
+            &target.server_id,
+        )
+        .await?;
+        self.client = Some(client);
+        Ok(())
+    }
+
+    /// The first request on a reused idle connection retries once on a fresh
+    /// connection when the old one turns out to have been closed while idle.
+    pub(super) async fn request(
+        &mut self,
+        message: SessionInboundMessage,
+        request_id: &str,
+    ) -> Result<SessionOutboundMessage, ClientError> {
+        let reused = std::mem::take(&mut self.reused);
+        let result = self.connection().request(message.clone(), request_id).await;
+        if let Err(error) = &result
+            && should_retry_reused(reused, error)
+        {
+            self.reconnect().await?;
+            return self.connection().request(message, request_id).await;
+        }
+        result
+    }
+
+    /// [`Self::request`] with its own deadline; the same one-shot retry applies.
+    pub(super) async fn request_with_timeout(
+        &mut self,
+        message: SessionInboundMessage,
+        request_id: &str,
+        deadline: Duration,
+    ) -> Result<SessionOutboundMessage, ClientError> {
+        let reused = std::mem::take(&mut self.reused);
+        let result = self
+            .connection()
+            .request_with_timeout(message.clone(), request_id, deadline)
+            .await;
+        if let Err(error) = &result
+            && should_retry_reused(reused, error)
+        {
+            self.reconnect().await?;
+            return self
+                .connection()
+                .request_with_timeout(message, request_id, deadline)
+                .await;
+        }
+        result
+    }
+}
+
+impl std::ops::Deref for HostClientLease {
+    type Target = DaemonClient;
+
+    fn deref(&self) -> &DaemonClient {
+        self.client
+            .as_ref()
+            .expect("host client lease holds a connection")
+    }
+}
+
+impl std::ops::DerefMut for HostClientLease {
+    fn deref_mut(&mut self) -> &mut DaemonClient {
+        self.connection()
+    }
+}
+
+fn return_to_idle_pool<T>(
+    pool: &Mutex<IdlePool<T>>,
+    server_id: &str,
+    client: T,
+    now: time::Instant,
+    is_closed: impl Fn(&T) -> bool,
+) -> bool {
+    if is_closed(&client) {
+        return false;
+    }
+    pool.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .put(
+            server_id,
+            client,
+            now,
+            HOST_CLIENT_IDLE_LIMIT,
+            MAX_IDLE_HOST_CLIENTS,
+            is_closed,
+        )
+}
+
+impl Drop for HostClientLease {
+    fn drop(&mut self) {
+        let Some(client) = self.client.take() else {
+            return;
+        };
+        let (Some(pool), Some(server_id)) = (self.pool.take(), self.server_id.take()) else {
+            return;
+        };
+        return_to_idle_pool(
+            &pool,
+            &server_id,
+            client,
+            time::Instant::now(),
+            DaemonClient::is_closed,
+        );
+    }
+}
+
 pub(super) async fn host_client(
+    connector: &ComposerConnector,
+    server_id: &str,
+) -> Result<HostClientLease, String> {
+    if server_id == connector.manager_id {
+        return manager_client(connector, server_id)
+            .await
+            .map(HostClientLease::unpooled);
+    }
+    let target = HostTarget {
+        endpoint: connector.endpoint.clone(),
+        home: connector.home.clone(),
+        timeout: connector.timeout,
+        identity: connector.identity.snapshot(),
+        server_id: server_id.to_owned(),
+    };
+    let idle = {
+        let mut pool = connector
+            .host_clients
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pool.take(
+            server_id,
+            time::Instant::now(),
+            HOST_CLIENT_IDLE_LIMIT,
+            DaemonClient::is_closed,
+        )
+    };
+    if let Some(client) = idle {
+        return Ok(HostClientLease::pooled(
+            client,
+            &connector.host_clients,
+            server_id,
+            target,
+            true,
+        ));
+    }
+    // Route admission checks the live registration, including during restart retries.
+    let client = DaemonClient::connect_routed(
+        &target.endpoint,
+        &target.home,
+        target.timeout,
+        &target.identity,
+        server_id,
+    )
+    .await
+    .map_err(|e| connected_host_error(connector.lang.get(), e))?;
+    Ok(HostClientLease::pooled(
+        client,
+        &connector.host_clients,
+        server_id,
+        target,
+        false,
+    ))
+}
+
+/// A routed connection that stays outside the idle pool: live subscriptions and heartbeat
+/// sessions subscribe and read pushes for as long as the view stays open.
+pub(super) async fn host_dedicated_client(
     connector: &ComposerConnector,
     server_id: &str,
 ) -> Result<DaemonClient, String> {
     if server_id == connector.manager_id {
         return manager_client(connector, server_id).await;
     }
-    // Route admission checks the live registration, including during restart retries.
     DaemonClient::connect_routed(
         &connector.endpoint,
         &connector.home,
@@ -294,5 +610,228 @@ mod tests {
         assert!(check("host", 43, Some(before)).unwrap());
         assert!(!check("host", 42, None).unwrap());
         assert!(check("other", 43, Some(after)).is_err());
+    }
+
+    struct FakeClient {
+        id: u32,
+        closed: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+
+    fn fake(id: u32) -> FakeClient {
+        FakeClient {
+            id,
+            closed: std::rc::Rc::new(std::cell::Cell::new(false)),
+        }
+    }
+
+    fn is_closed(client: &FakeClient) -> bool {
+        client.closed.get()
+    }
+
+    #[test]
+    fn idle_connection_is_returned_and_reused() {
+        let pool = Mutex::new(IdlePool::<FakeClient>::default());
+        let start = time::Instant::now();
+        let client = fake(1);
+        let handle = client.closed.clone();
+        assert!(return_to_idle_pool(&pool, "host", client, start, is_closed));
+        let taken = pool
+            .lock()
+            .unwrap()
+            .take(
+                "host",
+                start + Duration::from_secs(10),
+                HOST_CLIENT_IDLE_LIMIT,
+                is_closed,
+            )
+            .expect("idle connection is reused");
+        assert_eq!(taken.id, 1);
+        assert!(!handle.get());
+        assert!(
+            pool.lock()
+                .unwrap()
+                .take(
+                    "host",
+                    start + Duration::from_secs(10),
+                    HOST_CLIENT_IDLE_LIMIT,
+                    is_closed
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn failed_connection_is_not_returned_to_the_pool() {
+        let pool = Mutex::new(IdlePool::<FakeClient>::default());
+        let start = time::Instant::now();
+        let client = fake(1);
+        client.closed.set(true);
+        assert!(!return_to_idle_pool(
+            &pool, "host", client, start, is_closed
+        ));
+        assert!(
+            pool.lock()
+                .unwrap()
+                .take("host", start, HOST_CLIENT_IDLE_LIMIT, is_closed)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn closed_idle_connection_is_discarded_on_take() {
+        let mut pool = IdlePool::<FakeClient>::default();
+        let start = time::Instant::now();
+        let client = fake(1);
+        let flag = client.closed.clone();
+        assert!(pool.put(
+            "host",
+            client,
+            start,
+            HOST_CLIENT_IDLE_LIMIT,
+            MAX_IDLE_HOST_CLIENTS,
+            is_closed
+        ));
+        flag.set(true);
+        assert!(
+            pool.take(
+                "host",
+                start + Duration::from_secs(1),
+                HOST_CLIENT_IDLE_LIMIT,
+                is_closed
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn idle_connection_expires_after_the_idle_limit() {
+        let mut pool = IdlePool::<FakeClient>::default();
+        let start = time::Instant::now();
+        assert!(pool.put(
+            "host",
+            fake(1),
+            start,
+            HOST_CLIENT_IDLE_LIMIT,
+            MAX_IDLE_HOST_CLIENTS,
+            is_closed
+        ));
+        assert!(
+            pool.take(
+                "host",
+                start + HOST_CLIENT_IDLE_LIMIT,
+                HOST_CLIENT_IDLE_LIMIT,
+                is_closed
+            )
+            .is_none()
+        );
+
+        assert!(pool.put(
+            "host",
+            fake(2),
+            start,
+            HOST_CLIENT_IDLE_LIMIT,
+            MAX_IDLE_HOST_CLIENTS,
+            is_closed
+        ));
+        assert_eq!(
+            pool.take(
+                "host",
+                start + HOST_CLIENT_IDLE_LIMIT - Duration::from_secs(1),
+                HOST_CLIENT_IDLE_LIMIT,
+                is_closed
+            )
+            .map(|client| client.id),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn expired_or_closed_entries_are_pruned_before_the_cap_applies() {
+        let mut pool = IdlePool::<FakeClient>::default();
+        let start = time::Instant::now();
+        assert!(pool.put(
+            "host",
+            fake(1),
+            start,
+            HOST_CLIENT_IDLE_LIMIT,
+            MAX_IDLE_HOST_CLIENTS,
+            is_closed
+        ));
+        let second = fake(2);
+        let flag = second.closed.clone();
+        assert!(pool.put(
+            "host",
+            second,
+            start,
+            HOST_CLIENT_IDLE_LIMIT,
+            MAX_IDLE_HOST_CLIENTS,
+            is_closed
+        ));
+        flag.set(true);
+        assert!(pool.put(
+            "host",
+            fake(3),
+            start + HOST_CLIENT_IDLE_LIMIT,
+            HOST_CLIENT_IDLE_LIMIT,
+            MAX_IDLE_HOST_CLIENTS,
+            is_closed
+        ));
+        assert_eq!(
+            pool.take(
+                "host",
+                start + HOST_CLIENT_IDLE_LIMIT + Duration::from_secs(1),
+                HOST_CLIENT_IDLE_LIMIT,
+                is_closed
+            )
+            .map(|client| client.id),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn idle_pool_keeps_at_most_two_connections_per_host() {
+        let pool = Mutex::new(IdlePool::<FakeClient>::default());
+        let start = time::Instant::now();
+        assert!(return_to_idle_pool(
+            &pool,
+            "host",
+            fake(1),
+            start,
+            is_closed
+        ));
+        assert!(return_to_idle_pool(
+            &pool,
+            "host",
+            fake(2),
+            start,
+            is_closed
+        ));
+        assert!(!return_to_idle_pool(
+            &pool,
+            "host",
+            fake(3),
+            start,
+            is_closed
+        ));
+        assert!(return_to_idle_pool(
+            &pool,
+            "other",
+            fake(4),
+            start,
+            is_closed
+        ));
+        let mut state = pool.lock().unwrap();
+        let ids = |server_id: &str, state: &mut IdlePool<FakeClient>| {
+            let mut ids: Vec<u32> = std::iter::from_fn(|| {
+                state
+                    .take(server_id, start, HOST_CLIENT_IDLE_LIMIT, is_closed)
+                    .map(|client| client.id)
+            })
+            .collect();
+            ids.sort_unstable();
+            ids
+        };
+        assert_eq!(ids("host", &mut state), vec![1, 2]);
+        assert_eq!(ids("other", &mut state), vec![4]);
     }
 }
