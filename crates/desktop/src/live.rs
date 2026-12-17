@@ -555,7 +555,11 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             }
             BridgeEvent::HostProviders { server_id, entries, config } => {
                 if state.settings_target_server_id() == Some(&server_id) {
-                    state.provider_settings.busy = false;
+                    // Snapshot reads (including pushes) never complete a write.
+                    // HostProviderChange owns the editor until the save settles.
+                    if state.provider_settings.busy {
+                        continue;
+                    }
                     match config {
                         Ok(config) => state.provider_settings.config = Some(config),
                         Err(error) => state.provider_settings.error = Some(error),
@@ -589,14 +593,12 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                             if removed {
                                 settings.select(None);
                             }
-                            if state.settings_online()
-                                && crate::state::send_host_command(
+                            if !state.settings_online()
+                                || !crate::state::send_host_command(
                                     state,
                                     BridgeCommand::FetchHostProviders { server_id },
                                 )
                             {
-                                state.provider_settings.busy = true;
-                            } else {
                                 state.provider_settings.error = Some(
                                     tr(state.settings.lang(), "ホストが利用できません").into(),
                                 );
