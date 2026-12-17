@@ -1,8 +1,9 @@
 //! Bundled macOS notifications through `UNUserNotificationCenter`, with clicks queued for the UI.
 //!
 //! Only a bundled app can post through `UNUserNotificationCenter`; anything else falls back to
-//! `osascript` in the parent module, where clicks are not delivered. A denied authorization is
-//! respected and posts nothing. The delegate is installed on the UI thread while the app starts. Rune core does
+//! `osascript` in the parent module, where clicks are not delivered. A bundled app never falls
+//! back: a denied authorization is respected and posts nothing, and delivery failures are
+//! accepted. The delegate is installed on the UI thread while the app starts. Rune core does
 //! not install a `UNUserNotificationCenter` delegate on macOS (its remote-notification hooks are
 //! iOS-only), so there is nothing to chain with.
 
@@ -47,10 +48,11 @@ fn next_identifier() -> String {
     )
 }
 
-/// Whether a bundled delivery should fall back to `osascript`. A denied authorization posts
-/// nothing; a granted authorization whose request could not be added falls back.
-fn should_fallback_osascript(granted: bool, added: bool) -> bool {
-    granted && !added
+/// Whether a delivery should fall back to `osascript`: only when the app is not bundled and
+/// `UNUserNotificationCenter` is not used. A bundled app accepts denied authorization and
+/// delivery failures without falling back.
+fn should_fallback_osascript(bundled: bool) -> bool {
+    !bundled
 }
 
 fn objc_class(name: &CStr) -> Option<&'static AnyClass> {
@@ -231,20 +233,20 @@ unsafe fn add_notification(
     }
 }
 
-/// Posts through `UNUserNotificationCenter`. Returns false when the bundle or framework classes
-/// are unavailable so the caller can fall back to `osascript` immediately; authorization and
-/// delivery failures fall back asynchronously.
+/// Posts through `UNUserNotificationCenter`. Returns false only when the app is not bundled so
+/// the caller can fall back to `osascript`. A bundled app accepts a missing native API, denied
+/// authorization and failed delivery without falling back.
 pub(super) fn post(title: &str, body: &str, target: Option<&super::NotificationTarget>) -> bool {
-    if !bundled() {
+    if should_fallback_osascript(bundled()) {
         return false;
     }
     let Some(center_class) = objc_class(c"UNUserNotificationCenter") else {
-        return false;
+        return true;
     };
     if objc_class(c"UNMutableNotificationContent").is_none()
         || objc_class(c"UNNotificationRequest").is_none()
     {
-        return false;
+        return true;
     }
     prepare();
     let title = title.to_owned();
@@ -254,16 +256,13 @@ pub(super) fn post(title: &str, body: &str, target: Option<&super::NotificationT
     unsafe {
         let center: *mut AnyObject = msg_send![center_class, currentNotificationCenter];
         if center.is_null() {
-            return false;
+            return true;
         }
         let done = RcBlock::new(move |granted: Bool, _error: *mut AnyObject| {
-            let granted = granted.as_bool();
-            let added = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                granted && add(&title, &body, target.as_ref())
-            }))
-            .unwrap_or(false);
-            if should_fallback_osascript(granted, added) {
-                super::post_osascript(&title, &body);
+            if granted.as_bool() {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    add(&title, &body, target.as_ref())
+                }));
             }
         });
         request_authorization(center, AUTH_ALERT_SOUND, &done);
@@ -325,13 +324,7 @@ unsafe fn add(title: &str, body: &str, target: Option<&super::NotificationTarget
                 added = false;
                 return;
             }
-            let fallback_title = title.to_owned();
-            let fallback_body = body.to_owned();
-            let done = RcBlock::new(move |error: *mut AnyObject| {
-                if !error.is_null() {
-                    super::post_osascript(&fallback_title, &fallback_body);
-                }
-            });
+            let done = RcBlock::new(|_error: *mut AnyObject| {});
             add_notification(center, request, &done);
         });
     }
@@ -343,11 +336,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn denied_authorization_never_falls_back_to_osascript() {
-        assert!(!should_fallback_osascript(false, false));
-        assert!(!should_fallback_osascript(false, true));
-        assert!(!should_fallback_osascript(true, true));
-        assert!(should_fallback_osascript(true, false));
+    fn only_unbundled_delivery_falls_back_to_osascript() {
+        assert!(should_fallback_osascript(false));
+        assert!(!should_fallback_osascript(true));
     }
 
     #[test]
