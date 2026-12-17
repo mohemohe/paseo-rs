@@ -71,27 +71,6 @@ impl Manager {
         })
     }
 
-    fn bound_addresses(&self) -> impl Iterator<Item = SocketAddr> {
-        self.main.into_iter().chain(self.extras())
-    }
-
-    pub fn has_port(&self, port: u16) -> bool {
-        self.bound_addresses().any(|addr| addr.port() == port)
-    }
-
-    pub fn owns_destination(&self, addresses: &[SocketAddr]) -> bool {
-        self.bound_addresses().any(|listener| {
-            let ip = listener.ip().to_canonical();
-            addresses.iter().any(|addr| {
-                let dest = addr.ip().to_canonical();
-                listener.port() == addr.port()
-                    && (ip == dest
-                        || ip.is_unspecified()
-                        || (ip.is_loopback() && (dest.is_loopback() || dest.is_unspecified())))
-            })
-        })
-    }
-
     pub async fn add(&self, address: String) {
         let extra = Arc::new(ExtraListener {
             address,
@@ -193,14 +172,10 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(manager.owns_destination(&[address]));
-        let alias = SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), address.port());
-        assert!(manager.owns_destination(&[alias]));
         let task = manager.active.read().unwrap()[0].task.abort_handle();
         manager.remove(|_| true).await;
         assert!(task.is_finished());
         assert!(manager.status().is_empty());
-        assert!(!manager.owns_destination(&[address]));
 
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
