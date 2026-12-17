@@ -27,8 +27,7 @@ impl super::ResolvedChangeRequest {
     pub(crate) fn gitea_deferred(&self, error: &str) -> bool {
         matches!(self.forge.as_str(), "gitea" | "forgejo" | "codeberg")
             && (error.starts_with("Gitea rate limit reached for ")
-                || error == "Gitea API returned HTTP 429"
-                || self.gitea_paused_until().is_some())
+                || error == "Gitea API returned HTTP 429")
     }
 }
 
@@ -497,6 +496,43 @@ esac
             std::fs::read_to_string(cli.with_extension("calls")).unwrap(),
             "repos/o/r/pulls/7/reviews/4/comments\n"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn paused_origin_only_defers_rate_limit_errors() {
+        use super::super::super::gitea::{StatusPoll, Tea};
+        use crate::services::change_requests::ResolvedChangeRequest;
+        let dir = tempfile::tempdir().unwrap();
+        let cli = super::super::fake_cli(
+            dir.path(),
+            "printf 'HTTP/1.1 429 Too Many Requests\\nretry-after: 60\\n\\n'",
+        );
+        let base = "https://deferred-450.example/prefix";
+        let poll = StatusPoll::begin(base).unwrap();
+        let tea = Tea {
+            program: &cli,
+            cwd: dir.path(),
+        };
+        assert!(
+            tea.status_read(&poll)
+                .api::<Value>("login", "/repos/o/r")
+                .is_err()
+        );
+        let cr = ResolvedChangeRequest {
+            forge: "gitea".into(),
+            url: format!("{base}/o/r/pulls/1"),
+        };
+        assert!(cr.gitea_paused_until().is_some());
+        for error in [
+            "Gitea rate limit reached for https://deferred-450.example.",
+            "Gitea API returned HTTP 429",
+        ] {
+            assert!(cr.gitea_deferred(error), "{error}");
+        }
+        for error in ["Gitea API returned HTTP 404", "tea api failed"] {
+            assert!(!cr.gitea_deferred(error), "{error}");
+        }
     }
 
     #[cfg(unix)]
