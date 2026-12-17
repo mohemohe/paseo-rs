@@ -130,6 +130,16 @@ fn humanize(name: &str) -> String {
     if trimmed.is_empty() {
         return name.into();
     }
+    // Without configured server names, Claude's mapper splits at the first separator.
+    if let Some((server, tool)) = trimmed
+        .strip_prefix("mcp__")
+        .and_then(|s| s.split_once("__"))
+        && !server.is_empty()
+        && !tool.is_empty()
+        && !speak(&tool.to_lowercase())
+    {
+        return format!("{server}.{tool}");
+    }
     if trimmed.contains([':', '.', '/']) || trimmed.contains("__") {
         return trimmed.into();
     }
@@ -510,7 +520,6 @@ mod tests {
             output: json!(null),
         };
         for name in [
-            "mcp__docs__search",
             "docs.search",
             "docs:search",
             "docs/search",
@@ -520,6 +529,37 @@ mod tests {
         }
         assert_eq!(tool_line("speak", &detail), format!("[Speak] {input}"));
         assert_eq!(tool_line("custom__search", &detail), "[custom__search]");
+    }
+
+    #[test]
+    fn claude_mcp_labels_preserve_tool_suffix_and_input() {
+        let detail = ToolCallDetail::Unknown {
+            input: json!({"q":"test"}),
+            output: Value::Null,
+        };
+        for (name, expected) in [
+            ("mcp__docs__search", r#"[docs.search] {"q":"test"}"#),
+            (
+                "mcp__Docs__search__all",
+                r#"[Docs.search__all] {"q":"test"}"#,
+            ),
+            ("mcp__docs__", "[mcp__docs__]"),
+            ("mcp____search", "[mcp____search]"),
+        ] {
+            assert_eq!(tool_line(name, &detail), expected);
+        }
+    }
+
+    #[test]
+    fn split_surrogate_in_text_output() {
+        // Node's UTF-8 stdout encoding replaces a lone surrogate with one U+FFFD.
+        for (limit, keep) in [(400, 400), (200, 197)] {
+            let prefix = "x".repeat(keep - 1);
+            assert_eq!(
+                truncate(&format!("{prefix}😀tail"), limit, keep),
+                format!("{prefix}\u{fffd}...")
+            );
+        }
     }
 
     #[test]
@@ -685,7 +725,7 @@ mod tests {
         };
         assert_eq!(
             tool_line("mcp__srv__tool", &detail),
-            format!("[mcp__srv__tool] {{\"x\":\"{}...", "😀".repeat(197))
+            format!("[srv.tool] {{\"x\":\"{}...", "😀".repeat(197))
         );
         assert_eq!(
             summary_line("Shell", &format!("a{}", "😀".repeat(100))),
