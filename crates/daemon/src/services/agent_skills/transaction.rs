@@ -1152,7 +1152,10 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let live = home.path().join("live");
         let stage = home.path().join("stage");
+        let target = home.path().join("target");
         fs::create_dir(&live).unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("keep"), "kept").unwrap();
         std::os::unix::fs::symlink("target", &stage).unwrap();
         assert_eq!(
             restore_staged_move(&stage, &live).unwrap_err().kind(),
@@ -1160,6 +1163,7 @@ mod tests {
         );
         assert!(fs::read_dir(&live).unwrap().next().is_none());
         assert_eq!(fs::read_link(&stage).unwrap(), Path::new("target"));
+        assert_eq!(fs::read(target.join("keep")).unwrap(), b"kept");
     }
 
     #[test]

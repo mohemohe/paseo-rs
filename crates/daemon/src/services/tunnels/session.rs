@@ -118,10 +118,11 @@ impl TunnelService {
         p: TunnelExposureOpenRequestPayload,
     ) {
         let request_id = p.request_id.clone();
+        let (_, permissions) = ctx.host_identity();
         let mut disconnect = ctx.disconnect_watch();
         let result = tokio::select! {
             _ = disconnect.wait_for(|v| *v) => Err(TunnelError::aborted()),
-            result = self.open(p) => result,
+            result = self.open_for(p, permissions) => result,
         };
         match result {
             Ok(exposure) => {

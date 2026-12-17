@@ -6,8 +6,8 @@ use crate::integrations::{TunnelEvent, TunnelProvider};
 use crate::router::iso8601_utc_now;
 use futures_util::future::join_all;
 use paseo_protocol::{
-    TunnelAvailability, TunnelExposure, TunnelExposureOpenRequestPayload as Request,
-    TunnelProviderInfo, TunnelState, TunnelTarget,
+    DaemonPermission, TunnelAvailability, TunnelExposure,
+    TunnelExposureOpenRequestPayload as Request, TunnelProviderInfo, TunnelState, TunnelTarget,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -47,6 +47,7 @@ struct State {
     providers: BTreeMap<String, Arc<dyn TunnelProvider>>,
     active: HashMap<String, Entry>,
     observers: HashMap<String, mpsc::UnboundedSender<TunnelExposure>>,
+    listener_check: super::network_tunnel::ListenerCheck,
     listener: Option<Listener>,
     shutdown: bool,
 }
@@ -96,6 +97,10 @@ fn http_url(url: &str) -> bool {
 }
 
 impl TunnelService {
+    pub(super) fn set_listener_check(&self, check: super::network_tunnel::ListenerCheck) {
+        self.0.lock().unwrap().listener_check = check;
+    }
+
     pub(crate) fn configure(&self, providers: Vec<Arc<dyn TunnelProvider>>, listener: Listener) {
         let mut state = self.0.lock().unwrap();
         state.listener = Some(listener);
@@ -180,9 +185,29 @@ impl TunnelService {
     }
 
     pub(crate) async fn open(&self, input: Request) -> OpenResult {
-        self.open_with_timeout(input, Duration::from_secs(30)).await
+        self.open_checked(input, None).await
     }
-    async fn open_with_timeout(&self, input: Request, timeout: Duration) -> OpenResult {
+    pub(crate) async fn open_for(
+        &self,
+        input: Request,
+        permissions: &[DaemonPermission],
+    ) -> OpenResult {
+        self.open_checked(input, Some(permissions)).await
+    }
+    async fn open_checked(
+        &self,
+        input: Request,
+        permissions: Option<&[DaemonPermission]>,
+    ) -> OpenResult {
+        self.open_with_timeout(input, Duration::from_secs(30), permissions)
+            .await
+    }
+    async fn open_with_timeout(
+        &self,
+        input: Request,
+        timeout: Duration,
+        permissions: Option<&[DaemonPermission]>,
+    ) -> OpenResult {
         let provider_id = input.provider_id.trim();
         let provider = self
             .0
@@ -213,6 +238,26 @@ impl TunnelService {
                 "Tunnel target port must be an integer between 1 and 65535 (got 0)",
             ));
         }
+        let mut target_host = host.to_owned();
+        if let Some(permissions) = permissions {
+            let check = self.0.lock().unwrap().listener_check.clone();
+            if check.exposes_privilege(permissions) {
+                match check.resolve(host, input.port).await.map_err(|_| {
+                    TunnelError::new("invalid_target", "Could not resolve tunnel target")
+                })? {
+                    super::network_tunnel::TargetResolution::DaemonListener => {
+                        return Err(TunnelError::new(
+                            "invalid_target",
+                            "Tunnel target must not be the daemon's own listener",
+                        ));
+                    }
+                    super::network_tunnel::TargetResolution::Resolved(ip) => {
+                        target_host = ip.to_string();
+                    }
+                    super::network_tunnel::TargetResolution::Literal => {}
+                }
+            }
+        }
         let id = input.id.map_or_else(
             || format!("tun_{}", uuid::Uuid::new_v4()),
             |id| id.trim().to_owned(),
@@ -228,7 +273,7 @@ impl TunnelService {
             id: id.clone(),
             provider_id: provider_id.into(),
             target: TunnelTarget {
-                host: host.into(),
+                host: target_host,
                 port: input.port,
                 label: input.label,
                 slug: input.slug,
@@ -466,7 +511,7 @@ mod tests {
     async fn timeout_closes_handle() {
         let (service, fake, request) = setup(vec![]);
         let err = service
-            .open_with_timeout(request, Duration::from_millis(25))
+            .open_with_timeout(request, Duration::from_millis(25), None)
             .await
             .unwrap_err();
         assert_eq!(err.code, "open_timeout");

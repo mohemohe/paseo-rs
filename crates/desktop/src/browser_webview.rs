@@ -38,6 +38,8 @@ pub struct WebviewSpec {
     pub init_script: String,
     /// Persistent website data store, or None for the default store.
     pub data_store_identifier: Option<[u8; 16]>,
+    /// SOCKS5 proxy on 127.0.0.1 to route the webview through, or None for direct connections.
+    pub proxy_port: Option<u16>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -415,6 +417,7 @@ mod tests {
             url: None,
             init_script: String::new(),
             data_store_identifier: None,
+            proxy_port: None,
         }
     }
 

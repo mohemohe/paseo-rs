@@ -1740,6 +1740,29 @@ fn download_transport(endpoint: &str) -> Option<paseo_client::DaemonTransport> {
     }
 }
 
+/// The listen address the bridge actually hands to `DaemonClient::connect`, including any
+/// query credentials (`password`, `daemonPort`, `ssl`). The display form strips the query,
+/// so connection-side consumers must take this value instead of the display endpoint, and
+/// it must never be printed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ConnectListen(String);
+
+impl ConnectListen {
+    pub fn new(listen: impl Into<String>) -> Self {
+        Self(listen.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for ConnectListen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ConnectListen(<redacted>)")
+    }
+}
+
 pub(crate) fn local_workspace_endpoint(endpoint: &str) -> bool {
     use paseo_client::DaemonTransport;
     match download_transport(endpoint) {
@@ -2457,6 +2480,12 @@ pub enum BridgeEvent {
         archived_agents_filter: bool,
         server_id: String,
         endpoint: String,
+        /// Actual listen string (with query credentials) used for `DaemonClient::connect`.
+        connect_listen: ConnectListen,
+        /// Whether this connection targets a daemon on this Mac (including LAN-bound daemons
+        /// launched here). Remote management connections will set this to false.
+        local_daemon: bool,
+        home: PathBuf,
     },
     DaemonRestart {
         server_id: String,
@@ -5047,6 +5076,8 @@ async fn run_bridge(
 
 struct ConnectedSession {
     endpoint: String,
+    connect_listen: ConnectListen,
+    local_daemon: bool,
     home: PathBuf,
     usage_reports: bool,
     events_client: DaemonClient,
@@ -5810,18 +5841,21 @@ fn configured_listen(lang: Lang, home: &std::path::Path) -> Result<String, Strin
     Ok(paseo_core::config::resolve_managed_listen_address(&config))
 }
 
+/// Returns the actual listen address and whether it belongs to a daemon on this Mac.
 async fn resolve_endpoint(
     lang: &LangHandle,
     options: &BridgeOptions,
     daemon: &mut DaemonLifecycle,
-) -> Result<String, ConnectFailure> {
+) -> Result<(String, bool), ConnectFailure> {
     if let Some(handle) = daemon.owned.as_ref() {
-        return Ok(handle.listen_address());
+        // Launched by this desktop process, so it always runs on this Mac.
+        return Ok((handle.listen_address(), true));
     }
 
     let home = options.home.clone();
     match published_listen(lang, home.clone()).await {
-        Ok(Some(listen)) => return Ok(listen),
+        // Published under this Mac's PASEO_HOME pid lock, so it is this Mac's daemon.
+        Ok(Some(listen)) => return Ok((listen, true)),
         Ok(None) => {}
         Err(message) => return Err(ConnectFailure::unreachable(message)),
     }
@@ -5852,11 +5886,13 @@ async fn resolve_endpoint(
             let endpoint = handle.listen_address();
             daemon.owned = Some(handle);
             daemon.restart_listen = None;
-            Ok(endpoint)
+            // Started by this desktop process, so it runs on this Mac.
+            Ok((endpoint, true))
         }
         Err(DaemonStartError::AlreadyRunning) => {
             match wait_for_published_listen(lang, home, options.connect_timeout).await {
-                Ok(Some(listen)) => Ok(listen),
+                // Published under this Mac's PASEO_HOME pid lock, so it is this Mac's daemon.
+                Ok(Some(listen)) => Ok((listen, true)),
                 Ok(None) => Err(ConnectFailure::unreachable(tr(
                     lang.get(),
                     "別のプロセスがデーモンを起動中です。まだ接続できません",
@@ -5875,7 +5911,7 @@ async fn establish_session(
     events: &Sender<BridgeEvent>,
     waker: &BridgeWaker,
 ) -> Result<Box<ConnectedSession>, ConnectFailure> {
-    let endpoint = resolve_endpoint(lang, options, daemon).await?;
+    let (endpoint, local_daemon) = resolve_endpoint(lang, options, daemon).await?;
     // Keep query credentials out of connection events and server identity.
     let display_endpoint = endpoint.split('?').next().unwrap_or_default().to_owned();
     let _ = emit(
@@ -5920,10 +5956,12 @@ async fn establish_session(
             lang: lang.clone(),
             identity: manager_identity,
             manager_id: events_client.server_info().server_id.as_str().to_owned(),
-            endpoint,
+            endpoint: endpoint.clone(),
             home: options.home.clone(),
             timeout: options.connect_timeout,
         },
+        connect_listen: ConnectListen::new(endpoint),
+        local_daemon,
         endpoint: display_endpoint,
         home: options.home.clone(),
         usage_reports: options.usage_reports,
@@ -6254,6 +6292,8 @@ async fn run_connected(
 ) -> LoopExit {
     let ConnectedSession {
         endpoint,
+        connect_listen,
+        local_daemon,
         home,
         usage_reports,
         mut events_client,
@@ -6383,6 +6423,9 @@ async fn run_connected(
             archived_agents_filter,
             server_id: directory.server_id.clone(),
             endpoint: endpoint.clone(),
+            connect_listen,
+            local_daemon,
+            home: home.clone(),
         },
     );
     let _ = emit(
