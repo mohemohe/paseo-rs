@@ -109,7 +109,9 @@ impl GitRuntimeService {
                     };
                     let login = tea.login_for_origin(&web_host);
                     let args = gitea_write_args(
-                        login.as_deref(),
+                        login
+                            .as_ref()
+                            .map(|(login, repo)| (login.as_str(), repo.as_str())),
                         &[
                             "pr",
                             "create",
@@ -219,7 +221,9 @@ impl GitRuntimeService {
                     };
                     let login = tea.login_for_origin(web_host);
                     let args = gitea_write_args(
-                        login.as_deref(),
+                        login
+                            .as_ref()
+                            .map(|(login, repo)| (login.as_str(), repo.as_str())),
                         &["pr", "merge", &number, "--style", method.as_str()],
                     );
                     tea.pr_write(&args).map_err(unknown)?;
@@ -236,10 +240,10 @@ impl GitRuntimeService {
     }
 }
 
-fn gitea_write_args<'a>(login: Option<&'a str>, args: &[&'a str]) -> Vec<&'a str> {
+fn gitea_write_args<'a>(target: Option<(&'a str, &'a str)>, args: &[&'a str]) -> Vec<&'a str> {
     let mut args = args.to_vec();
-    if let Some(login) = login {
-        args.extend(["--login", login]);
+    if let Some((login, repo)) = target {
+        args.extend(["--login", login, "--repo", repo]);
     }
     args
 }
@@ -412,21 +416,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gitea_write_args_append_selected_login() {
+    fn gitea_write_args_append_selected_login_and_repo() {
         let create = gitea_write_args(
-            Some("f"),
+            Some(("f", "o/r")),
             &["pr", "create", "--title", "T", "--head", "h", "--base", "b"],
         );
         assert_eq!(
             create,
             [
-                "pr", "create", "--title", "T", "--head", "h", "--base", "b", "--login", "f"
+                "pr", "create", "--title", "T", "--head", "h", "--base", "b", "--login", "f",
+                "--repo", "o/r"
             ]
         );
-        let merge = gitea_write_args(Some("f"), &["pr", "merge", "42", "--style", "squash"]);
+        let merge = gitea_write_args(
+            Some(("f", "o/r")),
+            &["pr", "merge", "42", "--style", "squash"],
+        );
         assert_eq!(
             merge,
-            ["pr", "merge", "42", "--style", "squash", "--login", "f"]
+            [
+                "pr", "merge", "42", "--style", "squash", "--login", "f", "--repo", "o/r"
+            ]
         );
         assert_eq!(gitea_write_args(None, &["pr", "merge"]), ["pr", "merge"]);
     }

@@ -263,12 +263,14 @@ impl Tea<'_> {
         self.login_with_origin(host, base).map(|(name, _)| name)
     }
 
-    pub(crate) fn login_for_origin(&self, host: &str) -> Option<String> {
+    pub(crate) fn login_for_origin(&self, host: &str) -> Option<(String, String)> {
         let remote =
             super::snapshot::GitCli::new(self.cwd).stdout(&["remote", "get-url", "origin"]);
-        self.login_with_remote(host, remote.as_deref())
+        let remote = remote.as_deref()?;
+        let project = super::forge::gitea_repo(remote)?;
+        self.login_with_remote(host, Some(remote))
             .ok()
-            .map(|(name, _)| name)
+            .map(|(name, _)| (name, project))
     }
 
     fn login_with_origin(
@@ -1160,22 +1162,38 @@ pub(super) fn checkout_target(
         Some((url, base, project, remote_host))
     });
     let (pr, branch, base_ref, selected_remote) = if base.is_some() {
-        let project = super::forge::gitea_repo(remote).ok_or("Invalid Gitea origin")?;
+        let origin_project = super::forge::gitea_repo(remote).ok_or("Invalid Gitea origin")?;
         let origin_host = parse_git_remote_location(remote)
             .map(|location| location.host)
             .unwrap_or_else(|| host.to_owned());
         let origin_base = base.unwrap_or_default();
-        let mut candidates = Vec::new();
-        if let Some((url, remote_base, project, remote_host)) = upstream {
-            candidates.push(("upstream", url, remote_base, project, remote_host));
-        }
-        candidates.push((
+        // Only prefer upstream first when the origin repository reports it as
+        // the fork parent; an unrelated `upstream` remote must not win.
+        let upstream_is_parent = upstream.as_ref().is_some_and(|(_, _, project, _)| {
+            let Some((owner, repo)) = origin_project.split_once('/') else {
+                return false;
+            };
+            tea.login(&origin_host, Some(&origin_base))
+                .ok()
+                .and_then(|login| read.api::<Value>(&login, &repo_path(owner, repo)).ok())
+                .and_then(|metadata| metadata["parent"]["full_name"].as_str().map(str::to_owned))
+                .is_some_and(|parent| parent.eq_ignore_ascii_case(project))
+        });
+        let origin_entry = (
             "origin",
             remote.to_owned(),
             origin_base,
-            project,
+            origin_project,
             origin_host,
-        ));
+        );
+        let upstream_entry = upstream.map(|(url, remote_base, project, remote_host)| {
+            ("upstream", url, remote_base, project, remote_host)
+        });
+        let candidates = match (upstream_is_parent, upstream_entry) {
+            (true, Some(upstream)) => vec![upstream, origin_entry],
+            (_, Some(upstream)) => vec![origin_entry, upstream],
+            (_, None) => vec![origin_entry],
+        };
         let mut resolved = None;
         let mut login_error = false;
         let mut api_error = None;
@@ -1413,7 +1431,10 @@ esac
             program: &program,
             cwd: dir.path(),
         };
-        assert_eq!(tea.login_for_origin("h").as_deref(), Some("f"));
+        assert_eq!(
+            tea.login_for_origin("h"),
+            Some(("f".to_string(), "o/r".to_string()))
+        );
         let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
         assert_eq!(calls.lines().collect::<Vec<_>>(), ["login list -o json"]);
     }
@@ -1572,6 +1593,7 @@ esac
 echo "$*" >> calls
 case "$*" in
   "login list -o json") printf '[{"name":"alice","url":"https://forge.example"}]\n';;
+  "api --login alice -i repos/forker/app") printf '{"parent":{"full_name":"acme/app"}}\n';;
   "api --login alice -i repos/acme/app/pulls/42") printf '{"head":{"ref":"feature","repo":{"id":2,"owner":{"login":"forker"},"ssh_url":"git@forge.example:forker/app.git","html_url":"https://forge.example/forker/app"}},"base":{"ref":"main","repo":{"id":1}},"flow":0}\n';;
   *) exit 1;;
 esac
@@ -1610,6 +1632,74 @@ esac
             "{calls}"
         );
         assert!(!calls.contains("repos/forker/app/pulls/42"), "{calls}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn checkout_target_prefers_origin_when_upstream_is_not_parent() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(dir.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(
+            dir.path().join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://forge.example/forker/app.git\n[remote \"upstream\"]\n\turl = https://forge.example/acme/app.git\n",
+        )
+        .unwrap();
+        let program = dir.path().join("tea");
+        fs::write(
+            &program,
+            r#"#!/bin/sh
+echo "$*" >> calls
+case "$*" in
+  "login list -o json") printf '[{"name":"alice","url":"https://forge.example"}]\n';;
+  "api --login alice -i repos/forker/app") printf '{"full_name":"forker/app"}\n';;
+  "api --login alice -i repos/forker/app/pulls/42") printf '{"head":{"ref":"feature","repo":{"id":2,"owner":{"login":"forker"},"ssh_url":"git@forge.example:forker/app.git","html_url":"https://forge.example/forker/app"}},"base":{"ref":"main","repo":{"id":2}},"flow":0}\n';;
+  "api --login alice -i repos/acme/app/pulls/42") printf '{"head":{"ref":"upstream-feature","repo":{"id":1,"owner":{"login":"acme"}}},"base":{"ref":"main","repo":{"id":1}},"flow":0}\n';;
+  *) exit 1;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let target = checkout_target(
+            &program,
+            dir.path(),
+            "gitea",
+            "forge.example",
+            "https://forge.example/forker/app.git",
+            42,
+            None,
+        )
+        .unwrap();
+        assert_eq!(target.head_ref, "feature");
+        assert_eq!(target.base_ref, "main");
+        assert_eq!(
+            target
+                .checkout_refs
+                .iter()
+                .map(|r| (r.remote_name.as_deref(), r.remote_ref.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (Some("origin"), "refs/pull/42/head"),
+                (Some("origin"), "refs/heads/feature"),
+                (Some("upstream"), "refs/pull/42/head"),
+            ]
+        );
+        let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert!(
+            calls
+                .lines()
+                .any(|line| line == "api --login alice -i repos/forker/app/pulls/42"),
+            "{calls}"
+        );
+        assert!(!calls.contains("repos/acme/app/pulls/42"), "{calls}");
     }
 
     #[test]
