@@ -634,6 +634,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             }
             BridgeEvent::ConnectionChanged(status) => {
                 let connected = matches!(status, ConnectionStatus::Connected { .. });
+                if connected && !matches!(state.connection, ConnectionStatus::Connected { .. }) {
+                    state.compose.markdown_images.retry_failed_web_images();
+                }
                 let disconnected_reason = match &status {
                     ConnectionStatus::Disconnected { reason } => Some(reason.clone()),
                     _ => None,

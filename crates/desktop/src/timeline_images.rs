@@ -24,7 +24,7 @@ struct Cache {
     versions: HashMap<u64, u64>,
     decoder: Option<Sender<ImageJob>>,
     downloader: Option<Sender<ImageJob>>,
-    failed_urls: HashSet<String>,
+    failed_urls: HashMap<String, HashSet<u64>>,
 }
 
 #[derive(Eq, PartialEq, Hash)]
@@ -194,6 +194,15 @@ impl Images {
             .unwrap_or_default()
     }
 
+    pub(crate) fn retry_failed_web_images(&self) {
+        let mut cache = self.0.borrow_mut();
+        for replies in std::mem::take(&mut cache.failed_urls).into_values() {
+            for reply in replies {
+                *cache.versions.entry(reply).or_default() += 1;
+            }
+        }
+    }
+
     pub(crate) fn resolver(
         &self,
         reply_id: u64,
@@ -213,7 +222,8 @@ impl Images {
             let key = if let Some(data) = data {
                 Source::Data(Sha256::digest(data.as_bytes()).into())
             } else if file_links::is_web_link(src) {
-                if images.0.borrow().failed_urls.contains(src) {
+                if let Some(replies) = images.0.borrow_mut().failed_urls.get_mut(src) {
+                    replies.insert(reply_id);
                     return None;
                 }
                 Source::Web(src.to_owned())
@@ -296,7 +306,7 @@ impl Images {
             }
             matches!(&request.load, Load::Decoding(image) if image.is_ready())
         }) {
-            for reply in request.replies {
+            for &reply in &request.replies {
                 *versions.entry(reply).or_default() += 1;
             }
             changed = true;
@@ -308,7 +318,7 @@ impl Images {
             if image.is_none()
                 && let Source::Web(url) = key
             {
-                failed_urls.insert(url);
+                failed_urls.insert(url, request.replies);
                 continue;
             }
             finished.push_back((key, image));
@@ -410,6 +420,29 @@ fn file_requests_deduplicate_within_one_daemon_and_directory() {
     }
     assert!(first("x.png").is_none());
     assert!(rx.try_recv().is_err(), "a failed read stays a glyph");
+}
+
+#[test]
+fn failed_web_images_retry_after_reconnect() {
+    let state = crate::State::default();
+    let images = &state.compose.markdown_images;
+    let (tx, rx) = mpsc::channel();
+    images.0.borrow_mut().downloader = Some(tx);
+    let resolve = images.resolver(1, None, "", &state);
+    let url = "https://host/image.png";
+    assert!(resolve(url).is_some());
+    rx.try_recv().unwrap().1.send(None);
+    assert!(images.poll(&state.compose.image_cache));
+    let version = images.version(1);
+    assert!(resolve(url).is_none());
+    assert!(images.resolver(2, None, "", &state)(url).is_none());
+    assert!(rx.try_recv().is_err());
+
+    images.retry_failed_web_images();
+    assert!(images.version(1) > version);
+    assert_eq!(images.version(2), 1);
+    assert!(resolve(url).is_some());
+    assert_eq!(rx.try_recv().unwrap().0, url);
 }
 
 #[test]
