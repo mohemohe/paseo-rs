@@ -334,7 +334,9 @@ mod tests {
         Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0))
     }
 
-    fn remote_sends(received: &Receiver<BridgeCommand>) -> Vec<(String, String, String, u64)> {
+    fn remote_sends(
+        received: &Receiver<BridgeCommand>,
+    ) -> Vec<(String, String, String, u64, String)> {
         received
             .try_iter()
             .filter_map(|command| match command {
@@ -343,7 +345,8 @@ mod tests {
                     agent_id,
                     text,
                     request_id,
-                } => Some((server_id, agent_id, text, request_id)),
+                    message_id,
+                } => Some((server_id, agent_id, text, request_id, message_id)),
                 _ => None,
             })
             .collect()
@@ -523,6 +526,115 @@ mod tests {
         );
         state.open_remote_agent("remote", "agent-other");
         assert!(state.remote_agent.as_ref().unwrap().draft.text.is_empty());
+    }
+
+    #[test]
+    fn remote_agent_composer_retry_reuses_message_id_only_for_unchanged_content() {
+        let (mut state, received, _events) = remote_state(false);
+        state
+            .remote_agent
+            .as_mut()
+            .unwrap()
+            .draft
+            .replace_text("hello");
+
+        // A failed send keeps its message id for an unchanged retry.
+        state.send_remote_message();
+        let first = remote_sends(&received);
+        assert_eq!(first.len(), 1, "{first:?}");
+        let first_id = first[0].4.clone();
+        assert!(!first_id.is_empty());
+        state.apply_remote_message_sent(
+            "remote".into(),
+            "agent-review".into(),
+            first[0].3,
+            Err("timeout".into()),
+        );
+        state.send_remote_message();
+        let second = remote_sends(&received);
+        assert_eq!(second.len(), 1, "{second:?}");
+        assert_eq!(second[0].4, first_id);
+        state.apply_remote_message_sent(
+            "remote".into(),
+            "agent-review".into(),
+            second[0].3,
+            Err("timeout".into()),
+        );
+
+        // Changed content gets a new message id, which a retry of that content reuses.
+        state
+            .remote_agent
+            .as_mut()
+            .unwrap()
+            .draft
+            .replace_text("hello again");
+        state.send_remote_message();
+        let third = remote_sends(&received);
+        assert_eq!(third.len(), 1, "{third:?}");
+        let third_id = third[0].4.clone();
+        assert_ne!(third_id, first_id);
+        state.apply_remote_message_sent(
+            "remote".into(),
+            "agent-review".into(),
+            third[0].3,
+            Err("timeout".into()),
+        );
+        state.send_remote_message();
+        let fourth = remote_sends(&received);
+        assert_eq!(fourth.len(), 1, "{fourth:?}");
+        assert_eq!(fourth[0].4, third_id);
+
+        // A successful send forgets the id; sending the same text again starts fresh.
+        state.apply_remote_message_sent(
+            "remote".into(),
+            "agent-review".into(),
+            fourth[0].3,
+            Ok(()),
+        );
+        state
+            .remote_agent
+            .as_mut()
+            .unwrap()
+            .draft
+            .replace_text("hello again");
+        state.send_remote_message();
+        let fifth = remote_sends(&received);
+        assert_eq!(fifth.len(), 1, "{fifth:?}");
+        assert_ne!(fifth[0].4, third_id);
+        assert_ne!(fifth[0].4, first_id);
+    }
+
+    #[test]
+    fn remote_agent_message_ids_are_per_agent() {
+        let (mut state, received, _events) = remote_state(false);
+        state
+            .remote_agent
+            .as_mut()
+            .unwrap()
+            .draft
+            .replace_text("hello");
+        state.send_remote_message();
+        let first = remote_sends(&received);
+        assert_eq!(first.len(), 1, "{first:?}");
+        let first_id = first[0].4.clone();
+        state.apply_remote_message_sent(
+            "remote".into(),
+            "agent-review".into(),
+            first[0].3,
+            Err("timeout".into()),
+        );
+
+        state.open_remote_agent("remote", "agent-other");
+        state
+            .remote_agent
+            .as_mut()
+            .unwrap()
+            .draft
+            .replace_text("hello");
+        state.send_remote_message();
+        let other = remote_sends(&received);
+        assert_eq!(other.len(), 1, "{other:?}");
+        assert_ne!(other[0].4, first_id);
     }
 
     #[test]

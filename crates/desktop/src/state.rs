@@ -823,6 +823,13 @@ pub(crate) struct RemoteAgentView {
     pub send_error: Option<String>,
 }
 
+/// A failed remote send: retrying the same content reuses its message id so the daemon
+/// answers from its receipt instead of delivering the prompt twice (#525).
+struct RemoteResend {
+    text: String,
+    message_id: String,
+}
+
 #[derive(Default)]
 pub(crate) struct HistoryControls {
     pub archived_tabs: BTreeMap<String, ArchivedTab>,
@@ -1720,6 +1727,8 @@ pub struct State {
     pub(crate) remote_agent: Option<RemoteAgentView>,
     /// Composer text of remote agents kept across view changes, by `(server_id, agent_id)`.
     remote_drafts: BTreeMap<(String, String), String>,
+    /// The text and message id of the last failed remote send, by `(server_id, agent_id)`.
+    remote_resends: BTreeMap<(String, String), RemoteResend>,
     next_remote_request: u64,
     /// A refresh asked for while a remote read was in flight, run once when it ends (#528).
     remote_agent_refresh_pending: bool,
@@ -2149,6 +2158,7 @@ impl Default for State {
             history_controls: Default::default(),
             remote_agent: None,
             remote_drafts: BTreeMap::new(),
+            remote_resends: BTreeMap::new(),
             next_remote_request: 0,
             remote_agent_refresh_pending: false,
             sidebar_archived: Vec::new(),
@@ -2228,6 +2238,7 @@ impl State {
         self.composer_drafts.clear();
         self.composer_owner = None;
         self.remote_drafts.clear();
+        self.remote_resends.clear();
         self.pending_permission = None;
         self.permission_responses.clear();
         self.permission_drafts.clear();
@@ -3366,6 +3377,18 @@ impl State {
         }
         self.next_remote_request = self.next_remote_request.wrapping_add(1);
         let request_id = self.next_remote_request;
+        let key = (server_id.clone(), agent_id.clone());
+        let message_id = match self.remote_resends.get(&key) {
+            Some(resend) if resend.text == text => resend.message_id.clone(),
+            _ => composer::client_message_id(),
+        };
+        self.remote_resends.insert(
+            key,
+            RemoteResend {
+                text: text.clone(),
+                message_id: message_id.clone(),
+            },
+        );
         let sent = self.bridge_commands.as_ref().is_some_and(|commands| {
             commands
                 .send(crate::bridge::BridgeCommand::SendRemoteMessage {
@@ -3373,6 +3396,7 @@ impl State {
                     agent_id,
                     text,
                     request_id,
+                    message_id,
                 })
                 .is_ok()
         });
@@ -3422,8 +3446,9 @@ impl State {
         let key = (server_id, agent_id);
         match failed_draft {
             None => {
-                // Only an accepted send clears the stored draft (#526).
+                // Only an accepted send clears the stored draft (#526) and message id.
                 self.remote_drafts.remove(&key);
+                self.remote_resends.remove(&key);
                 self.refresh_remote_agent();
             }
             Some(draft) => {
