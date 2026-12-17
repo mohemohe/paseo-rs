@@ -1,8 +1,9 @@
 //! Read-only detail view for an agent on another connected host (upstream's
-//! `/h/{serverId}/agent/{agentId}` route). It shows the fetched timeline without a composer,
-//! permissions or any other mutation; Back returns to the previous workspace view.
+//! `/h/{serverId}/agent/{agentId}` route). It shows the fetched timeline with a plain-text
+//! message box; Back returns to the previous workspace view.
 
-use rune::{El, col, icon, row, spacer, text};
+use rune::{El, Key, KeyEvent, Tx, col, icon, row, spacer, text};
+use rune_kit::TextArea;
 
 use crate::i18n::{Lang, tr, trf};
 use crate::state::{RemoteAgentView, State};
@@ -108,8 +109,15 @@ pub(crate) fn panel(
     if let Some(error) = &view.error {
         body.push_child(remote_error(lang, error, t));
     }
+    let mut content = col()
+        .key("remote-agent-content")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .items_center();
     if view.loading && view.session.timeline.is_empty() {
-        body.push_child(col().key("remote-agent-loading").grow(1.0).center().child(
+        content.push_child(col().key("remote-agent-loading").grow(1.0).center().child(
             session::history_spinner(
                 "remote-agent-spinner".to_owned(),
                 tr(lang, "リモートエージェントを読み込み中"),
@@ -120,7 +128,7 @@ pub(crate) fn panel(
         if view.has_older && view.start_cursor.is_some() {
             let loading_label = tr(lang, "読み込み中…");
             let load_label = tr(lang, "以前の項目を読み込む");
-            body.push_child(row().w_full().center().pt(8.0).child(action_button(
+            content.push_child(row().w_full().center().pt(8.0).child(action_button(
                 "remote-agent-load-older",
                 if view.loading {
                     loading_label
@@ -136,7 +144,7 @@ pub(crate) fn panel(
         }
         if view.session.timeline.is_empty() {
             if !view.loading && view.error.is_none() {
-                body.push_child(
+                content.push_child(
                     text(tr(lang, "タイムラインに項目がありません"))
                         .key("remote-agent-empty")
                         .mt(24.0)
@@ -145,7 +153,7 @@ pub(crate) fn panel(
                 );
             }
         } else {
-            body.push_child(session::session_content(
+            content.push_child(session::session_content(
                 state,
                 &view.session,
                 t,
@@ -159,6 +167,8 @@ pub(crate) fn panel(
             ));
         }
     }
+    body.push_child(content);
+    body.push_child(remote_composer(state, view, t));
     col()
         .key("remote-agent-view")
         .role("region")
@@ -172,6 +182,77 @@ pub(crate) fn panel(
         .child(header)
         .child(body)
         .on_escape(|state: &mut State, _| state.close_remote_agent())
+}
+
+/// Intercept Mod+Enter before TextArea handles plain Enter, as the main composer does.
+fn remote_composer_key_preview(state: &mut State, event: &KeyEvent, _tx: &mut Tx) -> bool {
+    if matches!(event.key, Key::Enter) && (event.mods.cmd || event.mods.ctrl) && !event.mods.shift {
+        state.send_remote_message();
+        return true;
+    }
+    false
+}
+
+fn remote_composer(state: &State, view: &RemoteAgentView, t: &Theme) -> El {
+    let lang = state.settings.lang();
+    let kit = crate::theme::composer_kit(t.dark);
+    let placeholder = tr(lang, "リモートエージェントにメッセージを入力");
+    let send_label = tr(lang, "送信する");
+    let input = TextArea::new(&view.draft)
+        .plain()
+        .auto_grow(1, 6)
+        .width(None)
+        .placeholder(placeholder)
+        .label(placeholder)
+        .read_only(view.sending)
+        .return_inserts_newline(
+            state.settings.send_shortcut == crate::preferences::SendShortcut::ModEnter,
+        )
+        .on_key_preview(remote_composer_key_preview)
+        .on_edit(|state: &mut State| state.remote_draft_mut())
+        .on_submit(|state: &mut State, _tx| state.send_remote_message())
+        .build(&kit)
+        .key("remote-agent-input")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0);
+    let can_send = !view.sending && !view.draft.text.trim().is_empty();
+    let mut column = col().w_full().gap(6.0);
+    if let Some(error) = &view.send_error {
+        column.push_child(
+            text(error.clone())
+                .key("remote-agent-send-error")
+                .role("alert")
+                .label(error.clone())
+                .font(type_scale::sm())
+                .color(t.status_danger)
+                .wrap(),
+        );
+    }
+    column.push_child(content_width(
+        row()
+            .key("remote-agent-composer")
+            .role("form")
+            .label(placeholder)
+            .w_full()
+            .items_end()
+            .gap(8.0)
+            .padding(8.0)
+            .fill(t.surface1)
+            .border(1.0, t.border)
+            .radius(16.0)
+            .child(input)
+            .child(action_button(
+                "remote-agent-send",
+                send_label,
+                send_label,
+                can_send,
+                t.surface3,
+                t.foreground,
+                |state, _| state.send_remote_message(),
+            )),
+    ));
+    col().w_full().px(16.0).pb(16.0).pt(8.0).child(column)
 }
 
 fn remote_error(lang: Lang, message: &str, t: &Theme) -> El {
@@ -210,4 +291,196 @@ fn remote_error(lang: Lang, message: &str, t: &Theme) -> El {
                 |state, _| state.retry_remote_agent(),
             ))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::bridge::{BridgeCommand, BridgeEvent};
+    use crate::state::{AgentSession, ConnectionStatus, RemoteAgentView, State};
+    use rune::{Env, Key, KeyEvent, Mods, Runtime};
+    use std::sync::mpsc::{Receiver, Sender, channel};
+
+    fn remote_state(loading: bool) -> (State, Receiver<BridgeCommand>, Sender<BridgeEvent>) {
+        let (commands, received) = channel();
+        let (events, events_rx) = channel();
+        let mut state = State::default();
+        state.live_mode = true;
+        state.bridge_commands = Some(commands);
+        state.bridge_events = Some(events_rx);
+        state.connection = ConnectionStatus::Connected {
+            endpoint: "test".into(),
+        };
+        state.remote_agent = Some(RemoteAgentView {
+            server_id: "remote".into(),
+            agent_id: "agent-review".into(),
+            host_label: "Build".into(),
+            request_id: 1,
+            loading,
+            pending_before: None,
+            error: None,
+            session: AgentSession::default(),
+            start_cursor: None,
+            has_older: false,
+            loaded_older: false,
+            draft: rune::TextEdit::new(""),
+            sending: false,
+            send_request_id: 0,
+            send_error: None,
+        });
+        (state, received, events)
+    }
+
+    fn runtime(state: State) -> Runtime<State> {
+        Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0))
+    }
+
+    fn remote_sends(received: &Receiver<BridgeCommand>) -> Vec<(String, String, String, u64)> {
+        received
+            .try_iter()
+            .filter_map(|command| match command {
+                BridgeCommand::SendRemoteMessage {
+                    server_id,
+                    agent_id,
+                    text,
+                    request_id,
+                } => Some((server_id, agent_id, text, request_id)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn poll(rt: &mut Runtime<State>) {
+        rt.update(|state, tx| {
+            crate::live::poll(state, 0.0, tx);
+        });
+        rt.frame(0.016);
+    }
+
+    #[test]
+    fn remote_agent_composer_sends_by_enter_and_refreshes_on_success() {
+        let (state, received, events) = remote_state(false);
+        let mut rt = runtime(state);
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.focus("remote-agent-input", false));
+        rt.frame(0.01);
+        rt.key(KeyEvent::from(Key::Text("hello".into())));
+        rt.frame(0.02);
+        // Shift+Enter inserts a newline instead of sending.
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.03);
+        rt.key(KeyEvent::from(Key::Text("world".into())));
+        rt.frame(0.04);
+        assert!(remote_sends(&received).is_empty());
+        rt.key(KeyEvent::from(Key::Enter));
+        rt.frame(0.05);
+        let sends = remote_sends(&received);
+        assert_eq!(sends.len(), 1, "{sends:?}");
+        assert_eq!(sends[0].0, "remote");
+        assert_eq!(sends[0].1, "agent-review");
+        assert_eq!(sends[0].2, "hello\nworld");
+        let view = rt.state.remote_agent.as_ref().unwrap();
+        assert!(view.sending);
+        assert_eq!(view.draft.text, "hello\nworld");
+        // Enter while the send is in flight does not send twice.
+        rt.key(KeyEvent::from(Key::Enter));
+        rt.frame(0.06);
+        assert!(remote_sends(&received).is_empty());
+        events
+            .send(BridgeEvent::RemoteMessageSent {
+                server_id: "remote".into(),
+                agent_id: "agent-review".into(),
+                request_id: sends[0].3,
+                result: Ok(()),
+            })
+            .unwrap();
+        poll(&mut rt);
+        let view = rt.state.remote_agent.as_ref().unwrap();
+        assert!(!view.sending);
+        assert!(view.draft.text.is_empty());
+        assert!(view.send_error.is_none());
+        let commands: Vec<_> = received.try_iter().collect();
+        assert!(
+            commands.iter().any(|command| matches!(
+                command,
+                BridgeCommand::FetchRemoteAgent {
+                    server_id,
+                    agent_id,
+                    before: None,
+                    ..
+                } if server_id == "remote" && agent_id == "agent-review"
+            )),
+            "{commands:?}"
+        );
+    }
+
+    #[test]
+    fn remote_agent_composer_follows_mod_enter_shortcut() {
+        let (mut state, received, _events) = remote_state(false);
+        state.settings.send_shortcut = crate::preferences::SendShortcut::ModEnter;
+        let mut rt = runtime(state);
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.focus("remote-agent-input", false));
+        rt.frame(0.01);
+        rt.key(KeyEvent::from(Key::Text("hello".into())));
+        rt.frame(0.02);
+        rt.key(KeyEvent::from(Key::Enter));
+        rt.frame(0.03);
+        assert!(remote_sends(&received).is_empty());
+        assert_eq!(
+            rt.state.remote_agent.as_ref().unwrap().draft.text,
+            "hello\n"
+        );
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        rt.frame(0.04);
+        let sends = remote_sends(&received);
+        assert_eq!(sends.len(), 1, "{sends:?}");
+        assert_eq!(sends[0].2, "hello");
+    }
+
+    #[test]
+    fn remote_agent_composer_send_button_keeps_draft_and_shows_failure() {
+        let (state, received, events) = remote_state(false);
+        let mut rt = runtime(state);
+        rt.frame(0.0);
+        rt.state
+            .remote_agent
+            .as_mut()
+            .unwrap()
+            .draft
+            .replace_text("hello");
+        rt.frame(0.01);
+        rt.click("remote-agent-send");
+        let sends = remote_sends(&received);
+        assert_eq!(sends.len(), 1, "{sends:?}");
+        assert_eq!(sends[0].0, "remote");
+        assert_eq!(sends[0].1, "agent-review");
+        assert_eq!(sends[0].2, "hello");
+        events
+            .send(BridgeEvent::RemoteMessageSent {
+                server_id: "remote".into(),
+                agent_id: "agent-review".into(),
+                request_id: sends[0].3,
+                result: Err("offline".into()),
+            })
+            .unwrap();
+        poll(&mut rt);
+        let view = rt.state.remote_agent.as_ref().unwrap();
+        assert!(!view.sending);
+        assert_eq!(view.draft.text, "hello");
+        assert_eq!(view.send_error.as_deref(), Some("offline"));
+        assert!(rt.find("remote-agent-send-error").is_some());
+        assert!(remote_sends(&received).is_empty());
+    }
 }

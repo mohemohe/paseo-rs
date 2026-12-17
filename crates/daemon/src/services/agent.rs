@@ -1077,10 +1077,17 @@ impl AgentService {
                 let progress = (request.subscribe == Some(true)).then(|| ctx.outbound());
                 let service = self.clone();
                 let publisher = self.inner.workspace_updates.clone();
+                let connection = ctx.clone();
                 let result = self
                     .run_creation_task(async move {
                         publisher
-                            .create_standalone_agent(service, request, progress, None)
+                            .create_standalone_agent(
+                                service,
+                                request,
+                                progress,
+                                None,
+                                Some(connection),
+                            )
                             .await
                     })
                     .await;
@@ -1099,24 +1106,26 @@ impl AgentService {
                     Err(error) => self.send_create_error(ctx, &request_id, error).await,
                 }
             }
-            AgentCreateReplyKind::Legacy => match self.start_creation(request, None).await {
-                Ok(AgentLaunch { snapshot, .. }) => {
-                    Self::send_agent_status_reply(
-                        ctx,
-                        AgentCreatedStatusPayload {
-                            status: AgentCreatedStatusLiteral,
-                            agent_id: snapshot.id.clone(),
-                            request_id,
-                            agent: Box::new(snapshot),
-                        },
-                    )
-                    .await;
+            AgentCreateReplyKind::Legacy => {
+                match self.start_creation(request, None, Some(ctx.clone())).await {
+                    Ok(AgentLaunch { snapshot, .. }) => {
+                        Self::send_agent_status_reply(
+                            ctx,
+                            AgentCreatedStatusPayload {
+                                status: AgentCreatedStatusLiteral,
+                                agent_id: snapshot.id.clone(),
+                                request_id,
+                                agent: Box::new(snapshot),
+                            },
+                        )
+                        .await;
+                    }
+                    Err(error) => {
+                        self.send_legacy_create_error(ctx, &request_id, error, "unknown")
+                            .await
+                    }
                 }
-                Err(error) => {
-                    self.send_legacy_create_error(ctx, &request_id, error, "unknown")
-                        .await
-                }
-            },
+            }
         }
     }
 
@@ -1188,11 +1197,12 @@ impl AgentService {
         &self,
         request: AgentCreateRequest,
         workspace_prompt: Option<workspace_create::WorkspacePrompt>,
+        connection: Option<SessionContext>,
     ) -> Result<AgentLaunch, String> {
         let service = self.clone();
         self.run_creation_task(async move {
             service
-                .launch_agent(request, workspace_prompt, None, None)
+                .launch_agent(request, workspace_prompt, None, None, connection)
                 .await
                 .map_err(|error| error.message)
         })
@@ -1223,7 +1233,7 @@ impl AgentService {
         let publisher = self.inner.workspace_updates.clone();
         self.run_creation_task(async move {
             publisher
-                .create_standalone_agent(service, request, None, runtime_cwd)
+                .create_standalone_agent(service, request, None, runtime_cwd, None)
                 .await
         })
         .await
@@ -1295,6 +1305,7 @@ impl AgentService {
         mut request: AgentCreateRequest,
         receipt: WorkspaceAgentReceipt,
         mut runtime_cwd: Option<String>,
+        connection: Option<SessionContext>,
     ) -> Result<AgentLaunch, AgentLaunchError> {
         let mut parent_workspace = None;
         if let Some(id) = request
@@ -1355,7 +1366,13 @@ impl AgentService {
         }
         let prepared = workspace_create::WorkspacePrompt { prompt, receipt };
         let agent = self
-            .launch_agent(request, Some(prepared), runtime_cwd, parent_workspace)
+            .launch_agent(
+                request,
+                Some(prepared),
+                runtime_cwd,
+                parent_workspace,
+                connection,
+            )
             .await?;
         // A failed initial dispatch still leaves a registered agent. The receipt
         // stays at the prompt boundary so it cannot be sent again on retry.
@@ -1371,10 +1388,17 @@ impl AgentService {
         prepared: Option<workspace_create::WorkspacePrompt>,
         runtime_cwd: Option<String>,
         parent_workspace: Option<String>,
+        connection: Option<SessionContext>,
     ) -> Result<AgentLaunch, AgentLaunchError> {
         if let Some(target) = request.worktree.clone() {
             return self
-                .create_agent_in_new_worktree(request, target, prepared, parent_workspace)
+                .create_agent_in_new_worktree(
+                    request,
+                    target,
+                    prepared,
+                    parent_workspace,
+                    connection,
+                )
                 .await;
         }
         let (mut resolved, _creation) =
@@ -1447,6 +1471,7 @@ impl AgentService {
         target: CreateAgentWorktreeTarget,
         prepared: Option<workspace_create::WorkspacePrompt>,
         parent_workspace: Option<String>,
+        connection: Option<SessionContext>,
     ) -> Result<AgentLaunch, AgentLaunchError> {
         let workspace_id = paseo_core::registry::generate_workspace_id();
         let _creation = self.inner.workspace_updates.creation_guard(&workspace_id);
@@ -1477,16 +1502,39 @@ impl AgentService {
         if created.is_err() {
             rollback_agent_worktree(self.inner.clone(), provisioned).await;
         } else {
-            self.inner
-                .workspace_updates
-                .schedule_naming(&provisioned.workspace.workspace_id, seed, true, None)
-                .await;
+            self.schedule_agent_worktree_naming(
+                connection.as_ref(),
+                &provisioned.workspace.workspace_id,
+                &provisioned.workspace.cwd,
+                seed,
+            )
+            .await;
             self.inner
                 .workspace_updates
                 .schedule_worktree_setup(&provisioned.workspace.workspace_id)
                 .await;
         }
         created.map_err(Into::into)
+    }
+
+    /// Upstream schedules naming for an agent-created worktree with the
+    /// requesting connection's `currentSelection` (`getFocusedAgentSelectionForCwd`
+    /// for the new workspace cwd).
+    async fn schedule_agent_worktree_naming(
+        &self,
+        connection: Option<&SessionContext>,
+        workspace_id: &str,
+        cwd: &str,
+        seed: Option<super::workspace::naming::Seed>,
+    ) {
+        let selection = match connection {
+            Some(connection) => self.focused_generation_selection(connection, cwd).await,
+            None => None,
+        };
+        self.inner
+            .workspace_updates
+            .schedule_naming(workspace_id, seed, true, selection)
+            .await;
     }
 
     async fn create_agent_in_workspace(
@@ -1665,7 +1713,8 @@ impl AgentService {
                 other => other.to_string(),
             })?;
         let spec = launcher
-            .build_spec(&launch_options)
+            .build_spec_blocking(&launch_options)
+            .await
             .map_err(|error| format!("Failed to build Claude launch command: {error}"))?;
         // The initial prompt's uploaded images are read before anything starts.
         let (mut initial_prompt, receipt) = match workspace_prompt {
@@ -8329,6 +8378,77 @@ mod tests {
         );
         assert!(focused_agent_selection(Some(&record), "/tmp/other").is_none());
         assert!(focused_agent_selection(None, "/tmp/repo").is_none());
+    }
+
+    #[tokio::test]
+    async fn agent_worktree_naming_receives_the_connection_focused_selection() {
+        let home = tempfile::tempdir().unwrap();
+        let inner = test_inner(home.path(), default_agent_resumer());
+        let service = AgentService {
+            inner: inner.clone(),
+        };
+        let cwd = home.path().join("worktree");
+        std::fs::create_dir(&cwd).unwrap();
+        let cwd = cwd.to_str().unwrap().to_owned();
+        let mut record =
+            placed_agent_record(&inner, "focused-agent", &cwd, "2026-01-01T00:00:00.000Z");
+        let workspace_id = record.workspace_id.clone().unwrap();
+        record.config = StoredOptionalNullable::Value(SerializableAgentConfig {
+            model: StoredOptionalNullable::Value("claude-sonnet-5-5".into()),
+            thinking_option_id: StoredOptionalNullable::Value("low".into()),
+            ..Default::default()
+        });
+        record.runtime_info = Some(paseo_core::agent_storage::AgentRuntimeInfo {
+            provider: "claude".into(),
+            session_id: StoredRequiredNullable::value("session-1".into()),
+            model: StoredOptionalNullable::Value("claude-opus-5-5".into()),
+            thinking_option_id: StoredOptionalNullable::Missing,
+            mode_id: StoredOptionalNullable::Missing,
+            extra: None,
+        });
+        inner.storage.upsert(record).unwrap();
+
+        let (selection_tx, mut selection_rx) = mpsc::unbounded_channel();
+        inner
+            .workspace_updates
+            .set_naming_launch(Box::new(move |_cwd, _env, selection| {
+                let tx = selection_tx.clone();
+                Box::pin(async move {
+                    let _ = tx.send(selection);
+                    Err("captured selection".to_owned())
+                })
+            }));
+
+        let connection = test_connection(1);
+        connection.ctx.set_heartbeat_for_test(
+            serde_json::from_value(json!({
+                "deviceType":"web", "focusedAgentId":"focused-agent",
+                "lastActivityAt":"2026-01-01T00:00:00.000Z", "appVisible":true
+            }))
+            .unwrap(),
+        );
+        let fields: paseo_protocol::AgentCreateFields = serde_json::from_value(json!({
+            "config":{"provider":"claude","cwd":cwd},
+            "initialPrompt":"Fix the settings panel"
+        }))
+        .unwrap();
+        let seed = super::super::workspace::naming::Seed::agent(&fields, &[], None);
+        service
+            .schedule_agent_worktree_naming(Some(&connection.ctx), &workspace_id, &cwd, seed)
+            .await;
+        let selection =
+            tokio::time::timeout(std::time::Duration::from_secs(5), selection_rx.recv())
+                .await
+                .expect("naming launch resolves within the timeout")
+                .flatten();
+        assert_eq!(
+            selection,
+            Some(super::super::structured_generation::GenerationSelection {
+                provider: "claude".into(),
+                model: Some("claude-opus-5-5".into()),
+                thinking_option_id: Some("low".into()),
+            })
+        );
     }
 
     #[tokio::test]

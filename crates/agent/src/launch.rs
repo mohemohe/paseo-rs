@@ -761,6 +761,21 @@ impl ClaudeCliLauncher {
             mcp_server_names: options.mcp_server_names.clone(),
         })
     }
+
+    /// Run [`Self::build_spec`] on Tokio's blocking pool so settings file reads
+    /// and writes do not occupy an async worker.
+    pub async fn build_spec_blocking(
+        &self,
+        options: &ClaudeSessionOptions,
+    ) -> Result<ClaudeCommandSpec, ClaudeError> {
+        let launcher = self.clone();
+        let options = options.clone();
+        tokio::task::spawn_blocking(move || launcher.build_spec(&options))
+            .await
+            .map_err(|error| {
+                ClaudeError::io("build Claude launch command", std::io::Error::other(error))
+            })?
+    }
 }
 
 /// SDK option encoder (`rt` in sdk.mjs 0.3.326): always one argv item.

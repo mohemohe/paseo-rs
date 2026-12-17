@@ -79,6 +79,6 @@ impl AgentService {
             subscribe: None,
         };
         validate_create_request_supported(&request)?;
-        self.start_creation(request, Some(prepared)).await
+        self.start_creation(request, Some(prepared), None).await
     }
 }

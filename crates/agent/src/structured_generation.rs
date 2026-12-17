@@ -108,7 +108,9 @@ async fn run(request: StructuredGenerationRequest) -> Result<Value, StructuredGe
         ..Default::default()
     }
     .apply_to_launch(&mut options)?;
-    let mut command = ClaudeCliLauncher::new(spec.executable).build_spec(&options)?;
+    let mut command = ClaudeCliLauncher::new(spec.executable)
+        .build_spec_blocking(&options)
+        .await?;
     command.args.extend(
         [
             "--tools=",
@@ -214,5 +216,70 @@ mod tests {
             assert_eq!(validate(&schema, &bad).len(), 1);
         }
         assert!(validate(&schema, &json!({"x":"日本"})).is_empty());
+    }
+
+    /// A settings file that blocks on open (a FIFO with no writer) must not
+    /// hold an async worker, so the generation timeout still fires.
+    #[cfg(unix)]
+    #[test]
+    fn blocking_settings_file_read_does_not_prevent_timeout() {
+        use std::io::Write;
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let fifo = dir.path().join("settings.json");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed");
+
+        let (sender, receiver) = mpsc::channel();
+        let worker_fifo = fifo.clone();
+        let worker_dir = dir.path().to_path_buf();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            let request = StructuredGenerationRequest {
+                spec: StructuredGenerationSpec {
+                    executable: "/bin/false".into(),
+                    command_args: vec![
+                        "--settings".into(),
+                        worker_fifo.to_string_lossy().into_owned(),
+                    ],
+                    env: BTreeMap::new(),
+                    cwd: worker_dir,
+                },
+                model: None,
+                thinking_option_id: None,
+                prompt: "prompt".into(),
+                schema_name: "schema".into(),
+                schema: json!({"type": "object"}),
+                max_retries: 0,
+                timeout: Duration::from_millis(500),
+            };
+            let result = runtime.block_on(generate_structured(request));
+
+            // Release the blocking reader so the runtime shuts down promptly.
+            if let Ok(mut writer) = std::fs::OpenOptions::new().write(true).open(&worker_fifo) {
+                let _ = writer.write_all(b"{}");
+            }
+            drop(runtime);
+            let _ = sender.send(result);
+        });
+
+        let started = Instant::now();
+        let result = receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("generation did not return while settings read blocked");
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(result, Err(StructuredGenerationError::Timeout)),
+            "expected Timeout, got {result:?}"
+        );
+        assert!(elapsed < Duration::from_secs(5), "elapsed: {elapsed:?}");
     }
 }

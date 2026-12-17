@@ -66,9 +66,26 @@ pub(crate) fn resolve(state: &mut State) {
     let Some((link, server)) = state.pending_agent_link.as_ref().zip(host_id(state)) else {
         return;
     };
-    let message = if link.server_id != server {
-        "ホストが接続されていません"
-    } else if !state.directory_loaded {
+    if link.server_id != server {
+        let known_host = state.connected_hosts.iter().any(|host| {
+            host.server_id
+                .as_option()
+                .is_some_and(|id| id == &link.server_id)
+        });
+        if known_host {
+            let server_id = link.server_id.clone();
+            let agent_id = link.agent_id.clone();
+            state.pending_agent_link = None;
+            state.page = Page::Workspace;
+            crate::sidebar_actions::open_peer_link(state, &server_id, &agent_id);
+            return;
+        }
+        state.pending_agent_link = None;
+        let message = crate::i18n::tr(state.settings.lang(), "ホストが接続されていません");
+        crate::sidebar_archive::toast(state, message);
+        return;
+    }
+    let message = if !state.directory_loaded {
         return;
     } else if let Some(workspace) = state
         .workspaces
@@ -185,6 +202,7 @@ fn history_target(state: &State, link: &AgentLink) -> PeerLookup {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bridge::BridgeCommand;
 
     #[test]
     fn agent_link_round_trip() {
@@ -210,6 +228,57 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn remote_host_agent_link_opens_remote_agent_view() {
+        let (commands, received) = std::sync::mpsc::channel();
+        let mut state = State::default();
+        state.live_mode = true;
+        state.bridge_commands = Some(commands);
+        state.connection = crate::state::ConnectionStatus::Connected {
+            endpoint: "test".into(),
+        };
+        state.server_info = Some(crate::state::ServerInfoView {
+            server_id: "here".into(),
+            ..Default::default()
+        });
+        state.connected_hosts.push(
+            serde_json::from_value(serde_json::json!({
+                "registrationId":"r", "serverId":"remote", "label":"Build",
+                "source":{"id":"test","key":"test"}, "metadata":{}, "enabled":true,
+                "status":"online", "targetDescription":"remote", "lastOnlineAt":null,
+                "nextRetryAt":null, "error":null
+            }))
+            .unwrap(),
+        );
+        state.page = Page::History;
+        state.pending_agent_link = Some(AgentLink {
+            server_id: "remote".into(),
+            agent_id: "agent-review".into(),
+        });
+
+        resolve(&mut state);
+
+        assert_eq!(state.page, Page::Workspace);
+        assert!(state.pending_agent_link.is_none());
+        let view = state.remote_agent.as_ref().expect("remote agent view");
+        assert_eq!(view.server_id, "remote");
+        assert_eq!(view.agent_id, "agent-review");
+        assert_eq!(view.host_label, "Build");
+        assert!(view.loading);
+        let BridgeCommand::FetchRemoteAgent {
+            server_id,
+            agent_id,
+            before,
+            ..
+        } = received.try_recv().unwrap()
+        else {
+            panic!("expected remote agent fetch");
+        };
+        assert_eq!(server_id, "remote");
+        assert_eq!(agent_id, "agent-review");
+        assert!(before.is_none());
     }
 
     #[test]

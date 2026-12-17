@@ -4636,7 +4636,13 @@ fn cache_message_image(
         });
         open_image(state, &source);
     }
-    if state.compose.message_thumbnails.contains_key(&key) {
+    // A cached failure is replaced by a successful read, such as the lightbox's fetch.
+    if state
+        .compose
+        .message_thumbnails
+        .get(&key)
+        .is_some_and(|thumbnail| !thumbnail.failed())
+    {
         return;
     }
     let cache = &state.compose.image_cache;
@@ -4668,7 +4674,13 @@ pub(crate) fn load_message_thumbnails(
         .flat_map(|entry| entry.images.iter())
     {
         let key = message_image_key(server_id, &image.path);
-        if image.path.is_empty() || state.compose.message_thumbnails.contains_key(&key) {
+        if image.path.is_empty()
+            || state
+                .compose
+                .message_thumbnails
+                .get(&key)
+                .is_some_and(|thumbnail| !thumbnail.failed())
+        {
             continue;
         }
         request_message_image(state, server_id, image.path.clone());
