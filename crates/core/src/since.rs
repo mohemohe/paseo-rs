@@ -1,12 +1,52 @@
-/// Parse an ISO date, ISO timestamp, or RFC 2822 date into Unix milliseconds for a `since` filter.
+/// Parse an ISO date, ISO timestamp, RFC 2822 date, or legacy HTTP date into Unix milliseconds for a `since` filter.
 /// Dates use UTC midnight. Zone-less datetimes invoke /bin/date synchronously
 /// to resolve the host's local time, so async callers should use a blocking task.
 pub fn parse_since(raw: &str) -> Option<i64> {
-    parse_iso(raw).or_else(|| {
-        let date = time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc2822)
-            .ok()?;
-        Some(date.unix_timestamp() * 1000)
-    })
+    parse_iso(raw)
+        .or_else(|| {
+            let date =
+                time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc2822)
+                    .ok()?;
+            Some(date.unix_timestamp() * 1000)
+        })
+        .or_else(|| parse_legacy_http_date(raw))
+}
+
+fn parse_legacy_http_date(raw: &str) -> Option<i64> {
+    use time::{PrimitiveDateTime, macros::format_description};
+
+    if let Some((weekday, rest)) = raw.split_once(", ") {
+        let (date, rest) = rest.split_once(' ')?;
+        let (clock, zone) = rest.split_once(' ')?;
+        if !matches!(zone, "GMT" | "UTC" | "UT" | "Z") {
+            return None;
+        }
+        let (day_month, year) = date.rsplit_once('-')?;
+        if year.len() != 2 || !year.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        // V8 uses a fixed century cutoff for two-digit years.
+        let century = if year < "50" { 20 } else { 19 };
+        let datetime = PrimitiveDateTime::parse(
+            &format!("{weekday}, {day_month}-{century}{year} {clock}"),
+            format_description!(
+                "[weekday], [day]-[month repr:short]-[year] [hour]:[minute]:[second]"
+            ),
+        )
+        .ok()?;
+        return Some(datetime.assume_utc().unix_timestamp() * 1000);
+    }
+
+    let datetime = PrimitiveDateTime::parse(
+        &raw.replace("  ", " "),
+        format_description!("[weekday repr:short] [month repr:short] [day padding:none] [hour]:[minute]:[second] [year]"),
+    ).ok()?;
+    let local = datetime
+        .format(format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second]"
+        ))
+        .ok()?;
+    Some(local_seconds(&local)? * 1000)
 }
 
 fn parse_iso(raw: &str) -> Option<i64> {
@@ -125,6 +165,25 @@ mod tests {
             parse_since("Thu, 01 Jan 2026 00:00:00 +0900"),
             Some(1_767_193_200_000)
         );
+    }
+
+    #[test]
+    fn legacy_http_dates() {
+        assert_eq!(
+            parse_since("Sunday, 06-Nov-94 08:49:37 GMT"),
+            Some(784_111_777_000)
+        );
+        for (short, full) in [("49", "2049"), ("50", "1950")] {
+            assert_eq!(
+                parse_since(&format!("Sunday, 06-Nov-{short} 08:49:37 GMT")),
+                parse_since(&format!("{full}-11-06T08:49:37Z"))
+            );
+        }
+        let local = super::local_seconds("1994-11-06T08:49:37").unwrap();
+        for date in ["Sun Nov  6 08:49:37 1994", "Sun Nov 6 08:49:37 1994"] {
+            assert_eq!(parse_since(date), Some(local * 1000));
+        }
+        assert_eq!(parse_since("Sunday, 06-Nov-94 08:49:37 garbage"), None);
     }
 
     #[test]
