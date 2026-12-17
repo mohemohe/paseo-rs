@@ -183,11 +183,9 @@ pub(crate) fn glyph_with_fallback(
     fallback: &'static rune::Icon,
 ) -> El {
     match resolve(state, source, size, ink) {
-        // named() also returns BLOCKS for unknown names. Preserve explicit Blocks.
         Glyph::Symbol(symbol)
             if symbol.name == icons::BLOCKS.name
-                && !matches!(source, Some(PluginIcon::Named(name))
-                    if name.trim().replace('-', "").eq_ignore_ascii_case("blocks")) =>
+                && !matches!(source, Some(PluginIcon::Named(_))) =>
         {
             icon(fallback, size).color(ink)
         }
@@ -323,7 +321,18 @@ mod tests {
         for name in ["rotate-ccw-clock", "RotateCcwClock"] {
             assert_eq!(icons::named(name).name, icons::ROTATE_CCW_CLOCK.name);
         }
-        assert_eq!(icons::named("missing").name, icons::BLOCKS.name);
+    }
+
+    #[test]
+    fn unknown_name_uses_plug_and_preserves_blocks() {
+        let state = State::default();
+        for (name, expected) in [("missing", &icons::PLUG), ("Blocks", &icons::BLOCKS)] {
+            let source = PluginIcon::Named(name.into());
+            let Glyph::Symbol(symbol) = resolve(&state, Some(&source), 14., Color::WHITE) else {
+                panic!("expected a symbol for {name}")
+            };
+            assert_eq!(symbol.name, expected.name);
+        }
     }
 
     #[test]

@@ -694,7 +694,7 @@ pub(crate) fn named(name: &str) -> &'static Icon {
         "cloud" => &CLOUD,
         "layers" => &LAYERS,
         "compass" => &COMPASS,
-        _ => &BLOCKS,
+        _ => &PLUG,
     }
 }
 
