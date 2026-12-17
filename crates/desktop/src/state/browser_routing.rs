@@ -319,8 +319,11 @@ mod tests {
         assert_eq!(browser.url, "http://127.0.0.1:8080/");
         assert!(state.outgoing_actions.is_empty());
         assert!(state.browser_proxies.contains_key("peer"));
+        // Opening the link from the remote agent view leaves it (#627).
+        assert!(state.remote_agent.is_none());
 
         // Opening a browser tab from the remote agent view uses that agent's host too.
+        state.open_remote_agent("peer", "agent-review");
         state.open_browser_tab(Some("https://example.org/".into()));
         assert_eq!(state.browsers.len(), 2);
         assert!(
