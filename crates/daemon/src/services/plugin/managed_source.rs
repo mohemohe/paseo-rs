@@ -203,7 +203,13 @@ pub(crate) struct ManagedPluginSources {
 }
 
 impl ManagedPluginSources {
-    pub(crate) fn load(paseo_home: &Path, options: ManagedSourceOptions) -> Result<Self, String> {
+    pub(crate) fn load(
+        paseo_home: &Path,
+        mut options: ManagedSourceOptions,
+    ) -> Result<Self, String> {
+        // Resolve the default registry once so browsing, installation and saved registry
+        // identities all use the same configured or environment-selected registry.
+        options.registry.default_url = Some(registry::default_registry_url(&options.registry));
         let root = PathBuf::from(resolve_path_string(
             &paseo_home.join("plugins").to_string_lossy(),
         ));
@@ -486,6 +492,74 @@ impl ManagedPluginSources {
             version_root: version_root.to_path_buf(),
             target: None,
         })
+    }
+
+    /// Runs manifest `build` commands in the staging candidate directory, matching
+    /// upstream `runPluginBuild`: sequential argv commands without a shell, inherited
+    /// environment, no timeout, and the last 64 KiB of each output stream retained for
+    /// logging and failure messages.
+    pub(crate) async fn run_build(&self, candidate: &ManagedPluginCandidate) -> Result<(), String> {
+        let Some(commands) = candidate.build.as_deref() else {
+            return Ok(());
+        };
+        for command in commands {
+            let Some((program, args)) = command.split_first() else {
+                return Err("Plugin build command is empty".to_owned());
+            };
+            tracing::info!(
+                directory = %candidate.directory.display(),
+                ?command,
+                "Running plugin build command"
+            );
+            let mut process = tokio::process::Command::new(program);
+            process
+                .args(args)
+                .current_dir(&candidate.directory)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            let child = process.spawn().map_err(|error| {
+                format!(
+                    "Plugin build command failed to start: {}\n{error}",
+                    format_build_command(command)
+                )
+            })?;
+            let output = child.wait_with_output().await.map_err(|error| {
+                format!(
+                    "Plugin build command failed to start: {}\n{error}",
+                    format_build_command(command)
+                )
+            })?;
+            let stdout = build_output_tail(&output.stdout);
+            let stderr = build_output_tail(&output.stderr);
+            if !stdout.is_empty() {
+                tracing::info!(
+                    directory = %candidate.directory.display(),
+                    ?command,
+                    output = %stdout,
+                    "Plugin build stdout"
+                );
+            }
+            if !stderr.is_empty() {
+                tracing::info!(
+                    directory = %candidate.directory.display(),
+                    ?command,
+                    output = %stderr,
+                    "Plugin build stderr"
+                );
+            }
+            let exit_code = output.status.code();
+            if exit_code != Some(0) {
+                return Err(format!(
+                    "Plugin build command failed (exit {}): {}{}",
+                    exit_code.map_or_else(|| "null".to_owned(), |code| code.to_string()),
+                    format_build_command(command),
+                    format_build_output(&stdout, &stderr)
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub(crate) async fn place(
@@ -1534,6 +1608,37 @@ async fn run_git(
     ))
 }
 
+const BUILD_OUTPUT_LIMIT: usize = 64 * 1024;
+
+fn build_output_tail(bytes: &[u8]) -> String {
+    let start = bytes.len().saturating_sub(BUILD_OUTPUT_LIMIT);
+    String::from_utf8_lossy(&bytes[start..]).into_owned()
+}
+
+fn format_build_command(command: &[String]) -> String {
+    command
+        .iter()
+        .map(|argument| {
+            serde_json::to_string(argument).expect("serializing a JSON string cannot fail")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn format_build_output(stdout: &str, stderr: &str) -> String {
+    let output = [stdout, stderr]
+        .into_iter()
+        .filter(|value| !value.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let output = output.trim();
+    if output.is_empty() {
+        String::new()
+    } else {
+        format!("\n{output}")
+    }
+}
+
 async fn remove_tree(path: &Path) -> Result<(), String> {
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || match std::fs::remove_dir_all(&path) {
@@ -1641,6 +1746,49 @@ mod tests {
         );
         assert_eq!(parse_registry_reference("github:acme/plugin", None), None);
         assert_eq!(parse_registry_reference("npm:@acme/plugin", None), None);
+    }
+
+    #[test]
+    fn default_registry_url_is_resolved_once_for_browsing_and_install() {
+        let resolved = super::registry::resolve_default_registry_url(
+            None,
+            Some("https://registry.internal/base/"),
+        );
+        assert_eq!(resolved, "https://registry.internal/base");
+        assert_eq!(
+            parse_registry_reference("acme/example", Some(&resolved)),
+            Some(PluginRegistryIdentity {
+                url: resolved,
+                id: "acme/example".into(),
+            })
+        );
+        assert_eq!(
+            super::registry::resolve_default_registry_url(
+                Some("https://configured.internal/"),
+                Some("https://env.internal/"),
+            ),
+            "https://configured.internal"
+        );
+        assert_eq!(
+            super::registry::resolve_default_registry_url(None, None),
+            "https://plugins.paseo.sh"
+        );
+        let home = tempdir().unwrap();
+        let sources = ManagedPluginSources::load(
+            home.path(),
+            ManagedSourceOptions {
+                npm: None,
+                registry: RegistryOptions {
+                    default_url: Some("https://configured.internal/".into()),
+                    registries: BTreeMap::new(),
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            sources.options.registry.default_url.as_deref(),
+            Some("https://configured.internal")
+        );
     }
 
     #[test]

@@ -805,6 +805,7 @@ impl PluginService {
         payload: &PluginSourceInstallRequestPayload,
         reference: &ParsedPluginSourceReference,
     ) -> Result<PluginListItem, OperationError> {
+        let gate = self.daemon_config.plugin_read_guard().await;
         let config = self.read_config().await?;
         let options = managed_source_options(&config);
         let prepare_sources = ManagedPluginSources::load(&self.paseo_home, options.clone())
@@ -821,6 +822,16 @@ impl PluginService {
             .prepare_install(input, None)
             .await
             .map_err(OperationError::upstream)?;
+        if let Err(error) =
+            validate_candidate_requirements(&candidate.directory.to_string_lossy()).await
+        {
+            prepare_sources.discard(&candidate).await;
+            return Err(error);
+        }
+        if let Err(error) = prepare_sources.run_build(&candidate).await {
+            prepare_sources.discard(&candidate).await;
+            return Err(OperationError::upstream(error));
+        }
         let compiled = match compile_plugin(&candidate.directory.to_string_lossy()).await {
             Ok(compiled) => compiled,
             Err(error) => {
@@ -863,7 +874,6 @@ impl PluginService {
             sources.discard(&placed).await;
             return Err(OperationError::upstream(error));
         }
-        let gate = self.daemon_config.plugin_read_guard().await;
         let config_outcome = {
             let _config_write = self.config_lifecycle.lock().await;
             match self.read_config().await {
@@ -1060,6 +1070,7 @@ impl PluginService {
         &self,
         proposal: &ManagedUpdateProposal,
     ) -> Result<(PluginListItem, Option<String>), OperationError> {
+        let gate = self.daemon_config.plugin_read_guard().await;
         let plugin_id = proposal.id.clone();
         let initial_config = self.read_config().await?;
         let initial_source = require_source(&initial_config, &plugin_id)?;
@@ -1070,6 +1081,16 @@ impl PluginService {
             .prepare_update(proposal, &initial_source.path)
             .await
             .map_err(OperationError::upstream)?;
+        if let Err(error) =
+            validate_candidate_requirements(&candidate.directory.to_string_lossy()).await
+        {
+            prepare_sources.discard(&candidate).await;
+            return Err(error);
+        }
+        if let Err(error) = prepare_sources.run_build(&candidate).await {
+            prepare_sources.discard(&candidate).await;
+            return Err(OperationError::upstream(error));
+        }
         let compiled = match compile_plugin(&candidate.directory.to_string_lossy()).await {
             Ok(compiled) => compiled,
             Err(error) => {
@@ -1129,7 +1150,6 @@ impl PluginService {
             return Err(OperationError::upstream(error));
         }
 
-        let gate = self.daemon_config.plugin_read_guard().await;
         let globally_enabled = config.plugins_enabled == Some(true);
         let should_activate = source.enabled != Some(false) && globally_enabled;
         let is_running = self
@@ -1743,6 +1763,17 @@ fn assert_plugin_id_not_reserved(plugin_id: &str) -> Result<(), OperationError> 
         )));
     }
     Ok(())
+}
+
+async fn validate_candidate_requirements(path: &str) -> Result<(), OperationError> {
+    let path = PathBuf::from(path);
+    let manifest = tokio::task::spawn_blocking(move || {
+        paseo_plugin_compiler::read_directory_manifest(&path, None)
+    })
+    .await
+    .map_err(|error| OperationError::upstream(format!("plugin manifest task failed: {error}")))?
+    .map_err(|error| OperationError::upstream(error.to_string()))?;
+    validate_manifest_compatibility(&manifest)
 }
 
 async fn compile_plugin(path: &str) -> Result<CompiledPlugin, OperationError> {

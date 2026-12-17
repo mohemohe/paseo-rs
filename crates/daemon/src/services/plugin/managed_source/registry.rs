@@ -169,17 +169,21 @@ fn registry_headers(
     Ok((authorization, parts.host))
 }
 
-fn default_registry_url(options: &RegistryOptions) -> String {
-    let configured = options.default_url.clone().or_else(|| {
-        std::env::var("PASEO_PLUGIN_REGISTRY")
-            .ok()
-            .filter(|url| !url.is_empty())
-    });
+pub(super) fn resolve_default_registry_url(
+    configured: Option<&str>,
+    environment: Option<&str>,
+) -> String {
     configured
-        .as_deref()
+        .filter(|url| !url.is_empty())
+        .or_else(|| environment.filter(|url| !url.is_empty()))
         .unwrap_or(DEFAULT_PLUGIN_REGISTRY_URL)
         .trim_end_matches('/')
         .to_owned()
+}
+
+pub(super) fn default_registry_url(options: &RegistryOptions) -> String {
+    let environment = std::env::var("PASEO_PLUGIN_REGISTRY").ok();
+    resolve_default_registry_url(options.default_url.as_deref(), environment.as_deref())
 }
 
 struct HttpResponse {

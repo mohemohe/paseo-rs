@@ -126,6 +126,24 @@ async fn receive_session_message(client: &mut ClientWebSocket) -> SessionOutboun
     }
 }
 
+async fn receive_session_message_within(
+    client: &mut ClientWebSocket,
+    limit: Duration,
+) -> SessionOutboundMessage {
+    let message = timeout(limit, client.next())
+        .await
+        .expect("timed out waiting for a session message")
+        .expect("websocket closed before a message arrived")
+        .expect("websocket read should succeed");
+    let Message::Text(text) = message else {
+        panic!("expected a text message, received {message:?}");
+    };
+    match decode_ws_outbound(&text).expect("server sent a decodable outbound message") {
+        WSOutboundMessage::Session { message } => message,
+        other => panic!("expected a session message, received {other:?}"),
+    }
+}
+
 async fn receive_rpc_error_and_activity(client: &mut ClientWebSocket) -> RpcErrorPayload {
     let payload = match receive_session_message(client).await {
         SessionOutboundMessage::RpcError { payload } => *payload,
@@ -1482,6 +1500,302 @@ async fn source_install_rejects_invalid_npm_and_registry_requests_without_networ
         );
         assert!(!read_config(&home)["plugins"].is_object());
     }
+
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_install_and_update_run_build_commands_before_compiling() {
+    let home = tempfile::tempdir().expect("temp PASEO_HOME");
+    write_config(
+        &home,
+        json!({
+            "version": 1,
+            "pluginsEnabled": true,
+        }),
+    );
+    let repo_root = tempfile::tempdir().expect("temp git repository root");
+    let repo = repo_root.path().join("repo");
+    fs::create_dir_all(&repo).expect("create repository directory");
+    run_git_in(&repo, &["init", "-q", "-b", "main"]);
+    fs::write(
+        repo.join("paseo-plugin.json"),
+        serde_json::to_string(&json!({
+            "id": "built-git",
+            "requirements": {"paseo": ">=0.8.0"},
+            "build": [["/bin/sh", "-c", "cp entry-template.txt index.server.ts"]],
+        }))
+        .unwrap(),
+    )
+    .expect("write plugin manifest");
+    let initial_entry = "export default function contribute() { return () => {}; }\n";
+    fs::write(repo.join("entry-template.txt"), initial_entry).expect("write entry template");
+    run_git_in(&repo, &["add", "-A"]);
+    run_git_in(&repo, &["commit", "-qm", "initial"]);
+    let remote = format!("file://{}", repo.to_string_lossy());
+
+    let handle = start_test_daemon(&home).await;
+    let mut client = connect_client(&handle).await;
+    send_session_message(
+        &mut client,
+        json!({
+            "type": "plugin.source.install.request",
+            "requestId": "build-install",
+            "source": remote,
+            "id": "built-git",
+        }),
+    )
+    .await;
+    let installed_path = match receive_session_message(&mut client).await {
+        SessionOutboundMessage::PluginSourceInstallResponse { payload } => {
+            assert_eq!(payload.request_id, "build-install");
+            assert_eq!(payload.plugin.id.as_str(), "built-git");
+            assert_eq!(payload.plugin.status, PluginStatus::Running);
+            payload.plugin.path
+        }
+        other => panic!("expected build-backed install response, received {other:?}"),
+    };
+    assert_eq!(
+        fs::read_to_string(Path::new(&installed_path).join("index.server.ts")).unwrap(),
+        initial_entry
+    );
+
+    let updated_entry = "export default function contribute() { return () => 'built-update'; }\n";
+    fs::write(repo.join("entry-template.txt"), updated_entry).expect("update entry template");
+    run_git_in(&repo, &["add", "-A"]);
+    run_git_in(&repo, &["commit", "-qm", "update"]);
+    send_session_message(
+        &mut client,
+        json!({
+            "type": "plugin.source.update.preview.request",
+            "requestId": "build-preview",
+            "pluginId": "built-git",
+        }),
+    )
+    .await;
+    let proposal = match receive_session_message(&mut client).await {
+        SessionOutboundMessage::PluginUpdatePreviewResponse { payload } => {
+            assert_eq!(payload.request_id, "build-preview");
+            payload.plugins[0]
+                .proposal
+                .clone()
+                .expect("update proposal")
+        }
+        other => panic!("expected build-backed update preview, received {other:?}"),
+    };
+    send_session_message(
+        &mut client,
+        json!({
+            "type": "plugin.source.update.apply.request",
+            "requestId": "build-apply",
+            "proposals": [proposal],
+        }),
+    )
+    .await;
+    let updated_path = match receive_session_message(&mut client).await {
+        SessionOutboundMessage::PluginUpdateApplyResponse { payload } => {
+            assert_eq!(payload.request_id, "build-apply");
+            let result = &payload.plugins[0];
+            assert_eq!(result.outcome, PluginUpdateApplyOutcome::Updated);
+            assert!(
+                result.error.is_none(),
+                "unexpected error: {:?}",
+                result.error
+            );
+            let plugin: paseo_protocol::PluginListItem =
+                serde_json::from_value(result.plugin.clone().expect("updated plugin item"))
+                    .expect("updated plugin item decodes");
+            plugin.path
+        }
+        other => panic!("expected build-backed update response, received {other:?}"),
+    };
+    assert_ne!(updated_path, installed_path);
+    assert!(!Path::new(&installed_path).exists());
+    assert_eq!(
+        fs::read_to_string(Path::new(&updated_path).join("index.server.ts")).unwrap(),
+        updated_entry
+    );
+
+    shutdown_cleanly(handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn managed_source_mutations_complete_while_plugins_toggle() {
+    let home = tempfile::tempdir().expect("temp PASEO_HOME");
+    write_config(
+        &home,
+        json!({
+            "version": 1,
+            "pluginsEnabled": true,
+        }),
+    );
+    let repo_root = tempfile::tempdir().expect("temp git repository root");
+    let repo = repo_root.path().join("repo");
+    fs::create_dir_all(&repo).expect("create repository directory");
+    run_git_in(&repo, &["init", "-q", "-b", "main"]);
+    fs::write(
+        repo.join("paseo-plugin.json"),
+        serde_json::to_string(&json!({
+            "id": "managed-git",
+            "requirements": {"paseo": ">=0.8.0"},
+        }))
+        .unwrap(),
+    )
+    .expect("write plugin manifest");
+    fs::write(
+        repo.join("index.server.ts"),
+        "export default function contribute() { return () => {}; }\n",
+    )
+    .expect("write plugin entry");
+    run_git_in(&repo, &["add", "-A"]);
+    run_git_in(&repo, &["commit", "-qm", "initial"]);
+    let remote = format!("file://{}", repo.to_string_lossy());
+
+    let handle = start_test_daemon(&home).await;
+    let mut installer = connect_client(&handle).await;
+    let mut config_client = connect_client(&handle).await;
+
+    let install_request = json!({
+        "type": "plugin.source.install.request",
+        "requestId": "install-concurrent",
+        "source": remote,
+        "id": "managed-git",
+    });
+    let install_future = async {
+        send_session_message(&mut installer, install_request).await;
+        receive_session_message_within(&mut installer, Duration::from_secs(10)).await
+    };
+    let toggle_future = async {
+        send_session_message(
+            &mut config_client,
+            json!({
+                "type": "set_daemon_config_request",
+                "requestId": "toggle-install-off",
+                "config": {"pluginsEnabled": false},
+            }),
+        )
+        .await;
+        receive_session_message_within(&mut config_client, Duration::from_secs(10)).await
+    };
+    let (install_response, toggle_response) = timeout(Duration::from_secs(15), async {
+        tokio::join!(install_future, toggle_future)
+    })
+    .await
+    .expect("managed install and pluginsEnabled toggle deadlocked");
+    match install_response {
+        SessionOutboundMessage::PluginSourceInstallResponse { payload } => {
+            assert_eq!(payload.request_id, "install-concurrent");
+            assert_eq!(payload.plugin.id.as_str(), "managed-git");
+        }
+        other => panic!("expected concurrent install response, received {other:?}"),
+    }
+    match toggle_response {
+        SessionOutboundMessage::SetDaemonConfigResponse { payload } => {
+            assert_eq!(payload.request_id, "toggle-install-off");
+        }
+        other => panic!("expected concurrent config response, received {other:?}"),
+    }
+
+    let config = read_config(&home);
+    let old_path = config["plugins"]["managed-git"]["path"]
+        .as_str()
+        .expect("installed plugin path")
+        .to_owned();
+    send_session_message(
+        &mut config_client,
+        json!({
+            "type": "set_daemon_config_request",
+            "requestId": "toggle-enable",
+            "config": {"pluginsEnabled": true},
+        }),
+    )
+    .await;
+    match receive_session_message_within(&mut config_client, Duration::from_secs(10)).await {
+        SessionOutboundMessage::SetDaemonConfigResponse { payload } => {
+            assert_eq!(payload.request_id, "toggle-enable");
+        }
+        other => panic!("expected config enable response, received {other:?}"),
+    }
+
+    fs::write(
+        repo.join("index.server.ts"),
+        "export default function contribute() { return () => 'updated'; }\n",
+    )
+    .expect("update plugin entry");
+    run_git_in(&repo, &["add", "-A"]);
+    run_git_in(&repo, &["commit", "-qm", "update"]);
+    send_session_message(
+        &mut installer,
+        json!({
+            "type": "plugin.source.update.preview.request",
+            "requestId": "preview-concurrent",
+            "pluginId": "managed-git",
+        }),
+    )
+    .await;
+    let proposal =
+        match receive_session_message_within(&mut installer, Duration::from_secs(10)).await {
+            SessionOutboundMessage::PluginUpdatePreviewResponse { payload } => payload.plugins[0]
+                .proposal
+                .clone()
+                .expect("update proposal"),
+            other => panic!("expected preview before concurrent update, received {other:?}"),
+        };
+
+    let apply_request = json!({
+        "type": "plugin.source.update.apply.request",
+        "requestId": "apply-concurrent",
+        "proposals": [proposal],
+    });
+    let apply_future = async {
+        send_session_message(&mut installer, apply_request).await;
+        receive_session_message_within(&mut installer, Duration::from_secs(10)).await
+    };
+    let toggle_future = async {
+        send_session_message(
+            &mut config_client,
+            json!({
+                "type": "set_daemon_config_request",
+                "requestId": "toggle-update-off",
+                "config": {"pluginsEnabled": false},
+            }),
+        )
+        .await;
+        receive_session_message_within(&mut config_client, Duration::from_secs(10)).await
+    };
+    let (apply_response, toggle_response) = timeout(Duration::from_secs(15), async {
+        tokio::join!(apply_future, toggle_future)
+    })
+    .await
+    .expect("managed update and pluginsEnabled toggle deadlocked");
+    match apply_response {
+        SessionOutboundMessage::PluginUpdateApplyResponse { payload } => {
+            assert_eq!(payload.request_id, "apply-concurrent");
+            assert_eq!(payload.plugins.len(), 1);
+            assert_eq!(
+                payload.plugins[0].outcome,
+                PluginUpdateApplyOutcome::Updated
+            );
+            assert!(
+                payload.plugins[0].error.is_none(),
+                "unexpected update error: {:?}",
+                payload.plugins[0].error
+            );
+        }
+        other => panic!("expected concurrent update response, received {other:?}"),
+    }
+    match toggle_response {
+        SessionOutboundMessage::SetDaemonConfigResponse { payload } => {
+            assert_eq!(payload.request_id, "toggle-update-off");
+        }
+        other => panic!("expected concurrent config response, received {other:?}"),
+    }
+    let updated_path = read_config(&home)["plugins"]["managed-git"]["path"]
+        .as_str()
+        .expect("updated plugin path")
+        .to_owned();
+    assert_ne!(updated_path, old_path);
+    assert!(!Path::new(&old_path).exists());
 
     shutdown_cleanly(handle).await;
 }
