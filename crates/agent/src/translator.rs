@@ -3404,8 +3404,13 @@ impl ClaudeEventTranslator {
                         .subagents
                         .sidechain(id, frame, self.image_store.as_ref());
                 }
+                let filtered = self.subagents.extract_notifications(frame);
+                let frame = filtered.as_ref().map_or(frame, |(frame, _)| frame);
                 let mut events = self.translate_content(frame);
                 events.extend(self.subagents.observe(frame, None, &events, &self.tools));
+                if let Some((_, notices)) = filtered {
+                    events.extend(notices);
+                }
                 events
             }
             ClaudeInboundFrame::Result(result) => self.translate_result(result),
