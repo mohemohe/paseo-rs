@@ -98,6 +98,7 @@ pub(crate) struct ConnectedHostsService {
     identity: HostDirectorySelf,
     route_slots: Arc<tokio::sync::Semaphore>,
     tls_config: Option<Arc<rustls::ClientConfig>>,
+    ssh_program: PathBuf,
     liveness: link::LivenessTiming,
     version: Option<String>,
     path: PathBuf,
@@ -128,6 +129,7 @@ impl ConnectedHostsService {
         home: &Path,
         info: &ServerInfoStatusPayload,
         tls_config: Option<Arc<rustls::ClientConfig>>,
+        ssh_program: PathBuf,
     ) -> Arc<Self> {
         let path = home.join("hosts.json");
         let rows = load(&path);
@@ -144,6 +146,7 @@ impl ConnectedHostsService {
             },
             route_slots: Arc::new(tokio::sync::Semaphore::new(128)),
             tls_config,
+            ssh_program,
             liveness: link::liveness_timing(home),
             version: info.version.clone(),
             path,

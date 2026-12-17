@@ -3,11 +3,21 @@ use crate::router::{iso8601_utc_from_unix_ms, iso8601_utc_now, unix_time_ms};
 use futures_util::{SinkExt, StreamExt};
 use paseo_protocol::binary_frames::MAX_WEBSOCKET_MESSAGE_BYTES;
 use serde_json::{Value, json};
-use std::{sync::Mutex as StdMutex, time::Duration};
+use std::{
+    future::Future,
+    path::{Path, PathBuf},
+    pin::Pin,
+    process::Stdio,
+    sync::Mutex as StdMutex,
+    task::{Context, Poll},
+    time::Duration,
+};
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
     net::TcpStream,
+    process::{Child, ChildStdout, Command},
     sync::{mpsc, oneshot, watch},
+    task::{JoinError, JoinHandle},
     time::{Instant, sleep, sleep_until, timeout},
 };
 use tokio_tungstenite::{
@@ -67,6 +77,111 @@ trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 type Socket = WebSocketStream<Box<dyn Stream>>;
 type Handler = mpsc::Sender<Result<Message, Error>>;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct SshCommand {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+}
+
+pub(super) fn ssh_command(target: &target::SshTarget, program: &Path) -> SshCommand {
+    let mut args = [
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=10",
+        "-o",
+        "ClearAllForwardings=yes",
+        "-o",
+        "ExitOnForwardFailure=yes",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect::<Vec<_>>();
+    if let Some(port) = target.ssh_port {
+        args.extend(["-p".into(), port.to_string()]);
+    }
+    args.extend([
+        "-W".into(),
+        format!("127.0.0.1:{}", target.daemon_port),
+        match &target.user {
+            Some(user) => format!("{user}@{}", target.host),
+            None => target.host.clone(),
+        },
+    ]);
+    SshCommand {
+        program: program.to_path_buf(),
+        args,
+    }
+}
+
+// Abort a spawned task when its owner is dropped, including when the parent future
+// is cancelled mid-connect.
+struct AbortOnDrop(JoinHandle<()>);
+
+impl AbortOnDrop {
+    fn new(handle: JoinHandle<()>) -> Self {
+        Self(handle)
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl Future for AbortOnDrop {
+    type Output = Result<(), JoinError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.0).poll(cx)
+    }
+}
+
+// Tie kill_on_drop to the WebSocket lifetime, including cancellation during upgrade.
+struct SshOutput {
+    _child: Child,
+    stdout: ChildStdout,
+}
+
+impl AsyncRead for SshOutput {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stdout).poll_read(cx, buf)
+    }
+}
+
+fn spawn_ssh(target: &target::SshTarget, program: &Path) -> Result<Box<dyn Stream>, Error> {
+    let command = ssh_command(target, program);
+    let mut child = Command::new(command.program)
+        .args(command.args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| offline())?;
+    let stdin = child.stdin.take().expect("piped ssh stdin");
+    let stdout = child.stdout.take().expect("piped ssh stdout");
+    let mut stderr = child.stderr.take().expect("piped ssh stderr");
+    // Drain stderr so a chatty ssh process cannot block on a full pipe.
+    tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        while matches!(stderr.read(&mut buf).await, Ok(n) if n > 0) {}
+    });
+    Ok(Box::new(tokio::io::join(
+        SshOutput {
+            _child: child,
+            stdout,
+        },
+        stdin,
+    )))
+}
 
 fn authentication_failed() -> Error {
     error(
@@ -263,34 +378,38 @@ impl ConnectedHostsService {
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES))
             .max_frame_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES));
-        let host = request.uri().host().ok_or_else(offline)?;
-        let port = request
-            .uri()
-            .port_u16()
-            .unwrap_or(if target.tls { 443 } else { 80 });
-        let tcp = TcpStream::connect(format!("{host}:{port}"))
-            .await
-            .map_err(|_| offline())?;
-        let stream: Box<dyn Stream> = if target.tls {
-            let tls_error = |e: std::io::Error| {
-                error(
-                    "host_offline",
-                    format!("TLS connection to {host}:{port} failed: {e}"),
-                )
-            };
-            let name = paseo_core::tls::server_name(host).map_err(tls_error)?;
-            let cfg = match &self.tls_config {
-                Some(cfg) => Arc::clone(cfg),
-                None => paseo_core::tls::client_config().map_err(tls_error)?,
-            };
-            Box::new(
-                tokio_rustls::TlsConnector::from(cfg)
-                    .connect(name, tcp)
-                    .await
-                    .map_err(tls_error)?,
-            )
+        let stream: Box<dyn Stream> = if let Some(ssh) = &target.ssh {
+            spawn_ssh(ssh, &self.ssh_program)?
         } else {
-            Box::new(tcp)
+            let host = request.uri().host().ok_or_else(offline)?;
+            let port = request
+                .uri()
+                .port_u16()
+                .unwrap_or(if target.tls { 443 } else { 80 });
+            let tcp = TcpStream::connect(format!("{host}:{port}"))
+                .await
+                .map_err(|_| offline())?;
+            if target.tls {
+                let tls_error = |e: std::io::Error| {
+                    error(
+                        "host_offline",
+                        format!("TLS connection to {host}:{port} failed: {e}"),
+                    )
+                };
+                let name = paseo_core::tls::server_name(host).map_err(tls_error)?;
+                let cfg = match &self.tls_config {
+                    Some(cfg) => Arc::clone(cfg),
+                    None => paseo_core::tls::client_config().map_err(tls_error)?,
+                };
+                Box::new(
+                    tokio_rustls::TlsConnector::from(cfg)
+                        .connect(name, tcp)
+                        .await
+                        .map_err(tls_error)?,
+                )
+            } else {
+                Box::new(tcp)
+            }
         };
         let (mut socket, _) = client_async_with_config(request, stream, Some(config))
             .await
@@ -384,57 +503,79 @@ impl ConnectedHostsService {
     }
 
     async fn connect(&self, id: &str, connection: &str) -> Result<(), Error> {
-        let (mut socket, info) = timeout(Duration::from_secs(10), self.dial(id, connection))
+        let (socket, info) = timeout(Duration::from_secs(10), self.dial(id, connection))
             .await
             .map_err(|_| offline())??;
-        let (tx, mut rx) = mpsc::channel(256);
-        let link = self.accept(id, info, tx).await?;
+        let (tx, rx) = mpsc::channel(256);
+        let link = self.accept(id, info, tx.clone()).await?;
+        // All outbound frames, including liveness pings, share one ordered queue drained
+        // by a dedicated writer task so a blocked write cannot stall the receive and
+        // heartbeat loop.
+        let (mut sink, mut incoming) = socket.split();
+        let mut writer = AbortOnDrop::new(tokio::spawn(async move {
+            let mut rx = rx;
+            while let Some(message) = rx.recv().await {
+                if sink.send(message).await.is_err() {
+                    break;
+                }
+            }
+        }));
         let timing = self.liveness;
         let mut next_ping = Instant::now() + timing.interval;
         let mut probe_deadline: Option<Instant> = None;
         let mut received_activity = false;
         let mut failures = 0u32;
-        loop {
-            let ping_due = probe_deadline.is_none().then_some(next_ping);
-            let probe_due = probe_deadline;
-            tokio::select! {
-                incoming=socket.next()=>match incoming{
-                    Some(Ok(Message::Close(Some(close)))) if u16::from(close.code) == 4401 => return Err(authentication_failed()),
-                    Some(Ok(Message::Close(_)))|None|Some(Err(_))=>return Ok(()),
-                    Some(Ok(message))=>{
-                        // Any inbound frame proves the link is alive, matching upstream's
-                        // transport activity reset. Only a pong settles an outstanding probe.
-                        failures = 0;
-                        if probe_deadline.is_some() {
-                            received_activity = true;
+        let outcome = async {
+            loop {
+                let ping_due = probe_deadline.is_none().then_some(next_ping);
+                let probe_due = probe_deadline;
+                tokio::select! {
+                    _ = &mut writer => return Ok(()),
+                    incoming=incoming.next()=>match incoming{
+                        Some(Ok(Message::Close(Some(close)))) if u16::from(close.code) == 4401 => return Err(authentication_failed()),
+                        Some(Ok(Message::Close(_)))|None|Some(Err(_))=>return Ok(()),
+                        Some(Ok(message))=>{
+                            // Any inbound frame proves the link is alive, matching upstream's
+                            // transport activity reset. Only a pong settles an outstanding probe.
+                            failures = 0;
+                            if probe_deadline.is_some() {
+                                received_activity = true;
+                            }
+                            if is_pong(&message) && probe_deadline.take().is_some() {
+                                received_activity = false;
+                                next_ping = Instant::now() + timing.interval;
+                            }
+                            link.receive(message);
                         }
-                        if is_pong(&message) && probe_deadline.take().is_some() {
-                            received_activity = false;
-                            next_ping = Instant::now() + timing.interval;
+                    },
+                    _=sleep_until(ping_due.unwrap_or_else(Instant::now)), if ping_due.is_some()=>{
+                        // Never await delivery: the probe window starts when the ping is
+                        // queued, even if the writer is blocked on a full socket buffer.
+                        let ping = Message::text(json!({"type":"ping"}).to_string());
+                        match tx.try_send(ping) {
+                            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                            Err(mpsc::error::TrySendError::Closed(_)) => return Ok(()),
                         }
-                        link.receive(message);
-                    }
-                },
-                Some(message)=rx.recv()=>if socket.send(message).await.is_err(){return Ok(())},
-                _=sleep_until(ping_due.unwrap_or_else(Instant::now)), if ping_due.is_some()=>{
-                    let ping = Message::text(json!({"type":"ping"}).to_string());
-                    if socket.send(ping).await.is_err(){return Ok(())}
-                    probe_deadline = Some(Instant::now() + timing.timeout);
-                    received_activity = false;
-                },
-                _=sleep_until(probe_due.unwrap_or_else(Instant::now)), if probe_due.is_some()=>{
-                    if !received_activity {
-                        failures += 1;
-                        if failures >= LIVENESS_FAILURE_RECONNECT_THRESHOLD {
-                            return Ok(());
+                        probe_deadline = Some(Instant::now() + timing.timeout);
+                        received_activity = false;
+                    },
+                    _=sleep_until(probe_due.unwrap_or_else(Instant::now)), if probe_due.is_some()=>{
+                        if !received_activity {
+                            failures += 1;
+                            if failures >= LIVENESS_FAILURE_RECONNECT_THRESHOLD {
+                                return Ok(());
+                            }
                         }
-                    }
-                    probe_deadline = None;
-                    received_activity = false;
-                    next_ping = Instant::now() + timing.interval;
-                },
+                        probe_deadline = None;
+                        received_activity = false;
+                        next_ping = Instant::now() + timing.interval;
+                    },
+                }
             }
         }
+        .await;
+        drop(writer);
+        outcome
     }
 
     pub(super) async fn run(self: Arc<Self>, id: String, connection: String) {
@@ -494,6 +635,67 @@ impl ConnectedHostsService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssh_command_builds_non_interactive_stdio_tunnel() {
+        let target = target::SshTarget {
+            user: Some("deploy".into()),
+            host: "build-box".into(),
+            ssh_port: Some(2222),
+            daemon_port: 7777,
+        };
+        assert_eq!(
+            ssh_command(&target, Path::new("/opt/bin/ssh")),
+            SshCommand {
+                program: PathBuf::from("/opt/bin/ssh"),
+                args: [
+                    "-T",
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "ConnectTimeout=10",
+                    "-o",
+                    "ClearAllForwardings=yes",
+                    "-o",
+                    "ExitOnForwardFailure=yes",
+                    "-p",
+                    "2222",
+                    "-W",
+                    "127.0.0.1:7777",
+                    "deploy@build-box",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect()
+            }
+        );
+        let target = target::SshTarget {
+            user: None,
+            host: "my_ssh-alias".into(),
+            ssh_port: None,
+            daemon_port: 6767,
+        };
+        assert_eq!(
+            ssh_command(&target, Path::new("/opt/bin/ssh")).args,
+            [
+                "-T",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=10",
+                "-o",
+                "ClearAllForwardings=yes",
+                "-o",
+                "ExitOnForwardFailure=yes",
+                "-W",
+                "127.0.0.1:6767",
+                "my_ssh-alias",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>()
+        );
+    }
 
     #[tokio::test]
     async fn correlation_and_route_delivery() {
