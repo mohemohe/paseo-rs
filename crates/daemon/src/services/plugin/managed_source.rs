@@ -2632,4 +2632,123 @@ exit 1
             "Registry credentials require HTTPS"
         );
     }
+
+    #[tokio::test]
+    async fn registry_pin_outcomes_match_upstream_and_reject_explicit_targets() {
+        let home = tempdir().unwrap();
+        let repo_root = tempdir().unwrap();
+        let repo = repo_root.path().join("repo");
+        let first = create_git_repository(&repo);
+        fs::write(repo.join("revision.txt"), "second").unwrap();
+        let second = commit_all(&repo, "second");
+        let remote = file_url(&repo);
+        let pinned = Arc::new(Mutex::new(first.clone()));
+        let pinned_for_server = Arc::clone(&pinned);
+        let server = FixtureServer::start(move |path| {
+            if path == "/plugins/acme/example.json" {
+                let commit = pinned_for_server.lock().unwrap().clone();
+                (
+                    200,
+                    json!({
+                        "id": "acme/example",
+                        "artifact": {
+                            "kind": "git",
+                            "remote": remote,
+                            "commit": commit,
+                        },
+                    })
+                    .to_string(),
+                )
+            } else {
+                (404, String::new())
+            }
+        });
+        let sources = ManagedPluginSources::load(
+            home.path(),
+            ManagedSourceOptions {
+                npm: None,
+                registry: RegistryOptions {
+                    default_url: Some(server.url()),
+                    registries: BTreeMap::new(),
+                },
+            },
+        )
+        .unwrap();
+        // Installed at the older pin: a forward registry repin is an update.
+        let candidate = sources
+            .prepare_install(
+                InstallInput {
+                    source: "acme/example".into(),
+                    r#ref: None,
+                    plugin_path: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let placed = sources.place("managed-example", &candidate).await.unwrap();
+        sources
+            .commit("managed-example", placed.record.clone())
+            .unwrap();
+        let configured = placed.directory.to_string_lossy().into_owned();
+        *pinned.lock().unwrap() = second.clone();
+        let forward = sources
+            .preview("managed-example", &configured, None)
+            .await
+            .unwrap();
+        assert_eq!(forward.outcome, PluginUpdatePreviewOutcome::Update);
+        assert_eq!(
+            forward.target,
+            Some(PluginUpdateTarget::Git {
+                commit: second.clone(),
+            })
+        );
+        assert!(forward.proposal.is_some());
+
+        // Installed at the newer commit: an older registry pin without an explicit target is
+        // installed-newer, matching upstream gitUpdateOutcome's default behavior.
+        sources.remove("managed-example").await.unwrap();
+        let candidate = sources
+            .prepare_install(
+                InstallInput {
+                    source: "acme/example".into(),
+                    r#ref: None,
+                    plugin_path: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let placed = sources.place("managed-example", &candidate).await.unwrap();
+        sources
+            .commit("managed-example", placed.record.clone())
+            .unwrap();
+        let configured = placed.directory.to_string_lossy().into_owned();
+        *pinned.lock().unwrap() = first.clone();
+        let older = sources
+            .preview("managed-example", &configured, None)
+            .await
+            .unwrap();
+        assert_eq!(older.outcome, PluginUpdatePreviewOutcome::InstalledNewer);
+        assert_eq!(
+            older.target,
+            Some(PluginUpdateTarget::Git {
+                commit: first.clone(),
+            })
+        );
+        assert!(older.proposal.is_none());
+
+        // Registry updates only accept the reviewed registry pin; explicit targets are rejected.
+        let error = sources
+            .preview(
+                "managed-example",
+                &configured,
+                Some(&PluginUpdateSelection::Git {
+                    r#ref: first.clone(),
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error, "Registry updates use only the reviewed registry pin");
+    }
 }
