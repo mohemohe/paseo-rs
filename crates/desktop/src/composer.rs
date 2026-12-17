@@ -1328,6 +1328,7 @@ pub struct ComposerStore {
     draft_controls_retry: Retry,
     /// Sent messages the daemon has not accepted yet, by send id.
     pending_sends: BTreeMap<u64, PendingSend>,
+    pub(crate) recorded_attachments: BTreeMap<String, Vec<ComposerAttachment>>,
     /// Failed sends put back into their composers, by composer.
     resends: BTreeMap<ComposerDraftKey, Resend>,
     /// What failed sends last put back into each composer.
@@ -1386,6 +1387,7 @@ impl Default for ComposerStore {
             draft_controls_failed: false,
             draft_controls_retry: Retry::default(),
             pending_sends: BTreeMap::new(),
+            recorded_attachments: BTreeMap::new(),
             resends: BTreeMap::new(),
             restored: BTreeMap::new(),
             creating: BTreeMap::new(),
@@ -1493,6 +1495,7 @@ impl ComposerStore {
         self.draft_controls_failed = false;
         self.draft_controls_retry.reset();
         self.pending_sends.clear();
+        self.recorded_attachments.clear();
         self.resends.clear();
         self.restored.clear();
         self.creating.clear();
@@ -4333,8 +4336,20 @@ pub(crate) fn forget_recorded_sends(state: &mut State) {
         .map(|(send_id, _)| *send_id)
         .collect();
     for send_id in recorded {
-        if let Some(pending) = state.compose.pending_sends.remove(&send_id) {
+        if let Some(mut pending) = state.compose.pending_sends.remove(&send_id) {
             state.compose.drop_thumbnails(&pending.attachments);
+            // Timeline images have their own thumbnails. Keep local chip metadata,
+            // including the plugin source id that never went over the wire.
+            pending.attachments.retain(|attachment| {
+                !matches!(attachment.kind, AttachmentKind::Image(_))
+                    && attachment.restored_image_path().is_none()
+            });
+            if !pending.attachments.is_empty() {
+                state
+                    .compose
+                    .recorded_attachments
+                    .insert(pending.sent_id, pending.attachments);
+            }
         }
     }
 }

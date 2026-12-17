@@ -5861,3 +5861,39 @@ fn lightbox_wheel_pinch_drag_and_reset() {
     rt.click("lightbox-close");
     assert!(rt.state.compose.lightbox.is_none());
 }
+
+#[test]
+fn t6_plugin_chip_survives_recorded_send() {
+    let (mut state, received) = live_state();
+    pick_plugin_task(&mut state, &received, "tasks", "Tasks");
+    let key = state.selected_composer_key().unwrap();
+    let attachment = state.compose.attachments[&key][0].clone();
+    let mut rt = runtime(state);
+    drain(&received);
+    rt.update(submit);
+    let commands = drain(&received);
+    let [BridgeCommand::SendMessage(message)] = commands.as_slice() else {
+        panic!("unexpected submission {commands:?}");
+    };
+    let id = message.message_id.clone();
+    let send_id = message.send_id.unwrap();
+    rt.update(move |state, _| {
+        message_send_finished(state, send_id, true);
+        let agent = state.agent_by_id_mut("agent-claude").unwrap();
+        agent.timeline.push(crate::state::TimelineEntry {
+            id: "recorded".into(),
+            kind: TimelineKind::User,
+            client_message_id: Some(id),
+            ..Default::default()
+        });
+        forget_recorded_sends(state);
+    });
+    rt.frame(0.0);
+    assert!(rt.state.compose.pending_sends.is_empty());
+    assert_eq!(
+        rt.state.compose.recorded_attachments[&message.message_id].as_slice(),
+        std::slice::from_ref(&attachment)
+    );
+    let chip = format!("timeline-entry-recorded-attachment-{}", attachment.id);
+    assert!(rt.find(&chip).is_some());
+}
