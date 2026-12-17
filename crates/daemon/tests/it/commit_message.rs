@@ -53,11 +53,23 @@ fn git(repo: &Path, args: &[&str]) -> String {
 }
 
 async fn commit(
-    mut request: Value,
+    request: Value,
     response: Option<&'static str>,
     expected: Result<&str, &str>,
 ) -> Vec<CommitMessageRequest> {
+    commit_with_home_config(request, response, expected, None).await
+}
+
+async fn commit_with_home_config(
+    mut request: Value,
+    response: Option<&'static str>,
+    expected: Result<&str, &str>,
+    home_config: Option<&str>,
+) -> Vec<CommitMessageRequest> {
     let home = tempfile::tempdir().unwrap();
+    if let Some(config) = home_config {
+        fs::write(home.path().join("config.json"), config).unwrap();
+    }
     let checkout = tempfile::tempdir().unwrap();
     let repo = checkout.path().canonicalize().unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
@@ -210,6 +222,30 @@ async fn staged_deletion_can_be_committed_alone() {
     .await;
     assert_eq!(requests.len(), 1);
     assert!(requests[0].prompt.contains("-obsolete content"));
+}
+
+#[tokio::test]
+async fn metadata_generation_instructions_enter_the_prompt() {
+    let requests = commit_with_home_config(
+        json!({"paths":["widget.txt"]}),
+        Some("Add widget"),
+        Ok("Add widget"),
+        Some(r#"{"agents":{"metadataGeneration":{"instructions":"Use Japanese in commits"}}}"#),
+    )
+    .await;
+    assert_eq!(requests.len(), 1);
+    let prompt = &requests[0].prompt;
+    let style = prompt.find("Use active voice").unwrap();
+    let host = prompt
+        .find(
+            "Additional host instructions (follow these too, unless the style above says otherwise):\nUse Japanese in commits",
+        )
+        .unwrap();
+    let json_hint = prompt
+        .find("Return JSON only with a single field 'message'.")
+        .unwrap();
+    let files = prompt.find("Files changed:").unwrap();
+    assert!(style < host && host < json_hint && json_hint < files);
 }
 
 #[tokio::test]

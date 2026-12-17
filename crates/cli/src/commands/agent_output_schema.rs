@@ -153,15 +153,32 @@ fn compile_schema(schema: &Value) -> Result<jsonschema::Validator, CliError> {
         .map_err(|error| invalid(error.to_string()))
 }
 
+fn error_line(error: &jsonschema::ValidationError<'_>) -> String {
+    let path = error.instance_path().as_str();
+    let path = if path.is_empty() { "(root)" } else { path };
+    format!("{path}: {error}")
+}
+
+fn collect_errors(error: &jsonschema::ValidationError<'_>, errors: &mut Vec<String>) {
+    if let jsonschema::error::ValidationErrorKind::AnyOf { context }
+    | jsonschema::error::ValidationErrorKind::OneOfNotValid { context }
+    | jsonschema::error::ValidationErrorKind::OneOfMultipleValid { context } = error.kind()
+    {
+        for branch in context {
+            for nested in branch {
+                collect_errors(nested, errors);
+            }
+        }
+    }
+    errors.push(error_line(error));
+}
+
 fn validation_errors(validator: &jsonschema::Validator, value: &Value) -> Vec<String> {
-    validator
-        .iter_errors(value)
-        .map(|error| {
-            let path = error.instance_path().as_str();
-            let path = if path.is_empty() { "(root)" } else { path };
-            format!("{path}: {error}")
-        })
-        .collect()
+    let mut errors = Vec::new();
+    for error in validator.iter_errors(value) {
+        collect_errors(&error, &mut errors);
+    }
+    errors
 }
 
 impl StructuredRun {
@@ -274,6 +291,45 @@ mod agent_output_schema {
         for v in [json!(2), json!(0), json!(false)] {
             assert!(!validate_output(&schema, &v).is_empty());
         }
+    }
+
+    #[test]
+    fn any_of_and_one_of_list_branch_errors() {
+        let schema = json!({"anyOf": [
+            {"type":"object","required":["a"],"properties":{"a":{"type":"string"}}},
+            {"type":"object","required":["b"],"properties":{"b":{"type":"integer"}}}
+        ]});
+        let errors = validate_output(&schema, &json!({"a":1,"b":"x"}));
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e == r#"/a: 1 is not of type "string""#),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e == r#"/b: "x" is not of type "integer""#),
+            "{errors:?}"
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("'anyOf' keyword")),
+            "{errors:?}"
+        );
+
+        let one_of = json!({"oneOf": [{"const": 1}, {"const": 2}]});
+        let errors = validate_output(&one_of, &json!(3));
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert_eq!(
+            errors.iter().filter(|e| e.contains("was expected")).count(),
+            2,
+            "{errors:?}"
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("'oneOf' keyword")),
+            "{errors:?}"
+        );
     }
 
     #[test]

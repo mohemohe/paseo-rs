@@ -6,8 +6,8 @@ use crate::wire::{
 use paseo_protocol::OptionalNullable;
 use paseo_protocol::{
     AgentMode, AgentPermissionRequest, AgentStreamEvent, AgentTimelineItem, AgentUsage,
-    CompactionStatus, CompactionTrigger, NotificationLevel, PermissionRequestKind, ToolCallDetail,
-    ToolCallStatus,
+    CompactionStatus, CompactionTrigger, McpToolIdentity, NotificationLevel, PermissionRequestKind,
+    ToolCallDetail, ToolCallStatus,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -76,6 +76,51 @@ pub(crate) fn rate_limit_usage(info: &Value) -> Vec<ObservedUsageWindow> {
     windows
 }
 
+/// Upstream `readClaudeMcpTool`: reads a configured server name or splits at the first `__`.
+fn read_claude_mcp_tool(tool_name: &str, server_names: &[String]) -> Option<Box<McpToolIdentity>> {
+    let qualified = tool_name.strip_prefix("mcp__")?;
+    let mut configured: Option<(&str, usize)> = None;
+    for server in server_names {
+        let prefix = claude_mcp_server_prefix(server);
+        if qualified.starts_with(&prefix)
+            && configured.is_none_or(|(_, length)| prefix.len() > length)
+        {
+            configured = Some((server, prefix.len()));
+        }
+    }
+    if let Some((server, length)) = configured {
+        let tool = &qualified[length..];
+        return (!tool.is_empty()).then(|| {
+            Box::new(McpToolIdentity {
+                server: server.to_owned(),
+                tool: tool.to_owned(),
+            })
+        });
+    }
+    let separator = qualified.find("__")?;
+    let tool = &qualified[separator + 2..];
+    (separator > 0 && !tool.is_empty()).then(|| {
+        Box::new(McpToolIdentity {
+            server: qualified[..separator].to_owned(),
+            tool: tool.to_owned(),
+        })
+    })
+}
+
+fn claude_mcp_server_prefix(server: &str) -> String {
+    let mut prefix = String::new();
+    for unit in server.encode_utf16() {
+        let character = char::from_u32(u32::from(unit)).unwrap_or('_');
+        if character.is_ascii_alphanumeric() || character == '_' || character == '-' {
+            prefix.push(character);
+        } else {
+            prefix.push('_');
+        }
+    }
+    prefix.push_str("__");
+    prefix
+}
+
 fn timeline(item: AgentTimelineItem, turn_id: Option<String>) -> AgentStreamEvent {
     AgentStreamEvent::Timeline {
         provider: PROVIDER.to_string(),
@@ -88,6 +133,7 @@ fn timeline(item: AgentTimelineItem, turn_id: Option<String>) -> AgentStreamEven
 /// Parent and child streams each have independent timeline, tool and usage state.
 pub struct ClaudeEventTranslator {
     pub(crate) image_store: Option<crate::ProviderImageStore>,
+    mcp_server_names: Vec<String>,
     subagents: crate::subagents::Tracker,
     session_id: Option<String>,
     configured_model: Option<String>,
@@ -590,6 +636,7 @@ impl ClaudeEventTranslator {
     pub fn new() -> Self {
         Self {
             image_store: None,
+            mcp_server_names: Vec::new(),
             subagents: Default::default(),
             session_id: None,
             configured_model: None,
@@ -634,6 +681,16 @@ impl ClaudeEventTranslator {
             image_store,
             ..Self::new()
         }
+    }
+
+    /// Configured MCP server names used to split Claude's `mcp__<server>__<tool>` names.
+    pub fn set_mcp_server_names(&mut self, names: Vec<String>) {
+        self.subagents.set_mcp_server_names(names.clone());
+        self.mcp_server_names = names;
+    }
+
+    fn tool_mcp(&self, name: &str) -> Option<Box<McpToolIdentity>> {
+        read_claude_mcp_tool(name.trim(), &self.mcp_server_names)
     }
 
     pub fn has_open_turn(&self) -> bool {
@@ -3887,11 +3944,13 @@ impl ClaudeEventTranslator {
         for id in ids {
             if let Some(tool) = self.settle_tool(&id) {
                 self.note_canceled_tool_evidence(id.clone(), tool.generation);
+                let mcp = read_claude_mcp_tool(tool.name.trim(), &self.mcp_server_names);
                 events.push(timeline(
                     AgentTimelineItem::ToolCall {
                         agent_message: None,
                         call_id: id,
                         name: tool.name.clone(),
+                        mcp,
                         detail: tool_detail(&tool.name, &tool.input, None),
                         metadata: None,
                         status: ToolCallStatus::Canceled,
@@ -3982,11 +4041,13 @@ impl ClaudeEventTranslator {
                         && parsed != tool.input
                     {
                         tool.input = parsed;
+                        let mcp = read_claude_mcp_tool(tool.name.trim(), &self.mcp_server_names);
                         let event = timeline(
                             AgentTimelineItem::ToolCall {
                                 agent_message: None,
                                 call_id: id.clone(),
                                 name: tool.name.clone(),
+                                mcp,
                                 detail: tool_detail(&tool.name, &tool.input, None),
                                 metadata: None,
                                 status: ToolCallStatus::Running,
@@ -4048,11 +4109,13 @@ impl ClaudeEventTranslator {
         if !input.is_empty() {
             entry.input = input;
         }
+        let mcp = read_claude_mcp_tool(entry.name.trim(), &self.mcp_server_names);
         Some(timeline(
             AgentTimelineItem::ToolCall {
                 agent_message: None,
                 call_id: id,
                 name: entry.name.clone(),
+                mcp,
                 detail: tool_detail(&entry.name, &entry.input, output),
                 metadata: None,
                 status: ToolCallStatus::Running,
@@ -4089,6 +4152,7 @@ impl ClaudeEventTranslator {
                 } else {
                     "ExitPlanMode".into()
                 },
+                mcp: None,
                 detail: tool_detail("ExitPlanMode", &input, Some(output)),
                 metadata: has_plan.then(|| BTreeMap::from([("approved".into(), json!(true))])),
                 status: ToolCallStatus::Completed,
@@ -4135,25 +4199,37 @@ impl ClaudeEventTranslator {
             });
         let (output, images) = match split {
             Some((text, images)) => (Some(Value::String(text)), images),
-            None => (tool_use_result.or(content).cloned(), Vec::new()),
+            None => (
+                tool_use_result
+                    .filter(|value| !value.is_null())
+                    .or(content)
+                    .cloned(),
+                Vec::new(),
+            ),
         };
+        let output = normalize_tool_result_output(output);
+        let error = if failed {
+            json!({"message": output_text(output.as_ref()).unwrap_or_else(|| "tool failed".to_string())})
+        } else {
+            Value::Null
+        };
+        // Upstream drops tool output on errors, so failures keep their typed detail from the input.
+        let detail_output = if failed { None } else { output };
+        let mcp = self.tool_mcp(&entry.name);
         let mut events = vec![timeline(
             AgentTimelineItem::ToolCall {
                 agent_message: None,
                 call_id: id.to_owned(),
                 name: entry.name.clone(),
-                detail: tool_detail(&entry.name, &entry.input, output.clone()),
+                mcp,
+                detail: tool_detail(&entry.name, &entry.input, detail_output),
                 metadata: None,
                 status: if failed {
                     ToolCallStatus::Failed
                 } else {
                     ToolCallStatus::Completed
                 },
-                error: if failed {
-                    json!({"message": output_text(output.as_ref()).unwrap_or_else(|| "tool failed".to_string())})
-                } else {
-                    Value::Null
-                },
+                error,
             },
             // The turn the call started in, as its running updates carried it.
             entry.turn_id.clone(),
@@ -4469,7 +4545,7 @@ impl TimelineAssembler {
         let state = self.messages.entry(message_id.to_string()).or_default();
         let mut output = Vec::new();
         for (kind, text) in fragments {
-            let index = state
+            let mut index = state
                 .blocks
                 .iter()
                 .position(|slot| {
@@ -4477,13 +4553,39 @@ impl TimelineAssembler {
                         .is_some_and(|block| block.kind == kind && !block.snapshot_applied)
                 })
                 .unwrap_or(state.blocks.len());
+            let mut reconciled = false;
             // A late snapshot can replay the discarded suffix as new text blocks.
             if kind == FragmentKind::Assistant
-                && state
-                    .discarded_envelope_from
-                    .is_some_and(|start| index >= start)
+                && let Some(start) = state.discarded_envelope_from
             {
-                continue;
+                // Envelope fragments keep their opening tag regardless of block layout.
+                if text.contains(crate::subagents::NOTIFICATION_OPEN) {
+                    continue;
+                }
+                if index == state.blocks.len() {
+                    // A snapshot that completed the envelope arrives stripped of the
+                    // notification; reconcile it with the discarded block that holds
+                    // the already emitted prefix so trailing text is not lost.
+                    let reconciled_block = state.blocks.iter().enumerate().skip(start).find_map(
+                        |(block_index, slot)| {
+                            let block = slot.as_ref()?;
+                            (block.kind == FragmentKind::Assistant
+                                && block.snapshot_applied
+                                && block
+                                    .text
+                                    .get(..block.emitted)
+                                    .is_some_and(|prefix| text.starts_with(prefix)))
+                            .then_some(block_index)
+                        },
+                    );
+                    let Some(block_index) = reconciled_block else {
+                        continue;
+                    };
+                    index = block_index;
+                    reconciled = true;
+                } else if index >= start {
+                    continue;
+                }
             }
             let block = state
                 .slot(index)
@@ -4492,8 +4594,9 @@ impl TimelineAssembler {
             if block.text != text && !(kind == FragmentKind::Reasoning && text.is_empty()) {
                 // A snapshot can complete a buffered envelope before block_stop.
                 if kind != FragmentKind::Assistant
-                    || block.emitted == block.text.len()
-                    || !text.starts_with(&block.text[..block.emitted])
+                    || (!reconciled
+                        && (block.emitted == block.text.len()
+                            || !text.starts_with(&block.text[..block.emitted])))
                 {
                     block.emitted = 0;
                 }
@@ -4605,6 +4708,33 @@ fn output_text(output: Option<&Value>) -> Option<String> {
         ),
         _ => None,
     }
+}
+
+fn is_tool_result_text_block(value: &Value) -> bool {
+    value.get("type").and_then(Value::as_str) == Some("text")
+        && value.get("text").is_some_and(Value::is_string)
+}
+
+/// Normalizes Claude tool result content the way upstream `buildToolOutput`
+/// does: plain text and text-block arrays become the `{ "output": ... }`
+/// envelope detail parsers understand.
+fn normalize_tool_result_output(output: Option<Value>) -> Option<Value> {
+    let value = output?;
+    if value.is_null() {
+        return None;
+    }
+    let text = match &value {
+        Value::String(text) => text.clone(),
+        Value::Array(items) if items.iter().all(is_tool_result_text_block) => items
+            .iter()
+            .filter_map(|item| item.get("text").and_then(Value::as_str))
+            .collect::<String>(),
+        _ => return Some(value),
+    };
+    if text.is_empty() {
+        return None;
+    }
+    Some(json!({ "output": text }))
 }
 
 fn search_detail(
@@ -4745,10 +4875,13 @@ fn tool_detail(
     use paseo_protocol::SearchToolName;
     let result = output.as_ref().filter(|value| !value.is_null());
     let detail = match name {
-        "Grep" => search_detail(SearchToolName::Grep, input, result),
-        "Glob" => search_detail(SearchToolName::Glob, input, result),
-        "WebSearch" => search_detail(SearchToolName::WebSearch, input, result),
-        "WebFetch" => fetch_detail(input, result),
+        "Grep" | "grep" => search_detail(SearchToolName::Grep, input, result),
+        "Glob" | "glob" => search_detail(SearchToolName::Glob, input, result),
+        "WebSearch" | "web_search" => search_detail(SearchToolName::WebSearch, input, result),
+        "search" => search_detail(SearchToolName::Search, input, result),
+        "WebFetch" | "web_fetch" | "WebFetchTool" | "web_fetch_tool" | "webfetch" => {
+            fetch_detail(input, result)
+        }
         _ => None,
     };
     if let Some(detail) = detail {
@@ -5194,6 +5327,76 @@ mod tests {
     }
 
     #[test]
+    fn claude_mcp_identity_uses_configured_server_names() {
+        let mut translator = ClaudeEventTranslator::new();
+        translator.set_mcp_server_names(vec![
+            "test_mcp".to_string(),
+            "my.docs".to_string(),
+            "team__wiki".to_string(),
+        ]);
+        fn tool_call(events: &[AgentStreamEvent]) -> (Option<McpToolIdentity>, &AgentTimelineItem) {
+            events
+                .iter()
+                .find_map(|event| match event {
+                    AgentStreamEvent::Timeline { item, .. } => match item.as_ref() {
+                        AgentTimelineItem::ToolCall { mcp, .. } => {
+                            Some((mcp.as_deref().cloned(), item.as_ref()))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .expect("tool call")
+        }
+        for (index, (name, expected)) in [
+            ("mcp__team__wiki__read", Some(("team__wiki", "read"))),
+            ("mcp__my_docs__read", Some(("my.docs", "read"))),
+            ("mcp__test_mcp__echo", Some(("test_mcp", "echo"))),
+            ("mcp__other__call", Some(("other", "call"))),
+            ("Bash", None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let call_id = format!("call-{index}");
+            let started = translate_json(
+                &mut translator,
+                json!({
+                    "type":"assistant","uuid":"a","session_id":"s","message":{"id":"msg","role":"assistant","content":[
+                        {"type":"tool_use","id":call_id,"name":name,"input":{}}
+                    ]}
+                }),
+            );
+            let (started_mcp, started_item) = tool_call(&started);
+            let started_names = started_mcp
+                .as_ref()
+                .map(|mcp| (mcp.server.as_str(), mcp.tool.as_str()));
+            assert_eq!(started_names, expected, "{name}");
+            if let Some((server, tool)) = expected {
+                let wire = serde_json::to_value(started_item).expect("serialize");
+                assert_eq!(
+                    wire["mcp"],
+                    json!({"server": server, "tool": tool}),
+                    "{name}"
+                );
+            }
+            let finished = translate_json(
+                &mut translator,
+                json!({
+                    "type":"user","uuid":"u","session_id":"s","message":{"role":"user","content":[
+                        {"type":"tool_result","tool_use_id":call_id,"content":"ok","is_error":false}
+                    ]}
+                }),
+            );
+            let (finished_mcp, _) = tool_call(&finished);
+            let finished_names = finished_mcp
+                .as_ref()
+                .map(|mcp| (mcp.server.as_str(), mcp.tool.as_str()));
+            assert_eq!(finished_names, expected, "{name}");
+        }
+    }
+
+    #[test]
     fn claude_search_and_fetch_details() {
         fn detail(events: Vec<AgentStreamEvent>) -> Value {
             events
@@ -5267,6 +5470,238 @@ mod tests {
                 .extend(extra.as_object().unwrap().clone());
             assert_eq!(detail(finished), expected, "{name}");
         }
+    }
+
+    #[test]
+    fn grep_plain_text_result_maps_to_search_detail() {
+        for (content, tool_use_result) in [
+            (json!("Found 2 files\nsrc/foo.tsx\nsrc/bar.tsx"), None),
+            (
+                json!([
+                    {"type":"text","text":"Found 2 files\n"},
+                    {"type":"text","text":"src/foo.tsx\nsrc/bar.tsx"}
+                ]),
+                Some(Value::Null),
+            ),
+        ] {
+            let mut translator = ClaudeEventTranslator::new();
+            translate_json(
+                &mut translator,
+                json!({
+                    "type":"assistant","uuid":"a","session_id":"s","message":{"id":"msg","role":"assistant","content":[
+                        {"type":"tool_use","id":"call","name":"Grep","input":{"pattern":"MaskedView","output_mode":"files_with_matches"}}
+                    ]}
+                }),
+            );
+            let mut user = json!({
+                "type":"user","uuid":"u","session_id":"s",
+                "message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call","content":content}]}
+            });
+            if let Some(tool_use_result) = tool_use_result {
+                user["tool_use_result"] = tool_use_result;
+            }
+            let finished = translate_json(&mut translator, user);
+            let detail = finished
+                .iter()
+                .find_map(|event| match event {
+                    AgentStreamEvent::Timeline { item, .. } => match item.as_ref() {
+                        AgentTimelineItem::ToolCall { detail, .. } => Some(json!(detail)),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .expect("tool call");
+            assert_eq!(
+                detail,
+                json!({
+                    "type":"search",
+                    "toolName":"grep",
+                    "query":"MaskedView",
+                    "content":"Found 2 files\nsrc/foo.tsx\nsrc/bar.tsx",
+                    "numFiles":0.0
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn claude_search_fetch_aliases_map_to_typed_detail() {
+        for (name, input, expected) in [
+            (
+                "Grep",
+                json!({"pattern":"foo"}),
+                json!({"type":"search","toolName":"grep","query":"foo"}),
+            ),
+            (
+                "grep",
+                json!({"pattern":"foo"}),
+                json!({"type":"search","toolName":"grep","query":"foo"}),
+            ),
+            (
+                "Glob",
+                json!({"pattern":"*.rs"}),
+                json!({"type":"search","toolName":"glob","query":"*.rs"}),
+            ),
+            (
+                "glob",
+                json!({"pattern":"*.rs"}),
+                json!({"type":"search","toolName":"glob","query":"*.rs"}),
+            ),
+            (
+                "WebSearch",
+                json!({"query":"rust"}),
+                json!({"type":"search","toolName":"web_search","query":"rust"}),
+            ),
+            (
+                "web_search",
+                json!({"query":"rust"}),
+                json!({"type":"search","toolName":"web_search","query":"rust"}),
+            ),
+            (
+                "search",
+                json!({"query":"rust"}),
+                json!({"type":"search","toolName":"search","query":"rust"}),
+            ),
+            (
+                "WebFetch",
+                json!({"url":"https://example.org","prompt":"summarize"}),
+                json!({"type":"fetch","url":"https://example.org","prompt":"summarize"}),
+            ),
+            (
+                "web_fetch",
+                json!({"url":"https://example.org","prompt":"summarize"}),
+                json!({"type":"fetch","url":"https://example.org","prompt":"summarize"}),
+            ),
+            (
+                "WebFetchTool",
+                json!({"url":"https://example.org","prompt":"summarize"}),
+                json!({"type":"fetch","url":"https://example.org","prompt":"summarize"}),
+            ),
+            (
+                "web_fetch_tool",
+                json!({"url":"https://example.org","prompt":"summarize"}),
+                json!({"type":"fetch","url":"https://example.org","prompt":"summarize"}),
+            ),
+            (
+                "webfetch",
+                json!({"url":"https://example.org","prompt":"summarize"}),
+                json!({"type":"fetch","url":"https://example.org","prompt":"summarize"}),
+            ),
+        ] {
+            let mut translator = ClaudeEventTranslator::new();
+            let started = translate_json(
+                &mut translator,
+                json!({
+                    "type":"assistant","uuid":"a","session_id":"s","message":{"id":"msg","role":"assistant","content":[
+                        {"type":"tool_use","id":"call","name":name,"input":input}
+                    ]}
+                }),
+            );
+            let detail = started
+                .iter()
+                .find_map(|event| match event {
+                    AgentStreamEvent::Timeline { item, .. } => match item.as_ref() {
+                        AgentTimelineItem::ToolCall { detail, .. } => Some(json!(detail)),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .expect("tool call");
+            assert_eq!(detail, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn failed_web_fetch_keeps_fetch_detail_and_error() {
+        for (name, input, expected_detail) in [
+            (
+                "WebFetch",
+                json!({"url":"https://example.org","prompt":"summarize"}),
+                json!({"type":"fetch","url":"https://example.org","prompt":"summarize"}),
+            ),
+            (
+                "Grep",
+                json!({"pattern":"foo"}),
+                json!({"type":"search","toolName":"grep","query":"foo"}),
+            ),
+        ] {
+            let mut translator = ClaudeEventTranslator::new();
+            translate_json(
+                &mut translator,
+                json!({
+                    "type":"assistant","uuid":"a","session_id":"s","message":{"id":"msg","role":"assistant","content":[
+                        {"type":"tool_use","id":"call","name":name,"input":input}
+                    ]}
+                }),
+            );
+            let finished = translate_json(
+                &mut translator,
+                json!({
+                    "type":"user","uuid":"u","session_id":"s",
+                    "message":{"role":"user","content":[
+                        {"type":"tool_result","tool_use_id":"call","content":"Request failed","is_error":true}
+                    ]}
+                }),
+            );
+            let (status, detail, error) = finished
+                .iter()
+                .find_map(|event| match event {
+                    AgentStreamEvent::Timeline { item, .. } => match item.as_ref() {
+                        AgentTimelineItem::ToolCall {
+                            status,
+                            detail,
+                            error,
+                            ..
+                        } => Some((status, json!(detail), error.clone())),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .expect("tool call");
+            assert_eq!(*status, ToolCallStatus::Failed, "{name}");
+            assert_eq!(detail, expected_detail, "{name}");
+            assert_eq!(error["message"], json!("Request failed"), "{name}");
+        }
+    }
+
+    #[test]
+    fn failed_bash_detail_has_no_output_and_keeps_error_message() {
+        let mut translator = ClaudeEventTranslator::new();
+        translate_json(
+            &mut translator,
+            json!({
+                "type":"assistant","uuid":"a","session_id":"s","message":{"id":"msg","role":"assistant","content":[
+                    {"type":"tool_use","id":"call","name":"Bash","input":{"command":"false"}}
+                ]}
+            }),
+        );
+        let finished = translate_json(
+            &mut translator,
+            json!({
+                "type":"user","uuid":"u","session_id":"s",
+                "message":{"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":"call","content":"command failed","is_error":true}
+                ]}
+            }),
+        );
+        let (status, detail, error) = finished
+            .iter()
+            .find_map(|event| match event {
+                AgentStreamEvent::Timeline { item, .. } => match item.as_ref() {
+                    AgentTimelineItem::ToolCall {
+                        status,
+                        detail,
+                        error,
+                        ..
+                    } => Some((status, json!(detail), error.clone())),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("tool call");
+        assert_eq!(*status, ToolCallStatus::Failed);
+        assert_eq!(detail, json!({"type":"shell","command":"false"}));
+        assert_eq!(error["message"], json!("command failed"));
     }
 
     #[test]
@@ -6044,6 +6479,54 @@ mod tests {
                 .consume_snapshot("m", &[json!({"type":"text","text":text})])
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn late_snapshot_of_discarded_notification_does_not_overwrite_earlier_block() {
+        let mut assembler = TimelineAssembler::default();
+        let mut events = Vec::new();
+        for event in [
+            json!({"type":"message_start","message":{"id":"m"}}),
+            text_delta(0, "前文"),
+            json!({"type":"content_block_stop","index":0}),
+            text_delta(1, "<task-notification>本体"),
+            json!({"type":"content_block_stop","index":1}),
+            json!({"type":"message_stop"}),
+        ] {
+            events.extend(assembler.consume_stream_event(&event));
+        }
+        assert_eq!(assistant_texts(&events).concat(), "前文");
+        assert!(
+            assembler
+                .consume_snapshot(
+                    "m",
+                    &[json!({"type":"text","text":"<task-notification>本体"})]
+                )
+                .is_empty()
+        );
+        assert!(
+            assembler
+                .consume_snapshot("m", &[json!({"type":"text","text":"前文"})])
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn snapshot_completing_discarded_envelope_keeps_trailing_text() {
+        let mut assembler = TimelineAssembler::default();
+        let mut events = Vec::new();
+        for event in [
+            json!({"type":"message_start","message":{"id":"m"}}),
+            text_delta(0, "前文<task-notification>本体"),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_stop"}),
+        ] {
+            events.extend(assembler.consume_stream_event(&event));
+        }
+        assert_eq!(assistant_texts(&events).concat(), "前文");
+        // extract_notifications strips the closed envelope before the snapshot is applied.
+        let snapshot = assembler.consume_snapshot("m", &[json!({"type":"text","text":"前文後文"})]);
+        assert_eq!(assistant_texts(&snapshot).concat(), "後文");
     }
 
     #[test]

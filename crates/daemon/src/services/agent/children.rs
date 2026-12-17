@@ -506,6 +506,7 @@ mod tests {
             agent_message: None,
             call_id: "call".into(),
             name: "Read".into(),
+            mcp: None,
             detail: ToolCallDetail::Unknown {
                 input: serde_json::Value::Null,
                 output: serde_json::Value::Null,

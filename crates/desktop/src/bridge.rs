@@ -843,6 +843,13 @@ pub enum BridgeCommand {
         server_id: String,
         agent_id: String,
     },
+    /// Read an agent's metadata and one timeline page from another host.
+    FetchRemoteAgent {
+        server_id: String,
+        agent_id: String,
+        request_id: u64,
+        before: Option<AgentTimelineCursor>,
+    },
     /// Read the agent history, archived agents included.
     FetchHistory,
     SearchFiles {
@@ -1110,6 +1117,7 @@ impl std::fmt::Debug for BridgeCommand {
             Self::RemoveConnectedHost { .. } => formatter.write_str("RemoveConnectedHost"),
             Self::PatchHostProviders { .. } => formatter.write_str("PatchHostProviders"),
             Self::FetchPeer { .. } => formatter.write_str("FetchPeer"),
+            Self::FetchRemoteAgent { .. } => formatter.write_str("FetchRemoteAgent"),
             Self::RefreshHistoryAgent { .. } => formatter.write_str("RefreshHistoryAgent"),
             Self::CollectDiagnostics { .. } => formatter.write_str("CollectDiagnostics(..)"),
             Self::SearchFiles { .. } => formatter.write_str("SearchFiles(..)"),
@@ -2527,6 +2535,12 @@ pub enum BridgeEvent {
         agent_id: String,
         row: Option<Box<HistoryEntry>>,
     },
+    RemoteAgent {
+        server_id: String,
+        agent_id: String,
+        request_id: u64,
+        result: Result<RemoteAgentPage, String>,
+    },
     /// The agent history, newest first.
     History {
         request_id: String,
@@ -3650,6 +3664,20 @@ enum HistoryReplacement {
 
 #[derive(Clone, Debug, Default)]
 pub struct ArchivedTimelinePage {
+    pub reset: bool,
+    pub entries: Vec<TimelineEntry>,
+    pub start_cursor: Option<AgentTimelineCursor>,
+    pub has_older: bool,
+}
+
+/// One page of an agent on another host, with its metadata when the read included it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RemoteAgentPage {
+    pub title: Option<String>,
+    pub provider: Option<String>,
+    pub status: Option<crate::state::AgentStatus>,
+    pub cwd: Option<String>,
+    pub reset: bool,
     pub entries: Vec<TimelineEntry>,
     pub start_cursor: Option<AgentTimelineCursor>,
     pub has_older: bool,
@@ -4916,6 +4944,23 @@ fn drain_disconnected_commands(
                     events,
                     waker,
                     tab_error(tr(lang, "ホストが接続されていません").into()),
+                );
+            }
+            Ok(BridgeCommand::FetchRemoteAgent {
+                server_id,
+                agent_id,
+                request_id,
+                ..
+            }) => {
+                let _ = emit(
+                    events,
+                    waker,
+                    BridgeEvent::RemoteAgent {
+                        server_id,
+                        agent_id,
+                        request_id,
+                        result: Err(tr(lang, "デーモンに接続されていません").into()),
+                    },
                 );
             }
             Ok(
@@ -6382,6 +6427,7 @@ async fn run_connected(
                     Some(ControlEvent::ArchivedTimeline(agent_id, reply, result)) => {
                         // Project the snapshot without recording live subscription cursors.
                         reply.send(result.map(|history| ArchivedTimelinePage {
+                            reset: history.reset,
                             entries: history.rows.into_iter()
                                 .map(|row| projected_timeline_entry(&mut directory, &agent_id, row))
                                 .collect(),
@@ -7446,6 +7492,31 @@ async fn run_connected(
                                     error,
                                 ));
                             }
+                        }
+                        Ok(BridgeCommand::FetchRemoteAgent {
+                            server_id,
+                            agent_id,
+                            request_id,
+                            before,
+                        }) => {
+                            let connector = checkout_connector.clone();
+                            let events = events.clone();
+                            let waker = waker.clone();
+                            cache.host_tasks.spawn(async move {
+                                let result =
+                                    remote_agent_page(&connector, &server_id, &agent_id, before)
+                                        .await;
+                                emit(
+                                    &events,
+                                    &waker,
+                                    BridgeEvent::RemoteAgent {
+                                        server_id,
+                                        agent_id,
+                                        request_id,
+                                        result,
+                                    },
+                                );
+                            });
                         }
                         Ok(BridgeCommand::FetchPeer { server_id, agent_id }) => {
                             if server_id != directory.server_id {
@@ -9990,10 +10061,17 @@ async fn fetch_timeline_page(
 ) -> Result<Option<FetchAgentTimelineResponsePayload>, String> {
     let (limit, whole_turns) =
         timeline_page_options(direction, client.supports_whole_turn_timeline());
-    match client
+    let result = client
         .fetch_agent_timeline(agent_id, Some(direction), cursor, Some(limit), whole_turns)
-        .await
-    {
+        .await;
+    timeline_page_result(agent_id, result)
+}
+
+fn timeline_page_result(
+    agent_id: &str,
+    result: Result<FetchAgentTimelineResponsePayload, paseo_client::ClientError>,
+) -> Result<Option<FetchAgentTimelineResponsePayload>, String> {
+    match result {
         Ok(payload) if payload.agent_id != agent_id => {
             Err("timeline response for another agent".to_owned())
         }
@@ -10001,7 +10079,7 @@ async fn fetch_timeline_page(
             Some(error) => Err(error),
             None => Ok(Some(payload)),
         },
-        Err(paseo_client::ClientError::Rpc { .. }) => Ok(None),
+        Err(error) if navigation::unsupported_request(&error) => Ok(None),
         Err(error) => Err(client_error_parts(Lang::En, error).1),
     }
 }
@@ -11848,6 +11926,103 @@ async fn remote_peer(
     }
 }
 
+/// A directory state used only to project a remote timeline page; it records no live
+/// subscription cursors and is discarded with the page.
+fn remote_projection_directory(lang: Lang) -> DirectoryState {
+    let subscription = DirectorySubscription {
+        request_id: String::new(),
+        requested_id: None,
+        subscription_id: None,
+    };
+    let mut directory = DirectoryState::new(subscription.clone(), subscription);
+    directory.lang = LangHandle::new(lang);
+    directory
+}
+
+async fn remote_agent_page(
+    connector: &ComposerConnector,
+    server_id: &str,
+    agent_id: &str,
+    before: Option<AgentTimelineCursor>,
+) -> Result<RemoteAgentPage, String> {
+    let lang = connector.lang.get();
+    let mut client = host_client(connector, server_id).await?;
+    if client.server_info().server_id.as_str() != server_id {
+        return Err(tr(lang, "接続先のホストが変更されました").into());
+    }
+    let mut snapshot = None;
+    if before.is_none() {
+        let request_id = new_request_id();
+        let message = SessionInboundMessage::FetchAgent {
+            request_id: request_id.clone(),
+            agent_id: agent_id.to_owned(),
+        };
+        let payload = client
+            .request(message, &request_id)
+            .await
+            .map_err(|error| connected_host_error(lang, error))?;
+        let SessionOutboundMessage::FetchAgentResponse { payload } = payload else {
+            return Err(tr(lang, "エージェントの操作に失敗しました").into());
+        };
+        let payload = *payload;
+        if payload.request_id != request_id {
+            return Err(tr(lang, "エージェントの操作に失敗しました").into());
+        }
+        if let Some(error) = payload.error.into_option() {
+            return Err(error);
+        }
+        let Some(agent) = payload.agent.into_option() else {
+            return Err(tr(lang, "エージェントが見つかりません").into());
+        };
+        if agent.id != agent_id {
+            return Err(tr(lang, "エージェントが見つかりません").into());
+        }
+        snapshot = Some(agent);
+    }
+    let direction = if before.is_some() {
+        AgentTimelineDirection::Before
+    } else {
+        AgentTimelineDirection::Tail
+    };
+    let mut page = fetch_timeline_page(&mut client, agent_id, direction, before)
+        .await?
+        .ok_or_else(|| tr(lang, "このデーモンはタイムライン取得に対応していません").to_owned())?;
+    if snapshot.is_none() {
+        snapshot = std::mem::replace(&mut page.agent, paseo_protocol::RequiredNullable::null())
+            .into_option();
+    }
+    let history = timeline_page_history(page, TimelineHistory::default());
+    let mut directory = remote_projection_directory(lang);
+    if let Some(agent) = &snapshot {
+        directory.agents.insert(
+            agent.id.clone(),
+            BridgeAgentRecord {
+                snapshot: (**agent).clone(),
+                project: None,
+            },
+        );
+    }
+    let entries = history
+        .rows
+        .into_iter()
+        .map(|row| projected_timeline_entry(&mut directory, agent_id, row))
+        .collect();
+    Ok(RemoteAgentPage {
+        title: snapshot
+            .as_ref()
+            .and_then(|agent| agent.title.as_option().cloned()),
+        provider: snapshot
+            .as_ref()
+            .map(|agent| provider_label(&agent.provider)),
+        status: snapshot.as_deref().map(agent_status),
+        cwd: snapshot.as_ref().map(|agent| agent.cwd.clone()),
+        reset: history.reset,
+        entries,
+        start_cursor: history.start_cursor,
+        has_older: history.has_older,
+    })
+}
+
 fn agent_status(snapshot: &AgentSnapshot) -> AgentStatus {
     if !snapshot.pending_permissions.is_empty() {
         return AgentStatus::WaitingForPermission;
@@ -12841,6 +13016,7 @@ mod directory_subscription_tests {
             })),
             call_id: "call".into(),
             name: "agent_message".into(),
+            mcp: None,
             detail: serde_json::from_value(
                 serde_json::json!({"type":"unknown","input":null,"output":null}),
             )

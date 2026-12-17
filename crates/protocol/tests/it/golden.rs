@@ -4553,6 +4553,7 @@ fn timeline_tool_call_status_error_invariant_accepts_each_valid_branch() {
             agent_message,
             call_id,
             name,
+            mcp,
             detail,
             metadata,
             status: decoded_status,
@@ -4569,6 +4570,7 @@ fn timeline_tool_call_status_error_invariant_accepts_each_valid_branch() {
         );
         assert_eq!(call_id, "call-invariant");
         assert_eq!(name, "plan");
+        assert_eq!(mcp, None);
         let ToolCallDetail::Plan { text } = detail else {
             panic!("expected plan detail");
         };

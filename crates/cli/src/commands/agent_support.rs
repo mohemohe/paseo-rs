@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use crate::output::CliError;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use paseo_protocol::{AgentTimelineEntry, ImageAttachment};
+use paseo_core::Utf16Text;
+use paseo_protocol::{AgentActiveTurnBehavior, AgentTimelineEntry, ImageAttachment};
 
 pub fn parse_duration_ms(input: &str) -> Result<u64, String> {
     match duration_ms_allow_zero(input)? {
@@ -288,8 +289,8 @@ pub fn read_send_images(paths: &[String], base: &Path) -> Result<Vec<ImageAttach
     read_images(paths, base, ImageCommand::Send)
 }
 
-pub fn format_recent_activity(entries: Vec<AgentTimelineEntry>) -> String {
-    super::agent_activity::preview(entries.into_iter().map(|entry| entry.item).collect())
+pub fn format_recent_activity(entries: Vec<AgentTimelineEntry>) -> Utf16Text {
+    super::agent_activity::preview_utf16(entries.into_iter().map(|entry| entry.item).collect())
 }
 
 pub fn wait_timeout_message(agent_id: &str, timeout: Option<Duration>) -> String {
@@ -312,11 +313,43 @@ pub fn permission_message(kind: Option<&str>) -> String {
     }
 }
 
-pub fn append_activity(base: String, transcript: Option<&str>) -> String {
-    match transcript.filter(|s| !s.trim().is_empty()) {
-        Some(text) => format!("{base}\nLast 5 activity items:\n{text}"),
-        None => base,
+pub fn append_activity(base: &str, transcript: Option<&Utf16Text>) -> Utf16Text {
+    match transcript.filter(|s| !s.lossy().trim().is_empty()) {
+        Some(text) => {
+            let mut units: Vec<u16> = base.encode_utf16().collect();
+            units.extend("\nLast 5 activity items:\n".encode_utf16());
+            units.extend_from_slice(text.units());
+            Utf16Text::from_units(units)
+        }
+        None => Utf16Text::from(base),
     }
+}
+
+pub fn render_status_json(
+    agent_id: &str,
+    status: &str,
+    message: &Utf16Text,
+    behavior: Option<AgentActiveTurnBehavior>,
+) -> String {
+    let quote =
+        |value: &str| serde_json::to_string(value).expect("serializing a string is infallible");
+    let mut fields = vec![("agentId", quote(agent_id)), ("status", quote(status))];
+    if let Some(behavior) = behavior {
+        fields.push((
+            "activeTurnBehavior",
+            serde_json::to_string(&behavior).expect("serializing a string is infallible"),
+        ));
+    }
+    fields.push(("message", message.to_json_string()));
+    let mut rendered = String::from("{");
+    for (index, (key, value)) in fields.iter().enumerate() {
+        rendered.push_str(if index == 0 { "\n  " } else { ",\n  " });
+        rendered.push_str(&quote(key));
+        rendered.push_str(": ");
+        rendered.push_str(value);
+    }
+    rendered.push_str("\n}");
+    rendered
 }
 
 #[cfg(test)]
@@ -585,10 +618,11 @@ mod tests {
             permission_message(Some("edit")),
             "Agent is waiting for permission: edit"
         );
+        let ok = Utf16Text::from("ok");
         assert_eq!(
-            append_activity("idle".into(), Some("ok")),
+            append_activity("idle", Some(&ok)),
             "idle\nLast 5 activity items:\nok"
         );
-        assert_eq!(append_activity("idle".into(), None), "idle");
+        assert_eq!(append_activity("idle", None), "idle");
     }
 }

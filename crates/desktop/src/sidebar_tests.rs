@@ -3519,7 +3519,7 @@ fn t3_commit_retry_replaces_global_toast() {
 #[test]
 fn t3_peer_links_resolve_host_and_archive() {
     use crate::state::{TimelineEntry, TimelineKind};
-    let mut state = State::default();
+    let (mut state, commands) = live_state();
     state.server_info.get_or_insert_default().server_id = "here".into();
     state.history = HistoryState::Loaded(vec![history_fixture("old")]);
     state.connected_hosts.push(
@@ -3578,22 +3578,33 @@ fn t3_peer_links_resolve_host_and_archive() {
             .any(|action| matches!(action, MockOutgoingAction::ExternalUrlRequested { .. }))
     );
     let message = crate::i18n::tr(rt.state.settings.lang(), "別のホストの会話は開けません");
-    assert!(rt.accessibility_tree().nodes.iter().any(|(_, node)| {
+    assert!(!rt.accessibility_tree().nodes.iter().any(|(_, node)| {
         node.author_id() == Some("sidebar-toast")
             && node.label().is_some_and(|label| label.contains(message))
     }));
-    let (commands, received) = std::sync::mpsc::channel();
-    rt.state.live_mode = true;
-    rt.state.connection = ConnectionStatus::Connected {
-        endpoint: "test".into(),
+    let bridge = commands;
+    let BridgeCommand::FetchRemoteAgent {
+        server_id,
+        agent_id,
+        before,
+        ..
+    } = bridge.try_recv().expect("remote agent fetch")
+    else {
+        panic!("expected a remote agent fetch");
     };
-    rt.state.bridge_commands = Some(commands);
+    assert_eq!(server_id, "remote");
+    assert_eq!(agent_id, "agent-review");
+    assert!(before.is_none());
+    assert!(rt.find("remote-agent-view").is_some());
+    assert!(bridge.try_recv().is_err());
+    rt.state.close_remote_agent();
+    rt.frame(0.016);
     rt.click(&archived);
     assert!(matches!(
-        received.try_recv(),
+        bridge.try_recv(),
         Ok(BridgeCommand::FetchArchivedTimeline { agent_id, .. }) if agent_id == "old"
     ));
-    assert!(received.try_recv().is_err());
+    assert!(bridge.try_recv().is_err());
     assert!(rt.find("archived-agent-indicator").is_some());
     assert!(rt.find("composer-box").is_none());
 }
@@ -3793,6 +3804,362 @@ fn check_remote_peer(interrupted: bool) {
     assert!(reads().is_empty());
 }
 
+type RemoteFetch = (
+    String,
+    String,
+    u64,
+    Option<paseo_protocol::AgentTimelineCursor>,
+);
+
+fn remote_fetches(commands: &std::sync::mpsc::Receiver<BridgeCommand>) -> Vec<RemoteFetch> {
+    commands
+        .try_iter()
+        .filter_map(|command| match command {
+            BridgeCommand::FetchRemoteAgent {
+                server_id,
+                agent_id,
+                request_id,
+                before,
+            } => Some((server_id, agent_id, request_id, before)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn remote_peer_link_state() -> (State, std::sync::mpsc::Receiver<BridgeCommand>) {
+    use crate::state::{TimelineEntry, TimelineKind};
+    let (mut state, commands) = live_state();
+    state.server_info.get_or_insert_default().server_id = "here".into();
+    state.connected_hosts.push(
+        serde_json::from_value(serde_json::json!({
+            "registrationId":"r", "serverId":"remote", "label":"Build",
+            "source":{"id":"test","key":"test"}, "metadata":{}, "enabled":true,
+            "status":"online", "targetDescription":"remote", "lastOnlineAt":null,
+            "nextRetryAt":null, "error":null
+        }))
+        .unwrap(),
+    );
+    state
+        .schedules
+        .hosts
+        .entry("remote".into())
+        .or_default()
+        .agents = Some(std::collections::BTreeMap::from([(
+        "agent-review".into(),
+        ("Remote title".into(), "claude".into()),
+    )]));
+    state.agent_by_id_mut("agent-claude").unwrap().timeline = vec![TimelineEntry {
+        id: "remote-link".into(),
+        kind: TimelineKind::User,
+        body: "Hello".into(),
+        sender: Some(
+            serde_json::from_value(serde_json::json!({
+                "id":"agent-review", "serverId":"remote"
+            }))
+            .unwrap(),
+        ),
+        ..Default::default()
+    }];
+    (state, commands)
+}
+
+fn peer_link_key(rt: &Runtime<State>, label: &str) -> String {
+    rt.accessibility_tree()
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some(label))
+        .and_then(|(_, node)| node.author_id())
+        .unwrap()
+        .to_owned()
+}
+
+fn remote_entry(id: &str, seq: u64, body: &str) -> crate::state::TimelineEntry {
+    crate::state::TimelineEntry {
+        id: id.into(),
+        kind: crate::state::TimelineKind::User,
+        body: body.into(),
+        position: Some(Box::new(crate::state::TimelinePosition {
+            epoch: "e".into(),
+            seq,
+            seq_end: seq,
+            covers: vec![],
+        })),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn remote_peer_link_fetches_remote_agent_without_toast() {
+    let (state, commands) = remote_peer_link_state();
+    let selected_workspace = state.selected_workspace.clone();
+    let selected_agent = state.selected_agent.clone();
+    let mut rt = runtime(state);
+    rt.click(&peer_link_key(&rt, "Remote title から送信"));
+    let message = crate::i18n::tr(rt.state.settings.lang(), "別のホストの会話は開けません");
+    assert!(!rt.accessibility_tree().nodes.iter().any(|(_, node)| {
+        node.author_id() == Some("sidebar-toast")
+            && node.label().is_some_and(|label| label.contains(message))
+    }));
+    let view = rt.state.remote_agent.as_ref().expect("remote agent view");
+    assert_eq!(view.server_id, "remote");
+    assert_eq!(view.agent_id, "agent-review");
+    assert_eq!(view.host_label, "Build");
+    assert!(view.loading);
+    let request_id = view.request_id;
+    let fetches = remote_fetches(&commands);
+    assert_eq!(fetches.len(), 1);
+    let (server_id, agent_id, sent_id, before) = &fetches[0];
+    assert_eq!(server_id, "remote");
+    assert_eq!(agent_id, "agent-review");
+    assert_eq!(*sent_id, request_id);
+    assert!(before.is_none());
+    assert_eq!(rt.state.selected_workspace, selected_workspace);
+    assert_eq!(rt.state.selected_agent, selected_agent);
+    assert!(rt.find("remote-agent-view").is_some());
+    assert!(rt.find("remote-agent-loading").is_some());
+    assert!(rt.find("composer-box").is_none());
+}
+
+#[test]
+fn remote_agent_reply_populates_read_only_view_and_loads_older() {
+    use crate::bridge::BridgeEvent;
+    use crate::bridge::RemoteAgentPage;
+    let (mut state, commands) = remote_peer_link_state();
+    let (sender, events) = std::sync::mpsc::channel();
+    state.bridge_events = Some(events);
+    let mut rt = runtime(state);
+    rt.click(&peer_link_key(&rt, "Remote title から送信"));
+    let fetches = remote_fetches(&commands);
+    assert_eq!(fetches.len(), 1);
+    let request_id = fetches[0].2;
+    let cursor = paseo_protocol::AgentTimelineCursor {
+        epoch: "e".into(),
+        seq: 1,
+    };
+    sender
+        .send(BridgeEvent::RemoteAgent {
+            server_id: "remote".into(),
+            agent_id: "agent-review".into(),
+            request_id,
+            result: Ok(RemoteAgentPage {
+                title: Some("Remote title".into()),
+                provider: Some("Claude Code".into()),
+                status: Some(crate::state::AgentStatus::Idle),
+                cwd: Some("/remote".into()),
+                reset: false,
+                entries: vec![remote_entry("remote-1", 1, "Latest reply")],
+                start_cursor: Some(cursor.clone()),
+                has_older: true,
+            }),
+        })
+        .unwrap();
+    rt.update(|state, tx| {
+        crate::live::poll(state, 0.0, tx);
+    });
+    rt.frame(0.016);
+    let view = rt.state.remote_agent.as_ref().expect("remote agent view");
+    assert!(!view.loading);
+    assert!(view.error.is_none());
+    assert_eq!(view.session.title, "Remote title");
+    assert_eq!(view.session.timeline.len(), 1);
+    assert!(view.has_older);
+    assert_eq!(view.start_cursor.as_ref(), Some(&cursor));
+    assert!(rt.find("remote-agent-title").is_some());
+    assert!(rt.find("remote-agent-host").is_some());
+    assert!(rt.find("timeline-entry-remote-1").is_some());
+    assert!(rt.find("remote-agent-load-older").is_some());
+    assert!(rt.find("composer-box").is_none());
+    rt.click("remote-agent-load-older");
+    let fetches = remote_fetches(&commands);
+    assert_eq!(fetches.len(), 1);
+    let (_, _, older_id, before) = &fetches[0];
+    assert_eq!(before.as_ref(), Some(&cursor));
+    assert_ne!(*older_id, request_id);
+    let older_cursor = paseo_protocol::AgentTimelineCursor {
+        epoch: "e".into(),
+        seq: 0,
+    };
+    sender
+        .send(BridgeEvent::RemoteAgent {
+            server_id: "remote".into(),
+            agent_id: "agent-review".into(),
+            request_id: *older_id,
+            result: Ok(RemoteAgentPage {
+                reset: false,
+                entries: vec![remote_entry("remote-0", 0, "Older prompt")],
+                start_cursor: Some(older_cursor),
+                has_older: false,
+                ..Default::default()
+            }),
+        })
+        .unwrap();
+    rt.update(|state, tx| {
+        crate::live::poll(state, 0.0, tx);
+    });
+    rt.frame(0.016);
+    let view = rt.state.remote_agent.as_ref().expect("remote agent view");
+    let ids: Vec<&str> = view
+        .session
+        .timeline
+        .iter()
+        .map(|entry| entry.id.as_str())
+        .collect();
+    assert_eq!(ids, ["remote-0", "remote-1"]);
+    assert!(!view.has_older);
+    assert!(rt.find("remote-agent-load-older").is_none());
+    assert!(rt.find("timeline-entry-remote-0").is_some());
+    rt.click("remote-agent-back");
+    assert!(rt.state.remote_agent.is_none());
+    rt.frame(0.016);
+    assert!(rt.find("composer-box").is_some());
+}
+
+#[test]
+fn remote_agent_stale_reply_ignored_and_error_allows_retry() {
+    use crate::bridge::BridgeEvent;
+    use crate::bridge::RemoteAgentPage;
+    let (mut state, commands) = remote_peer_link_state();
+    let (sender, events) = std::sync::mpsc::channel();
+    state.bridge_events = Some(events);
+    let mut rt = runtime(state);
+    rt.click(&peer_link_key(&rt, "Remote title から送信"));
+    let fetches = remote_fetches(&commands);
+    assert_eq!(fetches.len(), 1);
+    let request_id = fetches[0].2;
+    let poll = |rt: &mut Runtime<State>| {
+        rt.update(|state, tx| {
+            crate::live::poll(state, 0.0, tx);
+        });
+        rt.frame(0.016);
+    };
+    sender
+        .send(BridgeEvent::RemoteAgent {
+            server_id: "remote".into(),
+            agent_id: "agent-review".into(),
+            request_id: request_id + 99,
+            result: Ok(RemoteAgentPage {
+                title: Some("Stale".into()),
+                entries: vec![remote_entry("stale", 1, "Stale reply")],
+                ..Default::default()
+            }),
+        })
+        .unwrap();
+    poll(&mut rt);
+    let view = rt.state.remote_agent.as_ref().expect("remote agent view");
+    assert!(view.loading);
+    assert!(view.error.is_none());
+    assert!(view.session.timeline.is_empty());
+    assert_eq!(view.session.title, "Remote title");
+    assert!(rt.find("timeline-entry-stale").is_none());
+    sender
+        .send(BridgeEvent::RemoteAgent {
+            server_id: "remote".into(),
+            agent_id: "agent-review".into(),
+            request_id,
+            result: Err("offline".into()),
+        })
+        .unwrap();
+    poll(&mut rt);
+    let view = rt.state.remote_agent.as_ref().expect("remote agent view");
+    assert!(!view.loading);
+    assert_eq!(view.error.as_deref(), Some("offline"));
+    assert!(rt.find("remote-agent-error").is_some());
+    assert!(rt.find("remote-agent-retry").is_some());
+    rt.click("remote-agent-retry");
+    let fetches = remote_fetches(&commands);
+    assert_eq!(fetches.len(), 1);
+    let retry_id = fetches[0].2;
+    assert!(fetches[0].3.is_none());
+    assert_ne!(retry_id, request_id);
+    // A late reply for the superseded request is still ignored.
+    sender
+        .send(BridgeEvent::RemoteAgent {
+            server_id: "remote".into(),
+            agent_id: "agent-review".into(),
+            request_id,
+            result: Ok(RemoteAgentPage {
+                title: Some("Late".into()),
+                entries: vec![remote_entry("late", 2, "Late reply")],
+                ..Default::default()
+            }),
+        })
+        .unwrap();
+    poll(&mut rt);
+    let view = rt.state.remote_agent.as_ref().expect("remote agent view");
+    assert!(view.loading);
+    assert!(view.session.timeline.is_empty());
+    assert!(rt.find("remote-agent-loading").is_some());
+    assert!(rt.find("remote-agent-retry").is_none());
+    sender
+        .send(BridgeEvent::RemoteAgent {
+            server_id: "remote".into(),
+            agent_id: "agent-review".into(),
+            request_id: retry_id,
+            result: Ok(RemoteAgentPage {
+                title: Some("Remote title".into()),
+                entries: vec![remote_entry("fresh", 3, "Fresh reply")],
+                ..Default::default()
+            }),
+        })
+        .unwrap();
+    poll(&mut rt);
+    let view = rt.state.remote_agent.as_ref().expect("remote agent view");
+    assert!(!view.loading);
+    assert!(view.error.is_none());
+    assert_eq!(view.session.timeline.len(), 1);
+    assert_eq!(view.session.timeline[0].id, "fresh");
+    assert!(rt.find("remote-agent-error").is_none());
+    assert!(rt.find("timeline-entry-fresh").is_some());
+}
+
+#[test]
+fn local_navigation_closes_remote_agent_view() {
+    let (mut state, _commands) = remote_peer_link_state();
+    state.server_info.get_or_insert_default().server_id = "host".into();
+    state.directory_loaded = true;
+    state.page = Page::Workspace;
+
+    // Selecting a local agent directly.
+    state.open_remote_agent("remote", "agent-review");
+    assert!(state.remote_agent.is_some());
+    let workspace = state.selected_workspace.clone();
+    crate::state::select_agent(&mut state, &workspace, "agent-claude");
+    assert!(state.remote_agent.is_none());
+    assert_eq!(state.selected_agent, "agent-claude");
+
+    // A notification click resolves its pending link to the local agent.
+    state.open_remote_agent("remote", "agent-review");
+    assert!(state.remote_agent.is_some());
+    state.pending_agent_link =
+        crate::internal_link::parse_agent_link("paseo://h/host/agent/agent-review");
+    crate::internal_link::resolve(&mut state);
+    assert!(state.remote_agent.is_none());
+    assert_eq!(state.selected_agent, "agent-review");
+    assert!(state.pending_agent_link.is_none());
+
+    // Choosing a workspace from the sidebar closes the remote view.
+    let mut rt = runtime(state);
+    rt.state.open_remote_agent("remote", "agent-review");
+    rt.invalidate();
+    rt.frame(0.016);
+    assert!(rt.find("remote-agent-view").is_some());
+    rt.click("workspace-ws-plugins");
+    assert!(rt.state.remote_agent.is_none());
+    assert_eq!(rt.state.selected_workspace, "ws-plugins");
+    rt.frame(0.016);
+    assert!(rt.find("remote-agent-view").is_none());
+
+    // Re-clicking the already-selected workspace reveals it too.
+    rt.state.open_remote_agent("remote", "agent-review");
+    rt.invalidate();
+    rt.frame(0.016);
+    assert!(rt.find("remote-agent-view").is_some());
+    rt.click("workspace-ws-plugins");
+    assert!(rt.state.remote_agent.is_none());
+    rt.frame(0.016);
+    assert!(rt.find("remote-agent-view").is_none());
+}
+
 #[test]
 fn peer_reconnect_retries_only_pending_once() {
     use crate::bridge::BridgeEvent;
@@ -3958,6 +4325,43 @@ fn archived_state() -> (State, std::sync::mpsc::Receiver<BridgeCommand>) {
 }
 
 #[test]
+fn archived_reset_replaces_rows_and_resumes_from_new_cursor() {
+    let (mut state, commands) = archived_state();
+    let mut expected = None;
+    for (epoch, seq, reset) in [("obsolete", 8, false), ("fresh", 4, true)] {
+        let BridgeCommand::FetchArchivedTimeline { before, reply, .. } =
+            commands.try_recv().unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(before, expected);
+        expected = Some(paseo_protocol::AgentTimelineCursor {
+            epoch: epoch.into(),
+            seq,
+        });
+        reply.send(Ok(crate::bridge::ArchivedTimelinePage {
+            entries: vec![crate::state::TimelineEntry {
+                id: epoch.into(),
+                ..Default::default()
+            }],
+            start_cursor: expected.clone(),
+            has_older: true,
+            reset,
+        }));
+        assert!(state.poll_timeline_viewport());
+        let tab = &state.history_controls.archived_tabs["old"];
+        assert_eq!(tab.session.timeline.len(), 1);
+        assert_eq!(tab.session.timeline[0].id, epoch);
+        assert!(tab.has_older);
+        state.request_archived_timeline("old", tab.start_cursor.clone());
+    }
+    let BridgeCommand::FetchArchivedTimeline { before, .. } = commands.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(before, expected);
+}
+
+#[test]
 fn archived_pages_retry_before_cursor_and_stop_at_exhaustion() {
     let (state, commands) = archived_state();
     let mut rt = runtime(state);
@@ -3990,6 +4394,7 @@ fn archived_pages_retry_before_cursor_and_stop_at_exhaustion() {
                 seq,
             }),
             has_older: seq > 1,
+            reset: false,
         }));
         rt.update(|state, _| assert!(state.poll_timeline_viewport()));
         rt.frame(0.016);
@@ -4128,8 +4533,8 @@ fn label_manager_update_error_and_inspected_delete() {
     let (tx, rx) = std::sync::mpsc::channel();
     rt.state.live_mode = true;
     rt.state.bridge_commands = Some(tx);
-    rt.click("workspace-ws-paseo-menu-button");
-    rt.click("workspace-menu-labels-ws-paseo");
+    rt.click("sidebar-display");
+    rt.click("sidebar-display-labels");
     rt.click("sidebar-label-manage");
     rt.click("workspace-label-manager-edit-test");
     rt.key(command('a'));
@@ -4209,4 +4614,29 @@ fn label_manager_update_error_and_inspected_delete() {
     assert_eq!(delete["name"], "test");
     apply(&mut rt, reply(&mut requests, "delete", &delete));
     assert!(rt.find("workspace-label-manager-search").is_some());
+}
+
+#[test]
+fn row_menu_has_no_label_manager_and_display_menu_opens_modal() {
+    let mut state = State::default();
+    crate::sidebar_labels::scene(&mut state, "ws-paseo", false);
+    let mut rt = runtime(state);
+    rt.click("workspace-ws-paseo-menu-button");
+    rt.click("workspace-menu-labels-ws-paseo");
+    assert!(rt.find("sidebar-label-manage").is_none());
+    assert!(rt.find("workspace-label-picker-row-test").is_some());
+
+    let mut state = State::default();
+    crate::sidebar_labels::scene(&mut state, "ws-paseo", false);
+    let mut rt = runtime(state);
+    rt.click("sidebar-display");
+    rt.click("sidebar-display-labels");
+    rt.click("sidebar-label-manage");
+    assert!(rt.state.open_menu.is_none());
+    assert!(rt.find("workspace-label-manager-search").is_some());
+    assert!(rt.find("workspace-label-manager-edit-test").is_some());
+    // Closing sidebar menus does not reset the manager modal.
+    rt.update(|state, _| crate::sidebar_actions::close_row_menu(state));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("workspace-label-manager-edit-test").is_some());
 }

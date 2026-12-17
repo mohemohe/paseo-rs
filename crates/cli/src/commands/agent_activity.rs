@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, HashMap};
 
+use paseo_core::Utf16Text;
 use paseo_protocol::{
-    AgentMessageEvent, AgentTimelineItem as Item, CompactionStatus, ToolCallDetail, ToolCallStatus,
+    AgentMessageEvent, AgentTimelineItem as Item, CompactionStatus, McpToolIdentity,
+    ToolCallDetail, ToolCallStatus,
 };
 use serde_json::Value;
 
@@ -11,6 +13,7 @@ fn merge_tool(previous: &mut Item, incoming: &mut Item) {
             detail: old,
             metadata: prior,
             agent_message: message,
+            mcp: prior_mcp,
             ..
         },
         Item::ToolCall {
@@ -19,6 +22,7 @@ fn merge_tool(previous: &mut Item, incoming: &mut Item) {
             status,
             error,
             agent_message,
+            mcp,
             ..
         },
     ) = (previous, incoming)
@@ -34,6 +38,9 @@ fn merge_tool(previous: &mut Item, incoming: &mut Item) {
         }
         if agent_message.is_none() {
             *agent_message = message.take();
+        }
+        if mcp.is_none() {
+            *mcp = prior_mcp.take();
         }
         if matches!(status, ToolCallStatus::Completed | ToolCallStatus::Canceled) {
             *error = Value::Null;
@@ -116,12 +123,14 @@ fn normalize(text: &str) -> String {
         .join(" ")
 }
 
-fn truncate(text: &str, limit: usize, keep: usize) -> String {
+fn truncate(text: &str, limit: usize, keep: usize) -> Utf16Text {
     let units: Vec<_> = text.encode_utf16().take(limit + 1).collect();
     if units.len() > limit {
-        format!("{}...", String::from_utf16_lossy(&units[..keep]))
+        let mut kept = units[..keep].to_vec();
+        kept.extend("...".encode_utf16());
+        Utf16Text::from_units(kept)
     } else {
-        text.to_owned()
+        Utf16Text::from(text)
     }
 }
 
@@ -176,8 +185,15 @@ fn external(name: &str) -> bool {
             .is_some_and(|s| s.contains('_') || parts.next().is_some())
 }
 
-fn paseo_leaf(name: &str) -> Option<String> {
+fn paseo_leaf(name: &str, mcp: Option<&McpToolIdentity>) -> Option<String> {
     let server = |s: &str| s == "paseo" || s.starts_with("paseo_");
+    if let Some(mcp) = mcp {
+        let tool = mcp.tool.trim().to_lowercase();
+        if speak(&tool) {
+            return None;
+        }
+        return server(mcp.server.trim().to_lowercase().as_str()).then_some(tool);
+    }
     if !speak(name) {
         if name.contains("__") {
             let parts: Vec<_> = name.split("__").filter(|s| !s.is_empty()).collect();
@@ -193,6 +209,15 @@ fn paseo_leaf(name: &str) -> Option<String> {
     name.strip_prefix("paseo_")
         .filter(|s| !s.starts_with('_'))
         .map(str::to_owned)
+}
+
+fn tool_name(name: &str, mcp: Option<&McpToolIdentity>) -> String {
+    if let Some(mcp) = mcp
+        && !speak(&mcp.tool.to_lowercase())
+    {
+        return format!("{}.{}", mcp.server, mcp.tool);
+    }
+    humanize(name)
 }
 
 // v0.20.3 paseo-tool-presentation/catalog.ts, in context field priority order.
@@ -325,12 +350,18 @@ fn short_context(value: &str) -> String {
     )
 }
 
-fn summary_line(display: &str, summary: &str) -> String {
+fn bracket_line(display: &str, body: &Utf16Text) -> Utf16Text {
+    let mut units: Vec<u16> = format!("[{display}] ").encode_utf16().collect();
+    units.extend_from_slice(body.units());
+    Utf16Text::from_units(units)
+}
+
+fn summary_line(display: &str, summary: &str) -> Utf16Text {
     let summary = normalize(summary);
     if summary.is_empty() {
-        format!("[{display}]")
+        Utf16Text::from(format!("[{display}]"))
     } else {
-        format!("[{display}] {}", truncate(&summary, 200, 197))
+        bracket_line(display, &truncate(&summary, 200, 197))
     }
 }
 
@@ -338,7 +369,8 @@ fn render_tool(
     name: &str,
     detail: &ToolCallDetail,
     metadata: Option<&BTreeMap<String, Value>>,
-) -> String {
+    mcp: Option<&McpToolIdentity>,
+) -> Utf16Text {
     use ToolCallDetail::*;
     let lower = name.trim_matches(whitespace).to_lowercase();
     let fallback;
@@ -362,7 +394,7 @@ fn render_tool(
             description.as_deref().unwrap_or_default(),
         ),
         PlainText { label, .. } => {
-            fallback = humanize(name);
+            fallback = tool_name(name, mcp);
             (&fallback, label.as_deref().unwrap_or_default())
         }
         Plan { .. } => ("Plan", ""),
@@ -379,7 +411,7 @@ fn render_tool(
             )
         }
         Unknown { input, .. } => {
-            let (display, summary) = match paseo_leaf(&lower).filter(|s| !s.is_empty()) {
+            let (display, summary) = match paseo_leaf(&lower, mcp).filter(|s| !s.is_empty()) {
                 Some(leaf) => catalog(&leaf, input),
                 None if lower == "task" => (
                     "Task".into(),
@@ -389,10 +421,10 @@ fn render_tool(
                         .unwrap_or_default()
                         .into(),
                 ),
-                None => (humanize(name), String::new()),
+                None => (tool_name(name, mcp), String::new()),
             };
-            if external(&lower) {
-                return format!("[{display}] {}", truncate(&input.to_string(), 400, 400));
+            if mcp.is_some() || external(&lower) {
+                return bracket_line(&display, &truncate(&input.to_string(), 400, 400));
             }
             return summary_line(&display, &summary);
         }
@@ -407,33 +439,40 @@ fn render_tool(
     )
 }
 
-fn append_body(lines: &mut Vec<String>, text: &str) {
+fn append_body(lines: &mut Vec<Utf16Text>, text: &str) {
     let body = text.trim_matches(whitespace);
     if !body.is_empty() {
-        lines.push(body.into());
+        lines.push(Utf16Text::from(body));
     }
 }
 
-pub(super) fn preview(items: Vec<Item>) -> String {
+pub(super) fn preview_utf16(items: Vec<Item>) -> Utf16Text {
     let rows = project(items);
-    format_activity(&rows[rows.len().saturating_sub(5)..])
-        .unwrap_or_else(|| "No activity to display.".into())
+    format_activity_utf16(&rows[rows.len().saturating_sub(5)..])
+        .unwrap_or_else(|| Utf16Text::from("No activity to display."))
 }
 
 pub(super) fn format_activity<'a>(items: impl IntoIterator<Item = &'a Item>) -> Option<String> {
+    format_activity_utf16(items).map(|text| text.lossy().to_owned())
+}
+
+pub(super) fn format_activity_utf16<'a>(
+    items: impl IntoIterator<Item = &'a Item>,
+) -> Option<Utf16Text> {
     use Item::*;
     let mut lines = Vec::new();
     for item in items {
         match item {
-            UserMessage { text, .. } => {
-                lines.push(format!("[User] {}", text.trim_matches(whitespace)))
-            }
+            UserMessage { text, .. } => lines.push(Utf16Text::from(format!(
+                "[User] {}",
+                text.trim_matches(whitespace)
+            ))),
             AssistantMessage { text, .. } if !text.trim_matches(whitespace).is_empty() => {
-                lines.push(text.trim_matches(whitespace).into())
+                lines.push(Utf16Text::from(text.trim_matches(whitespace)))
             }
-            Reasoning { text } if !text.trim_matches(whitespace).is_empty() => {
-                lines.push(format!("[Thought] {}", text.trim_matches(whitespace)))
-            }
+            Reasoning { text } if !text.trim_matches(whitespace).is_empty() => lines.push(
+                Utf16Text::from(format!("[Thought] {}", text.trim_matches(whitespace))),
+            ),
             ToolCall {
                 agent_message: Some(msg),
                 ..
@@ -451,7 +490,7 @@ pub(super) fn format_activity<'a>(items: impl IntoIterator<Item = &'a Item>) -> 
                     AgentMessageEvent::Closed => Some("Agent closed"),
                 };
                 lines.push(match label {
-                    None => format!("[Message received] {sender}"),
+                    None => Utf16Text::from(format!("[Message received] {sender}")),
                     Some(label) => summary_line(label, sender),
                 });
                 append_body(&mut lines, &msg.text);
@@ -460,9 +499,10 @@ pub(super) fn format_activity<'a>(items: impl IntoIterator<Item = &'a Item>) -> 
                 name,
                 detail,
                 metadata,
+                mcp,
                 ..
             } => {
-                lines.push(render_tool(name, detail, metadata.as_ref()));
+                lines.push(render_tool(name, detail, metadata.as_ref(), mcp.as_deref()));
                 if matches!(
                     name.as_str(),
                     "heartbeat"
@@ -479,28 +519,38 @@ pub(super) fn format_activity<'a>(items: impl IntoIterator<Item = &'a Item>) -> 
                 }
             }
             Todo { items } => {
-                lines.push("[Tasks]".into());
+                lines.push(Utf16Text::from("[Tasks]"));
                 for item in items {
                     let check = if item.completed { "x" } else { " " };
-                    lines.push(format!("- [{check}] {}", item.text));
+                    lines.push(Utf16Text::from(format!("- [{check}] {}", item.text)));
                 }
             }
-            Error { message } => lines.push(format!("[Error] {message}")),
+            Error { message } => lines.push(Utf16Text::from(format!("[Error] {message}"))),
             Compaction {
                 status: CompactionStatus::Completed,
                 ..
-            } => lines.push("[Compacted]".into()),
+            } => lines.push(Utf16Text::from("[Compacted]")),
             ProviderSwitch {
                 from_provider,
                 to_provider,
                 ..
-            } => lines.push(format!(
+            } => lines.push(Utf16Text::from(format!(
                 "[Switched provider: {from_provider} -> {to_provider}]"
-            )),
+            ))),
             _ => {}
         }
     }
-    (!lines.is_empty()).then(|| lines.join("\n"))
+    if lines.is_empty() {
+        return None;
+    }
+    let mut units = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if index > 0 {
+            units.extend("\n".encode_utf16());
+        }
+        units.extend_from_slice(line.units());
+    }
+    Some(Utf16Text::from_units(units))
 }
 
 #[cfg(test)]
@@ -508,8 +558,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn tool_line(name: &str, detail: &ToolCallDetail) -> String {
-        render_tool(name, detail, None)
+    fn tool_line(name: &str, detail: &ToolCallDetail) -> Utf16Text {
+        render_tool(name, detail, None, None)
     }
 
     #[test]
@@ -551,15 +601,88 @@ mod tests {
     }
 
     #[test]
+    fn claude_mcp_identity_uses_protocol_mcp_field() {
+        let input = json!({"q":"test"});
+        for (name, server, tool, expected) in [
+            (
+                "mcp__team__wiki__read",
+                "team__wiki",
+                "read",
+                r#"[team__wiki.read] {"q":"test"}"#,
+            ),
+            (
+                "mcp__my_docs__read",
+                "my.docs",
+                "read",
+                r#"[my.docs.read] {"q":"test"}"#,
+            ),
+        ] {
+            let item = Item::ToolCall {
+                name: name.into(),
+                call_id: "call".into(),
+                mcp: Some(Box::new(McpToolIdentity {
+                    server: server.into(),
+                    tool: tool.into(),
+                })),
+                detail: ToolCallDetail::Unknown {
+                    input: input.clone(),
+                    output: Value::Null,
+                },
+                status: ToolCallStatus::Completed,
+                error: Value::Null,
+                agent_message: None,
+                metadata: None,
+            };
+            assert_eq!(
+                format_activity([&item]).as_deref(),
+                Some(expected),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn split_surrogate_in_text_output() {
         // Node's UTF-8 stdout encoding replaces a lone surrogate with one U+FFFD.
         for (limit, keep) in [(400, 400), (200, 197)] {
             let prefix = "x".repeat(keep - 1);
             assert_eq!(
-                truncate(&format!("{prefix}😀tail"), limit, keep),
+                truncate(&format!("{prefix}😀tail"), limit, keep).lossy(),
                 format!("{prefix}\u{fffd}...")
             );
         }
+    }
+
+    #[test]
+    fn wait_json_message_escapes_surrogate_split_at_tool_input_limit() {
+        let input = json!({"x": format!("{}😀tail", "a".repeat(393))});
+        let item = Item::ToolCall {
+            name: "docs.search".into(),
+            call_id: "call-1".into(),
+            mcp: None,
+            detail: ToolCallDetail::Unknown {
+                input,
+                output: Value::Null,
+            },
+            status: ToolCallStatus::Completed,
+            error: Value::Null,
+            agent_message: None,
+            metadata: None,
+        };
+        let transcript = preview_utf16(vec![item]);
+        let message =
+            crate::commands::agent_support::append_activity("Agent is idle.", Some(&transcript));
+        assert!(message.lossy().contains('\u{fffd}'));
+        let rendered =
+            crate::commands::agent_support::render_status_json("abc", "idle", &message, None);
+        assert!(rendered.contains("\\ud83d..."), "{rendered}");
+        assert!(!rendered.contains('\u{fffd}'), "{rendered}");
+        assert!(
+            rendered.starts_with(
+                "{\n  \"agentId\": \"abc\",\n  \"status\": \"idle\",\n  \"message\": \"Agent is idle.\\nLast 5 activity items:\\n[docs.search] "
+            ),
+            "{rendered}"
+        );
     }
 
     #[test]
@@ -628,6 +751,7 @@ mod tests {
         Item::ToolCall {
             name: "run_check".into(),
             call_id: "call".into(),
+            mcp: None,
             detail,
             status,
             error: json!("old"),
@@ -679,10 +803,13 @@ mod tests {
             text: s.into(),
             message_id: None,
         };
-        assert_eq!(preview(vec![assistant("Hel"), assistant("lo")]), "Hello");
+        assert_eq!(
+            preview_utf16(vec![assistant("Hel"), assistant("lo")]),
+            "Hello"
+        );
         let thought = |s: &str| Item::Reasoning { text: s.into() };
         assert_eq!(
-            preview(vec![
+            preview_utf16(vec![
                 update(),
                 thought("a"),
                 thought("b"),
@@ -704,7 +831,7 @@ mod tests {
             message: "oops".into(),
         };
         assert_eq!(
-            preview(vec![
+            preview_utf16(vec![
                 update(),
                 error.clone(),
                 hidden.clone(),
@@ -714,7 +841,7 @@ mod tests {
             ]),
             "[Error] oops\n[Error] oops\n[Tasks]\n- [x] one\n- [ ] two"
         );
-        assert_eq!(preview(vec![]), "No activity to display.");
+        assert_eq!(preview_utf16(vec![]), "No activity to display.");
     }
 
     #[test]

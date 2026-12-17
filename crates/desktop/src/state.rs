@@ -798,6 +798,21 @@ pub(crate) struct ArchivedTab {
     pub error: Option<String>,
 }
 
+/// A read-only agent conversation opened from a peer link on another host. It is kept apart
+/// from the local workspace tabs, history list and timeline caches.
+pub(crate) struct RemoteAgentView {
+    pub server_id: String,
+    pub agent_id: String,
+    pub host_label: String,
+    pub request_id: u64,
+    pub loading: bool,
+    pub pending_before: Option<AgentTimelineCursor>,
+    pub error: Option<String>,
+    pub session: AgentSession,
+    pub start_cursor: Option<AgentTimelineCursor>,
+    pub has_older: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct HistoryControls {
     pub archived_tabs: BTreeMap<String, ArchivedTab>,
@@ -1533,6 +1548,9 @@ pub struct State {
     pub pending_permission: Option<PendingPermission>,
     pub(crate) permission_responses: BTreeSet<PermissionKey>,
     pub(crate) permission_drafts: BTreeMap<PermissionKey, PermissionDraft>,
+    /// The pane whose permission requests `selected_permissions` exposes for one render pass.
+    /// `None` uses the selected agent.
+    permission_render_target: std::cell::RefCell<Option<(String, String)>>,
     pub plugins: Vec<PluginInstallation>,
     pub selected_plugin: String,
     selected_settings_screen: Option<(String, String)>,
@@ -1686,6 +1704,9 @@ pub struct State {
     next_timeline_request: u64,
     pub(crate) find: crate::find::Find,
     pub(crate) history_controls: HistoryControls,
+    /// The remote agent view opened from a peer link, while shown.
+    pub(crate) remote_agent: Option<RemoteAgentView>,
+    next_remote_request: u64,
     pub(crate) sidebar_archived: Vec<paseo_protocol::ArchivedWorkspacePayload>,
     pub(crate) sidebar_archive_background: bool,
     pub(crate) sidebar_archive_request:
@@ -1945,6 +1966,7 @@ impl Default for State {
             pending_permission: None,
             permission_responses: BTreeSet::new(),
             permission_drafts: BTreeMap::new(),
+            permission_render_target: std::cell::RefCell::new(None),
             plugins: vec![PluginInstallation {
                 id: "local-example".to_owned(),
                 registry_id: None,
@@ -2108,6 +2130,8 @@ impl Default for State {
             next_timeline_request: 0,
             find: Default::default(),
             history_controls: Default::default(),
+            remote_agent: None,
+            next_remote_request: 0,
             sidebar_archived: Vec::new(),
             sidebar_archive_background: false,
             sidebar_archive_request: None,
@@ -2219,6 +2243,7 @@ impl State {
         self.usage_reports.clear();
         self.usage_error = None;
         self.git_actions.clear();
+        self.branch_switch = None;
         self.history = HistoryState::NotLoaded;
         self.timeline_pages.clear();
         self.find = Default::default();
@@ -2231,6 +2256,7 @@ impl State {
 
     /// The connection dropped: sidebar requests in flight will not be answered.
     pub(crate) fn fail_in_flight_sidebar_requests(&mut self, reason: &str) {
+        self.branch_switch = None;
         crate::sidebar_rows::disconnect(self);
         self.find.disconnected();
         for page in self.timeline_pages.values_mut() {
@@ -3206,6 +3232,163 @@ impl State {
             .map(|agent| &mut agent.timeline)
     }
 
+    /// Opens a read-only view of an agent on another host, keeping the local workspace
+    /// selection and timeline caches untouched.
+    pub(crate) fn open_remote_agent(&mut self, server_id: &str, agent_id: &str) {
+        let host_label = self
+            .connected_hosts
+            .iter()
+            .find(|host| host.server_id.as_option().is_some_and(|id| id == server_id))
+            .and_then(|host| host.label.as_option().cloned())
+            .filter(|label| !label.trim().is_empty())
+            .unwrap_or_else(|| server_id.to_owned());
+        let mut session = AgentSession {
+            id: agent_id.to_owned(),
+            title: agent_id.to_owned(),
+            ..Default::default()
+        };
+        if let Some((title, provider)) = self
+            .schedules
+            .hosts
+            .get(server_id)
+            .and_then(|host| host.agents.as_ref()?.get(agent_id))
+        {
+            session.title = title.clone();
+            session.provider = crate::bridge::provider_label(provider);
+        } else if let Some(PeerLookup::Resolved(Some(row))) = self
+            .peer_senders
+            .borrow()
+            .get(&(server_id.to_owned(), agent_id.to_owned()))
+        {
+            session.title = row.title.clone();
+            session.provider = row.provider.clone();
+            session.config.cwd = row.cwd.clone();
+        }
+        self.remote_agent = Some(RemoteAgentView {
+            server_id: server_id.to_owned(),
+            agent_id: agent_id.to_owned(),
+            host_label,
+            request_id: 0,
+            loading: false,
+            pending_before: None,
+            error: None,
+            session,
+            start_cursor: None,
+            has_older: false,
+        });
+        self.request_remote_agent(None);
+    }
+
+    pub(crate) fn close_remote_agent(&mut self) {
+        self.remote_agent = None;
+    }
+
+    fn request_remote_agent(&mut self, before: Option<AgentTimelineCursor>) {
+        self.next_remote_request = self.next_remote_request.wrapping_add(1);
+        let request_id = self.next_remote_request;
+        let Some(view) = self.remote_agent.as_mut() else {
+            return;
+        };
+        view.request_id = request_id;
+        view.loading = true;
+        view.error = None;
+        view.pending_before = before.clone();
+        let server_id = view.server_id.clone();
+        let agent_id = view.agent_id.clone();
+        let connected = self.is_connected();
+        let sent = connected
+            && self.bridge_commands.as_ref().is_some_and(|commands| {
+                commands
+                    .send(crate::bridge::BridgeCommand::FetchRemoteAgent {
+                        server_id,
+                        agent_id,
+                        request_id,
+                        before,
+                    })
+                    .is_ok()
+            });
+        if !sent {
+            let message = tr(self.settings.lang(), "ホストが接続されていません").to_owned();
+            if let Some(view) = self.remote_agent.as_mut() {
+                view.loading = false;
+                view.error = Some(message);
+            }
+        }
+    }
+
+    pub(crate) fn load_older_remote_agent(&mut self) {
+        let Some(view) = &self.remote_agent else {
+            return;
+        };
+        if view.loading || !view.has_older {
+            return;
+        }
+        let Some(cursor) = view.start_cursor.clone() else {
+            return;
+        };
+        self.request_remote_agent(Some(cursor));
+    }
+
+    pub(crate) fn retry_remote_agent(&mut self) {
+        let Some(view) = &self.remote_agent else {
+            return;
+        };
+        if view.loading || view.error.is_none() {
+            return;
+        }
+        let before = view.pending_before.clone();
+        self.request_remote_agent(before);
+    }
+
+    /// Applies a remote agent read, ignoring replies for a superseded request or another view.
+    pub(crate) fn apply_remote_agent(
+        &mut self,
+        server_id: String,
+        agent_id: String,
+        request_id: u64,
+        result: Result<crate::bridge::RemoteAgentPage, String>,
+    ) {
+        let Some(view) = self.remote_agent.as_mut() else {
+            return;
+        };
+        if view.request_id != request_id || view.server_id != server_id || view.agent_id != agent_id
+        {
+            return;
+        }
+        view.loading = false;
+        match result {
+            Ok(page) => {
+                let older = view.pending_before.take().is_some();
+                if older && !page.reset {
+                    timeline::Retention::default().merge_history(
+                        &mut view.session.timeline,
+                        page.entries,
+                        true,
+                    );
+                } else {
+                    view.session.timeline = page.entries;
+                }
+                view.start_cursor = page.start_cursor;
+                view.has_older = page.has_older && view.start_cursor.is_some();
+                view.error = None;
+                if let Some(title) = page.title.filter(|title| !title.trim().is_empty()) {
+                    view.session.title = title;
+                }
+                if let Some(provider) = page.provider.filter(|provider| !provider.trim().is_empty())
+                {
+                    view.session.provider = provider;
+                }
+                if let Some(status) = page.status {
+                    view.session.status = status;
+                }
+                if let Some(cwd) = page.cwd {
+                    view.session.config.cwd = cwd;
+                }
+            }
+            Err(message) => view.error = Some(message),
+        }
+    }
+
     pub(crate) fn request_archived_timeline(
         &mut self,
         id: &str,
@@ -3257,7 +3440,7 @@ impl State {
             match rx.try_recv() {
                 Err(std::sync::mpsc::TryRecvError::Empty) => return true,
                 Ok(Ok(page)) => {
-                    if tab.start_cursor.is_some() {
+                    if tab.start_cursor.is_some() && !page.reset {
                         // Pin manually requested history beyond the rolling live row cap.
                         timeline::Retention::default().merge_history(
                             &mut tab.session.timeline,
@@ -4136,16 +4319,46 @@ impl State {
         &mut self.composer
     }
 
+    /// Runs `render` with `selected_permissions` reading `agent_id` in `workspace_id`, then
+    /// restores the selected agent. Used to draw an unfocused pane's permission cards.
+    pub(crate) fn with_permission_target<T>(
+        &self,
+        workspace_id: &str,
+        agent_id: &str,
+        render: impl FnOnce() -> T,
+    ) -> T {
+        let previous = self
+            .permission_render_target
+            .replace(Some((workspace_id.to_owned(), agent_id.to_owned())));
+        let result = render();
+        self.permission_render_target.replace(previous);
+        result
+    }
+
     pub(crate) fn selected_permissions(&self) -> impl Iterator<Item = &PendingPermission> {
-        let agent = self.selected_agent();
+        let render_target = self.permission_render_target.borrow().clone();
+        let agent = match &render_target {
+            Some((workspace_id, agent_id)) => self
+                .workspaces
+                .iter()
+                .find(|workspace| &workspace.id == workspace_id)
+                .and_then(|workspace| workspace.agents.iter().find(|agent| &agent.id == agent_id)),
+            None => self.selected_agent(),
+        };
+        let target = render_target.or_else(|| {
+            self.selected_agent()
+                .map(|agent| (self.selected_workspace.clone(), agent.id.clone()))
+        });
         let requests = if self.live_mode {
             agent.map_or(&[][..], |a| &a.pending_permissions[..])
         } else {
             self.pending_permission.as_slice()
         };
-        requests
-            .iter()
-            .filter(move |r| agent.is_some_and(|a| r.belongs_to(&self.selected_workspace, &a.id)))
+        requests.iter().filter(move |r| {
+            target
+                .as_ref()
+                .is_some_and(|(workspace_id, agent_id)| r.belongs_to(workspace_id, agent_id))
+        })
     }
 
     pub(crate) fn agent_mut(
@@ -4609,6 +4822,7 @@ fn entry(
 pub(crate) fn select_workspace(state: &mut State, workspace_id: &str) {
     state.history_controls.reopening = None;
     if state.workspaces.iter().any(|ws| ws.id == workspace_id) {
+        state.close_remote_agent();
         state.selected_project = None;
         state.initial_project = None;
         state.layout.explicit = true;
@@ -4643,6 +4857,7 @@ pub(crate) fn select_agent(state: &mut State, workspace_id: &str, agent_id: &str
         .find(|workspace| workspace.id == workspace_id)
         .is_some_and(|workspace| workspace.agents.iter().any(|agent| agent.id == agent_id));
     if exists && !state.pending_archives.contains_key(agent_id) {
+        state.close_remote_agent();
         state.attention.request_focus();
         state.selected_project = None;
         state.initial_project = None;

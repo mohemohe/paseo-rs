@@ -3,6 +3,7 @@ use super::{
     GitClient, SystemProcessRunner, WorkspaceUpdatePublisher, derive_initial_agent_title,
     iso8601_utc_now, worktree,
 };
+use crate::services::structured_generation::GenerationCandidate;
 use paseo_agent::{
     StructuredGenerationRequest, StructuredGenerationSpec, generate_structured,
     render_prompt_attachment_as_text,
@@ -17,15 +18,35 @@ use paseo_protocol::{
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    fs, io,
+    fs,
+    future::Future,
+    io,
     path::{Path, PathBuf},
+    pin::Pin,
     time::Duration,
 };
 
 type Env = BTreeMap<String, String>;
-pub(in crate::services) type ResolveLaunch = dyn Fn(PathBuf, Option<&Env>) -> Result<(StructuredGenerationSpec, Option<String>), String>
-    + Send
+pub(in crate::services) type ResolveLaunch = dyn Fn(
+        PathBuf,
+        Option<Env>,
+    ) -> Pin<
+        Box<
+            dyn Future<
+                    Output = Result<
+                        (
+                            StructuredGenerationSpec,
+                            Option<String>,
+                            Vec<GenerationCandidate>,
+                        ),
+                        String,
+                    >,
+                > + Send,
+        >,
+    > + Send
     + Sync;
+
+const NAMING_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub(in crate::services) struct Seed {
     text: String,
@@ -233,18 +254,23 @@ impl WorkspaceUpdatePublisher {
         seed: Seed,
         target: Option<(PathBuf, String)>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let inner = self.inner.clone();
         let path = PathBuf::from(&cwd);
-        let (spec, prompt) = tokio::task::spawn_blocking(move || {
+        let (spec, host, candidates) = {
+            let inner = self.inner.clone();
             let resolve = inner
                 .naming_launch
                 .get()
                 .ok_or("No agent launch resolver")?;
-            let (spec, host) = resolve(path, seed.env.as_ref())?;
-            let prompt = prompt(&spec.cwd, &seed.text, host.as_deref());
-            Ok::<_, String>((spec, prompt))
-        })
-        .await??;
+            resolve(path, seed.env.clone()).await?
+        };
+        let prompt = {
+            let spec_cwd = spec.cwd.clone();
+            let text = seed.text.clone();
+            tokio::task::spawn_blocking(move || prompt(&spec_cwd, &text, host.as_deref())).await?
+        };
+        if candidates.is_empty() {
+            return Err("No structured generation candidates available".into());
+        }
         let schema = json!({
             "title": "BranchName",
             "type": "object",
@@ -254,16 +280,48 @@ impl WorkspaceUpdatePublisher {
                 "branch": {"type": "string", "minLength": 1, "maxLength": 100}
             }
         });
-        let result = generate_structured(StructuredGenerationRequest {
-            spec,
-            model: None,
-            prompt,
-            schema_name: "BranchName".into(),
-            schema,
-            max_retries: 2,
-            timeout: Duration::from_secs(300),
-        })
-        .await?;
+        // One shared deadline across the whole fallback waterfall.
+        let deadline = tokio::time::Instant::now() + NAMING_TIMEOUT;
+        let mut result = None;
+        let mut last_error = None;
+        for candidate in candidates {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let attempt = generate_structured(StructuredGenerationRequest {
+                spec: StructuredGenerationSpec {
+                    executable: spec.executable.clone(),
+                    command_args: spec.command_args.clone(),
+                    env: spec.env.clone(),
+                    cwd: spec.cwd.clone(),
+                },
+                model: candidate.model,
+                thinking_option_id: candidate.thinking_option_id,
+                prompt: prompt.clone(),
+                schema_name: "BranchName".into(),
+                schema: schema.clone(),
+                max_retries: 2,
+                timeout: remaining,
+            })
+            .await;
+            match attempt {
+                Ok(value) => {
+                    result = Some(value);
+                    break;
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        let result = match result {
+            Some(value) => value,
+            None => {
+                return Err(match last_error {
+                    Some(error) => Box::new(error) as Box<dyn std::error::Error + Send + Sync>,
+                    None => "Structured generation deadline exceeded".into(),
+                });
+            }
+        };
         let registry = self.inner.workspaces.clone();
         let key = id.clone();
         let renamed = tokio::task::spawn_blocking(move || {

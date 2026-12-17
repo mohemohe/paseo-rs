@@ -1165,10 +1165,13 @@ impl State {
         if m.changes_request == Some(generation) {
             m.changes = Some(match result {
                 Ok(ExplorerReply::Changes {
-                    files,
+                    mut files,
                     diff_too_large,
                     subscribed,
                 }) => {
+                    for file in &mut files {
+                        crate::diff_highlight::enrich(file);
+                    }
                     m.changes_fallback = !subscribed;
                     m.diff_too_large = diff_too_large;
                     Ok(files)

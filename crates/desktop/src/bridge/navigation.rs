@@ -17,14 +17,14 @@ pub(super) async fn search(
             None => Ok(Some(page)),
         },
         Ok(_) => Err(tr(lang.get(), "別のエージェントの検索結果が返されました").into()),
-        Err(error) if unsupported_search(&error) => Ok(None),
+        Err(error) if unsupported_request(&error) => Ok(None),
         Err(error) => Err(client_error_parts(lang.get(), error).1),
     }
 }
 
-fn unsupported_search(error: &ClientError) -> bool {
+pub(super) fn unsupported_request(error: &ClientError) -> bool {
     matches!(error, ClientError::Rpc { code, message, .. }
-        if matches!(code.as_deref(), Some("unknown_schema" | "unknown_request"))
+        if matches!(code.as_deref(), Some("unknown_schema" | "unknown_request" | "unsupported_request"))
             || (code.is_none() && message.starts_with("Unknown request")))
 }
 
@@ -101,6 +101,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn older_page_rpc_errors_are_retryable_unless_unsupported() {
+        let rejected = |code: &str| {
+            timeline_page_result(
+                "old",
+                Err(ClientError::Rpc {
+                    request_id: "1".into(),
+                    request_type: Some("fetch_agent_timeline_request".into()),
+                    code: Some(code.into()),
+                    message: "History unavailable".into(),
+                }),
+            )
+        };
+        assert_eq!(
+            rejected("permission_denied").err().as_deref(),
+            Some("History unavailable")
+        );
+        for code in ["unknown_schema", "unknown_request", "unsupported_request"] {
+            assert!(matches!(rejected(code), Ok(None)));
+        }
+    }
+
+    #[test]
     fn only_an_unknown_search_request_falls_back_to_loaded_entries() {
         let rpc = |code: Option<&str>, message: &str| ClientError::Rpc {
             request_id: "1".into(),
@@ -108,19 +130,19 @@ mod tests {
             code: code.map(str::to_owned),
             message: message.to_owned(),
         };
-        assert!(unsupported_search(&rpc(
+        assert!(unsupported_request(&rpc(
             Some("unknown_schema"),
             "Unknown request"
         )));
-        assert!(unsupported_search(&rpc(
+        assert!(unsupported_request(&rpc(
             None,
             "Unknown request, try upgrading the daemon"
         )));
-        assert!(!unsupported_search(&rpc(
+        assert!(!unsupported_request(&rpc(
             Some("permission_denied"),
             "Not authorized"
         )));
-        assert!(!unsupported_search(&rpc(
+        assert!(!unsupported_request(&rpc(
             None,
             "History changed; search again"
         )));

@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Arg, ArgAction, Command};
+use paseo_core::Utf16Text;
 use paseo_core::paths::resolve_path_string;
 use paseo_protocol::{
     ActiveScope, AgentActiveTurnBehavior, AgentCreateFields, AgentCreateRequest,
@@ -17,8 +18,8 @@ use paseo_protocol::{
 
 use super::agent_support::{
     KeyValueKind, append_activity, format_recent_activity, parse_key_values, parse_timeout_option,
-    permission_message, read_run_images, read_send_images, resolve_provider_model,
-    validate_thinking, wait_timeout_message,
+    permission_message, read_run_images, read_send_images, render_status_json,
+    resolve_provider_model, validate_thinking, wait_timeout_message,
 };
 use crate::client::{DEFAULT_REQUEST_TIMEOUT, DaemonClient, Liveness, new_request_id};
 use crate::commands::workspace::{WorktreeFlags, resolve_caller_path};
@@ -26,7 +27,10 @@ use crate::home::{
     DaemonConnectionTarget, DaemonTarget, GlobalOptions, expand_user_path,
     resolve_connection_target, select_daemon_target,
 };
-use crate::output::{CliError, QuietId, TableStyle, print_output, print_styled_table, print_table};
+use crate::output::{
+    CliError, OutputFormat, QuietId, TableStyle, output_options, print_output, print_styled_table,
+    print_table,
+};
 
 #[path = "agent_manage.rs"]
 pub mod agent_manage;
@@ -1797,7 +1801,7 @@ async fn send_message(matches: &clap::ArgMatches, global: &GlobalOptions) -> Res
             identifier,
             &agent_id,
             status,
-            message,
+            &Utf16Text::from(message),
             payload.active_turn_behavior,
         )?;
         return Ok(());
@@ -1827,7 +1831,7 @@ async fn send_message(matches: &clap::ArgMatches, global: &GlobalOptions) -> Res
         .final_agent
         .as_ref()
         .map_or(identifier, |agent| agent.id.as_str());
-    print_status_result(final_id, final_id, status, &message, None)
+    print_status_result(final_id, final_id, status, &Utf16Text::from(message), None)
 }
 
 fn status_row(agent_id: &str, status: &str, message: &str) -> Vec<String> {
@@ -1838,9 +1842,18 @@ fn print_status_result(
     agent_id: &str,
     table_id: &str,
     status: &str,
-    message: &str,
+    message: &Utf16Text,
     behavior: Option<AgentActiveTurnBehavior>,
 ) -> Result<(), CliError> {
+    let options = output_options();
+    if options.format == OutputFormat::Json && !options.quiet {
+        println!(
+            "{}",
+            render_status_json(agent_id, status, message, behavior)
+        );
+        return Ok(());
+    }
+    let message = message.lossy();
     let mut value = serde_json::json!({"agentId":agent_id,"status":status});
     if let Some(behavior) = behavior {
         value["activeTurnBehavior"] = serde_json::json!(behavior);
@@ -2067,7 +2080,7 @@ async fn wait_agent_inner(
     client: &mut DaemonClient,
     identifier: &str,
     timeout: Option<Duration>,
-) -> Result<(String, &'static str, String), CliError> {
+) -> Result<(String, &'static str, Utf16Text), CliError> {
     let state = wait_for_finish(client, identifier, timeout, VecDeque::new())
         .await
         .map_err(wait_failed)?;
@@ -2076,16 +2089,19 @@ async fn wait_agent_inner(
         .as_ref()
         .map_or(identifier, |agent| agent.id.as_str());
     let (status, message) = match state.status {
-        WaitForFinishStatus::Idle => ("idle", "Agent is idle.".to_owned()),
-        WaitForFinishStatus::Timeout => ("timeout", wait_timeout_message(id, timeout)),
+        WaitForFinishStatus::Idle => ("idle", Utf16Text::from("Agent is idle.")),
+        WaitForFinishStatus::Timeout => (
+            "timeout",
+            Utf16Text::from(wait_timeout_message(id, timeout)),
+        ),
         WaitForFinishStatus::Permission => (
             "permission",
-            permission_message(
+            Utf16Text::from(permission_message(
                 state
                     .pending_permission()
                     .map(permission_kind_name)
                     .as_deref(),
-            ),
+            )),
         ),
         WaitForFinishStatus::Error if state.final_agent.is_none() => {
             return Err(
@@ -2093,20 +2109,20 @@ async fn wait_agent_inner(
                     .with_details("Use `paseo ls` to list available agents"),
             );
         }
-        WaitForFinishStatus::Error => ("error", state.error_message()),
+        WaitForFinishStatus::Error => ("error", Utf16Text::from(state.error_message())),
     };
     let message = if matches!(
         state.status,
         WaitForFinishStatus::Idle | WaitForFinishStatus::Timeout
     ) {
-        append_activity(message, recent_activity(client, id).await.as_deref())
+        append_activity(message.lossy(), recent_activity(client, id).await.as_ref())
     } else {
         message
     };
     Ok((id.to_owned(), status, message))
 }
 
-async fn recent_activity(client: &mut DaemonClient, id: &str) -> Option<String> {
+async fn recent_activity(client: &mut DaemonClient, id: &str) -> Option<Utf16Text> {
     let page = projected_page(client, id, None, 0, Duration::from_secs(2))
         .await
         .ok()?;
