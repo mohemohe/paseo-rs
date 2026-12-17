@@ -311,6 +311,12 @@ impl Chrome {
             8.0
         }
     }
+
+    /// The width of a pane's composer toolbar at the last layout, rounded like the focused
+    /// composer's `composer_toolbar`, which picks how much of that toolbar shows.
+    pub(crate) fn pane_toolbar_width(self, id: Option<u64>) -> Option<f32> {
+        rune::memo::layout_with(&pane_key(id, "composer-toolbar"), |rect| rect[2].round())
+    }
 }
 
 fn plugin_screen(
