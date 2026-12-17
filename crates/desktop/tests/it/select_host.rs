@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use paseo_client::{ClientIdentity, DaemonClient, new_request_id};
 use paseo_daemon::{DaemonConfig, DaemonHandle};
-use paseo_desktop::bridge::{self, BridgeCommand, BridgeEvent, BridgeOptions};
-use paseo_desktop::state::{ServerInfoRole, State};
+use paseo_desktop::bridge::{self, BridgeCommand, BridgeEvent, BridgeOptions, ExplorerReply};
+use paseo_desktop::state::{ConnectionStatus, ServerInfoRole, State};
 use paseo_desktop::test_support as support;
 use paseo_desktop::view;
 use paseo_protocol::{
@@ -224,6 +224,39 @@ fn selecting_a_host_switches_the_session_and_returns_to_the_manager() {
     );
     assert_eq!(support::host_error(&rt.state), None);
 
+    // Rejecting a host while a routed session is shown must keep that routed session.
+    pump_until(
+        &mut rt,
+        started,
+        "the routed host's connected hosts",
+        |rt| support::connected_hosts_loaded(&rt.state),
+    );
+    rt.update(|state, _| support::select_host(state, "missing-host"));
+    pump_until(&mut rt, started, "the rejected host switch", |rt| {
+        rt.state.visible_error.is_some()
+            && support::displayed_host_id(&rt.state) == remote_server_id
+            && support::directory_loaded(&rt.state)
+            && rt.state.workspaces.iter().any(|ws| ws.id == workspace_id)
+    });
+    assert_eq!(
+        support::displayed_host_id(&rt.state),
+        remote_server_id,
+        "a rejected switch must keep the routed host displayed"
+    );
+    assert_eq!(
+        rt.state
+            .server_info
+            .as_ref()
+            .map(|info| info.server_id.as_str()),
+        Some(remote_server_id.as_str()),
+        "a rejected switch must keep the routed ServerInfo"
+    );
+    assert_eq!(
+        support::host_id(&rt.state),
+        Some(manager_server_id.as_str())
+    );
+    rt.state.visible_error = None;
+
     rt.update(|state, _| support::select_host(state, &manager_server_id));
     pump_until(&mut rt, started, "the manager's directory again", |rt| {
         rt.state.is_connected()
@@ -260,6 +293,226 @@ fn spawn_test_bridge(home: &Path) -> bridge::BridgeHandle {
         Arc::new(|| {}),
     )
     .expect("bridge thread should start")
+}
+
+/// Adds the peer daemon and switches the bridge to its routed session.
+fn select_routed_peer(handle: &bridge::BridgeHandle, remote_address: &str) -> (String, String) {
+    let manager_id = loop {
+        if let BridgeEvent::ServerInfo(info, ServerInfoRole::Manager) = handle
+            .events
+            .recv_timeout(WAIT)
+            .expect("bridge should report the manager handshake")
+        {
+            break info.server_id;
+        }
+    };
+    handle
+        .commands
+        .send(BridgeCommand::AddConnectedHost {
+            server_id: manager_id.clone(),
+            connection: remote_address.to_owned(),
+            label: Some("Second daemon".into()),
+        })
+        .expect("add the peer host");
+    let remote_id = loop {
+        match handle
+            .events
+            .recv_timeout(WAIT)
+            .expect("bridge should report the connected hosts directory")
+        {
+            BridgeEvent::ConnectedHosts {
+                result: Ok(directory),
+                ..
+            } => {
+                if let Some(host) = directory.hosts.iter().find(|host| {
+                    host.enabled
+                        && host.status == paseo_protocol::HostStatus::Online
+                        && host.label.as_option().map(String::as_str) == Some("Second daemon")
+                }) && let Some(id) = host.server_id.as_option()
+                {
+                    break id.clone();
+                }
+            }
+            BridgeEvent::ConnectedHostChange {
+                result: Err(message),
+                ..
+            } => panic!("{message}"),
+            _ => {}
+        }
+    };
+    handle
+        .commands
+        .send(BridgeCommand::SelectHost {
+            server_id: remote_id.clone(),
+            request_id: 1,
+        })
+        .expect("switch to the peer host");
+    loop {
+        match handle
+            .events
+            .recv_timeout(WAIT)
+            .expect("bridge should report the routed handshake")
+        {
+            BridgeEvent::ServerInfo(_, ServerInfoRole::Routed(host)) if host == remote_id => break,
+            BridgeEvent::SelectHostFinished {
+                result: Err(message),
+                ..
+            } => panic!("{message}"),
+            _ => {}
+        }
+    }
+    loop {
+        match handle
+            .events
+            .recv_timeout(WAIT)
+            .expect("bridge should report the routed directory")
+        {
+            BridgeEvent::Directory { .. } => break,
+            BridgeEvent::SelectHostFinished {
+                result: Err(message),
+                ..
+            } => panic!("{message}"),
+            _ => {}
+        }
+    }
+    (manager_id, remote_id)
+}
+
+#[test]
+fn routed_host_diagnostics_include_the_manager() {
+    let tokio = test_tokio();
+    let manager_home = tempfile::tempdir().expect("manager home");
+    std::fs::write(manager_home.path().join("config.json"), OFFLINE_CONFIG)
+        .expect("write manager config");
+    let remote_home = tempfile::tempdir().expect("remote home");
+    std::fs::write(remote_home.path().join("config.json"), OFFLINE_CONFIG)
+        .expect("write remote config");
+    let remote = tokio.block_on(start_host(remote_home.path()));
+    let remote_address = remote.local_addr().to_string();
+    let handle = spawn_test_bridge(manager_home.path());
+    let (manager_id, _) = select_routed_peer(&handle, &remote_address);
+
+    handle
+        .commands
+        .send(BridgeCommand::CollectDiagnostics {
+            server_id: manager_id.clone(),
+            request_id: "routed-manager-diag".into(),
+            supported: true,
+        })
+        .expect("request manager diagnostics");
+    let deadline = Instant::now() + WAIT;
+    let mut latency = None;
+    let mut report = None;
+    while Instant::now() < deadline && (latency.is_none() || report.is_none()) {
+        match handle
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            Ok(BridgeEvent::DiagnosticsLatency {
+                server_id,
+                request_id,
+                result,
+            }) if server_id == manager_id && request_id == "routed-manager-diag" => {
+                latency = Some(result);
+            }
+            Ok(BridgeEvent::DiagnosticsReport {
+                server_id,
+                request_id,
+                result,
+            }) if server_id == manager_id && request_id == "routed-manager-diag" => {
+                report = Some(result);
+            }
+            Ok(BridgeEvent::ConnectionChanged(ConnectionStatus::Disconnected { reason })) => {
+                panic!("{reason}")
+            }
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
+    assert!(
+        matches!(latency, Some(Ok(_))),
+        "the routed session must not mark the manager offline: {latency:?}"
+    );
+    assert!(
+        matches!(report, Some(Ok(_))),
+        "the routed session must collect the manager report: {report:?}"
+    );
+
+    handle
+        .commands
+        .send(BridgeCommand::Shutdown)
+        .expect("shut down the bridge");
+    handle.done.recv_timeout(WAIT).expect("bridge should stop");
+    tokio.block_on(async {
+        tokio::time::timeout(WAIT, remote.shutdown())
+            .await
+            .expect("remote shutdown timed out")
+            .expect("remote daemon should shut down");
+    });
+}
+
+#[test]
+fn routed_host_explorer_download_uses_the_routed_session() {
+    let tokio = test_tokio();
+    let manager_home = tempfile::tempdir().expect("manager home");
+    std::fs::write(manager_home.path().join("config.json"), OFFLINE_CONFIG)
+        .expect("write manager config");
+    let remote_home = tempfile::tempdir().expect("remote home");
+    std::fs::write(remote_home.path().join("config.json"), OFFLINE_CONFIG)
+        .expect("write remote config");
+    let remote = tokio.block_on(start_host(remote_home.path()));
+    let remote_address = remote.local_addr().to_string();
+    let handle = spawn_test_bridge(manager_home.path());
+    let (_, _) = select_routed_peer(&handle, &remote_address);
+
+    let checkout = tempfile::tempdir().expect("remote checkout");
+    let source_dir = checkout.path();
+    let contents = b"routed explorer download\n";
+    std::fs::write(source_dir.join("routed.txt"), contents).expect("write remote file");
+    let downloads = tempfile::tempdir().expect("destination dir");
+    let destination = downloads.path().join("saved.txt");
+    handle
+        .commands
+        .send(BridgeCommand::ExplorerDownload {
+            workspace: "test".into(),
+            cwd: source_dir.to_string_lossy().into_owned(),
+            path: "routed.txt".into(),
+            generation: 1,
+            destination: destination.clone(),
+        })
+        .expect("request routed download");
+    let deadline = Instant::now() + WAIT;
+    let result = loop {
+        match handle
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            Ok(BridgeEvent::Explorer {
+                generation: 1,
+                result,
+                ..
+            }) => break result,
+            Ok(BridgeEvent::ConnectionChanged(ConnectionStatus::Disconnected { reason })) => {
+                panic!("{reason}")
+            }
+            Ok(_) => {}
+            Err(error) => panic!("timed out waiting for the routed download: {error}"),
+        }
+    };
+    assert_eq!(result, Ok(ExplorerReply::Downloaded));
+    assert_eq!(std::fs::read(&destination).expect("saved file"), contents);
+
+    handle
+        .commands
+        .send(BridgeCommand::Shutdown)
+        .expect("shut down the bridge");
+    handle.done.recv_timeout(WAIT).expect("bridge should stop");
+    tokio.block_on(async {
+        tokio::time::timeout(WAIT, remote.shutdown())
+            .await
+            .expect("remote shutdown timed out")
+            .expect("remote daemon should shut down");
+    });
 }
 
 #[test]
@@ -338,6 +591,44 @@ fn switching_hosts_restores_the_unanswered_draft() {
 }
 
 #[test]
+fn selecting_an_unknown_host_reports_a_failed_result_for_the_request() {
+    let manager_home = tempfile::tempdir().expect("manager home");
+    std::fs::write(manager_home.path().join("config.json"), OFFLINE_CONFIG)
+        .expect("write manager config");
+    let handle = spawn_test_bridge(manager_home.path());
+    let deadline = Instant::now() + WAIT;
+    let mut requested = false;
+    let mut finished = None;
+    while Instant::now() < deadline && finished.is_none() {
+        match handle.events.recv_timeout(Duration::from_millis(200)) {
+            Ok(BridgeEvent::ConnectedHosts { result: Ok(_), .. }) if !requested => {
+                handle
+                    .commands
+                    .send(BridgeCommand::SelectHost {
+                        server_id: "missing-host".into(),
+                        request_id: 42,
+                    })
+                    .expect("request the missing host");
+                requested = true;
+            }
+            Ok(BridgeEvent::SelectHostFinished { request_id, result }) => {
+                finished = Some((request_id, result))
+            }
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
+    let (request_id, result) = finished.expect("the rejected switch should be answered");
+    assert_eq!(request_id, 42);
+    assert!(result.is_err());
+    handle
+        .commands
+        .send(BridgeCommand::Shutdown)
+        .expect("shut down the bridge");
+    handle.done.recv_timeout(WAIT).expect("bridge should stop");
+}
+
+#[test]
 fn routed_host_config_change_is_not_attributed_to_the_manager() {
     use paseo_protocol::ClientType;
 
@@ -392,6 +683,7 @@ fn routed_host_config_change_is_not_attributed_to_the_manager() {
         .commands
         .send(BridgeCommand::SelectHost {
             server_id: remote_id.clone(),
+            request_id: 1,
         })
         .expect("switch to the peer host");
     loop {

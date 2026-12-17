@@ -3497,6 +3497,7 @@ mod tests {
             start_cursor: None,
             has_older: false,
             loaded_older: false,
+            retention: Default::default(),
             epoch: None,
             retirements: Default::default(),
             active_segment_start_seq: None,

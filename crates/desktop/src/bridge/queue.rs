@@ -80,6 +80,21 @@ impl QueueRequests {
 
     pub(super) fn action(&mut self, command: BridgeCommand) -> SessionInboundMessage {
         let id = new_request_id();
+        self.action_message(id, command)
+    }
+
+    /// Builds a queue action and returns its request id, so a detached connection can await the
+    /// correlated reply (#619).
+    pub(super) fn action_with_id(
+        &mut self,
+        command: BridgeCommand,
+    ) -> (String, SessionInboundMessage) {
+        let id = new_request_id();
+        let message = self.action_message(id.clone(), command);
+        (id, message)
+    }
+
+    fn action_message(&mut self, id: String, command: BridgeCommand) -> SessionInboundMessage {
         match command {
             BridgeCommand::WithdrawQueued {
                 agent_id,
@@ -247,5 +262,50 @@ mod tests {
             Some(BridgeEvent::QueueUpdate {agent_id, ..}) if agent_id == "second"));
         assert_eq!(queue.release().as_deref(), Some("new"));
         assert!(queue.reply(&update("new"), &mut releases).is_none());
+    }
+
+    #[test]
+    fn edit_action_reply_emits_queue_edit_for_the_edited_item() {
+        let mut queue =
+            QueueRequests::for_host(LangHandle::new(crate::i18n::Lang::En), "peer".into());
+        let (request_id, message) = queue.action_with_id(BridgeCommand::WithdrawQueued {
+            server_id: Some("peer".into()),
+            agent_id: "agent".into(),
+            message_id: "q1".into(),
+            edit: true,
+        });
+        let SessionInboundMessage::AgentQueueWithdraw(request) = message else {
+            panic!("expected a queue withdraw request");
+        };
+        assert_eq!(request.request_id, request_id);
+        let response = SessionOutboundMessage::AgentQueueWithdrawResponse {
+            payload: serde_json::from_value(json!({
+                "requestId": request.request_id,
+                "agentId": "agent",
+                "messageId": "q1",
+                "withdrawn": true,
+                "item": {
+                    "id": "q1", "seq": 1, "text": "edited text",
+                    "enqueuedAt": "2026-12-15T00:00:00Z", "sender": {"kind": "user"},
+                    "held": false, "state": "queued"
+                },
+                "reason": null,
+                "error": null
+            }))
+            .unwrap(),
+        };
+        let mut releases = vec![];
+        match queue.reply(&response, &mut releases) {
+            Some(BridgeEvent::QueueEdit {
+                server_id,
+                agent_id,
+                item,
+            }) => {
+                assert_eq!(server_id.as_deref(), Some("peer"));
+                assert_eq!(agent_id, "agent");
+                assert_eq!(item.text, "edited text");
+            }
+            other => panic!("expected QueueEdit, got {other:?}"),
+        }
     }
 }

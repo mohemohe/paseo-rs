@@ -5,7 +5,9 @@ use crate::{
     composer,
     i18n::{Lang, tr, trf},
     sidebar_model::iso_millis,
-    state::{Page, custom_host_label, host_display_label, host_id, send_host_command},
+    state::{
+        Page, custom_host_label, displayed_host_id, host_display_label, host_id, send_host_command,
+    },
 };
 use paseo_protocol::{
     OptionalNullable, ScheduleCadence, ScheduleCreateRequestPayload, ScheduleCreateTarget,
@@ -189,7 +191,7 @@ pub fn resolve_target(
         }
         ScheduleTarget::NewAgent { config } => {
             let cwd = &config.cwd;
-            let name = if state.is_schedule_primary(server_id) {
+            let name = if state.uses_displayed_directory(server_id) {
                 state
                     .projects
                     .iter()
@@ -524,6 +526,8 @@ impl State {
         self.row_menu = None;
         self.open_menu = None;
         self.page = Page::Schedules;
+        // The workspace view is hidden, so its remote subscription must stop too (#584).
+        self.close_remote_agent();
         self.sync_explorer_page();
         self.schedules.open_row_menu = None;
         self.schedules.pending_delete = None;
@@ -622,9 +626,17 @@ impl State {
             host.list = ScheduleList::Loading;
         }
         self.send_schedule(id, Request::List(generation));
-        if !self.is_schedule_primary(id) {
+        if !self.uses_displayed_directory(id) {
             self.send_schedule(id, Request::Metadata(generation));
         }
+    }
+
+    /// Whether the host's directory, catalogues and agent push are the ones currently in state.
+    /// Only the primary (manager) host reads them from the displayed directory, and only while it
+    /// is displayed: a routed host shown instead keeps its own metadata reply, and the manager
+    /// reads its metadata from its own host while another host is displayed.
+    fn uses_displayed_directory(&self, id: &str) -> bool {
+        self.is_schedule_primary(id) && displayed_host_id(self) == id
     }
 
     fn is_schedule_primary(&self, id: &str) -> bool {
@@ -643,7 +655,7 @@ impl State {
             .as_ref()
             .map(|f| f.server_id.as_str())
             .unwrap_or_default();
-        if !self.is_schedule_primary(id) {
+        if !self.uses_displayed_directory(id) {
             return self
                 .schedules
                 .hosts
@@ -673,7 +685,7 @@ impl State {
     }
 
     fn schedule_catalogs(&self, id: &str) -> &[composer::ProviderCatalog] {
-        if self.is_schedule_primary(id) {
+        if self.uses_displayed_directory(id) {
             self.compose.provider_catalogues()
         } else {
             self.schedules
@@ -713,7 +725,7 @@ impl State {
         {
             return;
         }
-        let primary = self.is_schedule_primary(&id);
+        let primary = self.uses_displayed_directory(&id);
         let cwd = if primary {
             self.selected_workspace()
                 .map(|w| w.path.clone())
@@ -756,7 +768,7 @@ impl State {
         self.schedules.prompt_edit = rune::TextEdit::new(form.prompt.clone());
         self.schedules.cron_edit = rune::TextEdit::new(form.cron_expression.clone());
         self.schedules.max_edit = rune::TextEdit::new(form.max_runs.clone());
-        let primary = self.is_schedule_primary(&form.server_id);
+        let primary = self.uses_displayed_directory(&form.server_id);
         self.schedules.form = Some(form);
         if primary {
             composer::ensure_catalog(self);
@@ -942,7 +954,7 @@ impl State {
         result: Result<Reply, String>,
     ) {
         if let Request::AgentDirectory = request {
-            if self.is_schedule_primary(server_id)
+            if self.uses_displayed_directory(server_id)
                 && let Ok(Reply::AgentDirectory(agents)) = result
             {
                 self.schedules
@@ -1674,6 +1686,62 @@ mod tests {
         state.schedules_open_edit(&ScheduleKey::new("remote", "s1"));
         state.schedules_set_host("primary".into());
         assert_eq!(state.schedules.form.as_ref().unwrap().server_id, "remote");
+    }
+
+    #[test]
+    fn routed_display_reads_the_primary_hosts_metadata_from_its_own_host() {
+        let mut state = primary_state();
+        state.active_host = Some("remote".into());
+        state.page = Page::Schedules;
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.bridge_commands = Some(tx);
+        state.connected_hosts.push(
+            serde_json::from_value(json!({
+                "registrationId":"r", "serverId":"remote", "label":"Remote",
+                "source":{"id":"test","key":"test"}, "metadata":{}, "enabled":true,
+                "status":"online", "targetDescription":"remote", "lastOnlineAt":null,
+                "nextRetryAt":null, "error":null
+            }))
+            .unwrap(),
+        );
+        state.reconcile_schedules(false);
+        let commands = rx.try_iter().collect::<Vec<_>>();
+        let generation = commands
+            .iter()
+            .find_map(|command| match command {
+                BridgeCommand::Schedule(server, Request::Metadata(generation))
+                    if server == "primary" =>
+                {
+                    Some(*generation)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                panic!("expected metadata for the manager while routed, got {commands:?}")
+            });
+        assert!(commands.iter().any(|command| matches!(
+            command,
+            BridgeCommand::Schedule(server, Request::Metadata(_)) if server == "remote"
+        )));
+
+        state.schedules_received(
+            "primary",
+            Request::Metadata(generation),
+            Ok(Reply::Metadata(Box::new(ScheduleMetadata {
+                paths: vec!["/manager-project".into()],
+                projects: BTreeMap::from([("/manager-project".into(), "Manager project".into())]),
+                ..Default::default()
+            }))),
+        );
+        let row = summary(json!({
+            "type":"new-agent","config":{"provider":"claude","cwd":"/manager-project"}
+        }));
+        assert_eq!(resolve_target(&state, "primary", &row).0, "Manager project");
+        state.schedules.form = Some(ScheduleForm {
+            server_id: "primary".into(),
+            ..Default::default()
+        });
+        assert_eq!(state.schedules_cwd_options(), ["/manager-project"]);
     }
 
     #[test]

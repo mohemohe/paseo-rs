@@ -31,6 +31,7 @@ type Spawn = Box<
         + Send,
 >;
 type Emit = Arc<dyn Fn(BridgeEvent) + Send + Sync>;
+type QueueAction = Box<dyn Fn(String, BridgeCommand) + Send>;
 
 struct Watch {
     server_id: String,
@@ -43,6 +44,7 @@ struct Watch {
 pub(super) struct RemoteAgentLive {
     watch: Option<Watch>,
     spawn: Spawn,
+    queue_action: QueueAction,
 }
 
 impl RemoteAgentLive {
@@ -54,15 +56,35 @@ impl RemoteAgentLive {
         let emit: Emit = Arc::new(move |event| {
             let _ = emit(&events, &waker, event);
         });
-        Self::with_spawner(Box::new(move |server_id, agent_id, commands| {
-            let connector = connector.clone();
-            let emit = emit.clone();
-            tokio::spawn(run_watched(connector, server_id, agent_id, commands, emit))
-        }))
+        let action_connector = connector.clone();
+        let action_emit = emit.clone();
+        Self {
+            watch: None,
+            spawn: Box::new(move |server_id, agent_id, commands| {
+                let connector = connector.clone();
+                let emit = emit.clone();
+                tokio::spawn(run_watched(connector, server_id, agent_id, commands, emit))
+            }),
+            queue_action: Box::new(move |server_id, command| {
+                let connector = action_connector.clone();
+                let emit = action_emit.clone();
+                tokio::spawn(run_queue_action(connector, server_id, command, emit));
+            }),
+        }
     }
 
+    #[cfg(test)]
     fn with_spawner(spawn: Spawn) -> Self {
-        Self { watch: None, spawn }
+        Self::with_spawners(spawn, Box::new(|_, _| {}))
+    }
+
+    #[cfg(test)]
+    fn with_spawners(spawn: Spawn, queue_action: QueueAction) -> Self {
+        Self {
+            watch: None,
+            spawn,
+            queue_action,
+        }
     }
 
     pub(super) fn watch(&mut self, server_id: String, agent_id: String) {
@@ -84,7 +106,9 @@ impl RemoteAgentLive {
         });
     }
 
-    /// Forwards a queue command for the watched remote agent to its live connection.
+    /// Forwards a queue command for the watched remote agent. A syncing subscription uses the
+    /// live connection; mutations run on a detached connection so their reply still restores an
+    /// edited draft after the view switches away (#619).
     pub(super) fn queue_command(&mut self, command: BridgeCommand) -> bool {
         let (server_id, agent_id) = match &command {
             BridgeCommand::SyncQueue {
@@ -100,17 +124,27 @@ impl RemoteAgentLive {
                 server_id: Some(server_id),
                 agent_id,
                 ..
-            } => (server_id, agent_id),
+            } => (server_id.clone(), agent_id.clone()),
             _ => return false,
         };
-        let Some(watch) = &self.watch else {
-            return false;
-        };
-        if watch.task.is_finished() || watch.server_id != *server_id || watch.agent_id != *agent_id
-        {
+        let active = self.watch.as_ref().is_some_and(|watch| {
+            !watch.task.is_finished() && watch.server_id == server_id && watch.agent_id == agent_id
+        });
+        if !active {
             return false;
         }
-        watch.queue.send(command).is_ok()
+        match command {
+            BridgeCommand::SyncQueue { .. } => self
+                .watch
+                .as_ref()
+                .is_some_and(|watch| watch.queue.send(command).is_ok()),
+            command @ (BridgeCommand::WithdrawQueued { .. }
+            | BridgeCommand::PromoteQueued { .. }) => {
+                (self.queue_action)(server_id, command);
+                true
+            }
+            _ => false,
+        }
     }
 
     pub(super) fn unwatch(&mut self) {
@@ -129,8 +163,17 @@ impl Drop for RemoteAgentLive {
 enum Outcome {
     /// The host does not take the subscription; periodic page reads are the fallback.
     Unsupported(String),
+    /// The host says the agent cannot be read; retrying cannot succeed (#583).
+    Terminal(String),
     /// The connection ended (or could not be opened); retry the same target after a delay.
     Disconnected(String),
+}
+
+fn page_failure(error: RemoteAgentPageError) -> Outcome {
+    match error {
+        RemoteAgentPageError::Terminal(message) => Outcome::Terminal(message),
+        RemoteAgentPageError::Retry(message) => Outcome::Disconnected(message),
+    }
 }
 
 async fn run_watched(
@@ -143,7 +186,7 @@ async fn run_watched(
     let lang = connector.lang.get();
     let mut directory = remote_projection_directory(lang);
     loop {
-        match serve_once(
+        let outcome = serve_once(
             &connector,
             &server_id,
             &agent_id,
@@ -151,16 +194,30 @@ async fn run_watched(
             &mut commands,
             &emit,
         )
-        .await
-        {
-            Outcome::Unsupported(error) => {
-                emit_live_ended(&server_id, &agent_id, error, &emit);
-                return;
-            }
-            Outcome::Disconnected(error) => {
-                emit_live_ended(&server_id, &agent_id, error, &emit);
-                tokio::time::sleep(RECONNECT_DELAY).await;
-            }
+        .await;
+        if !handle_outcome(outcome, &server_id, &agent_id, &emit, RECONNECT_DELAY).await {
+            return;
+        }
+    }
+}
+
+/// Reports the end of one attempt and says whether the watch loop retries after `delay`.
+async fn handle_outcome(
+    outcome: Outcome,
+    server_id: &str,
+    agent_id: &str,
+    emit: &Emit,
+    delay: Duration,
+) -> bool {
+    match outcome {
+        Outcome::Unsupported(error) | Outcome::Terminal(error) => {
+            emit_live_ended(server_id, agent_id, error, emit);
+            false
+        }
+        Outcome::Disconnected(error) => {
+            emit_live_ended(server_id, agent_id, error, emit);
+            tokio::time::sleep(delay).await;
+            true
         }
     }
 }
@@ -238,7 +295,7 @@ async fn serve_once(
         Ok(page) => page,
         Err(error) => {
             client.close().await;
-            return Outcome::Disconnected(error);
+            return page_failure(error);
         }
     };
     emit(BridgeEvent::RemoteAgentLive {
@@ -317,7 +374,7 @@ async fn serve_once(
             Ok(events) => events,
             Err(error) => {
                 client.close().await;
-                return Outcome::Disconnected(error);
+                return page_failure(error);
             }
         };
         if let Some(event) = queue_event {
@@ -364,6 +421,87 @@ async fn send_queue_command(
     }
 }
 
+/// Marks a queue mutation that failed before its reply could be applied.
+enum QueueFailure {
+    Withdraw {
+        agent_id: String,
+        message_id: String,
+    },
+    Promote,
+}
+
+impl QueueFailure {
+    fn of(command: &BridgeCommand) -> Self {
+        match command {
+            BridgeCommand::WithdrawQueued {
+                agent_id,
+                message_id,
+                ..
+            } => Self::Withdraw {
+                agent_id: agent_id.clone(),
+                message_id: message_id.clone(),
+            },
+            _ => Self::Promote,
+        }
+    }
+
+    fn event(self, server_id: &str, lang: Lang, message: String) -> BridgeEvent {
+        match self {
+            Self::Withdraw {
+                agent_id,
+                message_id,
+            } => BridgeEvent::QueueWithdrawalFailed {
+                server_id: Some(server_id.to_owned()),
+                agent_id,
+                message_id,
+                error: Some(message),
+            },
+            Self::Promote => BridgeEvent::Error {
+                title: tr(lang, "メッセージキュー").into(),
+                message,
+            },
+        }
+    }
+}
+
+/// Sends one queue mutation on its own connection, so its reply still restores an edited draft
+/// (or rolls back a withdrawal) after the displayed agent's live subscription is replaced (#619).
+async fn run_queue_action(
+    connector: ComposerConnector,
+    server_id: String,
+    command: BridgeCommand,
+    emit: Emit,
+) {
+    let lang = connector.lang.get();
+    let failure = QueueFailure::of(&command);
+    let mut client = match host_client(&connector, &server_id).await {
+        Ok(client) => client,
+        Err(error) => {
+            emit(failure.event(&server_id, lang, error));
+            return;
+        }
+    };
+    if client.server_info().server_id.as_str() != server_id {
+        let error = tr(lang, "接続先のホストが変更されました").to_owned();
+        emit(failure.event(&server_id, lang, error));
+        return;
+    }
+    let mut queue = QueueRequests::for_host(connector.lang.clone(), server_id.clone());
+    let (request_id, message) = queue.action_with_id(command);
+    match client.request(message, &request_id).await {
+        Ok(response) => {
+            let mut releases = Vec::new();
+            if let Some(event) = queue.reply(&response, &mut releases) {
+                emit(event);
+            }
+        }
+        Err(error) => {
+            let message = connected_host_error(lang, error);
+            emit(failure.event(&server_id, lang, message));
+        }
+    }
+}
+
 fn routes(current: Option<&String>, received: Option<&String>) -> bool {
     match received {
         Some(id) => current == Some(id),
@@ -396,7 +534,7 @@ async fn handle_message(
     timeline_subscription: Option<&String>,
     events_subscription: Option<&String>,
     message: SessionOutboundMessage,
-) -> Result<Vec<RemoteAgentLiveEvent>, String> {
+) -> Result<Vec<RemoteAgentLiveEvent>, RemoteAgentPageError> {
     match message {
         SessionOutboundMessage::AgentStream { payload } => {
             let payload = *payload;
@@ -578,5 +716,79 @@ mod tests {
         assert_eq!(attention_reason(AttentionReason::Finished), "finished");
         assert_eq!(attention_reason(AttentionReason::Error), "error");
         assert_eq!(attention_reason(AttentionReason::Permission), "permission");
+    }
+
+    #[tokio::test]
+    async fn terminal_page_errors_end_the_watch_without_reconnecting() {
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = events.clone();
+        let emit: Emit = Arc::new(move |event| recorded.lock().unwrap().push(event));
+        let terminal = page_failure(RemoteAgentPageError::Terminal(
+            "Agent not found: gone".to_owned(),
+        ));
+        assert!(
+            !handle_outcome(terminal, "peer", "gone", &emit, Duration::from_millis(1)).await,
+            "a missing agent is not retried"
+        );
+        let retry = page_failure(RemoteAgentPageError::Retry("offline".to_owned()));
+        assert!(
+            handle_outcome(retry, "peer", "gone", &emit, Duration::from_millis(1)).await,
+            "a transient failure is retried"
+        );
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            &events[0],
+            BridgeEvent::RemoteAgentLiveEnded { server_id, agent_id, error }
+                if server_id == "peer" && agent_id == "gone" && error == "Agent not found: gone"
+        ));
+        assert!(matches!(
+            &events[1],
+            BridgeEvent::RemoteAgentLiveEnded { error, .. } if error == "offline"
+        ));
+    }
+
+    #[tokio::test]
+    async fn queue_edits_wait_for_their_reply_outside_the_watch_task() {
+        let watched = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let watched_commands = watched.clone();
+        let detached = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let detached_completions = detached.clone();
+        let mut live = RemoteAgentLive::with_spawners(
+            Box::new(move |_, _, mut commands| {
+                let watched = watched_commands.clone();
+                tokio::spawn(async move {
+                    while commands.recv().await.is_some() {
+                        watched.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+            }),
+            Box::new(move |server_id, command| {
+                assert_eq!(server_id, "peer");
+                assert!(matches!(
+                    command,
+                    BridgeCommand::WithdrawQueued { edit: true, .. }
+                ));
+                let detached = detached_completions.clone();
+                tokio::spawn(async move {
+                    tokio::task::yield_now().await;
+                    detached.fetch_add(1, Ordering::SeqCst);
+                });
+            }),
+        );
+        live.watch("peer".into(), "agent".into());
+        assert!(live.queue_command(BridgeCommand::WithdrawQueued {
+            server_id: Some("peer".into()),
+            agent_id: "agent".into(),
+            message_id: "msg-1".into(),
+            edit: true,
+        }));
+        // Switching the view aborts the watch task, but the detached reply wait completes.
+        live.unwatch();
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(watched.load(Ordering::SeqCst), 0);
+        assert_eq!(detached.load(Ordering::SeqCst), 1);
     }
 }

@@ -49,6 +49,8 @@ impl LiveAgentState {
             .unwrap_or(primary);
         self.reply_turns.retain(|id| !ids.contains(id));
         self.pending_turn_ids.retain(|id| !ids.contains(id));
+        self.interrupted_pending_turns
+            .retain(|id| !ids.contains(id));
         self.queued_successor_turns.retain(|id| !ids.contains(id));
         self.steer_origins.retain(|id, _| !ids.contains(id));
         Settlement { ids, reply }
@@ -639,19 +641,29 @@ pub(super) enum Notice {
     Closed,
 }
 
+/// The turn a terminal event settled, and the run-start waiters its completion resolved.
+#[derive(Default)]
+pub(super) struct SettledTerminal {
+    /// The terminal event's turn, resolved from the event id, else the active turn,
+    /// else the first pending prompt. Both the settlement and the publication use it.
+    pub(super) turn: Option<String>,
+    /// Turns whose run-start waiters this completion settled as started.
+    pub(super) completed_waiters: Vec<String>,
+}
+
 pub(super) async fn settle_turn(
     inner: &Arc<AgentServiceInner>,
     id: &str,
     event: &AgentStreamEvent,
     in_turn: bool,
-) {
+) -> SettledTerminal {
     // Claude omits the ID on cancellation. Resolve it before dispatch,
     // just as update_live_agent_state does when publishing the event.
     let (turn, outcome): (_, fn(Option<Settlement>) -> Notice) = match event {
         AgentStreamEvent::TurnCompleted { turn_id, .. } => (turn_id, Notice::Completed),
         AgentStreamEvent::TurnFailed { turn_id, .. } => (turn_id, Notice::Failed),
         AgentStreamEvent::TurnCanceled { turn_id, .. } => (turn_id, Notice::Canceled),
-        _ => return,
+        _ => return SettledTerminal::default(),
     };
     // Claude's explicit Stop reports an unidentified cancellation. The pending turn it
     // names is still waiting for its run start; settle that wait as canceled so the
@@ -670,7 +682,8 @@ pub(super) async fn settle_turn(
         }
     }
     let completed = matches!(event, AgentStreamEvent::TurnCompleted { .. });
-    let turn = if let Some(primary) = turn {
+    let mut completed_waiters = Vec::new();
+    let settlement = if let Some(primary) = turn.clone() {
         let mut state = inner.state.lock().await;
         let settlement = state
             .live
@@ -683,13 +696,18 @@ pub(super) async fn settle_turn(
             for settled_turn in &settlement.ids {
                 live.run_start_waiters
                     .completed(Some(settled_turn.as_str()));
+                completed_waiters.push(settled_turn.clone());
             }
         }
         Some(settlement)
     } else {
         None
     };
-    notify(inner, id, outcome(turn)).await;
+    notify(inner, id, outcome(settlement)).await;
+    SettledTerminal {
+        turn,
+        completed_waiters,
+    }
 }
 
 pub(super) async fn notify(inner: &Arc<AgentServiceInner>, id: &str, notice: Notice) {

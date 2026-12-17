@@ -1476,7 +1476,7 @@ pub(crate) async fn fetch_draft_controls(
         model: query.model.clone(),
         thinking_option_id: query.thinking_option_id,
         feature_values: None,
-        provider_options: None,
+        provider_options: (!query.options.is_empty()).then_some(query.options),
     };
     let listed = list_controls(lang, client, draft).await;
     match listed {

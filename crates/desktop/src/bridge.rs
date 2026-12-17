@@ -457,6 +457,115 @@ impl DiagnosticsProbe {
     }
 }
 
+/// Probes a host on its own connection. A routed session's events socket answers only for the
+/// displayed host, so the manager keeps its own diagnostics connection.
+async fn probe_diagnostics_host(
+    connector: ComposerConnector,
+    server_id: String,
+    request_id: String,
+    supported: bool,
+) -> Vec<BridgeEvent> {
+    let lang = &connector.lang;
+    let mut client = match host_client(&connector, &server_id).await {
+        Ok(client) => client,
+        Err(message) => return failed_diagnostics(server_id, request_id, supported, message),
+    };
+    let diagnostics_supported = client
+        .server_info()
+        .features
+        .as_ref()
+        .and_then(|features| features.get("daemonDiagnostics"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true);
+    let ping_id = format!("{request_id}-ping");
+    let started = time::Instant::now();
+    let ping = SessionInboundMessage::Ping {
+        request_id: ping_id.clone(),
+        client_sent_at: None,
+    };
+    let latency = match client
+        .request_with_timeout(ping, &ping_id, PING_TIMEOUT)
+        .await
+    {
+        Ok(SessionOutboundMessage::Pong { .. }) if started.elapsed() < PING_TIMEOUT => {
+            Ok(started.elapsed())
+        }
+        Ok(_) => Err(tr(lang.get(), "タイムアウトしました").to_owned()),
+        Err(error) => Err(diagnostics_error(lang, error)),
+    };
+    let mut events = vec![BridgeEvent::DiagnosticsLatency {
+        server_id: server_id.clone(),
+        request_id: request_id.clone(),
+        result: latency,
+    }];
+    if !supported {
+        return events;
+    }
+    if !diagnostics_supported {
+        events.push(BridgeEvent::DiagnosticsReport {
+            server_id,
+            request_id,
+            result: Err(tr(lang.get(), "このホストではサポートされていません").to_owned()),
+        });
+        return events;
+    }
+    let started = time::Instant::now();
+    let report = match client
+        .request_with_timeout(
+            SessionInboundMessage::Diagnostics {
+                request_id: request_id.clone(),
+            },
+            &request_id,
+            DIAGNOSTICS_TIMEOUT,
+        )
+        .await
+    {
+        Ok(SessionOutboundMessage::DiagnosticsResponse { payload })
+            if started.elapsed() < DIAGNOSTICS_TIMEOUT =>
+        {
+            Ok(payload.diagnostic.clone())
+        }
+        Ok(_) => Err(tr(lang.get(), "タイムアウトしました").to_owned()),
+        Err(error) => Err(diagnostics_error(lang, error)),
+    };
+    events.push(BridgeEvent::DiagnosticsReport {
+        server_id,
+        request_id,
+        result: report,
+    });
+    events
+}
+
+fn diagnostics_error(lang: &LangHandle, error: paseo_client::ClientError) -> String {
+    match error {
+        paseo_client::ClientError::Timeout { .. } => {
+            tr(lang.get(), "タイムアウトしました").to_owned()
+        }
+        other => client_error_parts(lang.get(), other).1,
+    }
+}
+
+fn failed_diagnostics(
+    server_id: String,
+    request_id: String,
+    supported: bool,
+    message: String,
+) -> Vec<BridgeEvent> {
+    let mut events = vec![BridgeEvent::DiagnosticsLatency {
+        server_id: server_id.clone(),
+        request_id: request_id.clone(),
+        result: Err(message.clone()),
+    }];
+    if supported {
+        events.push(BridgeEvent::DiagnosticsReport {
+            server_id,
+            request_id,
+            result: Err(message),
+        });
+    }
+    events
+}
+
 /// One timeline owner for the visible set. Only the focused agent owns a message queue.
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
 pub struct ViewedAgents {
@@ -669,6 +778,7 @@ pub enum BridgeCommand {
     /// to the manager).
     SelectHost {
         server_id: String,
+        request_id: u64,
     },
     FetchHostRemoteData {
         server_id: String,
@@ -955,6 +1065,7 @@ pub enum BridgeCommand {
         agent_id: String,
         message_id: String,
         mode: AgentRewindMode,
+        request_id: u64,
     },
     /// Read the agent history, archived agents included.
     FetchHistory,
@@ -1326,12 +1437,14 @@ impl std::fmt::Debug for BridgeCommand {
                 agent_id,
                 message_id,
                 mode,
+                request_id,
             } => formatter
                 .debug_struct("RewindRemoteAgent")
                 .field("server_id", server_id)
                 .field("agent_id", agent_id)
                 .field("message_id", message_id)
                 .field("mode", mode)
+                .field("request_id", request_id)
                 .finish(),
             Self::RefreshHistoryAgent { .. } => formatter.write_str("RefreshHistoryAgent"),
             Self::CollectDiagnostics { .. } => formatter.write_str("CollectDiagnostics(..)"),
@@ -2780,6 +2893,11 @@ pub enum BridgeEvent {
         title: String,
         message: String,
     },
+    /// The result of a `SelectHost` request; a failure asks the UI to revert its selection.
+    SelectHostFinished {
+        request_id: u64,
+        result: Result<(), String>,
+    },
     /// Projects the daemon listed, including those without workspaces.
     Projects {
         projects: Vec<ProjectInfo>,
@@ -2828,6 +2946,7 @@ pub enum BridgeEvent {
     RemoteRewindFinished {
         server_id: String,
         agent_id: String,
+        request_id: u64,
         result: Result<(), String>,
     },
     /// The host answered an interrupt requested from the remote view.
@@ -4945,6 +5064,12 @@ fn event_stream_error(
     }
 }
 
+struct PendingSelect {
+    request_id: u64,
+    /// The host to restore when the requested one cannot be reached.
+    previous_host: Option<String>,
+}
+
 #[derive(Default)]
 struct ReconnectState {
     browser_host: browser_host::BrowserHost,
@@ -4954,6 +5079,8 @@ struct ReconnectState {
     host_id: String,
     /// The host `SelectHost` selected; `None` shows the manager.
     active_host: Option<String>,
+    /// The UI request whose selection is being connected, answered once it succeeds or fails.
+    pending_select: Option<PendingSelect>,
     /// The managing daemon's id, learned from its own session handshake.
     manager_id: Option<String>,
     host_tasks: JoinSet<()>,
@@ -5011,6 +5138,7 @@ async fn run_bridge(
             &mut viewed,
             &mut cache.browser_host,
             &mut cache.active_host,
+            &mut cache.pending_select,
             cache.manager_id.as_deref(),
             &events,
             &waker,
@@ -5031,6 +5159,28 @@ async fn run_bridge(
         let session = match established {
             Ok(session) => session,
             Err(failure) => {
+                let reason = failure.disconnected_reason(lang.get());
+                if let Some(pending) = cache.pending_select.take() {
+                    // The requested host is unreachable: return to the host the UI restores.
+                    cache.active_host = pending.previous_host;
+                    let _ = emit(
+                        &events,
+                        &waker,
+                        BridgeEvent::SelectHostFinished {
+                            request_id: pending.request_id,
+                            result: Err(reason.clone()),
+                        },
+                    );
+                    let _ = emit(
+                        &events,
+                        &waker,
+                        BridgeEvent::Error {
+                            title: tr(lang.get(), "ホストに接続できません").to_owned(),
+                            message: reason,
+                        },
+                    );
+                    continue;
+                }
                 if cache.active_host.take().is_some() {
                     // The selected host is unreachable: return to the manager and report it.
                     let _ = emit(
@@ -5038,7 +5188,7 @@ async fn run_bridge(
                         &waker,
                         BridgeEvent::Error {
                             title: tr(lang.get(), "ホストに接続できません").to_owned(),
-                            message: failure.disconnected_reason(lang.get()),
+                            message: reason,
                         },
                     );
                     continue;
@@ -5073,6 +5223,16 @@ async fn run_bridge(
 
         backoff = options.reconnect_initial;
         cache.active_host = session.host.clone();
+        if let Some(pending) = cache.pending_select.take() {
+            let _ = emit(
+                &events,
+                &waker,
+                BridgeEvent::SelectHostFinished {
+                    request_id: pending.request_id,
+                    result: Ok(()),
+                },
+            );
+        }
         if session.host.is_none() {
             cache.manager_id = Some(session.composer_connector.manager_id.clone());
         }
@@ -5344,6 +5504,7 @@ fn drain_disconnected_commands(
     viewed: &mut ViewedAgents,
     browser_host: &mut browser_host::BrowserHost,
     active_host: &mut Option<String>,
+    pending_select: &mut Option<PendingSelect>,
     manager_id: Option<&str>,
     events: &Sender<BridgeEvent>,
     waker: &BridgeWaker,
@@ -5351,13 +5512,24 @@ fn drain_disconnected_commands(
     loop {
         match commands.try_recv() {
             Ok(BridgeCommand::SetBrowserHost(enabled)) => browser_host.enabled = enabled,
-            Ok(BridgeCommand::SelectHost { server_id }) => {
+            Ok(BridgeCommand::SelectHost {
+                server_id,
+                request_id,
+            }) => {
                 let target = host_selection_target(&server_id, manager_id);
+                let previous_host = pending_select
+                    .as_ref()
+                    .map(|pending| pending.previous_host.clone())
+                    .unwrap_or_else(|| active_host.clone());
                 if *active_host != target {
                     // The next host has its own agents; never subscribe to the old one's.
                     *viewed = ViewedAgents::default();
-                    *active_host = target;
+                    *active_host = target.clone();
                 }
+                *pending_select = Some(PendingSelect {
+                    request_id,
+                    previous_host,
+                });
             }
             Ok(
                 BridgeCommand::BrowserAutomationResponse(_)
@@ -5607,6 +5779,7 @@ fn drain_disconnected_commands(
             Ok(BridgeCommand::RewindRemoteAgent {
                 server_id,
                 agent_id,
+                request_id,
                 ..
             }) => {
                 let _ = emit(
@@ -5615,6 +5788,7 @@ fn drain_disconnected_commands(
                     BridgeEvent::RemoteRewindFinished {
                         server_id,
                         agent_id,
+                        request_id,
                         result: Err(tr(lang, "デーモンに接続されていません").into()),
                     },
                 );
@@ -5926,6 +6100,7 @@ async fn wait_backoff(
                     viewed,
                     &mut cache.browser_host,
                     &mut cache.active_host,
+                    &mut cache.pending_select,
                     cache.manager_id.as_deref(),
                     events,
                     waker,
@@ -7688,12 +7863,20 @@ async fn run_connected(
                                 schedule_tasks.spawn(schedule_host::dispatch(checkout_connector.clone(), server_id, request));
                             }
                         }
-                        Ok(BridgeCommand::SelectHost { server_id }) => {
+                        Ok(BridgeCommand::SelectHost { server_id, request_id }) => {
                             let target = host_selection_target(
                                 &server_id,
                                 Some(checkout_connector.manager_id.as_str()),
                             );
                             if target == cache.active_host {
+                                let _ = emit(
+                                    events,
+                                    waker,
+                                    BridgeEvent::SelectHostFinished {
+                                        request_id,
+                                        result: Ok(()),
+                                    },
+                                );
                                 continue;
                             }
                             if let Some(host) = &target {
@@ -7709,22 +7892,27 @@ async fn run_connected(
                                     })
                                 });
                                 if rejected {
+                                    let message = tr(
+                                        lang.get(),
+                                        "選択したホストに接続できません",
+                                    )
+                                    .to_owned();
                                     let _ = emit(
                                         events,
                                         waker,
                                         BridgeEvent::Error {
                                             title: tr(lang.get(), "ホストに接続できません").to_owned(),
-                                            message: tr(
-                                                lang.get(),
-                                                "選択したホストに接続できません",
-                                            )
-                                            .to_owned(),
+                                            message: message.clone(),
                                         },
                                     );
-                                    if cache.active_host.take().is_some() {
-                                        *viewed = ViewedAgents::default();
-                                        break 'connected LoopExit::SwitchHost;
-                                    }
+                                    let _ = emit(
+                                        events,
+                                        waker,
+                                        BridgeEvent::SelectHostFinished {
+                                            request_id,
+                                            result: Err(message),
+                                        },
+                                    );
                                     continue;
                                 }
                             }
@@ -7732,6 +7920,10 @@ async fn run_connected(
                                 // The next host has its own agents; never subscribe to the old one's.
                                 *viewed = ViewedAgents::default();
                             }
+                            cache.pending_select = Some(PendingSelect {
+                                request_id,
+                                previous_host: cache.active_host.clone(),
+                            });
                             cache.active_host = target;
                             break 'connected LoopExit::SwitchHost;
                         }
@@ -8719,6 +8911,7 @@ async fn run_connected(
                             agent_id,
                             message_id,
                             mode,
+                            request_id,
                         }) => {
                             let connector = checkout_connector.clone();
                             let events = events.clone();
@@ -8738,6 +8931,7 @@ async fn run_connected(
                                     BridgeEvent::RemoteRewindFinished {
                                         server_id,
                                         agent_id,
+                                        request_id,
                                         result,
                                     },
                                 );
@@ -8771,6 +8965,23 @@ async fn run_connected(
                             }
                         }
                         Ok(BridgeCommand::CollectDiagnostics { server_id, request_id, supported }) => {
+                            // A routed session's events socket answers only for the displayed host.
+                            // Probe the manager on its own connection, as its other host requests do.
+                            if routed && server_id == checkout_connector.manager_id {
+                                let connector = checkout_connector.clone();
+                                let events = events.clone();
+                                let waker = waker.clone();
+                                cache.host_tasks.spawn(async move {
+                                    for event in probe_diagnostics_host(
+                                        connector, server_id, request_id, supported,
+                                    )
+                                    .await
+                                    {
+                                        let _ = emit(&events, &waker, event);
+                                    }
+                                });
+                                continue;
+                            }
                             let (mut probe, messages) = DiagnosticsProbe::start(
                                 server_id, request_id, supported && diagnostics_supported, lang.clone(),
                             );
@@ -10295,12 +10506,15 @@ async fn control_loop(
                     diffs
                         .subscribe(&mut client, workspace, cwd, *generation)
                         .await
+                // The HTTP download route is only reachable on a direct connection to the
+                // displayed host; a routed session downloads over its session socket instead.
                 } else if let BridgeCommand::ExplorerDownload {
                     cwd,
                     path,
                     destination,
                     ..
                 } = &*command
+                    && !routed
                     && let Some(transport) = download_transport(&connector.endpoint)
                 {
                     match explorer_download_token(&mut client, cwd, path, lang).await {
@@ -13475,6 +13689,66 @@ fn remote_projection_directory(lang: Lang) -> DirectoryState {
     directory
 }
 
+/// A remote agent page read that failed, split by whether retrying can succeed (#583).
+pub(super) enum RemoteAgentPageError {
+    /// The host has no such agent; the live subscription must stop retrying.
+    Terminal(String),
+    /// A failure that may clear on a later attempt.
+    Retry(String),
+}
+
+impl RemoteAgentPageError {
+    pub(super) fn message(self) -> String {
+        match self {
+            Self::Terminal(message) | Self::Retry(message) => message,
+        }
+    }
+}
+
+/// Whether a host error says the agent does not exist, matching upstream's not-found check.
+fn agent_not_found(message: &str) -> bool {
+    let trimmed = message.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("agent not found") || trimmed.contains("エージェントが見つかりません")
+}
+
+fn classified_page_error(message: String) -> RemoteAgentPageError {
+    if agent_not_found(&message) {
+        RemoteAgentPageError::Terminal(message)
+    } else {
+        RemoteAgentPageError::Retry(message)
+    }
+}
+
+/// Reads the agent snapshot from a `fetch_agent_response`; a missing agent ends the subscription.
+fn fetched_agent(
+    payload: Box<paseo_protocol::FetchAgentResponsePayload>,
+    request_id: &str,
+    lang: Lang,
+    agent_id: &str,
+) -> Result<Box<AgentSnapshot>, RemoteAgentPageError> {
+    let payload = *payload;
+    if payload.request_id != request_id {
+        return Err(RemoteAgentPageError::Retry(
+            tr(lang, "エージェントの操作に失敗しました").into(),
+        ));
+    }
+    if let Some(error) = payload.error.into_option() {
+        return Err(RemoteAgentPageError::Terminal(error));
+    }
+    let Some(agent) = payload.agent.into_option() else {
+        return Err(RemoteAgentPageError::Terminal(
+            tr(lang, "エージェントが見つかりません").into(),
+        ));
+    };
+    if agent.id != agent_id {
+        return Err(RemoteAgentPageError::Terminal(
+            tr(lang, "エージェントが見つかりません").into(),
+        ));
+    }
+    Ok(agent)
+}
+
 async fn remote_agent_page(
     connector: &ComposerConnector,
     server_id: &str,
@@ -13487,7 +13761,9 @@ async fn remote_agent_page(
         return Err(tr(lang, "接続先のホストが変更されました").into());
     }
     let mut directory = remote_projection_directory(lang);
-    remote_agent_page_on(&mut client, lang, agent_id, before, &mut directory).await
+    remote_agent_page_on(&mut client, lang, agent_id, before, &mut directory)
+        .await
+        .map_err(RemoteAgentPageError::message)
 }
 
 /// Reads one page on an existing client and projects it through `directory`, which keeps the
@@ -13498,7 +13774,7 @@ async fn remote_agent_page_on(
     agent_id: &str,
     before: Option<AgentTimelineCursor>,
     directory: &mut DirectoryState,
-) -> Result<RemoteAgentPage, String> {
+) -> Result<RemoteAgentPage, RemoteAgentPageError> {
     let host_features = Some(server_info_view(client).features);
     let mut snapshot = None;
     if before.is_none() {
@@ -13510,33 +13786,28 @@ async fn remote_agent_page_on(
         let payload = client
             .request(message, &request_id)
             .await
-            .map_err(|error| connected_host_error(lang, error))?;
+            .map_err(|error| classified_page_error(connected_host_error(lang, error)))?;
         let SessionOutboundMessage::FetchAgentResponse { payload } = payload else {
-            return Err(tr(lang, "エージェントの操作に失敗しました").into());
+            return Err(RemoteAgentPageError::Retry(
+                tr(lang, "エージェントの操作に失敗しました").into(),
+            ));
         };
-        let payload = *payload;
-        if payload.request_id != request_id {
-            return Err(tr(lang, "エージェントの操作に失敗しました").into());
-        }
-        if let Some(error) = payload.error.into_option() {
-            return Err(error);
-        }
-        let Some(agent) = payload.agent.into_option() else {
-            return Err(tr(lang, "エージェントが見つかりません").into());
-        };
-        if agent.id != agent_id {
-            return Err(tr(lang, "エージェントが見つかりません").into());
-        }
-        snapshot = Some(agent);
+        snapshot = Some(fetched_agent(payload, &request_id, lang, agent_id)?);
     }
     let direction = if before.is_some() {
         AgentTimelineDirection::Before
     } else {
         AgentTimelineDirection::Tail
     };
-    let mut page = fetch_timeline_page(client, agent_id, direction, before)
-        .await?
-        .ok_or_else(|| tr(lang, "このデーモンはタイムライン取得に対応していません").to_owned())?;
+    let mut page = match fetch_timeline_page(client, agent_id, direction, before).await {
+        Ok(Some(page)) => page,
+        Ok(None) => {
+            return Err(RemoteAgentPageError::Retry(
+                tr(lang, "このデーモンはタイムライン取得に対応していません").into(),
+            ));
+        }
+        Err(error) => return Err(classified_page_error(error)),
+    };
     if snapshot.is_none() {
         snapshot = std::mem::replace(&mut page.agent, paseo_protocol::RequiredNullable::null())
             .into_option();
@@ -16917,6 +17188,7 @@ mod disconnected_command_tests {
             &mut ViewedAgents::default(),
             &mut Default::default(),
             &mut None,
+            &mut None,
             None,
             &events,
             &waker
@@ -16980,6 +17252,7 @@ mod disconnected_command_tests {
                 model: None,
                 mode_id: None,
                 thinking_option_id: None,
+                options: Default::default(),
             }),
         ];
         for command in sends {
@@ -16991,6 +17264,7 @@ mod disconnected_command_tests {
             &receiver,
             &mut viewed,
             &mut Default::default(),
+            &mut None,
             &mut None,
             None,
             &events,
@@ -17086,6 +17360,43 @@ mod remote_agent_tests {
     }
 
     #[test]
+    fn fetch_agent_without_a_target_is_a_terminal_page_error() {
+        let payload = paseo_protocol::FetchAgentResponsePayload {
+            request_id: "req-1".into(),
+            agent: paseo_protocol::RequiredNullable::null(),
+            project: Default::default(),
+            error: paseo_protocol::RequiredNullable::value("Agent not found: gone".into()),
+        };
+        let error = fetched_agent(Box::new(payload), "req-1", Lang::En, "gone").err();
+        assert!(matches!(
+            error,
+            Some(RemoteAgentPageError::Terminal(message)) if message == "Agent not found: gone"
+        ));
+        let missing = paseo_protocol::FetchAgentResponsePayload {
+            request_id: "req-2".into(),
+            agent: paseo_protocol::RequiredNullable::null(),
+            project: Default::default(),
+            error: paseo_protocol::RequiredNullable::null(),
+        };
+        assert!(matches!(
+            fetched_agent(Box::new(missing), "req-2", Lang::En, "gone"),
+            Err(RemoteAgentPageError::Terminal(_))
+        ));
+        assert!(agent_not_found("Agent not found: gone"));
+        assert!(agent_not_found("agent not found"));
+        assert!(agent_not_found("エージェントが見つかりません"));
+        assert!(!agent_not_found("connection closed"));
+        assert!(matches!(
+            classified_page_error("connection closed".into()),
+            RemoteAgentPageError::Retry(_)
+        ));
+        assert!(matches!(
+            classified_page_error("Agent not found: gone".into()),
+            RemoteAgentPageError::Terminal(_)
+        ));
+    }
+
+    #[test]
     fn disconnected_remote_send_is_answered_with_a_failure() {
         let (commands, receiver) = std::sync::mpsc::channel();
         let (events, received) = std::sync::mpsc::channel();
@@ -17107,6 +17418,7 @@ mod remote_agent_tests {
             &receiver,
             &mut ViewedAgents::default(),
             &mut Default::default(),
+            &mut None,
             &mut None,
             None,
             &events,

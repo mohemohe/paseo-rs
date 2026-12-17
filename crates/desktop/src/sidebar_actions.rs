@@ -390,6 +390,8 @@ pub(crate) fn open_history(state: &mut State) {
     state.open_menu = None;
     state.history_controls.reopening = None;
     state.page = Page::History;
+    // The workspace view is hidden, so its remote subscription must stop too (#584).
+    state.close_remote_agent();
     state.history_controls.due = None;
     state.history_controls.next = None;
     state.history = HistoryState::Loading;

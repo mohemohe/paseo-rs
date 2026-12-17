@@ -319,8 +319,11 @@ mod tests {
         assert_eq!(browser.url, "http://127.0.0.1:8080/");
         assert!(state.outgoing_actions.is_empty());
         assert!(state.browser_proxies.contains_key("peer"));
+        // Opening the link from the remote agent view leaves it (#627).
+        assert!(state.remote_agent.is_none());
 
         // Opening a browser tab from the remote agent view uses that agent's host too.
+        state.open_remote_agent("peer", "agent-review");
         state.open_browser_tab(Some("https://example.org/".into()));
         assert_eq!(state.browsers.len(), 2);
         assert!(
@@ -330,6 +333,35 @@ mod tests {
                 .find(|browser| browser.url == "https://example.org/")
                 .is_some_and(|browser| browser.server_id == "peer")
         );
+    }
+
+    #[test]
+    fn browser_tab_opened_from_remote_agent_view_is_shown() {
+        let mut state = connected("manager", capable());
+        state.live_mode = false;
+        state.workspaces = vec![Workspace {
+            id: "ws-local".into(),
+            server_id: "manager".into(),
+            ..Default::default()
+        }];
+        state.directory_loaded = true;
+        state.selected_workspace = "ws-local".into();
+        state.remote_host_features.insert("peer".into(), capable());
+        state.open_remote_agent("peer", "agent-review");
+        assert!(state.remote_agent.is_some());
+
+        assert!(state.ensure_browser_proxy_for_host("peer"));
+        assert!(state.open_browser_tab_for_host("peer", Some("http://localhost:5173/".into())));
+
+        // view.rs shows remote_agent::panel while remote_agent is set; the tab needs the
+        // workspace pane instead.
+        assert!(state.remote_agent.is_none());
+        assert!(matches!(
+            state.active_tab,
+            crate::state::ActiveTab::Other(crate::state::WorkspaceTab::Browser { .. })
+        ));
+        let browser = state.browsers.values().next().unwrap();
+        assert_eq!(browser.server_id, "peer");
     }
 
     #[test]
