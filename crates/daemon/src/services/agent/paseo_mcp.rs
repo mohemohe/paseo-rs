@@ -26,8 +26,8 @@ pub(super) async fn start(
     let Some(mcp) = inner.paseo_mcp.get() else {
         return ClaudeAgentSession::start(spec).await;
     };
-    let attached = mcp.plugin_tools.open(record, reason).await;
-    if mcp.config().should_start_claude_paseo_mcp(attached).await {
+    mcp.plugin_tools.open(record, reason).await;
+    if mcp.config().should_start_claude_paseo_mcp().await {
         let handler = Paseo {
             ctx: mcp.clone(),
             scope: ToolScope::Agent(ToolCaller {
