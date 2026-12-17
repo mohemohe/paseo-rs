@@ -1970,10 +1970,11 @@ pub(crate) fn open_timeline_link_at(
         }
         return;
     }
+    let inferred = file_links::is_inferred_path_target(target);
     let Some((path, lines)) = file_links::file_link_location(target) else {
         return;
     };
-    open_timeline_path(state, server_id, path, lines, cwd);
+    open_timeline_path(state, server_id, path, lines, cwd, inferred);
 }
 
 /// Tool paths are literal filenames, already free of Markdown encoding.
@@ -1986,25 +1987,13 @@ pub(crate) fn open_timeline_file_at(
     path: String,
     cwd: Option<&std::path::Path>,
 ) {
-    open_timeline_path(state, None, path, None, cwd);
+    open_timeline_path(state, None, path, None, cwd, false);
 }
 
 /// Whether the path names a directory by its spelling (upstream `normalizeInlinePathTarget`).
 fn is_explicit_directory(path: &str) -> bool {
     let path = path.trim();
     path == "." || path.ends_with('/') || path.ends_with('\\')
-}
-
-/// The path relative to the selected workspace, resolving relative names against `base` (the
-/// agent's cwd, or the workspace root). Home-relative paths stay outside like upstream's
-/// `isOutsideWorkspacePath`.
-fn file_relative_to(workspace_root: &str, base: Option<&str>, raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
-        return None;
-    }
-    let resolved = file_links::resolve_path(base, trimmed)?;
-    file_links::relative_to(workspace_root, &resolved)
 }
 
 /// Probe the filesystem only when it describes the workspace's host: local live daemons and the
@@ -2045,6 +2034,7 @@ struct TimelineLink {
     resolved: Option<std::path::PathBuf>,
     relative: Option<String>,
     same_host: bool,
+    inferred: bool,
 }
 
 enum PendingTimelineLinkStage {
@@ -2069,6 +2059,7 @@ fn open_timeline_path(
     path: String,
     lines: Option<(u64, u64)>,
     cwd: Option<&std::path::Path>,
+    inferred: bool,
 ) {
     state.pending_timeline_link = None;
     let workspace = state
@@ -2081,9 +2072,9 @@ fn open_timeline_path(
     let resolved = file_links::resolve_path(base.as_deref(), path.trim());
     let same_host = path_host_matches(state, server_id);
     let relative = if same_host {
-        workspace
-            .as_ref()
-            .and_then(|(_, root)| file_relative_to(root, base.as_deref(), &path))
+        workspace.as_ref().and_then(|(_, root)| {
+            file_links::relative_path_to_workspace(root, base.as_deref(), &path)
+        })
     } else {
         None
     };
@@ -2100,6 +2091,7 @@ fn open_timeline_path(
         resolved,
         relative,
         same_host,
+        inferred,
     };
     begin_timeline_link(state, link);
 }
@@ -2203,9 +2195,10 @@ fn finish_timeline_file(state: &mut State, link: TimelineLink) {
             .filter(|base| !base.is_empty())
             .and_then(|base| {
                 let resolved = link.resolved.as_deref()?;
-                let query = file_links::nested_relative_lookup_query(
+                let query = file_links::relative_lookup_query(
                     &resolved.to_string_lossy().replace('\\', "/"),
                     base,
+                    link.inferred,
                 )?;
                 Some((base.to_owned(), query))
             })
@@ -2726,6 +2719,62 @@ mod timeline_link_tests {
                 .edit
                 .selected(),
             "line 20\nline 21"
+        );
+    }
+
+    #[test]
+    fn bare_inline_code_file_name_uses_the_suffix_lookup() {
+        let (mut state, commands, events) = live_link_state();
+        let target = file_links::inline_code_target("Cargo.toml:120").expect("inline code path");
+        open_timeline_link(&mut state, None, &target);
+        let request = commands
+            .try_iter()
+            .find_map(|command| match command {
+                BridgeCommand::DirectorySuggestions(request) => Some(request),
+                _ => None,
+            })
+            .expect("suffix lookup");
+        assert_eq!(request.query, "Cargo.toml");
+        assert_eq!(request.cwd.as_deref(), Some("/workspaces/awayuki-desktop"));
+        assert_eq!(request.include_files, Some(true));
+        assert_eq!(request.include_directories, Some(false));
+        assert_eq!(
+            request.match_mode,
+            Some(paseo_protocol::DirectorySuggestionMatchMode::Suffix)
+        );
+        assert_eq!(request.limit, Some(1));
+        assert_eq!(state.active_tab, ActiveTab::Agent);
+
+        events
+            .send(BridgeEvent::DirectorySuggestions {
+                request_id: request.request_id,
+                entries: vec![paseo_protocol::DirectorySuggestionEntry {
+                    path: "packages/app/Cargo.toml".into(),
+                    kind: paseo_protocol::DirectorySuggestionKind::File,
+                }],
+            })
+            .unwrap();
+        poll(&mut state);
+        assert_eq!(
+            state.active_tab,
+            ActiveTab::Other(WorkspaceTab::File {
+                path: "packages/app/Cargo.toml".into(),
+            })
+        );
+
+        // An authored Markdown link with a bare name keeps its direct path.
+        let (mut state, commands, _events) = live_link_state();
+        open_timeline_link(&mut state, None, "Cargo.toml:120");
+        assert!(
+            commands
+                .try_iter()
+                .all(|command| !matches!(command, BridgeCommand::DirectorySuggestions(_)))
+        );
+        assert_eq!(
+            state.active_tab,
+            ActiveTab::Other(WorkspaceTab::File {
+                path: "Cargo.toml".into(),
+            })
         );
     }
 

@@ -184,6 +184,12 @@ fn raw_path_target(path: &str) -> String {
     format!("{RAW_PATH_SCHEME}{path}")
 }
 
+/// Whether a link target was found in prose or inline code, rather than authored as a Markdown
+/// link destination.
+pub(crate) fn is_inferred_path_target(target: &str) -> bool {
+    target.starts_with(RAW_PATH_SCHEME)
+}
+
 /// The file paths in a run of prose, as links whose target is the path as written.
 pub(crate) fn prose_links(run: &str) -> Vec<TextLink> {
     prose_path_ranges(run)
@@ -527,10 +533,17 @@ fn is_file_looking_assistant_token(value: &str) -> bool {
     is_plausible_local_path(&path)
 }
 
-/// Upstream `nestedRelativeLookupQuery`: the workspace-relative query for a nested path that
-/// needs the daemon's suffix lookup, or `None` when the path is bare, outside the root or not
-/// file-looking.
-pub(crate) fn nested_relative_lookup_query(target_path: &str, root: &str) -> Option<String> {
+/// Upstream `nestedRelativeLookupQuery`: the base-relative query for a path that needs the
+/// daemon's suffix lookup, or `None` when the path escapes the base or is not file-looking.
+/// Authored Markdown links only look up nested relative paths (upstream
+/// `resolveMissingNestedRelativeFile`); `allow_bare` also admits a bare file name, which inferred
+/// inline-code and prose paths look up without a directory separator (upstream
+/// `shouldResolveDirectFileThroughSuggestions` and `isAmbiguousWorkspaceCandidate`).
+pub(crate) fn relative_lookup_query(
+    target_path: &str,
+    root: &str,
+    allow_bare: bool,
+) -> Option<String> {
     let root = root.trim();
     if root.is_empty() {
         return None;
@@ -540,7 +553,9 @@ pub(crate) fn nested_relative_lookup_query(target_path: &str, root: &str) -> Opt
     let normalized_path = target_path.replace('\\', "/");
     let prefix = format!("{normalized_root}/");
     let relative = normalized_path.strip_prefix(&prefix)?;
-    if !relative.contains('/') || !is_file_looking_assistant_token(&encode_uri(relative)) {
+    if (!allow_bare && !relative.contains('/'))
+        || !is_file_looking_assistant_token(&encode_uri(relative))
+    {
         return None;
     }
     Some(relative.to_owned())
@@ -659,6 +674,22 @@ pub(crate) fn relative_to(root: &str, resolved: &Path) -> Option<String> {
     Some(relative.to_string_lossy().replace('\\', "/"))
 }
 
+/// The path relative to the workspace, resolving relative names against `base` (the agent's cwd,
+/// or the workspace root). Home-relative paths stay outside like upstream's
+/// `isOutsideWorkspacePath`. Shared by opening a reply link and its hover help.
+pub(crate) fn relative_path_to_workspace(
+    workspace_root: &str,
+    base: Option<&str>,
+    raw: &str,
+) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+        return None;
+    }
+    let resolved = resolve_path(base, trimmed)?;
+    relative_to(workspace_root, &resolved)
+}
+
 fn line_range(suffix: &str) -> Option<(u64, u64)> {
     let range = suffix.strip_prefix([':', 'L', 'l'])?;
     let line = |part: &str| {
@@ -682,26 +713,23 @@ fn line_range(suffix: &str) -> Option<(u64, u64)> {
     (start > 0 && end >= start).then_some((start, end))
 }
 
-pub(crate) fn file_link_help(workspace: Option<&str>, target: &str) -> Option<String> {
+/// The hover help for a reply link, resolving relative paths from `base` (the agent's cwd when
+/// known, otherwise the workspace root) and showing them relative to the workspace like opening
+/// them does.
+pub(crate) fn file_link_help_at(
+    workspace: Option<&str>,
+    base: Option<&str>,
+    target: &str,
+) -> Option<String> {
     let (path, suffix) = file_location(target)?;
-    let expanded = expand_path(workspace, &path).unwrap_or_else(|| PathBuf::from(path));
-    // Collapse parent components only for display.
-    let mut display = PathBuf::new();
-    for component in expanded.components() {
-        if component == Component::ParentDir && expanded.is_absolute() {
-            display.pop();
-        } else {
-            display.push(component);
-        }
-    }
-    let relative = workspace
-        .and_then(|root| display.strip_prefix(root).ok())
-        .unwrap_or(&display);
-    let mut help = if relative.as_os_str().is_empty() {
-        ".".to_owned()
-    } else {
-        relative.display().to_string()
-    };
+    let base = base
+        .map(str::trim)
+        .filter(|base| !base.is_empty())
+        .or(workspace);
+    let resolved = resolve_path(base, &path).unwrap_or_else(|| PathBuf::from(&path));
+    let mut help = workspace
+        .and_then(|root| relative_path_to_workspace(root, base, &path))
+        .unwrap_or_else(|| resolved.display().to_string());
     if let Some((start, end)) = line_range(suffix) {
         help.push_str(&format!(":{start}"));
         if end != start {
@@ -736,7 +764,7 @@ mod tests {
 
     #[test]
     fn file_link_tooltips() {
-        let help = |target| file_link_help(Some("/repo"), target);
+        let help = |target| file_link_help_at(Some("/repo"), None, target);
         for (target, expected) in [
             ("src/a.rs", "src/a.rs"),
             ("file:///repo", "."),
@@ -752,8 +780,30 @@ mod tests {
         assert_eq!(help("https://example.com"), None);
         let home = PathBuf::from(std::env::var_os("HOME").unwrap());
         assert_eq!(
-            file_link_help(None, "~/a.rs").unwrap(),
+            file_link_help_at(None, None, "~/a.rs").unwrap(),
             home.join("a.rs").display().to_string()
+        );
+    }
+
+    #[test]
+    fn reply_link_help_resolves_relative_paths_from_the_agent_cwd() {
+        assert_eq!(
+            file_link_help_at(Some("/repo"), Some("/repo/pkg"), "src/main.rs:120").as_deref(),
+            Some("pkg/src/main.rs:120")
+        );
+        assert_eq!(
+            file_link_help_at(
+                Some("/repo"),
+                Some("/repo/pkg"),
+                &inline_code_target("src/main.rs:120").expect("a path"),
+            )
+            .as_deref(),
+            Some("pkg/src/main.rs:120")
+        );
+        // Without a known cwd the workspace root stays the base.
+        assert_eq!(
+            file_link_help_at(Some("/repo"), None, "src/main.rs:120").as_deref(),
+            Some("src/main.rs:120")
         );
     }
 
@@ -863,31 +913,46 @@ mod tests {
     #[test]
     fn nested_suffix_queries_follow_upstream_conditions() {
         let root = "/Users/test/project";
+        for allow_bare in [false, true] {
+            assert_eq!(
+                relative_lookup_query("/Users/test/project/schema/x.md", root, allow_bare)
+                    .as_deref(),
+                Some("schema/x.md")
+            );
+            assert_eq!(
+                relative_lookup_query("/Users/test/project/docs/my file.md", root, allow_bare)
+                    .as_deref(),
+                Some("docs/my file.md")
+            );
+            assert_eq!(
+                relative_lookup_query("C:/repo/schema/x.md", "C:\\repo\\", allow_bare).as_deref(),
+                Some("schema/x.md")
+            );
+        }
+        // Bare names only search when the caller admits inferred link text.
         assert_eq!(
-            nested_relative_lookup_query("/Users/test/project/schema/x.md", root).as_deref(),
-            Some("schema/x.md")
+            relative_lookup_query("/Users/test/project/file.ts", root, false),
+            None
         );
         assert_eq!(
-            nested_relative_lookup_query("/Users/test/project/docs/my file.md", root).as_deref(),
-            Some("docs/my file.md")
+            relative_lookup_query("/Users/test/project/file.ts", root, true).as_deref(),
+            Some("file.ts")
         );
-        // Bare names, paths outside the root, folders and domain-looking first segments skip.
+        // Paths outside the root, folders and domain-looking first segments skip.
         for path in [
-            "/Users/test/project/file.ts",
             "/tmp/schema/x.md",
             "/Users/test/project/docs/guides",
             "/Users/test/project/example.com/guide.md",
         ] {
-            assert_eq!(nested_relative_lookup_query(path, root), None, "{path}");
+            for allow_bare in [false, true] {
+                assert_eq!(
+                    relative_lookup_query(path, root, allow_bare),
+                    None,
+                    "{path}"
+                );
+            }
         }
-        assert_eq!(
-            nested_relative_lookup_query("/repo/schema/x.md", "  "),
-            None
-        );
-        assert_eq!(
-            nested_relative_lookup_query("C:/repo/schema/x.md", "C:\\repo\\").as_deref(),
-            Some("schema/x.md")
-        );
+        assert_eq!(relative_lookup_query("/repo/schema/x.md", "  ", true), None);
     }
 
     #[test]
