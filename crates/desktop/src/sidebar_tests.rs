@@ -3426,9 +3426,23 @@ fn t3_peer_links_resolve_host_and_archive() {
     };
     let remote = key("Remote title から送信");
     let archived = key("old から送信");
+    let workspace = rt.state.selected_workspace.clone();
+    let agent = rt.state.selected_agent.clone();
+    assert_ne!(agent, "agent-review");
     rt.click(&remote);
-    assert!(rt.state.outgoing_actions.iter().any(|action| matches!(action,
-        MockOutgoingAction::ExternalUrlRequested { url } if url == "paseo://h/remote/agent/agent-review")));
+    assert_eq!(rt.state.selected_workspace, workspace);
+    assert_eq!(rt.state.selected_agent, agent);
+    assert!(
+        !rt.state
+            .outgoing_actions
+            .iter()
+            .any(|action| matches!(action, MockOutgoingAction::ExternalUrlRequested { .. }))
+    );
+    let message = crate::i18n::tr(rt.state.settings.lang(), "別のホストの会話は開けません");
+    assert!(rt.accessibility_tree().nodes.iter().any(|(_, node)| {
+        node.author_id() == Some("sidebar-toast")
+            && node.label().is_some_and(|label| label.contains(message))
+    }));
     let (commands, received) = std::sync::mpsc::channel();
     rt.state.live_mode = true;
     rt.state.connection = ConnectionStatus::Connected {

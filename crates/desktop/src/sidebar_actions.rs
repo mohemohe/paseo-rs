@@ -1633,21 +1633,12 @@ pub(crate) fn open_pr_link(state: &mut State, url: &str) {
     }
 }
 
-pub(crate) fn open_peer_link(state: &mut State, server: &str, agent: &str) {
-    // Only the primary host has a workspace runtime. Use Paseo's host-agent deep link.
-    let segment = |value: &str| {
-        value.bytes().fold(String::new(), |mut result, byte| {
-            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_') {
-                result.push(byte as char);
-            } else {
-                use std::fmt::Write;
-                write!(result, "%{byte:02X}").unwrap();
-            }
-            result
-        })
-    };
-    let url = format!("paseo://h/{}/agent/{}", segment(server), segment(agent));
-    open_sidebar_link(state, &url, editors::open_peer_url);
+pub(crate) fn open_peer_link(state: &mut State, _server: &str, _agent: &str) {
+    state.open_menu = None;
+    crate::sidebar_archive::toast(
+        state,
+        tr(state.settings.lang(), "別のホストの会話は開けません"),
+    );
 }
 
 fn open_sidebar_link(

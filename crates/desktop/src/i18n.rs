@@ -964,6 +964,7 @@ static EN: &[(&str, &str)] = &[
     ("ホストから予期しない応答がありました", "Unexpected response from the host"),
     ("ホストがオフラインです", "Host is offline"),
     ("ホストが利用できません", "Host unavailable"),
+    ("別のホストの会話は開けません", "Cannot open conversations on another host"),
     ("ホストが接続されていません", "Host is not connected"),
     ("ホストで絞り込む", "Filter by host"),
     ("ホストとの接続が切れました", "Lost connection to the host"),
