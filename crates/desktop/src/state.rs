@@ -4073,7 +4073,12 @@ impl State {
                     view.session.requires_attention = requires_attention;
                     view.session.attention_reason = page.attention_reason;
                 }
-                if let Some(pending) = page.pending_permissions {
+                // While the live subscription is active it is the source of truth for pending
+                // permissions: a page read taken earlier (or before the request arrived) must
+                // not drop the displayed card or its answer draft (#577).
+                if let Some(pending) = page.pending_permissions
+                    && !view.live
+                {
                     view.pending_permissions = pending.into_iter().collect();
                     pending_permissions_updated = true;
                 }
