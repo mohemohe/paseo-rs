@@ -127,6 +127,11 @@ pub fn directory_loaded(state: &State) -> bool {
     state.directory_loaded
 }
 
+/// Whether the connected-host directory has arrived for the displayed session.
+pub fn connected_hosts_loaded(state: &State) -> bool {
+    state.connected_hosts_loaded
+}
+
 /// Check a negotiated host feature.
 pub fn host_supports(state: &State, feature: &str) -> bool {
     state.host_supports(feature)

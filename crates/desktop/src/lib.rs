@@ -258,19 +258,28 @@ fn fallback_enabled(id: &str, state: &State, tx: &Tx) -> bool {
                 && state.command_center.is_none()
                 && state.selected_composer_key().is_some()
         }
-        INTERRUPT => {
-            state.page == state::Page::Workspace
-                && matches!(state.active_tab, state::ActiveTab::Agent)
-                && (composer::can_withdraw(state)
-                    || state
-                        .selected_agent()
-                        .is_some_and(|agent| agent.status.can_interrupt()))
-        }
+        INTERRUPT => interrupt_enabled(state),
         NEW_WORKSPACE => state.page != state::Page::Settings && state.command_center.is_none(),
         SIDEBAR => state.page == state::Page::Workspace,
         COMMAND_CENTER => true,
         _ => false,
     }
+}
+
+/// Escape interrupts the agent the main pane shows: the remote view's agent while one is
+/// shown, otherwise the selected local agent.
+fn interrupt_enabled(state: &State) -> bool {
+    if state.page != state::Page::Workspace {
+        return false;
+    }
+    if let Some(remote) = state.remote_agent.as_ref() {
+        return remote.session.status.can_interrupt();
+    }
+    matches!(state.active_tab, state::ActiveTab::Agent)
+        && (composer::can_withdraw(state)
+            || state
+                .selected_agent()
+                .is_some_and(|agent| agent.status.can_interrupt()))
 }
 
 fn run_fallback(id: &str, state: &mut State, tx: &mut Tx) -> bool {
@@ -322,6 +331,40 @@ fn home_override_from_args(
         );
     }
     Ok((home, rune_args))
+}
+
+#[cfg(test)]
+#[test]
+fn interrupt_fallback_follows_the_remote_agent_when_its_view_is_shown() {
+    let mut state = State::default();
+    state
+        .agent_by_id_mut("agent-claude")
+        .expect("selected mock agent")
+        .status = state::AgentStatus::Idle;
+    assert!(!interrupt_enabled(&state));
+    state.open_remote_agent("remote", "agent-review");
+    state
+        .remote_agent
+        .as_mut()
+        .expect("remote view")
+        .session
+        .status = state::AgentStatus::Streaming;
+    assert!(interrupt_enabled(&state));
+    state
+        .remote_agent
+        .as_mut()
+        .expect("remote view")
+        .session
+        .status = state::AgentStatus::Idle;
+    assert!(!interrupt_enabled(&state));
+    state
+        .agent_by_id_mut("agent-claude")
+        .expect("selected mock agent")
+        .status = state::AgentStatus::Streaming;
+    assert!(
+        !interrupt_enabled(&state),
+        "the displayed remote view ignores the local agent behind it"
+    );
 }
 
 #[cfg(test)]

@@ -819,6 +819,7 @@ pub(crate) struct ArchivedTab {
 
 /// A pending rewind requested from the remote view, cleared by its reply.
 pub(crate) struct RemotePendingRewind {
+    pub(crate) request_id: u64,
     pub(crate) mode: paseo_protocol::AgentRewindMode,
     pub(crate) text: String,
 }
@@ -839,6 +840,8 @@ pub(crate) struct RemoteAgentView {
     /// Older history beyond the latest page is part of `session.timeline`, so a periodic
     /// tail re-read must not replace it.
     pub loaded_older: bool,
+    /// Manual history reads pin older rows against the live row cap (#588).
+    pub retention: timeline::Retention,
     /// The wire epoch of the shown timeline; a page read in another epoch replaces it.
     pub epoch: Option<String>,
     /// Rewinds observed in `epoch`, keyed like `TimelinePage`'s `retirements`.
@@ -879,6 +882,9 @@ struct RemoteSend {
     request_id: u64,
     message_id: String,
     text: String,
+    /// The composer text before trimming, compared against edits made while the send is in
+    /// flight (#580).
+    raw_text: String,
     attachments: Vec<u64>,
     /// A queued send clears the composer and shows an optimistic queue row until it fails.
     queued: bool,
@@ -1577,14 +1583,20 @@ fn remote_tail_continues(rows: &[TimelineEntry], entries: &[TimelineEntry]) -> b
 
 /// Applies a live tail or replacement page to the remote view, keeping loaded older pages on
 /// an ordinary tail read and replacing the timeline on an epoch change or reset (#545).
-fn apply_remote_agent_live_page(view: &mut RemoteAgentView, page: RemoteAgentPage) {
+/// Returns true when the page replaced or first established the shown timeline (#578).
+fn apply_remote_agent_live_page(view: &mut RemoteAgentView, page: RemoteAgentPage) -> bool {
     let epoch_changed = match (&view.epoch, page.epoch.as_deref()) {
         (Some(previous), Some(epoch)) => previous != epoch,
         _ => false,
     };
+    let first_epoch = view.epoch.is_none() && page.epoch.is_some();
+    let replaced = epoch_changed || page.reset || first_epoch;
     if epoch_changed {
         view.retirements.clear();
         view.loaded_older = false;
+    }
+    if replaced {
+        view.retention = Default::default();
     }
     if let Some(epoch) = page.epoch.as_deref() {
         view.epoch = Some(epoch.to_owned());
@@ -1615,7 +1627,8 @@ fn apply_remote_agent_live_page(view: &mut RemoteAgentView, page: RemoteAgentPag
         view.start_cursor = page.start_cursor;
         view.has_older = page.has_older && view.start_cursor.is_some();
     } else if remote_tail_continues(&view.session.timeline, &entries) {
-        timeline::Retention::default().merge_history(&mut view.session.timeline, entries, false);
+        view.retention
+            .merge_history(&mut view.session.timeline, entries, false);
         if !view.loaded_older {
             view.start_cursor = page.start_cursor;
             view.has_older = page.has_older && view.start_cursor.is_some();
@@ -1627,6 +1640,7 @@ fn apply_remote_agent_live_page(view: &mut RemoteAgentView, page: RemoteAgentPag
         view.loaded_older = false;
         view.start_cursor = page.start_cursor;
         view.has_older = page.has_older && view.start_cursor.is_some();
+        view.retention = Default::default();
     }
     view.error = None;
     if let Some(title) = page.title.filter(|title| !title.trim().is_empty()) {
@@ -1659,6 +1673,7 @@ fn apply_remote_agent_live_page(view: &mut RemoteAgentView, page: RemoteAgentPag
         page.supports_rewind_files,
         page.supports_rewind_both,
     );
+    replaced
 }
 
 fn apply_remote_page_capabilities(
@@ -1791,6 +1806,17 @@ impl TimelinePage {
 pub(crate) struct ProjectWindowTarget {
     pub project_id: String,
     pub workspace_id: Option<String>,
+}
+
+/// The in-flight host switch the UI optimistically applied, kept so a failure can be reverted.
+pub(crate) struct PendingHostSwitch {
+    pub(crate) request_id: u64,
+    pub(crate) requested: String,
+    pub(crate) target: Option<String>,
+    pub(crate) previous_active_host: Option<String>,
+    pub(crate) previous_selected_workspace: String,
+    pub(crate) previous_projects_loaded: bool,
+    pub(crate) saved_directory: bool,
 }
 
 /// Complete native UI state for the deterministic desktop MVP.
@@ -1963,6 +1989,8 @@ pub struct State {
     pub(crate) host_directories: BTreeMap<String, HostWorkspaceDirectory>,
     /// A workspace to select once the host switched to for it delivers its directory.
     pub(crate) pending_host_workspace: Option<(String, String)>,
+    pub(crate) pending_host_switch: Option<PendingHostSwitch>,
+    next_host_switch: u64,
     pub(crate) support: crate::diagnostics::Support,
     pub(crate) host_name: TextEdit,
     pub connected_hosts: Vec<paseo_protocol::ConnectedHost>,
@@ -2417,6 +2445,8 @@ impl Default for State {
             host_directories: BTreeMap::new(),
             remote_host_features: BTreeMap::new(),
             pending_host_workspace: None,
+            pending_host_switch: None,
+            next_host_switch: 1,
             support: Default::default(),
             host_name: TextEdit::new(""),
             connected_hosts: Vec::new(),
@@ -2783,6 +2813,7 @@ impl State {
         if !matches!(self.page, Page::PluginScreen(_)) {
             self.plugin_back_stack.clear();
         }
+        self.close_remote_agent();
         self.plugin_back_stack
             .push(std::mem::replace(&mut self.page, Page::PluginScreen(route)));
         self.sync_settings_screen();
@@ -3568,6 +3599,16 @@ impl State {
     /// timeline caches untouched. The composer draft of the view being replaced is kept for its
     /// own `(server_id, agent_id)` and the target's draft is restored (#526).
     pub(crate) fn open_remote_agent(&mut self, server_id: &str, agent_id: &str) {
+        // Reopening the same agent keeps its shown view, loaded rows and live subscription
+        // instead of rebuilding it as `live: false` while the watch task is reused (#584).
+        if self
+            .remote_agent
+            .as_ref()
+            .is_some_and(|view| view.server_id == server_id && view.agent_id == agent_id)
+        {
+            self.sync_composer_owner();
+            return;
+        }
         let host_label = self
             .connected_hosts
             .iter()
@@ -3609,6 +3650,7 @@ impl State {
             start_cursor: None,
             has_older: false,
             loaded_older: false,
+            retention: Default::default(),
             epoch: None,
             retirements: BTreeMap::new(),
             active_segment_start_seq: None,
@@ -3692,11 +3734,13 @@ impl State {
             self,
             Some(&view.server_id),
             &view.session,
+            &view.pending_permissions,
             alternate,
         );
         let (server_id, agent_id) = (view.server_id.clone(), view.agent_id.clone());
         let composer_key = ComposerDraftKey::remote(&server_id, &agent_id);
-        let text = self.composer_text(&composer_key).trim().to_owned();
+        let raw_text = self.composer_text(&composer_key).to_owned();
+        let text = raw_text.trim().to_owned();
         let attachments = self
             .compose
             .attachments
@@ -3773,6 +3817,7 @@ impl State {
                     request_id,
                     message_id,
                     text: text.clone(),
+                    raw_text,
                     attachments: attachment_ids,
                     queued,
                     queued_attachments,
@@ -3814,7 +3859,6 @@ impl State {
             .remote_sends
             .remove(&key)
             .expect("the pending send was found");
-        let sent_text = sent.text.clone();
         let showing = self
             .remote_agent
             .as_ref()
@@ -3825,7 +3869,11 @@ impl State {
                 // Only an accepted send clears the message id.
                 self.remote_resends.remove(&key);
                 if sent.queued {
-                    // A queued send already cleared the composer; newer input stays.
+                    // A queued send already cleared the composer; newer input stays. Its sent
+                    // attachments are gone from the composer too, so drop their thumbnails (#585).
+                    for attachment in &sent.queued_attachments {
+                        self.compose.thumbnails.remove(&attachment.id);
+                    }
                     if showing {
                         if let Some(view) = self.remote_agent.as_mut()
                             && view.send_request_id == request_id
@@ -3847,18 +3895,21 @@ impl State {
                 if empty {
                     self.compose.attachments.remove(&composer_key);
                 }
+                for id in &sent.attachments {
+                    self.compose.thumbnails.remove(id);
+                }
                 if showing {
                     let active = self.composer_owner.as_ref() == Some(&composer_key);
                     let mut draft = self.remote_drafts.get(&key).cloned().unwrap_or_default();
                     if active {
-                        if self.composer.text.trim() == sent_text {
+                        if self.composer.text == sent.raw_text {
                             self.composer.clear();
                             draft.clear();
                         } else {
                             // An edit made while the send was in flight is newer than the reply.
                             draft = self.composer.text.clone();
                         }
-                    } else if draft.trim() == sent_text {
+                    } else if draft == sent.raw_text {
                         draft.clear();
                     }
                     if let Some(view) = self.remote_agent.as_mut()
@@ -3876,7 +3927,7 @@ impl State {
                 } else if self
                     .remote_drafts
                     .get(&key)
-                    .is_some_and(|draft| draft.trim() == sent_text)
+                    .is_some_and(|draft| draft == &sent.raw_text)
                 {
                     self.remote_drafts.remove(&key);
                 }
@@ -3921,12 +3972,14 @@ impl State {
             queue.rollback_enqueue(&sent.message_id);
         }
         let key = ComposerDraftKey::remote(server_id, agent_id);
+        // Forced so a newer draft in the composer joins with the failed message instead of
+        // dropping its text and attachments (#629).
         let _ = composer::put_back(
             self,
             &key,
             sent.text.clone(),
             sent.queued_attachments.clone(),
-            false,
+            true,
         );
     }
 
@@ -4150,12 +4203,10 @@ impl State {
                     view.loaded_older = false;
                     view.start_cursor = page.start_cursor;
                     view.has_older = page.has_older && view.start_cursor.is_some();
+                    view.retention = Default::default();
                 } else if older {
-                    timeline::Retention::default().merge_history(
-                        &mut view.session.timeline,
-                        entries,
-                        true,
-                    );
+                    view.retention
+                        .merge_history(&mut view.session.timeline, entries, true);
                     view.loaded_older = true;
                     view.start_cursor = page.start_cursor;
                     view.has_older = page.has_older && view.start_cursor.is_some();
@@ -4163,28 +4214,24 @@ impl State {
                     // The timeline holds older pages that a tail read cannot reproduce, so
                     // merge the latest page into them instead of replacing them (#523).
                     if remote_tail_continues(&view.session.timeline, &entries) {
-                        timeline::Retention::default().merge_history(
-                            &mut view.session.timeline,
-                            entries,
-                            true,
-                        );
+                        view.retention
+                            .merge_history(&mut view.session.timeline, entries, true);
                     } else {
                         view.session.timeline = entries;
                         view.loaded_older = false;
                         view.start_cursor = page.start_cursor;
                         view.has_older = page.has_older && view.start_cursor.is_some();
+                        view.retention = Default::default();
                     }
                 } else if view.live {
                     // The live stream may already have delivered rows newer than this page;
                     // merge them instead of dropping them (#546).
                     if remote_tail_continues(&view.session.timeline, &entries) {
-                        timeline::Retention::default().merge_history(
-                            &mut view.session.timeline,
-                            entries,
-                            false,
-                        );
+                        view.retention
+                            .merge_history(&mut view.session.timeline, entries, false);
                     } else {
                         view.session.timeline = entries;
+                        view.retention = Default::default();
                     }
                     view.start_cursor = page.start_cursor;
                     view.has_older = page.has_older && view.start_cursor.is_some();
@@ -4193,6 +4240,7 @@ impl State {
                     view.loaded_older = false;
                     view.start_cursor = page.start_cursor;
                     view.has_older = page.has_older && view.start_cursor.is_some();
+                    view.retention = Default::default();
                 }
                 view.error = None;
                 if let Some(title) = page.title.filter(|title| !title.trim().is_empty()) {
@@ -4275,6 +4323,7 @@ impl State {
             self.remote_host_features
                 .insert(server_id.to_owned(), features.clone());
         }
+        let mut replaced = false;
         {
             let Some(view) = self.remote_agent.as_mut() else {
                 return;
@@ -4282,14 +4331,15 @@ impl State {
             view.live = true;
             match event {
                 RemoteAgentLiveEvent::Page(page) => {
-                    apply_remote_agent_live_page(view, page);
+                    replaced = apply_remote_agent_live_page(view, page);
                     prune_permissions = true;
                 }
                 RemoteAgentLiveEvent::Entry(entry) => {
                     if entry_retired(&view.retirements, &entry) {
                         return;
                     }
-                    let trimmed = timeline::Retention::default()
+                    let trimmed = view
+                        .retention
                         .apply_live_row(&mut view.session.timeline, entry);
                     if let Some(cursor) = trimmed {
                         view.start_cursor = Some(cursor);
@@ -4346,6 +4396,21 @@ impl State {
                 }
             }
         }
+        if replaced {
+            // A live replacement supersedes any page read still in flight, so a late reply for
+            // the old epoch cannot roll the shown timeline back (#578).
+            let current = self.remote_agent.as_ref().map_or(0, |view| view.request_id);
+            let mut request_id = self.next_remote_request.wrapping_add(1);
+            if request_id == current {
+                request_id = request_id.wrapping_add(1);
+            }
+            self.next_remote_request = request_id;
+            if let Some(view) = self.remote_agent.as_mut() {
+                view.request_id = request_id;
+                view.loading = false;
+                view.pending_before = None;
+            }
+        }
         if prune_permissions {
             self.prune_remote_permission_state(server_id, agent_id);
         }
@@ -4356,7 +4421,7 @@ impl State {
         &mut self,
         server_id: &str,
         agent_id: &str,
-        _error: String,
+        error: String,
     ) {
         let Some(view) = self.remote_agent.as_mut() else {
             return;
@@ -4365,6 +4430,7 @@ impl State {
             return;
         }
         view.live = false;
+        view.error = Some(error);
     }
 
     pub(crate) fn request_archived_timeline(
@@ -6860,9 +6926,8 @@ pub(crate) fn select_host(state: &mut State, server_id: &str) {
         state.manager_server_info = state.server_info.clone();
     }
     // Keep the host being left in the sidebar until its directory is fetched again.
-    if state.directory_loaded
-        && let Some(previous) = displayed_host(state).map(str::to_owned)
-    {
+    let saved_directory = state.directory_loaded && displayed_host(state).is_some();
+    if saved_directory && let Some(previous) = displayed_host(state).map(str::to_owned) {
         state.host_directories.insert(
             previous,
             HostWorkspaceDirectory {
@@ -6872,16 +6937,100 @@ pub(crate) fn select_host(state: &mut State, server_id: &str) {
             },
         );
     }
+    let previous_active_host = state
+        .pending_host_switch
+        .as_ref()
+        .map(|pending| pending.previous_active_host.clone())
+        .unwrap_or_else(|| state.active_host.clone());
+    let previous_selected_workspace = state
+        .pending_host_switch
+        .as_ref()
+        .map(|pending| pending.previous_selected_workspace.clone())
+        .unwrap_or_else(|| state.selected_workspace.clone());
+    let previous_projects_loaded = state
+        .pending_host_switch
+        .as_ref()
+        .map(|pending| pending.previous_projects_loaded)
+        .unwrap_or(state.projects_loaded);
     let requested = target.clone().unwrap_or_default();
-    state.active_host = target;
+    state.active_host = target.clone();
     state.close_remote_agent();
     reset_displayed_host(state);
-    if let Some(commands) = &state.bridge_commands {
-        let _ = commands.send(BridgeCommand::SelectHost {
-            server_id: requested,
+    if state.bridge_commands.is_some() {
+        let request_id = state.next_host_switch;
+        state.next_host_switch = state.next_host_switch.wrapping_add(1);
+        state.pending_host_switch = Some(PendingHostSwitch {
+            request_id,
+            requested: server_id.to_owned(),
+            target: target.clone(),
+            previous_active_host,
+            previous_selected_workspace,
+            previous_projects_loaded,
+            saved_directory,
         });
+        if let Some(commands) = &state.bridge_commands {
+            let _ = commands.send(BridgeCommand::SelectHost {
+                server_id: requested,
+                request_id,
+            });
+        }
     }
     state.fetch_host_workspace_directories();
+}
+
+/// Reverts an optimistic host switch when the bridge reports that the switch failed.
+pub(crate) fn finish_host_switch(state: &mut State, request_id: u64, success: bool) {
+    let Some(pending) = state.pending_host_switch.as_ref() else {
+        return;
+    };
+    if pending.request_id != request_id {
+        return;
+    }
+    let pending = state.pending_host_switch.take().unwrap();
+    if success {
+        return;
+    }
+    if state.active_host != pending.target {
+        return;
+    }
+    // A link-initiated switch must not keep retrying the host that just failed.
+    if state.pending_agent_link.as_ref().is_some_and(|link| {
+        link.server_id == pending.requested
+            || Some(link.server_id.as_str()) == pending.target.as_deref()
+    }) {
+        state.pending_agent_link = None;
+    }
+    if state
+        .pending_host_workspace
+        .as_ref()
+        .is_some_and(|(server_id, _)| {
+            *server_id == pending.requested || Some(server_id.as_str()) == pending.target.as_deref()
+        })
+    {
+        state.pending_host_workspace = None;
+    }
+    state.active_host = pending.previous_active_host;
+    state.close_remote_agent();
+    if !pending.saved_directory {
+        return;
+    }
+    let previous = displayed_host_id(state);
+    let Some(directory) = state.host_directories.remove(&previous) else {
+        return;
+    };
+    state.reset_layout_restore();
+    state.projects = directory.projects;
+    state.projects_loaded = pending.previous_projects_loaded;
+    state.replace_live_workspaces(directory.workspaces);
+    if !pending.previous_selected_workspace.is_empty()
+        && state
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.id == pending.previous_selected_workspace)
+        && state.selected_workspace != pending.previous_selected_workspace
+    {
+        select_workspace(state, &pending.previous_selected_workspace);
+    }
 }
 
 /// Drops the displayed host's directory and selection; the next host's directory replaces them.
@@ -6960,6 +7109,10 @@ pub(crate) fn apply_server_info(state: &mut State, info: ServerInfoView, role: S
     }
     state.connected_hosts_loaded = false;
     if routed {
+        // A routed session is carried through the manager, so the manager is still online.
+        if let Some(manager) = state.manager_server_info.clone() {
+            state.support.connected(&manager);
+        }
         state.server_info = Some(info);
     } else {
         state.active_host = None;
@@ -6967,8 +7120,17 @@ pub(crate) fn apply_server_info(state: &mut State, info: ServerInfoView, role: S
         state.server_info = Some(info);
     }
     let display_changed = previous_displayed.as_deref() != displayed_host(state);
+    // The first manager handshake confirms the displayed host rather than switching away from
+    // one; a new window's initial project target must survive until its directory arrives.
+    let keep_initial_project = display_changed && previous_displayed.is_none() && !routed;
     if display_changed {
+        let initial_project = keep_initial_project
+            .then(|| state.initial_project.take())
+            .flatten();
         reset_displayed_host(state);
+        if let Some(target) = initial_project {
+            state.initial_project = Some(target);
+        }
     }
     if display_changed || !crate::sidebar_actions::archives_supported(state) {
         state.sidebar_archived.clear();
@@ -7202,6 +7364,8 @@ pub(crate) fn open_settings(state: &mut State) {
     state.open_menu = None;
     state.settings_section = SettingsSection::General;
     state.page = Page::Settings;
+    // The workspace view is hidden, so its remote subscription must stop too (#584).
+    state.close_remote_agent();
     state.sync_settings_screen();
 }
 
@@ -7344,6 +7508,8 @@ impl State {
         }
         let host = self.resolve_browser_host(server_id);
         self.insert_browser_tab_on_host(self.selected_workspace.clone(), host, url);
+        // The new tab is the active workspace tab; leave the remote agent view so it shows.
+        self.close_remote_agent();
         true
     }
 

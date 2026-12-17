@@ -100,11 +100,14 @@ impl State {
         let server_id = view.server_id.clone();
         let agent_id = view.agent_id.clone();
         let text = row.body.clone();
+        self.next_remote_request = self.next_remote_request.wrapping_add(1);
+        let request_id = self.next_remote_request;
         let command = BridgeCommand::RewindRemoteAgent {
             server_id,
             agent_id,
             message_id,
             mode,
+            request_id,
         };
         if !self
             .bridge_commands
@@ -116,7 +119,11 @@ impl State {
             return;
         }
         if let Some(view) = self.remote_agent.as_mut() {
-            view.pending_rewind = Some(RemotePendingRewind { mode, text });
+            view.pending_rewind = Some(RemotePendingRewind {
+                request_id,
+                mode,
+                text,
+            });
         }
     }
 
@@ -199,6 +206,7 @@ impl State {
         &mut self,
         server_id: &str,
         agent_id: &str,
+        request_id: u64,
         result: Result<(), String>,
         tx: &mut Tx,
     ) {
@@ -207,6 +215,13 @@ impl State {
                 return;
             };
             if view.server_id != server_id || view.agent_id != agent_id {
+                return;
+            }
+            if view
+                .pending_rewind
+                .as_ref()
+                .is_none_or(|pending| pending.request_id != request_id)
+            {
                 return;
             }
             view.pending_rewind
@@ -270,5 +285,99 @@ impl State {
                 tx.focus(crate::view::COMPOSER_INPUT_KEY, false);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{ConnectionStatus, TimelineEntry};
+    use rune::{Env, Runtime};
+    use std::sync::mpsc::channel;
+
+    fn remote_rewind_state() -> (State, std::sync::mpsc::Receiver<BridgeCommand>) {
+        let (commands, received) = channel();
+        let mut state = State {
+            live_mode: true,
+            bridge_commands: Some(commands),
+            connection: ConnectionStatus::Connected {
+                endpoint: "test".into(),
+            },
+            ..Default::default()
+        };
+        state.open_remote_agent("remote", "agent-review");
+        seed_remote_prompt(&mut state);
+        received.try_iter().for_each(drop);
+        (state, received)
+    }
+
+    fn seed_remote_prompt(state: &mut State) {
+        let view = state.remote_agent.as_mut().expect("remote view");
+        view.session.id = "agent-review".into();
+        view.session.supports_rewind_conversation = true;
+        view.supports_rewind = true;
+        view.session.timeline = vec![TimelineEntry {
+            id: "prompt-1".into(),
+            kind: TimelineKind::User,
+            message_id: Some("message-1".into()),
+            body: "Rewind me".into(),
+            ..Default::default()
+        }];
+    }
+
+    fn rewind_request_id(received: &std::sync::mpsc::Receiver<BridgeCommand>) -> u64 {
+        received
+            .try_iter()
+            .find_map(|command| match command {
+                BridgeCommand::RewindRemoteAgent { request_id, .. } => Some(request_id),
+                _ => None,
+            })
+            .expect("a remote rewind request")
+    }
+
+    #[test]
+    fn stale_remote_rewind_reply_does_not_consume_the_next_request() {
+        let (state, received) = remote_rewind_state();
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.update(|state, _| {
+            state.rewind_remote_prompt("prompt-1", AgentRewindMode::Conversation);
+        });
+        let first = rewind_request_id(&received);
+        rt.update(|state, _| {
+            state.close_remote_agent();
+            state.open_remote_agent("remote", "agent-review");
+            seed_remote_prompt(state);
+            state.rewind_remote_prompt("prompt-1", AgentRewindMode::Conversation);
+        });
+        let second = rewind_request_id(&received);
+        assert_ne!(first, second);
+
+        // The first request's slow reply arrives after the view was reopened and rewound again.
+        rt.update(|state, tx| {
+            state.apply_remote_rewind_finished("remote", "agent-review", first, Ok(()), tx);
+        });
+        let key = ComposerDraftKey::remote("remote", "agent-review");
+        assert!(
+            rt.state
+                .remote_agent
+                .as_ref()
+                .unwrap()
+                .pending_rewind
+                .is_some()
+        );
+        assert!(rt.state.composer_text(&key).is_empty());
+
+        rt.update(|state, tx| {
+            state.apply_remote_rewind_finished("remote", "agent-review", second, Ok(()), tx);
+        });
+        assert!(
+            rt.state
+                .remote_agent
+                .as_ref()
+                .unwrap()
+                .pending_rewind
+                .is_none()
+        );
+        assert_eq!(rt.state.composer_text(&key), "Rewind me");
     }
 }

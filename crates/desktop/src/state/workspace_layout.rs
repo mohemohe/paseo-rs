@@ -72,6 +72,8 @@ enum TabId {
         url: String,
         #[serde(default = "default_profile")]
         profile: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server_id: Option<String>,
     },
 }
 
@@ -93,11 +95,16 @@ impl TabId {
             }
             WorkspaceTabSlot::Other(WorkspaceTab::Setup) => Some(Self::Setup { setup: () }),
             WorkspaceTabSlot::Agent(id) => Some(Self::Agent(id.clone())),
-            WorkspaceTabSlot::Other(WorkspaceTab::Browser { browser_id }) => Some(Self::Browser {
-                browser_id: browser_id.clone(),
-                url: browsers.get(browser_id)?.url.clone(),
-                profile: browsers.get(browser_id)?.profile.clone(),
-            }),
+            WorkspaceTabSlot::Other(WorkspaceTab::Browser { browser_id }) => {
+                let browser = browsers.get(browser_id)?;
+                Some(Self::Browser {
+                    browser_id: browser_id.clone(),
+                    url: browser.url.clone(),
+                    profile: browser.profile.clone(),
+                    server_id: (!browser.server_id.trim().is_empty())
+                        .then(|| browser.server_id.clone()),
+                })
+            }
             WorkspaceTabSlot::Other(WorkspaceTab::PluginPanel {
                 plugin_id,
                 panel_id,
@@ -261,6 +268,14 @@ impl State {
         }
     }
 
+    /// Allows the next directory replacement to restore the saved layouts again after a failed
+    /// host switch rolled the displayed host back.
+    pub(crate) fn reset_layout_restore(&mut self) {
+        if let Some(store) = &mut self.layout.store {
+            store.restored = false;
+        }
+    }
+
     // The bridge gates Directory on both lists being loaded. Do not consume
     // startup state on an empty placeholder or before connection.
     pub(super) fn restore_layout(&mut self) -> bool {
@@ -274,6 +289,7 @@ impl State {
             return false;
         }
         let fallback_host = super::displayed_host_id(self);
+        let mut restored_hosts = BTreeSet::new();
         let Some(store) = &mut self.layout.store else {
             return false;
         };
@@ -327,18 +343,26 @@ impl State {
                         }
                         (
                             WorkspaceTabSlot::Other(WorkspaceTab::Browser { browser_id }),
-                            TabId::Browser { url, profile, .. },
+                            TabId::Browser {
+                                url,
+                                profile,
+                                server_id,
+                                ..
+                            },
                         ) => {
                             if browser_id.is_empty() || self.browsers.contains_key(browser_id) {
                                 continue;
                             }
-                            let host = if ws.server_id.trim().is_empty() {
-                                fallback_host.clone()
-                            } else {
-                                ws.server_id.clone()
+                            let host = match server_id.as_deref().map(str::trim) {
+                                Some(host) if !host.is_empty() => host.to_owned(),
+                                _ if ws.server_id.trim().is_empty() => fallback_host.clone(),
+                                _ => ws.server_id.clone(),
                             };
                             let mut browser = BrowserState::new(&ws.id, &host, Some(url.clone()));
                             browser.profile = normalize_profile(profile).into();
+                            if !host.is_empty() && host != fallback_host {
+                                restored_hosts.insert(host);
+                            }
                             browsers.insert(browser_id.clone(), browser);
                         }
                         _ => (),
@@ -398,6 +422,11 @@ impl State {
             }
             *previous = layout;
         }
+        // Webviews open each tab through its own host's proxy; restore also needs the proxy
+        // routes for hosts other than the displayed one.
+        for host in restored_hosts {
+            self.ensure_browser_proxy_for_host(&host);
+        }
         !self.layout.explicit
     }
 
@@ -423,6 +452,11 @@ impl State {
 
     pub(crate) fn flush_layout(&mut self) {
         if !self.layout.dirty || self.layout.store.is_none() {
+            return;
+        }
+        // A host switch clears the displayed directory before the next host's arrives. Never
+        // overwrite the previous host's saved layouts with that empty placeholder.
+        if !self.directory_loaded {
             return;
         }
         self.layout.dirty = false;
@@ -866,12 +900,138 @@ mod tests {
 
     #[test]
     fn browser_old_layout_defaults_profile() {
-        let TabId::Browser { profile, .. } =
-            serde_json::from_str(r#"{"browser_id":"1","url":""}"#).unwrap()
+        let TabId::Browser {
+            profile, server_id, ..
+        } = serde_json::from_str(r#"{"browser_id":"1","url":""}"#).unwrap()
         else {
             panic!()
         };
         assert_eq!(profile, "default");
+        assert_eq!(server_id, None);
+    }
+
+    #[test]
+    fn browser_round_trip_preserves_tab_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-layout.json");
+        let restart = || {
+            let mut s = State::default();
+            s.set_layout_store_path(&path);
+            s.connect_layout("srv", "local mock endpoint");
+            let mut rows = s.workspaces.clone();
+            rows[0].server_id = "owner".into();
+            s.replace_live_workspaces(rows);
+            s
+        };
+        let mut s = restart();
+        assert!(s.open_browser_tab_for_host("peer", Some("http://localhost:5173/".into())));
+        let ActiveTab::Other(WorkspaceTab::Browser { browser_id }) = s.active_tab.clone() else {
+            panic!("expected active browser");
+        };
+        assert_eq!(s.browsers[&browser_id].server_id, "peer");
+        s.flush_layout();
+        let restored = restart();
+        assert_eq!(restored.browsers[&browser_id].server_id, "peer");
+        assert_eq!(restored.browsers[&browser_id].url, "http://localhost:5173/");
+    }
+
+    #[test]
+    fn browser_restore_establishes_proxy_for_another_host() {
+        let capable: BTreeSet<String> =
+            ["networkTunnel".into(), "routedNetworkTunnel".into()].into();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-layout.json");
+        let restart = || {
+            let mut s = State::default();
+            let mut rows = s.workspaces.clone();
+            let (commands, _received) = std::sync::mpsc::channel();
+            s.live_mode = true;
+            s.bridge_commands = Some(commands);
+            s.connection = ConnectionStatus::Connected {
+                endpoint: "manager".into(),
+            };
+            s.browser_proxy_connect_listen =
+                Some(crate::bridge::ConnectListen::new("http://127.0.0.1:6767"));
+            s.browser_proxy_home = Some(std::env::temp_dir());
+            crate::state::apply_server_info(
+                &mut s,
+                ServerInfoView {
+                    server_id: "manager".into(),
+                    features: capable.clone(),
+                    ..Default::default()
+                },
+                ServerInfoRole::Manager,
+            );
+            s.connected_hosts = vec![
+                serde_json::from_value(serde_json::json!({
+                    "registrationId": "reg-peer", "serverId": "peer", "label": "peer",
+                    "source": {"id": "test", "key": "test"}, "metadata": {}, "enabled": true,
+                    "status": "online", "targetDescription": "remote",
+                    "lastOnlineAt": null, "nextRetryAt": null, "error": null
+                }))
+                .unwrap(),
+            ];
+            s.remote_host_features
+                .insert("peer".into(), capable.clone());
+            s.set_layout_store_path(&path);
+            s.connect_layout("manager", "local mock endpoint");
+            rows[0].server_id = "manager".into();
+            s.replace_live_workspaces(rows);
+            s
+        };
+        let mut s = restart();
+        assert!(s.open_browser_tab_for_host("peer", Some("http://127.0.0.1:8080/".into())));
+        let ActiveTab::Other(WorkspaceTab::Browser { browser_id }) = s.active_tab.clone() else {
+            panic!("expected active browser");
+        };
+        s.flush_layout();
+        let restored = restart();
+        assert_eq!(restored.browsers[&browser_id].server_id, "peer");
+        assert!(restored.browser_proxies.contains_key("peer"));
+    }
+
+    #[test]
+    fn browser_old_layout_falls_back_to_workspace_host() {
+        fn strip_server_ids(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    map.remove("server_id");
+                    for value in map.values_mut() {
+                        strip_server_ids(value);
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    for value in items {
+                        strip_server_ids(value);
+                    }
+                }
+                _ => (),
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-layout.json");
+        let restart = || {
+            let mut s = State::default();
+            s.set_layout_store_path(&path);
+            s.connect_layout("srv", "local mock endpoint");
+            let mut rows = s.workspaces.clone();
+            rows[0].server_id = "owner".into();
+            s.replace_live_workspaces(rows);
+            s
+        };
+        let mut s = restart();
+        assert!(s.open_browser_tab_for_host("peer", Some("http://localhost:5173/".into())));
+        let ActiveTab::Other(WorkspaceTab::Browser { browser_id }) = s.active_tab.clone() else {
+            panic!("expected active browser");
+        };
+        s.flush_layout();
+        let mut layout: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        strip_server_ids(&mut layout);
+        fs::write(&path, serde_json::to_string(&layout).unwrap()).unwrap();
+
+        let restored = restart();
+        assert_eq!(restored.browsers[&browser_id].server_id, "owner");
     }
 
     #[test]
@@ -1131,5 +1291,29 @@ mod tests {
         s.connect_layout("", "local mock endpoint");
         assert!(!s.focus_mode());
         assert_eq!(fs::read_to_string(path).unwrap(), "{");
+    }
+
+    #[test]
+    fn host_switch_before_directory_does_not_erase_previous_host_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-layout.json");
+        seed(&path);
+        let before = Document::load(&path);
+        let mut s = State::default();
+        s.set_layout_store_path(&path);
+        s.connect_layout("", "local mock endpoint");
+        s.replace_live_workspaces(s.workspaces.clone());
+
+        select_host(&mut s, "peer");
+        assert!(!s.directory_loaded);
+        s.flush_layout();
+
+        let after = Document::load(&path);
+        assert!(after == before);
+        assert!(
+            after
+                .workspaces
+                .contains_key("local mock endpoint:ws-paseo")
+        );
     }
 }
