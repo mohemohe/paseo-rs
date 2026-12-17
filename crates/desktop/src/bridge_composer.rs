@@ -1052,11 +1052,13 @@ pub(crate) fn provider_catalog(
     }
 }
 
-fn mode_choice(mode: paseo_protocol::AgentMode) -> ModeChoice {
+pub(crate) fn mode_choice(mode: paseo_protocol::AgentMode) -> ModeChoice {
     ModeChoice {
         id: mode.id,
         label: mode.label,
         description: mode.description,
+        color_tier: mode.color_tier,
+        is_unattended: mode.is_unattended,
     }
 }
 
@@ -1217,6 +1219,26 @@ pub(super) async fn branch_query(
                     Ok(crate::composer::default_base_ref(&payload))
                 }
                 Ok(_) => Err(tr(lang.get(), "ホストから予期しない応答がありました").into()),
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = reply.set(result);
+        }
+        BranchQuery::ExactRefs { cwd, query, reply } => {
+            let message = paseo_client::branch_suggestions_request(
+                &id,
+                &cwd,
+                Some(&query),
+                Some(paseo_protocol::PageLimit::new(200).unwrap()),
+                Some(paseo_protocol::BranchRefMode),
+            );
+            let result = match client.request(message, &id).await {
+                Ok(SessionOutboundMessage::BranchSuggestionsResponse { payload }) => {
+                    match payload.error.as_option() {
+                        Some(error) => Err(error.clone()),
+                        None => Ok(payload.branches),
+                    }
+                }
+                Ok(_) => Err(tr(lang.get(), "ブランチ候補の取得要求に対する応答が不正です").into()),
                 Err(error) => Err(error.to_string()),
             };
             let _ = reply.set(result);

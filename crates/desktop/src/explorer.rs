@@ -4,7 +4,7 @@ use crate::{
     State,
     bridge::{BridgeCommand, ExplorerReply},
     i18n::{Lang, tr, trf},
-    state::{ConnectionStatus, Page, WorkspaceTab, WorkspaceTabSlot, open_workspace_tab},
+    state::{ActiveTab, ConnectionStatus, Page, WorkspaceTab, WorkspaceTabSlot, open_workspace_tab},
 };
 pub(crate) use paseo_protocol::{FileExplorerEntry as Entry, FileExplorerEntryKind as Kind};
 use std::collections::{BTreeMap, BTreeSet};
@@ -69,7 +69,16 @@ pub(crate) enum Draft {
 }
 
 #[derive(Debug)]
+struct ExplorerSheet {
+    target: WorkspaceTab,
+    previous: ActiveTab,
+    previous_pane: Option<u64>,
+    temporary: bool,
+}
+
+#[derive(Debug)]
 pub(crate) struct Model {
+    sheet: Option<ExplorerSheet>,
     changes_selected: bool,
     changes_request: Option<u64>,
     changes_fallback: bool,
@@ -99,6 +108,7 @@ impl Default for Model {
     fn default() -> Self {
         Self {
             listings: BTreeMap::new(),
+            sheet: None,
             changes_selected: false,
             changes_request: None,
             changes_fallback: false,
@@ -379,7 +389,60 @@ impl State {
             .or_default()
     }
 
+    // Use the regular tab lifecycle for file subscriptions, editing and discard prompts.
+    pub(crate) fn open_explorer_target(&mut self, path: &str, diff: bool, overlay: bool) {
+        let sheet = overlay.then(|| {
+            let target = if diff {
+                WorkspaceTab::WorkingDiff
+            } else {
+                WorkspaceTab::File { path: path.into() }
+            };
+            let layout = self.selected_workspace_layout();
+            let slot = WorkspaceTabSlot::Other(target.clone());
+            ExplorerSheet {
+                target,
+                previous: self.active_tab.clone(),
+                previous_pane: layout.map(|l| l.focused_pane_id),
+                temporary: !layout.is_some_and(|l| l.panes().any(|(p, _)| p.slots.contains(&slot))),
+            }
+        });
+        if diff {
+            self.open_working_diff(path);
+        } else {
+            self.explorer_model_mut().selected = Some(path.into());
+            self.open_file_tab(path);
+        }
+        self.explorer_model_mut().sheet = sheet;
+    }
+
+    pub(crate) fn explorer_sheet(&self) -> Option<&WorkspaceTab> {
+        let sheet = self.explorer_model()?.sheet.as_ref()?;
+        match &self.active_tab {
+            ActiveTab::Other(tab) if tab == &sheet.target => Some(tab),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn close_explorer_sheet(&mut self) {
+        let Some(sheet) = self.explorer_model_mut().sheet.take() else { return };
+        if sheet.temporary {
+            crate::state::close_workspace_tab(self, &sheet.target);
+            if self.file_discard.is_some() {
+                self.explorer_model_mut().sheet = Some(sheet);
+                return;
+            }
+        }
+        if let Some(id) = sheet.previous_pane {
+            self.focus_pane(id);
+        }
+        self.active_tab = sheet.previous;
+        self.sync_composer_owner();
+    }
+
     pub(crate) fn toggle_explorer(&mut self) {
+        if self.explorer_open {
+            self.explorer_model_mut().sheet = None;
+        }
         self.explorer_open = !self.explorer_open;
         self.ensure_explorer_root();
         self.notify_plugin_workspace();

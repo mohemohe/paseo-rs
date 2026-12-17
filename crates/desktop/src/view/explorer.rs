@@ -273,13 +273,6 @@ pub(super) fn panel(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overla
         .child(col().grow(1.).min_w(0.).h_full().child(tabs).child(body))
 }
 
-// Compact desktop tabs share the pane underneath the Explorer.
-fn dismiss_overlay(s: &mut State, overlay: bool) {
-    if overlay && s.explorer_open {
-        s.toggle_explorer();
-    }
-}
-
 fn changes(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overlay: bool) -> El {
     let lang = s.settings.lang();
     let mut list = col()
@@ -310,8 +303,7 @@ fn changes(s: &State, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overlay: bool) 
                     .key("changes-open-file")
                     .on_select_tx(move |s: &mut State, _| {
                         s.explorer_model_mut().menu = None;
-                        s.open_file_tab(&path);
-                        dismiss_overlay(s, overlay);
+                        s.open_explorer_target(&path, false, overlay);
                     }));
             }
             return menu.on_close(|s: &mut State| s.explorer_model_mut().menu = None)
@@ -361,8 +353,7 @@ fn change_row(lang: Lang, file: &paseo_protocol::checkout::ParsedDiffFile, t: &T
     };
     item.role("button").hover_fill(t.surface_hover)
         .on_press_tx(move |s: &mut State, tx| {
-            s.open_working_diff(&path);
-            dismiss_overlay(s, overlay);
+            s.open_explorer_target(&path, true, overlay);
             tx.scroll_center(format!("working-diff-header-{path}"));
         })
 }
@@ -558,8 +549,11 @@ fn tree(s: &State, m: &Model, t: &Theme, kit: &Kit, layer: &mut Vec<El>, overlay
                             Action::File => s.explorer_begin_create(&path, Kind::File),
                             Action::Folder => s.explorer_begin_create(&path, Kind::Directory),
                             Action::Open => {
-                                s.explorer_press_row(&path);
-                                dismiss_overlay(s, overlay && !directory);
+                                if directory {
+                                    s.explorer_press_row(&path);
+                                } else {
+                                    s.open_explorer_target(&path, false, overlay);
+                                }
                             }
                             Action::DefaultApp => s.explorer_open_default_app(&path),
                             Action::External => s.explorer_open_external(&path, directory),
@@ -699,8 +693,11 @@ fn tree_row(lang: Lang, item: Row, m: &Model, t: &Theme, kit: &Kit, overlay: boo
         );
     }
     line.on_press_tx(move |s: &mut State, tx| {
-            s.explorer_press_row(&path);
-            dismiss_overlay(s, overlay && !dir);
+            if dir {
+                s.explorer_press_row(&path);
+            } else {
+                s.open_explorer_target(&path, false, overlay);
+            }
             if filtering && dir {
                 tx.focus_when_shown(format!("explorer-row-{path}"), true);
             }

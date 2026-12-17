@@ -65,6 +65,35 @@ pub(super) fn main_pane(
             t,
         ));
     };
+    let overlay = chrome.window_width < 600.0;
+    if show_tabs && state.explorer_open && overlay
+        && let Some(target) = state.explorer_sheet()
+    {
+        let body = match target {
+            WorkspaceTab::File { path } => file_tab::panel(state, path, t, kit, None),
+            WorkspaceTab::WorkingDiff => super::diff::panel(state, t),
+            _ => unreachable!(),
+        };
+        let close = icon_button(
+            "explorer-sheet-close",
+            &icons::X,
+            tr(lang, "閉じる"),
+            metrics::HEADER_BUTTON,
+            metrics::ICON_MD,
+            t.foreground_muted,
+            t,
+        ).on_press(State::close_explorer_sheet);
+        return pane.child(
+            col().grow(1.).min_h(0.).w_full()
+                .child(super::explorer::panel(state, t, kit, layer, true).inert())
+                .child(
+                    col().key("explorer-sheet").role("dialog")
+                        .absolute(0., 0.).w_full().h_full().fill(t.surface0)
+                        .child(row().w_full().px(8.).child(spacer()).child(close))
+                        .child(body),
+                ),
+        );
+    }
     let view = WorkspaceView {
         state,
         t,
@@ -93,7 +122,6 @@ pub(super) fn main_pane(
         view.content(None, true, layer)
     };
     if show_tabs && state.explorer_open {
-        let overlay = chrome.window_width < 600.0;
         let content = if overlay { content.inert() } else { content };
         return pane.child(
             row()

@@ -261,7 +261,7 @@ pub(crate) struct SidebarRequests {
     checkout_reads: BTreeMap<String, String>,
     selected_checkout: Option<(String, String)>,
     refresh_checkout: Option<String>,
-    commits_awaiting_status: BTreeMap<String, String>,
+    commits_awaiting_status: BTreeMap<String, Vec<String>>,
     pub(crate) legacy_usage: bool,
     /// Usage reports by id, in the order they first arrived.
     usage: Vec<UsageReportEntry>,
@@ -491,21 +491,28 @@ impl SidebarRequests {
         }
     }
 
-    pub(crate) fn finish_commit(&mut self, cwd: &str) -> Option<BridgeEvent> {
-        Some(BridgeEvent::GitActionFinished {
-            workspace_id: self.commits_awaiting_status.remove(cwd)?,
-            action: GitAction::Commit,
-            error: None,
-        })
+    pub(crate) fn finish_commit(&mut self, cwd: &str) -> Vec<BridgeEvent> {
+        self.commits_awaiting_status
+            .remove(cwd)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|workspace_id| BridgeEvent::GitActionFinished {
+                workspace_id,
+                action: GitAction::Commit,
+                error: None,
+            })
+            .collect()
     }
 
-    pub(crate) fn checkout_rejected(&mut self, request_id: &str) -> Option<BridgeEvent> {
-        let cwd = self
+    pub(crate) fn checkout_rejected(&mut self, request_id: &str) -> Vec<BridgeEvent> {
+        let Some(cwd) = self
             .checkout_reads
             .iter()
-            .find(|(_, id)| *id == request_id)?
-            .0
-            .clone();
+            .find(|(_, id)| *id == request_id)
+            .map(|(cwd, _)| cwd.clone())
+        else {
+            return Vec::new();
+        };
         self.checkout_reads.remove(&cwd);
         self.finish_commit(&cwd)
     }
@@ -667,6 +674,9 @@ impl SidebarRequests {
             GitRequest::UpdateFromBase(base) => {
                 checkout_merge_from_base_request(&request_id, &cwd, Some(base), Some(true))
             }
+            GitRequest::SetBase(base) => {
+                paseo_client::workspace_base_branch_set_request(&request_id, &workspace_id, &base)
+            }
             GitRequest::Refresh => checkout_refresh_request(&request_id, &cwd),
             // Upstream `pullAndPush` pulls first and pushes only after the pull succeeded.
             GitRequest::Pull | GitRequest::PullAndPush => checkout_pull_request(&request_id, &cwd),
@@ -811,6 +821,32 @@ impl SidebarRequests {
                     observed.events.push(self.usage_event());
                 }
             }
+            SessionOutboundMessage::WorkspaceBaseBranchSetResponse { payload } => {
+                let Pending::Git {
+                    workspace_id,
+                    action,
+                    cwd,
+                    ..
+                } = self.pending.remove(&payload.request_id)?
+                else {
+                    return None;
+                };
+                let error =
+                    if payload.accepted {
+                        self.checkout_reads.remove(&cwd);
+                        self.refresh_checkout = Some(cwd);
+                        None
+                    } else {
+                        Some(payload.error.as_option().cloned().unwrap_or_else(|| {
+                            tr(self.lang.get(), action.failure_title()).to_owned()
+                        }))
+                    };
+                observed.events.push(BridgeEvent::GitActionFinished {
+                    workspace_id,
+                    action,
+                    error,
+                });
+            }
             SessionOutboundMessage::CheckoutRefreshResponse { payload }
             | SessionOutboundMessage::CheckoutMergeResponse { payload }
             | SessionOutboundMessage::CheckoutMergeFromBaseResponse { payload }
@@ -853,7 +889,10 @@ impl SidebarRequests {
                 if payload.success && action == GitAction::Commit {
                     // Ignore any read started before the commit completed.
                     self.checkout_reads.remove(&cwd);
-                    self.commits_awaiting_status.insert(cwd, workspace_id);
+                    self.commits_awaiting_status
+                        .entry(cwd)
+                        .or_default()
+                        .push(workspace_id);
                     return Some(observed);
                 }
                 self.refresh_checkout = Some(cwd);
@@ -1531,6 +1570,30 @@ mod tests {
     use super::*;
     use crate::sidebar_model::CheckSummary;
 
+    #[test]
+    fn base_refs_reply_reports_one_change_per_query() {
+        use crate::bridge::{BranchQuery, BridgeCommand};
+        use crate::sidebar_actions::{drain_base_refs, query_base_refs};
+
+        let mut state = crate::State::default();
+        let (commands, received) = std::sync::mpsc::channel();
+        state.bridge_commands = Some(commands);
+        for result in [Ok(vec!["refs/heads/main".to_owned()]), Err("offline".to_owned())] {
+            state.base_refs = Default::default();
+            query_base_refs(&mut state);
+            let BridgeCommand::Branch(BranchQuery::ExactRefs { reply, .. }) =
+                received.try_recv().unwrap()
+            else {
+                panic!("expected exact refs query");
+            };
+            assert!(!drain_base_refs(&mut state));
+            reply.set(result.clone()).unwrap();
+            assert!(drain_base_refs(&mut state));
+            assert_eq!(state.base_refs.get(), Some(&result));
+            assert!(!drain_base_refs(&mut state));
+        }
+    }
+
     fn fixture(name: &str) -> String {
         let path =
             crate::test_paths::manifest_dir().join(format!("../../tests/fixtures/protocol/{name}"));
@@ -1559,6 +1622,37 @@ mod tests {
         paseo_protocol::request_id(message)
             .expect("request id")
             .to_owned()
+    }
+
+    #[test]
+    fn shared_checkout_finishes_both_commits_after_refetch() {
+        let mut sidebar = SidebarRequests::default();
+        let cwd = "/Users/dev/src/libesim";
+        let mut latest = String::new();
+        for workspace in ["a", "b"] {
+            let request = sidebar.git_request(workspace.into(), cwd.into(), GitRequest::Commit);
+            let reply = session(json!({"type":"checkout_commit_response","payload":{
+                "cwd":cwd,"success":true,"error":null,"requestId":request_id(&request)
+            }}));
+            assert!(sidebar.observe(&reply).unwrap().events.is_empty());
+            latest = sidebar.checkout_request().unwrap().1;
+        }
+        let reply = fixture_for("checkout_status_response_git.json", &latest);
+        let status = sidebar.checkout_status(&reply).unwrap();
+        let events = sidebar.finish_commit(&status.cwd);
+        let ids = events
+            .iter()
+            .map(|event| match event {
+                BridgeEvent::GitActionFinished {
+                    workspace_id,
+                    action: GitAction::Commit,
+                    error: None,
+                } => workspace_id.as_str(),
+                _ => panic!("expected commit completion"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["a", "b"]);
+        assert!(sidebar.finish_commit(cwd).is_empty());
     }
 
     fn descriptor(name: &str) -> WorkspaceDescriptor {
@@ -2323,6 +2417,32 @@ mod tests {
                 Some(false)
             )]
         );
+    }
+
+    #[test]
+    fn workspace_base_picker_preserves_exact_ref_and_refreshes() {
+        let mut sidebar = SidebarRequests::default();
+        let base = "refs/remotes/fork/main";
+        let SessionInboundMessage::WorkspaceBaseBranchSet(request) = sidebar.git_request(
+            "ws".into(),
+            "/repo".into(),
+            GitRequest::SetBase(base.into()),
+        ) else {
+            panic!("expected base branch update")
+        };
+        assert_eq!(request.workspace_id, "ws");
+        assert_eq!(request.base_ref, base);
+        let reply = SessionOutboundMessage::WorkspaceBaseBranchSetResponse {
+            payload: serde_json::from_value(json!({
+                "requestId": request.request_id, "workspaceId": "ws",
+                "accepted": true, "baseRef": base, "error": null
+            }))
+            .unwrap(),
+        };
+        let observed = sidebar.observe(&reply).unwrap();
+        assert!(matches!(observed.events.as_slice(),
+            [BridgeEvent::GitActionFinished { workspace_id, error: None, .. }] if workspace_id == "ws"));
+        assert_eq!(sidebar.checkout_request().unwrap().0, "/repo");
     }
 
     #[test]

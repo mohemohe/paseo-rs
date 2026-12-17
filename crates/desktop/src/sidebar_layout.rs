@@ -205,7 +205,12 @@ fn sort_rows(rows: &mut [&Workspace], sort: Sort) {
             rows.sort_by_cached_key(|w| Reverse(status_time(w).or_else(|| activity_time(w))))
         }
         Sort::Status => {
-            use crate::sidebar_model::compare_names;
+            // English localeCompare sorts lexically, with lowercase first on case ties.
+            let compare_status_names = |a: &str, b: &str| {
+                a.to_lowercase()
+                    .cmp(&b.to_lowercase())
+                    .then_with(|| b.cmp(a))
+            };
             let project = |w: &Workspace| {
                 if w.project_id.is_empty() {
                     String::new()
@@ -217,9 +222,9 @@ fn sort_rows(rows: &mut [&Workspace], sort: Sort) {
                 bucket(a)
                     .cmp(&bucket(b))
                     .then_with(|| status_time(b).cmp(&status_time(a)))
-                    .then_with(|| compare_names(&project(a), &project(b)))
-                    .then_with(|| compare_names(&a.name, &b.name))
-                    .then_with(|| a.id.cmp(&b.id))
+                    .then_with(|| compare_status_names(&project(a), &project(b)))
+                    .then_with(|| compare_status_names(&a.name, &b.name))
+                    .then_with(|| compare_status_names(&a.id, &b.id))
             });
         }
     }
@@ -659,6 +664,28 @@ mod tests {
             sort_rows(&mut rows, Sort::Status);
             assert_eq!(rows.map(|w| w.id.as_str()), ["c", "b", "a"]);
         }
+    }
+
+    #[test]
+    fn status_ties_sort_digits_lexically() {
+        let entries = [
+            ("project-2", "repo-A"),
+            ("project-2", "repo-a"),
+            ("project-10", "workspace-2"),
+            ("project-10", "workspace-10"),
+        ]
+        .map(|(project, name)| {
+            let mut row = workspace(name, StatusBucket::Running, 1);
+            row.project_name = project.into();
+            row.name = name.into();
+            row
+        });
+        let mut rows = entries.each_ref();
+        sort_rows(&mut rows, Sort::Status);
+        assert_eq!(
+            rows.map(|w| w.name.as_str()),
+            ["workspace-10", "workspace-2", "repo-a", "repo-A"]
+        );
     }
 
     #[test]

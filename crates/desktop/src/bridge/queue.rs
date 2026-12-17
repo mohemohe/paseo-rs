@@ -3,7 +3,7 @@
 use super::{BridgeCommand, BridgeEvent, LIVE_SUBSCRIPTION_TIMEOUT, new_request_id, time};
 use crate::i18n::{LangHandle, tr};
 use paseo_protocol::{SessionInboundMessage, SessionOutboundMessage, SyncCursor};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub(super) struct QueueRequests {
@@ -12,6 +12,7 @@ pub(super) struct QueueRequests {
     current: Option<(String, String)>,
     // Keep edits correlated even if the user switches tabs before the reply.
     edits: HashSet<String>,
+    dismissals: HashMap<String, (String, String)>,
 }
 
 impl QueueRequests {
@@ -78,6 +79,8 @@ impl QueueRequests {
                     paseo_client::agent_queue_withdraw_request(&id, &agent_id, &message_id);
                 if edit {
                     self.edits.insert(id);
+                } else {
+                    self.dismissals.insert(id, (agent_id, message_id));
                 }
                 message
             }
@@ -90,7 +93,7 @@ impl QueueRequests {
         }
     }
 
-    pub(super) fn reject(&mut self, id: &str) {
+    pub(super) fn reject(&mut self, id: &str) -> Option<(String, String)> {
         self.edits.remove(id);
         if self
             .pending
@@ -99,6 +102,7 @@ impl QueueRequests {
         {
             self.pending = None;
         }
+        self.dismissals.remove(id)
     }
 
     pub(super) fn reply(
@@ -160,12 +164,12 @@ impl QueueRequests {
             }
             SessionOutboundMessage::AgentQueueWithdrawResponse { payload } => {
                 let edit = self.edits.remove(&payload.request_id);
-                if let Some(error) = &payload.error.0 {
-                    return Some(queue_error(error));
-                }
-                if !payload.withdrawn {
-                    return Some(BridgeEvent::QueueWithdrawalMissed {
+                self.dismissals.remove(&payload.request_id);
+                if payload.error.0.is_some() || !payload.withdrawn {
+                    return Some(BridgeEvent::QueueWithdrawalFailed {
                         agent_id: payload.agent_id.clone(),
+                        message_id: payload.message_id.clone(),
+                        error: payload.error.0.clone(),
                     });
                 }
                 if edit {

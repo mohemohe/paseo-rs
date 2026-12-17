@@ -152,6 +152,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     changed |= crate::import_session::poll(state, tx);
     state.poll_composer_draft(tx);
     changed |= composer::drain_picked_files(state);
+    changed |= sidebar_actions::drain_base_refs(state);
     changed |= composer::search::poll(state, tx);
     changed |= composer::poll_thumbnail_errors(&mut state.compose);
     changed |= crate::sidebar_rows::poll_finder(state, tx);
@@ -246,14 +247,31 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 cursor,
             } => state.queue_snapshot(agent_id, snapshot, cursor),
             BridgeEvent::QueueUpdate { agent_id, update } => state.queue_update(agent_id, update),
-            BridgeEvent::QueueWithdrawalMissed { agent_id } => composer::show_notice(
-                state,
-                &agent_id,
-                composer::ProviderNotice {
-                    level: crate::timeline::NoticeLevel::Error,
-                    message: tr(state.settings.lang(), "メッセージはすでに送信中です").into(),
-                },
-            ),
+            BridgeEvent::QueueWithdrawalFailed {
+                agent_id,
+                message_id,
+                error,
+            } => {
+                if let Some(queue) = state.queues.get_mut(&agent_id) {
+                    queue.rollback_withdraw(&message_id);
+                }
+                if let Some(message) = error {
+                    state.visible_error = Some(VisibleError {
+                        title: tr(state.settings.lang(), "メッセージキュー").into(),
+                        message,
+                    });
+                } else {
+                    composer::show_notice(
+                        state,
+                        &agent_id,
+                        composer::ProviderNotice {
+                            level: crate::timeline::NoticeLevel::Error,
+                            message: tr(state.settings.lang(), "メッセージはすでに送信中です")
+                                .into(),
+                        },
+                    );
+                }
+            }
             BridgeEvent::QueueEdit { agent_id, item } => {
                 state.restore_queued(&agent_id, *item);
                 if state.selected_agent().is_some_and(|a| a.id == agent_id) {
@@ -538,7 +556,11 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             }
             BridgeEvent::HostProviders { server_id, entries, config } => {
                 if state.settings_target_server_id() == Some(&server_id) {
-                    state.provider_settings.busy = false;
+                    // Snapshot reads (including pushes) never complete a write.
+                    // HostProviderChange owns the editor until the save settles.
+                    if state.provider_settings.busy {
+                        continue;
+                    }
                     match config {
                         Ok(config) => state.provider_settings.config = Some(config),
                         Err(error) => state.provider_settings.error = Some(error),
@@ -572,14 +594,12 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                             if removed {
                                 settings.select(None);
                             }
-                            if state.settings_online()
-                                && crate::state::send_host_command(
+                            if !state.settings_online()
+                                || !crate::state::send_host_command(
                                     state,
                                     BridgeCommand::FetchHostProviders { server_id },
                                 )
                             {
-                                state.provider_settings.busy = true;
-                            } else {
                                 state.provider_settings.error = Some(
                                     tr(state.settings.lang(), "ホストが利用できません").into(),
                                 );
@@ -712,6 +732,9 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 sidebar_actions::workspace_create_failed(state, message);
             }
             BridgeEvent::Schedule(id, request, result) => state.schedules_received(&id, request, result),
+            BridgeEvent::PeerFetched { server_id, agent_id, row } => {
+                state.peer_senders.get_mut().insert((server_id, agent_id), row.map(|row| *row));
+            }
             BridgeEvent::History {
                 request_id,
                 entries,

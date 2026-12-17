@@ -686,6 +686,22 @@ mod tests {
         assert!(rt.state.provider_settings.busy);
         assert!(next().is_none());
         deliver(&mut rt, response(id.clone()));
+        assert!(rt.state.provider_settings.busy);
+        deliver(
+            &mut rt,
+            BridgeEvent::HostProviderChange {
+                server_id: id.clone(),
+                result: Ok(Some(serde_json::json!({"claude": {"enabled": false}}))),
+                removed: false,
+            },
+        );
+        assert!(!rt.state.provider_settings.busy);
+        assert_eq!(
+            next().unwrap(),
+            BridgeCommand::FetchHostProviders {
+                server_id: id.clone()
+            }
+        );
         rt.click("provider-refresh");
         assert_eq!(
             next().unwrap(),

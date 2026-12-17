@@ -259,9 +259,18 @@ impl std::fmt::Debug for ForkSetup {
 /// A permission mode (`AgentMode`).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ModeChoice {
+    pub color_tier: Option<String>,
+    pub is_unattended: Option<bool>,
     pub id: String,
     pub label: String,
     pub description: Option<String>,
+}
+
+impl ModeChoice {
+    pub(crate) fn unattended(&self) -> bool {
+        self.is_unattended
+            .unwrap_or(self.color_tier.as_deref() == Some("dangerous"))
+    }
 }
 
 /// A provider toggle control (`fast_mode`, `ultracode`) and its value.
@@ -1665,6 +1674,8 @@ pub(crate) fn mock_modes() -> Vec<ModeChoice> {
         id: id.to_owned(),
         label: label.to_owned(),
         description: Some(description.to_owned()),
+        is_unattended: Some(id == "bypassPermissions"),
+        color_tier: None,
     })
     .collect()
 }
@@ -2118,7 +2129,19 @@ fn agent_controls_view(
             .map(|catalog| catalog.modes.clone())
             .unwrap_or_default()
     } else {
-        config.modes.clone()
+        let mut modes = config.modes.clone();
+        for mode in &mut modes {
+            if mode.is_unattended.is_none()
+                && let Some(definition) =
+                    catalog.and_then(|c| c.modes.iter().find(|m| m.id == mode.id))
+            {
+                mode.is_unattended = definition.is_unattended;
+                if definition.color_tier.is_some() {
+                    mode.color_tier.clone_from(&definition.color_tier);
+                }
+            }
+        }
+        modes
     };
     let mode_id = overlay
         .and_then(|overlay| overlay.mode.as_ref())
@@ -3806,6 +3829,14 @@ fn send_message(
         let reused_id = reused.is_some();
         let message_id = reused.unwrap_or_else(client_message_id);
         let dispatch = SendDispatch::default();
+        if behavior == SendBehavior::Queue {
+            state.queues.entry(agent_id.clone()).or_default().enqueue(
+                &message_id,
+                &text,
+                &images,
+                &attachments,
+            );
+        }
         let sent = state.bridge_commands.as_ref().is_some_and(|commands| {
             commands
                 .send(BridgeCommand::SendMessage(Box::new(OutgoingMessage {
@@ -3845,6 +3876,11 @@ fn send_message(
                 tx.scroll_to_bottom(state.timeline_scroll_key());
             }
         } else {
+            if behavior == SendBehavior::Queue
+                && let Some(queue) = state.queues.get_mut(&agent_id)
+            {
+                queue.rollback_enqueue(&message_id);
+            }
             state.visible_error = Some(VisibleError {
                 title: tr(state.settings.lang(), FAILED_TO_SEND).to_owned(),
                 message: tr(state.settings.lang(), "デーモンブリッジを利用できません").to_owned(),
@@ -4342,9 +4378,9 @@ pub(crate) fn forget_recorded_sends(state: &mut State) {
             if pending.queued {
                 pending.accepted
                     || state
-                        .queued_items(&pending.agent_id)
-                        .iter()
-                        .any(|i| i.id == pending.sent_id)
+                        .queues
+                        .get(&pending.agent_id)
+                        .is_some_and(|q| q.contains(&pending.sent_id))
             } else {
                 pending.accepted && is_recorded(state, &pending.agent_id, &pending.sent_id)
             }
@@ -4539,6 +4575,11 @@ fn restore_pending_send(state: &mut State, send_id: u64) {
     let Some(pending) = state.compose.pending_sends.remove(&send_id) else {
         return;
     };
+    if pending.queued
+        && let Some(queue) = state.queues.get_mut(&pending.agent_id)
+    {
+        queue.rollback_enqueue(&pending.sent_id);
+    }
     // A send the timeline already shows reached the agent, whatever its answer said (upstream
     // `rejectMessageSubmission` keeps a provider-acknowledged submission accepted): it is
     // never put back, so it is never sent twice.

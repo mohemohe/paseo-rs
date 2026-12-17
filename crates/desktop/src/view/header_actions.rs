@@ -197,7 +197,8 @@ pub(super) fn git_actions_button(
         _ => tr(lang, action.label()).to_owned(),
     };
     let mut frame = split_frame("changes-actions", t);
-    let open = state.open_menu == Some(ShellMenu::Git);
+    let picking = state.open_menu == Some(ShellMenu::GitBase);
+    let open = picking || state.open_menu == Some(ShellMenu::Git);
     // Retain the running action's caption when the checkout update changes the primary.
     let caret = if let Some(action) = progress.map(|entry| entry.action).or(primary) {
         let glyph = if pending {
@@ -249,6 +250,93 @@ pub(super) fn git_actions_button(
         .trigger(caret)
         .open(open)
         .min_width(200.0);
+    if workspace.kind == crate::state::WorkspaceKind::Worktree
+        && let Some(base) = git.base_ref.as_deref().filter(|base| !base.is_empty())
+    {
+        let enabled =
+            state.host_supports("workspaceBaseBranch") && state.is_connected() && !pending;
+        if picking && enabled {
+            let placeholder = tr(lang, "ブランチを検索");
+            let search = rune_kit::TextInput::new(&state.base_search)
+                .label(placeholder)
+                .placeholder(placeholder)
+                .leading_icon(&icons::SEARCH)
+                .width(None)
+                .on_edit(|s: &mut State| &mut s.base_search)
+                .on_change(|s: &mut State, tx| {
+                    let delay = std::time::Duration::from_millis(200);
+                    s.base_refs = Default::default();
+                    s.base_due = Some(std::time::Instant::now() + delay);
+                    tx.wake_after(delay);
+                })
+                .build(kit)
+                .key("git-base-search");
+            menu = menu
+                .min_width(320.0)
+                .custom(rune::col().w_full().px(8.0).pt(8.0).child(search));
+            match state.base_refs.get() {
+                Some(Ok(refs)) if !refs.is_empty() => {
+                    for reference in refs {
+                        let label = reference
+                            .strip_prefix("refs/heads/")
+                            .or_else(|| reference.strip_prefix("refs/remotes/"))
+                            .unwrap_or(reference);
+                        let selected = reference.clone();
+                        menu = menu.item(
+                            MenuItem::new(label.to_owned())
+                                .key(format!("git-base-{reference}"))
+                                .checked(reference == base)
+                                .on_select(move |s: &mut State| {
+                                    set_open_menu(s, None);
+                                    if let Some(ws) = s.selected_workspace() {
+                                        let id = ws.id.clone();
+                                        let path = ws.path.clone();
+                                        crate::sidebar_actions::dispatch_git(
+                                            s,
+                                            id,
+                                            path,
+                                            crate::state::GitRequest::SetBase(selected.clone()),
+                                        );
+                                    }
+                                }),
+                        );
+                    }
+                }
+                result => {
+                    let message = match result {
+                        None => tr(lang, "検索中..."),
+                        Some(Err(error)) => error,
+                        _ => tr(lang, "一致するブランチがありません。"),
+                    };
+                    menu = menu.item(MenuItem::new(message.to_owned()).disabled(true));
+                }
+            }
+            let caret = menu
+                .on_close(|s: &mut State| set_open_menu(s, None))
+                .build(kit, layer)
+                .h_full();
+            return Some(frame.child(caret));
+        }
+        let label = match base.strip_prefix("refs/heads/") {
+            Some(name) if git.has_remote => trf(lang, "{0}（ローカル）", &[name]),
+            Some(name) => name.to_owned(),
+            None => base_label(base).to_owned(),
+        };
+        menu = menu
+            .item(
+                MenuItem::new(format!("{}  {label}", tr(lang, "ベース")))
+                    .key("git-base-picker")
+                    .icon(&icons::GIT_BRANCH)
+                    .disabled(!enabled)
+                    .on_select(|s: &mut State| {
+                        set_open_menu(s, Some(ShellMenu::GitBase));
+                        s.base_search = Default::default();
+                        s.base_refs = Default::default();
+                        crate::sidebar_actions::query_base_refs(s);
+                    }),
+            )
+            .separator();
+    }
     for action in secondary_git_actions(state, git) {
         if matches!(action, GitAction::UpdateFromBase | GitAction::Refresh) {
             menu = menu.separator();

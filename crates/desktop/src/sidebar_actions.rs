@@ -30,15 +30,19 @@ pub(crate) fn send_workspace_action(state: &State, action: WorkspaceAction) -> b
     state.is_connected() && send(state, BridgeCommand::WorkspaceAction(action))
 }
 
-fn bridge_unavailable(state: &mut State, title: &'static str) {
+fn bridge_error_message(state: &State) -> String {
     let lang = state.settings.lang();
+    if state.is_connected() {
+        tr(lang, "デーモンブリッジを利用できません").to_owned()
+    } else {
+        tr(lang, "デスクトップアプリがデーモンに接続されていません").to_owned()
+    }
+}
+
+fn bridge_unavailable(state: &mut State, title: &'static str) {
     state.visible_error = Some(VisibleError {
-        title: tr(lang, title).to_owned(),
-        message: if state.is_connected() {
-            tr(lang, "デーモンブリッジを利用できません").to_owned()
-        } else {
-            tr(lang, "デスクトップアプリがデーモンに接続されていません").to_owned()
-        },
+        title: tr(state.settings.lang(), title).to_owned(),
+        message: bridge_error_message(state),
     });
 }
 
@@ -1272,7 +1276,37 @@ pub(crate) fn git_pending(state: &State, workspace_id: &str) -> bool {
         .is_some_and(|entry| entry.status == GitActionStatus::Pending)
 }
 
-fn dispatch_git(state: &mut State, workspace_id: String, cwd: String, request: GitRequest) {
+/// With an empty reply, base_due is the debounce deadline and dispatch clears it.
+/// With a filled reply, record when the UI consumed it so only one poll redraws.
+pub(crate) fn drain_base_refs(state: &mut State) -> bool {
+    if state.base_due.is_none() && state.base_refs.get().is_some() {
+        state.base_due = Some(std::time::Instant::now());
+        return true;
+    }
+    false
+}
+
+pub(crate) fn query_base_refs(state: &mut State) {
+    state.base_due = None;
+    let Some(workspace) = state.selected_workspace() else {
+        return;
+    };
+    let request = crate::bridge::BranchQuery::ExactRefs {
+        cwd: workspace.path.clone(),
+        query: state.base_search.text.clone(),
+        reply: state.base_refs.clone(),
+    };
+    if !send(state, BridgeCommand::Branch(request.clone())) {
+        request.reject(tr(state.settings.lang(), "ホストが接続されていません"));
+    }
+}
+
+pub(crate) fn dispatch_git(
+    state: &mut State,
+    workspace_id: String,
+    cwd: String,
+    request: GitRequest,
+) {
     let action = request.action();
     if state.live_mode {
         if !state.is_connected()
@@ -1285,7 +1319,12 @@ fn dispatch_git(state: &mut State, workspace_id: String, cwd: String, request: G
                 },
             )
         {
-            bridge_unavailable(state, action.failure_title());
+            if action == GitAction::Commit {
+                let message = bridge_error_message(state);
+                finish_git_action(state, &workspace_id, action, Some(message));
+            } else {
+                bridge_unavailable(state, action.failure_title());
+            }
             return;
         }
         state.git_actions.insert(
@@ -1318,6 +1357,16 @@ pub(crate) fn finish_git_action(
     action: GitAction,
     error: Option<String>,
 ) {
+    if action == GitAction::Commit {
+        let lang = state.settings.lang();
+        if let Some(message) = error {
+            state.git_actions.remove(workspace_id);
+            let title = tr(lang, action.failure_title());
+            crate::sidebar_archive::toast(state, format!("{title} — {message}"));
+            return;
+        }
+        crate::sidebar_archive::toast(state, tr(lang, action.success_label()));
+    }
     match error {
         Some(message) => {
             state.git_actions.remove(workspace_id);
@@ -1342,6 +1391,18 @@ pub(crate) fn finish_git_action(
 /// Returns success captions to the plain label once their second passed, and asks to be polled
 /// again when the next one is due. `true` when a caption went away.
 pub(crate) fn expire_git_successes(state: &mut State, now: f64, tx: &mut Tx) -> bool {
+    if let Some(due) = state.base_due
+        && state.base_refs.get().is_none()
+    {
+        let delay = due.saturating_duration_since(std::time::Instant::now());
+        if state.open_menu != Some(ShellMenu::GitBase) {
+            state.base_due = None;
+        } else if delay.is_zero() {
+            query_base_refs(state);
+        } else {
+            tx.wake_after(delay);
+        }
+    }
     let mut changed = false;
     let mut next_due: Option<f64> = None;
     state.git_actions.retain(|_, entry| {
@@ -1487,6 +1548,23 @@ pub(crate) fn open_pr_link(state: &mut State, url: &str) {
     if crate::browser::validated_url(url).is_some() {
         open_sidebar_link(state, url, editors::open_browser_url);
     }
+}
+
+pub(crate) fn open_peer_link(state: &mut State, server: &str, agent: &str) {
+    // Only the primary host has a workspace runtime. Use Paseo's host-agent deep link.
+    let segment = |value: &str| {
+        value.bytes().fold(String::new(), |mut result, byte| {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_') {
+                result.push(byte as char);
+            } else {
+                use std::fmt::Write;
+                write!(result, "%{byte:02X}").unwrap();
+            }
+            result
+        })
+    };
+    let url = format!("paseo://h/{}/agent/{}", segment(server), segment(agent));
+    open_sidebar_link(state, &url, editors::open_peer_url);
 }
 
 fn open_sidebar_link(
@@ -1765,10 +1843,10 @@ mod commit_tests {
         let status = reply("checkout_status_response_git.json", &id);
         let refreshed = sidebar.checkout_status(&status).unwrap();
         assert!(matches!(
-            sidebar.finish_commit(&refreshed.cwd),
-            Some(BridgeEvent::GitActionFinished {
+            sidebar.finish_commit(&refreshed.cwd).as_slice(),
+            [BridgeEvent::GitActionFinished {
                 workspace_id, action: GitAction::Commit, error: None
-            }) if workspace_id == "ws"
+            }] if workspace_id == "ws"
         ));
     }
 }

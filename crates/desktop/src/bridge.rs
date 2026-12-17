@@ -247,6 +247,11 @@ pub enum BranchQuery {
         query: String,
         reply: BranchReply<Vec<paseo_protocol::ForgeSearchItem>>,
     },
+    ExactRefs {
+        cwd: String,
+        query: String,
+        reply: BranchReply<Vec<String>>,
+    },
     Suggestions {
         cwd: String,
         query: String,
@@ -268,7 +273,7 @@ impl BranchQuery {
             Self::DefaultBase { reply, .. } => {
                 let _ = reply.set(Err(message.into()));
             }
-            Self::Suggestions { reply, .. } => {
+            Self::ExactRefs { reply, .. } | Self::Suggestions { reply, .. } => {
                 let _ = reply.set(Err(message.into()));
             }
             Self::Validate { reply, .. } => {
@@ -805,6 +810,10 @@ pub enum BridgeCommand {
         project_id: Option<String>,
         path: String,
     },
+    FetchPeer {
+        server_id: String,
+        agent_id: String,
+    },
     /// Read the agent history, archived agents included.
     FetchHistory,
     SearchFiles {
@@ -1070,6 +1079,7 @@ impl std::fmt::Debug for BridgeCommand {
             Self::UpdateConnectedHost { .. } => formatter.write_str("UpdateConnectedHost"),
             Self::RemoveConnectedHost { .. } => formatter.write_str("RemoveConnectedHost"),
             Self::PatchHostProviders { .. } => formatter.write_str("PatchHostProviders"),
+            Self::FetchPeer { .. } => formatter.write_str("FetchPeer"),
             Self::RefreshHistoryAgent { .. } => formatter.write_str("RefreshHistoryAgent"),
             Self::CollectDiagnostics { .. } => formatter.write_str("CollectDiagnostics(..)"),
             Self::SearchFiles { .. } => formatter.write_str("SearchFiles(..)"),
@@ -2126,8 +2136,10 @@ pub enum BridgeEvent {
         agent_id: String,
         update: paseo_protocol::AgentQueueUpdatePayload,
     },
-    QueueWithdrawalMissed {
+    QueueWithdrawalFailed {
         agent_id: String,
+        message_id: String,
+        error: Option<String>,
     },
     QueueEdit {
         agent_id: String,
@@ -2415,6 +2427,11 @@ pub enum BridgeEvent {
     },
     WorkspaceCreateFailed {
         message: String,
+    },
+    PeerFetched {
+        server_id: String,
+        agent_id: String,
+        row: Option<Box<HistoryEntry>>,
     },
     /// The agent history, newest first.
     History {
@@ -5011,6 +5028,7 @@ fn drain_disconnected_commands(
             | Ok(BridgeCommand::PressPluginComposerPill { .. })
             | Ok(BridgeCommand::SetWorkspacePinned { .. })
             | Ok(BridgeCommand::CreateWorkspace { .. })
+            | Ok(BridgeCommand::FetchPeer { .. })
             | Ok(BridgeCommand::FetchHistory)
             | Ok(BridgeCommand::FetchHistoryPage(_))
             | Ok(BridgeCommand::RefreshHistoryAgent { .. })
@@ -5562,6 +5580,7 @@ async fn run_connected(
 
     let mut older_reads = HashMap::<String, OlderRequest>::new();
     let mut live = LiveSubscriptions::for_client(&events_client);
+    let mut peer_reads = HashMap::<String, String>::new();
     let mut sidebar = SidebarRequests::new(lang.clone());
     let mut observed_setup = BTreeSet::new();
     let mut file_search: Option<FileSearch> = None;
@@ -5790,6 +5809,29 @@ async fn run_connected(
                         });
                     }
                     Ok(message) => {
+                        if let SessionOutboundMessage::FetchAgentResponse { payload } = &message
+                            && let Some(agent_id) = peer_reads.remove(&payload.request_id)
+                        {
+                            let row = payload.agent.as_option()
+                                .filter(|agent| agent.id == agent_id && agent.archived_at.as_value().is_some())
+                                .map(|agent| Box::new(HistoryEntry {
+                                    agent_id: agent.id.clone(),
+                                    title: agent.title.as_option().cloned().unwrap_or_default(),
+                                    provider: provider_label(&agent.provider),
+                                    archived: true,
+                                    workspace_id: agent.workspace_id.clone(),
+                                    has_workspace_placement: payload.project.as_value()
+                                        .is_some_and(|project| project.workspace_name.as_value().is_some()),
+                                    cwd: agent.cwd.clone(),
+                                    updated: agent.updated_at.clone(),
+                                    status_label: String::new(),
+                                    archive: None,
+                                }));
+                            emit(events, waker, BridgeEvent::PeerFetched {
+                                server_id: directory.server_id.clone(), agent_id, row,
+                            });
+                            continue;
+                        }
                         let mut actions = match live.observe(&message) {
                             Ok(actions) => actions,
                             Err(reason) => {
@@ -6006,7 +6048,11 @@ async fn run_connected(
                                     emit_directory(&mut directory, events, waker);
                                 }
                             }
-                            queue.reject(request_id);
+                            if let Some((agent_id, message_id)) = queue.reject(request_id) {
+                                return Ok(BridgeEvent::QueueWithdrawalFailed {
+                                    agent_id, message_id, error: Some(error.to_string()),
+                                });
+                            }
                         }
                         sidebar_rejection(lang.get(), &mut sidebar, error)
                     }) {
@@ -6082,7 +6128,7 @@ async fn run_connected(
                 }
             }
             Some(finished) = checkout_tasks.join_next() => {
-                let completion = match finished {
+                let completions = match finished {
                     Ok(Ok(payload)) => {
                         let reply = SessionOutboundMessage::CheckoutStatusResponse { payload };
                         let Some(status) = sidebar.checkout_status(&reply) else {
@@ -6098,8 +6144,10 @@ async fn run_connected(
                     Ok(Err(id)) => sidebar.checkout_rejected(&id),
                     Err(error) => break 'connected LoopExit::Disconnected(trf(lang.get(), "チェックアウト処理に失敗しました: {0}", &[&error.to_string()])),
                 };
-                if let Some(event) = completion && !emit(events, waker, event) {
-                    break 'connected LoopExit::Shutdown;
+                for event in completions {
+                    if !emit(events, waker, event) {
+                        break 'connected LoopExit::Shutdown;
+                    }
                 }
             }
             control_event = async {
@@ -7167,6 +7215,17 @@ async fn run_connected(
                                     lang.get(),
                                     error,
                                 ));
+                            }
+                        }
+                        Ok(BridgeCommand::FetchPeer { server_id, agent_id }) => {
+                            if server_id != directory.server_id {
+                                continue;
+                            }
+                            let request_id = new_request_id();
+                            peer_reads.insert(request_id.clone(), agent_id.clone());
+                            let message = SessionInboundMessage::FetchAgent { request_id, agent_id };
+                            if let Err(error) = events_client.send(message).await {
+                                break 'connected LoopExit::Disconnected(connection_lost_reason(lang.get(), error));
                             }
                         }
                         Ok(BridgeCommand::RefreshHistoryAgent { request_id, agent_id }) => {
