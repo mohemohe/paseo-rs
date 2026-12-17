@@ -2246,27 +2246,176 @@ fn message_images_deduplicate_and_retry_after_disconnect() {
         }],
         ..Default::default()
     }];
-    load_message_thumbnails(&mut state, &entries);
-    load_message_thumbnails(&mut state, &entries);
+    load_message_thumbnails(&mut state, None, &entries);
+    load_message_thumbnails(&mut state, None, &entries);
     assert!(matches!(
         drain(&received).as_slice(),
         [BridgeCommand::FetchMessageImage { .. }]
     ));
     fail_in_flight(&mut state, "offline");
-    finish_message_image(&mut state, path.clone(), None);
+    finish_message_image(&mut state, None, path.clone(), None);
     assert!(state.compose.message_thumbnails.is_empty());
     retry_message_images(&mut state);
     assert!(matches!(
         drain(&received).as_slice(),
         [BridgeCommand::FetchMessageImage { .. }]
     ));
-    finish_message_image(&mut state, path.clone(), None);
-    let thumbnail = &state.compose.message_thumbnails[&path];
+    finish_message_image(&mut state, None, path.clone(), None);
+    let thumbnail = &state.compose.message_thumbnails[&message_image_key(None, &path)];
     assert!(thumbnail.image.as_ref().expect("fallback").wait().is_err());
     assert!(thumbnail.failed());
     fail_in_flight(&mut state, "offline again");
     retry_message_images(&mut state);
     assert!(drain(&received).is_empty(), "completed errors stay local");
+}
+
+#[test]
+fn message_image_cache_keys_include_the_server_id() {
+    let (mut state, received) = live_state();
+    let path = "/shared/shot.png".to_owned();
+    let entries = [crate::state::TimelineEntry {
+        kind: TimelineKind::User,
+        images: vec![crate::timeline::MessageImage {
+            path: path.clone(),
+            id: "id".into(),
+            file_name: "shot.png".into(),
+        }],
+        ..Default::default()
+    }];
+    load_message_thumbnails(&mut state, Some("alpha"), &entries);
+    load_message_thumbnails(&mut state, Some("beta"), &entries);
+    let commands = drain(&received);
+    assert!(matches!(
+        commands.as_slice(),
+        [
+            BridgeCommand::FetchMessageImage { server_id: Some(alpha), path: first },
+            BridgeCommand::FetchMessageImage { server_id: Some(beta), path: second },
+        ] if alpha == "alpha" && beta == "beta" && first == &path && second == &path
+    ));
+    finish_message_image(&mut state, Some("alpha"), path.clone(), None);
+    assert!(
+        state
+            .compose
+            .message_thumbnails
+            .contains_key(&message_image_key(Some("alpha"), &path))
+    );
+    assert!(
+        !state
+            .compose
+            .message_thumbnails
+            .contains_key(&message_image_key(Some("beta"), &path))
+    );
+    finish_message_image(&mut state, Some("beta"), path.clone(), None);
+    assert!(
+        state
+            .compose
+            .message_thumbnails
+            .contains_key(&message_image_key(Some("beta"), &path))
+    );
+}
+
+#[test]
+fn remote_user_image_requests_the_displayed_server_and_reads_its_thumbnail() {
+    let (mut state, received) = live_state();
+    let path = "/shared/shot.png".to_owned();
+    let entry = crate::state::TimelineEntry {
+        id: "remote-photo".into(),
+        kind: TimelineKind::User,
+        images: vec![crate::timeline::MessageImage {
+            path: path.clone(),
+            id: "id".into(),
+            file_name: "shot.png".into(),
+        }],
+        ..Default::default()
+    };
+    load_message_thumbnails(&mut state, Some("peer"), std::slice::from_ref(&entry));
+    let commands = drain(&received);
+    assert!(matches!(
+        commands.as_slice(),
+        [BridgeCommand::FetchMessageImage { server_id: Some(server), path: requested }]
+            if server == "peer" && requested == &path
+    ));
+    finish_message_image(
+        &mut state,
+        Some("peer"),
+        path.clone(),
+        Some(include_bytes!("../tests/golden/default.png").to_vec()),
+    );
+    let session = crate::state::AgentSession {
+        timeline: vec![entry],
+        ..Default::default()
+    };
+    state.remote_agent = Some(crate::state::RemoteAgentView {
+        server_id: "peer".into(),
+        agent_id: "agent-remote".into(),
+        host_label: "Peer".into(),
+        request_id: 1,
+        loading: false,
+        pending_before: None,
+        error: None,
+        session,
+        start_cursor: None,
+        has_older: false,
+    });
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|el| el.key.as_deref() == Some("timeline-entry-remote-photo-image-0")),
+        "remote message image"
+    );
+    assert!(
+        rt.state
+            .compose
+            .message_thumbnails
+            .contains_key(&message_image_key(Some("peer"), &path))
+    );
+    rt.click("timeline-entry-remote-photo-image-0");
+    let commands = drain(&received);
+    assert!(matches!(
+        commands.as_slice(),
+        [BridgeCommand::FetchMessageImage { server_id: Some(server), path: requested }]
+            if server == "peer" && requested == &path
+    ));
+}
+
+#[test]
+fn remote_markdown_image_resolves_against_the_displayed_server() {
+    let (mut state, received) = live_state();
+    let mut session = crate::state::AgentSession::default();
+    session.config.cwd = "/repo".into();
+    session.timeline = vec![crate::state::TimelineEntry {
+        id: "remote-reply".into(),
+        kind: TimelineKind::Assistant,
+        body: "![shot](shot.png)".into(),
+        ..Default::default()
+    }];
+    state.remote_agent = Some(crate::state::RemoteAgentView {
+        server_id: "peer".into(),
+        agent_id: "agent-remote".into(),
+        host_label: "Peer".into(),
+        request_id: 1,
+        loading: false,
+        pending_before: None,
+        error: None,
+        session,
+        start_cursor: None,
+        has_older: false,
+    });
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let commands = drain(&received);
+    let request = commands
+        .iter()
+        .find_map(|command| match command {
+            BridgeCommand::FetchMarkdownImage(request) => Some(request),
+            _ => None,
+        })
+        .expect("markdown image request");
+    assert_eq!(request.server_id, "peer");
+    assert_eq!(request.cwd, "/repo");
+    assert_eq!(request.path, "shot.png");
 }
 
 #[test]
@@ -2337,7 +2486,7 @@ fn sent_lightbox_escape_precedes_interrupt_and_late_download_stays_closed() {
         }],
         ..Default::default()
     };
-    load_message_thumbnails(&mut state, std::slice::from_ref(&entry));
+    load_message_thumbnails(&mut state, None, std::slice::from_ref(&entry));
     state.agent_by_id_mut("agent-claude").unwrap().timeline = vec![entry];
     let mut rt = runtime(state);
     rt.frame(0.0);
@@ -2351,7 +2500,7 @@ fn sent_lightbox_escape_precedes_interrupt_and_late_download_stays_closed() {
     rt.frame(0.0);
     assert!(rt.state.compose.lightbox.is_none());
     assert_eq!(interrupts(&received), 0);
-    rt.update(move |state, _| finish_message_image(state, path.into(), None));
+    rt.update(move |state, _| finish_message_image(state, None, path.into(), None));
     assert!(rt.state.compose.lightbox.is_none());
     rt.click("timeline-entry-photo-image-0");
     assert!(matches!(
@@ -2366,13 +2515,14 @@ fn sent_lightbox_escape_precedes_interrupt_and_late_download_stays_closed() {
 fn lightbox_keeps_original_resolution_and_dismisses_only_outside() {
     let (mut state, received) = live_state();
     let path = "/remote/full.png";
-    open_message_image(&mut state, path.into());
+    open_message_image(&mut state, None, path.into());
     assert!(matches!(
         drain(&received).as_slice(),
         [BridgeCommand::FetchMessageImage { .. }]
     ));
     finish_message_image(
         &mut state,
+        None,
         path.into(),
         Some(include_bytes!("../tests/golden/default.png").to_vec()),
     );
@@ -2380,7 +2530,7 @@ fn lightbox_keeps_original_resolution_and_dismisses_only_outside() {
         panic!("missing original")
     };
     let [w, h] = image.wait().unwrap();
-    let [tw, th] = state.compose.message_thumbnails[path]
+    let [tw, th] = state.compose.message_thumbnails[&message_image_key(None, path)]
         .image
         .as_ref()
         .unwrap()
@@ -2427,13 +2577,13 @@ fn restored_queue_image_opens_from_daemon() {
     rt.frame(0.0);
     rt.click(&format!("attachment-image-{id}"));
     assert!(
-        matches!(drain(&received).as_slice(), [BridgeCommand::FetchMessageImage { path }] if path == "/remote/photo.png")
+        matches!(drain(&received).as_slice(), [BridgeCommand::FetchMessageImage { path, .. }] if path == "/remote/photo.png")
     );
     assert!(
-        matches!(&rt.state.compose.lightbox, Some(Lightbox::Fetching(path)) if path == "/remote/photo.png")
+        matches!(&rt.state.compose.lightbox, Some(Lightbox::Fetching { path, .. }) if path == "/remote/photo.png")
     );
     rt.update(|state, _| {
-        finish_message_image(state, "/remote/photo.png".into(), Some(vec![1, 2, 3]))
+        finish_message_image(state, None, "/remote/photo.png".into(), Some(vec![1, 2, 3]))
     });
     assert!(matches!(
         rt.state.compose.lightbox,
@@ -2494,11 +2644,16 @@ fn a_prompt_row_shows_its_images_and_never_an_empty_bubble() {
         ..crate::state::TimelineEntry::default()
     });
     let entries = agent.timeline.clone();
-    load_message_thumbnails(&mut state, &entries);
+    load_message_thumbnails(&mut state, None, &entries);
     let path = "/nonexistent/uploads/upload_1/shot.png";
-    assert!(!state.compose.message_thumbnails.contains_key(path));
-    finish_message_image(&mut state, path.into(), None);
-    let thumbnail = &state.compose.message_thumbnails[path];
+    assert!(
+        !state
+            .compose
+            .message_thumbnails
+            .contains_key(&message_image_key(None, path))
+    );
+    finish_message_image(&mut state, None, path.into(), None);
+    let thumbnail = &state.compose.message_thumbnails[&message_image_key(None, path)];
     assert!(thumbnail.image.as_ref().expect("fallback").wait().is_err());
     let mut rt = runtime(state);
     rt.frame(0.0);

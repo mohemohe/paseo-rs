@@ -639,10 +639,18 @@ pub(crate) async fn apply_config(
     }
 }
 
-pub(crate) async fn fetch_message_image(client: &mut DaemonClient, path: String) -> BridgeEvent {
+pub(crate) async fn fetch_message_image(
+    client: &mut DaemonClient,
+    server_id: Option<String>,
+    path: String,
+) -> BridgeEvent {
     match read_message_image(client, path.trim()).await {
-        Some(bytes) => BridgeEvent::MessageImageLoaded { path, bytes },
-        None => BridgeEvent::MessageImageFailed { path },
+        Some(bytes) => BridgeEvent::MessageImageLoaded {
+            server_id,
+            path,
+            bytes,
+        },
+        None => BridgeEvent::MessageImageFailed { server_id, path },
     }
 }
 

@@ -3950,6 +3950,7 @@ fn remote_agent_reply_populates_read_only_view_and_loads_older() {
                 entries: vec![remote_entry("remote-1", 1, "Latest reply")],
                 start_cursor: Some(cursor.clone()),
                 has_older: true,
+                ..Default::default()
             }),
         })
         .unwrap();
@@ -4164,6 +4165,75 @@ fn remote_agent_loading_errors_when_host_changes_and_can_retry() {
             .timeline
             .is_empty()
     );
+    rt.click("remote-agent-retry");
+    let retries = remote_fetches(&commands);
+    assert_eq!(retries.len(), 1);
+    assert_ne!(retries[0].2, request_id);
+    assert!(rt.state.remote_agent.as_ref().unwrap().loading);
+}
+
+#[test]
+fn remote_agent_loading_errors_when_connection_drops_and_can_retry() {
+    use crate::bridge::{BridgeEvent, RemoteAgentPage};
+    use crate::state::ConnectionStatus;
+    let (mut state, commands) = remote_peer_link_state();
+    let (sender, events) = std::sync::mpsc::channel();
+    state.bridge_events = Some(events);
+    let mut rt = runtime(state);
+    rt.click(&peer_link_key(&rt, "Remote title から送信"));
+    let fetches = remote_fetches(&commands);
+    assert_eq!(fetches.len(), 1);
+    let request_id = fetches[0].2;
+    assert!(rt.state.remote_agent.as_ref().unwrap().loading);
+    let poll = |rt: &mut Runtime<State>| {
+        rt.update(|state, tx| {
+            crate::live::poll(state, 0.0, tx);
+        });
+        rt.frame(0.016);
+    };
+    sender
+        .send(BridgeEvent::ConnectionChanged(
+            ConnectionStatus::Disconnected {
+                reason: "offline".into(),
+            },
+        ))
+        .unwrap();
+    poll(&mut rt);
+    let view = rt.state.remote_agent.as_ref().expect("remote agent view");
+    assert!(!view.loading);
+    assert!(view.error.is_some());
+    assert!(rt.find("remote-agent-error").is_some());
+    assert!(rt.find("remote-agent-retry").is_some());
+    // A late reply for the superseded request cannot revive it.
+    sender
+        .send(BridgeEvent::RemoteAgent {
+            server_id: "remote".into(),
+            agent_id: "agent-review".into(),
+            request_id,
+            result: Ok(RemoteAgentPage {
+                entries: vec![remote_entry("stale", 1, "Stale reply")],
+                ..Default::default()
+            }),
+        })
+        .unwrap();
+    poll(&mut rt);
+    assert!(
+        rt.state
+            .remote_agent
+            .as_ref()
+            .unwrap()
+            .session
+            .timeline
+            .is_empty()
+    );
+    sender
+        .send(BridgeEvent::ConnectionChanged(
+            ConnectionStatus::Connected {
+                endpoint: "test".into(),
+            },
+        ))
+        .unwrap();
+    poll(&mut rt);
     rt.click("remote-agent-retry");
     let retries = remote_fetches(&commands);
     assert_eq!(retries.len(), 1);

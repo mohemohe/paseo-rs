@@ -849,6 +849,7 @@ async fn bridge_changes_controls_and_sends_messages_with_attachments() {
         .clone();
     let fetch = |path: &str| {
         fixture.send(BridgeCommand::FetchMessageImage {
+            server_id: None,
             path: path.to_owned(),
         });
         wait_for_event(&fixture.bridge.events, |event| {
@@ -867,11 +868,15 @@ async fn bridge_changes_controls_and_sends_messages_with_attachments() {
     let large = large.to_string_lossy().into_owned();
     assert_eq!(
         fetch(&large),
-        BridgeEvent::MessageImageFailed { path: large }
+        BridgeEvent::MessageImageFailed {
+            server_id: None,
+            path: large,
+        }
     );
     assert_eq!(
         fetch(&path),
         BridgeEvent::MessageImageLoaded {
+            server_id: None,
             path,
             bytes: png_bytes(),
         }
@@ -879,7 +884,10 @@ async fn bridge_changes_controls_and_sends_messages_with_attachments() {
     // File explorer returns UTF-8 for the text attachment, not image bytes.
     assert_eq!(
         fetch(&file.path),
-        BridgeEvent::MessageImageFailed { path: file.path }
+        BridgeEvent::MessageImageFailed {
+            server_id: None,
+            path: file.path,
+        }
     );
 
     fixture.shutdown().await;

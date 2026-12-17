@@ -1314,6 +1314,11 @@ pub struct ComposerStore {
     /// An accepted interrupt stays pending until the directory reports the agent stopped.
     pub(crate) cancelling: HashSet<String>,
     pub(crate) toolbar_density: Option<Density>,
+    /// The composer whose toolbar opened `open_menu`; `None` means the selected composer.
+    pub(crate) menu_owner: Option<ComposerDraftKey>,
+    /// The unfocused pane whose toolbar owns the press now starting, so the pane's leaf
+    /// observer leaves focusing to the toolbar button's click.
+    pub(crate) pane_toolbar_press: Option<u64>,
     pub(crate) picker: Picker,
     pub(crate) completion: crate::completion::Store,
     pub attachments: BTreeMap<ComposerDraftKey, Vec<ComposerAttachment>>,
@@ -1359,10 +1364,10 @@ pub struct ComposerStore {
     pub(crate) drop_hover_pane: Option<u64>,
     pub(crate) thumbnails: HashMap<u64, Thumbnail>,
     pub(crate) lightbox: Option<Lightbox>,
-    /// Thumbnails of the uploaded images timeline prompts list, by their path.
-    pub(crate) message_thumbnails: HashMap<String, Thumbnail>,
-    fetching_images: HashSet<String>,
-    retry_images: HashSet<String>,
+    /// Thumbnails of the uploaded images timeline prompts list, by their server and path.
+    pub(crate) message_thumbnails: HashMap<MessageImageKey, Thumbnail>,
+    fetching_images: HashSet<MessageImageKey>,
+    retry_images: HashSet<MessageImageKey>,
     pub(crate) image_cache: Rc<ImageCache>,
     pub(crate) markdown_images: crate::timeline_images::Images,
     pub(crate) picker_override: Option<FilePicker>,
@@ -1381,6 +1386,8 @@ impl Default for ComposerStore {
         Self {
             profiles: Vec::new(),
             toolbar_density: None,
+            menu_owner: None,
+            pane_toolbar_press: None,
             picker: Default::default(),
             fullscreen: false,
             completion: Default::default(),
@@ -2093,14 +2100,28 @@ pub(crate) fn controls_view(state: &State) -> Option<ControlsView> {
         });
     }
     let agent = state.selected_agent()?;
+    Some(agent_controls(state, agent))
+}
+
+/// The controls of a specific agent, for an unfocused pane's composer.
+pub(crate) fn controls_view_for_agent(state: &State, agent_id: &str) -> Option<ControlsView> {
+    let agent = state
+        .workspaces
+        .iter()
+        .flat_map(|workspace| workspace.agents.iter())
+        .find(|agent| agent.id == agent_id)?;
+    Some(agent_controls(state, agent))
+}
+
+fn agent_controls(state: &State, agent: &AgentSession) -> ControlsView {
+    let lang = state.settings.lang();
+    let store = &state.compose;
     let catalog = store.catalogue(&agent.config.provider);
-    Some(agent_controls_view(
-        lang,
-        agent,
-        catalog,
-        store.overlays.get(&agent.id),
-        loading(catalog),
-    ))
+    let loading = state.live_mode
+        && state.is_connected()
+        && !store.catalog_disabled
+        && (store.catalogs.is_empty() || catalog.is_some_and(|c| c.loading && c.models.is_empty()));
+    agent_controls_view(lang, agent, catalog, store.overlays.get(&agent.id), loading)
 }
 
 fn agent_controls_view(
@@ -2288,6 +2309,28 @@ pub(crate) fn apply_change(state: &mut State, change: ConfigChange) {
     let Some(view) = controls_view(state) else {
         return;
     };
+    apply_view_change(state, view, change);
+}
+
+/// Applies a control change for `target`'s own composer: the selected one or an unfocused
+/// pane's toolbar.
+pub(crate) fn apply_change_target(state: &mut State, target: &ControlTarget, change: ConfigChange) {
+    match target {
+        ControlTarget::Agent { agent_id, .. } => apply_change_for(state, agent_id, change),
+        ControlTarget::Draft(_) => apply_change(state, change),
+    }
+}
+
+/// Changes one control of a specific agent, for an unfocused pane's toolbar.
+pub(crate) fn apply_change_for(state: &mut State, agent_id: &str, change: ConfigChange) {
+    crate::state::set_open_menu(state, None);
+    let Some(view) = controls_view_for_agent(state, agent_id) else {
+        return;
+    };
+    apply_view_change(state, view, change);
+}
+
+fn apply_view_change(state: &mut State, view: ControlsView, change: ConfigChange) {
     match view.target {
         // The draft's agent is being created with the choices it was sent with: a change now
         // would show but never apply.
@@ -2511,18 +2554,38 @@ pub(crate) fn selected_notice(state: &State) -> Option<&str> {
 }
 
 /// Flips a toggle control of the selected composer.
+#[cfg(test)]
 pub(crate) fn toggle_option(state: &mut State, key: &str) {
     let Some(view) = controls_view(state) else {
         return;
     };
-    let Some(current) = view.toggles.iter().find(|toggle| toggle.key == key) else {
+    let target = view.target.clone();
+    toggle_option_target(state, &target, key);
+}
+
+/// Flips a toggle control of `target`'s own composer.
+pub(crate) fn toggle_option_target(state: &mut State, target: &ControlTarget, key: &str) {
+    let view = match target {
+        ControlTarget::Agent { agent_id, .. } => controls_view_for_agent(state, agent_id),
+        ControlTarget::Draft(_) => controls_view(state),
+    };
+    let Some(view) = view else {
         return;
     };
-    apply_change(
+    let Some(value) = view
+        .toggles
+        .iter()
+        .find(|toggle| toggle.key == key)
+        .map(|toggle| !toggle.value)
+    else {
+        return;
+    };
+    apply_change_target(
         state,
+        target,
         ConfigChange::Toggle {
             key: key.to_owned(),
-            value: !current.value,
+            value,
         },
     );
 }
@@ -4439,8 +4502,18 @@ pub(crate) fn pending_rows<'a>(state: &'a State, agent_id: &str) -> Vec<PendingR
         .collect()
 }
 
+/// A message image's cache identity: the daemon that owns the file and its path.
+pub(crate) type MessageImageKey = (Option<String>, String);
+
+pub(crate) fn message_image_key(server_id: Option<&str>, path: &str) -> MessageImageKey {
+    (server_id.map(str::to_owned), path.to_owned())
+}
+
 pub(crate) enum Lightbox {
-    Fetching(String),
+    Fetching {
+        server_id: Option<String>,
+        path: String,
+    },
     Decoding(Image),
     Ready(Image),
     Zoomed(Image, crate::view::zoom_geometry::Transform),
@@ -4469,9 +4542,12 @@ pub(crate) fn close_lightbox(state: &mut State) {
     state.compose.lightbox = None;
 }
 
-pub(crate) fn open_message_image(state: &mut State, path: String) {
-    state.compose.lightbox = Some(Lightbox::Fetching(path.clone()));
-    request_message_image(state, path);
+pub(crate) fn open_message_image(state: &mut State, server_id: Option<&str>, path: String) {
+    state.compose.lightbox = Some(Lightbox::Fetching {
+        server_id: server_id.map(str::to_owned),
+        path: path.clone(),
+    });
+    request_message_image(state, server_id, path);
 }
 
 pub(crate) fn open_image(state: &mut State, source: &ImageSource) {
@@ -4494,56 +4570,85 @@ pub(crate) fn poll_lightbox(store: &mut ComposerStore) -> bool {
     false
 }
 
-fn request_message_image(state: &mut State, path: String) {
+fn request_message_image(state: &mut State, server_id: Option<&str>, path: String) {
+    let key = message_image_key(server_id, &path);
     if state.live_mode {
-        if !state.compose.fetching_images.insert(path.clone()) {
+        if !state.compose.fetching_images.insert(key.clone()) {
             return;
         }
         if state.bridge_commands.as_ref().is_some_and(|commands| {
             commands
-                .send(BridgeCommand::FetchMessageImage { path: path.clone() })
+                .send(BridgeCommand::FetchMessageImage {
+                    server_id: key.0.clone(),
+                    path: path.clone(),
+                })
                 .is_ok()
         }) {
             return;
         }
-        state.compose.fetching_images.remove(&path);
+        state.compose.fetching_images.remove(&key);
     }
-    cache_message_image(state, path, None);
+    cache_message_image(state, server_id, path, None);
 }
 
 pub(crate) fn retry_message_images(state: &mut State) {
-    for path in std::mem::take(&mut state.compose.retry_images) {
-        request_message_image(state, path);
+    for (server_id, path) in std::mem::take(&mut state.compose.retry_images) {
+        request_message_image(state, server_id.as_deref(), path);
     }
 }
 
-pub(crate) fn finish_message_image(state: &mut State, path: String, bytes: Option<Vec<u8>>) {
-    if state.compose.fetching_images.remove(&path) {
+pub(crate) fn finish_message_image(
+    state: &mut State,
+    server_id: Option<&str>,
+    path: String,
+    bytes: Option<Vec<u8>>,
+) {
+    let key = message_image_key(server_id, &path);
+    if state.compose.fetching_images.remove(&key) {
         // Only fail_in_flight schedules retries. A completed error (including
         // an oversized file) uses the local fallback permanently.
-        cache_message_image(state, path, bytes);
+        cache_message_image(state, server_id, path, bytes);
     }
 }
 
-fn cache_message_image(state: &mut State, path: String, bytes: Option<Vec<u8>>) {
+fn cache_message_image(
+    state: &mut State,
+    server_id: Option<&str>,
+    path: String,
+    bytes: Option<Vec<u8>>,
+) {
     let bytes = bytes.map(Arc::<[u8]>::from);
-    if matches!(&state.compose.lightbox, Some(Lightbox::Fetching(waiting)) if waiting == &path) {
-        let source = bytes
-            .clone()
-            .map(ImageSource::Bytes)
-            .unwrap_or_else(|| ImageSource::Path(path.clone().into()));
+    let key = message_image_key(server_id, &path);
+    // A failed read from a peer must never fall back to the desktop's own filesystem.
+    let allow_local = server_id.is_none_or(|server| crate::state::host_id(state) == Some(server));
+    let failed_bytes = Arc::<[u8]>::from(&[][..]);
+    if matches!(
+        &state.compose.lightbox,
+        Some(Lightbox::Fetching { server_id: waiting_server, path: waiting })
+            if waiting == &path && waiting_server.as_deref() == server_id
+    ) {
+        let source = bytes.clone().map(ImageSource::Bytes).unwrap_or_else(|| {
+            if allow_local {
+                ImageSource::Path(path.clone().into())
+            } else {
+                ImageSource::Bytes(failed_bytes.clone())
+            }
+        });
         open_image(state, &source);
     }
-    if state.compose.message_thumbnails.contains_key(&path) {
+    if state.compose.message_thumbnails.contains_key(&key) {
         return;
     }
     let cache = &state.compose.image_cache;
     let image = match bytes {
         Some(bytes) => cache.load_scaled(bytes, THUMBNAIL_POINTS, THUMBNAIL_SCALE),
-        None => cache.file_scaled(Path::new(&path), THUMBNAIL_POINTS, THUMBNAIL_SCALE),
+        None if allow_local => {
+            cache.file_scaled(Path::new(&path), THUMBNAIL_POINTS, THUMBNAIL_SCALE)
+        }
+        None => cache.load_scaled(failed_bytes, THUMBNAIL_POINTS, THUMBNAIL_SCALE),
     };
     state.compose.message_thumbnails.insert(
-        path,
+        key,
         Thumbnail {
             pixels: image.pixels().clone(),
             failure_reported: false,
@@ -4552,45 +4657,63 @@ fn cache_message_image(state: &mut State, path: String, bytes: Option<Vec<u8>>) 
     );
 }
 
-pub(crate) fn load_message_thumbnails(state: &mut State, entries: &[crate::state::TimelineEntry]) {
+pub(crate) fn load_message_thumbnails(
+    state: &mut State,
+    server_id: Option<&str>,
+    entries: &[crate::state::TimelineEntry],
+) {
     for image in entries
         .iter()
         .filter(|entry| entry.kind == TimelineKind::User)
         .flat_map(|entry| entry.images.iter())
     {
-        if image.path.is_empty() || state.compose.message_thumbnails.contains_key(&image.path) {
+        let key = message_image_key(server_id, &image.path);
+        if image.path.is_empty() || state.compose.message_thumbnails.contains_key(&key) {
             continue;
         }
-        request_message_image(state, image.path.clone());
+        request_message_image(state, server_id, image.path.clone());
     }
     // Past a few dozen, the thumbnails no timeline shows any more (one reset, or an agent
     // gone) are dropped.
     if state.compose.message_thumbnails.len() > MAX_MESSAGE_THUMBNAILS {
-        let shown: HashSet<&str> = state
+        let local = crate::state::host_id(state).map(str::to_owned);
+        let mut shown: HashSet<MessageImageKey> = state
             .workspaces
             .iter()
             .flat_map(|workspace| workspace.agents.iter())
             .flat_map(|agent| agent.timeline.iter())
-            .chain(entries)
             .flat_map(|entry| entry.images.iter())
-            .map(|image| image.path.as_str())
+            .map(|image| message_image_key(local.as_deref(), &image.path))
+            .chain(
+                entries
+                    .iter()
+                    .flat_map(|entry| entry.images.iter())
+                    .map(|image| message_image_key(server_id, &image.path)),
+            )
             .chain(
                 state
                     .compose
                     .attachments
                     .values()
                     .flatten()
-                    .filter_map(ComposerAttachment::restored_image_path),
+                    .filter_map(ComposerAttachment::restored_image_path)
+                    .map(|path| message_image_key(local.as_deref(), path)),
             )
             .collect();
+        if let Some(view) = &state.remote_agent {
+            shown.extend(
+                view.session
+                    .timeline
+                    .iter()
+                    .flat_map(|entry| entry.images.iter())
+                    .map(|image| message_image_key(Some(&view.server_id), &image.path)),
+            );
+        }
         state
             .compose
             .message_thumbnails
-            .retain(|path, _| shown.contains(path.as_str()));
-        state
-            .compose
-            .retry_images
-            .retain(|path| shown.contains(path.as_str()));
+            .retain(|key, _| shown.contains(key));
+        state.compose.retry_images.retain(|key| shown.contains(key));
     }
 }
 

@@ -7,9 +7,9 @@ use rune::ScrollSpec;
 use rune_kit::{Popover, TextInput};
 use std::rc::Rc;
 
-pub(super) fn toggle(state: &mut State, menu: ShellMenu, tx: &mut Tx) {
-    toggle_menu(state, menu);
-    if state.open_menu == Some(menu) {
+pub(super) fn toggle(state: &mut State, menu: ShellMenu, owner: &ComposerDraftKey, tx: &mut Tx) {
+    toggle_menu(state, menu, owner);
+    if menu_is_open(state, menu, owner) {
         tx.focus("composer-picker-search", false);
     }
 }
@@ -25,15 +25,17 @@ struct List<'a> {
     actions: Vec<(String, Action)>,
     active: usize,
     theme: &'a Theme,
+    keys: Keys,
 }
 
 impl<'a> List<'a> {
-    fn new(state: &State, theme: &'a Theme) -> Self {
+    fn new(state: &State, theme: &'a Theme, keys: Keys) -> Self {
         Self {
             body: col().w_full().role("listbox").gap(2.),
             actions: vec![],
             active: state.compose.picker.active,
             theme,
+            keys,
         }
     }
     fn heading(&mut self, label: &str, glyph: Option<&'static Icon>) {
@@ -110,6 +112,7 @@ impl<'a> List<'a> {
     }
     fn modes(&mut self, view: &ControlsView, query: &str) {
         let start = self.actions.len();
+        let target = view.target.clone();
         for mode in &view.modes {
             let label = composer::mode_label(mode);
             if !label.to_lowercase().contains(query) {
@@ -119,8 +122,9 @@ impl<'a> List<'a> {
                 self.heading(tr(view.lang, "モード"), None);
             }
             let id = mode.id.clone();
+            let target = target.clone();
             self.item(
-                format!("composer-mode-{id}"),
+                self.keys.get(&format!("composer-mode-{id}")),
                 label,
                 Some(if mode.unattended() {
                     Leading::Warning
@@ -129,16 +133,17 @@ impl<'a> List<'a> {
                 }),
                 view.mode_id.as_ref() == Some(&id),
                 None,
-                move |s| composer::apply_change(s, ConfigChange::Mode(id.clone())),
+                move |s| composer::apply_change_target(s, &target, ConfigChange::Mode(id.clone())),
             );
         }
     }
     fn settings(&mut self, view: &ControlsView) {
+        let target = view.target.clone();
         if view.model_loading {
             self.heading(tr(view.lang, "思考"), None);
             self.body.push_child(
                 text(tr(view.lang, "読み込み中"))
-                    .key("composer-thinking-loading")
+                    .key(self.keys.get("composer-thinking-loading"))
                     .disabled(true)
                     .color(self.theme.foreground_muted)
                     .px(10.),
@@ -147,13 +152,20 @@ impl<'a> List<'a> {
             self.heading(tr(view.lang, "思考"), None);
             for choice in &view.thinking {
                 let id = choice.id.clone();
+                let target = target.clone();
                 self.item(
-                    format!("composer-thinking-{id}"),
+                    self.keys.get(&format!("composer-thinking-{id}")),
                     composer::localized_thinking_label(view.lang, &id, &choice.label),
                     Some(Leading::Icon(&icons::BRAIN)),
                     view.thinking_id.as_ref() == Some(&id),
                     None,
-                    move |s| composer::apply_change(s, ConfigChange::Thinking(Some(id.clone()))),
+                    move |s| {
+                        composer::apply_change_target(
+                            s,
+                            &target,
+                            ConfigChange::Thinking(Some(id.clone())),
+                        )
+                    },
                 );
             }
         }
@@ -164,18 +176,19 @@ impl<'a> List<'a> {
             self.heading(tr(view.lang, "機能"), None);
             for toggle in &view.toggles {
                 let key = toggle.key.clone();
+                let target = target.clone();
                 let glyph = match key.as_str() {
                     "fast_mode" => &icons::ZAP,
                     "ultracode" => &icons::WORKFLOW,
                     _ => &icons::SETTINGS_2,
                 };
                 self.item(
-                    format!("composer-feature-{key}"),
+                    self.keys.get(&format!("composer-feature-{key}")),
                     toggle.label.clone(),
                     Some(Leading::Icon(glyph)),
                     toggle.value,
                     None,
-                    move |s| composer::toggle_option(s, &key),
+                    move |s| composer::toggle_option_target(s, &target, &key),
                 );
             }
         }
@@ -190,6 +203,7 @@ impl<'a> List<'a> {
     ) -> El {
         let lang = state.settings.lang();
         let model = state.open_menu == Some(ShellMenu::ComposerModel);
+        let keys = self.keys;
         let actions = self.actions;
         let input = TextInput::new(&state.compose.picker.query)
             .placeholder(placeholder.to_owned())
@@ -254,13 +268,13 @@ impl<'a> List<'a> {
                     .child(self.body.key("picker-top")),
             );
         let resources = state.compose.picker.resources.as_ref();
-        Popover::new(if resources.is_some() {
+        Popover::new(keys.get(if resources.is_some() {
             "composer-resource-menu"
         } else if model {
             "composer-model-menu"
         } else {
             "composer-mode-menu"
-        })
+        }))
         .label(if let Some(r) = resources {
             match &r.source {
                 composer::search::Source::Forge(_) => tr(lang, "イシューまたはPRを添付").to_owned(),
@@ -295,9 +309,10 @@ pub(super) fn modes(
     t: &Theme,
     kit: &Kit,
     layer: &mut Vec<El>,
+    keys: Keys,
 ) -> El {
     let lang = state.settings.lang();
-    let mut list = List::new(state, t);
+    let mut list = List::new(state, t, keys);
     list.modes(view, &state.compose.picker.query.text.trim().to_lowercase());
     if list.actions.is_empty() {
         list.heading(tr(lang, "一致なし"), None);
@@ -305,6 +320,7 @@ pub(super) fn modes(
     list.show(state, tr(lang, "モードを検索..."), trigger, kit, layer)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn models(
     state: &State,
     view: &ControlsView,
@@ -313,9 +329,10 @@ pub(super) fn models(
     t: &Theme,
     kit: &Kit,
     layer: &mut Vec<El>,
+    keys: Keys,
 ) -> El {
     let lang = state.settings.lang();
-    let mut list = List::new(state, t);
+    let mut list = List::new(state, t, keys);
     let p = &state.compose.picker;
     let query = p.query.text.trim();
     let profiles = model_browser::profile_rows(state, view, query);
@@ -323,7 +340,7 @@ pub(super) fn models(
         list.heading(tr(lang, "プロファイル"), None);
     }
     for profile in profiles {
-        let key = format!("composer-profile-{}", profile.id);
+        let key = keys.get(&format!("composer-profile-{}", profile.id));
         let id = profile.id.clone();
         let active = list.actions.len() == list.active;
         let glyph = profile
@@ -363,7 +380,7 @@ pub(super) fn models(
                 expanded,
             } => {
                 list.item(
-                    format!("composer-legacy-{provider}"),
+                    keys.get(&format!("composer-legacy-{provider}")),
                     if curated {
                         trf(lang, "その他のモデル ({0})", &[&count.to_string()])
                     } else {
@@ -388,13 +405,13 @@ pub(super) fn models(
                 favorite,
                 selected,
             } => {
-                let key = if favorites {
+                let key = keys.get(&if favorites {
                     format!("composer-favorite-{provider}-{id}")
                 } else if view.provider == provider {
                     format!("composer-model-{id}")
                 } else {
                     format!("composer-model-{provider}-{id}")
-                };
+                });
                 let pair = (provider.clone(), id.clone());
                 let help = if favorite {
                     tr(lang, "お気に入りから削除")
@@ -425,7 +442,7 @@ pub(super) fn models(
                         s.prefs.toggle_favorite_model(&pair.0, &pair.1);
                         s.compose.picker.active = 0;
                     });
-                let draft = matches!(view.target, ControlTarget::Draft(_));
+                let target = view.target.clone();
                 list.item(
                     key,
                     label,
@@ -433,12 +450,13 @@ pub(super) fn models(
                         .then(|| Leading::Icon(provider_icon(&provider))),
                     selected,
                     Some(star),
-                    move |s| {
-                        if draft {
-                            composer::select_draft_model(s, &provider, &id)
-                        } else {
-                            composer::apply_change(s, ConfigChange::Model(Some(id.clone())))
-                        }
+                    move |s| match &target {
+                        ControlTarget::Draft(_) => composer::select_draft_model(s, &provider, &id),
+                        ControlTarget::Agent { .. } => composer::apply_change_target(
+                            s,
+                            &target,
+                            ConfigChange::Model(Some(id.clone())),
+                        ),
                     },
                 );
             }
@@ -483,10 +501,11 @@ pub(super) fn resources(
     t: &Theme,
     kit: &Kit,
     layer: &mut Vec<El>,
+    keys: Keys,
 ) -> El {
     use composer::search::{Items, Source, select};
     let lang = state.settings.lang();
-    let mut list = List::new(state, t);
+    let mut list = List::new(state, t, keys);
     let placeholder = match &resources.source {
         Source::Forge(_) => tr(lang, "イシューとPRを検索..."),
         Source::Plugin(_, source) => source.search_placeholder.as_str(),
@@ -511,7 +530,7 @@ pub(super) fn resources(
                             _ => &icons::GIT_PULL_REQUEST,
                         };
                         list.item(
-                            format!("composer-resource-{index}"),
+                            keys.get(&format!("composer-resource-{index}")),
                             format!("#{} {}", item.number, item.title),
                             Some(Leading::Icon(glyph)),
                             resources.selected(state, index).is_some(),
@@ -523,7 +542,7 @@ pub(super) fn resources(
                 Items::Plugin(items) => {
                     for (index, item) in items.iter().enumerate() {
                         list.item(
-                            format!("composer-resource-{index}"),
+                            keys.get(&format!("composer-resource-{index}")),
                             format!("{} {}", item.identifier, item.title),
                             Some(Leading::Icon(&icons::PLUG)),
                             resources.selected(state, index).is_some(),

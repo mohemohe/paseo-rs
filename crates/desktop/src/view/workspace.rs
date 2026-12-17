@@ -175,10 +175,16 @@ impl WorkspaceView<'_> {
                     .clip_rounded(0.);
                 if !focused {
                     // Rune's passive observer runs before child controls, including right-clicks.
+                    // An inactive composer toolbar focuses its pane on the button's click instead,
+                    // so the pressed control keeps its key across the focus swap until release.
                     leaf = leaf.on_any_press(move |s: &mut State, _, p, _| {
-                        if (0.0..p.w).contains(&p.x) && (0.0..p.h).contains(&p.y) {
-                            s.focus_pane(id);
+                        if !(0.0..p.w).contains(&p.x) || !(0.0..p.h).contains(&p.y) {
+                            return;
                         }
+                        if s.compose.pane_toolbar_press.take() == Some(id) {
+                            return;
+                        }
+                        s.focus_pane(id);
                     });
                 }
                 leaf.push_child(self.tab_rail(Some(pane), focused, layer));

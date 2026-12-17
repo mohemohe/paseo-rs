@@ -59,7 +59,8 @@ impl TimelineLayout {
 
 /// How a pane draws its session: the focused pane owns the active editor, its popovers and
 /// keyboard shortcuts; another split pane shows the same controls backed by its own agent
-/// and a display-only composer; archived panes stay passive and read-only.
+/// and a composer whose toolbar targets that agent; archived panes stay passive and
+/// read-only.
 #[derive(Clone, Copy)]
 pub(crate) enum SessionAccess<'a> {
     Focused,
@@ -322,7 +323,7 @@ pub(crate) fn session_content(
     }
     if let Some(owner) = composer_owner {
         let pane = pane.child(super::composer::inactive_composer(
-            state, owner, session.id, t, chrome,
+            state, owner, session.id, t, chrome, layer,
         ));
         return super::composer::file_drop_zone_for_owner(
             pane,
@@ -696,9 +697,10 @@ fn push_pending_rows(
     };
     for row in pending {
         let (body, media) = composer::prompt_display(row.text, row.attachments);
+        let server_id = crate::state::host_id(state);
         let attachments: Vec<El> = media
             .iter()
-            .map(|attachment| super::composer::sent_attachment(state, attachment, t))
+            .map(|attachment| super::composer::sent_attachment(state, attachment, server_id, t))
             .collect();
         entries.push_child(
             col()
@@ -769,9 +771,10 @@ fn user_bubble(
 /// bubble, with the attachments it was sent with, the created agent's timeline then replaces.
 pub(super) fn pending_prompt(state: &State, creation: &Creation, t: &Theme) -> El {
     let (body, media) = composer::prompt_display(&creation.prompt, &creation.attachments);
+    let server_id = crate::state::host_id(state);
     let attachments: Vec<El> = media
         .iter()
-        .map(|attachment| super::composer::sent_attachment(state, attachment, t))
+        .map(|attachment| super::composer::sent_attachment(state, attachment, server_id, t))
         .collect();
     super::content_width(
         col()
@@ -820,7 +823,15 @@ fn stream_item(
             entry,
             streaming,
             footer_below,
-        } => assistant_message(state, entry, session.cwd, *streaming, *footer_below, t),
+        } => assistant_message(
+            state,
+            entry,
+            session.server_id,
+            session.cwd,
+            *streaming,
+            *footer_below,
+            t,
+        ),
         StreamItem::Summary {
             key,
             folded,
@@ -1179,6 +1190,7 @@ fn user_message(
 ) -> El {
     let lang = state.settings.lang();
     let live_mode = state.live_mode;
+    let server_id = session.server_id.or_else(|| crate::state::host_id(state));
     let mut trailing = row()
         .key(format!("timeline-entry-{}-trailing", entry.id))
         .w_full()
@@ -1201,16 +1213,16 @@ fn user_message(
         .enumerate()
         .map(|(index, image)| {
             let path = image.path.clone();
-            super::composer::image_thumbnail(
-                lang,
-                state.compose.message_thumbnails.get(&image.path),
-                t,
-            )
-            .key(format!("timeline-entry-{}-image-{index}", entry.id))
-            .role("button")
-            .focusable(true)
-            .label(image.file_name.clone())
-            .on_press(move |state: &mut State| composer::open_message_image(state, path.clone()))
+            let key = composer::message_image_key(server_id, &image.path);
+            let owned_server = server_id.map(str::to_owned);
+            super::composer::image_thumbnail(lang, state.compose.message_thumbnails.get(&key), t)
+                .key(format!("timeline-entry-{}-image-{index}", entry.id))
+                .role("button")
+                .focusable(true)
+                .label(image.file_name.clone())
+                .on_press(move |state: &mut State| {
+                    composer::open_message_image(state, owned_server.as_deref(), path.clone())
+                })
         })
         .chain(
             entry
@@ -1220,7 +1232,7 @@ fn user_message(
                 .into_iter()
                 .flatten()
                 .map(|attachment| {
-                    super::composer::sent_attachment(state, attachment, t).key(format!(
+                    super::composer::sent_attachment(state, attachment, server_id, t).key(format!(
                         "timeline-entry-{}-attachment-{}",
                         entry.id, attachment.id
                     ))
@@ -1324,6 +1336,7 @@ mod prompt_preview;
 fn assistant_message(
     state: &State,
     entry: &TimelineEntry,
+    server_id: Option<&str>,
     cwd: &str,
     streaming: bool,
     footer_below: bool,
@@ -1339,7 +1352,7 @@ fn assistant_message(
     } else {
         cwd
     };
-    let server = crate::state::host_id(state);
+    let server = server_id.or_else(|| crate::state::host_id(state));
     let images = &state.compose.markdown_images;
     let (query, active) = state.find_marks(entry);
     let version = (
@@ -2465,7 +2478,7 @@ fn turn_footer(
         content.push_child(turn_actions::fork_menu(
             state,
             &footer.key,
-            session.agent_id,
+            session,
             t,
             layer,
         ));
@@ -2594,13 +2607,7 @@ fn running_indicator(
         .center_y()
         .child(synced_loader(lang, metrics::ICON_SM, t.foreground).ml(-2.0));
     if session.interactive && session.child.is_none() {
-        content.push_child(turn_actions::fork_menu(
-            state,
-            key,
-            session.agent_id,
-            t,
-            layer,
-        ));
+        content.push_child(turn_actions::fork_menu(state, key, session, t, layer));
     }
     // Mock mode draws no elapsed time: its scenes must not depend on the wall clock.
     if let Some(started) = started_ms.filter(|_| state.live_mode) {
@@ -2786,7 +2793,7 @@ mod tests {
         let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
         rt.frame(0.0);
         rt.settle_all();
-        let footer = "turn-footer-review-reply";
+        let footer = "pane-0-turn-footer-review-reply";
         rt.click(&format!("{footer}-fork"));
         rt.settle_all();
         rt.frame(0.0);
@@ -2892,7 +2899,7 @@ mod tests {
         assert_eq!(rt.state.selected_agent, "agent-claude");
         press(&mut rt, "permission-approve-12:agent-review-perm-review");
         assert_eq!(rt.state.selected_agent, "agent-claude");
-        let footer = "turn-footer-review-reply";
+        let footer = "pane-0-turn-footer-review-reply";
         press(&mut rt, &format!("{footer}-fork"));
         assert_eq!(rt.state.selected_agent, "agent-claude");
         press(&mut rt, &format!("{footer}-fork-new-tab"));
@@ -2919,6 +2926,56 @@ mod tests {
             } if agent_id == "agent-review"
                 && boundary_message_id.as_deref() == Some("review-message")
         )));
+    }
+
+    #[test]
+    fn fork_menus_in_split_panes_with_pending_indicators_stay_separate() {
+        use crate::bridge::BridgeCommand;
+        use crate::state::PaneDirection::{Left, Right};
+
+        let mut state = State::default();
+        assert!(state.split_pane(Right));
+        assert!(state.focus_adjacent_pane(Left));
+        assert!(state.move_active_tab_to_adjacent_pane(Right));
+        for id in ["agent-review", "agent-claude"] {
+            let agent = state.agent_by_id_mut(id).unwrap();
+            agent.timeline.clear();
+            agent.turn_open = true;
+        }
+        let (commands, received) = std::sync::mpsc::channel();
+        state.bridge_commands = Some(commands);
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        let left = "pane-0-stream-indicator-pending-fork";
+        let right = "pane-1-stream-indicator-pending-fork";
+        assert!(rt.find(left).is_some());
+        assert!(rt.find(right).is_some());
+        rt.click(left);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(
+            rt.find("pane-0-stream-indicator-pending-fork-new-tab")
+                .is_some()
+        );
+        assert!(
+            rt.find("pane-1-stream-indicator-pending-fork-new-tab")
+                .is_none()
+        );
+        rt.click("pane-0-stream-indicator-pending-fork-new-tab");
+        rt.settle_all();
+        let BridgeCommand::ForkContext {
+            agent_id,
+            boundary_cursor,
+            boundary_message_id,
+            ..
+        } = received.try_recv().expect("fork command")
+        else {
+            panic!("expected a fork command");
+        };
+        assert_eq!(agent_id, "agent-review");
+        assert!(boundary_cursor.is_none());
+        assert!(boundary_message_id.is_none());
     }
 
     #[test]
