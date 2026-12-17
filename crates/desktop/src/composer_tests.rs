@@ -139,10 +139,10 @@ fn fork_uses_runtime_fallbacks_without_a_catalogue() {
     assert_eq!(view.model_id.as_deref(), Some("runtime-model"));
     assert_eq!(view.thinking_id.as_deref(), Some("high"));
     snapshot.current_mode_id =
-        paseo_protocol::RequiredNullable::value(BYPASS_PERMISSIONS.to_owned());
+        paseo_protocol::RequiredNullable::value("bypassPermissions".to_owned());
     let config = crate::bridge_composer::agent_config(&snapshot);
     open_fork_draft(&mut state, &source, config, fork_history(), false);
-    assert_eq!(view_of(&state).mode_id, None);
+    assert_eq!(view_of(&state).mode_id.as_deref(), Some("bypassPermissions"));
 }
 
 #[test]
@@ -619,14 +619,14 @@ fn draft_holds_its_controls_and_creates_the_agent_with_them() {
             ConfigChange::Model(Some("claude-sonnet-5-5".to_owned())),
         );
         apply_change(state, ConfigChange::Thinking(Some("high".to_owned())));
-        apply_change(state, ConfigChange::Mode("plan".to_owned()));
+        apply_change(state, ConfigChange::Mode("bypassPermissions".to_owned()));
         toggle_option(state, "ultracode");
     });
     let view = view_of(&rt.state);
     assert_eq!(view.model_id.as_deref(), Some("claude-sonnet-5-5"));
     assert_eq!(view.model_label, "Sonnet 5.5");
     assert_eq!(view.thinking_id.as_deref(), Some("high"));
-    assert_eq!(view.mode_id.as_deref(), Some("plan"));
+    assert_eq!(view.mode_id.as_deref(), Some("bypassPermissions"));
     // Sonnet has no Fast mode; Ultracode is on.
     assert!(!view.toggles.iter().any(|toggle| toggle.key == "fast_mode"));
     assert!(
@@ -676,7 +676,7 @@ fn draft_holds_its_controls_and_creates_the_agent_with_them() {
     assert_eq!(workspace_id, key.workspace_id);
     assert_eq!(prompt, "draft prompt");
     assert_eq!(model.as_deref(), Some("claude-sonnet-5-5"));
-    assert_eq!(mode_id.as_deref(), Some("plan"));
+    assert_eq!(mode_id.as_deref(), Some("bypassPermissions"));
     assert_eq!(thinking.as_deref(), Some("high"));
     assert_eq!(
         options,
@@ -733,6 +733,24 @@ fn mock_control_change_records_the_action_and_commits_it() {
             .iter()
             .any(|toggle| toggle.key == "fast_mode" && toggle.value)
     );
+}
+
+#[test]
+fn bypass_menu_selection_sends_the_offered_mode() {
+    let (state, received) = live_state();
+    let mut rt = runtime(state);
+    drain(&received);
+    rt.click("composer-mode");
+    rt.click("composer-mode-bypassPermissions");
+    assert!(rt.state.open_menu.is_none());
+    assert_eq!(view_of(&rt.state).mode_label().as_deref(), Some("Bypass"));
+    assert!(matches!(
+        drain(&received).as_slice(),
+        [BridgeCommand::SetAgentConfig {
+            change: ConfigChange::Mode(mode),
+            ..
+        }] if mode == "bypassPermissions"
+    ));
 }
 
 #[test]
@@ -4255,7 +4273,7 @@ fn saved_profiles() -> Vec<paseo_core::config::AgentProfile> {
         {"id":"fast","name":"Fast edits","provider":"claude","model":"claude-opus-5-5",
          "modeId":"plan","systemPrompt":" Edit files ","options":{"fast_mode":true}},
         {"id":"empty","name":"Use defaults","provider":"claude","model":"gone",
-         "modeId":"bypassPermissions","thinkingOptionId":"gone","systemPrompt":"   ",
+         "modeId":"gone","thinkingOptionId":"gone","systemPrompt":"   ",
          "options":{"removed":null}}
     ]))
     .unwrap()

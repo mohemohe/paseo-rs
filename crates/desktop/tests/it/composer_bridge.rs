@@ -731,7 +731,11 @@ async fn bridge_changes_controls_and_sends_messages_with_attachments() {
     wait_until(|| Some(fixture.user_frames()).filter(|frames| !frames.is_empty()));
 
     assert_eq!(
-        fixture.change(&agent_id, 1, ConfigChange::Mode("plan".to_owned())),
+        fixture.change(
+            &agent_id,
+            1,
+            ConfigChange::Mode("bypassPermissions".to_owned())
+        ),
         None
     );
     assert_eq!(
@@ -785,7 +789,10 @@ async fn bridge_changes_controls_and_sends_messages_with_attachments() {
     assert_eq!(
         live,
         [
-            ("set_permission_mode".to_owned(), json!({"mode": "plan"})),
+            (
+                "set_permission_mode".to_owned(),
+                json!({"mode": "bypassPermissions"})
+            ),
             ("set_model".to_owned(), json!({"model": "claude-opus-5"})),
             (
                 "apply_flag_settings".to_owned(),

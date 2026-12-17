@@ -38,8 +38,6 @@ use crate::state::{
     TimelineKind, VisibleError, WorkspaceTab, WorkspaceTabSlot, select_agent,
 };
 
-/// The permission mode paseo-rs never offers.
-const BYPASS_PERMISSIONS: &str = "bypassPermissions";
 /// Upstream ja `composer.errors.failedToCreateAgent`.
 pub(crate) const FAILED_TO_CREATE_AGENT: &str = "エージェントの作成に失敗しました";
 /// Upstream ja `composer.errors.failedToSend`.
@@ -670,7 +668,7 @@ pub(crate) fn open_fork_draft(
     let model = config.model.or(config.runtime_model);
     let draft = DraftConfig {
         model: model.clone(),
-        mode_id: config.mode_id.filter(|mode| mode != BYPASS_PERMISSIONS),
+        mode_id: config.mode_id,
         thinking_option_id: config
             .thinking_option_id
             .or(config.runtime_thinking_option_id),
@@ -1535,8 +1533,7 @@ impl ProviderCatalog {
     }
 }
 
-/// Claude's permission modes without bypass, which paseo-rs never enables
-/// (`provider-manifest.ts`).
+/// Claude's permission modes from `provider-manifest.ts`.
 pub(crate) fn mock_modes() -> Vec<ModeChoice> {
     [
         (
@@ -1558,6 +1555,11 @@ pub(crate) fn mock_modes() -> Vec<ModeChoice> {
             "auto",
             "Auto mode",
             "Uses a model classifier to review permission prompts automatically",
+        ),
+        (
+            "bypassPermissions",
+            "Bypass",
+            "Skip all permission prompts (use with caution)",
         ),
     ]
     .into_iter()
@@ -1775,15 +1777,6 @@ fn resolve_thinking(
     (choices, selected)
 }
 
-/// The permission modes the desktop offers: all but `bypassPermissions`, which paseo-rs never
-/// enables (an upstream daemon lists it for Claude).
-fn offered_modes(modes: Vec<ModeChoice>) -> Vec<ModeChoice> {
-    modes
-        .into_iter()
-        .filter(|mode| mode.id != BYPASS_PERMISSIONS)
-        .collect()
-}
-
 /// Upstream's Claude provider label when the catalogue names none.
 pub(crate) fn provider_label(catalog: Option<&ProviderCatalog>) -> String {
     catalog
@@ -1904,11 +1897,9 @@ pub(crate) fn controls_view(state: &State) -> Option<ControlsView> {
                 }
             }
         }
-        let modes = offered_modes(
-            catalog
-                .map(|catalog| catalog.modes.clone())
-                .unwrap_or_default(),
-        );
+        let modes = catalog
+            .map(|catalog| catalog.modes.clone())
+            .unwrap_or_default();
         let mode_id = draft
             .mode_id
             .clone()
@@ -2008,13 +1999,13 @@ fn agent_controls_view(
             ],
         ),
     };
-    let modes = offered_modes(if config.modes.is_empty() {
+    let modes = if config.modes.is_empty() {
         catalog
             .map(|catalog| catalog.modes.clone())
             .unwrap_or_default()
     } else {
         config.modes.clone()
-    });
+    };
     let mode_id = overlay
         .and_then(|overlay| overlay.mode.as_ref())
         .map(|(_, mode)| mode.clone())
