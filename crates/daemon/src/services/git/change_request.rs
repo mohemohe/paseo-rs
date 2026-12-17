@@ -240,7 +240,6 @@ pub(crate) struct ForgeChangeRequests {
     github: GithubChangeRequests,
     glab: PathBuf,
     tea: PathBuf,
-    gitlab_polls: Mutex<HashSet<String>>,
     review_caches: Mutex<HashMap<String, gitea::ReviewCache>>,
 }
 
@@ -250,7 +249,6 @@ impl ForgeChangeRequests {
             github: GithubChangeRequests::new(gh),
             glab,
             tea,
-            gitlab_polls: Mutex::default(),
             review_caches: Mutex::default(),
         }
     }
@@ -258,15 +256,6 @@ impl ForgeChangeRequests {
 
 impl ChangeRequestFetcher for ForgeChangeRequests {
     fn paused_until(&self, cr: &ResolvedChangeRequest) -> Option<tokio::time::Instant> {
-        // The worker checks pauses immediately before fetch_known only on
-        // established watches. Registration skips this check, including when
-        // both reads would otherwise carry an empty set of activity IDs.
-        if cr.forge == "gitlab" {
-            self.gitlab_polls
-                .lock()
-                .expect("GitLab polls")
-                .insert(cr.url.clone());
-        }
         if cr.forge != "github" {
             return None;
         }
@@ -317,22 +306,18 @@ impl ChangeRequestFetcher for ForgeChangeRequests {
         &self,
         cr: &ResolvedChangeRequest,
     ) -> BoxFuture<'_, Result<ChangeRequestSnapshotData, String>> {
-        self.fetch_known(cr, Arc::default())
+        self.fetch_known(cr, None)
     }
 
     fn fetch_known(
         &self,
         cr: &ResolvedChangeRequest,
-        seen: Arc<HashSet<String>>,
+        seen: Option<Arc<HashSet<String>>>,
     ) -> BoxFuture<'_, Result<ChangeRequestSnapshotData, String>> {
         let url = cr.url.clone();
         match cr.forge.as_str() {
-            "github" => self.github.fetch_known(url, seen),
-            "gitlab" => {
-                let poll = self.gitlab_polls.lock().expect("GitLab polls").remove(&url);
-                let known = (poll || !seen.is_empty()).then_some(seen);
-                Box::pin(async move { gitlab::fetch(&self.glab, &url, known).await })
-            }
+            "github" => self.github.fetch_known(url, seen.unwrap_or_default()),
+            "gitlab" => Box::pin(async move { gitlab::fetch(&self.glab, &url, seen).await }),
             "gitea" | "forgejo" | "codeberg" => {
                 Box::pin(async move {
                     // Observations are serialized by canonical URL. Keep CLI I/O
@@ -342,7 +327,8 @@ impl ChangeRequestFetcher for ForgeChangeRequests {
                         caches.retain(|_, cache| cache.has_fresh_entries());
                         caches.remove(&url).unwrap_or_default()
                     };
-                    let data = gitea::fetch(&self.tea, &url, seen, &mut cache).await?;
+                    let data =
+                        gitea::fetch(&self.tea, &url, seen.unwrap_or_default(), &mut cache).await?;
                     if data.snapshot.state == RequestState::Open && cache.has_fresh_entries() {
                         self.review_caches
                             .lock()

@@ -18,6 +18,8 @@ use paseo_protocol::{
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use std::{fmt::Write, io, path::Path, time::Duration};
 
 pub(crate) struct Tea<'a> {
@@ -25,12 +27,20 @@ pub(crate) struct Tea<'a> {
     pub(crate) cwd: &'a Path,
 }
 
+static STATUS_PAUSES: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Mutex::default);
+
+struct HttpError {
+    status: Option<u16>,
+    rate_limited: bool,
+    retry_after: Option<u64>,
+}
+
 fn http_status(output: &CommandOutput) -> Option<u16> {
     output
         .stderr
         .lines()
         .chain(output.stdout.lines())
-        .find_map(|line| {
+        .filter_map(|line| {
             line.trim_start()
                 .strip_prefix("HTTP/")?
                 .split_whitespace()
@@ -38,6 +48,70 @@ fn http_status(output: &CommandOutput) -> Option<u16> {
                 .parse()
                 .ok()
         })
+        .next_back()
+}
+
+fn http_error(output: &CommandOutput) -> Option<HttpError> {
+    let status = http_status(output);
+    let rate_limited = status == Some(429)
+        || (!output.success
+            && output
+                .stderr
+                .to_ascii_lowercase()
+                .contains("too many requests"));
+    if !rate_limited && status.is_none_or(|code| (200..300).contains(&code)) {
+        return None;
+    }
+    let header = |name: &str| {
+        output
+            .stderr
+            .lines()
+            .chain(output.stdout.lines())
+            .find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                key.trim()
+                    .eq_ignore_ascii_case(name)
+                    .then(|| value.trim().parse::<u64>().ok())?
+            })
+    };
+    let retry_after = header("retry-after").or_else(|| {
+        let reset = header("ratelimit-reset").or_else(|| header("x-ratelimit-reset"))?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+        (reset > 0).then(|| reset.saturating_sub(now))
+    });
+    Some(HttpError {
+        status,
+        rate_limited,
+        retry_after,
+    })
+}
+
+fn assert_status_host_available(host: &str) -> Result<(), String> {
+    let mut pauses = STATUS_PAUSES.lock().expect("Gitea status pauses");
+    if pauses
+        .get(host)
+        .is_some_and(|until| *until > Instant::now())
+    {
+        return Err(format!("Gitea rate limit reached for {host}."));
+    }
+    pauses.remove(host);
+    Ok(())
+}
+
+fn pause_status_host(host: &str, retry_after: Option<u64>) {
+    let until = Instant::now() + Duration::from_secs(retry_after.unwrap_or(60).clamp(1, 900));
+    STATUS_PAUSES
+        .lock()
+        .expect("Gitea status pauses")
+        .entry(host.to_owned())
+        .and_modify(|current| *current = (*current).max(until))
+        .or_insert(until);
+}
+
+// Only background status reads share pauses. Explicit CLI operations stay independent.
+struct TeaRead<'a> {
+    tea: &'a Tea<'a>,
+    status_host: Option<&'a str>,
 }
 
 fn normalized(host: &str) -> String {
@@ -99,12 +173,39 @@ impl Tea<'_> {
     }
 
     pub(crate) fn json<T: DeserializeOwned>(&self, args: &[&str]) -> Result<T, String> {
+        TeaRead {
+            tea: self,
+            status_host: None,
+        }
+        .json(args)
+    }
+
+    pub(crate) fn api<T: DeserializeOwned>(&self, login: &str, path: &str) -> Result<T, String> {
+        TeaRead {
+            tea: self,
+            status_host: None,
+        }
+        .api(login, path)
+    }
+}
+
+impl TeaRead<'_> {
+    fn json<T: DeserializeOwned>(&self, args: &[&str]) -> Result<T, String> {
+        if let Some(host) = self.status_host {
+            assert_status_host_available(host)?;
+        }
         let out = self
+            .tea
             .run(args)
             .map_err(|e| format!("tea {} failed: {e}", args[0]))?;
         // tea can exit successfully on HTTP errors and write headers to either stream.
-        if let Some(code) = http_status(&out).filter(|code| !(200..300).contains(code)) {
-            return Err(format!("Gitea API returned HTTP {code}"));
+        if let Some(error) = http_error(&out) {
+            if let Some(host) = self.status_host.filter(|_| error.rate_limited) {
+                pause_status_host(host, error.retry_after);
+            }
+            if let Some(code) = error.status {
+                return Err(format!("Gitea API returned HTTP {code}"));
+            }
         }
         if !out.success {
             return Err(format!("tea {} failed", args[0]));
@@ -206,7 +307,7 @@ impl Pull {
     }
 }
 
-impl Tea<'_> {
+impl TeaRead<'_> {
     fn current(
         &self,
         login: &str,
@@ -538,7 +639,7 @@ fn approval_checks(
         .collect()
 }
 
-impl Tea<'_> {
+impl TeaRead<'_> {
     fn combined(&self, login: &str, path: &str, sha: &str) -> Value {
         self.api(login, &format!("{path}/commits/{}/status", encode(sha)))
             .unwrap_or_default()
@@ -568,7 +669,9 @@ impl Tea<'_> {
         }
         matching
     }
+}
 
+impl Tea<'_> {
     pub(super) fn check_details(
         &self,
         host: &str,
@@ -579,6 +682,10 @@ impl Tea<'_> {
             return Err("Gitea getCheckDetails requires repoOwner and repoName".into());
         };
         let login = self.login(host).map_err(|_| "Gitea login unavailable")?;
+        let read = TeaRead {
+            tea: self,
+            status_host: None,
+        };
         let path = repo_path(owner, repo);
         let number = match request.change_request_number {
             Some(number) => number,
@@ -597,7 +704,7 @@ impl Tea<'_> {
                     .as_deref()
                     .and_then(|s| s.split_once('/'))
                     .ok_or("Invalid Gitea origin")?;
-                self.current(
+                read.current(
                     &login,
                     &repo_path(origin_owner, origin_repo),
                     origin_owner,
@@ -608,13 +715,13 @@ impl Tea<'_> {
                 .number
             }
         };
-        let view = self.view(number)?;
+        let view = read.view(number)?;
         let sha = view["headSha"]
             .as_str()
             .filter(|s| !s.is_empty())
             .ok_or_else(|| format!("Gitea pull request #{number} did not include a head SHA"))?;
         if let Some(id) = request.check_run_id {
-            let combined = self.combined(&login, &path, sha);
+            let combined = read.combined(&login, &path, sha);
             if let Some(status) = combined["statuses"]
                 .as_array()
                 .and_then(|entries| entries.iter().find(|entry| entry["id"] == id))
@@ -626,7 +733,7 @@ impl Tea<'_> {
             .workflow_run_id
             .or(request.check_run_id)
             .ok_or("Missing check ID")?;
-        let tasks = self.tasks(&login, &path, sha);
+        let tasks = read.tasks(&login, &path, sha);
         let task = tasks
             .iter()
             .find(|task| task["id"] == id)
@@ -643,7 +750,9 @@ impl Tea<'_> {
         }
         Ok(out.stdout)
     }
+}
 
+impl TeaRead<'_> {
     fn checks(&self, login: &str, path: &str, sha: &str) -> Vec<PullRequestCheck> {
         let combined = self.combined(login, path, sha);
         let statuses = combined["statuses"]
@@ -740,11 +849,20 @@ pub(super) fn poll_status(
     facts: &GitFacts,
 ) -> (ForgeSnapshot, Option<Option<String>>) {
     let tea = Tea { program, cwd };
-    let login = match tea.login(host) {
+    let mut snapshot = ForgeSnapshot::new(ForgeAuthState::Authenticated, Some(brand.into()));
+    let host = normalized(host);
+    if let Err(error) = assert_status_host_available(&host) {
+        snapshot.error = Some(error);
+        return (snapshot, None);
+    }
+    let login = match tea.login(&host) {
         Ok(name) => name,
         Err(auth) => return (ForgeSnapshot::new(auth, Some(brand.into())), None),
     };
-    let mut snapshot = ForgeSnapshot::new(ForgeAuthState::Authenticated, Some(brand.into()));
+    let tea = TeaRead {
+        tea: &tea,
+        status_host: Some(&host),
+    };
     let project = facts
         .remote_url
         .as_deref()
@@ -758,6 +876,12 @@ pub(super) fn poll_status(
     match tea.current(&login, &path, owner, facts, default) {
         Ok(pr) => snapshot.pull_request = pr.map(|p| tea.status(&login, p, (owner, repo))),
         Err(e) => snapshot.error = Some(e),
+    }
+    // Optional metadata and check reads normally tolerate errors, except a host pause.
+    if let Err(error) = assert_status_host_available(&host) {
+        snapshot.error = Some(error);
+        snapshot.pull_request = None;
+        return (snapshot, None);
     }
     (
         snapshot,
@@ -773,7 +897,11 @@ pub(super) fn checkout_target(
     supplied: Option<&str>,
 ) -> Result<ChangeRequestCheckoutTarget, String> {
     let tea = Tea { program, cwd };
-    let view = tea.view(number)?;
+    let view = TeaRead {
+        tea: &tea,
+        status_host: None,
+    }
+    .view(number)?;
     let (owner, repo) = view["url"]
         .as_str()
         .and_then(identity)
@@ -839,6 +967,43 @@ pub(super) fn checkout_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn paused_status_read_skips_tea_and_honors_retry_after() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("tea");
+        fs::write(&program, "#!/bin/sh\necho called >> calls\nprintf 'HTTP/1.1 429 Too Many Requests\\nrEtRy-AfTeR: 123\\n\\n'\n").unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let host = "status-pause-387.example";
+        let tea = Tea {
+            program: &program,
+            cwd: dir.path(),
+        };
+        let read = TeaRead {
+            tea: &tea,
+            status_host: Some(host),
+        };
+        let start = Instant::now();
+        assert!(
+            read.api::<Value>("login", "/repos/o/r")
+                .unwrap_err()
+                .contains("429")
+        );
+        let until = STATUS_PAUSES.lock().unwrap()[host];
+        assert!(until >= start + Duration::from_secs(123));
+        assert!(until <= Instant::now() + Duration::from_secs(123));
+        assert!(
+            read.api::<Value>("login", "/repos/o/r")
+                .unwrap_err()
+                .contains("rate limit")
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("calls")).unwrap(),
+            "called\n"
+        );
+    }
 
     #[test]
     fn waiting_fork_run_requires_approval_before_tasks_exist() {

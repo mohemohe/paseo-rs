@@ -12,7 +12,7 @@ use std::time::Duration;
 use paseo_core::atomic_file::write_json_file_atomic;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, oneshot, watch};
+use tokio::sync::{Mutex, Semaphore, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, sleep_until};
 use tracing::warn;
@@ -68,7 +68,7 @@ pub(crate) trait ChangeRequestFetcher: Send + Sync + 'static {
     fn fetch_known(
         &self,
         cr: &ResolvedChangeRequest,
-        _seen: Arc<HashSet<String>>,
+        _seen: Option<Arc<HashSet<String>>>,
     ) -> BoxFuture<'_, Result<ChangeRequestSnapshotData, String>> {
         self.fetch(cr)
     }
@@ -172,6 +172,7 @@ type Reply = oneshot::Sender<Result<Value, String>>;
 #[derive(Default)]
 struct State {
     groups: Groups,
+    poll_slots: HashMap<String, Weak<Semaphore>>,
     workers: HashMap<String, Worker>,
     closed: bool,
     recovery_failed: bool,
@@ -193,6 +194,20 @@ struct Registration {
 }
 
 impl State {
+    fn slots_for(&mut self, url: &str) -> Arc<Semaphore> {
+        let host = paseo_core::http_url::parse_http_url(url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .unwrap_or_default();
+        if let Some(slots) = self.poll_slots.get(&host).and_then(Weak::upgrade) {
+            return slots;
+        }
+        self.poll_slots.retain(|_, slots| slots.strong_count() > 0);
+        let slots = Arc::new(Semaphore::new(2));
+        self.poll_slots.insert(host, Arc::downgrade(&slots));
+        slots
+    }
+
     fn check_open(&self) -> Result<(), String> {
         if self.closed {
             Err(CLOSED.into())
@@ -438,9 +453,10 @@ impl ChangeRequestWatches {
         state: &'a mut State,
         cr: ResolvedChangeRequest,
     ) -> &'a mut Worker {
+        let slots = state.slots_for(&cr.url);
         state.workers.entry(cr.url.clone()).or_insert_with(|| {
             let (wake, changes) = watch::channel(());
-            let task = tokio::spawn(Self::observe(Arc::downgrade(self), cr, changes));
+            let task = tokio::spawn(Self::observe(Arc::downgrade(self), cr, slots, changes));
             Worker {
                 wake,
                 task,
@@ -452,6 +468,7 @@ impl ChangeRequestWatches {
     async fn observe(
         service: Weak<Self>,
         cr: ResolvedChangeRequest,
+        slots: Arc<Semaphore>,
         mut wake: watch::Receiver<()>,
     ) {
         let mut initial = true;
@@ -490,14 +507,15 @@ impl ChangeRequestWatches {
                     return std::future::pending().await;
                 }
                 sleep(delay).await;
-                if !registering {
-                    while let Some(until) = fetcher.paused_until(&cr) {
+                loop {
+                    let permit = slots.acquire().await.expect("poll semaphore stays open");
+                    if !registering && let Some(until) = fetcher.paused_until(&cr) {
+                        drop(permit);
                         sleep_until(until).await;
+                        continue;
                     }
+                    return fetcher.fetch_known(&cr, seen.map(Arc::new)).await;
                 }
-                fetcher
-                    .fetch_known(&cr, Arc::new(seen.unwrap_or_default()))
-                    .await
             };
             tokio::pin!(read);
             loop {
@@ -684,4 +702,20 @@ impl ChangeRequestWatches {
             self.rewrite(&mut state).await;
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn poll_slots_limit_each_host_independently() {
+    let mut state = State::default();
+    let first = state.slots_for("https://a.example/o/r/pulls/1");
+    let second = state.slots_for("https://a.example/o/r/pulls/2");
+    let third = state.slots_for("https://a.example/o/other/pulls/3");
+    let other = state.slots_for("https://b.example/o/r/pulls/1");
+    let one = first.try_acquire().unwrap();
+    let _two = second.try_acquire().unwrap();
+    assert!(third.try_acquire().is_err());
+    let _independent = other.try_acquire().unwrap();
+    drop(one);
+    let _next = third.try_acquire().unwrap();
 }
