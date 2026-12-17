@@ -4,14 +4,14 @@ pub(crate) mod listeners;
 mod session;
 pub(crate) mod ticket_store;
 
-use super::DaemonServices;
+use super::{DaemonServices, password::PasswordStore};
 use crate::{integrations::NetworkInterfaces, router::SessionContext};
 use detection::Tailnet;
 use listeners::Manager;
 use paseo_core::{ListenTarget, parse_listen_string, split_listen};
 use paseo_protocol::{
-    DaemonTailscaleSetRequestPayload, DaemonTailscaleSetResponsePayload, ExtraListener,
-    SessionOutboundMessage as Response, TailscaleStatus,
+    DaemonPermission, DaemonTailscaleSetRequestPayload, DaemonTailscaleSetResponsePayload,
+    ExtraListener, SessionOutboundMessage as Response, TailscaleStatus,
 };
 use std::{net::SocketAddr, sync::Arc, time::SystemTime};
 use ticket_store::{Identity, TicketStore};
@@ -73,6 +73,56 @@ impl ListenerReload<'_> {
         payload.applied_paths.push("daemon.listen".into());
         payload.applied_paths.sort();
         (removed, disconnect)
+    }
+}
+
+pub(crate) struct TunnelAccess<'a> {
+    pub(crate) ceiling: Option<&'a [DaemonPermission]>,
+    pub(crate) unprotected_permissions: &'a [DaemonPermission],
+    pub(crate) password_unset: bool,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct ListenerCheck {
+    listeners: Arc<Manager>,
+    password: Option<Arc<PasswordStore>>,
+    unprotected_permissions: Vec<DaemonPermission>,
+}
+
+impl ListenerCheck {
+    fn new(
+        listeners: Arc<Manager>,
+        password: Arc<PasswordStore>,
+        unprotected_permissions: Vec<DaemonPermission>,
+    ) -> Self {
+        Self {
+            listeners,
+            password: Some(password),
+            unprotected_permissions,
+        }
+    }
+
+    pub(super) async fn owns(&self, host: &str, port: u16) -> std::io::Result<bool> {
+        if !self.listeners.has_port(port) {
+            return Ok(false);
+        }
+        let host = host.trim_matches(['[', ']']);
+        let addresses: Vec<_> = tokio::net::lookup_host((host, port)).await?.collect();
+        Ok(self.listeners.owns_destination(&addresses))
+    }
+
+    /// Whether a connection limited to `permissions` would gain permissions by
+    /// reaching a daemon listener while it is admitted as Unprotected.
+    pub(super) fn exposes_privilege(&self, permissions: &[DaemonPermission]) -> bool {
+        let password_unset = self
+            .password
+            .as_ref()
+            .is_none_or(|store| store.hash().is_none());
+        password_unset
+            && !self
+                .unprotected_permissions
+                .iter()
+                .all(|permission| permissions.contains(permission))
     }
 }
 
@@ -150,6 +200,18 @@ impl Network {
         }
         let (sender, receiver) = mpsc::channel(32);
         self.listeners.sender.set(sender).expect("one accept loop");
+        services
+            .workspace
+            .tunnels()
+            .set_listener_check(ListenerCheck::new(
+                self.listeners.clone(),
+                Arc::clone(&services.password),
+                services
+                    .server_info()
+                    .permissions
+                    .clone()
+                    .unwrap_or_default(),
+            ));
         self.changes.lock().await.startup = listen.to_owned();
         for address in extras {
             self.listeners.add(address).await;
@@ -311,4 +373,50 @@ fn updated_listen(
         entries.extend(extras);
     }
     Ok(entries.join(","))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store(password: Option<&str>, home: &std::path::Path) -> Arc<PasswordStore> {
+        if let Some(password) = password {
+            let hash = paseo_core::auth::bcrypt_hash(password, 4).unwrap();
+            std::fs::write(
+                home.join("config.json"),
+                serde_json::json!({"daemon":{"auth":{"password":hash}}}).to_string(),
+            )
+            .unwrap();
+        }
+        Arc::new(PasswordStore::load(home, None).unwrap())
+    }
+
+    #[test]
+    fn self_listener_check_only_blocks_when_unprotected_without_full_permissions() {
+        let all = vec![
+            DaemonPermission::DaemonRead,
+            DaemonPermission::DaemonManage,
+            DaemonPermission::TunnelManage,
+            DaemonPermission::AccessManage,
+            DaemonPermission::WorkspaceRead,
+            DaemonPermission::WorkspaceWrite,
+            DaemonPermission::WorkspaceManage,
+            DaemonPermission::AutomationManage,
+            DaemonPermission::HubExecute,
+        ];
+        let home = tempfile::tempdir().unwrap();
+        let unprotected = ListenerCheck::new(Arc::default(), store(None, home.path()), all.clone());
+        assert!(unprotected.exposes_privilege(&[DaemonPermission::TunnelManage]));
+        assert!(unprotected.exposes_privilege(&[DaemonPermission::WorkspaceWrite]));
+        assert!(!unprotected.exposes_privilege(&all));
+
+        let protected_home = tempfile::tempdir().unwrap();
+        let protected = ListenerCheck::new(
+            Arc::default(),
+            store(Some("secret"), protected_home.path()),
+            all.clone(),
+        );
+        assert!(!protected.exposes_privilege(&[DaemonPermission::TunnelManage]));
+        assert!(!protected.exposes_privilege(&all));
+    }
 }

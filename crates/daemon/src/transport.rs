@@ -1632,8 +1632,22 @@ pub(crate) async fn run_session(
                     && let WireFrame::Text(text) = &frame
                     && let Ok(paseo_protocol::TunnelMessage::Hello { ticket }) = serde_json::from_str(text)
                 {
-                    services.network.run_tunnel(&ticket, server_info.permissions.as_deref(),
-                        &mut reader, &outbound, shutdown_rx, disconnect_watch).await;
+                    services.network.run_tunnel(
+                        &ticket,
+                        crate::services::network_tunnel::TunnelAccess {
+                            ceiling: server_info.permissions.as_deref(),
+                            unprotected_permissions: services
+                                .server_info()
+                                .permissions
+                                .as_deref()
+                                .unwrap_or_default(),
+                            password_unset: !services.password.configured(),
+                        },
+                        &mut reader,
+                        &outbound,
+                        shutdown_rx,
+                        disconnect_watch,
+                    ).await;
                     break;
                 }
                 let keep_open = match connection.decoder.push(frame) {

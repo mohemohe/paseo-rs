@@ -1,4 +1,4 @@
-use super::{Network, destination_policy};
+use super::{Network, TunnelAccess, destination_policy, listeners::Manager};
 use crate::router::OutboundSender;
 use futures_util::{Stream, StreamExt, future::BoxFuture};
 use paseo_protocol::{
@@ -13,6 +13,7 @@ use std::{
     future::poll_fn,
     io,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
     time::{Duration, SystemTime},
 };
@@ -39,7 +40,7 @@ impl Network {
     pub(crate) async fn run_tunnel<E>(
         &self,
         ticket: &str,
-        ceiling: Option<&[DaemonPermission]>,
+        access: TunnelAccess<'_>,
         reader: &mut (impl Stream<Item = Result<Message, E>> + Unpin),
         out: &OutboundSender,
         mut shutdown: watch::Receiver<bool>,
@@ -53,6 +54,7 @@ impl Network {
         let identity = tickets.redeem(ticket, now);
         drop(tickets);
         let write = DaemonPermission::WorkspaceWrite;
+        let mut block_self_listener = false;
         let failure = match identity {
             None => Some((
                 "invalid_ticket",
@@ -60,7 +62,7 @@ impl Network {
             )),
             Some(id)
                 if !id.permissions.contains(&write)
-                    || ceiling.is_some_and(|p| !p.contains(&write)) =>
+                    || access.ceiling.is_some_and(|p| !p.contains(&write)) =>
             {
                 Some((
                     "unauthorized",
@@ -68,6 +70,7 @@ impl Network {
                 ))
             }
             Some(id) => {
+                block_self_listener = blocks_self_listener(&id.permissions, access);
                 tracing::debug!(principal = %id.principal_id, session = id.session_id, "Opening network tunnel");
                 None
             }
@@ -89,7 +92,7 @@ impl Network {
         if !out.send_text(serde_json::to_string(&ready).unwrap()).await {
             return;
         }
-        let mut session = Session::new(out, DEFAULTS);
+        let mut session = Session::new(out, DEFAULTS, self.listeners.clone(), block_self_listener);
         tokio::select! {
             _ = shutdown.changed() => {
                 out.send_close(1001, "Server shutting down").await;
@@ -113,6 +116,16 @@ impl Network {
 type Failure = (Reason, String);
 type SessionResult = Result<(), (u16, String)>;
 
+fn blocks_self_listener(permissions: &[DaemonPermission], access: TunnelAccess<'_>) -> bool {
+    let restricted = |candidate: &[DaemonPermission]| {
+        !access
+            .unprotected_permissions
+            .iter()
+            .all(|permission| candidate.contains(permission))
+    };
+    access.password_unset && (restricted(permissions) || access.ceiling.is_some_and(restricted))
+}
+
 fn socket_error(err: io::Error) -> Failure {
     use io::ErrorKind::*;
     let reason = match err.kind() {
@@ -125,8 +138,20 @@ fn socket_error(err: io::Error) -> Failure {
     (reason, err.to_string())
 }
 
-async fn dial(host: String, port: u16, timeout: Duration) -> Result<TcpStream, Failure> {
+async fn dial(
+    host: String,
+    port: u16,
+    timeout: Duration,
+    listeners: Arc<Manager>,
+    block_self_listener: bool,
+) -> Result<TcpStream, Failure> {
     let addresses = destination_policy::resolve(&host, port).await?;
+    if block_self_listener && listeners.owns_destination(&addresses) {
+        return Err((
+            Reason::PolicyDenied,
+            "Daemon listener is blocked by tunnel policy".into(),
+        ));
+    }
     let deadline = Instant::now() + timeout;
     let mut last = (Reason::InternalError, "No addresses to dial".into());
     for address in addresses {
@@ -206,10 +231,23 @@ enum Event {
 }
 
 impl Channel {
-    fn new(id: u32, host: String, port: u16, timeout: Duration) -> Self {
+    fn new(
+        id: u32,
+        host: String,
+        port: u16,
+        timeout: Duration,
+        listeners: Arc<Manager>,
+        block_self_listener: bool,
+    ) -> Self {
         Self {
             id,
-            socket: Socket::Connecting(Box::pin(dial(host, port, timeout))),
+            socket: Socket::Connecting(Box::pin(dial(
+                host,
+                port,
+                timeout,
+                listeners,
+                block_self_listener,
+            ))),
             window: Window::new(STREAM_WINDOW),
             upload: VecDeque::new(),
             download: VecDeque::new(),
@@ -277,6 +315,8 @@ struct Session<'a> {
     out: &'a OutboundSender,
     streams: Vec<Channel>,
     next_stream: usize,
+    listeners: Arc<Manager>,
+    block_self_listener: bool,
     connection: Window,
     timeouts: Timeouts,
 }
@@ -313,11 +353,18 @@ async fn reject(
 }
 
 impl<'a> Session<'a> {
-    fn new(out: &'a OutboundSender, timeouts: Timeouts) -> Self {
+    fn new(
+        out: &'a OutboundSender,
+        timeouts: Timeouts,
+        listeners: Arc<Manager>,
+        block_self_listener: bool,
+    ) -> Self {
         Self {
             out,
             streams: Vec::new(),
             next_stream: 0,
+            listeners,
+            block_self_listener,
             connection: Window::new(CONNECTION_WINDOW),
             timeouts,
         }
@@ -464,8 +511,14 @@ impl<'a> Session<'a> {
                     )
                     .await;
                 }
-                self.streams
-                    .push(Channel::new(id, host, port, self.timeouts.connect));
+                self.streams.push(Channel::new(
+                    id,
+                    host,
+                    port,
+                    self.timeouts.connect,
+                    self.listeners.clone(),
+                    self.block_self_listener,
+                ));
             }
             Close { .. } => {
                 if let Some(i) = index {
@@ -541,6 +594,49 @@ mod tests {
     use super::*;
     use crate::router::{OutboundFrame, outbound_channel};
 
+    const ALL_PERMISSIONS: &[DaemonPermission] = &[
+        DaemonPermission::DaemonRead,
+        DaemonPermission::DaemonManage,
+        DaemonPermission::TunnelManage,
+        DaemonPermission::AccessManage,
+        DaemonPermission::WorkspaceRead,
+        DaemonPermission::WorkspaceWrite,
+        DaemonPermission::WorkspaceManage,
+        DaemonPermission::AutomationManage,
+        DaemonPermission::HubExecute,
+    ];
+
+    #[test]
+    fn self_listener_policy_requires_unprotected_password_and_narrow_permissions() {
+        let access = |ceiling: Option<&'static [DaemonPermission]>, password_unset| TunnelAccess {
+            ceiling,
+            unprotected_permissions: ALL_PERMISSIONS,
+            password_unset,
+        };
+        let write = &[DaemonPermission::WorkspaceWrite];
+        assert!(blocks_self_listener(
+            write,
+            access(Some(ALL_PERMISSIONS), true)
+        ));
+        assert!(!blocks_self_listener(
+            write,
+            access(Some(ALL_PERMISSIONS), false)
+        ));
+        assert!(!blocks_self_listener(
+            ALL_PERMISSIONS,
+            access(Some(ALL_PERMISSIONS), true)
+        ));
+        assert!(!blocks_self_listener(ALL_PERMISSIONS, access(None, true)));
+        assert!(blocks_self_listener(
+            ALL_PERMISSIONS,
+            access(Some(write), true)
+        ));
+        assert!(!blocks_self_listener(
+            ALL_PERMISSIONS,
+            access(Some(write), false)
+        ));
+    }
+
     #[tokio::test]
     async fn idle_timeout() {
         let (_cancel, rx) = watch::channel(false);
@@ -552,6 +648,8 @@ mod tests {
                 check: Duration::from_millis(5),
                 ..DEFAULTS
             },
+            Default::default(),
+            false,
         );
         let mut input = futures_util::stream::pending::<Result<Message, ()>>();
         assert_eq!(
@@ -564,10 +662,19 @@ mod tests {
     async fn busy_stream_yields_to_open() {
         let (_cancel, rx) = watch::channel(false);
         let (out, _messages) = outbound_channel(4, rx);
-        let mut session = Session::new(&out, DEFAULTS);
+        let mut session = Session::new(&out, DEFAULTS, Default::default(), false);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let channel = |id| Channel::new(id, addr.ip().to_string(), addr.port(), DEFAULTS.connect);
+        let channel = |id| {
+            Channel::new(
+                id,
+                addr.ip().to_string(),
+                addr.port(),
+                DEFAULTS.connect,
+                Default::default(),
+                false,
+            )
+        };
         let mut busy = channel(1);
         busy.socket = Socket::Open(TcpStream::connect(addr).await.unwrap());
         busy.download.extend(b"abc");
@@ -588,18 +695,42 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let accept = tokio::spawn(async move { listener.accept().await.unwrap() });
-        let socket = dial(addr.ip().to_string(), addr.port(), DEFAULTS.connect)
-            .await
-            .unwrap();
+        let socket = dial(
+            addr.ip().to_string(),
+            addr.port(),
+            DEFAULTS.connect,
+            Default::default(),
+            false,
+        )
+        .await
+        .unwrap();
         drop(socket);
         accept.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dial_blocked_self_listener_is_denied() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let listeners = Arc::new(Manager::new(Some(addr)));
+        let failure = dial(
+            addr.ip().to_string(),
+            addr.port(),
+            DEFAULTS.connect,
+            listeners,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(failure.0, Reason::PolicyDenied);
+        assert_eq!(failure.1, "Daemon listener is blocked by tunnel policy");
     }
 
     #[tokio::test]
     async fn reserve_before_dns() {
         let (_cancel, rx) = watch::channel(false);
         let (out, mut messages) = outbound_channel(4, rx);
-        let mut session = Session::new(&out, DEFAULTS);
+        let mut session = Session::new(&out, DEFAULTS, Default::default(), false);
         let open = |stream_id| Frame {
             stream_id,
             flags: 0,
@@ -636,7 +767,14 @@ mod tests {
         let (mut peer, _) = listener.accept().await.unwrap();
         peer.write_all(b"abcdef").await.unwrap();
         peer.shutdown().await.unwrap();
-        let mut stream = Channel::new(1, "localhost".into(), 80, DEFAULTS.connect);
+        let mut stream = Channel::new(
+            1,
+            "localhost".into(),
+            80,
+            DEFAULTS.connect,
+            Default::default(),
+            false,
+        );
         stream.socket = Socket::Open(client);
         stream.window.send = 3;
         let mut buffer = [0; 16];

@@ -661,6 +661,43 @@ async fn live_tailnet_listener_requires_daemon_password() {
 }
 
 #[tokio::test]
+async fn restricted_connection_cannot_dial_daemon_listener() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = start(home.path()).await;
+    let mut restricted = Client::connect(&daemon, Some(json!(["workspace.write"]))).await;
+    let (mut socket, response) = handshake(&daemon, &ticket(&mut restricted).await).await;
+    assert_eq!(response, ready());
+    let addr = daemon.local_addr();
+    for (id, host) in [
+        (1, addr.ip().to_string()),
+        (2, "::1".into()),
+        (3, "localhost".into()),
+    ] {
+        send(
+            &mut socket,
+            id,
+            Payload::Open {
+                host,
+                port: addr.port(),
+            },
+        )
+        .await;
+        let frame = receive(&mut socket, id).await;
+        assert!(
+            matches!(
+                &frame,
+                Payload::Close {
+                    reason: CloseReason::PolicyDenied,
+                    message: Some(message),
+                } if message == "Daemon listener is blocked by tunnel policy"
+            ),
+            "{frame:?}"
+        );
+    }
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn both_tunnel_paths_allow_configured_extra_listener() {
     use paseo_daemon::integrations::{FakeTunnelProvider, TunnelEvent};
     use paseo_protocol::TunnelAvailability;

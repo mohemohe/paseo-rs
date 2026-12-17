@@ -154,7 +154,9 @@ async fn providers_and_observed_lifecycle() {
 async fn allows_daemon_listener_target() {
     let home = tempfile::tempdir().unwrap();
     let (daemon, fake) = start_tunnels(home.path()).await;
-    let mut client = Client::connect(&daemon, Some(json!(["tunnel.manage"]))).await;
+    // Only a connection that already holds every permission an Unprotected
+    // connection receives may expose the daemon's own listener.
+    let mut client = Client::connect(&daemon, None).await;
     let port = daemon.local_addr().port();
     for (index, host) in [daemon.local_addr().ip().to_string(), "localhost".into()]
         .into_iter()
@@ -171,6 +173,31 @@ async fn allows_daemon_listener_target() {
         assert_eq!(opened["exposure"]["target"]["port"], port);
     }
     assert_eq!(fake.opens().len(), 2);
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn rejects_restricted_connection_daemon_listener_target() {
+    let home = tempfile::tempdir().unwrap();
+    let (daemon, fake) = start_tunnels(home.path()).await;
+    let mut client = Client::connect(&daemon, Some(json!(["tunnel.manage"]))).await;
+    let port = daemon.local_addr().port();
+    for (index, host) in [daemon.local_addr().ip().to_string(), "localhost".into()]
+        .into_iter()
+        .enumerate()
+    {
+        let mut request = open();
+        request["host"] = json!(host);
+        request["port"] = json!(port);
+        request["id"] = json!(format!("restricted-{index}"));
+        let error = client.request(request, "rpc_error").await;
+        assert_eq!(error["code"], "invalid_target");
+        assert_eq!(
+            error["error"],
+            "Tunnel target must not be the daemon's own listener"
+        );
+    }
+    assert!(fake.opens().is_empty());
     daemon.shutdown().await.unwrap();
 }
 
