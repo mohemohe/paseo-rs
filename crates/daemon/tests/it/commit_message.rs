@@ -388,6 +388,13 @@ struct SettingsFifo {
     /// later successful read cannot hide an earlier one that blocked the worker.
     all_worker_free: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    /// Set just before the writer thread calls open(2) on the FIFO.
+    writer_entering_open: Arc<AtomicBool>,
+    /// Set once the writer thread's open(2) call returns.
+    writer_open_returned: Arc<AtomicBool>,
+    /// Set when the writer's open(2) returned after stop was requested, showing
+    /// that the stop released an open blocked on the FIFO.
+    writer_released_by_stop: Arc<AtomicBool>,
     writer: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -465,17 +472,27 @@ fn settings_fifo(dir: &Path, contents: &'static str) -> SettingsFifo {
     let reads_flag = reads.clone();
     let flag = all_worker_free.clone();
     let stop_flag = stop.clone();
+    let entering_open = Arc::new(AtomicBool::new(false));
+    let open_returned = Arc::new(AtomicBool::new(false));
+    let released_by_stop = Arc::new(AtomicBool::new(false));
+    let entering_flag = entering_open.clone();
+    let returned_flag = open_returned.clone();
+    let released_flag = released_by_stop.clone();
     let handle = tokio::runtime::Handle::current();
     let fifo = path.clone();
     let writer = std::thread::spawn(move || {
         use std::io::Write;
         let next = fifo.with_file_name("settings-next.json");
         while !stop_flag.load(Ordering::SeqCst) {
+            entering_flag.store(true, Ordering::SeqCst);
             // Opening for writing blocks until the daemon opens the read end.
             let Ok(mut file) = fs::OpenOptions::new().write(true).open(&fifo) else {
+                returned_flag.store(true, Ordering::SeqCst);
                 return;
             };
+            returned_flag.store(true, Ordering::SeqCst);
             if stop_flag.load(Ordering::SeqCst) {
+                released_flag.store(true, Ordering::SeqCst);
                 return;
             }
             reads_flag.fetch_add(1, Ordering::SeqCst);
@@ -502,6 +519,9 @@ fn settings_fifo(dir: &Path, contents: &'static str) -> SettingsFifo {
         reads,
         all_worker_free,
         stop,
+        writer_entering_open: entering_open,
+        writer_open_returned: open_returned,
+        writer_released_by_stop: released_by_stop,
         writer: Some(writer),
     }
 }
@@ -536,6 +556,23 @@ async fn settings_fifo_stop_while_writer_blocks_in_open_leaves_regular_file() {
     let contents = r#"{"marker":"stopped"}"#;
     let fifo = settings_fifo(dir.path(), contents);
     let path = fifo.path.clone();
+    let entering_open = fifo.writer_entering_open.clone();
+    let open_returned = fifo.writer_open_returned.clone();
+    let released_by_stop = fifo.writer_released_by_stop.clone();
+    let enter_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !entering_open.load(Ordering::SeqCst) {
+        assert!(
+            std::time::Instant::now() < enter_deadline,
+            "settings FIFO writer never reached open(2)"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // Give the writer time to enter open(2) and block on the reader-less FIFO.
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        !open_returned.load(Ordering::SeqCst),
+        "settings FIFO writer was not blocked in open(2) before stop"
+    );
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let stopper = std::thread::spawn(move || {
         let mut fifo = fifo;
@@ -546,6 +583,14 @@ async fn settings_fifo_stop_while_writer_blocks_in_open_leaves_regular_file() {
         .recv_timeout(Duration::from_secs(5))
         .expect("settings FIFO stop hung with the writer blocked in open(2)");
     stopper.join().unwrap();
+    assert!(
+        released_by_stop.load(Ordering::SeqCst),
+        "settings FIFO writer's blocked open(2) was not released by stop"
+    );
+    assert!(
+        open_returned.load(Ordering::SeqCst),
+        "settings FIFO writer's open(2) never returned"
+    );
     let metadata = fs::metadata(&path).unwrap();
     assert!(
         metadata.file_type().is_file(),
@@ -566,16 +611,34 @@ async fn settings_fifo_stop_releases_reader_blocked_in_open() {
         reads: Arc::new(AtomicUsize::new(0)),
         all_worker_free: Arc::new(AtomicBool::new(true)),
         stop: Arc::new(AtomicBool::new(false)),
+        writer_entering_open: Arc::new(AtomicBool::new(false)),
+        writer_open_returned: Arc::new(AtomicBool::new(false)),
+        writer_released_by_stop: Arc::new(AtomicBool::new(false)),
         writer: None,
     };
     let reader_path = path.clone();
+    let (entering_tx, entering_rx) = std::sync::mpsc::channel();
     let (read_tx, read_rx) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
-        let text = fs::read_to_string(&reader_path).unwrap();
-        let _ = read_tx.send(text);
+        use std::io::Read;
+        use std::os::unix::fs::FileTypeExt;
+        let _ = entering_tx.send(());
+        let mut file = fs::File::open(&reader_path).unwrap();
+        let is_fifo = file
+            .metadata()
+            .expect("fstat on opened settings file")
+            .file_type()
+            .is_fifo();
+        let mut text = String::new();
+        file.read_to_string(&mut text).unwrap();
+        let _ = read_tx.send((text, is_fifo));
     });
-    // Give the reader time to block in open(2) on the writer-less FIFO.
-    std::thread::sleep(Duration::from_millis(200));
+    // Wait until the reader is about to enter open(2), then give it time to
+    // block on the writer-less FIFO before stopping.
+    entering_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("reader never reached open(2)");
+    std::thread::sleep(Duration::from_millis(150));
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let stopper = std::thread::spawn(move || {
         fifo.stop();
@@ -585,10 +648,14 @@ async fn settings_fifo_stop_releases_reader_blocked_in_open() {
         .recv_timeout(Duration::from_secs(5))
         .expect("settings FIFO stop hung");
     stopper.join().unwrap();
-    let text = read_rx
+    let (text, is_fifo) = read_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("reader stayed blocked after the settings FIFO stopped");
     reader.join().unwrap();
+    assert!(
+        is_fifo,
+        "reader opened the replacement regular file instead of the FIFO"
+    );
     assert_eq!(text, contents);
     let metadata = fs::metadata(&path).unwrap();
     assert!(

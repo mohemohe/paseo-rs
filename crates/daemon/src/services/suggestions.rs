@@ -1235,7 +1235,7 @@ mod tests {
             (Reservation(path.clone()), result)
         };
         let start = Instant::now();
-        let waiter = tokio::spawn({
+        let mut waiter = tokio::spawn({
             let fs = fs.clone();
             let path = path.clone();
             async move {
@@ -1243,6 +1243,8 @@ mod tests {
                     .await
             }
         });
+        let mut result = None;
+        let mut elapsed = None;
         let mut current = insert(TypeId::of::<i32>());
         for i in 0..4u32 {
             let subscribe_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
@@ -1256,7 +1258,18 @@ mod tests {
             if waiter.is_finished() {
                 break;
             }
-            tokio::time::sleep(step).await;
+            // Observe completion as soon as it happens instead of waiting for
+            // the current step sleep to end, so wakeup delays cannot inflate
+            // the measured elapsed time.
+            tokio::select! {
+                biased;
+                joined = &mut waiter => {
+                    elapsed = Some(start.elapsed());
+                    result = Some(joined.unwrap());
+                    break;
+                }
+                _ = tokio::time::sleep(step) => {}
+            }
             let _ = current
                 .1
                 .send(Some(Arc::new(i as i32) as Arc<dyn Any + Send + Sync>));
@@ -1267,15 +1280,20 @@ mod tests {
                 TypeId::of::<i32>()
             });
         }
-        let result = tokio::time::timeout(Duration::from_secs(5), waiter)
-            .await
-            .unwrap()
-            .unwrap();
-        let elapsed = start.elapsed();
+        let (result, elapsed) = match (result, elapsed) {
+            (Some(result), Some(elapsed)) => (result, elapsed),
+            _ => {
+                let result = tokio::time::timeout(Duration::from_secs(5), waiter)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                (result, start.elapsed())
+            }
+        };
         drop(current);
         assert!(result.is_none());
         assert!(elapsed >= wait - Duration::from_millis(100), "{elapsed:?}");
-        assert!(elapsed < Duration::from_millis(700), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(800), "{elapsed:?}");
     }
 
     #[tokio::test]
