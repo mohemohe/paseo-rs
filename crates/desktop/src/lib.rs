@@ -31,6 +31,7 @@ pub mod i18n;
 pub mod icons;
 mod import_session;
 mod import_session_view;
+pub mod internal_link;
 mod live;
 mod locale_time;
 mod model_browser;
@@ -418,7 +419,16 @@ pub fn start_with(
         }
         return Ok(());
     }
-    let (home, rune_args) = home_override_from_args(args)?;
+    let (home, mut rune_args) = home_override_from_args(args)?;
+    let mut pending_agent_link = None;
+    rune_args.retain(|arg| {
+        if let Some(link) = internal_link::parse_agent_link(arg) {
+            pending_agent_link = Some(link);
+            false
+        } else {
+            true
+        }
+    });
     daemon_host::install(host)?;
     HOME_OVERRIDE
         .set(home)
@@ -437,7 +447,18 @@ pub fn start_with(
         load_shell_env(&rune_args);
         // Dynamic Rune windows otherwise keep the event loop alive after the
         // primary (which owns any managed daemon) closes.
-        browser_tabs::install(live_app(), State::default).on_close(|_, tx| tx.quit())
+        browser_tabs::install(live_app(), move || {
+            let mut state = State::default();
+            state.pending_agent_link = pending_agent_link;
+            state
+        })
+        .on_open_url(|state, url, _| {
+            if let Some(link) = internal_link::parse_agent_link(url) {
+                state.pending_agent_link = Some(link);
+                internal_link::resolve(state);
+            }
+        })
+        .on_close(|_, tx| tx.quit())
     };
     let app = if cfg!(debug_assertions) {
         app.args(rune_args)
@@ -454,6 +475,9 @@ fn live_app() -> App<State> {
     spec.poll = Some(|state, seconds, tx| {
         let loaded = state.projects_loaded;
         let changed = live::poll(state, seconds, tx);
+        if changed {
+            internal_link::resolve(state);
+        }
         // Projects can arrive independently, after the initial directory.
         if changed
             && state.projects_loaded

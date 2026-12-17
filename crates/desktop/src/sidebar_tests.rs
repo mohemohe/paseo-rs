@@ -3660,3 +3660,38 @@ fn peer_reconnect_retries_only_pending_once() {
     rt.frame(0.1);
     assert!(reads().is_empty());
 }
+
+#[test]
+fn pending_agent_link_waits_for_directory() {
+    let (mut state, _commands) = live_state();
+    let workspaces = std::mem::take(&mut state.workspaces);
+    state.server_info = Some(archive_server());
+    state.pending_agent_link =
+        crate::internal_link::parse_agent_link("paseo://h/host/agent/agent-review");
+    crate::internal_link::resolve(&mut state);
+    assert!(state.pending_agent_link.is_some());
+    state.replace_live_workspaces(workspaces);
+    crate::internal_link::resolve(&mut state);
+    assert_eq!(state.selected_workspace, "ws-paseo");
+    assert_eq!(state.selected_agent, "agent-review");
+    assert!(state.pending_agent_link.is_none());
+}
+
+#[test]
+fn foreign_agent_link_notifies_without_selecting_local_namesake() {
+    let (mut state, _commands) = live_state();
+    state.server_info = Some(archive_server());
+    state.directory_loaded = true;
+    state.selected_agent.clear();
+    state.pending_agent_link =
+        crate::internal_link::parse_agent_link("paseo://h/other/agent/agent-review");
+    crate::internal_link::resolve(&mut state);
+    assert!(state.selected_agent.is_empty());
+    assert!(state.pending_agent_link.is_none());
+    let message = crate::i18n::tr(state.settings.lang(), "ホストが接続されていません");
+    let rt = runtime(state);
+    assert!(rt.accessibility_tree().nodes.iter().any(|(_, node)| {
+        node.author_id() == Some("sidebar-toast")
+            && node.label().is_some_and(|label| label.contains(message))
+    }));
+}
