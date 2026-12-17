@@ -849,6 +849,12 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 }
                 state.apply_remote_agent(server_id, agent_id, request_id, result);
             }
+            BridgeEvent::RemoteMessageSent {
+                server_id,
+                agent_id,
+                request_id,
+                result,
+            } => state.apply_remote_message_sent(server_id, agent_id, request_id, result),
             BridgeEvent::History {
                 request_id,
                 entries,

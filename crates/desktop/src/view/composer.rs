@@ -168,9 +168,10 @@ pub(crate) fn inactive_composer(
     let kit = theme::kit(t.dark);
     let view = composer::controls_view_for_agent(state, &owner.agent_id);
     let creating = state.compose.creating.contains_key(owner);
-    let width = chrome
-        .composer_toolbar
-        .map(|width| width - 2.0 * TOOLBAR_OVERHANG);
+    // Each pane's toolbar picks its density from its own width. Until its first layout,
+    // assume the most folded density rather than borrowing the focused composer's width.
+    let toolbar_width = Some(chrome.pane_toolbar_width(id).unwrap_or(0.0));
+    let width = toolbar_width.map(|width| width - 2.0 * TOOLBAR_OVERHANG);
     let draft = state.composer_text(owner);
     let empty = draft.is_empty();
     let placeholder = placeholder_with_hint(lang, width, false, "").0;
@@ -238,7 +239,7 @@ pub(crate) fn inactive_composer(
     boxed.push_child(toolbar(
         state,
         view.as_ref(),
-        chrome.composer_toolbar,
+        toolbar_width,
         t,
         &kit,
         layer,
@@ -2514,6 +2515,47 @@ mod tests {
             .unwrap();
         assert_eq!(claude.config.mode_id.as_deref(), Some("auto"));
         assert_eq!(claude.config.thinking_option_id.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn inactive_pane_toolbar_folds_to_its_own_width() {
+        use crate::composer::mock_agent_config;
+        use crate::state::PaneDirection::{Left, Right};
+
+        let mut state = State::default();
+        assert!(state.split_pane(Right));
+        assert!(state.focus_adjacent_pane(Left));
+        assert!(state.move_active_tab_to_adjacent_pane(Right));
+        state.agent_by_id_mut("agent-review").unwrap().config =
+            mock_agent_config("high", false, false);
+        assert_eq!(state.selected_agent, "agent-claude");
+        let group = match &state.selected_workspace_layout().unwrap().root {
+            crate::state::SplitNode::Group { id, .. } => *id,
+            _ => panic!("expected a split group"),
+        };
+        // Focus stays on the wide right pane while the left pane is much narrower.
+        assert!(state.resize_split(group, &[0.25, 0.75]));
+        assert_eq!(
+            state.selected_workspace_layout().unwrap().focused_pane_id,
+            1
+        );
+
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+
+        assert!(rt.find("pane-0-composer-toolbar").is_some());
+        assert!(rt.find("pane-0-composer-model").is_some());
+        assert!(
+            rt.find("pane-0-composer-thinking").is_none(),
+            "the narrow unfocused pane folds its thinking control"
+        );
+        assert!(
+            rt.find("pane-0-composer-mode").is_none(),
+            "the narrow unfocused pane folds its mode control"
+        );
+        assert!(rt.find("composer-thinking").is_some());
+        assert!(rt.find("composer-mode").is_some());
     }
 
     #[test]

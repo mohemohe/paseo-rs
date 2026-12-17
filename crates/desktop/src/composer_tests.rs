@@ -2270,6 +2270,50 @@ fn message_images_deduplicate_and_retry_after_disconnect() {
 }
 
 #[test]
+fn successful_image_fetch_replaces_a_failed_thumbnail() {
+    let (mut state, received) = live_state();
+    let path = "/shared/shot.png".to_owned();
+    let key = message_image_key(Some("peer"), &path);
+    let entries = [crate::state::TimelineEntry {
+        kind: TimelineKind::User,
+        images: vec![crate::timeline::MessageImage {
+            path: path.clone(),
+            id: "id".into(),
+            file_name: "shot.png".into(),
+        }],
+        ..Default::default()
+    }];
+    // The prefetch fails while the peer is offline and leaves a failed thumbnail.
+    load_message_thumbnails(&mut state, Some("peer"), &entries);
+    assert!(matches!(
+        drain(&received).as_slice(),
+        [BridgeCommand::FetchMessageImage { .. }]
+    ));
+    finish_message_image(&mut state, Some("peer"), path.clone(), None);
+    let thumbnail = &state.compose.message_thumbnails[&key];
+    assert!(thumbnail.image.as_ref().expect("fallback").wait().is_err());
+    assert!(thumbnail.failed());
+
+    // Once the peer is back, showing the image or opening it requests the failed key again.
+    load_message_thumbnails(&mut state, Some("peer"), &entries);
+    assert!(matches!(
+        drain(&received).as_slice(),
+        [BridgeCommand::FetchMessageImage { server_id: Some(server), path: requested }]
+            if server == "peer" && requested == &path
+    ));
+    open_message_image(&mut state, Some("peer"), path.clone());
+    finish_message_image(
+        &mut state,
+        Some("peer"),
+        path.clone(),
+        Some(include_bytes!("../tests/golden/default.png").to_vec()),
+    );
+    let thumbnail = &state.compose.message_thumbnails[&key];
+    assert!(thumbnail.image.as_ref().expect("image").wait().is_ok());
+    assert!(!thumbnail.failed());
+}
+
+#[test]
 fn message_image_cache_keys_include_the_server_id() {
     let (mut state, received) = live_state();
     let path = "/shared/shot.png".to_owned();
@@ -2356,6 +2400,11 @@ fn remote_user_image_requests_the_displayed_server_and_reads_its_thumbnail() {
         session,
         start_cursor: None,
         has_older: false,
+        loaded_older: false,
+        draft: rune::TextEdit::new(""),
+        sending: false,
+        send_request_id: 0,
+        send_error: None,
     });
     let mut rt = runtime(state);
     rt.frame(0.0);
@@ -2402,6 +2451,11 @@ fn remote_markdown_image_resolves_against_the_displayed_server() {
         session,
         start_cursor: None,
         has_older: false,
+        loaded_older: false,
+        draft: rune::TextEdit::new(""),
+        sending: false,
+        send_request_id: 0,
+        send_error: None,
     });
     let mut rt = runtime(state);
     rt.frame(0.0);

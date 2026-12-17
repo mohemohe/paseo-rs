@@ -126,6 +126,8 @@ pub(crate) struct Attention {
     visibility_changed: String,
     last_activity: String,
     focused: Option<FocusedAgent>,
+    /// Host that currently has a dedicated remote heartbeat connection.
+    remote_heartbeat: Option<String>,
     input_focused: bool,
     pending_focus: bool,
 
@@ -144,6 +146,7 @@ impl Default for Attention {
             visibility_changed: now.clone(),
             last_activity: now,
             focused: None,
+            remote_heartbeat: None,
             input_focused: false,
             pending_focus: false,
 
@@ -170,6 +173,7 @@ impl Attention {
     }
     pub(crate) fn disconnected(&mut self) {
         self.focused = None;
+        self.remote_heartbeat = None;
         self.next = None;
         self.clearing.clear();
         self.clearing_remote.clear();
@@ -192,15 +196,20 @@ impl ShownAgent<'_> {
 }
 
 fn shown(state: &State) -> Option<ShownAgent<'_>> {
-    if state.page != Page::Workspace || state.active_tab != ActiveTab::Agent {
+    if state.page != Page::Workspace {
         return None;
     }
+    // The workspace view replaces any tab with the remote agent panel whenever one is open
+    // (see view.rs), including when the active tab is an archived agent.
     if let Some(view) = &state.remote_agent {
         return Some(ShownAgent {
             server_id: Some(view.server_id.as_str()),
             agent_id: view.agent_id.as_str(),
             remote: true,
         });
+    }
+    if state.active_tab != ActiveTab::Agent {
+        return None;
     }
     state.selected_agent().map(|a| ShownAgent {
         server_id: host_id(state),
@@ -232,6 +241,11 @@ pub(crate) fn window_focus(state: &mut State, visible: bool, tx: &mut rune::Tx) 
         if visible {
             state.attention.activity();
             state.attention.request_focus();
+            // A remote agent's attention state only changes through its page reply, so
+            // re-read it on return to pick up a turn that finished while hidden (#503).
+            if shown(state).is_some_and(|shown| shown.remote) {
+                state.refresh_remote_agent();
+            }
         }
         state.attention.visibility_changed = iso8601_now();
         state.attention.next = None;
@@ -266,8 +280,11 @@ pub(crate) fn poll(state: &mut State, tx: &mut rune::Tx) {
         return;
     }
     let now = Instant::now();
+    // A missing deadline starts the interval; only an elapsed one re-reads a remote page.
+    let due = state.attention.next.is_some_and(|next| now >= next);
+    let tick = changed || state.attention.next.is_none_or(|next| now >= next);
     let a = &mut state.attention;
-    if changed || a.next.is_none_or(|next| now >= next) {
+    if tick {
         // The heartbeat goes to the local daemon. A remote agent view belongs to its own
         // host, so the local daemon is not told that a local agent is focused.
         let focused_agent_id = a
@@ -283,9 +300,41 @@ pub(crate) fn poll(state: &mut State, tx: &mut rune::Tx) {
             app_visible: a.visible,
             app_visibility_changed_at: Some(a.visibility_changed.clone()),
         };
+        // The displayed remote agent belongs to its own host, which only learns it is on
+        // screen from a heartbeat sent over a persistent connection to that host.
+        let remote = a
+            .focused
+            .as_ref()
+            .filter(|focused| focused.remote)
+            .and_then(|focused| {
+                focused
+                    .server_id
+                    .as_ref()
+                    .map(|server_id| (server_id.clone(), focused.agent_id.clone()))
+            });
+        let previous_remote = a.remote_heartbeat.clone();
         if let Some(commands) = &state.bridge_commands {
-            let _ = commands.send(BridgeCommand::Heartbeat(payload));
+            let _ = commands.send(BridgeCommand::Heartbeat(payload.clone()));
+            if previous_remote.as_ref() != remote.as_ref().map(|(server_id, _)| server_id)
+                && let Some(previous) = &previous_remote
+            {
+                let _ = commands.send(BridgeCommand::RemoteHeartbeat {
+                    server_id: previous.clone(),
+                    payload: None,
+                });
+            }
+            if let Some((server_id, agent_id)) = &remote {
+                let remote_payload = ClientHeartbeatPayload {
+                    focused_agent_id: a.visible.then(|| agent_id.clone()).into(),
+                    ..payload
+                };
+                let _ = commands.send(BridgeCommand::RemoteHeartbeat {
+                    server_id: server_id.clone(),
+                    payload: Some(remote_payload),
+                });
+            }
         }
+        a.remote_heartbeat = remote.map(|(server_id, _)| server_id);
         a.next = Some(now + INTERVAL);
     }
     if let Some(next) = a.next {
@@ -317,6 +366,20 @@ pub(crate) fn poll(state: &mut State, tx: &mut rune::Tx) {
             state.attention.pending_focus = false;
             acknowledge(state);
         }
+    }
+    // A remote agent has no live stream on this connection, so re-read its page on the
+    // heartbeat's interval while it is on screen and the window is in front. Once older
+    // pages were loaded, a tail read would discard them; leave the view alone until it is
+    // reopened or refreshed explicitly.
+    if due
+        && state.attention.visible
+        && state
+            .remote_agent
+            .as_ref()
+            .is_some_and(|view| !view.loaded_older)
+        && shown(state).is_some_and(|shown| shown.remote)
+    {
+        state.refresh_remote_agent();
     }
 }
 
@@ -652,6 +715,11 @@ mod tests {
             session: crate::state::AgentSession::default(),
             start_cursor: None,
             has_older: false,
+            loaded_older: false,
+            draft: rune::TextEdit::new(""),
+            sending: false,
+            send_request_id: 0,
+            send_error: None,
         }
     }
 
@@ -679,6 +747,83 @@ mod tests {
             shown(&rt.state),
             Some(ShownAgent { server_id: None, agent_id, remote: false }) if agent_id == local
         ));
+    }
+
+    #[test]
+    fn remote_agent_view_heartbeats_the_displayed_host() {
+        let (mut rt, rx) = live();
+        rt.state.remote_agent = Some(remote_view("agent-remote", false));
+        rt.update(poll);
+        let local = heartbeat(&rx);
+        assert_eq!(local.focused_agent_id.0, None);
+        let BridgeCommand::RemoteHeartbeat {
+            server_id,
+            payload: Some(remote),
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("expected remote heartbeat")
+        };
+        assert_eq!(server_id, "remote");
+        assert_eq!(remote.focused_agent_id.0.as_deref(), Some("agent-remote"));
+        assert_eq!(remote.device_type, ClientDeviceType::Web);
+        assert!(remote.app_visible);
+        assert_eq!(remote.last_activity_at, local.last_activity_at);
+        assert!(rx.try_recv().is_err());
+        // An inactive window does not report the remote agent as focused.
+        rt.update(|s, tx| window_focus(s, false, tx));
+        let commands: Vec<_> = rx.try_iter().collect();
+        assert!(matches!(
+            commands.first(),
+            Some(BridgeCommand::Heartbeat(_))
+        ));
+        let Some(BridgeCommand::RemoteHeartbeat {
+            server_id,
+            payload: Some(remote),
+        }) = commands.get(1)
+        else {
+            panic!("expected remote heartbeat: {commands:?}")
+        };
+        assert_eq!(server_id, "remote");
+        assert_eq!(remote.focused_agent_id.0, None);
+        assert!(!remote.app_visible);
+        // Switching to a remote agent on another host ends the previous host's heartbeat.
+        rt.update(|s, tx| window_focus(s, true, tx));
+        while rx.try_recv().is_ok() {}
+        let view = rt.state.remote_agent.as_mut().unwrap();
+        view.server_id = "other".into();
+        view.agent_id = "agent-other".into();
+        rt.update(poll);
+        let commands: Vec<_> = rx.try_iter().collect();
+        assert!(
+            commands.contains(&BridgeCommand::RemoteHeartbeat {
+                server_id: "remote".into(),
+                payload: None,
+            }),
+            "{commands:?}"
+        );
+        assert!(
+            commands.iter().any(|command| matches!(
+                command,
+                BridgeCommand::RemoteHeartbeat {
+                    server_id,
+                    payload: Some(payload),
+                } if server_id == "other"
+                    && payload.focused_agent_id.0.as_deref() == Some("agent-other")
+            )),
+            "{commands:?}"
+        );
+        // Leaving the remote view ends the other host's heartbeat.
+        rt.state.remote_agent = None;
+        rt.update(poll);
+        let commands: Vec<_> = rx.try_iter().collect();
+        assert!(
+            commands.contains(&BridgeCommand::RemoteHeartbeat {
+                server_id: "other".into(),
+                payload: None,
+            }),
+            "{commands:?}"
+        );
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
@@ -753,6 +898,236 @@ mod tests {
     }
 
     #[test]
+    fn remote_agent_view_is_shown_while_an_archived_tab_is_active() {
+        let (mut rt, _rx) = live();
+        rt.state.active_tab = ActiveTab::Other(crate::state::WorkspaceTab::ArchivedAgent {
+            agent_id: rt.state.selected_agent.clone(),
+        });
+        assert_eq!(shown(&rt.state), None);
+        rt.state.remote_agent = Some(remote_view("agent-remote", false));
+        assert!(matches!(
+            shown(&rt.state),
+            Some(ShownAgent {
+                server_id: Some("remote"),
+                agent_id: "agent-remote",
+                remote: true
+            })
+        ));
+    }
+
+    #[test]
+    fn refocus_refreshes_remote_agent_and_clears_new_attention() {
+        let (mut rt, rx) = live();
+        let mut view = remote_view("agent-remote", false);
+        view.session.requires_attention = false;
+        rt.state.remote_agent = Some(view);
+        rt.update(|s, tx| window_focus(s, false, tx));
+        while rx.try_recv().is_ok() {}
+        rt.update(|s, tx| window_focus(s, true, tx));
+        let mut request_id = None;
+        for command in rx.try_iter() {
+            if let BridgeCommand::FetchRemoteAgent {
+                server_id,
+                agent_id,
+                request_id: id,
+                before,
+            } = command
+            {
+                assert_eq!(server_id, "remote");
+                assert_eq!(agent_id, "agent-remote");
+                assert!(before.is_none());
+                request_id = Some(id);
+            }
+        }
+        let request_id = request_id.expect("refocus re-reads the displayed remote agent");
+        assert!(rt.state.remote_agent.as_ref().unwrap().loading);
+        rt.state.apply_remote_agent(
+            "remote".into(),
+            "agent-remote".into(),
+            request_id,
+            Ok(crate::bridge::RemoteAgentPage {
+                requires_attention: Some(true),
+                attention_reason: Some("finished".into()),
+                ..Default::default()
+            }),
+        );
+        rt.state.attention.next = Some(Instant::now());
+        rt.update(poll);
+        let commands: Vec<_> = rx.try_iter().collect();
+        assert!(
+            commands.contains(&BridgeCommand::ClearRemoteAgentAttention {
+                server_id: "remote".into(),
+                agent_id: "agent-remote".into(),
+            }),
+            "{commands:?}"
+        );
+    }
+
+    #[test]
+    fn remote_agent_poll_refreshes_on_the_interval() {
+        let (mut rt, rx) = live();
+        rt.state.remote_agent = Some(remote_view("agent-remote", true));
+        rt.update(poll);
+        let commands: Vec<_> = rx.try_iter().collect();
+        assert!(
+            commands
+                .iter()
+                .any(|command| matches!(command, BridgeCommand::Heartbeat(_))),
+            "{commands:?}"
+        );
+        assert!(
+            !commands
+                .iter()
+                .any(|command| matches!(command, BridgeCommand::FetchRemoteAgent { .. })),
+            "a read in flight is not repeated: {commands:?}"
+        );
+        rt.state.remote_agent.as_mut().unwrap().loading = false;
+        rt.update(poll);
+        let commands: Vec<_> = rx.try_iter().collect();
+        assert!(
+            !commands
+                .iter()
+                .any(|command| matches!(command, BridgeCommand::FetchRemoteAgent { .. })),
+            "the heartbeat interval has not elapsed yet: {commands:?}"
+        );
+        rt.state.attention.next = Some(Instant::now());
+        rt.update(poll);
+        let fetches: Vec<_> = rx
+            .try_iter()
+            .filter_map(|command| match command {
+                BridgeCommand::FetchRemoteAgent {
+                    server_id,
+                    agent_id,
+                    request_id,
+                    before,
+                } => Some((server_id, agent_id, request_id, before)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fetches.len(), 1, "{fetches:?}");
+        assert_eq!(fetches[0].0, "remote");
+        assert_eq!(fetches[0].1, "agent-remote");
+        assert!(fetches[0].3.is_none());
+        let view = rt.state.remote_agent.as_ref().unwrap();
+        assert!(view.loading);
+        assert_eq!(view.request_id, fetches[0].2);
+    }
+
+    #[test]
+    fn remote_agent_poll_keeps_loaded_older_pages() {
+        use crate::bridge::RemoteAgentPage;
+        use crate::state::{TimelineEntry, TimelineKind, TimelinePosition};
+        let entry = |id: &str, seq: u64, body: &str| TimelineEntry {
+            id: id.into(),
+            kind: TimelineKind::User,
+            body: body.into(),
+            position: Some(Box::new(TimelinePosition {
+                epoch: "e".into(),
+                seq,
+                seq_end: seq,
+                covers: vec![],
+            })),
+            ..Default::default()
+        };
+        let (mut rt, rx) = live();
+        let tail_cursor = paseo_protocol::AgentTimelineCursor {
+            epoch: "e".into(),
+            seq: 2,
+        };
+        let mut view = remote_view("agent-remote", false);
+        view.session.timeline = vec![entry("new", 2, "Latest")];
+        view.start_cursor = Some(tail_cursor.clone());
+        view.has_older = true;
+        rt.state.remote_agent = Some(view);
+        rt.update(|state, _| state.load_older_remote_agent());
+        let request_id = rx
+            .try_iter()
+            .find_map(|command| match command {
+                BridgeCommand::FetchRemoteAgent {
+                    request_id, before, ..
+                } => {
+                    assert_eq!(before.as_ref(), Some(&tail_cursor));
+                    Some(request_id)
+                }
+                _ => None,
+            })
+            .expect("loads the older page");
+        rt.state.apply_remote_agent(
+            "remote".into(),
+            "agent-remote".into(),
+            request_id,
+            Ok(RemoteAgentPage {
+                reset: false,
+                entries: vec![entry("old", 1, "Older")],
+                start_cursor: Some(paseo_protocol::AgentTimelineCursor {
+                    epoch: "e".into(),
+                    seq: 1,
+                }),
+                has_older: false,
+                ..Default::default()
+            }),
+        );
+        let ids = |rt: &rune::Runtime<State>| {
+            rt.state
+                .remote_agent
+                .as_ref()
+                .unwrap()
+                .session
+                .timeline
+                .iter()
+                .map(|entry| entry.id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&rt), ["old", "new"]);
+        assert!(rt.state.remote_agent.as_ref().unwrap().loaded_older);
+        rt.state.attention.next = Some(Instant::now());
+        rt.update(poll);
+        let commands: Vec<_> = rx.try_iter().collect();
+        assert!(
+            !commands
+                .iter()
+                .any(|command| matches!(command, BridgeCommand::FetchRemoteAgent { .. })),
+            "the periodic re-read would discard the older page: {commands:?}"
+        );
+        assert_eq!(ids(&rt), ["old", "new"]);
+    }
+
+    #[test]
+    fn remote_agent_poll_skips_refresh_when_hidden_inactive_or_loading() {
+        let (mut rt, rx) = live();
+        rt.state.remote_agent = Some(remote_view("agent-remote", false));
+        let refreshed = |rt: &mut rune::Runtime<State>, rx: &Receiver<BridgeCommand>| {
+            rt.update(poll);
+            rx.try_iter()
+                .any(|command| matches!(command, BridgeCommand::FetchRemoteAgent { .. }))
+        };
+        // An inactive window does not re-read.
+        rt.state.attention.visible = false;
+        rt.state.attention.next = Some(Instant::now());
+        assert!(!refreshed(&mut rt, &rx));
+        // The remote view is only shown on the workspace page.
+        rt.state.attention.visible = true;
+        rt.state.page = Page::History;
+        rt.state.attention.next = Some(Instant::now());
+        assert!(!refreshed(&mut rt, &rx));
+        // A read already in flight is not repeated.
+        rt.state.page = Page::Workspace;
+        rt.state.remote_agent.as_mut().unwrap().loading = true;
+        rt.state.attention.next = Some(Instant::now());
+        assert!(!refreshed(&mut rt, &rx));
+        // Without a remote view there is nothing to re-read.
+        rt.state.remote_agent = None;
+        rt.state.attention.next = Some(Instant::now());
+        assert!(!refreshed(&mut rt, &rx));
+        // Shown, active and idle: the interval re-reads it.
+        rt.state.attention.visible = true;
+        rt.state.page = Page::Workspace;
+        rt.state.remote_agent = Some(remote_view("agent-remote", false));
+        rt.state.attention.next = Some(Instant::now());
+        assert!(refreshed(&mut rt, &rx));
+    }
+
+    #[test]
     fn remote_agent_view_clears_displayed_agent_attention_once_ready() {
         let (mut rt, rx) = live();
         let mut view = remote_view("agent-remote", true);
@@ -761,7 +1136,13 @@ mod tests {
         rt.state.remote_agent = Some(view);
         rt.update(poll);
         assert_eq!(heartbeat(&rx).focused_agent_id.0, None);
-        assert!(rx.try_recv().is_err());
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            BridgeCommand::RemoteHeartbeat {
+                payload: Some(_),
+                ..
+            }
+        ));
         rt.state.remote_agent.as_mut().unwrap().loading = false;
         rt.update(poll);
         assert_eq!(
