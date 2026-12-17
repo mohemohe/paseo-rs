@@ -2,9 +2,10 @@
 use std::any::{Any, TypeId};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
+use std::io::Read;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-#[cfg(test)]
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -44,6 +45,7 @@ const SKIP: &[&str] = &[
 type Children = Vec<(String, fs::FileType)>;
 
 const MAX_CALLS: usize = 16;
+const MAX_WORKERS: usize = 64;
 type CallResult = Option<Arc<dyn Any + Send + Sync>>;
 static IN_FLIGHT: LazyLock<Mutex<HashMap<PathBuf, Flight>>> = LazyLock::new(Default::default);
 
@@ -112,7 +114,14 @@ impl SearchFs {
                             None,
                         )
                     } else {
-                        if paths.len() >= MAX_CALLS {
+                        // Stalled calls retain their path and worker, but no active slot.
+                        if paths.len() >= MAX_WORKERS
+                            || paths
+                                .values()
+                                .filter(|f| f.waiters.strong_count() > 0)
+                                .count()
+                                >= MAX_CALLS
+                        {
                             return None;
                         }
                         let waiters = Arc::new(Waiters(Arc::default()));
@@ -304,28 +313,19 @@ impl<T> Cache<T> {
 }
 
 type IgnoredPaths = Arc<HashSet<PathBuf>>;
-static IGNORED: LazyLock<Mutex<Cache<OnceLock<IgnoredPaths>>>> =
+static IGNORED: LazyLock<Mutex<Cache<HashSet<PathBuf>>>> =
     LazyLock::new(|| Mutex::new(Cache::new()));
 
-fn ignored_paths(root: &Path) -> IgnoredPaths {
-    // Share an in-flight git invocation without locking other roots.
-    let result = {
-        let mut cache = IGNORED.lock().unwrap();
-        cache.get(root).unwrap_or_else(|| {
-            let result = Arc::new(OnceLock::new());
-            cache.insert(root, result.clone(), 256, true);
-            result
-        })
-    };
-    result
-        .get_or_init(|| Arc::new(load_ignored_paths(root)))
-        .clone()
-}
-
-fn load_ignored_paths(root: &Path) -> HashSet<PathBuf> {
-    let Ok(output) = super::process::run_bounded(
-        Path::new("git"),
-        &[
+fn ignored_paths(root: &Path, cancelled: &AtomicBool) -> Option<IgnoredPaths> {
+    // SearchFs::call already shares the running scan for this root.
+    if let Some(paths) = IGNORED.lock().unwrap().get(root) {
+        return Some(paths);
+    }
+    let mut command = Command::new("git");
+    command
+        .current_dir(root)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args([
             "-c",
             "core.fsmonitor=false",
             "ls-files",
@@ -334,19 +334,71 @@ fn load_ignored_paths(root: &Path) -> HashSet<PathBuf> {
             "--directory",
             "--exclude-standard",
             "-z",
-        ],
-        root,
-        &[("GIT_OPTIONAL_LOCKS", "0")],
-        None,
-        Duration::from_secs(10),
-    ) else {
+        ]);
+    let paths = Arc::new(load_ignored_paths(root, cancelled, command));
+    if !cancelled.load(Ordering::Relaxed) {
+        IGNORED
+            .lock()
+            .unwrap()
+            .insert(root, paths.clone(), 256, true);
+    }
+    Some(paths)
+}
+
+fn load_ignored_paths(
+    root: &Path,
+    cancelled: &AtomicBool,
+    mut command: Command,
+) -> HashSet<PathBuf> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    super::process::strip_daemon_password(&mut command);
+    let Ok(mut child) = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+    else {
         return HashSet::new();
     };
-    if !output.success {
-        return HashSet::new();
+    // Drain large listings concurrently. Keep the group leader unreaped until EOF
+    // so descendants holding the pipe can also be stopped safely.
+    let mut pipe = child.stdout.take().unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = send.send(pipe.read_to_end(&mut bytes).map(|_| bytes));
+    });
+    let poll = Duration::from_millis(20);
+    let mut output = None;
+    while !cancelled.load(Ordering::Relaxed) && Instant::now() < deadline {
+        if output.is_none() {
+            match receive.recv_timeout(poll) {
+                Ok(Ok(bytes)) => output = Some(bytes),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                _ => break,
+            }
+        }
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => {
+                return parse_ignored_paths(root, output.as_ref().unwrap());
+            }
+            Ok(Some(_)) => return HashSet::new(),
+            Ok(None) => std::thread::sleep(poll),
+            Err(_) => break,
+        }
     }
-    output
-        .stdout
+    let _ = Command::new("/bin/kill")
+        .arg("-KILL")
+        .arg(format!("-{}", child.id()))
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
+    HashSet::new()
+}
+
+fn parse_ignored_paths(root: &Path, output: &[u8]) -> HashSet<PathBuf> {
+    String::from_utf8_lossy(output)
         .split('\0')
         .filter(|s| !s.is_empty())
         .map(|s| root.join(s))
@@ -513,9 +565,7 @@ async fn search(
             timeout: Duration::from_secs(10),
             ..search.fs.clone()
         };
-        search.ignored = git
-            .call(&search.root, |root, _| Some(ignored_paths(root)))
-            .await?;
+        search.ignored = git.call(&search.root, ignored_paths).await?;
     }
     let mut tree = Branch::new(start, 0);
     let query = query.to_lowercase();
@@ -1032,6 +1082,69 @@ mod tests {
             assert_eq!(result.entries.len(), 1);
             assert_eq!(result.entries[0].path, "needle.txt");
         }
+    }
+
+    #[test]
+    fn cancelled_ignore_scan_reaps_child() {
+        let root = tempdir().unwrap();
+        let cancelled = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let mut command = Command::new("sh");
+            command
+                .current_dir(root.path())
+                .args(["-c", "echo $$ > pid && exec sleep 30"]);
+            let scan = scope.spawn(|| load_ignored_paths(root.path(), &cancelled, command));
+            let start = Instant::now();
+            let pid = loop {
+                if let Ok(pid) = fs::read_to_string(root.path().join("pid"))
+                    && let Ok(pid) = pid.trim().parse::<u32>()
+                {
+                    break pid;
+                }
+                assert!(start.elapsed() < Duration::from_secs(3));
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            let start = Instant::now();
+            cancelled.store(true, Ordering::Relaxed);
+            assert!(scan.join().unwrap().is_empty());
+            assert!(start.elapsed() < Duration::from_secs(2));
+            assert!(
+                !Command::new("/bin/kill")
+                    .arg("-0")
+                    .arg(pid.to_string())
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        });
+    }
+
+    #[tokio::test]
+    async fn stalled_calls_leave_room_for_healthy_search() {
+        let state = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let filesystem = SearchFs::default();
+        let mut releases = Vec::new();
+        for i in 0..MAX_CALLS {
+            let path = state.path().join(i.to_string());
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            releases.push(release);
+            let call = filesystem.call(&path, move |_, _| {
+                started.send(()).unwrap();
+                wait.recv().ok()
+            });
+            tokio::select! {
+                result = call => panic!("unexpected completion: {result:?}"),
+                result = ready => result.unwrap(),
+            }
+        }
+        fs::write(root.path().join("needle.txt"), "").unwrap();
+        let result = handle(state.path().to_owned(), request(root.path(), "needle")).await;
+        drop(releases);
+        assert_eq!(result.entries.len(), 1);
+        assert_eq!(result.entries[0].path, "needle.txt");
     }
 
     #[tokio::test]
