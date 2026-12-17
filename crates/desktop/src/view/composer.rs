@@ -1549,10 +1549,15 @@ fn toolbar(
                 .flatten()
         });
         let stored = pane.and_then(|pane| state.pane_toolbar_density(&owner.workspace_id, pane));
-        let previous = if live {
+        // A pane always starts from its own saved density, focused or not, so the previous
+        // focus's density cannot pull it across a hysteresis boundary; an unmeasured pane
+        // starts neutral. Only a composer without a pane id falls back to the shared value.
+        let previous = if pane.is_some() {
+            stored
+        } else if live {
             state.compose.toolbar_density
         } else {
-            stored
+            None
         };
         // Before the first layout the full toolbar is assumed; the next frame corrects it.
         let (density, model_width) = toolbar_width.map_or((Density::Full, 0.0), |width| {
@@ -2813,6 +2818,72 @@ mod tests {
             rt.state.pane_toolbar_density("ws-paseo", 1),
             Some(Density::Compact)
         );
+    }
+
+    #[test]
+    fn focused_pane_density_uses_its_own_saved_value_after_focus_moves() {
+        use crate::composer::{Density, mock_agent_config};
+        use crate::state::PaneDirection::{Left, Right};
+
+        let mut state = State::default();
+        state.sidebar_open = false;
+        assert!(state.split_pane(Right));
+        assert!(state.focus_adjacent_pane(Left));
+        assert!(state.move_active_tab_to_adjacent_pane(Right));
+        state.agent_by_id_mut("agent-review").unwrap().config =
+            mock_agent_config("high", false, false);
+        assert_eq!(state.selected_agent, "agent-claude");
+        let group = match &state.selected_workspace_layout().unwrap().root {
+            crate::state::SplitNode::Group { id, .. } => *id,
+            _ => panic!("expected a split group"),
+        };
+        assert!(state.resize_split(group, &[312.0, 397.0]));
+        let mut rt = Runtime::new(state, crate::view, (714.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        assert_eq!(rt.presented("pane-0-composer-toolbar").unwrap().0[2], 260.0);
+        assert_eq!(
+            rt.state.pane_toolbar_density("ws-paseo", 0),
+            Some(Density::Tight)
+        );
+
+        // Focus the left pane (260 pt toolbar) so it folds to Compact, while the unfocused
+        // right pane sits at 340 pt (a 288 pt toolbar, in the focused Tight/Compact band).
+        rt.update(move |state, _| {
+            assert!(state.focus_pane(0));
+            assert!(state.resize_split(group, &[312.0, 340.0]));
+        });
+        rt.set_viewport((657.0, 800.0), 1.0);
+        rt.frame(1.0 / 60.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.compose.toolbar_density, Some(Density::Compact));
+        assert_eq!(
+            rt.state.pane_toolbar_density("ws-paseo", 0),
+            Some(Density::Compact)
+        );
+        assert_eq!(
+            rt.state.pane_toolbar_density("ws-paseo", 1),
+            Some(Density::Tight)
+        );
+
+        // Moving focus to the right pane starts from its own saved Tight density rather than
+        // the left pane's shared Compact, so its unchanged width keeps it Tight.
+        rt.update(|state, _| {
+            assert!(state.focus_pane(1));
+        });
+        rt.frame(1.0 / 60.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.presented("pane-1-composer-toolbar").unwrap().0[2], 288.0);
+        assert_eq!(
+            rt.state.pane_toolbar_density("ws-paseo", 1),
+            Some(Density::Tight)
+        );
+        assert!(rt.find("pane-1-composer-mode").is_some());
+        assert!(rt.find("pane-1-composer-thinking").is_some());
     }
 
     #[test]
