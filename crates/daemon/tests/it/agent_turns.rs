@@ -1,4 +1,5 @@
 use crate::fake_claude;
+use crate::paseo_tools::Fixture;
 use std::fmt::Write as _;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -4288,6 +4289,165 @@ async fn stop_before_first_turn_start_auto_archives_agent() {
     .await
     .expect("stopping the unstarted first prompt must auto-archive the agent");
     shutdown_cleanly(handle).await;
+}
+
+fn finish_subscriptions(home: &std::path::Path) -> Vec<Value> {
+    let Ok(data) = std::fs::read(home.join("finish-subscriptions.json")) else {
+        return Vec::new();
+    };
+    serde_json::from_slice(&data).unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_before_queued_start_keeps_notify_on_finish_subscription() {
+    let Some(_) =
+        require_fake_claude("stop_before_queued_start_keeps_notify_on_finish_subscription")
+    else {
+        return;
+    };
+    let mut f = Fixture::new(None).await;
+    let caller = f.id.clone();
+    let target_record = f.cwd.path().join("notify-target-record");
+    let created = f
+        .client
+        .request(
+            json!({
+                "type":"agent.create.request",
+                "config":{"provider":"claude","cwd":f.cwd.path(),"title":"Worker"},
+                "env":{
+                    "PASEO_FAKE_CLAUDE_SCRIPT":"interrupt-before-start",
+                    "PASEO_FAKE_CLAUDE_RECORD_DIR":target_record,
+                }
+            }),
+            "agent.create.response",
+        )
+        .await;
+    assert!(created["error"].is_null(), "{created}");
+    let id = created["agent"]["id"]
+        .as_str()
+        .expect("created target agent id")
+        .to_owned();
+
+    let sent = f
+        .call_tool(
+            &caller,
+            "send_agent_prompt",
+            json!({"agentId":id,"prompt":"queued notify"}),
+        )
+        .await;
+    assert_eq!(sent["isError"], false, "{sent}");
+    let message_id = sent["structuredContent"]["messageId"]
+        .as_str()
+        .expect("queued notifyOnFinish send returns its message id")
+        .to_owned();
+
+    // The fake holds the prompt before its turn starts; wait until the dispatch has submitted
+    // it and activated the queued finish watch (record_user_message runs after activation).
+    wait_for_recorded_user_frames(&target_record, 1).await;
+    bounded(async {
+        loop {
+            let fetched = f
+                .client
+                .request(
+                    json!({
+                        "type":"fetch_agent_request","requestId":"fetch-target","agentId":id.as_str()
+                    }),
+                    "fetch_agent_response",
+                )
+                .await;
+            if fetched.pointer("/agent/status").and_then(Value::as_str) == Some("running") {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert_eq!(finish_subscriptions(f.home.path()).len(), 1);
+
+    let cancel = f
+        .client
+        .request(
+            json!({
+                "type":"cancel_agent_request","requestId":"stop-before-start","agentId":id.as_str()
+            }),
+            "cancel_agent_response",
+        )
+        .await;
+    assert!(cancel["error"].is_null(), "{cancel}");
+
+    // Stop hands the withdrawn row back to the held queue for a later dispatch.
+    let database = open_paseo_database(f.home.path(), &[AGENT_MESSAGE_QUEUE_SCHEMA]).unwrap();
+    let queue = create_sqlite_agent_message_queue_store(&database);
+    bounded(async {
+        loop {
+            let rows = queue.list_by_recipient(&id).unwrap();
+            if rows.len() == 1 && rows[0].state == QueuedMessageState::Queued && rows[0].held {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+
+    // The reverted message's finish subscription must survive the withdrawn run's
+    // turn_canceled, so no cancel report was sent to its caller.
+    let subscriptions = finish_subscriptions(f.home.path());
+    assert_eq!(subscriptions.len(), 1, "{subscriptions:?}");
+    assert_eq!(
+        subscriptions[0]["messageId"].as_str(),
+        Some(message_id.as_str()),
+        "{subscriptions:?}"
+    );
+
+    // Reopening the held queue re-dispatches the message; its surviving subscription reports
+    // the real completion.
+    let reopen = f
+        .client
+        .request(
+            json!({
+                "type":"send_agent_message_request","requestId":"reopen","agentId":id.as_str(),
+                "text":"reopen queue"
+            }),
+            "send_agent_message_response",
+        )
+        .await;
+    assert_eq!(reopen["accepted"], true, "{reopen}");
+    let (finished, errored) = timeout(Duration::from_secs(10), async {
+        loop {
+            let page = f
+                .client
+                .request(
+                    json!({
+                        "type":"fetch_agent_timeline_request","agentId":caller.as_str(),
+                        "direction":"tail","projection":"projected"
+                    }),
+                    "fetch_agent_timeline_response",
+                )
+                .await;
+            let items = page["entries"].as_array().cloned().unwrap_or_default();
+            let finished = items
+                .iter()
+                .filter(|entry| entry["item"]["name"] == "agent_finished")
+                .count();
+            let errored = items
+                .iter()
+                .filter(|entry| entry["item"]["name"] == "agent_errored")
+                .count();
+            if finished >= 1 {
+                return (finished, errored);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the surviving notifyOnFinish subscription must report the re-dispatched finish");
+    assert_eq!(
+        (finished, errored),
+        (1, 0),
+        "only the real completion may be reported to the caller"
+    );
+    assert!(finish_subscriptions(f.home.path()).is_empty());
+    f.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
