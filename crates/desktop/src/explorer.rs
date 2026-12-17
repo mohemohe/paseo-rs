@@ -438,6 +438,18 @@ impl State {
                 return;
             }
         }
+        self.restore_explorer_selection(sheet);
+    }
+
+    pub(crate) fn finish_explorer_sheet_discard(&mut self, tab: &WorkspaceTab) {
+        if let Some(model) = self.explorers.get_mut(&self.selected_workspace)
+            && let Some(sheet) = model.sheet.take_if(|s| s.temporary && &s.target == tab)
+        {
+            self.restore_explorer_selection(sheet);
+        }
+    }
+
+    fn restore_explorer_selection(&mut self, sheet: ExplorerSheet) {
         if let Some(id) = sheet.previous_pane {
             self.focus_pane(id);
         }
