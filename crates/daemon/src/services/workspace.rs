@@ -295,6 +295,12 @@ impl WorkspaceService {
                 announced_projects: Mutex::new(HashMap::new()),
             }),
         };
+        let inner = &service.inner;
+        import_workspace::settle(
+            &inner.paseo_home.join("agents"),
+            &inner.agents,
+            &inner.workspaces,
+        );
         runtime::install_change_sink(&service.inner);
         runtime::prewarm(&service.inner);
         service

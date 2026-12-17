@@ -32,15 +32,43 @@ case "$*" in
 esac
 "#;
 
+const TEA: &str = r#"#!/bin/sh
+case "$*" in
+ "login list -o json") echo '[{"name":"gitea.com"}]';;
+ "api --login gitea.com -i repos/acme/widgets/pulls?state=open&limit=50&page=1")
+   echo '[{"number":43,"html_url":"https://gitea.com/acme/widgets/pulls/43","title":"Widgets","state":"open","head":{"ref":"main"},"base":{"ref":"stable"}}]';;
+ "pr 43 -o json") echo '{"index":43,"headSha":"def"}';;
+ "pr 42 -o json") echo '{"index":42,"headSha":"abc"}';;
+ "api --login gitea.com -i repos/acme/widgets/commits/abc/status")
+   echo '{"statuses":[{"id":7,"context":"CI","status":"warning","description":"Review"}]}';;
+ "api --login gitea.com -i repos/acme/widgets/actions/tasks?limit=50&page=1")
+   echo '{"total_count":2,"workflow_runs":[{"id":9,"head_sha":"old","name":"Old","status":"success"},{"id":9,"head_sha":"def","name":"Build","workflow_id":"ci.yml","status":"running"}]}';;
+ *) exit 1;;
+esac
+"#;
+
 async fn request(host: &str, namespace: &str, mut message: Value) -> Value {
     let root = tempfile::tempdir().unwrap();
     let repo = root.path().join("repo");
     fs::create_dir(&repo).unwrap();
     let origin = format!("https://{host}/acme/widgets.git");
-    for args in [
-        &["init", "-q", "-b", "main"],
-        &["remote", "add", "origin", origin.as_str()],
-    ] {
+    let remote = ["remote", "add", "origin", origin.as_str()];
+    let mut commands: Vec<&[&str]> = vec![&["init", "-q", "-b", "main"], &remote];
+    if host == "gitea.com" {
+        commands.push(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "base",
+        ]);
+    }
+    for args in commands {
         let output = Command::new("git")
             .current_dir(&repo)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -53,9 +81,11 @@ async fn request(host: &str, namespace: &str, mut message: Value) -> Value {
     let (config, mut integrations) = offline(&root.path().join("home"));
     integrations.gh_program = root.path().join("gh");
     integrations.glab_program = root.path().join("glab");
+    integrations.tea_program = root.path().join("tea");
     for (path, script) in [
         (&integrations.gh_program, GH),
         (&integrations.glab_program, GLAB),
+        (&integrations.tea_program, TEA),
     ] {
         fs::write(path, script).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
@@ -159,4 +189,26 @@ async fn legacy_github_namespace_preserved_for_gitlab() {
     assert_eq!(payload["success"], true, "{payload}");
     assert_eq!(payload["details"]["pipeline"]["id"], 9);
     assert_eq!(payload["details"]["name"], "Pipeline #9");
+}
+
+#[tokio::test]
+async fn gitea_status_then_action_on_pr_head() {
+    let mut message = json!({"repoOwner":"acme","repoName":"widgets","changeRequestNumber":42,
+        "checkRunId":7,"workflowRunId":9});
+    let status = request("gitea.com", "forge", message.clone()).await;
+    assert_eq!(status["success"], true, "{status}");
+    assert_eq!(status["details"]["checkRunId"], 7);
+    assert_eq!(status["details"]["conclusion"], "failure");
+    assert_eq!(status["details"]["output"]["summary"], "Review");
+
+    message
+        .as_object_mut()
+        .unwrap()
+        .remove("changeRequestNumber");
+    message["checkRunId"] = json!(8);
+    let task = request("gitea.com", "forge", message).await;
+    assert_eq!(task["success"], true, "{task}");
+    assert_eq!(task["details"]["workflowRunId"], 9);
+    assert_eq!(task["details"]["name"], "Build");
+    assert_eq!(task["details"]["conclusion"], "pending");
 }

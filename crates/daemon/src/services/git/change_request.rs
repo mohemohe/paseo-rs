@@ -315,7 +315,7 @@ impl ChangeRequestFetcher for ForgeChangeRequests {
         let url = cr.url.clone();
         match cr.forge.as_str() {
             "github" => self.github.fetch_known(url, seen),
-            "gitlab" => Box::pin(async move { gitlab::fetch(&self.glab, &url).await }),
+            "gitlab" => Box::pin(async move { gitlab::fetch(&self.glab, &url, seen).await }),
             "gitea" | "forgejo" | "codeberg" => {
                 Box::pin(async move { gitea::fetch(&self.tea, &url).await })
             }
@@ -663,12 +663,34 @@ fn read_pages(
     Ok(pages.data)
 }
 
+#[cfg(all(test, unix))]
+fn fake_cli(dir: &Path, script: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("forge");
+    std::fs::write(&path, format!("#!/bin/sh\n{script}")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
     const URL: &str = "https://github.com/org/app/pull/9";
+
+    #[cfg(unix)]
+    #[test]
+    fn fake_cli_runs_the_supplied_script() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = fake_cli(dir.path(), "printf '%s' \"$1\"");
+        let output = std::process::Command::new(cli)
+            .arg("forge argument")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"forge argument");
+    }
 
     #[tokio::test]
     async fn routes_before_validating_the_github_path() {

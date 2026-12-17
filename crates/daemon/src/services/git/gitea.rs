@@ -10,8 +10,9 @@ use crate::services::{
 };
 use paseo_core::workspace_provisioning::{ChangeRequestCheckoutTarget, CheckoutRef};
 use paseo_protocol::{
-    PullRequestCheck, PullRequestCheckStatus as Check, PullRequestMergeable as Mergeable,
-    PullRequestState, WorkspacePullRequest,
+    CheckDetails, CheckOutput, CheckoutForgeGetCheckDetailsRequest, PullRequestCheck,
+    PullRequestCheckStatus as Check, PullRequestMergeable as Mergeable, PullRequestState,
+    WorkspacePullRequest,
     json::{JsonObject, OptionalNullable},
 };
 use serde::{Deserialize, de::DeserializeOwned};
@@ -374,6 +375,44 @@ pub(super) fn check_sources<'a>(
         .collect()
 }
 
+fn details(item: &Value, task: bool) -> Result<CheckDetails, String> {
+    let check = check(item, task).ok_or("Invalid Gitea check")?;
+    let field = |key: &str| item[key].as_str().map(str::to_owned);
+    let output = if task {
+        Some(CheckOutput {
+            title: super::nullable(
+                field("display_title")
+                    .or_else(|| field("name"))
+                    .or_else(|| field("workflow_id")),
+            ),
+            summary: super::nullable(field("workflow_id")),
+            text: OptionalNullable::Null,
+        })
+    } else {
+        field("description").map(|summary| CheckOutput {
+            title: super::nullable(field("context").filter(|s| !s.is_empty())),
+            summary: OptionalNullable::Value(summary),
+            text: OptionalNullable::Null,
+        })
+    };
+    Ok(CheckDetails {
+        check_run_id: check
+            .check_run_id
+            .or(check.workflow_run_id)
+            .ok_or("Missing check ID")?,
+        workflow_run_id: check
+            .workflow_run_id
+            .map_or(OptionalNullable::Missing, OptionalNullable::Value),
+        name: check.name,
+        status: super::nullable(field("status")),
+        conclusion: OptionalNullable::Value(check.status.as_str().to_owned()),
+        url: super::nullable(check.url.0),
+        details_url: super::nullable(field("url")),
+        output: super::nullable(output),
+        ..Default::default()
+    })
+}
+
 fn check(item: &Value, task: bool) -> Option<PullRequestCheck> {
     let id = item["id"].as_u64()?;
     let raw = item["status"].as_str()?.to_ascii_lowercase();
@@ -418,15 +457,94 @@ fn check(item: &Value, task: bool) -> Option<PullRequestCheck> {
     })
 }
 
+fn approval_checks(
+    sources: Vec<(&Value, bool)>,
+    sha: &str,
+    load_runs: impl FnOnce() -> Option<Vec<Value>>,
+) -> Vec<PullRequestCheck> {
+    let task_ids: HashSet<_> = sources
+        .iter()
+        .filter(|(_, task)| *task)
+        .filter_map(|(item, _)| action_link(&item["url"]).map(|link| link.run))
+        .collect();
+    let blocked = |item: &Value| {
+        item["status"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("blocked"))
+    };
+    let needs_runs = sources.iter().any(|(item, task)| {
+        if *task {
+            blocked(item)
+        } else {
+            action_link(&item["target_url"]).is_some_and(|link| !task_ids.contains(&link.run))
+                && check(item, false).is_some_and(|c| c.status == Check::Pending)
+        }
+    });
+
+    // Shadow statuses link to global run IDs. Blocked tasks use repo-local numbers
+    // and require explicit approval, even on forks.
+    let mut ids = HashSet::new();
+    let mut numbers = HashSet::new();
+    if needs_runs && let Some(runs) = load_runs() {
+        for run in runs {
+            if run
+                .get("head_sha")
+                .or_else(|| run.get("commit_sha"))
+                .and_then(Value::as_str)
+                != Some(sha)
+            {
+                continue;
+            }
+            let explicit = run["need_approval"] == true;
+            if explicit
+                && let Some(number) = run
+                    .get("run_number")
+                    .or_else(|| run.get("index_in_repo"))
+                    .and_then(Value::as_u64)
+            {
+                numbers.insert(number);
+            }
+            let pr = &run["pull_requests"][0];
+            let fork = matches!((pr["head"]["repo"]["id"].as_u64(), pr["base"]["repo"]["id"].as_u64()),
+                (Some(head), Some(base)) if head != base);
+            let held = run["status"].as_str().is_some_and(|s| {
+                s.eq_ignore_ascii_case("waiting") || s.eq_ignore_ascii_case("blocked")
+            });
+            if (explicit || (held && fork))
+                && let Some(id) = run["id"].as_u64()
+            {
+                ids.insert(id);
+            }
+        }
+    }
+    sources
+        .into_iter()
+        .filter_map(|(item, task)| {
+            let mut result = check(item, task)?;
+            let required = if task {
+                blocked(item)
+                    && item["run_number"]
+                        .as_u64()
+                        .is_some_and(|n| numbers.contains(&n))
+            } else {
+                action_link(&item["target_url"]).is_some_and(|link| ids.contains(&link.run))
+            };
+            if required {
+                result.status = Check::Pending;
+                result.traits = Some(vec!["action_required".into()]);
+            }
+            Some(result)
+        })
+        .collect()
+}
+
 impl Tea<'_> {
-    fn checks(&self, login: &str, path: &str, sha: &str) -> Vec<PullRequestCheck> {
-        let combined: Value = self
-            .api(login, &format!("{path}/commits/{}/status", encode(sha)))
-            .unwrap_or_default();
-        let statuses = combined["statuses"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
+    fn combined(&self, login: &str, path: &str, sha: &str) -> Value {
+        self.api(login, &format!("{path}/commits/{}/status", encode(sha)))
+            .unwrap_or_default()
+    }
+
+    fn tasks(&self, login: &str, path: &str, sha: &str) -> Vec<Value> {
         let mut matching = Vec::new();
         let mut fetched = 0;
         for page in 1..=5 {
@@ -448,10 +566,111 @@ impl Tea<'_> {
                 break;
             }
         }
-        check_sources(statuses, &matching, sha)
-            .into_iter()
-            .filter_map(|(item, task)| check(item, task))
-            .collect()
+        matching
+    }
+
+    pub(super) fn check_details(
+        &self,
+        host: &str,
+        home: &Path,
+        request: &CheckoutForgeGetCheckDetailsRequest,
+    ) -> Result<CheckDetails, String> {
+        let (Some(owner), Some(repo)) = (&request.repo_owner, &request.repo_name) else {
+            return Err("Gitea getCheckDetails requires repoOwner and repoName".into());
+        };
+        let login = self.login(host).map_err(|_| "Gitea login unavailable")?;
+        let path = repo_path(owner, repo);
+        let number = match request.change_request_number {
+            Some(number) => number,
+            None => {
+                let facts = super::snapshot::collect_git_facts(self.cwd, home)
+                    .ok_or("Gitea check details require a current branch")?;
+                let branch = facts
+                    .current_branch
+                    .as_deref()
+                    .ok_or("Gitea check details require a current branch")?;
+                let project = facts
+                    .remote_url
+                    .as_deref()
+                    .and_then(super::forge::origin_repo);
+                let (origin_owner, origin_repo) = project
+                    .as_deref()
+                    .and_then(|s| s.split_once('/'))
+                    .ok_or("Invalid Gitea origin")?;
+                self.current(
+                    &login,
+                    &repo_path(origin_owner, origin_repo),
+                    origin_owner,
+                    &facts,
+                    None,
+                )?
+                .ok_or_else(|| format!("Gitea pull request for branch {branch} was not found"))?
+                .number
+            }
+        };
+        let view = self.view(number)?;
+        let sha = view["headSha"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("Gitea pull request #{number} did not include a head SHA"))?;
+        if let Some(id) = request.check_run_id {
+            let combined = self.combined(&login, &path, sha);
+            if let Some(status) = combined["statuses"]
+                .as_array()
+                .and_then(|entries| entries.iter().find(|entry| entry["id"] == id))
+            {
+                return details(status, false);
+            }
+        }
+        let id = request
+            .workflow_run_id
+            .or(request.check_run_id)
+            .ok_or("Missing check ID")?;
+        let tasks = self.tasks(&login, &path, sha);
+        let task = tasks
+            .iter()
+            .find(|task| task["id"] == id)
+            .ok_or_else(|| format!("Gitea check {id} was not found"))?;
+        details(task, true)
+    }
+
+    pub(super) fn pr_write(&self, args: &[&str]) -> Result<String, String> {
+        let command = format!("tea pr {}", args[1]);
+        let out = self.run(args).map_err(|_| format!("{command} failed"))?;
+        if !out.success {
+            let code = out.code.map_or_else(|| "none".into(), |n| n.to_string());
+            return Err(format!("{command} failed (exit code: {code})"));
+        }
+        Ok(out.stdout)
+    }
+
+    fn checks(&self, login: &str, path: &str, sha: &str) -> Vec<PullRequestCheck> {
+        let combined = self.combined(login, path, sha);
+        let statuses = combined["statuses"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let matching = self.tasks(login, path, sha);
+        approval_checks(check_sources(statuses, &matching, sha), sha, || {
+            let mut runs = Vec::new();
+            for page in 1..=5 {
+                let url = format!(
+                    "{path}/actions/runs?head_sha={}&limit=50&page={page}",
+                    encode(sha)
+                );
+                let response = self.api::<Value>(login, &url).ok()?;
+                let batch = response["workflow_runs"].as_array()?;
+                runs.extend_from_slice(batch);
+                if batch.is_empty()
+                    || response["total_count"]
+                        .as_u64()
+                        .is_some_and(|n| n <= runs.len() as u64)
+                {
+                    break;
+                }
+            }
+            Some(runs)
+        })
     }
 
     fn status(&self, login: &str, pr: Pull, project: (&str, &str)) -> WorkspacePullRequest {
@@ -620,6 +839,20 @@ pub(super) fn checkout_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waiting_fork_run_requires_approval_before_tasks_exist() {
+        let statuses =
+            [json!({"id": 1, "status": "pending", "target_url": "/a/b/actions/runs/42/jobs/0"})];
+        let checks = approval_checks(check_sources(&statuses, &[], "abc"), "abc", || {
+            Some(vec![json!({
+                "id": 42, "commit_sha": "abc", "status": "waiting",
+                "pull_requests": [{"head": {"repo": {"id": 2}}, "base": {"repo": {"id": 1}}}]
+            })])
+        });
+        assert_eq!(checks[0].status, Check::Pending);
+        assert_eq!(checks[0].traits, Some(vec!["action_required".into()]));
+    }
 
     #[test]
     fn latest_execution_keeps_siblings_and_independent_workflows() {
