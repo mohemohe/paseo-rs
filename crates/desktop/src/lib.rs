@@ -23,6 +23,7 @@ mod completion;
 pub mod composer;
 pub mod daemon_host;
 mod diagnostics;
+mod diff_highlight;
 mod editors;
 mod explorer;
 mod file_links;
