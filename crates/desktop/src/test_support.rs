@@ -95,6 +95,28 @@ pub fn select_host(state: &mut State, server_id: &str) {
     state::select_host(state, server_id)
 }
 
+/// Seed an unanswered live composer send for an agent.
+#[cfg(debug_assertions)]
+pub fn seed_pending_send(state: &mut State, workspace_id: &str, agent_id: &str, text: &str) {
+    crate::composer::seed_pending_send_for_test(state, workspace_id, agent_id, text);
+}
+
+/// Read the stored composer draft text for an agent.
+#[cfg(debug_assertions)]
+pub fn composer_draft_text(state: &State, workspace_id: &str, agent_id: &str) -> String {
+    state
+        .composer_text(&ComposerDraftKey::new(workspace_id, agent_id))
+        .to_owned()
+}
+
+/// Read a persisted agent draft for a host (as saved by a failed or interrupted send).
+#[cfg(debug_assertions)]
+pub fn saved_agent_draft(state: &State, server_id: &str, agent_id: &str) -> Option<String> {
+    state
+        .prefs
+        .agent_draft(&format!("agent:{server_id}:{agent_id}"))
+}
+
 /// The host whose session the window displays.
 pub fn displayed_host_id(state: &State) -> String {
     state::displayed_host_id(state)

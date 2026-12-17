@@ -711,6 +711,15 @@ pub struct ServerInfoView {
     pub features: BTreeSet<String>,
 }
 
+/// Which session a handshake came from: the managing daemon, or a routed host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ServerInfoRole {
+    /// The managing daemon's own session.
+    Manager,
+    /// A routed session connected to the host with this id.
+    Routed(String),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostProviderView {
     pub id: String,
@@ -6838,6 +6847,14 @@ pub(crate) fn select_host(state: &mut State, server_id: &str) {
     if target == state.active_host {
         return;
     }
+    if state.files.values().any(file_tab::Model::dirty) {
+        let lang = state.settings.lang();
+        state.visible_error = Some(VisibleError {
+            title: tr(lang, "未保存の変更").to_owned(),
+            message: tr(lang, "未保存の変更があるためホストを切り替えできません").to_owned(),
+        });
+        return;
+    }
     // `server_info` is about to describe another host's session: keep the manager's.
     if state.active_host.is_none() && state.manager_server_info.is_none() {
         state.manager_server_info = state.server_info.clone();
@@ -6920,20 +6937,29 @@ pub(crate) fn rename_host(state: &mut State) {
     }
 }
 
-pub(crate) fn apply_server_info(state: &mut State, info: ServerInfoView) {
+/// Whether a handshake still describes the session the window displays.
+pub(crate) fn server_info_applies(state: &State, role: &ServerInfoRole) -> bool {
+    match role {
+        ServerInfoRole::Manager => true,
+        ServerInfoRole::Routed(host) => state.active_host.as_deref() == Some(host.as_str()),
+    }
+}
+
+pub(crate) fn apply_server_info(state: &mut State, info: ServerInfoView, role: ServerInfoRole) {
     let previous_displayed = displayed_host(state).map(str::to_owned);
     let manager_before = host_id(state).map(str::to_owned);
-    // A handshake naming the selected host belongs to that session; any other handshake
-    // is the manager's (including the fallback when a host cannot be reached).
-    let remote_session = state.active_host.as_deref() == Some(info.server_id.as_str());
-    let changed_host =
-        !remote_session && manager_before.as_deref() != Some(info.server_id.as_str());
+    // A handshake for a routed host that is no longer selected is stale.
+    if !server_info_applies(state, &role) {
+        return;
+    }
+    let routed = matches!(role, ServerInfoRole::Routed(_));
+    let changed_host = !routed && manager_before.as_deref() != Some(info.server_id.as_str());
     // Only a handshake from the direct target can complete a local lifecycle action.
-    if state.managed_host.is_none() && !remote_session {
+    if state.managed_host.is_none() && !routed {
         apply_daemon_handshake(state, &info, changed_host);
     }
     state.connected_hosts_loaded = false;
-    if remote_session {
+    if routed {
         state.server_info = Some(info);
     } else {
         state.active_host = None;
@@ -7638,10 +7664,10 @@ mod host_tests {
             server_id: "id".into(),
             ..Default::default()
         };
-        apply_server_info(&mut state, info.clone());
+        apply_server_info(&mut state, info.clone(), ServerInfoRole::Manager);
         assert_eq!(host_display_label(&state), "local mock endpoint");
         info.hostname = Some("machine".into());
-        apply_server_info(&mut state, info);
+        apply_server_info(&mut state, info, ServerInfoRole::Manager);
         assert_eq!(host_display_label(&state), "machine");
 
         state.host_name = TextEdit::new("  マイホスト  ");

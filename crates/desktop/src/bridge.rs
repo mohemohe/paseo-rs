@@ -2617,7 +2617,7 @@ pub enum BridgeEvent {
         result: Result<Option<serde_json::Value>, String>,
         removed: bool,
     },
-    ServerInfo(crate::state::ServerInfoView),
+    ServerInfo(crate::state::ServerInfoView, crate::state::ServerInfoRole),
     ActivityLog {
         server_id: String,
         payload: Box<paseo_protocol::session::ActivityLogPayload>,
@@ -5082,10 +5082,14 @@ async fn run_bridge(
             cache.host_tasks.shutdown().await;
             cache.host_id = info.server_id.as_str().to_owned();
         }
+        let role = match &session.host {
+            Some(host) => crate::state::ServerInfoRole::Routed(host.clone()),
+            None => crate::state::ServerInfoRole::Manager,
+        };
         let _ = emit(
             &events,
             &waker,
-            BridgeEvent::ServerInfo(server_info_view(&session.events_client)),
+            BridgeEvent::ServerInfo(server_info_view(&session.events_client), role),
         );
         emit(
             &events,
@@ -5132,6 +5136,16 @@ async fn run_bridge(
                 continue;
             }
             LoopExit::SwitchHost => {
+                // The old host's in-flight composer work is gone: fail it so its drafts return.
+                if !emit(
+                    &events,
+                    &waker,
+                    BridgeEvent::ConnectionChanged(ConnectionStatus::Disconnected {
+                        reason: tr(lang.get(), "ホストを切り替えています").into(),
+                    }),
+                ) {
+                    break;
+                }
                 backoff = options.reconnect_initial;
                 continue;
             }
@@ -5323,6 +5337,7 @@ fn host_selection_target(server_id: &str, manager_id: Option<&str>) -> Option<St
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn drain_disconnected_commands(
     lang: Lang,
     commands: &Receiver<BridgeCommand>,
@@ -6988,8 +7003,14 @@ async fn run_connected(
                                 if payload.status == "daemon_config_changed"
                                     && let Some(config) = payload.fields.get("config")
                                 {
+                                    // A routed session carries its host's config, never the
+                                    // manager's; only the manager connection speaks for it.
+                                    let server_id = match &host {
+                                        Some(host) => host.clone(),
+                                        None => checkout_connector.manager_id.clone(),
+                                    };
                                     emit(events, waker, BridgeEvent::ManagerConfigChanged {
-                                        server_id: checkout_connector.manager_id.clone(),
+                                        server_id,
                                         config: config.clone(),
                                     });
                                 }

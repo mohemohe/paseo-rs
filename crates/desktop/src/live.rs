@@ -397,10 +397,13 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.browser_proxy_home = Some(home);
                 refresh_browser_proxy(state);
             }
-            BridgeEvent::ServerInfo(info) => {
+            BridgeEvent::ServerInfo(info, role) => {
+                if !crate::state::server_info_applies(state, &role) {
+                    continue;
+                }
                 state.compose.profiles.clear();
                 state.support.connected(&info);
-                crate::state::apply_server_info(state, info);
+                crate::state::apply_server_info(state, info, role);
                 state.reconcile_schedules(false);
                 if state.page == crate::state::Page::Settings
                     && state.settings_section == crate::state::SettingsSection::Daemon
@@ -1644,7 +1647,9 @@ pub(crate) fn quit_cleanup(state: &mut State, cleanup: QuitCleanup, tx: &mut Tx)
 #[cfg(test)]
 mod host_tests {
     use super::*;
-    use crate::state::{ServerInfoView, request_daemon_restart, request_host_providers};
+    use crate::state::{
+        ServerInfoRole, ServerInfoView, request_daemon_restart, request_host_providers,
+    };
     use rune::{Env, Runtime};
 
     #[test]
@@ -1767,10 +1772,13 @@ mod host_tests {
         state.bridge_commands = Some(commands);
         let mut rt = Runtime::new(state, crate::view, (1280., 800.), Env::new(true, 1.));
         events
-            .send(BridgeEvent::ServerInfo(ServerInfoView {
-                server_id: "manager".into(),
-                ..Default::default()
-            }))
+            .send(BridgeEvent::ServerInfo(
+                ServerInfoView {
+                    server_id: "manager".into(),
+                    ..Default::default()
+                },
+                ServerInfoRole::Manager,
+            ))
             .unwrap();
         events
             .send(BridgeEvent::ConnectionChanged(
@@ -1848,12 +1856,15 @@ mod host_tests {
             });
         };
         let handshake = |id: &str, version: &str| {
-            BridgeEvent::ServerInfo(ServerInfoView {
-                server_id: id.into(),
-                version: Some(version.into()),
-                features: ["daemonSelfUpdate".into()].into(),
-                ..Default::default()
-            })
+            BridgeEvent::ServerInfo(
+                ServerInfoView {
+                    server_id: id.into(),
+                    version: Some(version.into()),
+                    features: ["daemonSelfUpdate".into()].into(),
+                    ..Default::default()
+                },
+                ServerInfoRole::Manager,
+            )
         };
         for (host, version) in [
             ("server", "2"),
@@ -1971,7 +1982,10 @@ mod host_tests {
             server_id: "server".to_owned(),
             ..Default::default()
         };
-        deliver(&mut rt, BridgeEvent::ServerInfo(info.clone()));
+        deliver(
+            &mut rt,
+            BridgeEvent::ServerInfo(info.clone(), ServerInfoRole::Manager),
+        );
         let response = |id: &str| BridgeEvent::HostProviders {
             generation: 0,
             server_id: id.into(),
@@ -1993,7 +2007,10 @@ mod host_tests {
         deliver(&mut rt, response("server"));
         assert_eq!(rt.state.host_providers, Some(snapshot));
         rt.update(|state, _| request_daemon_restart(state, false));
-        deliver(&mut rt, BridgeEvent::ServerInfo(info.clone()));
+        deliver(
+            &mut rt,
+            BridgeEvent::ServerInfo(info.clone(), ServerInfoRole::Manager),
+        );
         assert!(matches!(
             rt.state.daemon_action,
             DaemonAction::Restarting(_)
@@ -2009,16 +2026,22 @@ mod host_tests {
             rt.state.daemon_action,
             DaemonAction::Restarting(_)
         ));
-        deliver(&mut rt, BridgeEvent::ServerInfo(info));
+        deliver(
+            &mut rt,
+            BridgeEvent::ServerInfo(info, ServerInfoRole::Manager),
+        );
         assert_eq!(rt.state.daemon_action, DaemonAction::Restarted);
 
         rt.update(|state, _| request_daemon_restart(state, false));
         deliver(
             &mut rt,
-            BridgeEvent::ServerInfo(ServerInfoView {
-                server_id: "other".into(),
-                ..Default::default()
-            }),
+            BridgeEvent::ServerInfo(
+                ServerInfoView {
+                    server_id: "other".into(),
+                    ..Default::default()
+                },
+                ServerInfoRole::Manager,
+            ),
         );
         assert!(matches!(rt.state.daemon_action, DaemonAction::Error(_)));
         assert!(rt.state.host_providers.is_none());

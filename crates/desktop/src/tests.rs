@@ -5641,7 +5641,7 @@ fn rewind_restores_only_empty_conversation_composers_after_retirement() {
 #[test]
 fn select_host_switches_the_displayed_host_and_returns_to_the_manager() {
     use crate::state::{
-        ServerInfoView, apply_server_info, displayed_host_id, displayed_host_label,
+        ServerInfoRole, ServerInfoView, apply_server_info, displayed_host_id, displayed_host_label,
         host_display_label, host_id, select_host,
     };
     let mut state = State::default();
@@ -5661,6 +5661,7 @@ fn select_host_switches_the_displayed_host_and_returns_to_the_manager() {
             features: ["connectedHosts".into()].into(),
             ..Default::default()
         },
+        ServerInfoRole::Manager,
     );
     let _ = next_host(&received);
     assert_eq!(host_id(&state), Some("manager"));
@@ -5681,6 +5682,7 @@ fn select_host_switches_the_displayed_host_and_returns_to_the_manager() {
             features: ["fsEntryOps".into()].into(),
             ..Default::default()
         },
+        ServerInfoRole::Routed("peer".into()),
     );
     assert_eq!(state.active_host.as_deref(), Some("peer"));
     assert_eq!(host_id(&state), Some("manager"));
@@ -5710,6 +5712,133 @@ fn select_host_switches_the_displayed_host_and_returns_to_the_manager() {
     assert_eq!(state.active_host, None);
     assert_eq!(displayed_host_id(&state), "manager");
     assert_eq!(next_host(&received).as_deref(), Some(""));
+}
+
+#[test]
+fn select_host_keeps_dirty_file_buffers_and_reports_why() {
+    use crate::state::select_host;
+    let (commands, received) = std::sync::mpsc::channel();
+    let mut state = State::default();
+    state.bridge_commands = Some(commands);
+    let workspaces = state.workspaces.len();
+    crate::state::file_tab::open_dirty_file(&mut state, "src/main.rs");
+    assert!(
+        state
+            .file_tab("src/main.rs")
+            .is_some_and(crate::state::file_tab::Model::dirty)
+    );
+
+    select_host(&mut state, "peer");
+
+    assert_eq!(state.active_host, None);
+    assert_eq!(state.workspaces.len(), workspaces);
+    assert_eq!(state.file_tab("src/main.rs").unwrap().edit.text, "edited");
+    assert!(
+        !received
+            .try_iter()
+            .any(|command| matches!(command, BridgeCommand::SelectHost { .. }))
+    );
+    let error = state
+        .visible_error
+        .as_ref()
+        .expect("blocked switch is reported");
+    assert_eq!(error.title, "未保存の変更");
+    assert_eq!(
+        error.message,
+        "未保存の変更があるためホストを切り替えできません"
+    );
+
+    // Once the dirty buffer is gone, the switch proceeds.
+    state.visible_error = None;
+    crate::state::finish_workspace_tab_close(
+        &mut state,
+        &crate::state::WorkspaceTab::File {
+            path: "src/main.rs".into(),
+        },
+    );
+    assert!(state.files.is_empty());
+    select_host(&mut state, "peer");
+    assert_eq!(state.active_host.as_deref(), Some("peer"));
+    assert!(received.try_iter().any(
+        |command| matches!(command, BridgeCommand::SelectHost { server_id } if server_id == "peer")
+    ));
+}
+
+#[test]
+fn stale_routed_handshake_does_not_replace_the_manager_or_clear_the_pending_host() {
+    use crate::state::{
+        ServerInfoRole, ServerInfoView, apply_server_info, displayed_host_id, host_id, select_host,
+    };
+    let (commands, _received) = std::sync::mpsc::channel();
+    let mut state = State::default();
+    state.live_mode = true;
+    state.bridge_commands = Some(commands);
+    apply_server_info(
+        &mut state,
+        ServerInfoView {
+            server_id: "manager".into(),
+            hostname: Some("This Mac".into()),
+            features: ["connectedHosts".into()].into(),
+            ..Default::default()
+        },
+        ServerInfoRole::Manager,
+    );
+    select_host(&mut state, "peer");
+    state.pending_host_workspace = Some(("peer".into(), "ws-peer".into()));
+
+    // A late handshake from another routed host must not be mistaken for the manager.
+    apply_server_info(
+        &mut state,
+        ServerInfoView {
+            server_id: "other".into(),
+            hostname: Some("Other Mac".into()),
+            features: ["fsEntryOps".into()].into(),
+            ..Default::default()
+        },
+        ServerInfoRole::Routed("other".into()),
+    );
+    assert_eq!(state.active_host.as_deref(), Some("peer"));
+    assert_eq!(host_id(&state), Some("manager"));
+    assert_eq!(displayed_host_id(&state), "peer");
+    assert_eq!(
+        state.pending_host_workspace,
+        Some(("peer".into(), "ws-peer".into()))
+    );
+    assert_eq!(
+        state
+            .server_info
+            .as_ref()
+            .and_then(|info| info.hostname.as_deref()),
+        Some("This Mac")
+    );
+    assert!(state.manager_supports("connectedHosts"));
+    assert!(!state.host_supports("fsEntryOps"));
+
+    // The selected host's own routed handshake still replaces the displayed session info.
+    apply_server_info(
+        &mut state,
+        ServerInfoView {
+            server_id: "peer".into(),
+            hostname: Some("Peer Mac".into()),
+            features: ["fsEntryOps".into()].into(),
+            ..Default::default()
+        },
+        ServerInfoRole::Routed("peer".into()),
+    );
+    assert_eq!(
+        state
+            .server_info
+            .as_ref()
+            .and_then(|info| info.hostname.as_deref()),
+        Some("Peer Mac")
+    );
+    assert_eq!(host_id(&state), Some("manager"));
+    assert!(state.host_supports("fsEntryOps"));
+    assert!(state.manager_supports("connectedHosts"));
+    assert_eq!(
+        state.pending_host_workspace,
+        Some(("peer".into(), "ws-peer".into()))
+    );
 }
 
 #[test]

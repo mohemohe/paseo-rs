@@ -3112,7 +3112,11 @@ fn archive_server() -> crate::state::ServerInfoView {
 #[test]
 fn sidebar_archived_preview_is_independent_from_history_search() {
     let (mut state, commands) = live_state();
-    crate::state::apply_server_info(&mut state, archive_server());
+    crate::state::apply_server_info(
+        &mut state,
+        archive_server(),
+        crate::state::ServerInfoRole::Manager,
+    );
     let next_list = || {
         commands.try_iter().find_map(|command| match command {
             BridgeCommand::ListArchivedWorkspaces {
@@ -3156,7 +3160,11 @@ fn sidebar_archived_preview_is_independent_from_history_search() {
             archived_row("b", 2)
         ]
     );
-    crate::state::apply_server_info(&mut state, archive_server());
+    crate::state::apply_server_info(
+        &mut state,
+        archive_server(),
+        crate::state::ServerInfoRole::Manager,
+    );
     assert!(matches!(next_list(), Some((None, Some(false), _))));
 }
 
@@ -4159,10 +4167,13 @@ fn remote_agent_loading_errors_when_host_changes_and_can_retry() {
         rt.frame(0.016);
     };
     sender
-        .send(BridgeEvent::ServerInfo(crate::state::ServerInfoView {
-            server_id: "other".into(),
-            ..Default::default()
-        }))
+        .send(BridgeEvent::ServerInfo(
+            crate::state::ServerInfoView {
+                server_id: "other".into(),
+                ..Default::default()
+            },
+            crate::state::ServerInfoRole::Manager,
+        ))
         .unwrap();
     poll(&mut rt);
     let view = rt.state.remote_agent.as_ref().expect("remote agent view");

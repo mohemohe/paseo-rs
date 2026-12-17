@@ -262,11 +262,14 @@ mod tests {
             rt.frame(0.);
         };
         let info = |id: &str| {
-            BridgeEvent::ServerInfo(ServerInfoView {
-                server_id: id.into(),
-                features: ["connectedHosts".into()].into(),
-                ..Default::default()
-            })
+            BridgeEvent::ServerInfo(
+                ServerInfoView {
+                    server_id: id.into(),
+                    features: ["connectedHosts".into()].into(),
+                    ..Default::default()
+                },
+                crate::state::ServerInfoRole::Manager,
+            )
         };
         let directory = |id: &str, hosts| BridgeEvent::ConnectedHosts {
             server_id: id.into(),

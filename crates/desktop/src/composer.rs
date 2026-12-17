@@ -5402,6 +5402,33 @@ pub(crate) fn mock_agent_config(thinking: &str, fast: bool, ultracode: bool) -> 
     }
 }
 
+/// Seeds an unanswered live send so integration tests can observe its draft being restored.
+#[cfg(debug_assertions)]
+pub(crate) fn seed_pending_send_for_test(
+    state: &mut State,
+    workspace_id: &str,
+    agent_id: &str,
+    text: &str,
+) {
+    let key = ComposerDraftKey::new(workspace_id, agent_id);
+    let send_id = state.compose.next_send_id();
+    state.compose.pending_sends.insert(
+        send_id,
+        PendingSend {
+            key,
+            agent_id: agent_id.to_owned(),
+            dispatch: SendDispatch::default(),
+            sent_id: format!("msg_test_{send_id}"),
+            text: text.to_owned(),
+            attachments: Vec::new(),
+            reused_id: false,
+            queued: false,
+            queue_subscription_interrupted: false,
+            accepted: false,
+        },
+    );
+}
+
 #[cfg(test)]
 #[path = "composer_tests.rs"]
 mod tests;

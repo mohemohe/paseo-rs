@@ -6744,7 +6744,7 @@ fn remote_send_queues_during_a_running_turn_and_failure_restores_the_draft() {
     let mut rt = runtime(state);
     rt.frame(0.0);
     drain(&received);
-    rt.update(|state, tx| submit(state, tx));
+    rt.update(submit);
     let commands = drain(&received);
     let [
         BridgeCommand::SendRemoteMessage {
@@ -6785,7 +6785,7 @@ fn remote_send_queues_during_a_running_turn_and_failure_restores_the_draft() {
     assert!(rt.state.remote_agent.as_ref().unwrap().send_error.is_some());
 
     // A retry accepted by the host leaves the queued row for the host's snapshot.
-    rt.update(|state, tx| submit(state, tx));
+    rt.update(submit);
     let commands = drain(&received);
     let [
         BridgeCommand::SendRemoteMessage {

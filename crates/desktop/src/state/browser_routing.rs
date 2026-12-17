@@ -186,7 +186,8 @@ mod tests {
     use crate::bridge::ConnectListen;
     use crate::sidebar_actions::open_timeline_link;
     use crate::state::{
-        MockOutgoingAction, ServerInfoView, Workspace, apply_server_info, select_host,
+        MockOutgoingAction, ServerInfoRole, ServerInfoView, Workspace, apply_server_info,
+        select_host,
     };
 
     fn capable() -> BTreeSet<String> {
@@ -210,6 +211,7 @@ mod tests {
                 features: capable(),
                 ..Default::default()
             },
+            ServerInfoRole::Manager,
         );
         if server_id != "manager" {
             select_host(&mut state, server_id);
@@ -220,6 +222,7 @@ mod tests {
                     features,
                     ..Default::default()
                 },
+                ServerInfoRole::Routed(server_id.into()),
             );
             state.workspaces = vec![Workspace {
                 id: "ws-remote".into(),

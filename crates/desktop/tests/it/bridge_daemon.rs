@@ -140,7 +140,7 @@ fn desktop_owned_daemon_restarts_on_same_endpoint() {
                 .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
                 .unwrap()
             {
-                BridgeEvent::ServerInfo(info) => id = Some(info.server_id),
+                BridgeEvent::ServerInfo(info, _) => id = Some(info.server_id),
                 BridgeEvent::ConnectionChanged(ConnectionStatus::Connected { endpoint }) => {
                     return (id.unwrap(), endpoint);
                 }
