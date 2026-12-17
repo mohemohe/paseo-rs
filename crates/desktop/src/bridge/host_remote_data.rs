@@ -1,4 +1,5 @@
-//! Read-only snapshots on a short-lived route. No manager subscriptions or cursors.
+//! Read-only snapshots on a short-lived route, plus the live workspace subscription that
+//! keeps a non-displayed host's sidebar directory current.
 use super::*;
 use crate::state::HostWorkspaceDirectory;
 use crate::state::host_remote_data::{HostRemoteData, RemoteProject, TIMEOUT, UNEXPECTED};
@@ -34,72 +35,292 @@ pub(super) async fn fetch(connector: &ComposerConnector, server_id: String) -> B
     }
 }
 
-/// The sidebar directory (workspaces, their agents and projects) of a host that is not
-/// currently displayed, read on a short-lived route.
-pub(super) async fn directory(connector: &ComposerConnector, server_id: String) -> BridgeEvent {
-    let result = match host_client(connector, &server_id).await {
-        Ok(mut client) => match workspaces(&connector.lang, &mut client).await {
-            Ok(page) => {
-                let workspaces = page
-                    .entries
-                    .iter()
-                    .filter(|workspace| workspace.background != Some(true));
-                let projects = match listed_projects(&connector.lang, &mut client, Ok(&page)).await
-                {
-                    Ok(listed) => project_infos(&server_id, &listed, workspaces.clone()),
-                    // A failed project list still leaves the workspace's own project fields.
-                    Err(_) => project_infos(&server_id, &[], workspaces.clone()),
-                }
-                .into_iter()
-                .map(|project| ProjectInfo {
-                    id: project.id,
-                    name: project.name,
-                    root_path: project.root_path,
-                    view_key: project.view_key,
-                })
-                .collect();
-                let agents = agent_snapshots(&connector.lang, &mut client)
-                    .await
-                    .unwrap_or_default();
-                let lang = connector.lang.get();
-                let mut by_workspace: BTreeMap<String, Vec<&AgentSnapshot>> = BTreeMap::new();
-                for snapshot in &agents {
-                    if snapshot.archived_at.as_value().is_some() {
-                        continue;
-                    }
-                    if let Some(workspace_id) = agent_workspace(snapshot, &page) {
-                        by_workspace.entry(workspace_id).or_default().push(snapshot);
-                    }
-                }
-                let workspaces = page
-                    .entries
-                    .iter()
-                    .map(|descriptor| {
-                        let mut snapshots = by_workspace.remove(&descriptor.id).unwrap_or_default();
-                        snapshots.sort_by_cached_key(|snapshot| {
-                            (
-                                crate::sidebar_model::iso_millis(&snapshot.created_at),
-                                snapshot.id.as_str(),
-                            )
-                        });
-                        let agents = snapshots
-                            .into_iter()
-                            .map(|snapshot| agent_session(lang, snapshot))
-                            .collect();
-                        workspace_from_descriptor(&server_id, descriptor, agents)
-                    })
-                    .collect();
-                Ok(HostWorkspaceDirectory {
-                    workspaces,
-                    projects,
-                    loaded: true,
-                })
+/// Route information for a host connection, without the session-scoped subscription manager.
+#[derive(Clone)]
+struct Route {
+    lang: LangHandle,
+    manager_id: String,
+    identity: ManagerIdentity,
+    endpoint: String,
+    home: PathBuf,
+    timeout: Duration,
+}
+
+impl Route {
+    fn of(connector: &ComposerConnector) -> Self {
+        Self {
+            lang: connector.lang.clone(),
+            manager_id: connector.manager_id.clone(),
+            identity: connector.identity.clone(),
+            endpoint: connector.endpoint.clone(),
+            home: connector.home.clone(),
+            timeout: connector.timeout,
+        }
+    }
+
+    async fn connect(&self, server_id: &str) -> Result<DaemonClient, String> {
+        let identity = self.identity.snapshot();
+        if server_id == self.manager_id {
+            let client = DaemonClient::connect(&self.endpoint, &self.home, self.timeout, &identity)
+                .await
+                .map_err(|error| error.to_string())?;
+            if client.server_info().server_id.as_str() != server_id {
+                return Err(tr(self.lang.get(), "接続先のホストが変更されました").into());
             }
-            Err(error) => Err(error),
-        },
-        Err(message) => Err(message),
+            Ok(client)
+        } else {
+            DaemonClient::connect_routed(
+                &self.endpoint,
+                &self.home,
+                self.timeout,
+                &identity,
+                server_id,
+            )
+            .await
+            .map_err(|error| connected_host_error(self.lang.get(), error))
+        }
+    }
+}
+
+type Emit = Arc<dyn Fn(BridgeEvent) + Send + Sync>;
+
+/// Keeps one live workspace subscription for each non-displayed host directory.
+#[derive(Clone)]
+pub(super) struct HostDirectories {
+    inner: Arc<HostDirectorySubscriptions>,
+}
+
+struct HostDirectorySubscriptions {
+    emit: Emit,
+    tasks: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+}
+
+impl Drop for HostDirectorySubscriptions {
+    fn drop(&mut self) {
+        let tasks = std::mem::take(
+            &mut *self
+                .tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        for (_, task) in tasks {
+            task.abort();
+        }
+    }
+}
+
+impl HostDirectories {
+    pub(super) fn new(events: Sender<BridgeEvent>, waker: BridgeWaker) -> Self {
+        let emit: Emit = Arc::new(move |event| {
+            let _ = super::emit(&events, &waker, event);
+        });
+        Self {
+            inner: Arc::new(HostDirectorySubscriptions {
+                emit,
+                tasks: Mutex::new(HashMap::new()),
+            }),
+        }
+    }
+
+    fn is_active(&self, server_id: &str) -> bool {
+        self.inner
+            .tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(server_id)
+            .is_some_and(|task| !task.is_finished())
+    }
+
+    fn adopt(
+        &self,
+        route: Route,
+        server_id: String,
+        client: DaemonClient,
+        subscription_id: String,
+    ) {
+        let emit = self.inner.emit.clone();
+        let task = tokio::spawn(run_subscription(
+            route,
+            server_id.clone(),
+            client,
+            subscription_id,
+            emit,
+        ));
+        let previous = self
+            .inner
+            .tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(server_id, task);
+        if let Some(previous) = previous {
+            previous.abort();
+        }
+    }
+}
+
+/// The sidebar directory (workspaces, their agents and projects) of a host that is not
+/// currently displayed. The first read subscribes to that host's workspace changes so later
+/// additions and removals refresh the snapshot (#622).
+pub(super) async fn directory(connector: &ComposerConnector, server_id: String) -> BridgeEvent {
+    let route = Route::of(connector);
+    let result = if connector.host_directories.is_active(&server_id) {
+        read_snapshot(&route, &server_id).await
+    } else {
+        read_subscribed(&route, &connector.host_directories, &server_id).await
     };
     BridgeEvent::HostWorkspaceDirectory { server_id, result }
+}
+
+async fn read_snapshot(route: &Route, server_id: &str) -> Result<HostWorkspaceDirectory, String> {
+    let mut client = route.connect(server_id).await?;
+    let result = read_directory(&route.lang, &mut client, server_id, false)
+        .await
+        .map(|(directory, _)| directory);
+    client.close().await;
+    result
+}
+
+async fn read_subscribed(
+    route: &Route,
+    hosts: &HostDirectories,
+    server_id: &str,
+) -> Result<HostWorkspaceDirectory, String> {
+    let mut client = route.connect(server_id).await?;
+    match read_directory(&route.lang, &mut client, server_id, true).await {
+        Ok((directory, subscription_id)) => {
+            if let Some(subscription_id) = subscription_id {
+                hosts.adopt(route.clone(), server_id.to_owned(), client, subscription_id);
+            } else {
+                client.close().await;
+            }
+            Ok(directory)
+        }
+        Err(error) => {
+            client.close().await;
+            Err(error)
+        }
+    }
+}
+
+/// Watches one host's workspace subscription and refreshes its directory on each change.
+async fn run_subscription(
+    route: Route,
+    server_id: String,
+    mut client: DaemonClient,
+    subscription_id: String,
+    emit: Emit,
+) {
+    loop {
+        let message = match client.next_session_message().await {
+            Ok(message) => message,
+            Err(_) => break,
+        };
+        let SessionOutboundMessage::WorkspaceUpdate { payload } = message else {
+            continue;
+        };
+        let belongs = match *payload {
+            WorkspaceUpdateKind::Upsert {
+                subscription_id: update_id,
+                ..
+            }
+            | WorkspaceUpdateKind::Remove {
+                subscription_id: update_id,
+                ..
+            } => subscription_routes(&subscription_id, update_id.as_ref()),
+        };
+        if !belongs {
+            continue;
+        }
+        let result = read_snapshot(&route, &server_id).await;
+        emit(BridgeEvent::HostWorkspaceDirectory {
+            server_id: server_id.clone(),
+            result,
+        });
+    }
+    client.close().await;
+}
+
+fn subscription_routes(expected: &str, received: Option<&String>) -> bool {
+    match received {
+        Some(id) => id.as_str() == expected,
+        // Legacy hosts do not tag directory updates with the listener id.
+        None => true,
+    }
+}
+
+async fn read_directory(
+    lang: &LangHandle,
+    client: &mut DaemonClient,
+    server_id: &str,
+    subscribe: bool,
+) -> Result<(HostWorkspaceDirectory, Option<String>), String> {
+    // Read the other snapshots first so the workspace subscription request is the last one on
+    // this connection; its response snapshot then covers anything created in between and no
+    // subsequent request can discard the updates that follow.
+    let supports_project_list = client.supports_project_list();
+    let listed = if supports_project_list {
+        Some(project_list(lang, client).await)
+    } else {
+        None
+    };
+    let agents = agent_snapshots(lang, client).await.unwrap_or_default();
+    let (page, subscription_id) = directory_workspaces(lang, client, subscribe).await?;
+    let listed = match listed {
+        Some(Ok(listed)) => listed,
+        // A failed project list still leaves the workspace's own project fields.
+        Some(Err(_)) => Vec::new(),
+        // Older hosts only list project parents in the workspace snapshot.
+        None => page.empty_projects.clone(),
+    };
+    let workspaces = page
+        .entries
+        .iter()
+        .filter(|workspace| workspace.background != Some(true));
+    let projects = project_infos(server_id, &listed, workspaces.clone())
+        .into_iter()
+        .map(|project| ProjectInfo {
+            id: project.id,
+            name: project.name,
+            root_path: project.root_path,
+            view_key: project.view_key,
+        })
+        .collect();
+    let lang = lang.get();
+    let mut by_workspace: BTreeMap<String, Vec<&AgentSnapshot>> = BTreeMap::new();
+    for snapshot in &agents {
+        if snapshot.archived_at.as_value().is_some() {
+            continue;
+        }
+        if let Some(workspace_id) = agent_workspace(snapshot, &page) {
+            by_workspace.entry(workspace_id).or_default().push(snapshot);
+        }
+    }
+    let workspaces = page
+        .entries
+        .iter()
+        .map(|descriptor| {
+            let mut snapshots = by_workspace.remove(&descriptor.id).unwrap_or_default();
+            snapshots.sort_by_cached_key(|snapshot| {
+                (
+                    crate::sidebar_model::iso_millis(&snapshot.created_at),
+                    snapshot.id.as_str(),
+                )
+            });
+            let agents = snapshots
+                .into_iter()
+                .map(|snapshot| agent_session(lang, snapshot))
+                .collect();
+            workspace_from_descriptor(server_id, descriptor, agents)
+        })
+        .collect();
+    Ok((
+        HostWorkspaceDirectory {
+            workspaces,
+            projects,
+            loaded: true,
+        },
+        subscription_id,
+    ))
 }
 
 fn workspace_from_descriptor(
@@ -168,6 +389,35 @@ async fn workspaces(
     lang: &LangHandle,
     client: &mut DaemonClient,
 ) -> Result<FetchWorkspacesResponsePayload, String> {
+    workspaces_with(lang, client, None).await
+}
+
+/// Reads the workspace snapshot and, when asked, keeps the subscription open for updates.
+async fn directory_workspaces(
+    lang: &LangHandle,
+    client: &mut DaemonClient,
+    subscribe: bool,
+) -> Result<(FetchWorkspacesResponsePayload, Option<String>), String> {
+    let subscribe_request = subscribe.then(|| client.subscribe_request());
+    let requested = subscribe_request
+        .as_ref()
+        .and_then(|subscribe| subscribe.subscription_id.clone());
+    match workspaces_with(lang, client, subscribe_request).await {
+        Ok(page) => {
+            let subscription_id = page.subscription_id.as_value().cloned().or(requested);
+            Ok((page, subscription_id))
+        }
+        // A host that rejects the subscription still has a plain snapshot.
+        Err(_) if subscribe => workspaces(lang, client).await.map(|page| (page, None)),
+        Err(error) => Err(error),
+    }
+}
+
+async fn workspaces_with(
+    lang: &LangHandle,
+    client: &mut DaemonClient,
+    subscribe: Option<SubscribeRequest>,
+) -> Result<FetchWorkspacesResponsePayload, String> {
     let request_id = new_request_id();
     let request = SessionInboundMessage::FetchWorkspaces(Box::new(FetchWorkspacesRequestPayload {
         include_background: client.supports_background_workspaces().then_some(true),
@@ -175,7 +425,7 @@ async fn workspaces(
         filter: None,
         sort: None,
         page: None,
-        subscribe: None,
+        subscribe,
         sync: None,
     }));
     match client
@@ -231,22 +481,29 @@ async fn agents_payload(
     }
 }
 
+async fn project_list(
+    lang: &LangHandle,
+    client: &mut DaemonClient,
+) -> Result<Vec<WorkspaceProjectDescriptor>, String> {
+    let request_id = new_request_id();
+    let request = paseo_client::project_list_request(&request_id, None);
+    match client
+        .request(request, &request_id)
+        .await
+        .map_err(|e| connected_host_error(lang.get(), e))?
+    {
+        SessionOutboundMessage::ProjectListResponse { payload } => Ok(payload.projects),
+        _ => Err(UNEXPECTED.into()),
+    }
+}
+
 async fn listed_projects(
     lang: &LangHandle,
     client: &mut DaemonClient,
     snapshot: Result<&FetchWorkspacesResponsePayload, &String>,
 ) -> Result<Vec<WorkspaceProjectDescriptor>, String> {
     if client.supports_project_list() {
-        let request_id = new_request_id();
-        let request = paseo_client::project_list_request(&request_id, None);
-        match client
-            .request(request, &request_id)
-            .await
-            .map_err(|e| connected_host_error(lang.get(), e))?
-        {
-            SessionOutboundMessage::ProjectListResponse { payload } => Ok(payload.projects),
-            _ => Err(UNEXPECTED.into()),
-        }
+        project_list(lang, client).await
     } else {
         // Older hosts only list project parents in the workspace snapshot.
         snapshot
