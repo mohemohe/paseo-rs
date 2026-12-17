@@ -1,9 +1,11 @@
 //! Blocking one-shot commit generation. Keep prompts and CLI output out of logs.
 use std::fmt::Write;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use paseo_agent::ClaudeCliLocator;
+use paseo_agent::{
+    ClaudeCliLocator, ClaudeModelSettings, ClaudeSessionOptions, ClaudeThinkingConfig,
+};
 use paseo_core::config::{ProviderOverride, read_persisted_config};
 use paseo_core::workspace_provisioning::expand_tilde;
 use paseo_protocol::{CheckoutDiffCompare, CheckoutDiffMode, DiffFileStatus, ParsedDiffFile};
@@ -15,10 +17,20 @@ use crate::integrations::{
     CommitMessageRequest,
 };
 use crate::services::process::run_bounded;
+use crate::services::structured_generation::resolve_generation_candidates;
+
+const CLI_TIMEOUT: Duration = Duration::from_secs(60);
+const GENERATION_TIMEOUT: Duration = Duration::from_secs(300);
 
 impl CommitMessageGenerator for ClaudeCliCommitMessageGenerator {
     fn generate(&self, request: CommitMessageRequest) -> Result<String, Error> {
-        run_cli(request, ProviderOverride::default())
+        run_cli(
+            &request,
+            &ProviderOverride::default(),
+            None,
+            None,
+            CLI_TIMEOUT,
+        )
     }
 
     fn generate_in_daemon(
@@ -26,36 +38,63 @@ impl CommitMessageGenerator for ClaudeCliCommitMessageGenerator {
         request: CommitMessageRequest,
         home: &Path,
     ) -> Result<String, Error> {
-        let provider = read_persisted_config(home, true)
+        let agents = read_persisted_config(home, true)
             .map_err(|_| Error("Cannot read Claude configuration".into()))?
             .agents
-            .and_then(|a| a.providers)
+            .unwrap_or_default();
+        let candidates = resolve_generation_candidates(&agents, None);
+        if candidates.is_empty() {
+            return Err(Error(
+                "No structured generation candidates available".into(),
+            ));
+        }
+        let provider = agents
+            .providers
             .and_then(|mut providers| providers.remove("claude"))
             .unwrap_or_default();
-        run_cli(request, provider)
+        // One shared deadline across the whole fallback waterfall.
+        let deadline = Instant::now() + GENERATION_TIMEOUT;
+        let mut last_error = None;
+        for candidate in candidates {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let timeout = remaining.min(CLI_TIMEOUT);
+            match run_cli(
+                &request,
+                &provider,
+                candidate.model.as_deref(),
+                candidate.thinking_option_id.as_deref(),
+                timeout,
+            ) {
+                Ok(message) => return Ok(message),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| Error("Structured generation timed out".into())))
     }
 }
 
-fn run_cli(request: CommitMessageRequest, provider: ProviderOverride) -> Result<String, Error> {
-    let command = provider.command.unwrap_or_else(|| vec!["claude".into()]);
+fn run_cli(
+    request: &CommitMessageRequest,
+    provider: &ProviderOverride,
+    model: Option<&str>,
+    thinking_option_id: Option<&str>,
+    timeout: Duration,
+) -> Result<String, Error> {
+    let command = provider
+        .command
+        .clone()
+        .unwrap_or_else(|| vec!["claude".into()]);
     if command.is_empty() || command.iter().any(|arg| arg.trim().is_empty()) {
         return Err(Error("Invalid Claude command".into()));
     }
-    let env = provider.env.unwrap_or_default();
+    let env = provider.env.clone().unwrap_or_default();
     let executable = ClaudeCliLocator::with_executable(expand_tilde(&command[0]))
         .locate_with_env(&env)
         .map_err(|e| Error(e.to_string()))?;
-    let mut args: Vec<_> = command[1..].iter().map(String::as_str).collect();
-    args.extend([
-        "--print",
-        "--model",
-        "haiku",
-        "--tools",
-        "",
-        "--no-session-persistence",
-        "--output-format",
-        "json",
-    ]);
+    let args = cli_args(&command[1..], model, thinking_option_id)?;
     let mut child_env: Vec<(&str, &str)> = paseo_agent::login_shell::child_env().collect();
     child_env.extend(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     let output = run_bounded(
@@ -64,7 +103,7 @@ fn run_cli(request: CommitMessageRequest, provider: ProviderOverride) -> Result<
         &request.cwd,
         &child_env,
         Some(request.prompt.as_bytes()),
-        Duration::from_secs(60),
+        timeout,
     )
     .map_err(|e| Error(e.to_string()))?;
     if !output.success {
@@ -89,6 +128,57 @@ fn run_cli(request: CommitMessageRequest, provider: ProviderOverride) -> Result<
     parse_result(&output.stdout)
 }
 
+/// One-shot CLI arguments with the same model/thinking conversion as
+/// `ClaudeModelSettings::apply_to_launch` (the interactive launch path).
+fn cli_args(
+    command_args: &[String],
+    model: Option<&str>,
+    thinking_option_id: Option<&str>,
+) -> Result<Vec<String>, Error> {
+    let mut options = ClaudeSessionOptions::default();
+    ClaudeModelSettings {
+        model: Some(model.unwrap_or("haiku").to_owned()),
+        thinking_option_id: thinking_option_id.map(str::to_owned),
+        ..Default::default()
+    }
+    .apply_to_launch(&mut options)
+    .map_err(|error| Error(error.to_string()))?;
+    let mut args = command_args.to_vec();
+    args.push("--print".into());
+    if let Some(model) = &options.model {
+        args.push("--model".into());
+        args.push(model.clone());
+    }
+    match options.thinking {
+        Some(ClaudeThinkingConfig::Adaptive { display }) => {
+            args.push("--thinking=adaptive".into());
+            if let Some(display) = display {
+                args.push(format!("--thinking-display={}", display.as_str()));
+            }
+        }
+        Some(ClaudeThinkingConfig::Disabled) => args.push("--thinking=disabled".into()),
+        None => {}
+    }
+    if let Some(effort) = options.effort {
+        args.push(format!("--effort={}", effort.as_str()));
+    }
+    if !options.settings.is_empty() {
+        args.push("--settings".into());
+        args.push(Value::Object(options.settings.to_json_map()).to_string());
+    }
+    args.extend(
+        [
+            "--tools",
+            "",
+            "--no-session-persistence",
+            "--output-format",
+            "json",
+        ]
+        .map(String::from),
+    );
+    Ok(args)
+}
+
 const PR_CONTRACT: &str = "Write a pull request title and body for the changes below.";
 
 pub(super) fn resolve_pr_text(
@@ -104,25 +194,26 @@ pub(super) fn resolve_pr_text(
     if let (Some(title), Some(body)) = (title, body) {
         return (title.to_owned(), body.to_owned());
     }
-    let (generated_title, generated_body) = pr_prompt(git, base_ref)
-        .and_then(|prompt| {
-            generator
-                .generate_in_daemon(
-                    CommitMessageRequest {
-                        cwd: git.cwd().to_owned(),
-                        prompt,
-                    },
-                    home,
+    let (generated_title, generated_body) =
+        pr_prompt(git, base_ref, host_instructions(home).as_deref())
+            .and_then(|prompt| {
+                generator
+                    .generate_in_daemon(
+                        CommitMessageRequest {
+                            cwd: git.cwd().to_owned(),
+                            prompt,
+                        },
+                        home,
+                    )
+                    .ok()
+            })
+            .and_then(|text| parse_pr_text(&text))
+            .unwrap_or_else(|| {
+                (
+                    "Update changes".into(),
+                    "Automated PR generated by Paseo.".into(),
                 )
-                .ok()
-        })
-        .and_then(|text| parse_pr_text(&text))
-        .unwrap_or_else(|| {
-            (
-                "Update changes".into(),
-                "Automated PR generated by Paseo.".into(),
-            )
-        });
+            });
     (
         title.map(str::to_owned).unwrap_or(generated_title),
         body.map(str::to_owned).unwrap_or(generated_body),
@@ -143,7 +234,34 @@ fn parse_pr_text(text: &str) -> Option<(String, String)> {
     (!body.is_empty() && !body.contains('\0')).then(|| (title, body.to_owned()))
 }
 
-fn pr_prompt(git: &GitCli, base_ref: Option<&str>) -> Option<String> {
+fn host_instructions(home: &Path) -> Option<String> {
+    read_persisted_config(home, true)
+        .ok()?
+        .agents?
+        .metadata_generation?
+        .instructions
+        .map(|instructions| instructions.trim().to_owned())
+        .filter(|instructions| !instructions.is_empty())
+}
+
+fn host_block(host_instructions: Option<&str>, has_project_override: bool) -> Option<String> {
+    let host = host_instructions?.trim();
+    if host.is_empty() {
+        return None;
+    }
+    let label = if has_project_override {
+        "Additional host instructions (follow these too, unless the style above says otherwise)"
+    } else {
+        "Additional instructions"
+    };
+    Some(format!("{label}:\n{host}"))
+}
+
+fn pr_prompt(
+    git: &GitCli,
+    base_ref: Option<&str>,
+    host_instructions: Option<&str>,
+) -> Option<String> {
     use paseo_protocol::DiffLineType;
 
     const MAX_PATCH_CHARS: usize = 200_000;
@@ -160,18 +278,22 @@ fn pr_prompt(git: &GitCli, base_ref: Option<&str>) -> Option<String> {
     let config = std::fs::read(git.cwd().join("paseo.json"))
         .ok()
         .and_then(|data| serde_json::from_slice::<Value>(&data).ok());
-    let style = config
+    let override_style = config
         .as_ref()
         .and_then(|v| {
             v.pointer("/metadataGeneration/pullRequest/instructions")?
                 .as_str()
         })
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Clear, descriptive title; body explaining what changed and why.");
-    let mut prompt = format!(
-        "{PR_CONTRACT}\n\n{style}\n\nReturn JSON only with fields 'title' and 'body'.\n\nFiles changed:"
-    );
+        .filter(|s| !s.is_empty());
+    let style =
+        override_style.unwrap_or("Clear, descriptive title; body explaining what changed and why.");
+    let mut prompt = format!("{PR_CONTRACT}\n\n{style}");
+    if let Some(block) = host_block(host_instructions, override_style.is_some()) {
+        prompt.push_str("\n\n");
+        prompt.push_str(&block);
+    }
+    prompt.push_str("\n\nReturn JSON only with fields 'title' and 'body'.\n\nFiles changed:");
     let mut patch = String::new();
     for file in files {
         let kind = if file.is_new {
@@ -255,7 +377,7 @@ pub(super) fn resolve_commit_message(
     if let Some(text) = message.map(str::trim).filter(|s| !s.is_empty()) {
         return text.to_owned();
     }
-    prompt_for_checkout(git, paths)
+    prompt_for_checkout(git, paths, host_instructions(home).as_deref())
         .and_then(|prompt| {
             generator.generate_in_daemon(
                 CommitMessageRequest {
@@ -272,7 +394,11 @@ pub(super) fn resolve_commit_message(
         })
 }
 
-fn prompt_for_checkout(git: &GitCli, paths: Option<&[String]>) -> Result<String, Error> {
+fn prompt_for_checkout(
+    git: &GitCli,
+    paths: Option<&[String]>,
+    host_instructions: Option<&str>,
+) -> Result<String, Error> {
     let mut files = diff::get_at_root(
         git,
         &CheckoutDiffCompare {
@@ -323,7 +449,7 @@ fn prompt_for_checkout(git: &GitCli, paths: Option<&[String]>) -> Result<String,
             .as_str()
     });
     let patch = raw_patch(git, &files)?;
-    Ok(build_prompt(style, &files, &patch))
+    Ok(build_prompt(style, host_instructions, &files, &patch))
 }
 
 // Preserve Git's mode changes, rename headers, hunk context and final-newline
@@ -388,14 +514,21 @@ fn raw_patch(git: &GitCli, files: &[ParsedDiffFile]) -> Result<String, Error> {
     Ok(patch)
 }
 
-fn build_prompt(style: Option<&str>, files: &[ParsedDiffFile], patch: &str) -> String {
-    let style = style
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Concise, imperative mood, no trailing period.");
-    let mut prompt = format!(
-        "Write a concise git commit message for the changes below.\n\n{style}\n\nReturn JSON only with a single field 'message'.\n\nFiles changed:"
-    );
+fn build_prompt(
+    style: Option<&str>,
+    host_instructions: Option<&str>,
+    files: &[ParsedDiffFile],
+    patch: &str,
+) -> String {
+    let override_style = style.map(str::trim).filter(|s| !s.is_empty());
+    let style = override_style.unwrap_or("Concise, imperative mood, no trailing period.");
+    let mut prompt =
+        format!("Write a concise git commit message for the changes below.\n\n{style}");
+    if let Some(block) = host_block(host_instructions, override_style.is_some()) {
+        prompt.push_str("\n\n");
+        prompt.push_str(&block);
+    }
+    prompt.push_str("\n\nReturn JSON only with a single field 'message'.\n\nFiles changed:");
     if files.is_empty() {
         prompt.push_str(" (unknown)");
     }
@@ -474,13 +607,104 @@ mod tests {
     #[test]
     fn prompt_defaults_and_unicode_limit() {
         assert_eq!(
-            build_prompt(None, &[], ""),
+            build_prompt(None, None, &[], ""),
             "Write a concise git commit message for the changes below.\n\nConcise, imperative mood, no trailing period.\n\nReturn JSON only with a single field 'message'.\n\nFiles changed: (unknown)\n\n(No diff available)"
         );
-        let prompt = build_prompt(Some(" Be brief "), &[], &"字".repeat(120001));
+        let prompt = build_prompt(Some(" Be brief "), None, &[], &"字".repeat(120001));
         assert!(prompt.contains("\n\nBe brief\n\n"));
         assert_eq!(prompt.matches('字').count(), 120000);
         assert!(prompt.ends_with("\n\n... (diff truncated to 120000 chars)\n"));
+    }
+
+    #[test]
+    fn commit_prompt_places_host_instructions_after_style() {
+        let prompt = build_prompt(Some(" Be brief "), Some(" Use Japanese "), &[], "");
+        let contract = prompt
+            .find("Write a concise git commit message for the changes below.")
+            .unwrap();
+        let style = prompt.find("\n\nBe brief\n\n").unwrap();
+        let host = prompt
+            .find(
+                "Additional host instructions (follow these too, unless the style above says otherwise):\nUse Japanese",
+            )
+            .unwrap();
+        let json = prompt
+            .find("\n\nReturn JSON only with a single field 'message'.")
+            .unwrap();
+        let files = prompt.find("\n\nFiles changed:").unwrap();
+        assert!(contract < style && style < host && host < json && json < files);
+        assert!(!prompt.contains("Additional instructions:"));
+
+        let default_style = build_prompt(None, Some("Use Japanese"), &[], "");
+        assert!(default_style.contains(
+            "\n\nConcise, imperative mood, no trailing period.\n\nAdditional instructions:\nUse Japanese\n\nReturn JSON only"
+        ));
+        let no_host = build_prompt(None, None, &[], "");
+        assert!(!no_host.contains("Additional instructions"));
+        let blank_host = build_prompt(None, Some("   "), &[], "");
+        assert!(!blank_host.contains("Additional"));
+    }
+
+    #[test]
+    fn pr_prompt_places_host_instructions_after_style() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = GitCli::new(dir.path());
+        let prompt = pr_prompt(&git, None, Some("Use short titles")).unwrap();
+        let contract = prompt.find(PR_CONTRACT).unwrap();
+        let style = prompt
+            .find("\n\nClear, descriptive title; body explaining what changed and why.\n\n")
+            .unwrap();
+        let host = prompt
+            .find("\n\nAdditional instructions:\nUse short titles\n\nReturn JSON only with fields 'title' and 'body'.\n\nFiles changed:")
+            .unwrap();
+        assert!(contract < style && style < host);
+
+        std::fs::write(
+            dir.path().join("paseo.json"),
+            r#"{"metadataGeneration":{"pullRequest":{"instructions":"Use conventional PR titles"}}}"#,
+        )
+        .unwrap();
+        let overridden = pr_prompt(&git, None, Some("Use short titles")).unwrap();
+        assert!(overridden.contains(
+            "\n\nUse conventional PR titles\n\nAdditional host instructions (follow these too, unless the style above says otherwise):\nUse short titles\n\nReturn JSON only"
+        ));
+    }
+
+    #[test]
+    fn cli_args_use_candidate_model_and_thinking() {
+        let args = cli_args(
+            &["--extra".to_owned()],
+            Some("claude-opus-5-5"),
+            Some("low"),
+        )
+        .unwrap();
+        assert_eq!(args[0], "--extra");
+        assert_eq!(args[1], "--print");
+        let model = args.iter().position(|arg| arg == "--model").unwrap();
+        assert_eq!(args[model + 1], "claude-opus-5-5");
+        assert!(args.contains(&"--thinking=adaptive".to_string()));
+        assert!(args.contains(&"--thinking-display=summarized".to_string()));
+        assert!(args.contains(&"--effort=low".to_string()));
+        assert!(args.contains(&"--tools".to_string()));
+        assert!(args.contains(&"--no-session-persistence".to_string()));
+        assert!(args.contains(&"--output-format".to_string()));
+
+        let default_args = cli_args(&[], None, None).unwrap();
+        let model = default_args
+            .iter()
+            .position(|arg| arg == "--model")
+            .unwrap();
+        assert_eq!(default_args[model + 1], "haiku");
+        assert!(
+            !default_args
+                .iter()
+                .any(|arg| arg.starts_with("--thinking") || arg.starts_with("--effort"))
+        );
+
+        let disabled = cli_args(&[], Some("claude-opus-5"), Some("off")).unwrap();
+        assert!(disabled.contains(&"--thinking=disabled".to_string()));
+        assert!(!disabled.iter().any(|arg| arg.starts_with("--effort")));
+        assert!(cli_args(&[], Some("claude-opus-5-5"), Some("bogus")).is_err());
     }
 
     #[test]
