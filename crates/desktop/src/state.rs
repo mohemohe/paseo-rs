@@ -490,10 +490,7 @@ pub enum GitAction {
 /// Fully specified operation, captured before handing control to the bridge.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GitRequest {
-    Commit {
-        message: Option<String>,
-        paths: Option<Vec<String>>,
-    },
+    Commit,
     Pull,
     Push,
     PullAndPush,
@@ -505,7 +502,7 @@ pub enum GitRequest {
 impl GitRequest {
     pub fn action(&self) -> GitAction {
         match self {
-            Self::Commit { .. } => GitAction::Commit,
+            Self::Commit => GitAction::Commit,
             Self::Pull => GitAction::Pull,
             Self::Push => GitAction::Push,
             Self::PullAndPush => GitAction::PullAndPush,
@@ -1144,10 +1141,6 @@ pub enum MockOutgoingAction {
         project_id: String,
         workspace_id: Option<String>,
     },
-    CommitDiffRequested {
-        cwd: String,
-        request_id: String,
-    },
     GitActionRequested {
         workspace_id: String,
         request: GitRequest,
@@ -1514,8 +1507,6 @@ pub struct State {
     pub git_actions: BTreeMap<String, GitActionState>,
     pub(crate) add_project_dialog: Option<crate::view::add_project::Form>,
     pub(crate) selected_project: Option<String>,
-    pub(crate) commit_dialog: Option<crate::commit::DialogState>,
-    pub(crate) commit_message: TextEdit,
     /// Editors the header's open-in-editor menu offers.
     pub editors: Vec<EditorTarget>,
     pub setup: SetupState,
@@ -1925,8 +1916,6 @@ impl Default for State {
             git_actions: BTreeMap::new(),
             add_project_dialog: None,
             selected_project: None,
-            commit_dialog: None,
-            commit_message: TextEdit::new(""),
             editors: mock_editors(),
             setup: SetupState::default(),
             server_info: None,
@@ -2063,7 +2052,6 @@ impl State {
         self.usage_reports.clear();
         self.usage_error = None;
         self.git_actions.clear();
-        crate::commit::close(self);
         self.history = HistoryState::NotLoaded;
         self.timeline_pages.clear();
         self.find = Default::default();
@@ -2090,7 +2078,6 @@ impl State {
                 page.load = TimelineLoad::Idle;
             }
         }
-        crate::commit::close(self);
         self.pin_pending.clear();
         if self.creating_workspace.take().is_some() {
             self.visible_error = Some(VisibleError {
@@ -4954,7 +4941,6 @@ pub(crate) fn apply_server_info(state: &mut State, info: ServerInfoView) {
         state.client_plugins.clear();
         state.pending_plugin_removal = None;
         state.plugin_tab_chosen = false;
-        crate::commit::close(state);
         state.confirm_restart = false;
         state.reset_settings_name();
         state.host_providers = None;

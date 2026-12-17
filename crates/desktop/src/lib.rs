@@ -19,7 +19,6 @@ pub(crate) mod browser_automation;
 mod browser_tabs;
 pub mod browser_webview;
 mod command_center;
-pub mod commit;
 mod completion;
 pub mod composer;
 pub mod daemon_host;
@@ -206,13 +205,6 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         return false;
-    }
-    if state.commit_dialog.is_some() {
-        if event.key == Key::Escape {
-            commit::close(state);
-            return true;
-        }
-        return shortcuts::on_key(state, event, tx);
     }
     if event.key == Key::Escape && (state.open_menu.is_some() || state.command_center.is_some()) {
         return false;

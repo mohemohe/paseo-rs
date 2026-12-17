@@ -1249,7 +1249,7 @@ pub(crate) fn run_git_action(state: &mut State, action: GitAction) {
     let Some(git) = workspace.git.as_ref() else {
         return;
     };
-    if state.commit_dialog.is_some() || git_pending(state, &workspace.id) {
+    if git_pending(state, &workspace.id) {
         return;
     }
     if let Some(message) = git_action_unavailable(git, action) {
@@ -1260,10 +1260,7 @@ pub(crate) fn run_git_action(state: &mut State, action: GitAction) {
         return;
     }
     let request = match action {
-        GitAction::Commit => {
-            crate::commit::open(state);
-            return;
-        }
+        GitAction::Commit => GitRequest::Commit,
         GitAction::Pull => GitRequest::Pull,
         GitAction::Push => GitRequest::Push,
         GitAction::PullAndPush => GitRequest::PullAndPush,
@@ -1290,12 +1287,7 @@ pub(crate) fn git_pending(state: &State, workspace_id: &str) -> bool {
         .is_some_and(|entry| entry.status == GitActionStatus::Pending)
 }
 
-pub(crate) fn dispatch_git(
-    state: &mut State,
-    workspace_id: String,
-    cwd: String,
-    request: GitRequest,
-) {
+fn dispatch_git(state: &mut State, workspace_id: String, cwd: String, request: GitRequest) {
     let action = request.action();
     if state.live_mode {
         if !state.is_connected()
@@ -1341,17 +1333,6 @@ pub(crate) fn finish_git_action(
     action: GitAction,
     error: Option<String>,
 ) {
-    if action == GitAction::Commit
-        && let Some(dialog) = &mut state.commit_dialog
-        && dialog.workspace_id == workspace_id
-    {
-        if error.is_some() {
-            dialog.submit_error = error;
-            state.git_actions.remove(workspace_id);
-            return;
-        }
-        crate::commit::close(state);
-    }
     match error {
         Some(message) => {
             state.git_actions.remove(workspace_id);

@@ -140,7 +140,7 @@ cargo run -p paseo-desktop-app -- --scene pending-permission --snap /tmp/paseo-p
 These flags belong to Rune, not to `paseo-desktop`. `cargo run -p paseo-desktop-app -- --help` prints Rune's full tooling flag list (for example `--size`, `--theme`, `--at`, `--script`, `--frames`, `--out`, `--video`, `--strip`, `--tree-at`). The pinned Rune revision enables these flags in debug builds. Desktop tests also enable Rune's `tooling` feature through a dev-dependency. Ordinary release builds exclude that dev-dependency and ship without headless flags.
 
 
-The `commit-dialog` scene shows file selection on a host advertising `checkoutCommitPaths`. Git success captions expire after one second in both headless and live runs.
+Git success captions expire after one second in both headless and live runs.
 Headless runs use the mock scene state only: the live bridge is not installed, so no network connection, daemon, agent, or plugin runtime is started and `PASEO_HOME` is not touched. `plugin-counter` and `live-plugin-panel` are UI fixtures, not evidence of the live plugin RPC path; that path is covered by the desktop integration tests described in [`compatibility.md`](compatibility.md#verified-fixture-behavior).
 
 ### Automated headless tests

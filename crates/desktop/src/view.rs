@@ -154,7 +154,6 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     crate::sidebar_archive::overlay(state, t, &kit, &mut layer);
     layer.extend(crate::workspace_switcher::hud(state, t));
     onboarding::overlay(state, t, &kit, &mut layer);
-    crate::commit::overlay(state, t, &kit, &mut layer);
     if let Some(lightbox) = &state.compose.lightbox {
         composer::lightbox(
             state.settings.lang(),

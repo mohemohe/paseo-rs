@@ -44,7 +44,7 @@ The UI thread and bridge exchange owned messages over standard channels, with a 
 
 The daemon warms active checkout snapshots at startup. While observed, each checkout has a debounced filesystem watcher and a periodic status check. Both feed the same snapshot and event path. Forge resolution uses `ssh -G` for aliases and host-specific CLI probes. GitHub polls share GraphQL batches and rate limits per host. GitLab polls use `glab`.
 
-The bridge fills missing sidebar PR data from checkout PR status and passes file summaries to the commit dialog. When the message is blank, the daemon asks a one-shot Claude Code process to draft a commit message from the selected changes.
+The bridge fills missing sidebar PR data from checkout PR status. When the message is blank, the daemon asks a one-shot Claude Code process to draft a commit message from the selected changes.
 
 Each composer send shares an atomic state with its pending row. Stop can withdraw it until the bridge claims dispatch immediately before issuing the message request. The bridge finishes an upload already in progress, retains completed image references for an unchanged retry, and reports withdrawals in lane order. The interrupt travels independently on the control connection.
 

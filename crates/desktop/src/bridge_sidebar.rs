@@ -9,14 +9,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use paseo_client::{
-    checkout_commit_request_with_paths, checkout_diff_get_request,
-    checkout_merge_from_base_request, checkout_merge_request, checkout_pull_request,
-    checkout_push_request, checkout_refresh_request, new_request_id, provider_usage_list_request,
-    usage_list_reports_request, workspace_pin_set_request,
+    checkout_commit_request, checkout_merge_from_base_request, checkout_merge_request,
+    checkout_pull_request, checkout_push_request, checkout_refresh_request, new_request_id,
+    provider_usage_list_request, usage_list_reports_request, workspace_pin_set_request,
 };
 use paseo_protocol::checkout::{
-    CheckoutDiffCompare, CheckoutDiffMode, CheckoutMergeStrategy, CheckoutStatusPayload,
-    CheckoutUpstreamState,
+    CheckoutMergeStrategy, CheckoutStatusPayload, CheckoutUpstreamState,
 };
 use paseo_protocol::forge::{
     CheckoutPrStatus, CheckoutPrStatusPayload, PullRequestCheck, PullRequestCheckStatus,
@@ -111,7 +109,6 @@ enum Pending {
     History,
     Refresh(String),
     Usage,
-    CommitDiff,
     Git {
         workspace_id: String,
         action: GitAction,
@@ -627,24 +624,6 @@ impl SidebarRequests {
         message
     }
 
-    pub(crate) fn commit_diff_request(
-        &mut self,
-        cwd: String,
-        request_id: String,
-    ) -> SessionInboundMessage {
-        let message = checkout_diff_get_request(
-            &request_id,
-            &cwd,
-            CheckoutDiffCompare {
-                mode: CheckoutDiffMode::Uncommitted,
-                base_ref: None,
-                ignore_whitespace: None,
-            },
-        );
-        self.track(request_id, Pending::CommitDiff);
-        message
-    }
-
     pub(crate) fn git_request(
         &mut self,
         workspace_id: String,
@@ -654,9 +633,7 @@ impl SidebarRequests {
         let request_id = new_request_id();
         let action = request.action();
         let message = match request {
-            GitRequest::Commit { message, paths } => {
-                checkout_commit_request_with_paths(&request_id, &cwd, message, Some(true), paths)
-            }
+            GitRequest::Commit => checkout_commit_request(&request_id, &cwd, None, Some(true)),
             GitRequest::MergeLocally(base) => checkout_merge_request(
                 &request_id,
                 &cwd,
@@ -811,32 +788,6 @@ impl SidebarRequests {
                     observed.events.push(self.usage_event());
                 }
             }
-            SessionOutboundMessage::CheckoutDiffGetResponse { payload } => {
-                // Upstream may expand ~ in the reply cwd. Match by the dialog's unique id.
-                if self.pending.get(&payload.request_id) != Some(&Pending::CommitDiff) {
-                    return None;
-                }
-                self.pending.remove(&payload.request_id);
-                let result = if let Some(error) = payload.error.as_option() {
-                    Err(error.message.clone())
-                } else if payload.diff_too_large == Some(true) && payload.files.is_empty() {
-                    Err(tr(
-                        self.lang.get(),
-                        "差分が大きすぎるためファイルを取得できません",
-                    )
-                    .into())
-                } else {
-                    Ok(payload
-                        .files
-                        .iter()
-                        .map(crate::commit::File::from)
-                        .collect())
-                };
-                observed.events.push(BridgeEvent::CommitDiff {
-                    request_id: payload.request_id.clone(),
-                    result,
-                });
-            }
             SessionOutboundMessage::CheckoutRefreshResponse { payload }
             | SessionOutboundMessage::CheckoutMergeResponse { payload }
             | SessionOutboundMessage::CheckoutMergeFromBaseResponse { payload }
@@ -911,10 +862,6 @@ impl SidebarRequests {
                 error: Some(message),
             },
             Pending::CreateWorkspace => BridgeEvent::WorkspaceCreateFailed { message },
-            Pending::CommitDiff => BridgeEvent::CommitDiff {
-                request_id: request_id.into(),
-                result: Err(message),
-            },
             Pending::History | Pending::Refresh(_) => BridgeEvent::HistoryFailed {
                 request_id: request_id.to_owned(),
                 message,
@@ -2391,19 +2338,6 @@ mod tests {
             assert_eq!(cwd, "/repo");
             sidebar.checkout_rejected(&id);
         }
-        let commit = sidebar.git_request(
-            "ws".into(),
-            "/repo".into(),
-            GitRequest::Commit {
-                message: Some("title".into()),
-                paths: Some(vec!["src/main.rs".into()]),
-            },
-        );
-        assert!(
-            matches!(commit, SessionInboundMessage::CheckoutCommit(payload)
-            if payload.message.as_deref() == Some("title") && payload.add_all == Some(true)
-                && payload.paths.as_ref().unwrap() == &["src/main.rs"])
-        );
     }
 
     #[test]
@@ -2445,14 +2379,12 @@ mod tests {
         let commit = sidebar.git_request(
             "ws".to_owned(),
             "/Users/dev/src/libesim".to_owned(),
-            GitRequest::Commit {
-                message: None,
-                paths: None,
-            },
+            GitRequest::Commit,
         );
         assert!(matches!(
             &commit,
             SessionInboundMessage::CheckoutCommit(payload) if payload.add_all == Some(true)
+                && payload.message.is_none() && payload.paths.is_none()
         ));
         let id = request_id(&commit);
         let observed = sidebar

@@ -2544,227 +2544,64 @@ fn git_menu_uses_base_counts_and_disallows_dirty_or_same_branch_merges() {
     }
 }
 
-fn open_commit(selectable: bool, menu: bool) -> Runtime<State> {
-    let mut state = git_workspace(if selectable {
-        &["checkoutCommitPaths"]
-    } else {
-        &[]
-    });
-    state.workspaces[0].git.as_mut().unwrap().is_dirty = true;
-    let mut rt = runtime(state);
-    if menu {
-        rt.click("changes-primary-cta-caret");
-        rt.click("changes-menu-commit");
-    } else {
-        rt.click("changes-primary-cta");
-    }
-    assert!(rt.find("commit-loading").is_some());
-    assert_eq!(rt.state.outgoing_actions.len(), 1);
-    rt
-}
-
-fn answer_diff(rt: &mut Runtime<State>) {
+#[test]
+fn header_commit_immediately_sends_all_changes_and_blocks_repeats() {
     use crate::bridge::BridgeEvent;
     use crate::bridge_sidebar::SidebarRequests;
     use paseo_protocol::SessionInboundMessage;
-    use serde_json::json;
-    let Some(MockOutgoingAction::CommitDiffRequested { request_id, cwd }) =
-        rt.state.outgoing_actions.last()
-    else {
-        panic!("expected a diff read");
-    };
-    let mut requests = SidebarRequests::default();
-    let request = requests.commit_diff_request(cwd.clone(), request_id.clone());
-    assert!(
-        matches!(request, SessionInboundMessage::CheckoutDiffGet(payload)
-        if payload.cwd == *cwd && payload.compare.mode == paseo_protocol::checkout::CheckoutDiffMode::Uncommitted)
-    );
-    let response = serde_json::from_value(json!({
-        "type":"checkout.diff.get.response",
-        "payload":{"cwd":cwd,"requestId":request_id,"error":null,"diffTooLarge":true,"files":[
-            {"path":"src/main.rs","status":"too_large","isNew":false,"isDeleted":false,"additions":7,"deletions":3,"hunks":[]},
-            {"path":"CHANGELOG.md","status":"binary","isNew":true,"isDeleted":false,"additions":4,"deletions":0,"hunks":[]}
-        ]}
-    })).unwrap();
-    let BridgeEvent::CommitDiff { request_id, result } =
-        requests.observe(&response).unwrap().events.pop().unwrap()
-    else {
-        panic!("expected a diff reply");
-    };
-    rt.update(|state, _| crate::commit::receive(state, &request_id, result));
-    rt.frame(0.02);
-}
 
-#[test]
-fn commit_dialog_selects_paths_and_trims_multiline_message() {
-    let mut rt = open_commit(true, false);
-    answer_diff(&mut rt);
-    for label in ["src/main.rs", "M", "+7", "−3", "CHANGELOG.md", "A"] {
+    for menu in [false, true] {
+        let (mut state, received) = live_state();
+        let (events, incoming) = std::sync::mpsc::channel();
+        state.bridge_events = Some(incoming);
+        state.workspaces[0].git.as_mut().unwrap().is_dirty = true;
+        let mut rt = runtime(state);
+        if menu {
+            rt.click("changes-primary-cta-caret");
+            rt.click("changes-menu-commit");
+        } else {
+            rt.click("changes-primary-cta");
+        }
+        let BridgeCommand::GitAction {
+            workspace_id,
+            cwd,
+            request,
+        } = received.try_recv().unwrap()
+        else {
+            panic!("expected an immediate git action");
+        };
+        assert_eq!(workspace_id, "ws-paseo");
+        assert_eq!(cwd, rt.state.workspaces[0].path);
+        let message = SidebarRequests::default().git_request(workspace_id.clone(), cwd, request);
         assert!(
-            rt.elements()
-                .iter()
-                .any(|el| el.text.as_deref() == Some(label)),
-            "{label}"
+            matches!(message, SessionInboundMessage::CheckoutCommit(payload)
+            if payload.add_all == Some(true) && payload.message.is_none() && payload.paths.is_none())
         );
-    }
-    rt.click("commit-select-all");
-    rt.click("commit-submit");
-    assert_eq!(rt.state.outgoing_actions.len(), 1);
-    rt.click("commit-select-all");
-    rt.click("commit-file-1");
-    rt.click("commit-message");
-    type_text(&mut rt, "  Title");
-    press(&mut rt, Key::Enter);
-    type_text(&mut rt, "Body  ");
-    rt.click("commit-submit");
-    assert!(rt.state.commit_dialog.is_none());
-    assert_eq!(
-        rt.state.outgoing_actions.last(),
-        Some(&MockOutgoingAction::GitActionRequested {
-            workspace_id: "ws-paseo".into(),
-            request: GitRequest::Commit {
-                message: Some("Title\nBody".into()),
-                paths: Some(vec!["src/main.rs".into()])
-            },
-        })
-    );
-}
+        assert!(sidebar_actions::git_pending(&rt.state, &workspace_id));
+        rt.click("changes-primary-cta");
+        assert!(received.try_recv().is_err());
 
-#[test]
-fn commit_all_omits_blank_message_and_only_omits_paths_on_legacy_hosts() {
-    for selectable in [true, false] {
-        let mut rt = open_commit(selectable, true);
-        answer_diff(&mut rt);
-        assert_eq!(rt.find("commit-file-0").is_some(), selectable);
-        assert_eq!(rt.find("commit-all-note").is_some(), !selectable);
-        rt.click("commit-message");
-        type_text(&mut rt, "  ");
-        rt.click("commit-submit");
-        assert!(matches!(
-            rt.state.outgoing_actions.last(),
-            Some(MockOutgoingAction::GitActionRequested {
-                request: GitRequest::Commit {
-                    message: None,
-                    paths
-                },
-                ..
-            }) if *paths == selectable.then(|| vec!["src/main.rs".into(), "CHANGELOG.md".into()])
-        ));
-    }
-}
-
-#[test]
-fn commit_cancel_ignores_late_diff_and_shows_current_failure() {
-    let mut rt = open_commit(true, false);
-    press(&mut rt, Key::Escape);
-    assert!(rt.state.commit_dialog.is_none());
-    rt.click("changes-primary-cta");
-    rt.update(|state, _| crate::commit::receive(state, "mock-diff-0", Ok(vec![])));
-    rt.frame(0.02);
-    assert!(rt.find("commit-loading").is_some());
-    rt.update(|state, _| crate::commit::receive(state, "mock-diff-1", Err("failed".into())));
-    rt.frame(0.02);
-    assert!(rt.find("commit-error").is_some());
-    rt.click("commit-cancel");
-    assert!(rt.state.commit_dialog.is_none());
-    assert_eq!(rt.state.outgoing_actions.len(), 2);
-}
-
-#[test]
-fn live_commit_waits_for_the_matching_response_and_blocks_repeat_submits() {
-    use crate::bridge::BridgeEvent;
-    let (mut state, received) = live_state();
-    let (events, incoming) = std::sync::mpsc::channel();
-    state.server_info = git_workspace(&["checkoutCommitPaths"]).server_info;
-    state.bridge_events = Some(incoming);
-    state.workspaces[0].git.as_mut().unwrap().is_dirty = true;
-    let mut rt = runtime(state);
-    rt.click("changes-primary-cta");
-    let BridgeCommand::CommitDiff { cwd, request_id } = received.try_recv().unwrap() else {
-        panic!("commit must read the diff first");
-    };
-    assert_eq!(cwd, "/workspaces/awayuki-desktop");
-    events
-        .send(BridgeEvent::CommitDiff {
-            request_id,
-            result: Ok(vec![
-                crate::commit::File::from(&paseo_protocol::checkout::ParsedDiffFile {
-                    path: "src/lib.rs".into(),
-                    old_path: Some("old.rs".into()),
-                    is_new: false,
-                    is_deleted: false,
-                    additions: 1.0,
-                    deletions: 2.0,
-                    hunks: vec![],
-                    status: None,
-                }),
-                crate::commit::File {
-                    path: "other".into(),
-                    old_path: None,
-                    marker: 'M',
-                    additions: 0,
-                    deletions: 0,
-                    selected: true,
-                },
-            ]),
-        })
-        .unwrap();
-    let poll = |rt: &mut Runtime<State>| {
+        let error = menu.then(|| "nothing to commit".to_owned());
+        events
+            .send(BridgeEvent::GitActionFinished {
+                workspace_id: workspace_id.clone(),
+                action: GitAction::Commit,
+                error: error.clone(),
+            })
+            .unwrap();
         rt.update(|state, tx| {
             crate::live::poll(state, 0.0, tx);
         });
-        rt.frame(0.02);
-    };
-    poll(&mut rt);
-    assert!(matches!(
-        received.try_recv(),
-        Ok(BridgeCommand::Heartbeat(_))
-    ));
-    rt.click("commit-file-1");
-    rt.click("commit-message");
-    type_text(&mut rt, "draft");
-    let expected = GitRequest::Commit {
-        message: Some("draft".into()),
-        paths: Some(vec!["old.rs".into(), "src/lib.rs".into()]),
-    };
-    rt.click("commit-submit");
-    assert!(
-        matches!(received.try_recv(), Ok(BridgeCommand::GitAction {request,..}) if request == expected)
-    );
-    assert!(sidebar_actions::git_pending(&rt.state, "ws-paseo"));
-    rt.click("commit-submit");
-    assert!(received.try_recv().is_err());
-    events
-        .send(BridgeEvent::GitActionFinished {
-            workspace_id: "ws-paseo".into(),
-            action: GitAction::Commit,
-            error: Some("nothing to commit".into()),
-        })
-        .unwrap();
-    poll(&mut rt);
-    assert!(!sidebar_actions::git_pending(&rt.state, "ws-paseo"));
-    assert_eq!(rt.state.commit_message.text, "draft");
-    assert!(rt.find("commit-error").is_some());
-    assert!(
-        rt.elements()
-            .iter()
-            .any(|el| el.text.as_deref() == Some("nothing to commit"))
-    );
-    rt.click("commit-submit");
-    assert!(
-        matches!(received.try_recv(), Ok(BridgeCommand::GitAction {request,..}) if request == expected)
-    );
-    assert!(rt.find("commit-error").is_none());
-    events
-        .send(BridgeEvent::GitActionFinished {
-            workspace_id: "ws-paseo".into(),
-            action: GitAction::Commit,
-            error: None,
-        })
-        .unwrap();
-    poll(&mut rt);
-    assert!(rt.state.commit_dialog.is_none());
-    assert!(rt.state.commit_message.text.is_empty());
+        if let Some(message) = error {
+            assert!(!rt.state.git_actions.contains_key(&workspace_id));
+            assert_eq!(rt.state.visible_error.as_ref().unwrap().message, message);
+        } else {
+            assert_eq!(
+                rt.state.git_actions[&workspace_id].status,
+                GitActionStatus::Succeeded
+            );
+        }
+    }
 }
 
 fn schedules_runtime() -> Runtime<State> {
