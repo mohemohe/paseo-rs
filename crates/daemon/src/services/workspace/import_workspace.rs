@@ -141,7 +141,7 @@ impl Target<'_> {
         let workspace_id = self.workspace_id.as_str();
         // Keep the archive stamp available for retries until all agents are restored.
         agents
-            .restore_workspace_agents(workspace_id, stamp, legacy)
+            .restore_workspace_agents(workspace_id, stamp, legacy, true)
             .await?;
         let registry = self.publisher.inner.workspaces.clone();
         let id = workspace_id.to_owned();
@@ -160,17 +160,14 @@ impl Target<'_> {
         agents.publish_active_workspace_agents(workspace_id).await
     }
 
-    pub(crate) async fn publish(self, ctx: &SessionContext) {
-        // Registration has committed the transcript and released the agent lifecycle lock.
-        if let Some((agents, stamp, legacy)) = &self.recovery
-            && let Err(error) = self.recover(agents, stamp, *legacy).await
-        {
-            tracing::error!(%error, workspace_id = %self.workspace_id, "Failed to recover imported workspace");
-            return;
+    pub(crate) async fn publish(self, ctx: &SessionContext) -> Result<(), String> {
+        if let Some((agents, stamp, legacy)) = &self.recovery {
+            self.recover(agents, stamp, *legacy).await?;
         }
         self.publisher
             .publish_status(&self.workspace_id, self.allocation.is_some().then_some(ctx))
             .await;
+        Ok(())
     }
 
     pub(crate) async fn rollback(self) {

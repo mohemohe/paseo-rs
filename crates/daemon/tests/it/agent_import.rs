@@ -734,3 +734,75 @@ async fn directory_import_restores_only_workspace_archived_agents() {
     }
     f.daemon.shutdown().await.unwrap();
 }
+
+async fn archive_import(f: &mut Fixture) -> Value {
+    let first = f.import().await;
+    let archived = f
+        .client
+        .request(
+            json!({"type":"archive_workspace_request","workspaceId":first["agent"]["workspaceId"]}),
+            "archive_workspace_response",
+        )
+        .await;
+    assert!(archived["archivedAt"].is_string(), "{archived}");
+    first
+}
+
+#[tokio::test]
+async fn reimport_retries_failed_workspace_activation() {
+    let mut f = Fixture::new().await;
+    let first = archive_import(&mut f).await;
+    // An external edit trips the registry's baseline check only when activation writes.
+    let path = paseo_core::registry::RegistryPaths::new(f.home.path()).workspaces_file;
+    let original = fs::read(&path).unwrap();
+    let mut changed = original.clone();
+    changed.push(b' ');
+    fs::write(&path, changed).unwrap();
+    let failed = f.import().await;
+    assert_eq!(failed["status"], "agent_create_failed", "{failed}");
+    assert!(failed.to_string().contains("refusing to replace registry"), "{failed}");
+
+    fs::write(path, original).unwrap();
+    let retry = f.import().await;
+    assert_eq!(retry["status"], "agent_resumed", "{retry}");
+    assert_eq!(retry["agentId"], first["agentId"]);
+    assert_eq!(retry["timelineSize"], first["timelineSize"]);
+    assert_eq!(f.import().await["status"], "agent_create_failed");
+    f.daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn stamped_restore_publishes_agent_once_after_workspace() {
+    let mut f = Fixture::new().await;
+    let first = archive_import(&mut f).await;
+    let workspace = &first["agent"]["workspaceId"];
+    let mut client = Client::connect(&f.daemon, None).await;
+    client
+        .request(
+            json!({"type":"fetch_workspaces_request","subscribe":{}}),
+            "fetch_workspaces_response",
+        )
+        .await;
+    client
+        .request(
+            json!({"type":"fetch_agents_request","scope":"active","subscribe":{}}),
+            "fetch_agents_response",
+        )
+        .await;
+    let undo = client
+        .request(
+            json!({"type":"workspace.archive.undo.request","workspaceId":workspace}),
+            "workspace.archive.undo.response",
+        )
+        .await;
+    assert_eq!(undo["accepted"], true, "{undo}");
+    let updates: Vec<_> = client
+        .events
+        .iter()
+        .filter(|event| event["payload"]["kind"] == "upsert")
+        .filter_map(|event| event["type"].as_str())
+        .filter(|kind| matches!(*kind, "workspace_update" | "agent_update"))
+        .collect();
+    assert_eq!(updates, ["workspace_update", "agent_update"]);
+    f.daemon.shutdown().await.unwrap();
+}

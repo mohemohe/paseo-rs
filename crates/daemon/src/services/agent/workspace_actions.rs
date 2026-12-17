@@ -493,10 +493,11 @@ impl AgentService {
         &self,
         workspace_id: &str,
         archived_at: &str,
-        workspace_archived: bool,
+        allow_legacy: bool,
+        defer_publish: bool,
     ) -> Result<(), String> {
         let records = self.workspace_records(workspace_id).await?;
-        let legacy = workspace_archived
+        let legacy = allow_legacy
             && !records.iter().any(|record| {
                 record
                     .archived_at
@@ -514,7 +515,7 @@ impl AgentService {
                     .is_some_and(|(workspace, agent)| (0..=60_000).contains(&(workspace - agent)))
             };
             if stamp == archived_at || (legacy && within_minute()) {
-                let mutation = if workspace_archived {
+                let mutation = if defer_publish {
                     Mutation::RestoreBeforeWorkspaceActivation(stamp)
                 } else {
                     Mutation::Restore(stamp)

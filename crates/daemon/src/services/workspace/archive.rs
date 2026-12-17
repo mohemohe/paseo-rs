@@ -556,7 +556,9 @@ impl WorkspaceService {
         } else {
             // A failed shutdown must not leave a visible workspace's agents archived.
             if result.is_err() {
-                let _ = agents.restore_workspace_agents(id, &at, false).await;
+                let _ = agents
+                    .restore_workspace_agents(id, &at, false, false)
+                    .await;
             }
             publisher.publish_agent_status(id).await;
         }
@@ -674,7 +676,9 @@ impl WorkspaceService {
         // A partially failed unregister leaves the project and remaining
         // workspaces visible. Clear their transient archiving indicators.
         if let Some(failed) = ids.get(archived.len()) {
-            let _ = agents.restore_workspace_agents(failed, &at, false).await;
+            let _ = agents
+                .restore_workspace_agents(failed, &at, false, false)
+                .await;
             for id in &ids[archived.len()..] {
                 publisher.publish_agent_status(id).await;
             }
@@ -863,7 +867,9 @@ impl WorkspaceService {
         // The stamp is the durable retry key. Already restored agents no
         // longer match it if a later write fails or the daemon exits.
         if let Some(stamp) = archived_at.as_ref().or(interrupted.as_ref()) {
-            agents.restore_workspace_agents(id, stamp, legacy).await?;
+            agents
+                .restore_workspace_agents(id, stamp, legacy, archived_at.is_some())
+                .await?;
         }
         if archived_at.is_some() {
             let registry = self.inner.workspaces.clone();

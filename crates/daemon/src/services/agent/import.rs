@@ -173,15 +173,7 @@ async fn import_serialized(
     .await?;
     let lock = agent_lifecycle_lock(inner.clone(), &id).await;
     let guard = lock.lock().await;
-    let result = register(
-        inner.clone(),
-        input,
-        &id,
-        &target,
-        archived.is_some_and(|r| r.archived_at.as_option().is_some()),
-        root,
-    )
-    .await;
+    let result = register(inner.clone(), input, &id, &target, root).await;
     drop(guard);
     release_agent_lifecycle_lock(inner.clone(), &id, &lock).await;
     let (record, size) = match result {
@@ -191,11 +183,14 @@ async fn import_serialized(
             return Err(error);
         }
     };
-    target.publish(ctx).await;
+    let recovered = target.recovered;
+    target.publish(ctx).await?;
     register_agent_observer(inner.clone(), ctx, record.id.clone()).await;
     let snapshot = snapshot_from_record_live(inner.clone(), &record).await;
     let agent_id = record.id.clone();
-    broadcast_agent_upsert(inner, record, None).await;
+    if !recovered {
+        broadcast_agent_upsert(inner, record, None).await;
+    }
     Ok(AgentResumedStatusPayload {
         status: AgentResumedStatusLiteral,
         request_id,
@@ -210,17 +205,16 @@ async fn register(
     input: Import,
     id: &str,
     target: &import_workspace::Target<'_>,
-    was_archived: bool,
     root: PathBuf,
 ) -> Result<(StoredAgentRecord, u64), String> {
     let matches = matches_for(&inner, &input.handle).await?;
     let cwd = target.cwd.as_str();
     let workspace_id = target.workspace_id.as_str();
-    // Directory recovery may have just activated the session being reimported.
+    // A failed activation can leave the current session registered in an archived workspace.
     if matches.iter().any(|r| {
         r.archived_at.as_option().is_none()
             && !(target.recovered
-                && was_archived
+                && current(r, &input.handle)
                 && r.id == id
                 && r.workspace_id.as_deref() == Some(workspace_id))
     }) {
