@@ -51,29 +51,46 @@ pub(crate) enum OutboundFrame {
         message: tokio_tungstenite::tungstenite::Message,
         written: tokio::sync::oneshot::Sender<()>,
     },
-    RestartAck(RestartRequestedAck),
-    ShutdownAck(paseo_protocol::ShutdownRequestedAck),
+    RestartAck {
+        text: String,
+        reason: Option<String>,
+    },
+    ShutdownAck(String),
     Close {
         code: u16,
         reason: &'static str,
     },
 }
 
+fn encode_status_ack(payload: paseo_protocol::OtherStatusPayload) -> String {
+    let message = WSOutboundMessage::Session {
+        message: SessionOutboundMessage::OtherStatus {
+            payload: Box::new(payload),
+        },
+    };
+    encode_ws_outbound(&message).expect("acknowledgement serializes")
+}
+
 impl OutboundFrame {
+    fn restart_ack(ack: RestartRequestedAck) -> Self {
+        let reason = ack.reason.clone();
+        Self::RestartAck {
+            text: encode_status_ack(ack.into()),
+            reason,
+        }
+    }
+
+    fn shutdown_ack(ack: paseo_protocol::ShutdownRequestedAck) -> Self {
+        Self::ShutdownAck(encode_status_ack(ack.into()))
+    }
+
     /// Logical wire bytes counted against the connection's outbound queue.
     pub(crate) fn byte_len(&self) -> usize {
         match self {
             Self::ServerInfo(text, _) | Self::Text(text) => text.len(),
             Self::Binary(bytes) | Self::BinaryWritten { bytes, .. } => bytes.len(),
             Self::Host { message, .. } => message.len(),
-            // Acknowledgements are serialized by the writer with their payload fields.
-            Self::RestartAck(ack) => {
-                ack.reason.as_deref().map_or(0, str::len)
-                    + ack.client_id.len()
-                    + ack.request_id.len()
-                    + 160
-            }
-            Self::ShutdownAck(ack) => ack.client_id.len() + ack.request_id.len() + 96,
+            Self::RestartAck { text, .. } | Self::ShutdownAck(text) => text.len(),
             Self::Close { reason, .. } => 2 + reason.len(),
         }
     }
@@ -2591,7 +2608,7 @@ fn request_handler(
             };
             ctx.outbound
                 .send_frame(
-                    OutboundFrame::RestartAck(RestartRequestedAck {
+                    OutboundFrame::restart_ack(RestartRequestedAck {
                         status: Default::default(),
                         client_id: client_id.clone(),
                         reason,
@@ -2941,7 +2958,7 @@ fn request_handler(
             };
             ctx.outbound
                 .send_frame(
-                    OutboundFrame::ShutdownAck(paseo_protocol::ShutdownRequestedAck {
+                    OutboundFrame::shutdown_ack(paseo_protocol::ShutdownRequestedAck {
                         status: Default::default(),
                         client_id: client_id.clone(),
                         request_id: payload.request_id,
@@ -3744,5 +3761,60 @@ mod outbound_queue_tests {
         }
         assert_eq!(queued, 300);
         assert!(!frames.state.is_failed());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn serialize_other_status(payload: paseo_protocol::OtherStatusPayload) -> String {
+        let message = WSOutboundMessage::Session {
+            message: SessionOutboundMessage::OtherStatus {
+                payload: Box::new(payload),
+            },
+        };
+        encode_ws_outbound(&message).expect("test acknowledgement serializes")
+    }
+
+    #[test]
+    fn acknowledgement_byte_len_matches_serialized_escaped_payload() {
+        let client_id = "client\"\\\n\u{0001}".to_owned();
+        let request_id = "request\t\"\\\u{001f}".to_owned();
+        let reason = Some("restart \"quoted\" \\ path\n\u{0007}".to_owned());
+
+        let restart_ack = RestartRequestedAck {
+            status: Default::default(),
+            client_id: client_id.clone(),
+            reason: reason.clone(),
+            request_id: request_id.clone(),
+        };
+        let expected = serialize_other_status(restart_ack.clone().into());
+        assert!(expected.contains("\\\""));
+        assert!(expected.contains("\\\\"));
+        let frame = OutboundFrame::restart_ack(restart_ack);
+        assert_eq!(frame.byte_len(), expected.len());
+        match frame {
+            OutboundFrame::RestartAck { text, reason: got } => {
+                assert_eq!(text, expected);
+                assert_eq!(got, reason);
+            }
+            other => panic!("expected restart ack, got {other:?}"),
+        }
+
+        let shutdown_ack = paseo_protocol::ShutdownRequestedAck {
+            status: Default::default(),
+            client_id,
+            request_id,
+        };
+        let expected = serialize_other_status(shutdown_ack.clone().into());
+        assert!(expected.contains("\\\""));
+        assert!(expected.contains("\\\\"));
+        let frame = OutboundFrame::shutdown_ack(shutdown_ack);
+        assert_eq!(frame.byte_len(), expected.len());
+        match frame {
+            OutboundFrame::ShutdownAck(text) => assert_eq!(text, expected),
+            other => panic!("expected shutdown ack, got {other:?}"),
+        }
     }
 }
