@@ -128,6 +128,12 @@ pub(crate) fn disconnect(state: &mut State) {
     manager.affected = None;
 }
 
+/// The connected host changed: discard the manager's draft so it cannot be saved against
+/// another daemon's label of the same name.
+pub(crate) fn host_changed(state: &mut State) {
+    state.labels.manager = Manager::default();
+}
+
 /// Resets only the row-menu picker. The manager modal owns its own lifecycle.
 pub(crate) fn close(state: &mut State) {
     state.labels.picker = Picker::default();
@@ -1143,6 +1149,43 @@ mod tests {
         rt.state.row_actions.labels = false;
         assign(&mut rt.state, label, false, false);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn manager_draft_is_discarded_when_the_host_changes() {
+        let mut state = State::default();
+        crate::state::apply_server_info(
+            &mut state,
+            crate::state::ServerInfoView {
+                server_id: "old".into(),
+                ..Default::default()
+            },
+        );
+        scene(&mut state, ID, false);
+        open_manager(&mut state);
+        let label = state.labels.catalog["test"].clone();
+        manager_edit(&mut state, label);
+        state.labels.manager.name = TextEdit::new("renamed");
+        crate::state::apply_server_info(
+            &mut state,
+            crate::state::ServerInfoView {
+                server_id: "new".into(),
+                ..Default::default()
+            },
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.live_mode = true;
+        state.bridge_commands = Some(tx);
+        state.connection = crate::state::ConnectionStatus::Connected {
+            endpoint: "test".into(),
+        };
+        state.row_actions.labels = true;
+        manager_save(&mut state);
+        assert!(state.labels.manager.editing.is_none());
+        assert!(rx.try_iter().all(|command| !matches!(
+            command,
+            BridgeCommand::WorkspaceAction(WorkspaceAction::ManageLabel { .. })
+        )));
     }
 
     #[test]

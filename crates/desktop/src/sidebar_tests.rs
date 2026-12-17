@@ -4113,6 +4113,65 @@ fn remote_agent_stale_reply_ignored_and_error_allows_retry() {
 }
 
 #[test]
+fn remote_agent_loading_errors_when_host_changes_and_can_retry() {
+    use crate::bridge::{BridgeEvent, RemoteAgentPage};
+    let (mut state, commands) = remote_peer_link_state();
+    let (sender, events) = std::sync::mpsc::channel();
+    state.bridge_events = Some(events);
+    let mut rt = runtime(state);
+    rt.click(&peer_link_key(&rt, "Remote title から送信"));
+    let fetches = remote_fetches(&commands);
+    assert_eq!(fetches.len(), 1);
+    let request_id = fetches[0].2;
+    assert!(rt.state.remote_agent.as_ref().unwrap().loading);
+    let poll = |rt: &mut Runtime<State>| {
+        rt.update(|state, tx| {
+            crate::live::poll(state, 0.0, tx);
+        });
+        rt.frame(0.016);
+    };
+    sender
+        .send(BridgeEvent::ServerInfo(crate::state::ServerInfoView {
+            server_id: "other".into(),
+            ..Default::default()
+        }))
+        .unwrap();
+    poll(&mut rt);
+    let view = rt.state.remote_agent.as_ref().expect("remote agent view");
+    assert!(!view.loading);
+    assert!(view.error.is_some());
+    assert!(rt.find("remote-agent-error").is_some());
+    assert!(rt.find("remote-agent-retry").is_some());
+    // A late reply for the superseded request cannot revive it.
+    sender
+        .send(BridgeEvent::RemoteAgent {
+            server_id: "remote".into(),
+            agent_id: "agent-review".into(),
+            request_id,
+            result: Ok(RemoteAgentPage {
+                entries: vec![remote_entry("stale", 1, "Stale reply")],
+                ..Default::default()
+            }),
+        })
+        .unwrap();
+    poll(&mut rt);
+    assert!(
+        rt.state
+            .remote_agent
+            .as_ref()
+            .unwrap()
+            .session
+            .timeline
+            .is_empty()
+    );
+    rt.click("remote-agent-retry");
+    let retries = remote_fetches(&commands);
+    assert_eq!(retries.len(), 1);
+    assert_ne!(retries[0].2, request_id);
+    assert!(rt.state.remote_agent.as_ref().unwrap().loading);
+}
+
+#[test]
 fn local_navigation_closes_remote_agent_view() {
     let (mut state, _commands) = remote_peer_link_state();
     state.server_info.get_or_insert_default().server_id = "host".into();

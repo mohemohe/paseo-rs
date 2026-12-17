@@ -3342,6 +3342,22 @@ impl State {
         self.request_remote_agent(before);
     }
 
+    /// A host change aborts the bridge's host tasks without a `RemoteAgent` reply, so a
+    /// pending read would stay loading forever. Supersede it and show a retryable error.
+    pub(crate) fn fail_remote_agent_request(&mut self) {
+        if self.remote_agent.as_ref().is_none_or(|view| !view.loading) {
+            return;
+        }
+        self.next_remote_request = self.next_remote_request.wrapping_add(1);
+        let request_id = self.next_remote_request;
+        let message = tr(self.settings.lang(), "接続先のホストが変更されました").to_owned();
+        if let Some(view) = self.remote_agent.as_mut() {
+            view.request_id = request_id;
+            view.loading = false;
+            view.error = Some(message);
+        }
+    }
+
     /// Applies a remote agent read, ignoring replies for a superseded request or another view.
     pub(crate) fn apply_remote_agent(
         &mut self,
@@ -5474,6 +5490,9 @@ pub(crate) fn rename_host(state: &mut State) {
 
 pub(crate) fn apply_server_info(state: &mut State, info: ServerInfoView) {
     let changed_host = host_id(state) != Some(info.server_id.as_str());
+    if changed_host {
+        state.fail_remote_agent_request();
+    }
     // Only a handshake from the direct target can complete a local lifecycle action.
     if state.managed_host.is_none() {
         apply_daemon_handshake(state, &info, changed_host);
@@ -5504,6 +5523,7 @@ pub(crate) fn apply_server_info(state: &mut State, info: ServerInfoView) {
         state.pending_plugin_removal = None;
         state.plugin_tab_chosen = false;
         state.confirm_restart = false;
+        crate::sidebar_labels::host_changed(state);
         state.reset_settings_name();
         state.host_providers = None;
         state.provider_settings = ProviderSettings::default();
