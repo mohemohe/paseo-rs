@@ -273,8 +273,7 @@ impl DaemonClient {
     ) -> Result<SessionOutboundMessage, ClientError> {
         // `tokio::time::timeout` leaves its timer unset when `Instant::checked_add`
         // overflows, so `Duration::MAX` waits without a client-side deadline instead of
-        // panicking. `read_response_within` adds to an `Instant` directly only for file
-        // transfers, and create replies are read without that mode.
+        // panicking.
         let timeout = deadline.unwrap_or(Duration::MAX);
         self.inner
             .request_with_timeout(message, request_id, timeout)

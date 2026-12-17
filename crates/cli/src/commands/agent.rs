@@ -1165,11 +1165,12 @@ async fn admit_create(
     client: &mut DaemonClient,
     request_id: &str,
     stash: &mut VecDeque<SessionOutboundMessage>,
+    liveness: &mut Liveness,
 ) -> Result<Box<AgentSnapshot>, CliError> {
     let receive = async {
         loop {
             let incoming = client
-                .next_session_message_answering(Some(request_id))
+                .next_session_message_answering_live(Some(request_id), liveness)
                 .await?;
             if let SessionOutboundMessage::AgentCreateResponse { payload } = &incoming
                 && payload.request_id == request_id
@@ -1554,7 +1555,8 @@ async fn run_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result
         .map_err(crate::client::ClientError::into_cli_error)?;
     let mut stash = VecDeque::new();
     let result = async {
-        let created = admit_create(&mut client, &request_id, &mut stash).await?;
+        let mut liveness = Liveness::new();
+        let created = admit_create(&mut client, &request_id, &mut stash, &mut liveness).await?;
         let state = if structured.is_none() && created.status == AgentStatus::Error {
             FinishState {
                 last_message: None,
@@ -2517,5 +2519,51 @@ mod tests {
 
         let other = send_failure("Agent message queue is full (limit 10)", None);
         assert_eq!(other.code, "SEND_FAILED");
+    }
+
+    #[tokio::test]
+    async fn admit_create_fails_when_the_daemon_stops_answering_pings() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::time::timeout;
+        use tokio_tungstenite::tungstenite::Message;
+
+        const SERVER_INFO: &str =
+            include_str!("../../../../tests/fixtures/protocol/server_info_session.json");
+        const LIMIT: Duration = Duration::from_secs(5);
+        const INTERVAL: Duration = Duration::from_millis(10);
+        const DEADLINE: Duration = Duration::from_millis(80);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen = listener.local_addr().unwrap().to_string();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            stream.set_nodelay(true).unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            assert!(matches!(socket.next().await, Some(Ok(Message::Text(_)))));
+            socket.send(Message::text(SERVER_INFO)).await.unwrap();
+            let mut probes = 0;
+            while let Some(Ok(Message::Text(text))) = socket.next().await {
+                assert_eq!(text.as_str(), r#"{"type":"ping"}"#);
+                probes += 1;
+            }
+            probes
+        });
+        let home = tempfile::tempdir().unwrap();
+        let mut client = DaemonClient::connect(&listen, home.path(), LIMIT)
+            .await
+            .unwrap();
+        let mut liveness = Liveness::with_timings(INTERVAL, DEADLINE, 2);
+        let mut stash = VecDeque::new();
+        let error = timeout(
+            LIMIT,
+            admit_create(&mut client, "create", &mut stash, &mut liveness),
+        )
+        .await
+        .expect("heartbeat stalled")
+        .unwrap_err();
+        assert_eq!(error.code, "DAEMON_CONNECTION_LOST");
+        assert_eq!(error.message, "Liveness check timed out (80ms)");
+        client.close().await;
+        assert_eq!(server.await.unwrap(), 2);
     }
 }
