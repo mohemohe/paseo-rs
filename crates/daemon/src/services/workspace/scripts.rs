@@ -456,12 +456,14 @@ impl WorkspaceService {
         ctx: &SessionContext,
         request: WorkspaceScriptTunnelOpenRequestPayload,
     ) {
+        let (_, permissions) = ctx.host_identity();
         let payload = self
             .tunnel_response(
                 request.request_id,
                 request.workspace_id,
                 request.script_name,
                 Some(request.provider_id),
+                Some(permissions),
             )
             .await;
         ctx.send_session(SessionOutboundMessage::WorkspaceScriptTunnelOpenResponse { payload })
@@ -479,6 +481,7 @@ impl WorkspaceService {
                 request.workspace_id,
                 request.script_name,
                 None,
+                None,
             )
             .await;
         ctx.send_session(SessionOutboundMessage::WorkspaceScriptTunnelCloseResponse { payload })
@@ -491,9 +494,16 @@ impl WorkspaceService {
         workspace_id: String,
         script_name: String,
         provider: Option<String>,
+        permissions: Option<&[DaemonPermission]>,
     ) -> Box<WorkspaceScriptTunnelResponsePayload> {
         let result = self
-            .change_tunnel(&request_id, &workspace_id, &script_name, provider)
+            .change_tunnel(
+                &request_id,
+                &workspace_id,
+                &script_name,
+                provider,
+                permissions,
+            )
             .await;
         let (script, error) = match result {
             Ok(script) => (OptionalNullable::Value(script), None),
@@ -515,6 +525,7 @@ impl WorkspaceService {
         id: &str,
         name: &str,
         provider: Option<String>,
+        permissions: Option<&[DaemonPermission]>,
     ) -> Result<WorkspaceScript, String> {
         let w = self.script_workspace(id).await?;
         let exposure_id = service_id(id, name);
@@ -535,18 +546,20 @@ impl WorkspaceService {
             if stop.is_closed() || *stop.borrow() {
                 return Err(not_running());
             }
-            self.tunnels()
-                .open(TunnelExposureOpenRequestPayload {
-                    request_id: request_id.into(),
-                    provider_id,
-                    id: Some(exposure_id),
-                    host: host.into(),
-                    port,
-                    label: Some(name.into()),
-                    slug: Some(self.service_slug(&w, name)),
-                })
-                .await
-                .map_err(|e| e.message)?;
+            let request = TunnelExposureOpenRequestPayload {
+                request_id: request_id.into(),
+                provider_id,
+                id: Some(exposure_id),
+                host: host.into(),
+                port,
+                label: Some(name.into()),
+                slug: Some(self.service_slug(&w, name)),
+            };
+            let result = match permissions {
+                Some(permissions) => self.tunnels().open_for(request, permissions).await,
+                None => self.tunnels().open(request).await,
+            };
+            result.map_err(|e| e.message)?;
         } else {
             self.tunnels().close(&exposure_id).await;
         }

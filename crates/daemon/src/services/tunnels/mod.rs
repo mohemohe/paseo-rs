@@ -50,6 +50,8 @@ struct State {
     listener_check: super::network_tunnel::ListenerCheck,
     listener: Option<Listener>,
     shutdown: bool,
+    #[cfg(test)]
+    resolve_delay: Option<Duration>,
 }
 
 impl State {
@@ -99,6 +101,11 @@ fn http_url(url: &str) -> bool {
 impl TunnelService {
     pub(super) fn set_listener_check(&self, check: super::network_tunnel::ListenerCheck) {
         self.0.lock().unwrap().listener_check = check;
+    }
+
+    #[cfg(test)]
+    fn set_test_resolve_delay(&self, delay: Option<Duration>) {
+        self.0.lock().unwrap().resolve_delay = delay;
     }
 
     pub(crate) fn configure(&self, providers: Vec<Arc<dyn TunnelProvider>>, listener: Listener) {
@@ -208,6 +215,7 @@ impl TunnelService {
         timeout: Duration,
         permissions: Option<&[DaemonPermission]>,
     ) -> OpenResult {
+        let deadline = tokio::time::Instant::now() + timeout;
         let provider_id = input.provider_id.trim();
         let provider = self
             .0
@@ -240,11 +248,28 @@ impl TunnelService {
         }
         let mut target_host = host.to_owned();
         if let Some(permissions) = permissions {
-            let check = self.0.lock().unwrap().listener_check.clone();
-            if check.exposes_privilege(permissions) {
-                match check.resolve(host, input.port).await.map_err(|_| {
+            let (check, test_delay) = {
+                let state = self.0.lock().unwrap();
+                let check = state.listener_check.clone();
+                #[cfg(test)]
+                let delay = state.resolve_delay;
+                #[cfg(not(test))]
+                let delay: Option<Duration> = None;
+                (check, delay)
+            };
+            if test_delay.is_some() || check.exposes_privilege(permissions) {
+                let resolution = tokio::time::timeout_at(deadline, async {
+                    if let Some(delay) = test_delay {
+                        tokio::time::sleep(delay).await;
+                    }
+                    check.resolve(host, input.port).await
+                })
+                .await
+                .map_err(|_| TunnelError::new("open_timeout", "Timed out resolving tunnel target"))?
+                .map_err(|_| {
                     TunnelError::new("invalid_target", "Could not resolve tunnel target")
-                })? {
+                })?;
+                match resolution {
                     super::network_tunnel::TargetResolution::DaemonListener => {
                         return Err(TunnelError::new(
                             "invalid_target",
@@ -310,7 +335,7 @@ impl TunnelService {
         let (tx, ready) = oneshot::channel();
         tokio::spawn(self.clone().run(provider, snapshot, rx, tx));
         let mut guard = Pending(Some(stop.clone()));
-        let result = tokio::time::timeout(timeout, ready).await;
+        let result = tokio::time::timeout_at(deadline, ready).await;
         guard.0 = None;
         match result {
             Ok(Ok(result)) => result,
@@ -518,6 +543,28 @@ mod tests {
         service.shutdown().await;
         assert!(service.list().is_empty());
         assert_eq!(fake.closes().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn slow_resolution_times_out_with_open_timeout() {
+        let (service, fake, request) = setup(vec![TunnelEvent::Ready {
+            url: "https://demo.example".into(),
+            stability: None,
+            detail: None,
+        }]);
+        service.set_test_resolve_delay(Some(Duration::from_secs(5)));
+        let err = service
+            .open_with_timeout(
+                request,
+                Duration::from_millis(25),
+                Some(&[DaemonPermission::TunnelManage]),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "open_timeout");
+        assert_eq!(err.message, "Timed out resolving tunnel target");
+        assert!(service.list().is_empty());
+        assert!(fake.opens().is_empty());
     }
 
     #[tokio::test]

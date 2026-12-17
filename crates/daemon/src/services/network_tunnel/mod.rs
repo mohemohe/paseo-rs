@@ -79,7 +79,9 @@ impl ListenerReload<'_> {
 pub(crate) struct TunnelAccess<'a> {
     pub(crate) ceiling: Option<&'a [DaemonPermission]>,
     pub(crate) unprotected_permissions: &'a [DaemonPermission],
-    pub(crate) password_unset: bool,
+    /// Live password state; read on every dial so clearing the password after
+    /// a tunnel starts still blocks new self-listener connections.
+    pub(crate) password: Arc<PasswordStore>,
 }
 
 pub(super) enum TargetResolution {

@@ -366,48 +366,177 @@ fn write_script(path: &Path, body: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// Runs one task on the test's async runtime from a blocking thread. On a
+/// single-threaded runtime a blocking async worker prevents the task from
+/// completing before the timeout.
+fn worker_progressed(handle: &tokio::runtime::Handle) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let task = handle.spawn(async move {
+        let _ = tx.send(());
+    });
+    let progressed = rx.recv_timeout(Duration::from_secs(2)).is_ok();
+    task.abort();
+    progressed
+}
+
 struct SettingsFifo {
     path: PathBuf,
     /// Set when a task on the async runtime ran while the settings read was
     /// blocked in the FIFO, proving the read is off the async worker thread.
     worker_free: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    writer: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SettingsFifo {
+    fn stop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // Open both ends so a writer blocked in open(2) observes the stop flag.
+        // The handle stays open until the writer exits so it cannot block on a
+        // later open instead.
+        let unblock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.path)
+            .expect("reopen settings FIFO to release writer");
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
+        drop(unblock);
+    }
+}
+
+impl Drop for SettingsFifo {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 /// Stand in for a `--settings <file>` settings file with a FIFO. The writer
 /// only emits the JSON after a task spawned on the test's async runtime has
 /// run, so a read that holds the async worker thread times out and fails the
-/// assertion instead of passing by accident.
-fn settings_fifo(dir: &Path, contents: &'static str) -> SettingsFifo {
-    let path = dir.join("settings.json");
-    let status = Command::new("mkfifo").arg(&path).status().unwrap();
-    assert!(status.success(), "mkfifo failed");
-    let worker_free = Arc::new(AtomicBool::new(false));
-    let flag = worker_free.clone();
-    let handle = tokio::runtime::Handle::current();
-    let fifo = path.clone();
-    std::thread::spawn(move || {
-        // Opening for writing blocks until the daemon opens the read end.
-        let Ok(mut file) = fs::OpenOptions::new().write(true).open(&fifo) else {
-            return;
-        };
-        let (tx, rx) = std::sync::mpsc::channel();
-        let task = handle.spawn(async move {
-            let _ = tx.send(());
-        });
-        let progressed = rx.recv_timeout(Duration::from_secs(2)).is_ok();
-        flag.store(progressed, Ordering::SeqCst);
-        // Always release the reader so a regression fails the assertion rather
-        // than hanging the request.
-        use std::io::Write;
-        let _ = file.write_all(contents.as_bytes());
-        let _ = file.flush();
-        drop(file);
-        task.abort();
-    });
-    SettingsFifo { path, worker_free }
+/// assertion instead of passing by accident. It answers every open, so a
+/// daemon that reads the settings file more than once keeps working, and it
+/// exits when the fixture stops.
+fn create_fifo(path: &Path) -> bool {
+    Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
 }
 
-fn claude_settings_script(copy: &Path, result: &str) -> String {
+fn settings_fifo(dir: &Path, contents: &'static str) -> SettingsFifo {
+    let path = dir.join("settings.json");
+    assert!(create_fifo(&path), "mkfifo failed");
+    let worker_free = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = worker_free.clone();
+    let stop_flag = stop.clone();
+    let handle = tokio::runtime::Handle::current();
+    let fifo = path.clone();
+    let writer = std::thread::spawn(move || {
+        use std::io::Write;
+        let next = fifo.with_file_name("settings-next.json");
+        while !stop_flag.load(Ordering::SeqCst) {
+            // Opening for writing blocks until the daemon opens the read end.
+            let Ok(mut file) = fs::OpenOptions::new().write(true).open(&fifo) else {
+                return;
+            };
+            if stop_flag.load(Ordering::SeqCst) {
+                return;
+            }
+            let progressed = worker_progressed(&handle);
+            flag.store(progressed, Ordering::SeqCst);
+            // Always release the reader so a regression fails the assertion
+            // rather than hanging the request.
+            let _ = file.write_all(contents.as_bytes());
+            let _ = file.flush();
+            // Replace the FIFO with a fresh inode before closing this writer,
+            // so a reader always sees EOF after one copy even when the daemon
+            // opens the settings file again for the next read.
+            let _ = fs::remove_file(&next);
+            if !create_fifo(&next) || fs::rename(&next, &fifo).is_err() {
+                return;
+            }
+        }
+    });
+    SettingsFifo {
+        path,
+        worker_free,
+        stop,
+        writer: Some(writer),
+    }
+}
+
+struct GenerationGate {
+    started: PathBuf,
+    release: PathBuf,
+    /// Set when a task on the async runtime ran while the fake Claude CLI was
+    /// blocked waiting for the release signal, proving the CLI run is off the
+    /// async worker thread.
+    worker_free: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    controller: Option<std::thread::JoinHandle<()>>,
+}
+
+impl GenerationGate {
+    fn start(dir: &Path) -> Self {
+        let started = dir.join("claude-started");
+        let release = dir.join("claude-release");
+        let worker_free = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = tokio::runtime::Handle::current();
+        let flag = worker_free.clone();
+        let stop_flag = stop.clone();
+        let started_path = started.clone();
+        let release_path = release.clone();
+        let controller = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            loop {
+                if stop_flag.load(Ordering::SeqCst) {
+                    let _ = fs::write(&release_path, "stop");
+                    return;
+                }
+                if started_path.exists() {
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let progressed = worker_progressed(&handle);
+            flag.store(progressed, Ordering::SeqCst);
+            // Always release the script so a regression fails the assertion
+            // rather than hanging the request.
+            let _ = fs::write(&release_path, "release");
+        });
+        Self {
+            started,
+            release,
+            worker_free,
+            stop,
+            controller: Some(controller),
+        }
+    }
+
+    fn stop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = fs::write(&self.release, "stop");
+        if let Some(controller) = self.controller.take() {
+            let _ = controller.join();
+        }
+    }
+}
+
+impl Drop for GenerationGate {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn claude_settings_script(copy: &Path, result: &str, gate: &GenerationGate) -> String {
     format!(
         r#"#!/bin/sh
 set -eu
@@ -423,10 +552,19 @@ for arg in "$@"; do
   if [ "$prev" = "--settings" ]; then settings="$arg"; fi
   prev="$arg"
 done
+: > "{started}"
+i=0
+while [ ! -e "{release}" ]; do
+  i=$((i + 1))
+  if [ "$i" -ge 200 ]; then break; fi
+  sleep 0.05
+done
 cp "$settings" "{copy}"
 printf '%s' '{result}'
 "#,
-        copy = copy.display()
+        copy = copy.display(),
+        started = gate.started.display(),
+        release = gate.release.display(),
     )
 }
 
@@ -452,36 +590,48 @@ fn provider_config(script: &Path, settings: &Path, claude_config: &Path) -> Valu
 
 #[tokio::test]
 async fn commit_settings_file_read_and_generation_run_off_the_async_worker_thread() {
-    let tools = tempfile::tempdir().unwrap();
-    let fifo = settings_fifo(tools.path(), r#"{"marker":"commit-settings"}"#);
-    let copy = tools.path().join("merged-settings.json");
-    let script = tools.path().join("claude");
-    write_script(
-        &script,
-        &claude_settings_script(
-            &copy,
-            r#"{"result":"{\"message\":\"Write from settings\"}"}"#,
-        ),
-    );
-    let claude_config = tools.path().join("claude-config");
-    fs::create_dir(&claude_config).unwrap();
-    let config = provider_config(&script, &fifo.path, &claude_config);
-    let fixture = prepare_fixture(Some(&config.to_string()));
-    run_commit(
-        fixture,
-        Arc::new(ClaudeCliCommitMessageGenerator),
-        Arc::new(NoClaudeUsage),
-        json!({"paths": ["widget.txt"]}),
-        Ok("Write from settings"),
-    )
-    .await;
-    assert!(
-        fifo.worker_free.load(Ordering::SeqCst),
-        "commit settings read or generation blocked the async worker thread"
-    );
-    let merged: Value = serde_json::from_str(&fs::read_to_string(&copy).unwrap()).unwrap();
-    assert_eq!(merged["marker"], "commit-settings");
-    assert_eq!(merged["fastMode"], false);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let tools = tempfile::tempdir().unwrap();
+        let mut fifo = settings_fifo(tools.path(), r#"{"marker":"commit-settings"}"#);
+        let mut gate = GenerationGate::start(tools.path());
+        let copy = tools.path().join("merged-settings.json");
+        let script = tools.path().join("claude");
+        write_script(
+            &script,
+            &claude_settings_script(
+                &copy,
+                r#"{"result":"{\"message\":\"Write from settings\"}"}"#,
+                &gate,
+            ),
+        );
+        let claude_config = tools.path().join("claude-config");
+        fs::create_dir(&claude_config).unwrap();
+        let config = provider_config(&script, &fifo.path, &claude_config);
+        let fixture = prepare_fixture(Some(&config.to_string()));
+        run_commit(
+            fixture,
+            Arc::new(ClaudeCliCommitMessageGenerator),
+            Arc::new(NoClaudeUsage),
+            json!({"paths": ["widget.txt"]}),
+            Ok("Write from settings"),
+        )
+        .await;
+        assert!(
+            fifo.worker_free.load(Ordering::SeqCst),
+            "commit settings read blocked the async worker thread"
+        );
+        assert!(
+            gate.worker_free.load(Ordering::SeqCst),
+            "commit generation CLI blocked the async worker thread"
+        );
+        let merged: Value = serde_json::from_str(&fs::read_to_string(&copy).unwrap()).unwrap();
+        assert_eq!(merged["marker"], "commit-settings");
+        assert_eq!(merged["fastMode"], false);
+        fifo.stop();
+        gate.stop();
+    })
+    .await
+    .expect("commit settings test timed out");
 }
 
 const GH_CREATE: &str = r#"#!/bin/sh
@@ -502,79 +652,91 @@ esac
 
 #[tokio::test]
 async fn pr_settings_file_read_and_generation_run_off_the_async_worker_thread() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
-    fs::create_dir(&home).unwrap();
-    let fifo = settings_fifo(dir.path(), r#"{"marker":"pr-settings"}"#);
-    let copy = dir.path().join("merged-settings.json");
-    let script = dir.path().join("claude");
-    write_script(
-        &script,
-        &claude_settings_script(
-            &copy,
-            r#"{"result":"{\"title\":\"Generated title\",\"body\":\"Generated body\"}"}"#,
-        ),
-    );
-    let claude_config = dir.path().join("claude-config");
-    fs::create_dir(&claude_config).unwrap();
-    let config = provider_config(&script, &fifo.path, &claude_config);
-    fs::write(home.join("config.json"), config.to_string()).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir(&home).unwrap();
+        let mut fifo = settings_fifo(dir.path(), r#"{"marker":"pr-settings"}"#);
+        let mut gate = GenerationGate::start(dir.path());
+        let copy = dir.path().join("merged-settings.json");
+        let script = dir.path().join("claude");
+        write_script(
+            &script,
+            &claude_settings_script(
+                &copy,
+                r#"{"result":"{\"title\":\"Generated title\",\"body\":\"Generated body\"}"}"#,
+                &gate,
+            ),
+        );
+        let claude_config = dir.path().join("claude-config");
+        fs::create_dir(&claude_config).unwrap();
+        let config = provider_config(&script, &fifo.path, &claude_config);
+        fs::write(home.join("config.json"), config.to_string()).unwrap();
 
-    git(dir.path(), &["init", "--bare", "-b", "main", "origin.git"]);
-    git(dir.path(), &["init", "-b", "main", "repo"]);
-    let repo = dir.path().join("repo");
-    for (key, value) in [
-        ("user.name", "Paseo Test"),
-        ("user.email", "paseo@example.invalid"),
-        ("commit.gpgsign", "false"),
-        ("core.hooksPath", "/dev/null"),
-    ] {
-        git(&repo, &["config", key, value]);
-    }
-    fs::write(repo.join("widget.txt"), "base\n").unwrap();
-    git(&repo, &["add", "widget.txt"]);
-    git(&repo, &["commit", "-qm", "base"]);
-    git(&repo, &["switch", "-c", "feature"]);
-    fs::write(repo.join("widget.txt"), "feature\n").unwrap();
-    git(&repo, &["commit", "-qam", "feature"]);
-    git(&repo, &["config", "core.sshCommand", "false"]);
-    git(
-        &repo,
-        &["remote", "add", "origin", "git@github.com:acme/widgets.git"],
-    );
-    git(
-        &repo,
-        &["remote", "set-url", "--push", "origin", "../origin.git"],
-    );
+        git(dir.path(), &["init", "--bare", "-b", "main", "origin.git"]);
+        git(dir.path(), &["init", "-b", "main", "repo"]);
+        let repo = dir.path().join("repo");
+        for (key, value) in [
+            ("user.name", "Paseo Test"),
+            ("user.email", "paseo@example.invalid"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
+        ] {
+            git(&repo, &["config", key, value]);
+        }
+        fs::write(repo.join("widget.txt"), "base\n").unwrap();
+        git(&repo, &["add", "widget.txt"]);
+        git(&repo, &["commit", "-qm", "base"]);
+        git(&repo, &["switch", "-c", "feature"]);
+        fs::write(repo.join("widget.txt"), "feature\n").unwrap();
+        git(&repo, &["commit", "-qam", "feature"]);
+        git(&repo, &["config", "core.sshCommand", "false"]);
+        git(
+            &repo,
+            &["remote", "add", "origin", "git@github.com:acme/widgets.git"],
+        );
+        git(
+            &repo,
+            &["remote", "set-url", "--push", "origin", "../origin.git"],
+        );
 
-    let gh = dir.path().join("gh");
-    write_script(&gh, GH_CREATE);
+        let gh = dir.path().join("gh");
+        write_script(&gh, GH_CREATE);
 
-    let (config, mut integrations) = crate::workspace_rpc::offline(&home);
-    integrations.gh_program = gh;
-    integrations.commit_message_generator = Arc::new(ClaudeCliCommitMessageGenerator);
-    let daemon = start_daemon_with_integrations(config, integrations)
-        .await
-        .unwrap();
-    let mut client = Client::connect(&daemon, None).await;
-    let reply = client
-        .request(
-            json!({"type": "checkout_pr_create_request", "cwd": repo, "baseRef": "main"}),
-            "checkout_pr_create_response",
-        )
-        .await;
-    daemon.shutdown().await.unwrap();
-    assert_eq!(reply.get("error"), Some(&Value::Null), "{reply}");
-    assert_eq!(reply["url"], "https://github.com/acme/widgets/pull/7");
-    assert!(reply.get("success").is_none());
-    assert!(
-        fifo.worker_free.load(Ordering::SeqCst),
-        "PR settings read or generation blocked the async worker thread"
-    );
-    let merged: Value = serde_json::from_str(&fs::read_to_string(&copy).unwrap()).unwrap();
-    assert_eq!(merged["marker"], "pr-settings");
-    assert_eq!(merged["fastMode"], false);
-    let argv = fs::read_to_string(dir.path().join("argv")).unwrap();
-    assert!(argv.contains("title=Generated title"), "{argv}");
-    assert!(argv.contains("body=Generated body"), "{argv}");
+        let (config, mut integrations) = crate::workspace_rpc::offline(&home);
+        integrations.gh_program = gh;
+        integrations.commit_message_generator = Arc::new(ClaudeCliCommitMessageGenerator);
+        let daemon = start_daemon_with_integrations(config, integrations)
+            .await
+            .unwrap();
+        let mut client = Client::connect(&daemon, None).await;
+        let reply = client
+            .request(
+                json!({"type": "checkout_pr_create_request", "cwd": repo, "baseRef": "main"}),
+                "checkout_pr_create_response",
+            )
+            .await;
+        daemon.shutdown().await.unwrap();
+        assert_eq!(reply.get("error"), Some(&Value::Null), "{reply}");
+        assert_eq!(reply["url"], "https://github.com/acme/widgets/pull/7");
+        assert!(reply.get("success").is_none());
+        assert!(
+            fifo.worker_free.load(Ordering::SeqCst),
+            "PR settings read blocked the async worker thread"
+        );
+        assert!(
+            gate.worker_free.load(Ordering::SeqCst),
+            "PR generation CLI blocked the async worker thread"
+        );
+        let merged: Value = serde_json::from_str(&fs::read_to_string(&copy).unwrap()).unwrap();
+        assert_eq!(merged["marker"], "pr-settings");
+        assert_eq!(merged["fastMode"], false);
+        let argv = fs::read_to_string(dir.path().join("argv")).unwrap();
+        assert!(argv.contains("title=Generated title"), "{argv}");
+        assert!(argv.contains("body=Generated body"), "{argv}");
+        fifo.stop();
+        gate.stop();
+    })
+    .await
+    .expect("PR settings test timed out");
 }
