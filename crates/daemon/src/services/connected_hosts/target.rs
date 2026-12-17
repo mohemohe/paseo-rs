@@ -109,8 +109,7 @@ fn parse_ssh_hostport(raw: &str) -> Result<(String, String, Option<u16>), Error>
     {
         return Err(invalid());
     }
-    let host = host.to_ascii_lowercase();
-    Ok((host.clone(), host, port))
+    Ok((host.to_owned(), host.to_owned(), port))
 }
 
 fn parse_ssh(raw: &str) -> Result<Target, Error> {
@@ -397,6 +396,14 @@ mod tests {
         assert_eq!(ssh.ssh_port, Some(2222));
         assert_eq!(ssh.daemon_port, 6767);
         assert_eq!(target.origin, "ssh://[2001:db8::1]:2222 (daemon port 6767)");
+
+        let target = parse("ssh://deploy@Build-Box:2222?daemonPort=7777").unwrap();
+        let ssh = target.ssh.as_ref().unwrap();
+        assert_eq!(ssh.user.as_deref(), Some("deploy"));
+        assert_eq!(ssh.host, "Build-Box");
+        assert_eq!(ssh.ssh_port, Some(2222));
+        assert_eq!(ssh.daemon_port, 7777);
+        assert_eq!(target.origin, "ssh://Build-Box:2222 (daemon port 7777)");
 
         let target = parse("ssh://deploy@my_ssh-alias").unwrap();
         let ssh = target.ssh.as_ref().unwrap();
