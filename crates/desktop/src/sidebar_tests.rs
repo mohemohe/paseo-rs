@@ -2714,11 +2714,15 @@ fn git_menu_without_primary_gates_refresh_and_expires_mock_success() {
 }
 
 #[test]
-fn git_gitea_writes_depend_on_daemon() {
+fn git_gitea_writes_depend_on_capabilities() {
     use crate::state::{GitSummary, PrMethod::Merge};
     let state = git_workspace(&[]);
+    let denied = std::collections::BTreeMap::from([
+        ("gitea".to_owned(), false),
+        ("forgejo".to_owned(), false),
+    ]);
     for forge in ["gitea", "forgejo"] {
-        for (version, writable) in [("0.1.0", false), ("0.21.5", true)] {
+        for (caps, writable) in [(Some(&denied), false), (None, true)] {
             let mut git = GitSummary {
                 ahead: Some(0),
                 behind: Some(0),
@@ -2731,7 +2735,7 @@ fn git_gitea_writes_depend_on_daemon() {
                     "status":null, "error":null, "requestId":"r"
                 }))
                 .unwrap();
-            git.pr = crate::state::GitPr::from_status(&payload, Some(version));
+            git.pr = crate::state::GitPr::from_status_with_writes(&payload, caps);
             let menu = |git: &GitSummary| {
                 sidebar_actions::secondary_git_actions(&state, git).collect::<Vec<_>>()
             };
@@ -2749,7 +2753,7 @@ fn git_gitea_writes_depend_on_daemon() {
                 }))
                 .unwrap(),
             );
-            git.pr = crate::state::GitPr::from_status(&payload, Some(version));
+            git.pr = crate::state::GitPr::from_status_with_writes(&payload, caps);
             assert!(menu(&git).contains(&GitAction::ViewPr));
             assert_eq!(menu(&git).contains(&GitAction::MergePr(Merge)), writable);
         }
@@ -2860,7 +2864,7 @@ fn git_pr_actions_follow_status_and_checkout_readiness() {
             }}
         }
     })).unwrap();
-    git.pr = crate::state::GitPr::from_status(&payload, None);
+    git.pr = crate::state::GitPr::from_status_with_writes(&payload, None);
     let actions = menu(&git);
     assert!(actions.windows(3).any(|w| w
         == [
@@ -2878,7 +2882,7 @@ fn git_pr_actions_follow_status_and_checkout_readiness() {
     assert!(!menu(&git).contains(&GitAction::MergePr(Squash)));
     git.is_dirty = false;
     payload.status.0.as_mut().unwrap().github = None;
-    git.pr = crate::state::GitPr::from_status(&payload, None);
+    git.pr = crate::state::GitPr::from_status_with_writes(&payload, None);
     for (ahead, behind) in [(None, None), (None, Some(0)), (Some(0), None)] {
         git.ahead = ahead;
         git.behind = behind;

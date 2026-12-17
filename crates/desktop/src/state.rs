@@ -823,6 +823,13 @@ pub(crate) struct RemoteAgentView {
     pub send_error: Option<String>,
 }
 
+/// A failed remote send: retrying the same content reuses its message id so the daemon
+/// answers from its receipt instead of delivering the prompt twice (#525).
+struct RemoteResend {
+    text: String,
+    message_id: String,
+}
+
 #[derive(Default)]
 pub(crate) struct HistoryControls {
     pub archived_tabs: BTreeMap<String, ArchivedTab>,
@@ -1691,6 +1698,8 @@ pub struct State {
     pub(crate) support: crate::diagnostics::Support,
     pub(crate) host_name: TextEdit,
     pub connected_hosts: Vec<paseo_protocol::ConnectedHost>,
+    /// Whether the first connected-host directory request has finished.
+    pub(crate) connected_hosts_loaded: bool,
     pub managed_host: Option<String>,
     pub(crate) remote_settings: RemoteSettings,
     pub(crate) host_management: HostManagement,
@@ -1721,7 +1730,13 @@ pub struct State {
     pub(crate) history_controls: HistoryControls,
     /// The remote agent view opened from a peer link, while shown.
     pub(crate) remote_agent: Option<RemoteAgentView>,
+    /// Composer text of remote agents kept across view changes, by `(server_id, agent_id)`.
+    remote_drafts: BTreeMap<(String, String), String>,
+    /// The text and message id of the last failed remote send, by `(server_id, agent_id)`.
+    remote_resends: BTreeMap<(String, String), RemoteResend>,
     next_remote_request: u64,
+    /// A refresh asked for while a remote read was in flight, run once when it ends (#528).
+    remote_agent_refresh_pending: bool,
     pub(crate) sidebar_archived: Vec<paseo_protocol::ArchivedWorkspacePayload>,
     pub(crate) sidebar_archive_background: bool,
     pub(crate) sidebar_archive_request:
@@ -2126,6 +2141,7 @@ impl Default for State {
             support: Default::default(),
             host_name: TextEdit::new(""),
             connected_hosts: Vec::new(),
+            connected_hosts_loaded: false,
             managed_host: None,
             remote_settings: RemoteSettings::default(),
             host_management: HostManagement::default(),
@@ -2151,7 +2167,10 @@ impl Default for State {
             find: Default::default(),
             history_controls: Default::default(),
             remote_agent: None,
+            remote_drafts: BTreeMap::new(),
+            remote_resends: BTreeMap::new(),
             next_remote_request: 0,
+            remote_agent_refresh_pending: false,
             sidebar_archived: Vec::new(),
             sidebar_archive_background: false,
             sidebar_archive_request: None,
@@ -2228,6 +2247,8 @@ impl State {
         self.composer.clear();
         self.composer_drafts.clear();
         self.composer_owner = None;
+        self.remote_drafts.clear();
+        self.remote_resends.clear();
         self.pending_permission = None;
         self.permission_responses.clear();
         self.permission_drafts.clear();
@@ -3255,9 +3276,27 @@ impl State {
             .map(|agent| &mut agent.timeline)
     }
 
+    fn store_remote_draft(&mut self, server_id: &str, agent_id: &str, draft: &TextEdit) {
+        let key = (server_id.to_owned(), agent_id.to_owned());
+        if draft.text.is_empty() {
+            self.remote_drafts.remove(&key);
+        } else {
+            self.remote_drafts.insert(key, draft.text.clone());
+        }
+    }
+
     /// Opens a read-only view of an agent on another host, keeping the local workspace
-    /// selection and timeline caches untouched.
+    /// selection and timeline caches untouched. The composer draft of the view being replaced
+    /// is kept for its own `(server_id, agent_id)` and the target's draft is restored (#526).
     pub(crate) fn open_remote_agent(&mut self, server_id: &str, agent_id: &str) {
+        if let Some(previous) = self.remote_agent.take() {
+            self.store_remote_draft(&previous.server_id, &previous.agent_id, &previous.draft);
+        }
+        let restored_draft = self
+            .remote_drafts
+            .get(&(server_id.to_owned(), agent_id.to_owned()))
+            .cloned()
+            .unwrap_or_default();
         let host_label = self
             .connected_hosts
             .iter()
@@ -3299,16 +3338,20 @@ impl State {
             start_cursor: None,
             has_older: false,
             loaded_older: false,
-            draft: TextEdit::new(""),
+            draft: TextEdit::new(restored_draft),
             sending: false,
             send_request_id: 0,
             send_error: None,
         });
+        self.remote_agent_refresh_pending = false;
         self.request_remote_agent(None);
     }
 
     pub(crate) fn close_remote_agent(&mut self) {
-        self.remote_agent = None;
+        if let Some(view) = self.remote_agent.take() {
+            self.store_remote_draft(&view.server_id, &view.agent_id, &view.draft);
+        }
+        self.remote_agent_refresh_pending = false;
     }
 
     /// The remote view's message input, for its text area's edit handler.
@@ -3344,6 +3387,18 @@ impl State {
         }
         self.next_remote_request = self.next_remote_request.wrapping_add(1);
         let request_id = self.next_remote_request;
+        let key = (server_id.clone(), agent_id.clone());
+        let message_id = match self.remote_resends.get(&key) {
+            Some(resend) if resend.text == text => resend.message_id.clone(),
+            _ => composer::client_message_id(),
+        };
+        self.remote_resends.insert(
+            key,
+            RemoteResend {
+                text: text.clone(),
+                message_id: message_id.clone(),
+            },
+        );
         let sent = self.bridge_commands.as_ref().is_some_and(|commands| {
             commands
                 .send(crate::bridge::BridgeCommand::SendRemoteMessage {
@@ -3351,6 +3406,7 @@ impl State {
                     agent_id,
                     text,
                     request_id,
+                    message_id,
                 })
                 .is_ok()
         });
@@ -3374,7 +3430,7 @@ impl State {
         request_id: u64,
         result: Result<(), String>,
     ) {
-        let accepted = {
+        let failed_draft = {
             let Some(view) = self.remote_agent.as_mut() else {
                 return;
             };
@@ -3389,16 +3445,29 @@ impl State {
                 Ok(()) => {
                     view.draft.clear();
                     view.send_error = None;
-                    true
+                    None
                 }
                 Err(message) => {
                     view.send_error = Some(message);
-                    false
+                    Some(view.draft.text.clone())
                 }
             }
         };
-        if accepted {
-            self.refresh_remote_agent();
+        let key = (server_id, agent_id);
+        match failed_draft {
+            None => {
+                // Only an accepted send clears the stored draft (#526) and message id.
+                self.remote_drafts.remove(&key);
+                self.remote_resends.remove(&key);
+                self.refresh_remote_agent();
+            }
+            Some(draft) => {
+                if draft.is_empty() {
+                    self.remote_drafts.remove(&key);
+                } else {
+                    self.remote_drafts.insert(key, draft);
+                }
+            }
         }
     }
 
@@ -3447,10 +3516,18 @@ impl State {
     /// Re-reads the displayed remote agent's latest page, for example when the window returns
     /// to the front so attention changes from while it was hidden are picked up.
     pub(crate) fn refresh_remote_agent(&mut self) {
-        if self.live_mode
-            && self.is_connected()
-            && self.remote_agent.as_ref().is_some_and(|view| !view.loading)
-        {
+        if !self.live_mode || !self.is_connected() {
+            return;
+        }
+        let Some(view) = self.remote_agent.as_ref() else {
+            return;
+        };
+        if view.loading {
+            // The in-flight read may predate an attention change made while hidden, so
+            // re-read once it ends (#528).
+            self.remote_agent_refresh_pending = true;
+        } else {
+            self.remote_agent_refresh_pending = false;
             self.request_remote_agent(None);
         }
     }
@@ -3490,6 +3567,7 @@ impl State {
     /// Supersedes an in-flight remote agent read and shows a retryable error, so a late
     /// reply cannot revive it and the loading state cannot stick.
     fn fail_remote_agent_read(&mut self, message: String) {
+        self.remote_agent_refresh_pending = false;
         if self.remote_agent.as_ref().is_none_or(|view| !view.loading) {
             return;
         }
@@ -3518,7 +3596,7 @@ impl State {
             return;
         }
         view.loading = false;
-        match result {
+        let read_ok = match result {
             Ok(page) => {
                 let older = view.pending_before.take().is_some();
                 if older && !page.reset {
@@ -3528,12 +3606,22 @@ impl State {
                         true,
                     );
                     view.loaded_older = true;
+                    view.start_cursor = page.start_cursor;
+                    view.has_older = page.has_older && view.start_cursor.is_some();
+                } else if view.loaded_older && !page.reset {
+                    // The timeline holds older pages that a tail read cannot reproduce, so
+                    // merge the latest page into them instead of replacing them (#523).
+                    timeline::Retention::default().merge_history(
+                        &mut view.session.timeline,
+                        page.entries,
+                        true,
+                    );
                 } else {
                     view.session.timeline = page.entries;
                     view.loaded_older = false;
+                    view.start_cursor = page.start_cursor;
+                    view.has_older = page.has_older && view.start_cursor.is_some();
                 }
-                view.start_cursor = page.start_cursor;
-                view.has_older = page.has_older && view.start_cursor.is_some();
                 view.error = None;
                 if let Some(title) = page.title.filter(|title| !title.trim().is_empty()) {
                     view.session.title = title;
@@ -3552,8 +3640,21 @@ impl State {
                     view.session.requires_attention = requires_attention;
                     view.session.attention_reason = page.attention_reason;
                 }
+                true
             }
-            Err(message) => view.error = Some(message),
+            Err(message) => {
+                view.error = Some(message);
+                false
+            }
+        };
+        if read_ok {
+            // A read of the displayed agent that finds new attention clears it even when the
+            // focus that opened the view was already acknowledged (#524).
+            crate::notifications::acknowledge(self);
+        }
+        if self.remote_agent_refresh_pending {
+            self.remote_agent_refresh_pending = false;
+            self.request_remote_agent(None);
         }
     }
 
@@ -5641,6 +5742,7 @@ pub(crate) fn rename_host(state: &mut State) {
 
 pub(crate) fn apply_server_info(state: &mut State, info: ServerInfoView) {
     let changed_host = host_id(state) != Some(info.server_id.as_str());
+    state.connected_hosts_loaded = false;
     if changed_host {
         state.fail_remote_agent_request();
     }
