@@ -1335,17 +1335,22 @@ pub(super) fn checkout_target(
             .and_then(|url| {
                 let project = super::forge::gitea_repo(&url)?;
                 let remote_host = parse_git_remote_location(&url)?.host;
-                let remote_base = remote_base(&url).or_else(|| {
-                    // An SSH/SCP upstream on the same host as the HTTPS origin
-                    // uses the origin installation's base URL and login.
-                    (is_ssh_remote(&url) && normalized(&remote_host) == normalized(&origin_host))
-                        .then(|| origin_base.clone())
-                })?;
-                Some((url, remote_base, project, remote_host))
+                let (remote_base, login) = match remote_base(&url) {
+                    Some(base) => (base, None),
+                    // An SSH/SCP upstream has no web base and may target a
+                    // different installation on the same host, so resolve its
+                    // login independently by probing the upstream repository.
+                    None if is_ssh_remote(&url) => {
+                        let (login, base) = tea.login_with_remote(&remote_host, Some(&url)).ok()?;
+                        (base?, Some(login))
+                    }
+                    None => return None,
+                };
+                Some((url, remote_base, project, remote_host, login))
             });
         // Only prefer upstream first when the origin repository reports it as
         // the fork parent; an unrelated `upstream` remote must not win.
-        let upstream_is_parent = upstream.as_ref().is_some_and(|(_, _, project, _)| {
+        let upstream_is_parent = upstream.as_ref().is_some_and(|(_, _, project, _, _)| {
             let Some((owner, repo)) = origin_project.split_once('/') else {
                 return false;
             };
@@ -1361,9 +1366,10 @@ pub(super) fn checkout_target(
             origin_base,
             origin_project,
             origin_host,
+            None,
         );
-        let upstream_entry = upstream.map(|(url, remote_base, project, remote_host)| {
-            ("upstream", url, remote_base, project, remote_host)
+        let upstream_entry = upstream.map(|(url, remote_base, project, remote_host, login)| {
+            ("upstream", url, remote_base, project, remote_host, login)
         });
         let candidates = match (upstream_is_parent, upstream_entry) {
             (true, Some(upstream)) => vec![upstream, origin_entry],
@@ -1374,10 +1380,16 @@ pub(super) fn checkout_target(
         let mut resolved = None;
         let mut login_error = false;
         let mut api_error = None;
-        for (name, _url, remote_base, project, remote_host) in candidates {
-            let Ok(login) = tea.login(&remote_host, Some(&remote_base)) else {
-                login_error = true;
-                continue;
+        for (name, _url, remote_base, project, remote_host, prelogin) in candidates {
+            let login = match prelogin {
+                Some(login) => login,
+                None => match tea.login(&remote_host, Some(&remote_base)) {
+                    Ok(login) => login,
+                    Err(_) => {
+                        login_error = true;
+                        continue;
+                    }
+                },
             };
             let (owner, repo) = project.split_once('/').ok_or("Invalid Gitea origin")?;
             let path = format!("{}/pulls/{number}", repo_path(owner, repo));
@@ -1465,7 +1477,7 @@ pub(super) fn checkout_target(
         candidate_meta
             .iter()
             .find(|(name, ..)| *name == fallback)
-            .map(|(_, url, _, project, _)| (url.clone(), project.clone()))
+            .map(|(_, url, _, project, _, _)| (url.clone(), project.clone()))
     } else {
         super::snapshot::GitCli::new(cwd)
             .stdout(&["remote", "get-url", "upstream"])
@@ -2242,6 +2254,87 @@ esac
         assert_eq!(target.head_ref, "feature");
         let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
         assert!(!calls.contains("repos/acme/app"), "{calls}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn checkout_target_probes_ssh_upstream_installation_independently() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(dir.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(
+            dir.path().join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://h:3000/forker/app.git\n[remote \"upstream\"]\n\turl = git@h:acme/app.git\n",
+        )
+        .unwrap();
+        let program = dir.path().join("tea");
+        fs::write(
+            &program,
+            r#"#!/bin/sh
+echo "$*" >> calls
+case "$*" in
+  "login list -o json") printf '[{"name":"g","url":"https://h/","ssh_host":"h"},{"name":"f","url":"https://h:3000/","ssh_host":"h"}]\n';;
+  "api --login g -i repos/acme/app") printf 'HTTP/1.1 200 OK\r\n\r\n{}';;
+  "api --login f -i repos/acme/app") printf 'HTTP/1.1 404 Not Found\r\n\r\n{}';;
+  "api --login f -i repos/forker/app") printf '{"parent":{"full_name":"acme/app"}}\n';;
+  "api --login g -i repos/acme/app/pulls/42") printf '{"head":{"ref":"upstream-feature","sha":"abc","repo":{"id":2,"owner":{"login":"acme"}}},"base":{"ref":"main","repo":{"id":1}},"flow":0}\n';;
+  *) exit 1;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let target = checkout_target(
+            &program,
+            dir.path(),
+            "gitea",
+            "h",
+            "https://h:3000/forker/app.git",
+            42,
+            None,
+        )
+        .unwrap();
+        assert_eq!(target.head_ref, "upstream-feature");
+        assert_eq!(
+            target
+                .checkout_refs
+                .iter()
+                .map(|r| (r.remote_name.as_deref(), r.remote_ref.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(Some("upstream"), "refs/pull/42/head")]
+        );
+        let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+        assert!(
+            calls
+                .lines()
+                .any(|line| line == "api --login g -i repos/acme/app/pulls/42"),
+            "{calls}"
+        );
+        assert!(
+            !calls
+                .lines()
+                .any(|line| line == "api --login f -i repos/acme/app/pulls/42"),
+            "{calls}"
+        );
+        assert!(
+            calls
+                .lines()
+                .any(|line| line == "api --login g -i repos/acme/app"),
+            "{calls}"
+        );
+        assert!(
+            calls
+                .lines()
+                .any(|line| line == "api --login f -i repos/acme/app"),
+            "{calls}"
+        );
     }
 
     #[test]
