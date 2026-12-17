@@ -1796,12 +1796,9 @@ pub(crate) fn open_pr_link(state: &mut State, url: &str) {
     }
 }
 
-pub(crate) fn open_peer_link(state: &mut State, _server: &str, _agent: &str) {
+pub(crate) fn open_peer_link(state: &mut State, server: &str, agent: &str) {
     state.open_menu = None;
-    crate::sidebar_archive::toast(
-        state,
-        tr(state.settings.lang(), "別のホストの会話は開けません"),
-    );
+    state.open_remote_agent(server, agent);
 }
 
 fn open_sidebar_link(

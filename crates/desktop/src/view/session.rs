@@ -15,7 +15,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::LazyLock;
 
 use rune::{Color, Cycle, El, Icon, ScrollSpec, Tx, col, el, icon, memo, row, text};
-use rune_kit::{CodeFrame, Highlight, Markdown};
+use rune_kit::{CodeFrame, Highlight, Markdown, Menu, MenuItem, Placement};
 
 #[path = "permission.rs"]
 mod permission;
@@ -26,8 +26,8 @@ use crate::icons;
 use crate::sidebar_actions::open_timeline_link;
 use crate::sidebar_model::iso_millis;
 use crate::state::{
-    AgentSession, State, TimelineEntry, TimelineKind, TimelineLoad, TimelineViewport,
-    toggle_standalone_tool_row, toggle_timeline_row,
+    AgentSession, ComposerDraftKey, State, TimelineEntry, TimelineKind, TimelineLoad,
+    TimelineViewport, toggle_standalone_tool_row, toggle_timeline_row,
 };
 use crate::theme::{self, Theme, metrics, type_scale};
 use crate::timeline::{self, StreamItem, TimelineMarker, ToolKind, ToolStatus, TurnFooter};
@@ -57,11 +57,31 @@ impl TimelineLayout {
     }
 }
 
+/// How a pane draws its session: the focused pane owns the active editor, its popovers and
+/// keyboard shortcuts; another split pane shows the same controls backed by its own agent
+/// and a display-only composer; archived panes stay passive and read-only.
+#[derive(Clone, Copy)]
+pub(crate) enum SessionAccess<'a> {
+    Focused,
+    Unfocused {
+        composer: &'a ComposerDraftKey,
+    },
+    ReadOnly,
+    /// A read-only conversation from another host, keyed apart from local panes.
+    Remote {
+        key_prefix: &'a str,
+    },
+}
+
 #[derive(Clone, Copy)]
 struct SessionPane<'a> {
     compact: bool,
     id: Option<u64>,
     focused: bool,
+    interactive: bool,
+    remote: bool,
+    prefix: Option<&'a str>,
+    agent: &'a AgentSession,
     agent_id: &'a str,
     cwd: &'a str,
     viewport: &'a rune::Live<[f32; 4]>,
@@ -70,30 +90,51 @@ struct SessionPane<'a> {
 
 impl SessionPane<'_> {
     fn key(self, key: &str) -> String {
-        super::pane_key(self.id, key)
+        match self.prefix {
+            Some(prefix) => format!("{prefix}-{key}"),
+            None => super::pane_key(self.id, key),
+        }
     }
 }
 
-pub(super) fn session_content(
+pub(crate) fn session_content(
     state: &State,
     agent: &AgentSession,
     t: &Theme,
     chrome: super::Chrome,
     layer: &mut Vec<El>,
-    focused: bool,
+    access: SessionAccess<'_>,
     pane_id: Option<u64>,
 ) -> El {
     let lang = state.settings.lang();
+    let focused = matches!(access, SessionAccess::Focused);
+    let interactive = !matches!(
+        access,
+        SessionAccess::ReadOnly | SessionAccess::Remote { .. }
+    );
+    let remote = matches!(access, SessionAccess::Remote { .. });
+    let prefix = match access {
+        SessionAccess::Remote { key_prefix } => Some(key_prefix),
+        _ => None,
+    };
+    let composer_owner = match access {
+        SessionAccess::Unfocused { composer } => Some(composer),
+        SessionAccess::Focused | SessionAccess::ReadOnly | SessionAccess::Remote { .. } => None,
+    };
     let child = state.child_timeline().filter(|_| focused);
     let viewport_rect = rune::Live::new([0.0; 4]);
     let before = state.plugin_rows.borrow().len();
     let session = SessionPane {
         compact: super::is_compact(chrome.window_width),
+        agent,
         agent_id: child.map_or(&agent.id, |child| &child.id),
         cwd: &agent.config.cwd,
         viewport: &viewport_rect,
         id: pane_id,
         focused,
+        interactive,
+        remote,
+        prefix,
         child,
     };
     let (pane_key, pane_label, scroll_key, scroll_label) = match child {
@@ -113,7 +154,7 @@ pub(super) fn session_content(
     let page = state
         .timeline_pages
         .get(&agent.id)
-        .filter(|_| child.is_none());
+        .filter(|_| child.is_none() && !remote);
     let status = page.map(|page| page.status()).unwrap_or_default();
     let mut layout = page.map(|_| TimelineLayout {
         viewport: viewport_rect.clone(),
@@ -186,15 +227,16 @@ pub(super) fn session_content(
             .child(scroll)
             .on_escape(|state: &mut State, _| state.close_child());
     }
-    if focused && matches!(status, TimelineLoad::Failed | TimelineLoad::Retrying) {
+    if interactive && matches!(status, TimelineLoad::Failed | TimelineLoad::Retrying) {
         pane.push_child(history_error(
             lang,
             status == TimelineLoad::Retrying,
             t,
             None,
+            session.id,
         ));
     }
-    if !focused
+    if !interactive
         && status == TimelineLoad::Failed
         && page.is_some_and(|p| p.load == TimelineLoad::Idle)
     {
@@ -250,22 +292,43 @@ pub(super) fn session_content(
                 .child(icon(&icons::CHEVRON_DOWN, 24.0).color(t.foreground)),
         );
     }
-    if !focused {
+    if !interactive {
         return pane.child(viewport);
     }
-    let mut viewport = outline::attach(viewport, state, agent, t);
-    if state.find.open_for(&agent.id) {
-        viewport.push_child(find_panel::panel(&state.find, lang, t));
+    if focused {
+        viewport = outline::attach(viewport, state, agent, t);
+        if state.find.open_for(&agent.id) {
+            viewport.push_child(find_panel::panel(&state.find, lang, t));
+        }
     }
     pane.push_child(viewport);
-    if let Some(cards) = permission::cards(state, t) {
+    let cards = if focused {
+        permission::cards(state, t)
+    } else {
+        state.with_permission_target(&state.selected_workspace, &agent.id, || {
+            permission::cards(state, t)
+        })
+    };
+    if let Some(cards) = cards {
         pane.push_child(cards);
+    }
+    if let Some(owner) = composer_owner {
+        let pane = pane.child(super::composer::inactive_composer(
+            state, owner, session.id, t, chrome,
+        ));
+        return super::composer::file_drop_zone_for_owner(
+            pane,
+            state,
+            owner.clone(),
+            session.id,
+            t,
+        );
     }
     let pane = pane.child(super::composer::composer(state, t, chrome, layer));
     super::composer::file_drop_zone(pane, state, t)
 }
 
-fn history_spinner(key: String, label: &'static str, t: &Theme) -> El {
+pub(crate) fn history_spinner(key: String, label: &'static str, t: &Theme) -> El {
     el().key(key)
         .role("progressbar")
         .label(label)
@@ -284,7 +347,13 @@ fn history_spinner(key: String, label: &'static str, t: &Theme) -> El {
         )
 }
 
-fn history_error(lang: Lang, retrying: bool, t: &Theme, archived: Option<String>) -> El {
+fn history_error(
+    lang: Lang,
+    retrying: bool,
+    t: &Theme,
+    archived: Option<String>,
+    pane_id: Option<u64>,
+) -> El {
     let prefix = if archived.is_some() {
         "archived"
     } else {
@@ -298,7 +367,10 @@ fn history_error(lang: Lang, retrying: bool, t: &Theme, archived: Option<String>
     let message = tr(lang, "エージェントの履歴を更新できませんでした。");
     super::content_width(
         row()
-            .key(format!("{prefix}-timeline-sync-error"))
+            .key(super::pane_key(
+                pane_id,
+                &format!("{prefix}-timeline-sync-error"),
+            ))
             .role("alert")
             .label(message),
     )
@@ -318,7 +390,7 @@ fn history_error(lang: Lang, retrying: bool, t: &Theme, archived: Option<String>
             .min_w(0.0),
     )
     .child(super::action_button(
-        format!("{prefix}-timeline-sync-retry"),
+        super::pane_key(pane_id, &format!("{prefix}-timeline-sync-retry")),
         label,
         label,
         !retrying,
@@ -361,7 +433,11 @@ fn timeline_entries(
                 state.settings.turn_display_mode,
                 &state.timeline_expanded,
             ),
-            composer::pending_rows(state, &agent.id),
+            if session.remote {
+                Vec::new()
+            } else {
+                composer::pending_rows(state, &agent.id)
+            },
         ),
     };
     let mut entries = super::content_width(col().key(session.key("timeline-entries")))
@@ -402,7 +478,7 @@ fn timeline_entries(
             .contains_key(&agent.id);
         let id = agent.id.clone();
         if tab.error.is_some() {
-            entries.push_child(history_error(lang, loading, t, Some(id)));
+            entries.push_child(history_error(lang, loading, t, Some(id), None));
         } else if tab.has_older
             && let Some(cursor) = tab.start_cursor.clone()
         {
@@ -438,6 +514,7 @@ fn timeline_entries(
         }
     }
     if child.is_none()
+        && !session.remote
         && state
             .timeline_pages
             .get(&agent.id)
@@ -465,7 +542,7 @@ fn timeline_entries(
     let mut gaps = state
         .timeline_pages
         .get(&agent.id)
-        .filter(|_| child.is_none())
+        .filter(|_| child.is_none() && !session.remote)
         .into_iter()
         .flat_map(|page| page.gaps())
         .peekable();
@@ -729,7 +806,7 @@ fn stream_item(
         StreamItem::User(entry) => {
             let key = session.key(&prompt_preview::content_key(entry));
             prompts.push((entry.id.clone(), key.clone()));
-            user_message(state, entry, key, t, layer, session.focused)
+            user_message(state, entry, key, t, layer, session)
         }
         StreamItem::Assistant {
             entry,
@@ -935,6 +1012,149 @@ fn peer_sender(state: &State, entry: &TimelineEntry) -> Option<PeerSender> {
     })
 }
 
+/// Rewind eligibility for one pane's agent. Mirrors `State::rewind_modes`, which reads the
+/// selected agent. The child-timeline check is not needed here: a focused pane showing a child
+/// returns before its parent timeline entries are built.
+fn rewind_modes_for(
+    agent: &AgentSession,
+    state: &State,
+    entry: &TimelineEntry,
+) -> Vec<paseo_protocol::AgentRewindMode> {
+    use paseo_protocol::AgentRewindMode::*;
+    if !state.supports_rewind
+        || !state.is_connected()
+        || entry.kind != TimelineKind::User
+        || entry.message_id.as_deref().is_none_or(str::is_empty)
+        || entry.body.trim().is_empty()
+    {
+        return Vec::new();
+    }
+    if let Some(start) = state
+        .timeline_pages
+        .get(&agent.id)
+        .and_then(|page| page.active_segment_start_seq)
+        && entry.position.as_ref().is_some_and(|at| at.seq <= start)
+    {
+        return Vec::new();
+    }
+    [
+        agent.supports_rewind_conversation.then_some(Conversation),
+        agent.supports_rewind_files.then_some(Files),
+        agent.supports_rewind_both.then_some(Both),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// Split panes use this pane-scoped rewind menu: eligibility and pending state come from the
+/// pane's own agent, and choosing an item focuses the pane before `rewind_prompt` runs so the
+/// action targets that agent. The unsplit focused pane keeps `turn_actions::rewind_menu`.
+fn pane_rewind_menu(
+    state: &State,
+    agent: &AgentSession,
+    entry: &TimelineEntry,
+    session: SessionPane<'_>,
+    t: &Theme,
+    layer: &mut Vec<El>,
+) -> Option<El> {
+    use crate::state::turn_overlay::TurnOverlay;
+    use paseo_protocol::AgentRewindMode;
+    let lang = state.settings.lang();
+    let rewind = tr(lang, "このメッセージに巻き戻す");
+    let modes = rewind_modes_for(agent, state, entry);
+    if modes.is_empty() {
+        return None;
+    }
+    let key = session.key(&format!("timeline-entry-{}-rewind", entry.id));
+    let open = matches!(&state.turn_overlay, TurnOverlay::Rewind(active) if active == &key);
+    let pending = state
+        .pending_rewinds
+        .get(&agent.id)
+        .map(|request| request.mode);
+    let mut button = pane_action_trigger(key.clone(), rewind, &icons::ROTATE_CCW_CLOCK, open, t);
+    if pending.is_some() {
+        button = button.disabled(true).opacity(0.5);
+    } else {
+        let id = key.clone();
+        button = button.on_press(move |state: &mut State| {
+            state.turn_overlay = if open {
+                TurnOverlay::Closed
+            } else {
+                TurnOverlay::Rewind(id.clone())
+            };
+        });
+        if !open {
+            button = button.help(rewind).help_above().help_delay(0.25);
+        }
+    }
+    let agent_id = agent.id.clone();
+    let mut menu = Menu::new(format!("{key}-menu"))
+        .label(rewind)
+        .trigger(button)
+        .open(open)
+        .min_width(248.0)
+        .placement(Placement::BottomEnd)
+        .on_close(move |state: &mut State| {
+            if !state.pending_rewinds.contains_key(&agent_id) {
+                state.turn_overlay.dismiss();
+            }
+        });
+    if open {
+        menu = menu.item(MenuItem::new(tr(lang, "この操作は元に戻せません")).disabled(true));
+        for mode in modes {
+            let (suffix, label) = match mode {
+                AgentRewindMode::Conversation => ("conversation", tr(lang, "会話を巻き戻す")),
+                AgentRewindMode::Files => ("files", tr(lang, "ファイルを巻き戻す")),
+                AgentRewindMode::Both => ("both", tr(lang, "会話とファイルを巻き戻す")),
+            };
+            let id = entry.id.clone();
+            let pane_id = session.id;
+            let mut item = MenuItem::new(label)
+                .key(format!("{key}-{suffix}"))
+                .disabled(pending.is_some())
+                .on_select(move |state: &mut State| {
+                    if let Some(pane_id) = pane_id {
+                        state.focus_pane(pane_id);
+                    }
+                    state.rewind_prompt(&id, mode);
+                });
+            if pending == Some(mode) {
+                item = item.lead(synced_loader(lang, metrics::ICON_SM, t.foreground));
+            }
+            menu = menu.item(item);
+        }
+    }
+    Some(menu.build(&theme::kit(t.dark), layer))
+}
+
+fn pane_action_trigger(
+    key: String,
+    label: &str,
+    glyph: &'static Icon,
+    open: bool,
+    t: &Theme,
+) -> El {
+    const BUTTON: f32 = metrics::ICON_SM + 8.0;
+    el().key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .expanded(open)
+        .size(BUTTON, BUTTON)
+        .center()
+        .hover_group()
+        .child(
+            icon(glyph, metrics::ICON_SM)
+                .color(if open {
+                    t.foreground
+                } else {
+                    t.foreground_muted
+                })
+                .group_color(t.foreground),
+        )
+}
+
 /// Upstream `UserMessage`: the prompt's images and text in its bubble, over a trailing row that
 /// shows its time and available actions while the message is hovered.
 fn user_message(
@@ -943,7 +1163,7 @@ fn user_message(
     body_key: String,
     t: &Theme,
     layer: &mut Vec<El>,
-    focused: bool,
+    session: SessionPane<'_>,
 ) -> El {
     let lang = state.settings.lang();
     let live_mode = state.live_mode;
@@ -1002,8 +1222,17 @@ fn user_message(
         &entry.body,
         t,
     ));
-    if focused && let Some(button) = turn_actions::rewind_menu(state, entry, t, layer) {
-        trailing.push_child(button);
+    if session.interactive {
+        // Split panes keep one pane-scoped menu across the focus swap; the unsplit focused
+        // pane keeps the shared menu that targets the selected agent.
+        let menu = if session.focused && session.id.is_none() {
+            turn_actions::rewind_menu(state, entry, t, layer)
+        } else {
+            pane_rewind_menu(state, session.agent, entry, session, t, layer)
+        };
+        if let Some(button) = menu {
+            trailing.push_child(button);
+        }
     }
     let sender = peer_sender(state, entry);
     let mut message = col()
@@ -1961,6 +2190,16 @@ pub(crate) fn sync_plugin_rows(state: &mut State) {
 }
 
 fn plugin_row(state: &State, session: SessionPane<'_>, entry: &TimelineEntry, t: &Theme) -> El {
+    if session.remote {
+        // Remote timelines never mount local plugin rows: their controls would dispatch
+        // local plugin callbacks from a view advertised as read-only.
+        return inert_plugin_row(
+            state.settings.lang(),
+            session.key(&format!("timeline-entry-{}", entry.id)),
+            entry,
+            t,
+        );
+    }
     let Some((item, server)) = entry.plugin.as_ref().zip(crate::state::host_id(state)) else {
         return unavailable_plugin_row(state.settings.lang(), entry, t);
     };
@@ -2022,9 +2261,13 @@ fn plugin_row(state: &State, session: SessionPane<'_>, entry: &TimelineEntry, t:
 }
 
 fn unavailable_plugin_row(lang: Lang, entry: &TimelineEntry, t: &Theme) -> El {
+    inert_plugin_row(lang, format!("timeline-entry-{}", entry.id), entry, t)
+}
+
+fn inert_plugin_row(lang: Lang, key: String, entry: &TimelineEntry, t: &Theme) -> El {
     let body = tr(lang, &entry.body);
     col()
-        .key(format!("timeline-entry-{}", entry.id))
+        .key(key)
         .role("note")
         .label(format!("{} {}", body, entry.title))
         .w_full()
@@ -2203,13 +2446,13 @@ fn turn_footer(
         );
     }
     // Fork targets the selected Paseo agent, never its read-only provider timeline.
-    if session.focused
+    if session.interactive
         && session.child.is_none()
         && (footer.boundary_cursor.is_some() || footer.boundary_message_id.is_some())
     {
         content.push_child(turn_actions::fork_menu(state, &footer.key, t, layer));
     }
-    if session.focused && !footer.metrics.is_empty() {
+    if session.interactive && !footer.metrics.is_empty() {
         content.push_child(turn_actions::stats_button(state, footer, t, layer));
     }
     if let Some(completed) = footer.completed_ms {
@@ -2332,7 +2575,7 @@ fn running_indicator(
         .gap(12.0)
         .center_y()
         .child(synced_loader(lang, metrics::ICON_SM, t.foreground).ml(-2.0));
-    if session.focused && session.child.is_none() {
+    if session.interactive && session.child.is_none() {
         content.push_child(turn_actions::fork_menu(state, key, t, layer));
     }
     // Mock mode draws no elapsed time: its scenes must not depend on the wall clock.
@@ -2379,7 +2622,8 @@ mod tests {
         rt.frame(0.0);
         rt.settle_all();
         assert_eq!(rt.state.timeline_scroll_key(), right);
-        assert!(rt.find("agent-timeline-sync-retry").is_none());
+        assert!(rt.find("pane-0-agent-timeline-sync-retry").is_some());
+        assert!(rt.find("pane-1-agent-timeline-sync-retry").is_none());
         assert_eq!(
             rt.elements()
                 .iter()
@@ -2387,6 +2631,8 @@ mod tests {
                 .count(),
             1
         );
+        // The unfocused pane still shows its own composer, without a second live editor.
+        assert!(rt.find("pane-0-composer-box").is_some());
 
         rt.update(|_, tx| tx.scroll_to_instant(left, 0.0, 0.0));
         rt.frame(0.0);
@@ -2401,9 +2647,239 @@ mod tests {
         rt.update(|state, _| assert!(state.focus_adjacent_pane(Left)));
         rt.frame(0.0);
         assert_eq!(rt.state.timeline_scroll_key(), left);
-        assert!(rt.find("agent-timeline-sync-retry").is_some());
+        assert!(rt.find("pane-0-agent-timeline-sync-retry").is_some());
         assert_eq!(rt.scroll_at_bottom(left), Some(false));
         assert_eq!(rt.scroll_at_bottom(right), Some(true));
+    }
+
+    #[test]
+    fn split_panes_show_each_own_draft_and_focusing_swaps_composers() {
+        use crate::state::PaneDirection::{Left, Right};
+        use rune::{Key, KeyEvent};
+
+        let mut state = State::default();
+        assert!(state.split_pane(Right));
+        assert!(state.focus_adjacent_pane(Left));
+        assert!(state.move_active_tab_to_adjacent_pane(Right));
+        let left_owner = ComposerDraftKey::new("ws-paseo", "agent-review");
+        let right_owner = ComposerDraftKey::new("ws-paseo", "agent-claude");
+        state.set_composer_text(&right_owner, "right draft".to_owned());
+        state.set_composer_text(&left_owner, "left draft".to_owned());
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        let draft_text = |rt: &Runtime<State>, key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some(key))
+                .and_then(|element| element.text)
+        };
+        assert_eq!(rt.state.composer.text, "right draft");
+        assert_eq!(
+            rt.elements()
+                .iter()
+                .filter(|el| el.key.as_deref() == Some(crate::view::COMPOSER_INPUT_KEY))
+                .count(),
+            1
+        );
+        assert_eq!(
+            draft_text(&rt, "pane-0-composer-draft").as_deref(),
+            Some("left draft")
+        );
+        assert!(rt.find("pane-0-composer-box").is_some());
+        assert!(rt.find("pane-1-composer-box").is_none());
+
+        rt.click("pane-0-composer-box");
+        rt.settle_all();
+        rt.frame(0.0);
+        assert_eq!(rt.state.selected_agent, "agent-review");
+        assert_eq!(rt.state.composer.text, "left draft");
+        let composer_path = rt
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(crate::view::COMPOSER_INPUT_KEY))
+            .expect("active composer")
+            .path;
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|element| element.focused && element.path.starts_with(&composer_path)),
+            "real editor should take keyboard focus"
+        );
+        assert_eq!(
+            draft_text(&rt, "pane-1-composer-draft").as_deref(),
+            Some("right draft")
+        );
+
+        rt.key(KeyEvent::from(Key::Text("!".into())));
+        rt.frame(0.0);
+        assert_eq!(rt.state.composer.text, "left draft!");
+
+        rt.click("pane-1-composer-box");
+        rt.settle_all();
+        rt.frame(0.0);
+        assert_eq!(rt.state.selected_agent, "agent-claude");
+        assert_eq!(rt.state.composer.text, "right draft");
+        assert_eq!(
+            draft_text(&rt, "pane-0-composer-draft").as_deref(),
+            Some("left draft!")
+        );
+    }
+
+    #[test]
+    fn footer_action_in_unfocused_pane_targets_its_agent() {
+        use crate::bridge::BridgeCommand;
+        use crate::state::PaneDirection::{Left, Right};
+
+        let mut state = State::default();
+        assert!(state.split_pane(Right));
+        assert!(state.focus_adjacent_pane(Left));
+        assert!(state.move_active_tab_to_adjacent_pane(Right));
+        for (agent_id, reply_id, message_id) in [
+            ("agent-review", "review-reply", "review-message"),
+            ("agent-claude", "claude-reply", "claude-message"),
+        ] {
+            let agent = state.agent_by_id_mut(agent_id).unwrap();
+            agent.timeline = vec![
+                TimelineEntry {
+                    id: format!("{agent_id}-prompt"),
+                    kind: TimelineKind::User,
+                    body: "Question".into(),
+                    message_id: Some(format!("{agent_id}-prompt-message")),
+                    ..Default::default()
+                },
+                TimelineEntry {
+                    id: reply_id.into(),
+                    kind: TimelineKind::Assistant,
+                    body: "Answer".into(),
+                    message_id: Some(message_id.into()),
+                    ..Default::default()
+                },
+            ];
+        }
+        let (commands, received) = std::sync::mpsc::channel();
+        state.bridge_commands = Some(commands);
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        let footer = "turn-footer-review-reply";
+        rt.click(&format!("{footer}-fork"));
+        rt.settle_all();
+        rt.frame(0.0);
+        assert_eq!(rt.state.selected_agent, "agent-review");
+        rt.click(&format!("{footer}-fork-new-tab"));
+        rt.settle_all();
+        let BridgeCommand::ForkContext {
+            agent_id,
+            boundary_message_id,
+            ..
+        } = received.try_recv().expect("fork command")
+        else {
+            panic!("expected a fork command");
+        };
+        assert_eq!(agent_id, "agent-review");
+        assert_eq!(boundary_message_id.as_deref(), Some("review-message"));
+    }
+
+    #[test]
+    fn permission_prompt_in_unfocused_pane_answers_its_agent() {
+        use crate::state::PaneDirection::{Left, Right};
+        use crate::state::{MockOutgoingAction, sample_permission};
+
+        let mut state = State::default();
+        assert!(state.split_pane(Right));
+        assert!(state.focus_adjacent_pane(Left));
+        assert!(state.move_active_tab_to_adjacent_pane(Right));
+        let mut request = sample_permission(&state);
+        request.agent_id = "agent-review".to_owned();
+        request.id = "perm-review".to_owned();
+        state.pending_permission = Some(request);
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        assert!(
+            rt.find("permission-card-12:agent-review-perm-review")
+                .is_some()
+        );
+        rt.click("permission-approve-12:agent-review-perm-review");
+        rt.settle_all();
+        assert_eq!(rt.state.selected_agent, "agent-review");
+        assert_eq!(
+            rt.state.outgoing_actions,
+            [MockOutgoingAction::PermissionResponded {
+                permission_id: "perm-review".to_owned(),
+                approved: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn rewind_menu_in_unfocused_pane_targets_its_agent() {
+        use crate::bridge::BridgeCommand;
+        use crate::state::PaneDirection::{Left, Right};
+
+        let mut state = State::default();
+        assert!(state.split_pane(Right));
+        assert!(state.focus_adjacent_pane(Left));
+        assert!(state.move_active_tab_to_adjacent_pane(Right));
+        state.supports_rewind = true;
+        for (agent_id, entry_id, message_id, reply_id) in [
+            (
+                "agent-review",
+                "review-prompt",
+                "review-message",
+                "review-reply",
+            ),
+            (
+                "agent-claude",
+                "claude-prompt",
+                "claude-message",
+                "claude-reply",
+            ),
+        ] {
+            let agent = state.agent_by_id_mut(agent_id).unwrap();
+            agent.supports_rewind_conversation = true;
+            agent.supports_rewind_files = true;
+            agent.supports_rewind_both = true;
+            agent.timeline = vec![
+                TimelineEntry {
+                    id: entry_id.into(),
+                    kind: TimelineKind::User,
+                    body: "Rewind me".into(),
+                    message_id: Some(message_id.into()),
+                    ..Default::default()
+                },
+                TimelineEntry {
+                    id: reply_id.into(),
+                    kind: TimelineKind::Assistant,
+                    body: "Answer".into(),
+                    ..Default::default()
+                },
+            ];
+        }
+        let (commands, received) = std::sync::mpsc::channel();
+        state.bridge_commands = Some(commands);
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        let menu = "pane-0-timeline-entry-review-prompt-rewind";
+        rt.click(menu);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert_eq!(rt.state.selected_agent, "agent-review");
+        assert!(rt.find(&format!("{menu}-both")).is_some());
+        rt.click(&format!("{menu}-both"));
+        rt.settle_all();
+        let BridgeCommand::Rewind {
+            agent_id,
+            message_id,
+            ..
+        } = received.try_recv().expect("rewind command")
+        else {
+            panic!("expected a rewind command");
+        };
+        assert_eq!(agent_id, "agent-review");
+        assert_eq!(message_id, "review-message");
     }
 
     #[test]
@@ -2658,5 +3134,70 @@ mod tests {
                 path: expected.to_owned(),
             }]
         );
+    }
+
+    #[test]
+    fn remote_plugin_timeline_rows_render_inert_placeholder() {
+        let mut state = State::default();
+        state.server_info = Some(crate::state::ServerInfoView {
+            server_id: "host".into(),
+            ..Default::default()
+        });
+        state.plugin_runtime_snapshots = vec![crate::state::PluginRuntimeSnapshot {
+            plugin_id: "local-example".into(),
+            error: None,
+            last_shutdown_cleanup_invoked: false,
+            timeline: Default::default(),
+            panels: Vec::new(),
+            diagnostics: Vec::new(),
+            command_center_items: Vec::new(),
+            attachment_sources: Vec::new(),
+            composer_pills: Vec::new(),
+        }];
+        let entry = TimelineEntry {
+            id: "p1".into(),
+            ..Default::default()
+        }
+        .with_plugin(crate::timeline::PluginItem {
+            id: "item-1".into(),
+            plugin_id: "local-example".into(),
+            kind: "build".into(),
+            version: 1.into(),
+            data: serde_json::Value::Null,
+        });
+        state.remote_agent = Some(crate::state::RemoteAgentView {
+            server_id: "remote".into(),
+            agent_id: "agent-remote".into(),
+            host_label: "Build".into(),
+            request_id: 1,
+            loading: false,
+            pending_before: None,
+            error: None,
+            session: AgentSession {
+                id: "agent-remote".into(),
+                title: "Remote".into(),
+                timeline: vec![entry],
+                ..Default::default()
+            },
+            start_cursor: None,
+            has_older: false,
+        });
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        // No local plugin runtime row is mounted or requested for the remote item.
+        assert!(rt.state.plugin_rows.borrow().is_empty());
+        let elements = rt.elements();
+        let keys: Vec<String> = elements
+            .iter()
+            .filter_map(|element| element.key.clone())
+            .collect();
+        assert!(!keys.iter().any(|key| key.contains("-plugin-")), "{keys:?}");
+        let placeholder = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some("remote-agent-timeline-entry-p1"))
+            .expect("inert placeholder row");
+        assert_eq!(placeholder.role, "note");
+        let label = placeholder.label.clone().unwrap_or_default();
+        assert!(label.contains("local-example · build/1"), "{label:?}");
     }
 }

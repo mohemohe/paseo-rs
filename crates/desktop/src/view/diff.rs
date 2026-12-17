@@ -7,7 +7,8 @@ use crate::{
     theme::{Theme, type_scale},
 };
 use paseo_protocol::checkout::{DiffFileStatus, DiffHunk, DiffLine, DiffLineType, ParsedDiffFile};
-use rune::{El, ScrollSpec, col, icon, row, text};
+use rune::{El, ScrollSpec, Span, col, icon, row, text};
+use rune_kit::syntax::{Syntax, SyntaxTheme};
 
 pub(super) fn panel(state: &State, t: &Theme) -> El {
     let lang = state.settings.lang();
@@ -68,6 +69,7 @@ fn document(state: &State, layout: DiffLayout, t: &Theme) -> El {
     if files.is_empty() && !model.diff_too_large {
         return document.child(message(tr(lang, "表示する変更はありません"), t));
     }
+    let palette = crate::theme::preview_syntax(t, &crate::theme::kit(t.dark));
     for file in files {
         let collapsed = model.collapsed_diffs.contains(&file.path);
         document.push_child(header(lang, file, collapsed, t));
@@ -83,7 +85,7 @@ fn document(state: &State, layout: DiffLayout, t: &Theme) -> El {
             }
             Some(DiffFileStatus::Ok) | None => {
                 for hunk in &file.hunks {
-                    append_hunk(&mut document, hunk, layout, t);
+                    append_hunk(&mut document, hunk, layout, t, &palette);
                 }
             }
         }
@@ -155,7 +157,13 @@ fn header(lang: Lang, file: &ParsedDiffFile, collapsed: bool, t: &Theme) -> El {
         .on_press(move |state: &mut State| state.toggle_diff_file(&path))
 }
 
-fn append_hunk(document: &mut El, hunk: &DiffHunk, layout: DiffLayout, t: &Theme) {
+fn append_hunk(
+    document: &mut El,
+    hunk: &DiffHunk,
+    layout: DiffLayout,
+    t: &Theme,
+    palette: &SyntaxTheme,
+) {
     let code = type_scale::code();
     let mut old = hunk.old_start as usize;
     let mut new = hunk.new_start as usize;
@@ -180,8 +188,11 @@ fn append_hunk(document: &mut El, hunk: &DiffHunk, layout: DiffLayout, t: &Theme
             document.push_child(
                 row()
                     .w_full()
-                    .child(split_cell(left, &mut old, t))
-                    .child(split_cell(right, &mut new, t).border_sides([0., 0., 0., 1.], t.border)),
+                    .child(split_cell(left, &mut old, t, palette))
+                    .child(
+                        split_cell(right, &mut new, t, palette)
+                            .border_sides([0., 0., 0., 1.], t.border),
+                    ),
             );
         }
         return;
@@ -195,23 +206,23 @@ fn append_hunk(document: &mut El, hunk: &DiffHunk, layout: DiffLayout, t: &Theme
         };
         old += usize::from(line.r#type != DiffLineType::Add);
         new += usize::from(line.r#type != DiffLineType::Remove);
-        document.push_child(line_cell(line, numbers, code.size * 7., t).w_full());
+        document.push_child(line_cell(line, numbers, code.size * 7., t, palette).w_full());
     }
 }
 
-fn split_cell(line: Option<&DiffLine>, number: &mut usize, t: &Theme) -> El {
+fn split_cell(line: Option<&DiffLine>, number: &mut usize, t: &Theme, palette: &SyntaxTheme) -> El {
     let cell = match line {
         Some(line) => {
             let numbers = format!("{number:>5}");
             *number += 1;
-            line_cell(line, numbers, type_scale::code().size * 3.5, t)
+            line_cell(line, numbers, type_scale::code().size * 3.5, t, palette)
         }
         None => row().px(8.),
     };
     cell.w(0.).grow(1.).min_w(0.)
 }
 
-fn line_cell(line: &DiffLine, numbers: String, width: f32, t: &Theme) -> El {
+fn line_cell(line: &DiffLine, numbers: String, width: f32, t: &Theme, palette: &SyntaxTheme) -> El {
     let code = type_scale::code();
     let (marker, color) = match line.r#type {
         DiffLineType::Add => ("+", t.diff_addition),
@@ -230,8 +241,51 @@ fn line_cell(line: &DiffLine, numbers: String, width: f32, t: &Theme) -> El {
                 .grow(1.)
                 .min_w(0.)
                 .color(t.foreground)
+                .spans(line_spans(line, palette, t.dark))
                 .wrap(),
         )
+}
+
+fn line_spans(line: &DiffLine, palette: &SyntaxTheme, dark: bool) -> Vec<Span> {
+    let Some(tokens) = &line.tokens else {
+        return Vec::new();
+    };
+    let mut spans = Vec::new();
+    let mut offset = 0;
+    for token in tokens {
+        let start = offset;
+        offset += token.text.len();
+        if line.content.get(start..offset) != Some(token.text.as_str()) {
+            return Vec::new();
+        }
+        if start == offset {
+            continue;
+        }
+        let color = match token.style.0.as_deref().unwrap_or_default() {
+            "keyword" => palette.color(Syntax::Keyword),
+            "type" => palette.color(Syntax::Type),
+            "comment" | "meta" => palette.color(Syntax::Comment),
+            "string" => palette.color(Syntax::String),
+            "regexp" => palette.color(Syntax::Regex),
+            "link" => palette.color(Syntax::Link),
+            "function" | "definition" => palette.color(Syntax::Function),
+            "number" | "literal" | "escape" => palette.color(Syntax::Number),
+            "attribute" => palette.color(Syntax::Attribute),
+            "property" => palette.color(Syntax::Property),
+            "operator" => palette.color(Syntax::Operator),
+            "heading" => palette.color(Syntax::Heading),
+            "class" => rune::color::hex(if dark { "#ffa657" } else { "#953800" }).unwrap(),
+            "tag" => rune::color::hex(if dark { "#7ee787" } else { "#116329" }).unwrap(),
+            _ => continue,
+        };
+        let mut span = Span::new(start, offset);
+        span.color = Some(color);
+        spans.push(span);
+    }
+    if offset != line.content.len() {
+        spans.clear();
+    }
+    spans
 }
 
 type SplitRow<'a> = (Option<&'a DiffLine>, Option<&'a DiffLine>);
@@ -270,6 +324,24 @@ fn split_rows(lines: &[DiffLine]) -> Vec<SplitRow<'_>> {
 mod tests {
     use super::*;
     use DiffLineType::*;
+
+    #[test]
+    fn spans_require_exact_utf8_content() {
+        let palette = SyntaxTheme::neutral(false);
+        let mut line = DiffLine {
+            r#type: Add,
+            content: "猫fn".into(),
+            tokens: Some(vec![paseo_protocol::checkout::HighlightToken {
+                text: "猫fn".into(),
+                style: Some("keyword".into()).into(),
+            }]),
+        };
+        assert_eq!(line_spans(&line, &palette, false).len(), 1);
+        for mismatch in ["猫fn!", "猫if", "猫猫"] {
+            line.content = mismatch.into();
+            assert!(line_spans(&line, &palette, false).is_empty());
+        }
+    }
 
     fn pairs(types: &[DiffLineType]) -> Vec<(Option<usize>, Option<usize>)> {
         let lines: Vec<_> = types

@@ -1354,6 +1354,9 @@ pub struct ComposerStore {
     pub pending_selection: Option<(String, String)>,
     /// A file drag is over the conversation column (its drop backdrop shows).
     pub drop_hover: bool,
+    /// Which pane's drop zone is under the drag: `None` when nothing is, `Some(u64::MAX)` for
+    /// an unsplit pane. Its own backdrop is the only one drawn.
+    pub(crate) drop_hover_pane: Option<u64>,
     pub(crate) thumbnails: HashMap<u64, Thumbnail>,
     pub(crate) lightbox: Option<Lightbox>,
     /// Thumbnails of the uploaded images timeline prompts list, by their path.
@@ -1406,6 +1409,7 @@ impl Default for ComposerStore {
             notices: BTreeMap::new(),
             pending_selection: None,
             drop_hover: false,
+            drop_hover_pane: None,
             thumbnails: HashMap::new(),
             lightbox: None,
             message_thumbnails: HashMap::new(),
@@ -1514,6 +1518,7 @@ impl ComposerStore {
         self.notices.clear();
         self.pending_selection = None;
         self.drop_hover = false;
+        self.drop_hover_pane = None;
         self.thumbnails.clear();
         self.message_thumbnails.clear();
         self.markdown_images = Default::default();
@@ -2897,6 +2902,7 @@ pub(crate) fn fail_in_flight(state: &mut State, reason: &str) {
     let reverted = !state.compose.overlays.is_empty();
     state.compose.overlays.clear();
     state.compose.drop_hover = false;
+    state.compose.drop_hover_pane = None;
     if state.live_mode {
         state.compose.catalog_revalidate = true;
         if matches!(
@@ -3049,11 +3055,21 @@ pub(crate) fn accepts_files(state: &State) -> bool {
         .is_some_and(|key| !state.compose.creating.contains_key(&key))
 }
 
+/// Whether an unfocused pane's composer owner takes files now.
+pub(crate) fn accepts_files_for(state: &State, key: &ComposerDraftKey) -> bool {
+    !state.compose.creating.contains_key(key)
+}
+
 /// Adds picked, dropped or pasted files to the selected composer.
 pub(crate) fn add_paths(state: &mut State, paths: &[PathBuf]) {
     let Some(key) = state.selected_composer_key() else {
         return;
     };
+    add_paths_to(state, key, paths, false);
+}
+
+/// Adds dropped files to an unfocused pane's own composer owner.
+pub(crate) fn add_paths_for(state: &mut State, key: ComposerDraftKey, paths: &[PathBuf]) {
     add_paths_to(state, key, paths, false);
 }
 

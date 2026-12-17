@@ -21,7 +21,8 @@ use crate::composer::{
 use crate::i18n::{Lang, tr, trf};
 use crate::icons;
 use crate::state::{
-    ShellMenu, State, interrupt_selected_agent, press_plugin_composer_pill, set_open_menu,
+    ComposerDraftKey, ShellMenu, State, interrupt_selected_agent, press_plugin_composer_pill,
+    set_open_menu,
 };
 use crate::theme::{self, Theme, metrics, type_scale};
 
@@ -115,11 +116,123 @@ pub(crate) fn composer(state: &State, t: &Theme, chrome: super::Chrome, layer: &
     if let Some(attachments) = state.compose.attachments.get(&key)
         && !attachments.is_empty()
     {
-        boxed.push_child(attachment_tray(state, attachments, creating, t));
+        boxed.push_child(attachment_tray(state, attachments, creating, t, None));
     }
     boxed.push_child(text_surface(state, t, creating, chrome));
     boxed.push_child(toolbar(state, view.as_ref(), toolbar_width, t, &kit, layer));
     column.child(boxed)
+}
+
+/// An unfocused split pane's composer: the pane owner's own draft text or placeholder and
+/// attachment chips in the active composer's box and toolbar height. There is one live
+/// `TextArea` and one set of menus, so this surface only displays the draft; pressing it
+/// focuses the pane (swapping the active draft through `sync_composer_owner`) and then asks
+/// for keyboard focus on the real editor.
+pub(crate) fn inactive_composer(
+    state: &State,
+    owner: &ComposerDraftKey,
+    id: Option<u64>,
+    t: &Theme,
+    chrome: super::Chrome,
+) -> El {
+    let lang = state.settings.lang();
+    let creating = state.compose.creating.contains_key(owner);
+    let width = chrome
+        .composer_toolbar
+        .map(|width| width - 2.0 * TOOLBAR_OVERHANG);
+    let draft = state.composer_text(owner);
+    let empty = draft.is_empty();
+    let placeholder = placeholder_with_hint(lang, width, false, "").0;
+    let display = if empty {
+        placeholder.to_owned()
+    } else {
+        draft.to_owned()
+    };
+    let area_key = super::pane_key(id, "composer-area");
+    let mut column = super::content_width(
+        col()
+            .key(area_key)
+            .gap(10.0)
+            .cursor(rune::Cursor::Text)
+            // Act on the press itself, before the pane swap replaces this surface, so the
+            // focus request lands on the real editor in the same interaction.
+            .press_on_down()
+            .on_press_tx(move |state: &mut State, tx: &mut Tx| {
+                if let Some(id) = id {
+                    state.focus_pane(id);
+                }
+                tx.focus(COMPOSER_INPUT_KEY, false);
+            }),
+    );
+    let mut boxed = col()
+        .key(super::pane_key(id, "composer-box"))
+        .role("form")
+        .label("Prompt composer and submission controls")
+        .w_full()
+        .fill(t.surface1)
+        .border(1.0, t.border_accent)
+        .radius(16.0)
+        .pt(16.0)
+        .px(16.0)
+        .pb(12.0)
+        .gap(12.0);
+    if creating {
+        boxed = boxed.opacity(0.6);
+    }
+    if let Some(attachments) = state.compose.attachments.get(owner)
+        && !attachments.is_empty()
+    {
+        boxed.push_child(attachment_tray(state, attachments, creating, t, id));
+    }
+    boxed.push_child(
+        row()
+            .key(super::pane_key(id, "composer-text"))
+            .w_full()
+            .min_h(46.0)
+            .items_start()
+            .child(
+                text(display)
+                    .key(super::pane_key(id, "composer-draft"))
+                    .font(type_scale::content())
+                    .color(if empty {
+                        t.foreground_extra_muted
+                    } else {
+                        t.foreground
+                    })
+                    .w_full()
+                    .wrap(),
+            ),
+    );
+    boxed.push_child(inactive_toolbar(id, t));
+    column.push_child(boxed);
+    column
+}
+
+/// The inactive composer's toolbar silhouette: same height and trailing send disc as the
+/// active toolbar, without live controls or menu state.
+fn inactive_toolbar(id: Option<u64>, t: &Theme) -> El {
+    row()
+        .key(super::pane_key(id, "composer-toolbar"))
+        .mx(-TOOLBAR_OVERHANG)
+        .w_full()
+        .min_h(metrics::TOOLBAR_BUTTON)
+        .gap(8.0)
+        .center_y()
+        .justify_between()
+        .a11y_hidden()
+        .child(
+            el().size(metrics::TOOLBAR_BUTTON, metrics::TOOLBAR_BUTTON)
+                .center()
+                .child(icon(&icons::PLUS, metrics::ICON_MD).color(t.foreground_muted)),
+        )
+        .child(
+            el().size(DISC, DISC)
+                .radius(DISC / 2.0)
+                .center()
+                .fill(t.accent)
+                .opacity(0.5)
+                .child(icon(&icons::ARROW_UP, metrics::ICON_MD).color(t.accent_foreground)),
+        )
 }
 
 /// Upstream AutocompletePopover. Keep the input focused while the list sits above
@@ -418,20 +531,52 @@ pub(super) fn pill(key: impl Into<String>, t: &Theme) -> El {
 /// the agent panel) go to its composer; while a drag is over it, upstream's
 /// `FileDropBackdrop` dims the pane and asks for the drop.
 pub(crate) fn file_drop_zone(pane: El, state: &State, t: &Theme) -> El {
+    file_drop_zone_inner(pane, state, None, None, t)
+}
+
+/// File drop for an unfocused split pane: files go to that pane's own composer owner.
+pub(crate) fn file_drop_zone_for_owner(
+    pane: El,
+    state: &State,
+    owner: ComposerDraftKey,
+    pane_id: Option<u64>,
+    t: &Theme,
+) -> El {
+    file_drop_zone_inner(pane, state, Some(owner), pane_id, t)
+}
+
+fn file_drop_zone_inner(
+    pane: El,
+    state: &State,
+    owner: Option<ComposerDraftKey>,
+    pane_id: Option<u64>,
+    t: &Theme,
+) -> El {
     let lang = state.settings.lang();
+    let drop_pane = pane_id.unwrap_or(u64::MAX);
+    let drop_owner = owner.clone();
+    let accepts_owner = owner.clone();
     let mut pane = pane
-        .on_drop_files(|state: &mut State, paths: &[PathBuf], _tx: &mut Tx| {
+        .on_drop_files(move |state: &mut State, paths: &[PathBuf], _tx: &mut Tx| {
             state.compose.drop_hover = false;
-            composer::add_paths(state, paths);
+            state.compose.drop_hover_pane = None;
+            match &drop_owner {
+                Some(key) => composer::add_paths_for(state, key.clone(), paths),
+                None => composer::add_paths(state, paths),
+            }
         })
-        .accepts_drag(|state: &State, _paths| composer::accepts_files(state))
-        .on_drop_hover(|state: &mut State, over: bool, _tx: &mut Tx| {
+        .accepts_drag(move |state: &State, _paths| match &accepts_owner {
+            Some(key) => composer::accepts_files_for(state, key),
+            None => composer::accepts_files(state),
+        })
+        .on_drop_hover(move |state: &mut State, over: bool, _tx: &mut Tx| {
             state.compose.drop_hover = over;
+            state.compose.drop_hover_pane = over.then_some(drop_pane);
         });
-    if state.compose.drop_hover {
+    if state.compose.drop_hover && state.compose.drop_hover_pane == Some(drop_pane) {
         pane.push_child(
             col()
-                .key("file-drop-backdrop")
+                .key(super::pane_key(pane_id, "file-drop-backdrop"))
                 .role("status")
                 .label(tr(lang, DROP_FILES_HERE))
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -458,16 +603,17 @@ fn attachment_tray(
     attachments: &[ComposerAttachment],
     locked: bool,
     t: &Theme,
+    pane_id: Option<u64>,
 ) -> El {
     row()
-        .key("composer-attachments")
+        .key(super::pane_key(pane_id, "composer-attachments"))
         .w_full()
         .flex_wrap()
         .gap(8.0)
         .children(
             attachments
                 .iter()
-                .map(|attachment| attachment_pill(state, attachment, locked, t)),
+                .map(|attachment| attachment_pill(state, attachment, locked, t, pane_id)),
         )
 }
 
@@ -481,7 +627,13 @@ fn file_type_label(lang: Lang, name: &str) -> String {
 
 /// Upstream `AttachmentPill`: a 48 pt thumbnail or a labelled file row, with a remove badge
 /// (none while `locked`: a draft creating its agent keeps the attachments it was sent with).
-fn attachment_pill(state: &State, attachment: &ComposerAttachment, locked: bool, t: &Theme) -> El {
+fn attachment_pill(
+    state: &State,
+    attachment: &ComposerAttachment,
+    locked: bool,
+    t: &Theme,
+    pane_id: Option<u64>,
+) -> El {
     let lang = state.settings.lang();
     let id = attachment.id;
     // Upstream ja `composer.attachments.removeImage` / `removeFile`.
@@ -518,7 +670,10 @@ fn attachment_pill(state: &State, attachment: &ComposerAttachment, locked: bool,
     };
     // Upstream shows the remove badge while the pill is hovered (or its badge focused).
     let pill = el()
-        .key(format!("composer-attachment-{id}"))
+        .key(super::pane_key(
+            pane_id,
+            &format!("composer-attachment-{id}"),
+        ))
         .role("group")
         .label(attachment.name.clone())
         .hover_group()
@@ -527,20 +682,23 @@ fn attachment_pill(state: &State, attachment: &ComposerAttachment, locked: bool,
         return pill;
     }
     pill.child(
-        el().key(format!("composer-attachment-{id}-remove"))
-            .role("button")
-            .label(remove_label)
-            .help(remove_label)
-            .focusable(true)
-            .pin(Some(-8.0), Some(-8.0), None, None)
-            .size(24.0, 24.0)
-            .center()
-            .radius(12.0)
-            .fill(t.surface2)
-            .border(1.0, t.border)
-            .child(icon(&icons::X, 12.0).color(t.foreground_muted))
-            .group_opacity(0.0, 1.0)
-            .on_press(move |state: &mut State| composer::remove_attachment(state, id)),
+        el().key(super::pane_key(
+            pane_id,
+            &format!("composer-attachment-{id}-remove"),
+        ))
+        .role("button")
+        .label(remove_label)
+        .help(remove_label)
+        .focusable(true)
+        .pin(Some(-8.0), Some(-8.0), None, None)
+        .size(24.0, 24.0)
+        .center()
+        .radius(12.0)
+        .fill(t.surface2)
+        .border(1.0, t.border)
+        .child(icon(&icons::X, 12.0).color(t.foreground_muted))
+        .group_opacity(0.0, 1.0)
+        .on_press(move |state: &mut State| composer::remove_attachment(state, id)),
     )
 }
 
