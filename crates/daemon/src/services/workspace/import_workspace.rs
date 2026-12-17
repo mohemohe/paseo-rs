@@ -192,17 +192,21 @@ impl Target<'_> {
             });
             if let Err(error) = &activation {
                 // A restarted daemon has no retry cache. Restore only original matches.
-                for agent_id in exact_agents {
-                    storage.update_with(&agent_id, |agent| {
-                        if agent.workspace_id.as_deref() == Some(&id)
-                            && agent.archived_at.as_option().is_none()
-                        {
-                            agent.archived_at = paseo_core::storage_json::OptionalNullable::Value(stamp.clone());
-                        }
-                    }).map_err(|rollback| io::Error::other(format!(
-                        "{error}; failed to restore archive stamp for {agent_id}: {rollback}"
-                    )))?;
-                }
+                restore_archive_stamps(&exact_agents, |agent_id| {
+                    storage
+                        .update_with(agent_id, |agent| {
+                            if agent.workspace_id.as_deref() == Some(&id)
+                                && agent.archived_at.as_option().is_none()
+                            {
+                                agent.archived_at =
+                                    paseo_core::storage_json::OptionalNullable::Value(
+                                        stamp.clone(),
+                                    );
+                            }
+                        })
+                        .map(|_| ())
+                })
+                .map_err(|rollback| io::Error::other(format!("{error}; {rollback}")))?;
             }
             activation
         })
@@ -266,5 +270,43 @@ impl Allocation {
             _ => {}
         }
         Ok(())
+    }
+}
+
+fn restore_archive_stamps(
+    ids: &[String],
+    mut write: impl FnMut(&str) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut failures = Vec::new();
+    for id in ids {
+        if let Err(error) = write(id) {
+            failures.push(format!("failed to restore archive stamp for {id}: {error}"));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(io::Error::other(failures.join("; ")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rollback_restores_remaining_stamps_after_first_write_fails() {
+        let ids = ["first", "second", "third"].map(String::from);
+        let mut restored = Vec::new();
+        let error = restore_archive_stamps(&ids, |id| {
+            if id == "first" {
+                return Err(io::Error::other("write failed"));
+            }
+            restored.push(id.to_owned());
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("first: write failed"));
+        assert_eq!(restored, ["second", "third"]);
     }
 }
