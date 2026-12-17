@@ -155,12 +155,12 @@ trait HeartbeatPeer: Send {
 }
 
 impl HeartbeatPeer for DaemonClient {
-    fn subscribe_attention(
+    async fn subscribe_attention(
         &mut self,
         events: &[SessionEventSubscription],
         notifications: Option<bool>,
-    ) -> impl Future<Output = Result<(), paseo_client::ClientError>> + Send {
-        async move { self.observe_events(events, notifications).await.map(|_| ()) }
+    ) -> Result<(), paseo_client::ClientError> {
+        self.observe_events(events, notifications).await.map(|_| ())
     }
 
     fn next_message(
@@ -357,17 +357,14 @@ mod tests {
             }
         }
 
-        fn next_message(
+        async fn next_message(
             &mut self,
-        ) -> impl Future<Output = Result<SessionOutboundMessage, paseo_client::ClientError>> + Send
-        {
-            async move {
-                match self.incoming.recv().await {
-                    Some(message) => message,
-                    None => Err(paseo_client::ClientError::Closed {
-                        message: "peer closed".into(),
-                    }),
-                }
+        ) -> Result<SessionOutboundMessage, paseo_client::ClientError> {
+            match self.incoming.recv().await {
+                Some(message) => message,
+                None => Err(paseo_client::ClientError::Closed {
+                    message: "peer closed".into(),
+                }),
             }
         }
 
