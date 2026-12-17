@@ -3719,7 +3719,9 @@ pub(crate) fn run_client_command(
     state.clear_composer_draft(key);
     state.compose.restored.remove(key);
     state.compose.notices.remove(&key.agent_id);
-    crate::tab_menu::close(state, WorkspaceTabSlot::Agent(key.agent_id.clone()));
+    if !crate::tab_menu::archive_agent_tab(state, &key.agent_id) {
+        return true;
+    }
     if let Some(config) = config {
         open_agent_draft(state, &key.workspace_id, config, None, false);
     }

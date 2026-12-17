@@ -375,14 +375,15 @@ pub(crate) fn accept(state: &mut State, index: usize, tx: &mut Tx) {
     };
     let value = value.clone();
     let Some(query) = search(state) else { return };
+    let (text, caret) = autocomplete::replace(&state.composer.text, &query.token, &value);
     if query.token.kind == Kind::Command
         && query.token.start == 0
+        && text.trim().strip_prefix('/') == Some(value.as_str())
         && let Some(command) = client_command(&value)
         && crate::composer::run_client_command(state, &query.owner, command)
     {
         return;
     }
-    let (text, caret) = autocomplete::replace(&state.composer.text, &query.token, &value);
     state.composer.replace_text_recorded(text);
     state.composer.set_selection(caret, caret);
     state.compose.completion.close();

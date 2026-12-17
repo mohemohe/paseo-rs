@@ -5717,3 +5717,61 @@ fn client_slash_commands_send_arguments_and_attachments_normally() {
     let (state, received) = live_state();
     send_with_file(&mut runtime(state), &received, "/q");
 }
+
+#[test]
+fn client_slash_commands_complete_without_executing_before_more_text() {
+    for (text, caret) in [("/exit later", 5), ("/ex later", 3)] {
+        let (mut state, received) = live_state();
+        let mut tx = Tx::default();
+        state.composer.replace_text(text);
+        state.composer.set_selection(caret, caret);
+        state.composer_changed(&mut tx);
+        let BridgeCommand::ListCommands(query) = received.try_recv().unwrap() else {
+            panic!("expected command lookup");
+        };
+        crate::completion::commands_loaded(&mut state, &query.request_id, Some(vec![]));
+        assert!(!crate::completion::popup(&state).unwrap().rows.is_empty());
+        crate::completion::accept(&mut state, 0, &mut tx);
+        assert_eq!(state.composer.text, "/exit later");
+        assert!(state.pending_archives.is_empty());
+        assert!(
+            !received
+                .try_iter()
+                .any(|c| matches!(c, BridgeCommand::ArchiveAgents(_)))
+        );
+    }
+}
+
+#[test]
+fn client_slash_commands_clear_running_agent_immediately() {
+    let (mut state, received) = live_state();
+    stream_selected(&mut state);
+    let key = state.selected_composer_key().unwrap();
+    state.selected_composer_mut().replace_text("/clear");
+    submit(&mut state, &mut Tx::default());
+    assert!(drain(&received).contains(&BridgeCommand::ArchiveAgents(vec![key.agent_id.clone()])));
+    assert!(state.pending_archives.contains_key(&key.agent_id));
+    assert!(state.composer_text(&key).is_empty());
+    assert!(state.selected_composer_key().unwrap().is_draft());
+}
+
+#[test]
+fn client_slash_commands_archive_subagent_tabs() {
+    for text in ["/exit", "/clear"] {
+        let (mut state, received) = live_state();
+        let id = state.selected_agent.clone();
+        state.agent_by_id_mut(&id).unwrap().parent_agent_id = Some("parent".into());
+        state.selected_composer_mut().replace_text(text);
+        submit(&mut state, &mut Tx::default());
+        assert!(drain(&received).contains(&BridgeCommand::ArchiveAgents(vec![id.clone()])));
+        assert!(state.pending_archives.contains_key(&id));
+        assert!(
+            !state
+                .selected_workspace_tabs()
+                .contains(&WorkspaceTabSlot::Agent(id))
+        );
+        if text == "/clear" {
+            assert!(state.selected_composer_key().unwrap().is_draft());
+        }
+    }
+}

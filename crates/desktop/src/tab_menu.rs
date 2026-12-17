@@ -260,10 +260,18 @@ fn request_close_with_warning(
     true
 }
 
+pub(crate) fn archive_agent_tab(s: &mut State, id: &str) -> bool {
+    if !send(s, BridgeCommand::ArchiveAgents(vec![id.to_owned()])) {
+        return false;
+    }
+    finish_close(s, vec![Slot::Agent(id.to_owned())], true);
+    true
+}
+
 fn commit_close(s: &mut State, mut tabs: Vec<Slot>) {
-    let ws = s.selected_workspace.clone();
-    let order = s.selected_workspace_tabs().to_vec();
-    tabs.retain(|tab| order.contains(tab) && !matches!(tab, Slot::PendingAgent(_)));
+    tabs.retain(|tab| {
+        s.selected_workspace_tabs().contains(tab) && !matches!(tab, Slot::PendingAgent(_))
+    });
     let agents: Vec<_> = tabs
         .iter()
         .filter_map(|tab| archive_id(s, tab))
@@ -272,6 +280,12 @@ fn commit_close(s: &mut State, mut tabs: Vec<Slot>) {
     if !agents.is_empty() && !send(s, BridgeCommand::ArchiveAgents(agents)) {
         tabs.retain(|tab| archive_id(s, tab).is_none());
     }
+    finish_close(s, tabs, false);
+}
+
+fn finish_close(s: &mut State, tabs: Vec<Slot>, archive_children: bool) {
+    let ws = s.selected_workspace.clone();
+    let order = s.selected_workspace_tabs().to_vec();
     let active = match &s.active_tab {
         ActiveTab::Other(tab) => Slot::Other(tab.clone()),
         ActiveTab::Agent => s.compose.pending_selection.as_ref().map_or_else(
@@ -300,7 +314,7 @@ fn commit_close(s: &mut State, mut tabs: Vec<Slot>) {
         if let Slot::Agent(id) = slot
             && tabs.contains(slot)
         {
-            if archive_id(s, slot).is_none() {
+            if !archive_children && archive_id(s, slot).is_none() {
                 s.closed_child_tabs.insert(id.clone());
                 continue;
             }
