@@ -35,6 +35,7 @@ mod plugin_settings;
 mod project_actions;
 mod project_sync;
 mod schedules_bridge;
+mod text_segmentation;
 mod timeline_epochs;
 mod timeline_find;
 mod timeline_images;

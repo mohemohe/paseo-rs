@@ -472,6 +472,23 @@ fn untracked_patch_size(path: &str, text: &str, count: usize, options: &PatchOpt
 }
 
 fn measured_patch_size(git: &GitCli, path: &str, estimate: usize) -> usize {
+    let full = git.cwd().join(path);
+    let Ok(metadata) = fs::symlink_metadata(&full) else {
+        return estimate;
+    };
+    if metadata.is_symlink() {
+        // Git can compare /dev/null with <link>/null for directory links.
+        // Mode 120000 has the same byte width as 100644 in the patch header.
+        let Ok(target) = fs::read_link(full) else {
+            return estimate;
+        };
+        let text = target.to_string_lossy();
+        let options = PatchOptions {
+            quote_path: true,
+            abbrev: 7,
+        };
+        return untracked_patch_size(path, &text, text.lines().count(), &options);
+    }
     // Even after --, Git interprets a lone dash as stdin.
     let operand = if path == "-" { "./-" } else { path };
     if let Some(patch) = git.run(&[
@@ -496,8 +513,6 @@ fn measured_patch_size(git: &GitCli, path: &str, estimate: usize) -> usize {
         };
         return patch.stdout.len().saturating_sub(extra);
     }
-    // Git may produce no patch for a directory symlink. The estimate
-    // already uses the link target text, not the directory contents.
     estimate
 }
 
@@ -715,6 +730,22 @@ mod tests {
         untracked(&git, &mut file, Some((&mut budget, &DEFAULT_OPTIONS))).unwrap();
         assert_eq!(file.status, Some(DiffFileStatus::Ok));
         assert_eq!(budget.remaining, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn measured_directory_symlink_ignores_null_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = GitCli::new(dir.path());
+        read(&git, &["init", "-q"]).unwrap();
+        fs::create_dir(dir.path().join("d")).unwrap();
+        fs::write(dir.path().join("d/null"), "x".repeat(128 * 1024)).unwrap();
+        std::os::unix::fs::symlink("d", dir.path().join("link")).unwrap();
+
+        assert_eq!(
+            measured_patch_size(&git, "link", 0),
+            untracked_patch_size("link", "d", 1, &DEFAULT_OPTIONS)
+        );
     }
 
     #[cfg(unix)]

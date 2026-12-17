@@ -13,6 +13,7 @@ use serde_json::Value;
 use super::super::{
     ForgePollClaim, GitRuntimeService, PollMode, branch, commit_message,
     forge::{ForgeTarget, GhCli, origin_repo},
+    gitea::Tea,
     gitlab,
     mutation::{not_git_repo, require_git_repo, run_git, unknown},
     normalize_pr_status,
@@ -50,16 +51,10 @@ impl GitRuntimeService {
                 &inner.ssh_program,
                 git.cwd(),
             );
-            match target {
-                ForgeTarget::None | ForgeTarget::Unresolved { .. } => {
-                    return Err(unknown(format!(
-                        "No supported forge remote is configured for {path}"
-                    )));
-                }
-                ForgeTarget::Gitea { .. } => {
-                    return Err(unknown("Gitea PR creation is not supported"));
-                }
-                _ => {}
+            if matches!(target, ForgeTarget::None | ForgeTarget::Unresolved { .. }) {
+                return Err(unknown(format!(
+                    "No supported forge remote is configured for {path}"
+                )));
             }
             let head = current_branch(&git)
                 .ok_or_else(|| unknown("Unable to determine head branch for PR"))?;
@@ -103,6 +98,34 @@ impl GitRuntimeService {
                     )
                     .map_err(unknown)?;
                     gitlab_created(&output)
+                }
+                ForgeTarget::Gitea { .. } => {
+                    let tea = Tea {
+                        program: &inner.tea_program,
+                        cwd: git.cwd(),
+                    };
+                    let output = tea
+                        .pr_write(&[
+                            "pr",
+                            "create",
+                            "--title",
+                            &title,
+                            "--description",
+                            &body,
+                            "--head",
+                            &head,
+                            "--base",
+                            &base,
+                        ])
+                        .map_err(unknown)?;
+                    let pattern = regex::Regex::new(r"https?://\S+/pulls/([0-9]+)").unwrap();
+                    let captures = pattern.captures(&output).ok_or_else(|| {
+                        unknown("tea reported a created pull request but returned no URL")
+                    })?;
+                    let number = captures[1]
+                        .parse()
+                        .map_err(|_| unknown("Invalid Gitea PR number"))?;
+                    Ok((captures[0].to_owned(), number))
                 }
                 _ => unreachable!("checked before pushing"),
             }
@@ -183,7 +206,13 @@ impl GitRuntimeService {
                     gitlab::mr_write(&inner.glab_program, cwd, web_host, &args).map_err(unknown)?;
                 }
                 ForgeTarget::Gitea { .. } => {
-                    return Err(unknown("Gitea PR merge is not supported"));
+                    validate_gitea(&status)?;
+                    Tea {
+                        program: &inner.tea_program,
+                        cwd,
+                    }
+                    .pr_write(&["pr", "merge", &number, "--style", method.as_str()])
+                    .map_err(unknown)?;
                 }
                 _ => {
                     return Err(unknown(format!(
@@ -335,6 +364,26 @@ fn validate_gitlab(status: &CheckoutPrStatus) -> Result<(), CheckoutError> {
     if !ready {
         return Err(unknown(
             "GitLab does not report this merge request as ready for direct merge",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_gitea(status: &CheckoutPrStatus) -> Result<(), CheckoutError> {
+    let facts = match &status.forge_specific {
+        OptionalNullable::Value(facts) if facts["forge"] == "gitea" => facts,
+        _ => {
+            return Err(unknown(
+                "Gitea merge facts are unavailable for this pull request",
+            ));
+        }
+    };
+    if facts["hasMerged"] == true {
+        return Err(unknown("This pull request is already merged"));
+    }
+    if facts["mergeable"] != true {
+        return Err(unknown(
+            "Gitea does not report this pull request as ready for direct merge",
         ));
     }
     Ok(())

@@ -1,7 +1,7 @@
 //! GitLab merge request observations via glab.
 use super::{
-    Activity, ActivityKind, ChangeRequestSnapshotData, ChangeRequestStatus, Check, CheckState,
-    Duration, ForgeAuthState, Path, RequestState, Value, parse_http_url, run_bounded,
+    Activity, ActivityKind, Arc, ChangeRequestSnapshotData, ChangeRequestStatus, Check, CheckState,
+    Duration, ForgeAuthState, HashSet, Path, RequestState, Value, parse_http_url, run_bounded,
 };
 use serde::{Deserialize, de::DeserializeOwned};
 
@@ -10,6 +10,7 @@ const INVALID: &str = "Enter a GitLab merge request URL.";
 struct MergeRequest {
     origin: String,
     host: String,
+    hostname: String,
     project: String,
     iid: i32,
 }
@@ -66,6 +67,7 @@ impl MergeRequest {
         Ok(Self {
             origin: format!("{}://{host}", url.scheme()),
             host,
+            hostname: hostname.to_owned(),
             project: parts.join("/"),
             iid,
         })
@@ -94,6 +96,7 @@ pub(super) async fn authenticated(program: &Path, host: &str) -> bool {
     .unwrap_or(false)
 }
 
+const UNAUTHORIZED: &str = "glab api failed: HTTP 401";
 const FORBIDDEN: &str = "glab api failed: HTTP 403";
 const NOT_FOUND: &str = "glab api failed: HTTP 404";
 
@@ -103,6 +106,64 @@ struct Api<'a> {
 }
 
 impl Api<'_> {
+    fn config(&self, key: &str, ignore_override: bool) -> String {
+        let mut env = vec![("GLAB_CHECK_UPDATE", "false"), ("GITLAB_HOST", self.host)];
+        if ignore_override {
+            env.push(("GITLAB_API_HOST", ""));
+        }
+        run_bounded(
+            self.program,
+            &["config", "get", key, "--host", self.host],
+            Path::new("."),
+            &env,
+            None,
+            Duration::from_secs(30),
+        )
+        .ok()
+        .filter(|out| out.success)
+        .map(|out| out.stdout.trim().to_owned())
+        .unwrap_or_default()
+    }
+
+    fn api_prefix(&self) -> String {
+        if self.host == "gitlab.com" {
+            return String::new();
+        }
+        let folder = self.config("subfolder", false);
+        let folder = folder.trim_matches('/');
+        if !folder.is_empty() {
+            return folder.to_owned();
+        }
+        let mut host = self.config("api_host", false);
+        if !host.contains("://") {
+            host.insert_str(0, "https://");
+        }
+        parse_http_url(&host)
+            .map(|url| url.path().trim_matches('/').to_owned())
+            .unwrap_or_default()
+    }
+
+    fn initial(&self, request: &MergeRequest) -> Result<(String, String, Metadata), String> {
+        let prefix = self.api_prefix();
+        let path = request
+            .project
+            .strip_prefix(&format!("{prefix}/"))
+            .filter(|path| path.contains('/'))
+            .unwrap_or(&request.project);
+        let project = path.replace('/', "%2F");
+        let endpoint = format!("projects/{project}/merge_requests/{}", request.iid);
+        let (mr, _) = self.get::<Metadata>(&endpoint)?;
+        Ok((project, endpoint, mr))
+    }
+
+    fn approval_count(&self, endpoint: &str) -> Option<String> {
+        let (data, _) = self.get::<Value>(&format!("{endpoint}/approvals")).ok()?;
+        let required = data["approvals_required"].as_u64()?;
+        let remaining = data["approvals_left"].as_u64()?;
+        let given = required.saturating_sub(remaining);
+        (required > 0).then(|| format!(" ({given}/{required} approvals)"))
+    }
+
     fn get<T: DeserializeOwned>(&self, endpoint: &str) -> Result<(T, Option<String>), String> {
         let mut args = vec!["api"];
         if !self.host.contains(':') {
@@ -125,6 +186,7 @@ impl Api<'_> {
                 .next()
                 .and_then(|line| line.split_whitespace().nth(1))
             {
+                Some("401") => return Err(UNAUTHORIZED.into()),
                 Some("403") => return Err(FORBIDDEN.into()),
                 Some("404") => return Err(NOT_FOUND.into()),
                 _ => {}
@@ -269,10 +331,14 @@ fn pipeline_checks(
     Ok((state, checks))
 }
 
-fn note_activity(note: &Value, mr_url: &str) -> Option<Activity> {
+fn note_activity(
+    note: &Value,
+    mr_url: &str,
+    count: impl FnOnce(&str) -> String,
+) -> Option<Activity> {
     let id = note["id"].as_u64()?;
     let url = format!("{mr_url}#note_{id}");
-    let (prefix, kind, message) = if note["system"] == true {
+    let (id, kind, message) = if note["system"] == true {
         let body = note["body"].as_str()?.trim().to_ascii_lowercase();
         let action = if body.starts_with("approved this merge request") {
             "approved"
@@ -292,32 +358,48 @@ fn note_activity(note: &Value, mr_url: &str) -> Option<Activity> {
             .find(|name| !name.is_empty())
             .map(|name| format!(" by @{}", name.trim_start_matches('@')))
             .unwrap_or_default();
+        let id = format!("approval-note:{id}");
+        let count = count(&id);
         (
-            "approval-note",
+            id,
             ActivityKind::Approval,
-            Some(format!("Merge request {action}{actor}: {url}")),
+            Some(format!("Merge request {action}{actor}{count}: {url}")),
         )
     } else if !note["position"].is_null() || note["type"] == "DiffNote" {
-        ("inline", ActivityKind::InlineComment, None)
+        (format!("inline:{id}"), ActivityKind::InlineComment, None)
     } else {
-        ("comment", ActivityKind::Comment, None)
+        (format!("comment:{id}"), ActivityKind::Comment, None)
     };
     Some(Activity {
-        id: format!("{prefix}:{id}"),
+        id,
         kind,
         url,
         message,
     })
 }
 
-fn observe(program: &Path, request: MergeRequest) -> Result<ChangeRequestSnapshotData, String> {
-    let api = Api {
+fn observe(
+    program: &Path,
+    request: MergeRequest,
+    seen: &HashSet<String>,
+) -> Result<ChangeRequestSnapshotData, String> {
+    let mut api = Api {
         program,
         host: &request.host,
     };
-    let project = request.project.replace('/', "%2F");
-    let endpoint = format!("projects/{project}/merge_requests/{}", request.iid);
-    let (mr, _) = api.get::<Metadata>(&endpoint)?;
+    let bare = request.hostname.as_str();
+    if api.host != bare && api.config("api_host", true).is_empty() {
+        api.host = bare;
+    }
+    let (project, endpoint, mr) = match api.initial(&request) {
+        Err(err)
+            if api.host != bare && matches!(err.as_str(), UNAUTHORIZED | FORBIDDEN | NOT_FOUND) =>
+        {
+            api.host = bare;
+            api.initial(&request)?
+        }
+        result => result?,
+    };
     let url = request.url();
     if mr.iid.is_some_and(|iid| iid != request.iid)
         || mr.web_url.as_deref().is_some_and(|web| {
@@ -343,11 +425,21 @@ fn observe(program: &Path, request: MergeRequest) -> Result<ChangeRequestSnapsho
         .to_owned();
     let (checks_state, checks) = pipeline_checks(&api, &project, &mr)?;
     let discussions = api.list::<Value>(&format!("{endpoint}/discussions"))?;
+    let count = std::cell::OnceCell::new();
     let activity = discussions
         .iter()
         .filter_map(|d| d["notes"].as_array())
         .flatten()
-        .filter_map(|note| note_activity(note, mr.web_url.as_deref().unwrap_or(&url)))
+        .filter_map(|note| {
+            note_activity(note, mr.web_url.as_deref().unwrap_or(&url), |id| {
+                if seen.contains(id) {
+                    return String::new();
+                }
+                count
+                    .get_or_init(|| api.approval_count(&endpoint).unwrap_or_default())
+                    .clone()
+            })
+        })
         .collect();
     Ok(ChangeRequestSnapshotData {
         snapshot: ChangeRequestStatus {
@@ -361,10 +453,14 @@ fn observe(program: &Path, request: MergeRequest) -> Result<ChangeRequestSnapsho
     })
 }
 
-pub(super) async fn fetch(program: &Path, url: &str) -> Result<ChangeRequestSnapshotData, String> {
+pub(super) async fn fetch(
+    program: &Path,
+    url: &str,
+    seen: Arc<HashSet<String>>,
+) -> Result<ChangeRequestSnapshotData, String> {
     let request = MergeRequest::parse(url)?;
     let program = program.to_owned();
-    tokio::task::spawn_blocking(move || observe(&program, request))
+    tokio::task::spawn_blocking(move || observe(&program, request, &seen))
         .await
         .map_err(|err| err.to_string())?
 }
@@ -405,24 +501,89 @@ mod tests {
     fn discussion_note_identity_and_approval_message() {
         let url = "https://gitlab.com/org/repo/-/merge_requests/4";
         assert_eq!(
-            note_activity(&json!({"id":1}), url).unwrap().id,
+            note_activity(&json!({"id":1}), url, |_| String::new())
+                .unwrap()
+                .id,
             "comment:1"
         );
         assert_eq!(
-            note_activity(&json!({"id":2,"type":"DiffNote"}), url)
+            note_activity(&json!({"id":2,"type":"DiffNote"}), url, |_| String::new())
                 .unwrap()
                 .id,
             "inline:2"
         );
-        assert!(note_activity(&json!({"id":3,"system":true,"body":"pushed"}), url).is_none());
+        assert!(
+            note_activity(&json!({"id":3,"system":true,"body":"pushed"}), url, |_| {
+                String::new()
+            })
+            .is_none()
+        );
         let approval = note_activity(&json!({
             "id":4, "system":true, "body":"approved this merge request", "author":{"username":"sam"}
-        }), url).unwrap();
+        }), url, |_| String::new()).unwrap();
         assert_eq!(approval.id, "approval-note:4");
         assert_eq!(approval.kind, ActivityKind::Approval);
         assert_eq!(
             approval.message,
             Some(format!("Merge request approved by @sam: {url}#note_4"))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_unseen_approvals_fetch_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = super::super::fake_cli(
+            dir.path(),
+            r#"
+for endpoint in "$@"; do :; done
+case "${endpoint%%\?*}" in
+    */merge_requests/7) echo '{"state":"opened","sha":"abc"}' ;;
+    */discussions) echo '[{"notes":[{"id":3,"system":true,"body":"approved this merge request","author":{"username":"sam"}}]}]' ;;
+    projects/group%2Fproj/merge_requests/7/approvals)
+        echo called >> "$0.calls"
+        echo '{"approvals_required":3,"approvals_left":1}' ;;
+    *) exit 1 ;;
+esac
+"#,
+        );
+        let url = "https://gitlab.com/group/proj/-/merge_requests/7";
+        let read = |seen| observe(&cli, MergeRequest::parse(url).unwrap(), &seen).unwrap();
+        let first = read(HashSet::new());
+        assert_eq!(
+            first.activity[0].message,
+            Some(format!(
+                "Merge request approved by @sam (2/3 approvals): {url}#note_3"
+            ))
+        );
+        read(HashSet::from(["approval-note:3".to_owned()]));
+        assert_eq!(
+            std::fs::read_to_string(cli.with_extension("calls")).unwrap(),
+            "called\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn subfolder_is_removed_only_from_api_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = super::super::fake_cli(
+            dir.path(),
+            r#"
+if [ "$*" = "config get subfolder --host host" ]; then
+    echo /gitlab
+    exit 0
+fi
+for endpoint in "$@"; do :; done
+case "${endpoint%%\?*}" in
+    projects/group%2Fproj/merge_requests/7) echo '{"state":"opened","sha":"abc","web_url":"https://host/gitlab/group/proj/-/merge_requests/7"}' ;;
+    projects/group%2Fproj/merge_requests/7/discussions) echo '[{"notes":[{"id":1}]}]' ;;
+    *) exit 1 ;;
+esac
+"#,
+        );
+        let url = "https://host/gitlab/group/proj/-/merge_requests/7";
+        let data = observe(&cli, MergeRequest::parse(url).unwrap(), &HashSet::new()).unwrap();
+        assert_eq!(data.activity[0].url, format!("{url}#note_1"));
     }
 }

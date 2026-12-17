@@ -111,21 +111,21 @@ fn agent_url(server: &str, agent: &str) -> String {
     )
 }
 
-fn macos_app_candidates(applications: &Path) -> [PathBuf; 2] {
-    ["Paseo.rs.app", "Paseo.app"].map(|name| applications.join(name))
+fn macos_app(locations: &[PathBuf]) -> Option<PathBuf> {
+    ["Paseo.rs.app", "Paseo.app"]
+        .into_iter()
+        .flat_map(|name| locations.iter().map(move |dir| dir.join(name)))
+        .find(|path| path.exists())
 }
 
 fn desktop_app() -> Option<PathBuf> {
     let (system, user): (&[&str], Option<PathBuf>) = match std::env::consts::OS {
         "macos" => {
-            return macos_app_candidates(Path::new("/Applications"))
-                .into_iter()
-                .chain(
-                    std::env::home_dir()
-                        .into_iter()
-                        .flat_map(|home| macos_app_candidates(&home.join("Applications"))),
-                )
-                .find(|path| path.exists());
+            let mut locations = vec![PathBuf::from("/Applications")];
+            if let Some(home) = std::env::home_dir() {
+                locations.push(home.join("Applications"));
+            }
+            return macos_app(&locations);
         }
         "linux" => (
             &["/usr/bin/Paseo", "/opt/Paseo/Paseo"],
@@ -656,12 +656,25 @@ mod tests {
     }
 
     #[test]
-    fn macos_prefers_rust_bundle_before_upstream() {
-        let apps = Path::new("Applications");
-        assert_eq!(
-            macos_app_candidates(apps),
-            [apps.join("Paseo.rs.app"), apps.join("Paseo.app")]
-        );
+    fn macos_prefers_rust_bundle_before_upstream() -> std::io::Result<()> {
+        let apps = tempfile::tempdir()?;
+        let rust = apps.path().join("Paseo.rs.app");
+        std::fs::create_dir(&rust)?;
+        std::fs::create_dir(apps.path().join("Paseo.app"))?;
+        assert_eq!(macos_app(&[apps.path().to_owned()]), Some(rust));
+        Ok(())
+    }
+
+    #[test]
+    fn macos_prefers_user_rust_bundle_over_system_upstream() -> std::io::Result<()> {
+        let system = tempfile::tempdir()?;
+        let user = tempfile::tempdir()?;
+        let rust = user.path().join("Paseo.rs.app");
+        std::fs::create_dir(system.path().join("Paseo.app"))?;
+        std::fs::create_dir(&rust)?;
+        let locations = [system.path().to_owned(), user.path().to_owned()];
+        assert_eq!(macos_app(&locations), Some(rust));
+        Ok(())
     }
 
     #[test]

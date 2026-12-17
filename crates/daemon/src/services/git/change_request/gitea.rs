@@ -168,6 +168,10 @@ pub(super) async fn fetch(program: &Path, url: &str) -> Result<ChangeRequestSnap
                 continue;
             }
             activity.push(event(&review, web, ActivityKind::Review)?);
+            let path = format!("pulls/{number}/reviews/{}/comments", review["id"]);
+            for comment in pages(&api, &path, "")? {
+                activity.push(event(&comment, web, ActivityKind::InlineComment)?);
+            }
         }
         Ok(ChangeRequestSnapshotData {
             snapshot: ChangeRequestStatus {
@@ -228,6 +232,10 @@ fn pages(
             return Err("Overlapping Gitea pages".into());
         }
         items.append(rows);
+        // Review comments are returned in one response even when limit is supplied.
+        if path.contains("/reviews/") && path.ends_with("/comments") {
+            break;
+        }
         if count < 50 || (tasks && (page == 5 || total.is_some_and(|n| n <= items.len() as u64))) {
             break;
         }
@@ -242,6 +250,7 @@ fn text<'a>(data: &'a Value, field: &str) -> Option<&'a str> {
 fn event(item: &Value, web: &str, kind: ActivityKind) -> Result<Activity, String> {
     let id = item["id"].as_u64().ok_or("Missing Gitea activity id")?;
     let (prefix, anchor) = match kind {
+        ActivityKind::InlineComment => ("inline", "issuecomment"),
         ActivityKind::Review => ("review", "pullrequestreview"),
         _ => ("comment", "issuecomment"),
     };
@@ -374,5 +383,34 @@ mod tests {
             ids,
             ["status:2", "status:3", "status:4", "status:5", "action:8"]
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn submitted_review_includes_inline_comment() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = super::super::fake_cli(
+            dir.path(),
+            r#"
+if [ "$1" = login ]; then
+    echo '[{"name":"work","url":"https://codeberg.org"}]'
+    exit 0
+fi
+case "${5%%\?*}" in
+    repos/o/r/pulls/7) echo '{"number":7,"state":"open","head":{"sha":"abc"}}' ;;
+    */status|*/tasks) echo '{}' ;;
+    */reviews) echo '[{"id":4,"state":"APPROVED"},{"id":5,"state":"PENDING"}]' ;;
+    repos/o/r/pulls/7/reviews/4/comments) echo '[{"id":9}]' ;;
+    */issues/7/comments) echo '[]' ;;
+    *) exit 1 ;;
+esac
+"#,
+        );
+        let url = "https://codeberg.org/o/r/pulls/7";
+        let data = fetch(&cli, url).await.unwrap();
+        assert_eq!(data.activity.len(), 2);
+        assert_eq!(data.activity[1].id, "inline:9");
+        assert_eq!(data.activity[1].kind, ActivityKind::InlineComment);
+        assert_eq!(data.activity[1].url, format!("{url}#issuecomment-9"));
     }
 }

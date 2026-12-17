@@ -5,8 +5,15 @@ use super::{
     project_add::find_workspace_for_directory, provision_directory_workspace,
     resolve_directory_path,
 };
+use paseo_core::{
+    agent_storage::AgentStorage, registry::WorkspaceRegistry, storage_json::OptionalNullable,
+};
 use paseo_core::{paths::normalize_path_for_identity, registry::ProjectRecord};
-use std::{io, path::Path};
+use std::{
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
 use tokio::{
     sync::{MutexGuard, watch},
     task::spawn_blocking,
@@ -182,31 +189,23 @@ impl Target<'_> {
         let registry = self.publisher.inner.workspaces.clone();
         let id = workspace_id.to_owned();
         let storage = self.publisher.agent_storage();
-        let exact_agents = self.exact_agents.clone();
-        let stamp = stamp.to_owned();
+        let directory = self.publisher.inner.paseo_home.join("agents");
+        let plan = RollbackPlan {
+            workspace_id: id.clone(),
+            stamp: stamp.to_owned(),
+            agent_ids: self.exact_agents.clone(),
+        };
         spawn_blocking(move || {
             let activation = registry.update_with(&id, |w| {
                 w.metadata.remove(ARCHIVE_MARKER);
                 w.archived_at = None.into();
                 w.updated_at = iso8601_utc_now();
             });
-            if let Err(error) = &activation {
-                // A restarted daemon has no retry cache. Restore only original matches.
-                restore_archive_stamps(&exact_agents, |agent_id| {
-                    storage
-                        .update_with(agent_id, |agent| {
-                            if agent.workspace_id.as_deref() == Some(&id)
-                                && agent.archived_at.as_option().is_none()
-                            {
-                                agent.archived_at =
-                                    paseo_core::storage_json::OptionalNullable::Value(
-                                        stamp.clone(),
-                                    );
-                            }
-                        })
-                        .map(|_| ())
-                })
-                .map_err(|rollback| io::Error::other(format!("{error}; {rollback}")))?;
+            if let Err(error) = &activation
+                && !plan.agent_ids.is_empty()
+            {
+                plan.rollback(&directory, &storage)
+                    .map_err(|rollback| io::Error::other(format!("{error}; {rollback}")))?;
             }
             activation
         })
@@ -273,6 +272,102 @@ impl Allocation {
     }
 }
 
+// Exact matches all shared the workspace's original archive timestamp.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RollbackPlan {
+    workspace_id: String,
+    stamp: String,
+    agent_ids: Vec<String>,
+}
+
+const JOURNAL_PREFIX: &str = ".import-";
+
+impl RollbackPlan {
+    fn persist(&self, directory: &Path) -> io::Result<PathBuf> {
+        // AgentStorage treats every .json file here as an agent.
+        let path = directory.join(format!("{JOURNAL_PREFIX}{}.rollback", uuid::Uuid::new_v4()));
+        let temp = path.with_extension("tmp");
+        let mut file = fs::File::create_new(&temp)?;
+        let result = (|| -> io::Result<()> {
+            file.write_all(&serde_json::to_vec(self)?)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temp, &path)
+        })();
+        if let Err(error) = result {
+            let _ = fs::remove_file(temp);
+            return Err(error);
+        }
+        #[cfg(unix)]
+        fs::File::open(directory)?.sync_all()?;
+        Ok(path)
+    }
+
+    fn restore(&self, storage: &AgentStorage) -> io::Result<()> {
+        restore_archive_stamps(&self.agent_ids, |id| {
+            storage
+                .update_with(id, |agent| {
+                    if agent.workspace_id.as_ref() == Some(&self.workspace_id)
+                        && agent.archived_at.as_option().is_none()
+                    {
+                        agent.archived_at = OptionalNullable::Value(self.stamp.clone());
+                    }
+                })
+                .map(|_| ())
+        })
+    }
+
+    fn rollback(&self, directory: &Path, storage: &AgentStorage) -> io::Result<()> {
+        let journal = self.persist(directory);
+        // Even if journaling fails, still attempt every write as before.
+        let restored = self.restore(storage);
+        match (journal, restored) {
+            (Ok(path), Ok(())) => fs::remove_file(path),
+            (Err(error), Err(restore)) => Err(io::Error::other(format!("{error}; {restore}"))),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        }
+    }
+}
+
+fn settle_one(
+    path: &Path,
+    storage: &AgentStorage,
+    workspaces: &WorkspaceRegistry,
+) -> io::Result<()> {
+    let plan: RollbackPlan = serde_json::from_slice(&fs::read(path)?)?;
+    // A retry may already have activated or re-archived this workspace.
+    if let Some(workspace) = workspaces.get(&plan.workspace_id)?
+        && workspace.archived_at.as_option() == Some(&plan.stamp)
+    {
+        plan.restore(storage)?;
+    }
+    fs::remove_file(path)
+}
+
+pub(super) fn settle(directory: &Path, storage: &AgentStorage, workspaces: &WorkspaceRegistry) {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+        Err(error) => {
+            eprintln!("Warning: cannot scan import rollbacks: {error}");
+            return;
+        }
+    };
+    for entry in entries {
+        let result = entry.and_then(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(JOURNAL_PREFIX) && name.ends_with(".rollback") {
+                settle_one(&entry.path(), storage, workspaces)?;
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            eprintln!("Warning: failed to settle import rollback: {error}");
+        }
+    }
+}
+
 fn restore_archive_stamps(
     ids: &[String],
     mut write: impl FnMut(&str) -> io::Result<()>,
@@ -293,6 +388,51 @@ fn restore_archive_stamps(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_finishes_interrupted_import_rollback() {
+        use paseo_core::{
+            agent_storage::StoredAgentRecord,
+            registry::{WorkspaceKind, create_workspace_record},
+        };
+
+        let home = tempfile::tempdir().unwrap();
+        let directory = home.path().join("agents");
+        let storage = AgentStorage::new(&directory);
+        let workspaces = WorkspaceRegistry::new(home.path().join("workspaces.json"));
+        let stamp = iso8601_utc_now();
+        let mut workspace = create_workspace_record(
+            "project".into(),
+            "/repo".into(),
+            WorkspaceKind::Directory,
+            "repo".into(),
+            stamp.clone(),
+        );
+        workspace.archived_at = Some(stamp.clone()).into();
+        let plan = RollbackPlan {
+            workspace_id: workspace.workspace_id.clone(),
+            stamp: stamp.clone(),
+            agent_ids: vec!["first".into(), "second".into()],
+        };
+        workspaces.upsert(workspace).unwrap();
+        for id in &plan.agent_ids {
+            let mut agent = StoredAgentRecord::minimal(id, "codex", "/repo", &stamp);
+            agent.workspace_id = Some(plan.workspace_id.clone());
+            if id == "first" {
+                agent.archived_at = OptionalNullable::Value(stamp.clone());
+            }
+            storage.upsert(agent).unwrap();
+        }
+        let path = plan.persist(&directory).unwrap();
+        settle(&directory, &AgentStorage::new(&directory), &workspaces);
+
+        let reopened = AgentStorage::new(&directory);
+        for id in &plan.agent_ids {
+            let agent = reopened.get(id).unwrap().unwrap();
+            assert_eq!(agent.archived_at.as_option(), Some(&stamp));
+        }
+        assert!(!path.exists());
+    }
 
     #[test]
     fn rollback_restores_remaining_stamps_after_first_write_fails() {

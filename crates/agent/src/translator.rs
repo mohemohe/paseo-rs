@@ -3307,6 +3307,21 @@ impl ClaudeEventTranslator {
         }
     }
 
+    pub(crate) fn workflow_path<'a>(
+        &self,
+        task: &'a crate::wire::ClaudeTaskEvent,
+    ) -> Option<&'a str> {
+        self.subagents.workflow_path(task)
+    }
+
+    pub(crate) fn translate_task_with_output(
+        &mut self,
+        task: &crate::wire::ClaudeTaskEvent,
+        output: Option<String>,
+    ) -> Vec<AgentStreamEvent> {
+        self.subagents.task_with_output(task, output)
+    }
+
     pub fn translate_frame(&mut self, frame: &ClaudeInboundFrame) -> Vec<AgentStreamEvent> {
         match frame {
             ClaudeInboundFrame::SystemInit(init) => self.translate_system_init(init),
@@ -4193,28 +4208,7 @@ impl BlockState {
         }
     }
 
-    // The un-emitted suffix holds a possible opening tag or unfinished envelope.
-    fn emit_assistant(&mut self, id: &str, finished: bool, output: &mut Vec<AgentStreamEvent>) {
-        use crate::subagents::{NOTIFICATION_CLOSE as CLOSE, NOTIFICATION_OPEN as OPEN};
-
-        let mut cursor = self.emitted;
-        while let Some(offset) = self.text[cursor..].find(OPEN) {
-            cursor += offset;
-            let Some(end) = self.text[cursor..].find(CLOSE) else {
-                break;
-            };
-            self.text.drain(cursor..cursor + end + CLOSE.len());
-        }
-        let tail = &self.text[cursor..];
-        let end = if finished {
-            self.text.len()
-        } else if tail.starts_with(OPEN) {
-            cursor
-        } else {
-            tail.rfind('<')
-                .filter(|&i| OPEN.starts_with(&tail[i..]))
-                .map_or(self.text.len(), |i| cursor + i)
-        };
+    fn emit_until(&mut self, id: &str, end: usize, output: &mut Vec<AgentStreamEvent>) {
         if end > self.emitted {
             output.push(timeline(
                 AgentTimelineItem::AssistantMessage {
@@ -4233,9 +4227,77 @@ struct MessageState {
     // A tool or redacted block occupies a stream index but must never match
     // a later text or thinking snapshot.
     blocks: Vec<Option<BlockState>>,
+    // The pending suffix spans these text blocks in stream order.
+    pending: Vec<usize>,
+    in_envelope: bool,
 }
 
 impl MessageState {
+    fn emit_assistant(&mut self, index: usize, id: &str, output: &mut Vec<AgentStreamEvent>) {
+        use crate::subagents::{NOTIFICATION_CLOSE as CLOSE, NOTIFICATION_OPEN as OPEN};
+
+        if self.pending.last() != Some(&index) {
+            self.pending.push(index);
+        }
+        // Keep block boundaries intact for matching the filtered snapshot.
+        let mut suffix = String::new();
+        for &i in &self.pending {
+            let block = self.blocks[i].as_ref().unwrap();
+            suffix.push_str(&block.text[block.emitted..]);
+        }
+        let mut cursor = 0;
+        let mut notices = Vec::new();
+        while let Some(offset) = suffix[cursor..].find(OPEN) {
+            cursor += offset;
+            let Some(end) = suffix[cursor..].find(CLOSE) else {
+                break;
+            };
+            let start = cursor;
+            cursor += end + CLOSE.len();
+            notices.push(start..cursor);
+        }
+        let tail = &suffix[cursor..];
+        self.in_envelope = tail.starts_with(OPEN);
+        let end = if self.in_envelope {
+            cursor
+        } else {
+            tail.rfind('<')
+                .filter(|&i| OPEN.starts_with(&tail[i..]))
+                .map_or(suffix.len(), |i| cursor + i)
+        };
+        let mut start = 0;
+        self.pending.retain(|&i| {
+            let block = self.blocks[i].as_mut().unwrap();
+            let stop = start + block.text.len() - block.emitted;
+            let mut visible = end.min(stop).saturating_sub(start);
+            for range in notices.iter().rev() {
+                if range.start < stop && range.end > start {
+                    let from = range.start.max(start) - start;
+                    let to = range.end.min(stop) - start;
+                    block.text.drain(block.emitted + from..block.emitted + to);
+                    visible -= to - from;
+                    if i != index && block.text.is_empty() {
+                        block.snapshot_applied = true;
+                    }
+                }
+            }
+            block.emit_until(id, block.emitted + visible, output);
+            start = stop;
+            block.emitted < block.text.len()
+        });
+    }
+
+    fn flush_pending(&mut self, id: &str, interrupted: bool, output: &mut Vec<AgentStreamEvent>) {
+        if interrupted && self.in_envelope {
+            return;
+        }
+        self.in_envelope = false;
+        for i in self.pending.drain(..) {
+            let block = self.blocks[i].as_mut().unwrap();
+            block.emit_until(id, block.text.len(), output);
+        }
+    }
+
     fn slot(&mut self, index: usize) -> &mut Option<BlockState> {
         if index >= self.blocks.len() {
             self.blocks.resize_with(index + 1, || None);
@@ -4275,9 +4337,15 @@ impl TimelineAssembler {
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        let mut output = Vec::new();
+        if event_type == "message_start"
+            && let Some(id) = self.stream_identity_for_retirement()
+            && let Some(state) = self.messages.get_mut(&id)
+        {
+            state.flush_pending(&id, false, &mut output);
+        }
         let message_id = self.message_for_event(event);
         self.messages.entry(message_id.clone()).or_default();
-        let mut output = Vec::new();
         match event_type {
             "message_start" => {
                 self.active_message = Some(message_id);
@@ -4290,6 +4358,13 @@ impl TimelineAssembler {
                         Some("thinking") => Some(FragmentKind::Reasoning),
                         _ => None,
                     };
+                    if kind != Some(FragmentKind::Assistant) {
+                        self.messages.get_mut(&message_id).unwrap().flush_pending(
+                            &message_id,
+                            true,
+                            &mut output,
+                        );
+                    }
                     if let Some(kind) = kind {
                         let text = match kind {
                             FragmentKind::Assistant => block.get("text").and_then(Value::as_str),
@@ -4299,11 +4374,9 @@ impl TimelineAssembler {
                         }
                         .unwrap_or_default();
                         let state = self.messages.entry(message_id.clone()).or_default();
-                        let block = state
-                            .slot(index)
-                            .insert(BlockState::new(kind, text.to_owned()));
+                        *state.slot(index) = Some(BlockState::new(kind, text.to_owned()));
                         if kind == FragmentKind::Assistant {
-                            block.emit_assistant(&message_id, false, &mut output);
+                            state.emit_assistant(index, &message_id, &mut output);
                         }
                     }
                 }
@@ -4337,7 +4410,7 @@ impl TimelineAssembler {
                     block.kind = kind;
                     block.text.push_str(text);
                     if kind == FragmentKind::Assistant {
-                        block.emit_assistant(&message_id, false, &mut output);
+                        state.emit_assistant(index, &message_id, &mut output);
                     }
                 }
             }
@@ -4350,7 +4423,6 @@ impl TimelineAssembler {
                     .and_then(Option::as_mut)
                     && block.kind == FragmentKind::Assistant
                 {
-                    block.emit_assistant(&message_id, true, &mut output);
                     // Notification-only blocks are removed from the snapshot.
                     if block.text.is_empty() {
                         block.snapshot_applied = true;
@@ -4358,7 +4430,7 @@ impl TimelineAssembler {
                 }
             }
             "message_stop" => {
-                output.extend(self.finish_message(&message_id));
+                output.extend(self.finish_message(&message_id, false));
                 if self.active_message.as_deref() == Some(message_id.as_str()) {
                     self.active_message = None;
                 }
@@ -4435,14 +4507,21 @@ impl TimelineAssembler {
                 _ => {}
             }
         }
+        state
+            .pending
+            .retain(|&i| !state.blocks[i].as_ref().unwrap().snapshot_applied);
+        if state.pending.is_empty() {
+            state.in_envelope = false;
+        }
         output
     }
 
-    fn finish_message(&mut self, message_id: &str) -> Vec<AgentStreamEvent> {
+    fn finish_message(&mut self, message_id: &str, interrupted: bool) -> Vec<AgentStreamEvent> {
         let Some(state) = self.messages.get_mut(message_id) else {
             return Vec::new();
         };
         let mut output = Vec::new();
+        state.flush_pending(message_id, interrupted, &mut output);
         for block in state.blocks.iter_mut().flatten() {
             if block.kind == FragmentKind::Reasoning
                 && !block.reasoning_released
@@ -4464,7 +4543,7 @@ impl TimelineAssembler {
         let ids = self.messages.keys().cloned().collect::<Vec<_>>();
         let mut output = Vec::new();
         for id in ids {
-            output.extend(self.finish_message(&id));
+            output.extend(self.finish_message(&id, true));
         }
         output
     }
@@ -5682,6 +5761,87 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    fn text_delta(index: usize, text: &str) -> Value {
+        json!({"type":"content_block_delta","index":index,"delta":{"type":"text_delta","text":text}})
+    }
+
+    #[test]
+    fn trailing_angle_bracket_precedes_tool_start() {
+        let mut translator = ClaudeEventTranslator::new();
+        translator.translate_frame(&system_init_frame("init"));
+        let mut events = Vec::new();
+        for event in [
+            json!({"type":"message_start","message":{"id":"m","role":"assistant","content":[]}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            text_delta(0, "a <"),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"content_block_start","index":1,
+                "content_block":{"type":"tool_use","id":"call","name":"Bash","input":{}}}),
+        ] {
+            events.extend(translator.translate_frame(&untagged_stream_tool_frame(event)));
+        }
+        let start = events
+            .iter()
+            .position(|event| tool_events(std::slice::from_ref(event)) == [ToolCallStatus::Running])
+            .unwrap();
+        assert_eq!(assistant_texts(&events[..start]).concat(), "a <");
+    }
+
+    #[test]
+    fn notification_spans_text_blocks() {
+        let mut assembler = TimelineAssembler::default();
+        let mut events = Vec::new();
+        for event in [
+            json!({"type":"message_start","message":{"id":"m"}}),
+            text_delta(0, "前文<task-notification><task-id>x</task-id>"),
+            json!({"type":"content_block_stop","index":0}),
+            text_delta(1, "<status>completed</status></task-notification>後文"),
+            json!({"type":"content_block_stop","index":1}),
+            json!({"type":"message_stop"}),
+        ] {
+            events.extend(assembler.consume_stream_event(&event));
+        }
+        assert_eq!(assistant_texts(&events).concat(), "前文後文");
+        assert!(
+            assembler
+                .consume_snapshot(
+                    "m",
+                    &[
+                        json!({"type":"text","text":"前文"}),
+                        json!({"type":"text","text":"後文"}),
+                    ]
+                )
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn opening_tag_candidate_spans_text_blocks() {
+        for (tail, expected) in [
+            ("fication>hidden</task-notification>b", "ab"),
+            ("ce>b", "a<task-notice>b"),
+        ] {
+            let mut assembler = TimelineAssembler::default();
+            let mut events = assembler.consume_stream_event(&text_delta(0, "a<task-noti"));
+            events.extend(
+                assembler.consume_stream_event(&json!({"type":"content_block_stop","index":0})),
+            );
+            assert_eq!(assistant_texts(&events).concat(), "a");
+            events.extend(assembler.consume_stream_event(&text_delta(1, tail)));
+            assert_eq!(assistant_texts(&events).concat(), expected);
+        }
+    }
+
+    #[test]
+    fn interrupted_turn_flushes_only_unconfirmed_opening_tag() {
+        for (text, expected) in [("a <", "a <"), ("a <task-notification>本体", "a ")] {
+            let mut assembler = TimelineAssembler::default();
+            let mut events = assembler.consume_stream_event(&text_delta(0, text));
+            events.extend(assembler.finish_turn());
+            assert_eq!(assistant_texts(&events).concat(), expected);
+        }
     }
 
     fn reasoning_texts(events: &[AgentStreamEvent]) -> Vec<String> {

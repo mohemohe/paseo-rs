@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[lib]
+name = "paseo_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "paseo-rs"
 path = "src/main.rs"

@@ -11,6 +11,7 @@ use serde::Deserialize;
 use super::super::{
     GitRuntimeService,
     forge::{ForgeTarget, GhCli, forge_target},
+    gitea::Tea,
     gitlab, mutation,
     snapshot::GitCli,
 };
@@ -61,6 +62,7 @@ impl GitRuntimeService {
             .await
             .map_err(|e| e.to_string())?;
         let inner = self.inner.clone();
+        let home = self.paseo_home().to_owned();
         tokio::task::spawn_blocking(move || {
             let cwd = PathBuf::from(expand_tilde(&request.cwd));
             let url = GitCli::new(&cwd)
@@ -91,6 +93,11 @@ impl GitRuntimeService {
                     request.change_request_number,
                     request.check_run_id,
                 ),
+                ForgeTarget::Gitea { web_host, .. } => Tea {
+                    program: &inner.tea_program,
+                    cwd: &cwd,
+                }
+                .check_details(&web_host, &home, &request),
                 _ => Err(format!(
                     "No supported forge remote is configured for {}",
                     request.cwd

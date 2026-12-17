@@ -77,6 +77,20 @@ echo 'Creating merge request for feature into main'
 echo 'https://gitlab.com/acme/widgets/-/merge_requests/42'
 "#;
 
+const TEA: &str = r#"#!/bin/sh
+case "$*" in
+ "login list -o json") echo '[{"name":"gitea.com"}]';;
+ "pr create "*)
+   printf '%s\n' "$@" > ../argv
+   echo 'Created https://gitea.com/acme/widgets/pulls/42.';;
+ "api --login gitea.com -i repos/acme/widgets") echo '{"default_branch":"main"}';;
+ "api --login gitea.com -i repos/acme/widgets/pulls?state=open&limit=50&page=1")
+   echo '[{"number":42,"html_url":"https://gitea.com/acme/widgets/pulls/42","title":"Widgets","state":"open","mergeable":true,"head":{"ref":"feature","sha":"abc"},"base":{"ref":"main"}}]';;
+ "pr merge "*) printf '%s\n' "$@" > ../argv;;
+ *) exit 1;;
+esac
+"#;
+
 async fn request(dir: &Path, host: &str, mut message: Value, response: &str) -> Value {
     git(dir, &["init", "--bare", "-b", "main", "origin.git"]);
     git(dir, &["init", "-b", "main", "repo"]);
@@ -99,9 +113,11 @@ async fn request(dir: &Path, host: &str, mut message: Value, response: &str) -> 
     let (config, mut integrations) = offline(&dir.join("home"));
     integrations.gh_program = dir.join("gh");
     integrations.glab_program = dir.join("glab");
+    integrations.tea_program = dir.join("tea");
     for (path, script) in [
         (&integrations.gh_program, GH),
         (&integrations.glab_program, GLAB),
+        (&integrations.tea_program, TEA),
     ] {
         fs::write(path, script).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
@@ -263,5 +279,31 @@ async fn gitlab_merge_disables_auto_merge_and_requests_rebase() {
     assert_eq!(
         fs::read_to_string(dir.path().join("argv")).unwrap(),
         "mr\nmerge\n42\n--auto-merge=false\n--yes\n--rebase\n"
+    );
+}
+
+#[tokio::test]
+async fn gitea_create_and_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let reply = create(dir.path(), "gitea.com").await;
+    assert_eq!(reply["url"], "https://gitea.com/acme/widgets/pulls/42");
+    assert_eq!(reply["number"], 42);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("argv")).unwrap(),
+        "pr\ncreate\n--title\nAdd widgets\n--description\nDetailed description\n--head\nfeature\n--base\nmain\n"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let reply = request(
+        dir.path(),
+        "gitea.com",
+        json!({"type":"checkout_pr_merge_request","mergeMethod":"squash"}),
+        "checkout_pr_merge_response",
+    )
+    .await;
+    assert_eq!(reply["success"], true, "{reply}");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("argv")).unwrap(),
+        "pr\nmerge\n42\n--style\nsquash\n"
     );
 }
