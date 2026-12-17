@@ -23,7 +23,7 @@ fn main() -> ExitCode {
         Ok(matches) => matches,
         Err(error) => {
             let _ = error.print();
-            return ExitCode::from(error.exit_code() as u8);
+            return ExitCode::from(u8::from(error.exit_code() != 0));
         }
     };
     let output = match resolve_output(&matches) {
@@ -64,7 +64,8 @@ async fn dispatch(matches: &ArgMatches, global: &GlobalOptions) -> Result<(), Cl
     match matches.subcommand() {
         Some(("agent", submatches)) => commands::agent::run(submatches, global).await,
         Some((
-            name @ ("ls" | "run" | "send" | "wait" | "stop" | "inspect" | "logs" | "attach"),
+            name @ ("ls" | "import" | "run" | "send" | "wait" | "stop" | "inspect" | "logs"
+            | "attach"),
             args,
         )) => commands::agent::run_shortcut(name, args, global).await,
         Some(("daemon", submatches)) => commands::daemon::run(submatches, global).await,
