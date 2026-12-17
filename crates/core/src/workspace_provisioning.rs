@@ -3351,15 +3351,18 @@ mod tests {
 
     struct IsolatedGitRunner;
 
-    fn isolated_command(program: &str, args: &[&str], cwd: &Path) -> Command {
-        let mut command = Command::new(program);
+    fn isolate_git_env(command: &mut Command) -> &mut Command {
         command
-            .args(args)
-            .current_dir(cwd)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("LC_ALL", "C")
-            .env("LANGUAGE", "C");
+            .env("LANGUAGE", "C")
+    }
+
+    fn isolated_command(program: &str, args: &[&str], cwd: &Path) -> Command {
+        let mut command = Command::new(program);
+        command.args(args).current_dir(cwd);
+        isolate_git_env(&mut command);
         command
     }
 
@@ -3422,7 +3425,8 @@ mod tests {
     }
 
     fn run_test_git(cwd: &Path, args: &[&str]) -> std::io::Result<Output> {
-        Command::new("git")
+        let mut command = Command::new("git");
+        command
             .args([
                 "-c",
                 "user.name=t",
@@ -3434,35 +3438,60 @@ mod tests {
                 "init.defaultBranch=main",
             ])
             .args(args)
-            .current_dir(cwd)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("LC_ALL", "C")
-            .env("LANGUAGE", "C")
-            .output()
+            .current_dir(cwd);
+        isolate_git_env(&mut command).output()
     }
 
     #[cfg(unix)]
     #[test]
     fn isolated_git_runner_ignores_global_config_and_locale() -> std::io::Result<()> {
-        use super::ProcessRunner;
-
         let root = tempfile::tempdir()?;
         let tmp = root.path();
-        std::fs::write(
-            tmp.join("gitconfig"),
-            "[protocol \"file\"]\n\tallow = never\n",
-        )?;
+        let gitconfig = tmp.join("gitconfig");
+        std::fs::write(&gitconfig, "[protocol \"file\"]\n\tallow = never\n")?;
 
-        let listing = IsolatedGitRunner.run("git", &["config", "--global", "--list"], tmp)?;
+        let unisolated = Command::new("git")
+            .args(["config", "--global", "--get", "protocol.file.allow"])
+            .env("GIT_CONFIG_GLOBAL", &gitconfig)
+            .current_dir(tmp)
+            .output()?;
         assert!(
-            listing.stdout.is_empty() || !listing.status.success(),
-            "the isolated runner must not read a global config: {}",
-            String::from_utf8_lossy(&listing.stdout)
+            unisolated.status.success(),
+            "the fixture config must be readable: {}",
+            String::from_utf8_lossy(&unisolated.stderr)
         );
-        let locale = IsolatedGitRunner.run("sh", &["-c", "echo $LC_ALL"], tmp)?;
+        assert_eq!(
+            String::from_utf8_lossy(&unisolated.stdout).trim(),
+            "never",
+            "the fixture config must be read without isolation"
+        );
+
+        let mut command = Command::new("git");
+        command
+            .args(["config", "--global", "--get", "protocol.file.allow"])
+            .env("GIT_CONFIG_GLOBAL", &gitconfig)
+            .env("LC_ALL", "ja_JP.UTF-8")
+            .env("LANGUAGE", "ja")
+            .current_dir(tmp);
+        let isolated = isolate_git_env(&mut command).output()?;
+        let isolated_stdout = String::from_utf8_lossy(&isolated.stdout);
+        assert!(
+            !isolated_stdout.contains("never"),
+            "isolation must ignore the injected global config: {isolated_stdout}"
+        );
+
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "printf '%s %s' \"$LC_ALL\" \"$LANGUAGE\""])
+            .env("LC_ALL", "ja_JP.UTF-8")
+            .env("LANGUAGE", "ja");
+        let locale = isolate_git_env(&mut command).output()?;
         assert!(locale.status.success());
-        assert_eq!(String::from_utf8_lossy(&locale.stdout).trim(), "C");
+        assert_eq!(
+            String::from_utf8_lossy(&locale.stdout).trim(),
+            "C C",
+            "isolation must force the C locale"
+        );
         Ok(())
     }
 
