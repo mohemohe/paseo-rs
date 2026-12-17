@@ -165,17 +165,17 @@ fn collect_files(
     }
     dedup_and_sort_entries(&mut entries, snapshot);
     // The stream omits every text body above 10,000 entries.
-    let mut remaining = if entries.len() > 10_000 {
+    let mut remaining = PatchBudget::new(if entries.len() > 10_000 {
         0
     } else {
         TOTAL_LIMIT
-    };
+    });
     let options = std::cell::OnceCell::new();
     let mut files = Vec::with_capacity(entries.len());
     for (mut file, section) in entries {
         if let Some(section) = section {
             if file.status == Some(DiffFileStatus::Ok) {
-                if !snapshot || reserve(&mut remaining, section.len()) {
+                if !snapshot || remaining.reserve(git, None, section.len()) {
                     file.hunks = hunks(section);
                 } else {
                     file.status = Some(DiffFileStatus::TooLarge);
@@ -212,6 +212,70 @@ fn dedup_and_sort_entries(entries: &mut Vec<(ParsedDiffFile, Option<&str>)>, sna
             a.path.cmp(&b.path)
         }
     });
+}
+
+struct PatchBudget {
+    remaining: usize,
+    estimates: Vec<(String, usize, usize)>,
+    growth: usize,
+    shrinkage: usize,
+}
+
+impl PatchBudget {
+    fn new(remaining: usize) -> Self {
+        Self {
+            remaining,
+            estimates: Vec::new(),
+            growth: 0,
+            shrinkage: 0,
+        }
+    }
+
+    fn reserve(&mut self, git: &GitCli, estimate: Option<(&str, usize)>, bytes: usize) -> bool {
+        self.reserve_with(estimate, bytes, |path, size| {
+            measured_patch_size(git, path, size)
+        })
+    }
+
+    fn reserve_with(
+        &mut self,
+        estimate: Option<(&str, usize)>,
+        mut bytes: usize,
+        mut measure: impl FnMut(&str, usize) -> usize,
+    ) -> bool {
+        // Both index IDs use HEAD's estimated width. Each actual ID can
+        // range from Git's 4-digit minimum to a full 64-digit SHA-256.
+        let bounds = |width: usize| (2 * (64 - width), 2 * (width - 4));
+        let (growth, shrinkage) = estimate.map_or((0, 0), |(_, width)| bounds(width));
+        if self.remaining == 0 || bytes > FILE_LIMIT + shrinkage {
+            return false;
+        }
+        while bytes + growth + self.growth > self.remaining
+            && bytes <= self.remaining + self.shrinkage + shrinkage
+        {
+            let Some((name, size, width)) = self.estimates.pop() else {
+                break;
+            };
+            let (grow, shrink) = bounds(width);
+            self.growth -= grow;
+            self.shrinkage -= shrink;
+            self.remaining = (self.remaining + size).saturating_sub(measure(&name, size));
+        }
+        if let Some((path, width)) = estimate {
+            let limit = self.remaining.min(FILE_LIMIT);
+            if bytes > limit + shrinkage {
+                return false;
+            }
+            if bytes + growth > limit {
+                bytes = measure(path, bytes);
+            } else {
+                self.estimates.push((path.to_owned(), bytes, width));
+                self.growth += growth;
+                self.shrinkage += shrinkage;
+            }
+        }
+        reserve(&mut self.remaining, bytes)
+    }
 }
 
 fn reserve(remaining: &mut usize, bytes: usize) -> bool {
@@ -362,7 +426,7 @@ fn effective_abbrev(git: &GitCli) -> usize {
                 _ => 40,
             }
         }
-        Some(value) => value.parse::<usize>().unwrap_or(7).max(4),
+        Some(value) => value.parse::<usize>().unwrap_or(7).clamp(4, 64),
         None => 7,
     }
 }
@@ -407,32 +471,40 @@ fn untracked_patch_size(path: &str, text: &str, count: usize, options: &PatchOpt
         + marker
 }
 
-fn budgeted_patch_size(git: &GitCli, path: &str, estimate: usize, remaining: usize) -> usize {
-    // HEAD and the two patch IDs can each require different abbreviations.
-    // Even full SHA-256 IDs can only shift the estimate by 2 * 64 bytes.
-    if estimate.abs_diff(remaining.min(FILE_LIMIT)) <= 2 * 64
-        && let Some(patch) = git.run(&[
-            "diff",
-            "--no-ext-diff",
-            "--no-color",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            "--no-index",
-            "/dev/null",
-            "--",
-            path,
-        ])
-        && matches!(patch.code, Some(0 | 1))
+fn measured_patch_size(git: &GitCli, path: &str, estimate: usize) -> usize {
+    // Even after --, Git interprets a lone dash as stdin.
+    let operand = if path == "-" { "./-" } else { path };
+    if let Some(patch) = git.run(&[
+        "diff",
+        "--no-index",
+        "--no-textconv",
+        "--no-ext-diff",
+        "--no-color",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--",
+        "/dev/null",
+        operand,
+    ]) && matches!(patch.code, Some(0 | 1))
+        && !patch.stdout.is_empty()
     {
-        return patch.stdout.len();
+        // Remove the extra ./ from both names and the optional +++ header.
+        let extra = if path == "-" {
+            4 + 2 * usize::from(patch.stdout.contains("+++ b/./-"))
+        } else {
+            0
+        };
+        return patch.stdout.len().saturating_sub(extra);
     }
+    // Git may produce no patch for a directory symlink. The estimate
+    // already uses the link target text, not the directory contents.
     estimate
 }
 
 fn untracked(
     git: &GitCli,
     file: &mut ParsedDiffFile,
-    budget: Option<(&mut usize, &PatchOptions)>,
+    budget: Option<(&mut PatchBudget, &PatchOptions)>,
 ) -> std::io::Result<bool> {
     let full = git.cwd().join(&file.path);
     let metadata = fs::symlink_metadata(&full)?;
@@ -453,16 +525,11 @@ fn untracked(
         let count = text.lines().count();
         file.additions = count as f64;
         if let Some((remaining, options)) = budget
-            && (*remaining == 0
-                || !reserve(
-                    remaining,
-                    budgeted_patch_size(
-                        git,
-                        &file.path,
-                        untracked_patch_size(&file.path, &text, count, options),
-                        *remaining,
-                    ),
-                ))
+            && !remaining.reserve(
+                git,
+                Some((&file.path, options.abbrev)),
+                untracked_patch_size(&file.path, &text, count, options),
+            )
         {
             file.status = Some(DiffFileStatus::TooLarge);
             return Ok(true);
@@ -510,7 +577,7 @@ mod tests {
         }
         fs::write(dir.path().join("small"), "hello\n").unwrap();
         let mut file = new_file("small");
-        let mut remaining = TOTAL_LIMIT;
+        let mut remaining = PatchBudget::new(TOTAL_LIMIT);
         untracked(
             &GitCli::new(dir.path()),
             &mut file,
@@ -518,7 +585,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(file.hunks.len(), 1);
-        assert!(remaining < TOTAL_LIMIT);
+        assert!(remaining.remaining < TOTAL_LIMIT);
     }
 
     #[test]
@@ -548,10 +615,10 @@ mod tests {
                 ])
                 .unwrap();
             assert_eq!(patch.code, Some(1));
-            let mut remaining = patch.stdout.len();
+            let mut remaining = PatchBudget::new(patch.stdout.len());
             let mut file = new_file(path);
             untracked(&git, &mut file, Some((&mut remaining, &DEFAULT_OPTIONS))).unwrap();
-            assert_eq!(remaining, 0, "{path}");
+            assert_eq!(remaining.remaining, 0, "{path}");
         }
     }
 
@@ -580,11 +647,93 @@ mod tests {
             abbrev: 8,
             ..DEFAULT_OPTIONS
         };
-        let mut remaining = patch.stdout.len();
+        let mut remaining = PatchBudget::new(patch.stdout.len());
         let mut file = new_file("file");
         untracked(&git, &mut file, Some((&mut remaining, &options))).unwrap();
         assert_eq!(file.status, Some(DiffFileStatus::Ok));
-        assert_eq!(remaining, 0);
+        assert_eq!(remaining.remaining, 0);
+    }
+
+    #[test]
+    fn untracked_budget_measures_only_until_decided() {
+        let mut budget = PatchBudget::new(TOTAL_LIMIT);
+        let mut measurements = 0;
+        for i in 0..5500 {
+            assert!(
+                budget.reserve_with(Some((&i.to_string(), 7)), 256, |_, size| {
+                    measurements += 1;
+                    size
+                })
+            );
+        }
+        assert_eq!(measurements, 0);
+
+        // A tracked patch fits even at maximum growth after one exact result.
+        let bytes = budget.remaining - 5499 * 2 * (64 - 7);
+        assert!(budget.reserve_with(None, bytes, |_, size| {
+            measurements += 1;
+            size
+        }));
+        assert_eq!(measurements, 1);
+    }
+
+    #[test]
+    fn untracked_budget_reconciles_earlier_estimates() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = GitCli::new(dir.path());
+        read(&git, &["init", "-q"]).unwrap();
+        read(&git, &["config", "core.abbrev", "7"]).unwrap();
+        let text = "x".repeat(200);
+        let size = untracked_patch_size("a", &text, 1, &DEFAULT_OPTIONS);
+        let mut budget = PatchBudget::new(3 * size);
+        // Simulate a HEAD requiring one extra digit.
+        let options = PatchOptions {
+            abbrev: 8,
+            ..DEFAULT_OPTIONS
+        };
+        for path in ["a", "b", "c"] {
+            fs::write(dir.path().join(path), &text).unwrap();
+            let mut file = new_file(path);
+            untracked(&git, &mut file, Some((&mut budget, &options))).unwrap();
+            assert_eq!(file.status, Some(DiffFileStatus::Ok), "{path}");
+        }
+        assert_eq!(budget.remaining, 0);
+    }
+
+    #[test]
+    fn untracked_budget_disables_textconv() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = GitCli::new(dir.path());
+        read(&git, &["init", "-q"]).unwrap();
+        read(&git, &["config", "core.abbrev", "7"]).unwrap();
+        read(&git, &["config", "diff.expand.textconv", "echo expanded"]).unwrap();
+        fs::write(dir.path().join(".gitattributes"), "file diff=expand\n").unwrap();
+        fs::write(dir.path().join("file"), "x\n").unwrap();
+        let size = untracked_patch_size("file", "x\n", 1, &DEFAULT_OPTIONS);
+        let mut budget = PatchBudget::new(size);
+        let mut file = new_file("file");
+        untracked(&git, &mut file, Some((&mut budget, &DEFAULT_OPTIONS))).unwrap();
+        assert_eq!(file.status, Some(DiffFileStatus::Ok));
+        assert_eq!(budget.remaining, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn untracked_budget_counts_dash_and_directory_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = GitCli::new(dir.path());
+        read(&git, &["init", "-q"]).unwrap();
+        read(&git, &["config", "core.abbrev", "7"]).unwrap();
+        fs::write(dir.path().join("-"), "hello\n").unwrap();
+        std::os::unix::fs::symlink(".", dir.path().join("link")).unwrap();
+        for (path, text) in [("-", "hello\n"), ("link", ".")] {
+            let size = untracked_patch_size(path, text, 1, &DEFAULT_OPTIONS);
+            let mut budget = PatchBudget::new(size);
+            let mut file = new_file(path);
+            untracked(&git, &mut file, Some((&mut budget, &DEFAULT_OPTIONS))).unwrap();
+            assert_eq!(file.status, Some(DiffFileStatus::Ok), "{path}");
+            assert_eq!(budget.remaining, 0, "{path}");
+        }
     }
 
     #[test]
@@ -600,12 +749,12 @@ mod tests {
             .run(&["diff", "--no-index", "--no-color", "--", "/dev/null", path])
             .unwrap();
         assert_eq!(patch.code, Some(1));
-        let mut remaining = patch.stdout.len();
+        let mut remaining = PatchBudget::new(patch.stdout.len());
         let mut file = new_file(path);
         let options = PatchOptions::read(&git);
         untracked(&git, &mut file, Some((&mut remaining, &options))).unwrap();
         assert_eq!(file.hunks.len(), 1);
-        assert_eq!(remaining, 0);
+        assert_eq!(remaining.remaining, 0);
     }
 
     #[test]
