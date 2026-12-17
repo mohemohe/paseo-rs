@@ -1116,3 +1116,73 @@ async fn routed_chunked_reply_over_protected_unix_carrier() {
     a.shutdown().await.unwrap();
     b.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn liveness_heartbeat_disconnects_silent_host_and_reconnects() {
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("hosts-liveness-test.json"),
+        json!({"intervalMs": 150, "timeoutMs": 150}).to_string(),
+    )
+    .unwrap();
+    let a = start(home.path()).await;
+    let mut client = Client::connect(&a, None).await;
+    let sid = observe(&mut client).await;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let pings = Arc::new(AtomicUsize::new(0));
+    let server_pings = Arc::clone(&pings);
+    let server = tokio::spawn(async move {
+        let info = json!({"type":"session","message":{"type":"status","payload":{"status":"server_info","serverId":"silent","features":{"connectedHosts":true,"hostMultiplexing":true}}}});
+        loop {
+            let Ok(Ok((stream, _))) = timeout(Duration::from_secs(10), listener.accept()).await
+            else {
+                return;
+            };
+            let Ok(mut ws) = accept_async(stream).await else {
+                continue;
+            };
+            let Some(Ok(hello)) = ws.next().await else {
+                continue;
+            };
+            assert_eq!(
+                serde_json::from_str::<Value>(hello.to_text().unwrap()).unwrap()["hostLink"],
+                true
+            );
+            ws.send(Message::text(info.to_string())).await.unwrap();
+            // Never answer liveness pings on this connection.
+            while let Some(frame) = ws.next().await {
+                let Ok(frame) = frame else { break };
+                if let Message::Text(text) = &frame
+                    && serde_json::from_str::<Value>(text)
+                        .ok()
+                        .is_some_and(|v| v["type"] == "ping")
+                {
+                    server_pings.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+    });
+
+    let id = add(&mut client, address).await;
+    wait(&mut client, &sid, &id, "online").await;
+    let offline = wait(&mut client, &sid, &id, "offline").await;
+    assert_eq!(offline["error"]["code"], "host_offline");
+    assert!(offline["nextRetryAt"].is_string());
+    assert!(
+        pings.load(Ordering::SeqCst) >= 1,
+        "liveness ping was never sent"
+    );
+    // The reconnect path is exercised: the same silent destination comes online again.
+    wait(&mut client, &sid, &id, "online").await;
+    server.abort();
+    a.shutdown().await.unwrap();
+}
