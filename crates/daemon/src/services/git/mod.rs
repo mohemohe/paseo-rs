@@ -553,6 +553,7 @@ impl GitRuntimeService {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_programs(
         paseo_home: PathBuf,
         gh_program: PathBuf,

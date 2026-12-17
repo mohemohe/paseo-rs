@@ -84,6 +84,7 @@ impl Resolver {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn resolve(
         &self,
         url: &str,

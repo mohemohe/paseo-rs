@@ -1,5 +1,5 @@
 //! Gitea-family change requests use the login for the exact installation URL.
-use super::super::gitea::{Tea, encode, probe_brand, repo_path};
+use super::super::gitea::{Tea, check_sources, encode, probe_brand, repo_path};
 use super::{
     Activity, ActivityKind, ChangeRequestSnapshotData, ChangeRequestStatus, Check, CheckState,
     RequestState, parse_http_url,
@@ -257,13 +257,7 @@ fn event(item: &Value, web: &str, kind: ActivityKind) -> Result<Activity, String
 
 fn checks(statuses: &[Value], tasks: &[Value], sha: &str) -> Vec<Check> {
     let mut checks = Vec::new();
-    let mut seen = HashSet::new();
-    let statuses = statuses.iter().map(|s| (s, false));
-    let tasks = tasks
-        .iter()
-        .filter(|task| task["head_sha"] == sha)
-        .map(|t| (t, true));
-    for (item, task) in statuses.chain(tasks) {
+    for (item, task) in check_sources(statuses, tasks, sha) {
         let Some(id) = item["id"].as_u64() else {
             continue;
         };
@@ -271,9 +265,6 @@ fn checks(statuses: &[Value], tasks: &[Value], sha: &str) -> Vec<Check> {
             continue;
         };
         let (prefix, name, link) = if task {
-            if !seen.insert(id) {
-                continue;
-            }
             let name = ["name", "display_title", "workflow_id"]
                 .into_iter()
                 .find_map(|k| text(item, k));
@@ -359,5 +350,29 @@ mod tests {
         .unwrap();
         assert_eq!(review.id, "review:1");
         assert_eq!(review.url, "https://host/a/b/pulls/1#pullrequestreview-1");
+    }
+
+    #[test]
+    fn only_native_jobs_of_covered_runs_are_removed() {
+        let statuses = [
+            "https://git.test/o/r/actions/runs/42/jobs/1?log",
+            "/o/r/actions/runs/42/jobs/2/",
+            "https://external.test/o/r/actions/runs/42/jobs/1",
+            "/o/r/actions/runs/7/jobs/1",
+            "/o/r/actions/runs/42",
+            "",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(id, url)| json!({"id":id,"status":"failure","target_url":url}))
+        .collect::<Vec<_>>();
+        let task = json!({"id":8,"head_sha":"a","status":"failure","run_number":7,
+            "url":"https://git.test/o/r/actions/runs/42"});
+        let result = checks(&statuses, &[task.clone(), task], "a");
+        let ids: Vec<_> = result.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["status:2", "status:3", "status:4", "status:5", "action:8"]
+        );
     }
 }

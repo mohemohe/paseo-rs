@@ -16,6 +16,7 @@ use paseo_protocol::{
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 use std::{fmt::Write, io, path::Path, time::Duration};
 
 pub(crate) struct Tea<'a> {
@@ -261,6 +262,118 @@ impl Tea<'_> {
     }
 }
 
+struct ActionLink {
+    origin: Option<String>,
+    run: u64,
+    job: bool,
+}
+
+fn action_link(value: &Value) -> Option<ActionLink> {
+    use paseo_core::http_url::parse_http_url;
+    let raw = value.as_str()?;
+    let base = parse_http_url("https://relative.invalid/").ok()?;
+    let url = base.join(raw).ok()?;
+    let origin = (url.origin() != base.origin()).then(|| url.origin().ascii_serialization());
+    let (_, suffix) = url.path().rsplit_once("/actions/runs/")?;
+    let suffix = suffix.strip_suffix('/').unwrap_or(suffix);
+    let (run, job) = match suffix.split_once("/jobs/") {
+        Some((run, job)) if !job.is_empty() && job.bytes().all(|b| b.is_ascii_digit()) => {
+            (run, true)
+        }
+        Some(_) => return None,
+        None => (suffix, false),
+    };
+    if !run.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(ActionLink {
+        origin,
+        run: run.parse().ok()?,
+        job,
+    })
+}
+
+// Select executions across all pages before deduplicating task IDs. The API
+// exposes no attempt number, so siblings in the winning execution all count.
+pub(super) fn check_sources<'a>(
+    statuses: &'a [Value],
+    tasks: &'a [Value],
+    sha: &str,
+) -> Vec<(&'a Value, bool)> {
+    let mut latest = HashMap::new();
+    let mut candidates = Vec::new();
+    for task in tasks {
+        let Some(id) = task["id"].as_u64() else {
+            continue;
+        };
+        if task["head_sha"] != sha || !task["status"].is_string() {
+            continue;
+        }
+        let field = |key: &str| task[key].as_str().filter(|s| !s.is_empty());
+        let link = action_link(&task["url"]);
+        let number = task["run_number"].as_u64();
+        let execution = if let Some(n) = number {
+            format!("number:{n}")
+        } else if let Some(link) = &link {
+            format!("run:{}", link.run)
+        } else if let Some(url) = field("url") {
+            format!("url:{url}")
+        } else {
+            format!("task:{id}")
+        };
+        let workflow = if let Some(key) = field("workflow_id") {
+            format!("workflow:{key}")
+        } else if let Some(name) = field("name").or_else(|| field("display_title")) {
+            format!("name:{name}")
+        } else {
+            execution.clone()
+        };
+        let time = task["created_at"]
+            .as_str()
+            .or_else(|| task["run_started_at"].as_str())
+            .and_then(crate::services::workspace::iso8601_to_unix_ms)
+            .unwrap_or_default();
+        let rank = (number.unwrap_or_default(), time, id);
+        let best = latest
+            .entry(workflow.clone())
+            .or_insert((rank, execution.clone()));
+        if rank > best.0 {
+            *best = (rank, execution.clone());
+        }
+        candidates.push((task, id, workflow, execution, link));
+    }
+
+    // Browser URLs embed the run ID, unrelated to the repository run_number.
+    let mut runs = HashSet::new();
+    let mut origins = HashSet::new();
+    let mut seen = HashSet::new();
+    let mut actions = Vec::new();
+    for (task, id, workflow, execution, link) in candidates {
+        if latest[&workflow].1 != execution {
+            continue;
+        }
+        if let Some(link) = link {
+            runs.insert(link.run);
+            origins.extend(link.origin);
+        }
+        if seen.insert(id) {
+            actions.push((task, true));
+        }
+    }
+    statuses
+        .iter()
+        .filter(|status| {
+            !action_link(&status["target_url"]).is_some_and(|link| {
+                link.job
+                    && runs.contains(&link.run)
+                    && link.origin.is_none_or(|origin| origins.contains(&origin))
+            })
+        })
+        .map(|status| (status, false))
+        .chain(actions)
+        .collect()
+}
+
 fn check(item: &Value, task: bool) -> Option<PullRequestCheck> {
     let id = item["id"].as_u64()?;
     let raw = item["status"].as_str()?.to_ascii_lowercase();
@@ -310,13 +423,11 @@ impl Tea<'_> {
         let combined: Value = self
             .api(login, &format!("{path}/commits/{}/status", encode(sha)))
             .unwrap_or_default();
-        let mut checks: Vec<_> = combined["statuses"]
+        let statuses = combined["statuses"]
             .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|s| check(s, false))
-            .collect();
-        let mut seen = std::collections::HashSet::new();
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let mut matching = Vec::new();
         let mut fetched = 0;
         for page in 1..=5 {
             let Ok(response) =
@@ -327,14 +438,7 @@ impl Tea<'_> {
             let Some(tasks) = response["workflow_runs"].as_array() else {
                 break;
             };
-            for task in tasks {
-                if task["head_sha"] == sha
-                    && let Some(c) = check(task, true)
-                    && seen.insert(c.workflow_run_id)
-                {
-                    checks.push(c);
-                }
-            }
+            matching.extend(tasks.iter().filter(|t| t["head_sha"] == sha).cloned());
             fetched += tasks.len() as u64;
             if tasks.is_empty()
                 || response["total_count"]
@@ -344,7 +448,10 @@ impl Tea<'_> {
                 break;
             }
         }
-        checks
+        check_sources(statuses, &matching, sha)
+            .into_iter()
+            .filter_map(|(item, task)| check(item, task))
+            .collect()
     }
 
     fn status(&self, login: &str, pr: Pull, project: (&str, &str)) -> WorkspacePullRequest {
@@ -508,4 +615,40 @@ pub(super) fn checkout_target(
         push_remote_url: ssh.or(web).filter(|_| cross).map(str::to_owned),
         track_origin_head: !cross && !pull_only,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn latest_execution_keeps_siblings_and_independent_workflows() {
+        let tasks = [
+            json!({"id":2,"head_sha":"a","status":"success","workflow_id":"ci","run_number":2}),
+            json!({"id":9,"head_sha":"a","status":"failure","workflow_id":"ci","run_number":1}),
+            json!({"id":3,"head_sha":"a","status":"success","workflow_id":"ci","run_number":2}),
+            json!({"id":4,"head_sha":"a","status":"success","workflow_id":"docs","run_number":1}),
+            json!({"id":5,"head_sha":"b","status":"failure","workflow_id":"ci","run_number":3}),
+        ];
+        let ids: Vec<_> = check_sources(&[], &tasks, "a")
+            .into_iter()
+            .filter_map(|(item, task)| check(item, task)?.workflow_run_id)
+            .collect();
+        assert_eq!(ids, [2, 3, 4]);
+    }
+
+    #[test]
+    fn legacy_tasks_use_name_timestamp_and_url_run_id() {
+        let tasks = [
+            json!({"id":9,"head_sha":"a","status":"failure","name":"ci","url":"/actions/runs/1"}),
+            json!({"id":2,"head_sha":"a","status":"success","display_title":"ci",
+                "run_started_at":"2025-01-01T00:00:00Z","url":"/actions/runs/2"}),
+            json!({"id":3,"head_sha":"a","status":"success","name":"ci","url":"/actions/runs/2/jobs/0"}),
+        ];
+        let ids: Vec<_> = check_sources(&[], &tasks, "a")
+            .into_iter()
+            .map(|(item, _)| &item["id"])
+            .collect();
+        assert_eq!(ids, [&json!(2), &json!(3)]);
+    }
 }
