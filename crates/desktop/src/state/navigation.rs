@@ -68,8 +68,12 @@ impl TimelinePage {
 
     /// Evicting live rows opens a gap after pinned history. Keep the old tail's
     /// original backward boundary on that history, including its has_older flag.
+    /// Once a rewind removed the pinned rows, trimming drops from the head again
+    /// and the oldest cursor follows the new head (#687).
     pub(super) fn advance_tail(&mut self, cursor: Cursor) {
-        if let Some(end) = self.retention.protected_through {
+        if !self.retention.head_dropped
+            && let Some(end) = self.retention.protected_through
+        {
             if let Some(start) = &self.start_cursor
                 && start.seq <= end
             {
@@ -507,6 +511,31 @@ mod tests {
         assert!(page.finish(Some(1), Some(cursor(41)), true));
         assert_eq!(page.start_cursor, Some(cursor(1)));
         assert!(!page.has_older);
+    }
+
+    #[test]
+    fn rewind_clearing_pinned_rows_moves_the_oldest_cursor_with_the_new_head() {
+        let cursor = |seq| Cursor {
+            epoch: "a".into(),
+            seq,
+        };
+        let mut page = TimelinePage::default();
+        page.finish(None, Some(cursor(1)), false);
+        page.retention.protected_through = Some(40);
+        // `Retention::cap` reports that live overflow dropped rows from the head because
+        // the rewind retired every pinned row.
+        page.retention.head_dropped = true;
+        page.trimmed(Some(cursor(43)));
+        assert!(page.retained.is_empty());
+        assert_eq!(page.start_cursor, Some(cursor(43)));
+        assert!(page.has_older);
+        assert_eq!(page.oldest(), Some(43));
+        page.older_request = Some(1);
+        page.requested_start = Some(cursor(43));
+        assert!(page.finish(Some(1), Some(cursor(1)), false));
+        assert_eq!(page.start_cursor, Some(cursor(1)));
+        assert!(!page.has_older);
+        assert_eq!(page.oldest(), None);
     }
 
     #[test]

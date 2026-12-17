@@ -4816,6 +4816,7 @@ impl State {
         let prompt = entry.kind == TimelineKind::User;
         let trimmed = retention.apply_live_row(rows, entry);
         let page = self.timeline_pages.entry(agent_id.to_owned()).or_default();
+        page.retention = retention;
         page.trimmed(trimmed);
         if prompt {
             page.prompt_request = None;
