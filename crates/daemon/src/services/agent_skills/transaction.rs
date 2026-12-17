@@ -138,12 +138,75 @@ fn root_lock_key(root: &Path) -> io::Result<String> {
         for byte in relative.as_os_str().as_encoded_bytes() {
             write!(key, "{byte:02x}").unwrap();
         }
-        return Ok(key);
+        return Ok(format!("{:x}", Sha256::digest(key.as_bytes())));
     }
     Err(io::Error::new(
         io::ErrorKind::InvalidInput,
         "missing skills root parent",
     ))
+}
+
+#[cfg(unix)]
+fn prepare_lock_dir(dir: &Path, uid: u32) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+    if let Err(err) = fs::DirBuilder::new().mode(0o700).create(dir)
+        && err.kind() != io::ErrorKind::AlreadyExists
+    {
+        return Err(err);
+    }
+    let meta = fs::symlink_metadata(dir)?;
+    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o022 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("untrusted skills lock directory {}", dir.display()),
+        ));
+    }
+    Ok(())
+}
+
+fn root_lock_dir(home: &Path) -> io::Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let uid = fs::metadata(home)?.uid();
+        let dir = PathBuf::from(format!("/tmp/paseo-skills-locks-{uid}"));
+        prepare_lock_dir(&dir, uid)?;
+        Ok(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        let dir = home.join(".paseo-skills-locks");
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+}
+
+#[cfg(unix)]
+fn move_noreplace(stage: &Path, live: &Path) -> io::Result<()> {
+    let kind = fs::symlink_metadata(stage)?.file_type();
+    if kind.is_symlink() {
+        std::os::unix::fs::symlink(fs::read_link(stage)?, live)?;
+        fs::remove_file(stage)
+    } else if kind.is_dir() {
+        fs::create_dir(live)?;
+        if let Err(err) = fs::rename(stage, live) {
+            let _ = fs::remove_dir(live);
+            return Err(err);
+        }
+        Ok(())
+    } else {
+        fs::hard_link(stage, live)?;
+        fs::remove_file(stage)
+    }
+}
+
+#[cfg(not(unix))]
+fn move_noreplace(stage: &Path, live: &Path) -> io::Result<()> {
+    if metadata(live)?.is_some() {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    fs::rename(stage, live)
 }
 
 impl Targets {
@@ -171,8 +234,7 @@ impl Targets {
         // Serialize creation of missing roots without creating skill directories
         // during status/import. Existing roots may be shared via symlinks.
         let mut locks = vec![lock(home.join(".paseo-skills-home.lock"))?];
-        let dir = home.join(".paseo-skills-locks");
-        fs::create_dir_all(&dir)?;
+        let dir = root_lock_dir(home)?;
         let mut keys = std::collections::BTreeSet::new();
         for root in self.roots() {
             match root_lock_key(root) {
@@ -245,6 +307,29 @@ impl Targets {
         Ok(())
     }
 
+    fn check_foreign_transactions(&self, names: &HashSet<&str>) -> io::Result<()> {
+        self.visit_transactions(|tx| {
+            let journal = &tx.journal;
+            if journal.version == 2
+                && matches!(journal.phase, Phase::Converging)
+                && !tx.belongs_to(self)?
+                && journal.entries.iter().any(|entry| {
+                    names.iter().any(|name| {
+                        self.roots()
+                            .iter()
+                            .any(|root| root.join(name) == entry.live_path)
+                    })
+                })
+            {
+                return Err(io::Error::other(format!(
+                    "another Paseo daemon has an unfinished skills change in {}",
+                    tx.dir.display()
+                )));
+            }
+            Ok(())
+        })
+    }
+
     // None means the frozen plan no longer converges. Roll back before replanning.
     pub(super) fn transact(
         &self,
@@ -253,30 +338,25 @@ impl Targets {
         finish: impl FnOnce() -> io::Result<Option<Status>>,
     ) -> io::Result<Option<Status>> {
         let plan = &frozen.status;
+        if !plan.ops.is_empty() || previous != &plan.selection {
+            fn selected(selection: &Selection) -> HashSet<&str> {
+                match selection {
+                    Selection::All => catalog().into_keys().collect(),
+                    Selection::Custom { skills } => skills.iter().map(String::as_str).collect(),
+                }
+            }
+            let mut names: HashSet<_> = plan.ops.iter().map(|op| op.name.as_str()).collect();
+            if previous != &plan.selection {
+                names.extend(
+                    selected(previous)
+                        .symmetric_difference(&selected(&plan.selection))
+                        .copied(),
+                );
+            }
+            self.check_foreign_transactions(&names)?;
+        }
         if plan.ops.is_empty() && frozen.revision == self.revision()? {
             return finish();
-        }
-        if !plan.ops.is_empty() {
-            self.visit_transactions(|tx| {
-                let journal = &tx.journal;
-                if journal.version == 2
-                    && matches!(journal.phase, Phase::Converging)
-                    && !tx.belongs_to(self)?
-                    && journal.entries.iter().any(|entry| {
-                        plan.ops.iter().any(|op| {
-                            self.roots()
-                                .iter()
-                                .any(|root| root.join(&op.name) == entry.live_path)
-                        })
-                    })
-                {
-                    return Err(io::Error::other(format!(
-                        "another Paseo daemon has an unfinished skills change in {}",
-                        tx.dir.display()
-                    )));
-                }
-                Ok(())
-            })?;
         }
         let mut tx = Transaction::capture(self, previous, plan)?;
         let result = (|| {
@@ -353,10 +433,11 @@ impl Transaction {
             if entry.kind == Kind::Delete
                 && let Some(stage) = &entry.backup_path
                 && stage.is_absolute()
-                && metadata(&entry.live_path)?.is_none()
                 && metadata(stage)?.is_some()
+                && let Err(err) = move_noreplace(stage, &entry.live_path)
+                && err.kind() != io::ErrorKind::AlreadyExists
             {
-                fs::rename(stage, &entry.live_path)?;
+                return Err(err);
             }
         }
         fs::rename(
@@ -868,9 +949,120 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn long_symlink_target_has_fixed_length_lock_key() {
+        let (home, targets, _) = fixture();
+        let shared = home.path().join("a".repeat(200));
+        let root = &targets.active[0];
+        fs::create_dir(&shared).unwrap();
+        fs::create_dir_all(root.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&shared, root).unwrap();
+        let key = root_lock_key(root).unwrap();
+        assert_eq!(key.len(), 64);
+        assert_eq!(key, root_lock_key(&shared).unwrap());
+        let _locks = targets.lock_roots(home.path()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_root_locks_across_homes() {
+        let (home, targets, _) = fixture();
+        let (other_home, other, _) = fixture();
+        let root = &targets.active[0];
+        fs::create_dir_all(root).unwrap();
+        fs::create_dir_all(other.active[0].parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(root, &other.active[0]).unwrap();
+        let _locks = targets.lock_roots(home.path()).unwrap();
+        let probe = probe_lock(other_home.path(), &other.active[0]);
+        assert!(matches!(
+            probe.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_group_writable_lock_dir() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let home = tempfile::tempdir().unwrap();
+        let uid = fs::metadata(home.path()).unwrap().uid();
+        let dir = home.path().join("locks");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o770)).unwrap();
+        assert_eq!(
+            prepare_lock_dir(&dir, uid).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_noreplace_preserves_existing_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let live = home.path().join("live");
+        let stage = home.path().join("stage");
+        fs::create_dir(&live).unwrap();
+        seed(&stage, "old");
+        assert_eq!(
+            move_noreplace(&stage, &live).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert!(fs::read_dir(&live).unwrap().next().is_none());
+        assert_eq!(fs::read(stage.join(SKILL)).unwrap(), b"old");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_noreplace_preserves_staged_symlink() {
+        let home = tempfile::tempdir().unwrap();
+        let live = home.path().join("live");
+        let stage = home.path().join("stage");
+        fs::create_dir(&live).unwrap();
+        std::os::unix::fs::symlink("target", &stage).unwrap();
+        assert_eq!(
+            move_noreplace(&stage, &live).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert!(fs::read_dir(&live).unwrap().next().is_none());
+        assert_eq!(fs::read_link(stage).unwrap(), Path::new("target"));
+    }
+
+    #[test]
+    fn move_noreplace_restores_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let live = home.path().join("live");
+        let stage = home.path().join("stage");
+        seed(&stage, "old");
+        move_noreplace(&stage, &live).unwrap();
+        assert!(!stage.exists());
+        assert_eq!(fs::read(live.join(SKILL)).unwrap(), b"old");
+    }
+
+    #[test]
+    fn foreign_staged_delete_blocks_selection_only_save() {
+        let (home, targets, _) = fixture();
+        let other = Targets::new(home.path(), &home.path().join("other")).unwrap();
+        let live = targets.active[0].join("paseo");
+        seed(&live, "old");
+        let empty = Selection::Custom { skills: vec![] };
+        let plan = targets.scan(String::new(), empty.clone()).unwrap();
+        let mut tx = Transaction::capture(&targets, &Selection::All, &plan).unwrap();
+        tx.write(Phase::Converging).unwrap();
+        tx.stage_deletes().unwrap();
+        assert!(!live.exists());
+
+        let idle = other.plan(String::new(), empty).unwrap();
+        assert!(idle.status.ops.is_empty());
+        let err = other
+            .save(Selection::All, idle, &[], |_| panic!("unexpected persist"))
+            .unwrap_err();
+        assert!(err.to_string().contains("unfinished skills change"));
+    }
+
     fn probe_lock(home: &Path, root: &Path) -> fs::File {
         let key = root_lock_key(root).unwrap();
-        fs::File::open(home.join(".paseo-skills-locks").join(format!("{key}.lock"))).unwrap()
+        fs::File::open(root_lock_dir(home).unwrap().join(format!("{key}.lock"))).unwrap()
     }
 
     #[cfg(unix)]

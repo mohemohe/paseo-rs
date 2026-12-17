@@ -29,6 +29,7 @@ struct Child {
     effort: Option<String>,
     tokens: Option<String>,
     legacy: bool,
+    terminal_receipt: bool,
     workflow_task: Option<String>,
     last_result: Option<String>,
     backgrounded: bool,
@@ -120,7 +121,23 @@ fn open_workflow_output(path: &str) -> Option<std::fs::File> {
         #[cfg(target_os = "macos")]
         const FLAGS: i32 = 0x0004 | 0x0100;
         #[cfg(target_os = "linux")]
-        const FLAGS: i32 = 0o4000 | 0o400000;
+        const FLAGS: i32 = {
+            #[cfg(any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64"
+            ))]
+            const O_NOFOLLOW: i32 = 0o100000;
+            #[cfg(not(any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64"
+            )))]
+            const O_NOFOLLOW: i32 = 0o400000;
+            0o4000 | O_NOFOLLOW
+        };
         // O_NONBLOCK | O_NOFOLLOW protects against replacement after symlink_metadata.
         options.custom_flags(FLAGS);
     }
@@ -128,7 +145,7 @@ fn open_workflow_output(path: &str) -> Option<std::fs::File> {
     file.metadata().ok()?.is_file().then_some(file)
 }
 
-fn workflow_result(path: &str) -> Option<String> {
+pub(crate) fn workflow_result(path: &str) -> Option<String> {
     const LIMIT: u64 = 1024 * 1024;
     let path = path.trim();
     if !std::fs::symlink_metadata(path).ok()?.is_file() {
@@ -272,7 +289,33 @@ impl Tracker {
         child.refresh_subtitle()
     }
 
+    pub fn workflow_path<'a>(&self, task: &'a ClaudeTaskEvent) -> Option<&'a str> {
+        let ClaudeTaskEvent::TaskNotification {
+            task_id,
+            tool_use_id,
+            output_file,
+            ..
+        } = task
+        else {
+            return None;
+        };
+        let path = output_file.as_deref()?;
+        let id = self
+            .resolve(task_id)
+            .or_else(|| self.resolve(tool_use_id.as_deref()?))?;
+        (self.children.get(&id)?.workflow_task.as_ref() == Some(task_id)).then_some(path)
+    }
+
     pub fn task(&mut self, task: &ClaudeTaskEvent) -> Vec<Event> {
+        let output = self.workflow_path(task).and_then(workflow_result);
+        self.task_with_output(task, output)
+    }
+
+    pub fn task_with_output(
+        &mut self,
+        task: &ClaudeTaskEvent,
+        output: Option<String>,
+    ) -> Vec<Event> {
         use ClaudeTaskEvent::*;
         let mut events = Vec::new();
         match task {
@@ -373,6 +416,7 @@ impl Tracker {
                         effort: None,
                         tokens: None,
                         legacy: false,
+                        terminal_receipt: false,
                         workflow_task: workflow.then(|| task_id.clone()),
                         last_result: None,
                         backgrounded: is_backgrounded.unwrap_or(pending),
@@ -417,12 +461,13 @@ impl Tracker {
                     }
                     // Only a structured notification for a declared workflow may read a file.
                     if child.workflow_task.as_ref() == Some(task_id)
-                        && let Some(text) = output_file.as_deref().and_then(workflow_result)
+                        && let Some(text) = output
                     {
                         events.extend(child.result(text));
                     }
                     events.extend(child.usage(usage));
                     if let Some(status) = task_status(status.as_deref()) {
+                        child.terminal_receipt = status != Status::Running;
                         events.extend(child.update(status));
                     }
                 } else {
@@ -699,7 +744,9 @@ impl Tracker {
                 if let Some(text) = result {
                     events.extend(child.result(text.into()));
                 }
-                events.extend(child.update(status));
+                if !child.terminal_receipt {
+                    events.extend(child.update(status));
+                }
             }
         } else {
             events.extend(self.notification(
@@ -840,6 +887,7 @@ impl Tracker {
                         effort: None,
                         tokens: None,
                         legacy: true,
+                        terminal_receipt: false,
                         workflow_task: None,
                         last_result: None,
                         backgrounded,
@@ -1250,6 +1298,17 @@ mod tests {
         assert_eq!(visible(&events), "前後");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn workflow_open_rejects_final_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        let link = dir.path().join("link");
+        std::fs::write(&target, "output").unwrap();
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        assert!(open_workflow_output(link.to_str().unwrap()).is_none());
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn workflow_open_rejects_fifo_after_precheck() {
@@ -1406,23 +1465,25 @@ mod tests {
 
     #[test]
     fn legacy_child_accepts_xml_result_after_completion_receipt() {
-        let mut t = ClaudeEventTranslator::new();
-        send(
-            &mut t,
-            assistant(Some("call"), json!([{"type":"text","text":"working"}])),
-        );
-        let events = send(
-            &mut t,
-            json!({"type":"system","subtype":"task_notification","task_id":"job","tool_use_id":"call","status":"completed"}),
-        );
-        assert_eq!(state(&events).status, Status::Completed);
-        let events = send(
-            &mut t,
-            json!({"type":"user","message":{"content":"<task-notification><task-id>job</task-id><status>completed</status><result>details</result></task-notification>"}}),
-        );
-        assert!(matches!(&events[..], [Event::ProviderSubagentTimeline {
-            subagent_id, item: Item::AssistantMessage { text, .. }, ..
-        }] if subagent_id == "call" && text == "details"));
+        for status in ["completed", "failed", "running"] {
+            let mut t = ClaudeEventTranslator::new();
+            send(
+                &mut t,
+                assistant(Some("call"), json!([{"type":"text","text":"working"}])),
+            );
+            let events = send(
+                &mut t,
+                json!({"type":"system","subtype":"task_notification","task_id":"job","tool_use_id":"call","status":"completed"}),
+            );
+            assert_eq!(state(&events).status, Status::Completed);
+            let events = send(
+                &mut t,
+                json!({"type":"user","message":{"content":format!("<task-notification><task-id>job</task-id><status>{status}</status><result>details</result></task-notification>")}}),
+            );
+            assert!(matches!(&events[..], [Event::ProviderSubagentTimeline {
+                subagent_id, item: Item::AssistantMessage { text, .. }, ..
+            }] if subagent_id == "call" && text == "details"));
+        }
     }
 
     #[test]
