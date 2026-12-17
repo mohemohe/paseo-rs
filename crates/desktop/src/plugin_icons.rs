@@ -172,7 +172,25 @@ fn resolve(state: &State, source: Option<&PluginIcon>, size: f32, ink: Color) ->
 }
 
 pub(crate) fn glyph(state: &State, source: Option<&PluginIcon>, size: f32, ink: Color) -> El {
+    glyph_with_fallback(state, source, size, ink, &icons::BLOCKS)
+}
+
+pub(crate) fn glyph_with_fallback(
+    state: &State,
+    source: Option<&PluginIcon>,
+    size: f32,
+    ink: Color,
+    fallback: &'static rune::Icon,
+) -> El {
     match resolve(state, source, size, ink) {
+        // named() also returns BLOCKS for unknown names. Preserve explicit Blocks.
+        Glyph::Symbol(symbol)
+            if symbol.name == icons::BLOCKS.name
+                && !matches!(source, Some(PluginIcon::Named(name))
+                    if name.trim().replace('-', "").eq_ignore_ascii_case("blocks")) =>
+        {
+            icon(fallback, size).color(ink)
+        }
         Glyph::Symbol(symbol) => icon(symbol, size).color(ink),
         Glyph::Raster(image) => el().size(size, size).pixels(image.pixels()),
     }
