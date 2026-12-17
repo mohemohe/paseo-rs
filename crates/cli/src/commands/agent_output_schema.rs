@@ -153,10 +153,17 @@ fn compile_schema(schema: &Value) -> Result<jsonschema::Validator, CliError> {
         .map_err(|error| invalid(error.to_string()))
 }
 
-fn error_line(error: &jsonschema::ValidationError<'_>) -> String {
+fn error_path(error: &jsonschema::ValidationError<'_>) -> String {
     let path = error.instance_path().as_str();
-    let path = if path.is_empty() { "(root)" } else { path };
-    format!("{path}: {error}")
+    if path.is_empty() {
+        "(root)".to_owned()
+    } else {
+        path.to_owned()
+    }
+}
+
+fn error_line(error: &jsonschema::ValidationError<'_>) -> String {
+    format!("{}: {error}", error_path(error))
 }
 
 fn collect_errors(error: &jsonschema::ValidationError<'_>, errors: &mut Vec<String>) {
@@ -169,8 +176,13 @@ fn collect_errors(error: &jsonschema::ValidationError<'_>, errors: &mut Vec<Stri
                 }
             }
         }
-        jsonschema::error::ValidationErrorKind::PropertyNames { error } => {
-            collect_errors(error, errors);
+        jsonschema::error::ValidationErrorKind::PropertyNames { error: inner } => {
+            collect_errors(inner, errors);
+            errors.push(format!(
+                "{}: property name must be valid",
+                error_path(error)
+            ));
+            return;
         }
         _ => {}
     }
@@ -364,6 +376,56 @@ mod agent_output_schema {
         );
         assert!(
             errors.iter().any(|e| e.contains("'anyOf' keyword")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn property_names_wrapper_line_is_not_duplicate_of_inner_errors() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "obj": {
+                    "type": "object",
+                    "propertyNames": {
+                        "anyOf": [{"minLength": 3}, {"pattern": "^[a-z]+$"}]
+                    }
+                }
+            }
+        });
+        let errors = validate_output(&schema, &json!({"obj": {"AA": 1}}));
+        assert_eq!(errors.len(), 4, "{errors:?}");
+        assert_eq!(
+            errors
+                .iter()
+                .filter(|e| e.contains("'anyOf' keyword"))
+                .count(),
+            1,
+            "{errors:?}"
+        );
+        assert_eq!(
+            errors
+                .iter()
+                .filter(|e| e.contains("is shorter than 3 characters"))
+                .count(),
+            1,
+            "{errors:?}"
+        );
+        assert_eq!(
+            errors
+                .iter()
+                .filter(|e| e.contains(r#"does not match "^[a-z]+$""#))
+                .count(),
+            1,
+            "{errors:?}"
+        );
+        let wrapper: Vec<_> = errors
+            .iter()
+            .filter(|e| e.contains("property name must be valid"))
+            .collect();
+        assert_eq!(wrapper.len(), 1, "{errors:?}");
+        assert_eq!(
+            wrapper[0], "/obj: property name must be valid",
             "{errors:?}"
         );
     }
