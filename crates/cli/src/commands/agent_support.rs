@@ -325,6 +325,320 @@ pub fn append_activity(base: &str, transcript: Option<&Utf16Text>) -> Utf16Text 
     }
 }
 
+pub fn render_status_yaml(
+    agent_id: &str,
+    status: &str,
+    message: &Utf16Text,
+    behavior: Option<AgentActiveTurnBehavior>,
+) -> Result<String, CliError> {
+    let mut value = serde_json::json!({"agentId": agent_id, "status": status});
+    if let Some(behavior) = behavior {
+        value["activeTurnBehavior"] = serde_json::json!(behavior);
+    }
+    if !has_unpaired_surrogate(message.units()) {
+        value["message"] = message.lossy().into();
+        return crate::output::render_structured(&value, crate::output::OutputFormat::Yaml);
+    }
+    let behavior_text = value
+        .get("activeTurnBehavior")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let mut suffix = 0_u32;
+    let placeholder = loop {
+        let candidate = format!("PASEOUTF16MESSAGE{suffix}");
+        if ![agent_id, status, behavior_text.as_str()]
+            .iter()
+            .any(|text| text.contains(&candidate))
+        {
+            break candidate;
+        }
+        suffix += 1;
+    };
+    value["message"] = serde_json::Value::String(placeholder.clone());
+    let rendered = crate::output::render_structured(&value, crate::output::OutputFormat::Yaml)?;
+    let escaped = yaml_double_quoted(message.units(), "message:".len() + 1);
+    Ok(rendered.replacen(&placeholder, &escaped, 1))
+}
+
+fn has_unpaired_surrogate(units: &[u16]) -> bool {
+    let mut index = 0;
+    while index < units.len() {
+        let unit = units[index];
+        if (0xd800..=0xdbff).contains(&unit) {
+            if index + 1 < units.len() && (0xdc00..=0xdfff).contains(&units[index + 1]) {
+                index += 2;
+                continue;
+            }
+            return true;
+        }
+        if (0xdc00..=0xdfff).contains(&unit) {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+/// Matches JSON.stringify for a UTF-16 string with lone surrogates escaped as `\udxxx`.
+fn json_stringify_units(units: &[u16]) -> Vec<u16> {
+    fn push_ascii(out: &mut Vec<u16>, text: &str) {
+        out.extend(text.encode_utf16());
+    }
+    let mut out = Vec::with_capacity(units.len() + 2);
+    out.push(b'"' as u16);
+    let mut index = 0;
+    while index < units.len() {
+        let unit = units[index];
+        match unit {
+            0x22 => push_ascii(&mut out, "\\\""),
+            0x5c => push_ascii(&mut out, "\\\\"),
+            0x08 => push_ascii(&mut out, "\\b"),
+            0x09 => push_ascii(&mut out, "\\t"),
+            0x0a => push_ascii(&mut out, "\\n"),
+            0x0c => push_ascii(&mut out, "\\f"),
+            0x0d => push_ascii(&mut out, "\\r"),
+            0x00..=0x1f => push_ascii(&mut out, &format!("\\u{unit:04x}")),
+            0xd800..=0xdbff => {
+                if let Some(&low) = units
+                    .get(index + 1)
+                    .filter(|&&low| (0xdc00..=0xdfff).contains(&low))
+                {
+                    out.push(unit);
+                    out.push(low);
+                    index += 2;
+                    continue;
+                }
+                push_ascii(&mut out, &format!("\\u{unit:04x}"));
+            }
+            0xdc00..=0xdfff => push_ascii(&mut out, &format!("\\u{unit:04x}")),
+            _ => out.push(unit),
+        }
+        index += 1;
+    }
+    out.push(b'"' as u16);
+    out
+}
+
+/// Port of the `yaml` npm package's double-quoted string serializer (default options),
+/// including its folding rules, so upstream output formatting is preserved.
+fn yaml_double_quoted(units: &[u16], indent_at_start: usize) -> String {
+    const MIN_MULTI_LINE_LENGTH: usize = 40;
+    let json = json_stringify_units(units);
+    let mut out: Vec<u16> = Vec::new();
+    let mut start = 0_usize;
+    let mut index = 0_usize;
+    let mut ch = json.get(index).copied().unwrap_or(0);
+    while ch != 0 {
+        let mut current = ch;
+        if current == b' ' as u16
+            && json.get(index + 1) == Some(&(b'\\' as u16))
+            && json.get(index + 2) == Some(&(b'n' as u16))
+        {
+            out.extend_from_slice(&json[start..index]);
+            out.extend("\\ ".encode_utf16());
+            index += 1;
+            start = index;
+            current = b'\\' as u16;
+        }
+        if current == b'\\' as u16 {
+            match json.get(index + 1).copied() {
+                Some(next) if next == b'u' as u16 => {
+                    out.extend_from_slice(&json[start..index]);
+                    let code = String::from_utf16_lossy(&json[index + 2..index + 6]);
+                    match code.as_str() {
+                        "0000" => out.extend("\\0".encode_utf16()),
+                        "0007" => out.extend("\\a".encode_utf16()),
+                        "000b" => out.extend("\\v".encode_utf16()),
+                        "001b" => out.extend("\\e".encode_utf16()),
+                        "0085" => out.extend("\\N".encode_utf16()),
+                        "00a0" => out.extend("\\_".encode_utf16()),
+                        "2028" => out.extend("\\L".encode_utf16()),
+                        "2029" => out.extend("\\P".encode_utf16()),
+                        _ if code.starts_with("00") => {
+                            out.extend("\\x".encode_utf16());
+                            out.extend(code[2..].encode_utf16());
+                        }
+                        _ => out.extend_from_slice(&json[index..index + 6]),
+                    }
+                    index += 5;
+                    start = index + 1;
+                }
+                Some(next) if next == b'n' as u16 => {
+                    if json.get(index + 2) == Some(&(b'"' as u16))
+                        || json.len() < MIN_MULTI_LINE_LENGTH
+                    {
+                        index += 1;
+                    } else {
+                        out.extend_from_slice(&json[start..index]);
+                        out.extend("\n\n".encode_utf16());
+                        while json.get(index + 2) == Some(&(b'\\' as u16))
+                            && json.get(index + 3) == Some(&(b'n' as u16))
+                            && json.get(index + 4) != Some(&(b'"' as u16))
+                        {
+                            out.push(b'\n' as u16);
+                            index += 2;
+                        }
+                        out.extend("  ".encode_utf16());
+                        if json.get(index + 2) == Some(&(b' ' as u16)) {
+                            out.push(b'\\' as u16);
+                        }
+                        index += 1;
+                        start = index + 1;
+                    }
+                }
+                _ => index += 1,
+            }
+        }
+        index += 1;
+        ch = json.get(index).copied().unwrap_or(0);
+    }
+    if start != 0 {
+        out.extend_from_slice(&json[start..]);
+    } else {
+        out = json;
+    }
+    let folded = fold_flow_quoted(&out, 80, 20, indent_at_start);
+    String::from_utf16_lossy(&folded)
+}
+
+// Keep a surrogate pair on one side of the fold so lossy conversion cannot turn it into U+FFFD.
+fn fold_outside_surrogate_pair(text: &[u16], fold: isize) -> isize {
+    if fold > 1 {
+        let position = fold as usize;
+        if position + 1 < text.len()
+            && (0xd800..=0xdbff).contains(&text[position])
+            && (0xdc00..=0xdfff).contains(&text[position + 1])
+        {
+            return fold - 1;
+        }
+    }
+    fold
+}
+
+fn fold_flow_quoted(
+    text: &[u16],
+    line_width: usize,
+    min_content_width: usize,
+    indent_at_start: usize,
+) -> Vec<u16> {
+    let indent: Vec<u16> = "  ".encode_utf16().collect();
+    let mut min_content_width = min_content_width;
+    if line_width == 0 || line_width < min_content_width {
+        if line_width == 0 {
+            return text.to_vec();
+        }
+        min_content_width = 0;
+    }
+    let end_step = (1 + min_content_width).max(1 + line_width - indent.len());
+    if text.len() <= end_step {
+        return text.to_vec();
+    }
+    let mut folds: Vec<isize> = Vec::new();
+    let mut escaped_folds: Vec<isize> = Vec::new();
+    let mut end = (line_width - indent.len()) as isize;
+    if indent_at_start > line_width - 2.max(min_content_width) {
+        folds.push(0);
+    } else {
+        end = (line_width - indent_at_start) as isize;
+    }
+    let mut split: Option<isize> = None;
+    let mut prev: Option<u16> = None;
+    let mut index: isize = -1;
+    let mut esc_start: isize = -1;
+    let mut esc_end: isize = -1;
+    loop {
+        index += 1;
+        let position = index as usize;
+        let Some(mut ch) = text.get(position).copied().filter(|&unit| unit != 0) else {
+            break;
+        };
+        if ch == b'\\' as u16 {
+            esc_start = index;
+            index += match text.get(position + 1).copied() {
+                Some(c) if c == b'x' as u16 => 3,
+                Some(c) if c == b'u' as u16 => 5,
+                Some(c) if c == b'U' as u16 => 9,
+                _ => 1,
+            };
+            esc_end = index;
+        }
+        if ch == b'\n' as u16 {
+            end = index + indent.len() as isize + end_step as isize;
+            split = None;
+        } else {
+            if ch == b' ' as u16
+                && prev.is_some_and(|p| p != b' ' as u16 && p != b'\n' as u16 && p != b'\t' as u16)
+                && text
+                    .get(position + 1)
+                    .is_some_and(|&n| n != b' ' as u16 && n != b'\n' as u16 && n != b'\t' as u16)
+            {
+                split = Some(index);
+            }
+            if index >= end {
+                if let Some(fold) = split {
+                    folds.push(fold);
+                    end = fold + end_step as isize;
+                    split = None;
+                } else {
+                    while prev == Some(b' ' as u16) || prev == Some(b'\t' as u16) {
+                        prev = Some(ch);
+                        index += 1;
+                        ch = text.get(index as usize).copied().unwrap_or(0);
+                    }
+                    let fold = if index > esc_end + 1 {
+                        index - 2
+                    } else {
+                        esc_start - 1
+                    };
+                    let fold = fold_outside_surrogate_pair(text, fold);
+                    if escaped_folds.contains(&fold) {
+                        return text.to_vec();
+                    }
+                    folds.push(fold);
+                    escaped_folds.push(fold);
+                    end = fold + end_step as isize;
+                    split = None;
+                }
+            }
+        }
+        prev = Some(ch);
+    }
+    if folds.is_empty() {
+        return text.to_vec();
+    }
+    let mut out: Vec<u16> = Vec::new();
+    if folds[0] > 0 {
+        out.extend_from_slice(&text[..folds[0] as usize]);
+    }
+    for (position, &fold) in folds.iter().enumerate() {
+        let slice_end = folds
+            .get(position + 1)
+            .copied()
+            .filter(|&next| next != 0)
+            .map_or(text.len(), |next| next as usize)
+            .min(text.len());
+        if fold == 0 {
+            out.clear();
+            out.extend("\n".encode_utf16());
+            out.extend_from_slice(&indent);
+            out.extend_from_slice(&text[..slice_end]);
+        } else {
+            if escaped_folds.contains(&fold) {
+                out.push(text[fold as usize]);
+                out.push(b'\\' as u16);
+            }
+            out.extend("\n".encode_utf16());
+            out.extend_from_slice(&indent);
+            let from = (fold + 1).max(0) as usize;
+            if from < slice_end {
+                out.extend_from_slice(&text[from..slice_end]);
+            }
+        }
+    }
+    out
+}
+
 pub fn render_status_json(
     agent_id: &str,
     status: &str,
@@ -599,6 +913,44 @@ mod tests {
             "No activity to display."
         );
         assert_eq!(format_recent_activity(vec![]), "No activity to display.");
+    }
+
+    #[test]
+    fn yaml_status_preserves_lone_surrogates_like_upstream_yaml() {
+        let mut units: Vec<u16> = "a\"b\\c\td\nd".encode_utf16().collect();
+        units.push(0xd800);
+        units.extend("e".encode_utf16());
+        let message = Utf16Text::from_units(units);
+        assert_eq!(
+            render_status_yaml("abc", "idle", &message, None).unwrap(),
+            "agentId: abc\nstatus: idle\nmessage: \"a\\\"b\\\\c\\td\\nd\\ud800e\"\n"
+        );
+        let mut long: Vec<u16> = "Agent is idle.\nLast 5 activity items:\n[docs.search] "
+            .encode_utf16()
+            .collect();
+        long.extend("x".repeat(100).encode_utf16());
+        long.push(0xd83d);
+        long.extend("...".encode_utf16());
+        let long = Utf16Text::from_units(long);
+        assert_eq!(
+            render_status_yaml("abc", "idle", &long, None).unwrap(),
+            "agentId: abc\nstatus: idle\nmessage: \"Agent is idle.\n\n  Last 5 activity items:\n\n  [docs.search]\n  xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\\n  xxxxxxxxxxxxxxxxxxxxxxx\\ud83d...\"\n"
+        );
+    }
+
+    #[test]
+    fn fold_does_not_split_surrogate_pair() {
+        // 1 quote + 68 chars puts the emoji's high surrogate at index 69, where the fold lands.
+        let mut text: Vec<u16> = "\"".encode_utf16().collect();
+        text.extend("x".repeat(68).encode_utf16());
+        text.extend("😀".encode_utf16());
+        text.extend("y".repeat(40).encode_utf16());
+        text.push(0xd800);
+        text.push(b'"' as u16);
+        let folded = fold_flow_quoted(&text, 80, 20, 9);
+        let rendered = String::from_utf16_lossy(&folded);
+        assert!(rendered.contains('😀'), "{rendered:?}");
+        assert_eq!(rendered.matches('\u{fffd}').count(), 1, "{rendered:?}");
     }
 
     #[test]

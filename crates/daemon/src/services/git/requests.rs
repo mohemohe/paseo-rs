@@ -366,7 +366,12 @@ impl GitRuntimeService {
         }
     }
 
-    pub(crate) async fn handle_mutation(&self, ctx: &SessionContext, mutation: CheckoutMutation) {
+    pub(crate) async fn handle_mutation(
+        &self,
+        ctx: &SessionContext,
+        mutation: CheckoutMutation,
+        selection: Option<crate::integrations::GenerationSelection>,
+    ) {
         use CheckoutMutation::*;
         type Respond = fn(Box<CheckoutMutationResponsePayload>) -> SessionOutboundMessage;
         let (cwd, request_id, respond): (&String, &String, Respond) = match &mutation {
@@ -419,6 +424,7 @@ impl GitRuntimeService {
                     p.paths.as_deref(),
                     generator.as_ref(),
                     &home,
+                    selection,
                 )?,
                 Pull { .. } => mutation::pull_current_branch(&path)?,
                 Push { .. } => mutation::push_current_branch(&path, &home)?,

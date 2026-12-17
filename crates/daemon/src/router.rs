@@ -2456,28 +2456,28 @@ fn request_handler(
             services
                 .workspace
                 .git()
-                .handle_mutation(&ctx, CheckoutMutation::StashSave(payload))
+                .handle_mutation(&ctx, CheckoutMutation::StashSave(payload), None)
                 .await;
         }
         SessionInboundMessage::StashPop(payload) => {
             services
                 .workspace
                 .git()
-                .handle_mutation(&ctx, CheckoutMutation::StashPop(payload))
+                .handle_mutation(&ctx, CheckoutMutation::StashPop(payload), None)
                 .await;
         }
         SessionInboundMessage::CheckoutMerge(payload) => {
             services
                 .workspace
                 .git()
-                .handle_mutation(&ctx, CheckoutMutation::Merge(payload))
+                .handle_mutation(&ctx, CheckoutMutation::Merge(payload), None)
                 .await;
         }
         SessionInboundMessage::CheckoutMergeFromBase(payload) => {
             services
                 .workspace
                 .git()
-                .handle_mutation(&ctx, CheckoutMutation::MergeFromBase(payload))
+                .handle_mutation(&ctx, CheckoutMutation::MergeFromBase(payload), None)
                 .await;
         }
         SessionInboundMessage::WorkspaceBaseBranchSet(payload) => {
@@ -2487,10 +2487,14 @@ fn request_handler(
                 .await;
         }
         SessionInboundMessage::CheckoutPrCreate(payload) => {
+            let selection = services
+                .agent
+                .focused_generation_selection(&ctx, &payload.cwd)
+                .await;
             services
                 .workspace
                 .git()
-                .handle_pr_create(&ctx, payload)
+                .handle_pr_create(&ctx, payload, selection)
                 .await;
         }
         SessionInboundMessage::CheckoutPrMerge(payload) => {
@@ -2501,24 +2505,28 @@ fn request_handler(
                 .await;
         }
         SessionInboundMessage::CheckoutCommit(payload) => {
+            let selection = services
+                .agent
+                .focused_generation_selection(&ctx, &payload.cwd)
+                .await;
             services
                 .workspace
                 .git()
-                .handle_mutation(&ctx, CheckoutMutation::Commit(payload))
+                .handle_mutation(&ctx, CheckoutMutation::Commit(payload), selection)
                 .await;
         }
         SessionInboundMessage::CheckoutPull { cwd, request_id } => {
             services
                 .workspace
                 .git()
-                .handle_mutation(&ctx, CheckoutMutation::Pull { cwd, request_id })
+                .handle_mutation(&ctx, CheckoutMutation::Pull { cwd, request_id }, None)
                 .await;
         }
         SessionInboundMessage::CheckoutPush { cwd, request_id } => {
             services
                 .workspace
                 .git()
-                .handle_mutation(&ctx, CheckoutMutation::Push { cwd, request_id })
+                .handle_mutation(&ctx, CheckoutMutation::Push { cwd, request_id }, None)
                 .await;
         }
         SessionInboundMessage::SetAgentMode(payload) => {

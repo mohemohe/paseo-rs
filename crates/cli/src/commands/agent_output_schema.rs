@@ -153,22 +153,38 @@ fn compile_schema(schema: &Value) -> Result<jsonschema::Validator, CliError> {
         .map_err(|error| invalid(error.to_string()))
 }
 
-fn error_line(error: &jsonschema::ValidationError<'_>) -> String {
+fn error_path(error: &jsonschema::ValidationError<'_>) -> String {
     let path = error.instance_path().as_str();
-    let path = if path.is_empty() { "(root)" } else { path };
-    format!("{path}: {error}")
+    if path.is_empty() {
+        "(root)".to_owned()
+    } else {
+        path.to_owned()
+    }
+}
+
+fn error_line(error: &jsonschema::ValidationError<'_>) -> String {
+    format!("{}: {error}", error_path(error))
 }
 
 fn collect_errors(error: &jsonschema::ValidationError<'_>, errors: &mut Vec<String>) {
-    if let jsonschema::error::ValidationErrorKind::AnyOf { context }
-    | jsonschema::error::ValidationErrorKind::OneOfNotValid { context }
-    | jsonschema::error::ValidationErrorKind::OneOfMultipleValid { context } = error.kind()
-    {
-        for branch in context {
-            for nested in branch {
-                collect_errors(nested, errors);
+    match error.kind() {
+        jsonschema::error::ValidationErrorKind::AnyOf { context }
+        | jsonschema::error::ValidationErrorKind::OneOfNotValid { context } => {
+            for branch in context {
+                for nested in branch {
+                    collect_errors(nested, errors);
+                }
             }
         }
+        jsonschema::error::ValidationErrorKind::PropertyNames { error: inner } => {
+            collect_errors(inner, errors);
+            errors.push(format!(
+                "{}: property name must be valid",
+                error_path(error)
+            ));
+            return;
+        }
+        _ => {}
     }
     errors.push(error_line(error));
 }
@@ -330,6 +346,97 @@ mod agent_output_schema {
             errors.iter().any(|e| e.contains("'oneOf' keyword")),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn property_names_lists_any_of_branch_errors() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "obj": {
+                    "type": "object",
+                    "propertyNames": {
+                        "anyOf": [{"minLength": 3}, {"pattern": "^[a-z]+$"}]
+                    }
+                }
+            }
+        });
+        let errors = validate_output(&schema, &json!({"obj": {"AA": 1}}));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("is shorter than 3 characters")),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains(r#"does not match "^[a-z]+$""#)),
+            "{errors:?}"
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("'anyOf' keyword")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn property_names_wrapper_line_is_not_duplicate_of_inner_errors() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "obj": {
+                    "type": "object",
+                    "propertyNames": {
+                        "anyOf": [{"minLength": 3}, {"pattern": "^[a-z]+$"}]
+                    }
+                }
+            }
+        });
+        let errors = validate_output(&schema, &json!({"obj": {"AA": 1}}));
+        assert_eq!(errors.len(), 4, "{errors:?}");
+        assert_eq!(
+            errors
+                .iter()
+                .filter(|e| e.contains("'anyOf' keyword"))
+                .count(),
+            1,
+            "{errors:?}"
+        );
+        assert_eq!(
+            errors
+                .iter()
+                .filter(|e| e.contains("is shorter than 3 characters"))
+                .count(),
+            1,
+            "{errors:?}"
+        );
+        assert_eq!(
+            errors
+                .iter()
+                .filter(|e| e.contains(r#"does not match "^[a-z]+$""#))
+                .count(),
+            1,
+            "{errors:?}"
+        );
+        let wrapper: Vec<_> = errors
+            .iter()
+            .filter(|e| e.contains("property name must be valid"))
+            .collect();
+        assert_eq!(wrapper.len(), 1, "{errors:?}");
+        assert_eq!(
+            wrapper[0], "/obj: property name must be valid",
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn one_of_multiple_valid_skips_branch_errors() {
+        let schema = json!({"oneOf": [{"type": "boolean"}, {"const": true}, {"type": "string"}]});
+        let errors = validate_output(&schema, &json!(true));
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("'oneOf' keyword"), "{errors:?}");
+        assert!(!errors.iter().any(|e| e.contains("string")), "{errors:?}");
     }
 
     #[test]

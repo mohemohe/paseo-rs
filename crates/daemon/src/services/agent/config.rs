@@ -469,6 +469,16 @@ fn shared_version_key(
     (executable.to_path_buf(), args.to_vec(), env.clone())
 }
 
+const SHARED_VERSION_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+fn fresh_shared_version(key: &SharedVersionKey) -> Option<Option<String>> {
+    let versions = shared_versions()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (at, version) = versions.get(key)?;
+    (at.elapsed() < SHARED_VERSION_TTL).then(|| version.clone())
+}
+
 fn record_shared_version(launch: &ClaudeLaunch, version: &Option<String>) {
     let mut versions = shared_versions()
         .lock()
@@ -479,21 +489,43 @@ fn record_shared_version(launch: &ClaudeLaunch, version: &Option<String>) {
     );
 }
 
-/// Last probed CLI version for a launch configuration, if still fresh. Used by
-/// callers that cannot reach the agent service's own version cache.
-pub(crate) fn cached_claude_version(
+/// CLI version for callers that cannot reach the agent service's version cache:
+/// the shared cache entry when fresh, otherwise a probe recorded in that cache.
+pub(crate) fn probed_claude_version(
     executable: &Path,
     args: &[String],
     env: &BTreeMap<String, String>,
 ) -> Option<String> {
-    let versions = shared_versions()
+    let key = shared_version_key(executable, args, env);
+    if let Some(version) = fresh_shared_version(&key) {
+        return version;
+    }
+    let version = probe_version_blocking(executable, args, env);
+    let mut versions = shared_versions()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let (at, version) = versions.get(&shared_version_key(executable, args, env))?;
-    if at.elapsed() >= std::time::Duration::from_secs(30 * 60) {
-        return None;
-    }
-    version.clone()
+    versions.insert(key, (std::time::Instant::now(), version.clone()));
+    version
+}
+
+/// Reuses the agent service's probe and timeout. Callers run on blocking
+/// threads (`spawn_blocking`), never on an async worker.
+fn probe_version_blocking(
+    executable: &Path,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+) -> Option<String> {
+    let locator = ClaudeCliLocator::with_executable(executable.to_path_buf());
+    let probe = locator.probe_version_with(args, env);
+    let result = match tokio::runtime::Handle::try_current() {
+        Ok(handle) => handle.block_on(probe),
+        Err(_) => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()?
+            .block_on(probe),
+    };
+    result.ok().and_then(|probe| probe.version)
 }
 
 pub(super) async fn claude_cli_version(

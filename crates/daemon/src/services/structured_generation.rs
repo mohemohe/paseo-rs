@@ -9,6 +9,27 @@ pub(crate) struct GenerationCandidate {
     pub thinking_option_id: Option<String>,
 }
 
+/// Upstream `getFocusedAgentSelectionForCwd`: the provider, model and thinking
+/// option of the connection's focused agent when it runs in the request's cwd.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GenerationSelection {
+    pub provider: String,
+    pub model: Option<String>,
+    pub thinking_option_id: Option<String>,
+}
+
+impl GenerationSelection {
+    /// The Automatic fallback candidate for this selection. The daemon runs
+    /// Claude only, so a selection from another provider is ignored (upstream
+    /// resolves the selection against the provider snapshot).
+    pub(crate) fn candidate(&self) -> Option<GenerationCandidate> {
+        (self.provider.trim() == "claude").then(|| GenerationCandidate {
+            model: self.model.clone(),
+            thinking_option_id: self.thinking_option_id.clone(),
+        })
+    }
+}
+
 /// Upstream `DEFAULT_STRUCTURED_GENERATION_PROVIDERS`. Only Claude models
 /// exist here, so in practice only the `haiku` entry matches.
 const DEFAULT_STRUCTURED_GENERATION_PROVIDERS: &[(&str, Option<&str>)] = &[
@@ -333,6 +354,25 @@ mod tests {
             resolve(&agents, None),
             vec![candidate(Some("claude-opus-5-5"), Some("low"))]
         );
+    }
+
+    #[test]
+    fn generation_selection_ignores_other_providers() {
+        let claude = GenerationSelection {
+            provider: "claude".into(),
+            model: Some("claude-opus-5-5".into()),
+            thinking_option_id: None,
+        };
+        assert_eq!(
+            claude.candidate(),
+            Some(candidate(Some("claude-opus-5-5"), None))
+        );
+        let other = GenerationSelection {
+            provider: "codex".into(),
+            model: Some("gpt-x".into()),
+            thinking_option_id: None,
+        };
+        assert!(other.candidate().is_none());
     }
 
     #[test]

@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use paseo_agent::{
     ClaudeCliLocator, ClaudeModelSettings, ClaudeSessionOptions, ClaudeThinkingConfig,
+    merge_command_settings, normalize_generation_thinking_option_id,
 };
 use paseo_core::config::{ProviderOverride, read_persisted_config};
 use paseo_core::workspace_provisioning::expand_tilde;
@@ -14,7 +15,7 @@ use serde_json::Value;
 use super::{diff, snapshot::GitCli};
 use crate::integrations::{
     ClaudeCliCommitMessageGenerator, CommitMessageError as Error, CommitMessageGenerator,
-    CommitMessageRequest,
+    CommitMessageRequest, GenerationSelection,
 };
 use crate::services::process::run_bounded;
 use crate::services::structured_generation::resolve_generation_candidates;
@@ -49,7 +50,11 @@ impl CommitMessageGenerator for ClaudeCliCommitMessageGenerator {
             .cloned()
             .unwrap_or_default();
         let models = crate::services::agent::catalog::standalone_generation_models(&provider);
-        let candidates = resolve_generation_candidates(&agents, &models, None);
+        let selection = request
+            .selection
+            .as_ref()
+            .and_then(GenerationSelection::candidate);
+        let candidates = resolve_generation_candidates(&agents, &models, selection.as_ref());
         if candidates.is_empty() {
             return Err(Error(
                 "No structured generation candidates available".into(),
@@ -59,11 +64,9 @@ impl CommitMessageGenerator for ClaudeCliCommitMessageGenerator {
         let deadline = Instant::now() + GENERATION_TIMEOUT;
         let mut last_error = None;
         for candidate in candidates {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
+            let Some(timeout) = attempt_timeout(deadline, Instant::now()) else {
                 break;
-            }
-            let timeout = remaining.min(CLI_TIMEOUT);
+            };
             match run_cli(
                 &request,
                 &provider,
@@ -77,6 +80,13 @@ impl CommitMessageGenerator for ClaudeCliCommitMessageGenerator {
         }
         Err(last_error.unwrap_or_else(|| Error("Structured generation timed out".into())))
     }
+}
+
+/// Each attempt may use the whole remaining shared deadline (upstream passes
+/// the remaining agent-response-loop timeout straight to the CLI).
+fn attempt_timeout(deadline: Instant, now: Instant) -> Option<Duration> {
+    let remaining = deadline.saturating_duration_since(now);
+    (!remaining.is_zero()).then_some(remaining)
 }
 
 fn run_cli(
@@ -97,7 +107,7 @@ fn run_cli(
     let executable = ClaudeCliLocator::with_executable(expand_tilde(&command[0]))
         .locate_with_env(&env)
         .map_err(|e| Error(e.to_string()))?;
-    let args = cli_args(&command[1..], model, thinking_option_id)?;
+    let args = cli_args(&request.cwd, &command[1..], model, thinking_option_id)?;
     let mut child_env: Vec<(&str, &str)> = paseo_agent::login_shell::child_env().collect();
     child_env.extend(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     let output = run_bounded(
@@ -123,10 +133,11 @@ fn run_cli(
         if envelope["is_error"] == true {
             return Err(invalid());
         }
-        return envelope["result"]
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(invalid);
+        let result = envelope["result"].as_str().ok_or_else(invalid)?;
+        // Treat an unparseable PR payload as a failed candidate so the
+        // fallback waterfall can try the next one.
+        parse_pr_text(result).ok_or_else(invalid)?;
+        return Ok(result.to_owned());
     }
     parse_result(&output.stdout)
 }
@@ -134,6 +145,7 @@ fn run_cli(
 /// One-shot CLI arguments with the same model/thinking conversion as
 /// `ClaudeModelSettings::apply_to_launch` (the interactive launch path).
 fn cli_args(
+    cwd: &Path,
     command_args: &[String],
     model: Option<&str>,
     thinking_option_id: Option<&str>,
@@ -141,7 +153,8 @@ fn cli_args(
     let mut options = ClaudeSessionOptions::default();
     ClaudeModelSettings {
         model: Some(model.unwrap_or("haiku").to_owned()),
-        thinking_option_id: thinking_option_id.map(str::to_owned),
+        thinking_option_id: normalize_generation_thinking_option_id(thinking_option_id)
+            .map(str::to_owned),
         ..Default::default()
     }
     .apply_to_launch(&mut options)
@@ -165,10 +178,6 @@ fn cli_args(
     if let Some(effort) = options.effort {
         args.push(format!("--effort={}", effort.as_str()));
     }
-    if !options.settings.is_empty() {
-        args.push("--settings".into());
-        args.push(Value::Object(options.settings.to_json_map()).to_string());
-    }
     args.extend(
         [
             "--tools",
@@ -179,7 +188,7 @@ fn cli_args(
         ]
         .map(String::from),
     );
-    Ok(args)
+    merge_command_settings(&args, cwd, &options.settings).map_err(|error| Error(error.to_string()))
 }
 
 const PR_CONTRACT: &str = "Write a pull request title and body for the changes below.";
@@ -191,6 +200,7 @@ pub(super) fn resolve_pr_text(
     base_ref: Option<&str>,
     generator: &dyn CommitMessageGenerator,
     home: &Path,
+    selection: Option<&GenerationSelection>,
 ) -> (String, String) {
     let title = title.map(str::trim).filter(|s| !s.is_empty());
     let body = body.map(str::trim).filter(|s| !s.is_empty());
@@ -205,6 +215,7 @@ pub(super) fn resolve_pr_text(
                         CommitMessageRequest {
                             cwd: git.cwd().to_owned(),
                             prompt,
+                            selection: selection.cloned(),
                         },
                         home,
                     )
@@ -278,9 +289,7 @@ fn pr_prompt(
         None,
     )
     .ok()?;
-    let config = std::fs::read(git.cwd().join("paseo.json"))
-        .ok()
-        .and_then(|data| serde_json::from_slice::<Value>(&data).ok());
+    let config = project_config(git);
     let override_style = config
         .as_ref()
         .and_then(|v| {
@@ -345,6 +354,18 @@ fn pr_prompt(
     Some(prompt)
 }
 
+/// Upstream reads `paseo.json` from the repository root (`resolveRepoRoot`),
+/// so a cwd inside a subdirectory still sees the project's instructions.
+fn project_config(git: &GitCli) -> Option<Value> {
+    let root = git
+        .stdout(&["rev-parse", "--show-toplevel"])
+        .map(std::path::PathBuf::from)
+        .filter(|root| !root.as_os_str().is_empty())
+        .unwrap_or_else(|| git.cwd().to_path_buf());
+    let data = std::fs::read(root.join("paseo.json")).ok()?;
+    serde_json::from_slice(&data).ok()
+}
+
 fn validate(text: &str) -> Result<String, Error> {
     let text = text.trim();
     if text.contains('\0') || !(1..=72).contains(&text.chars().count()) {
@@ -376,6 +397,7 @@ pub(super) fn resolve_commit_message(
     paths: Option<&[String]>,
     generator: &dyn CommitMessageGenerator,
     home: &Path,
+    selection: Option<GenerationSelection>,
 ) -> String {
     if let Some(text) = message.map(str::trim).filter(|s| !s.is_empty()) {
         return text.to_owned();
@@ -386,6 +408,7 @@ pub(super) fn resolve_commit_message(
                 CommitMessageRequest {
                     cwd: git.cwd().to_owned(),
                     prompt,
+                    selection: selection.clone(),
                 },
                 home,
             )
@@ -444,9 +467,7 @@ fn prompt_for_checkout(
             current
         });
     }
-    let config = std::fs::read(git.cwd().join("paseo.json"))
-        .ok()
-        .and_then(|data| serde_json::from_slice::<Value>(&data).ok());
+    let config = project_config(git);
     let style = config.as_ref().and_then(|v| {
         v.pointer("/metadataGeneration/commitMessage/instructions")?
             .as_str()
@@ -589,7 +610,8 @@ mod tests {
                 Some(" "),
                 None,
                 &Generate,
-                dir.path()
+                dir.path(),
+                None
             ),
             ("Title".into(), "Generated description".into())
         );
@@ -601,6 +623,7 @@ mod tests {
                 None,
                 &crate::integrations::OfflineCommitMessageGenerator,
                 dir.path(),
+                None,
             ),
             ("Update changes".into(), "Body".into())
         );
@@ -675,7 +698,9 @@ mod tests {
 
     #[test]
     fn cli_args_use_candidate_model_and_thinking() {
+        let dir = tempfile::tempdir().unwrap();
         let args = cli_args(
+            dir.path(),
             &["--extra".to_owned()],
             Some("claude-opus-5-5"),
             Some("low"),
@@ -692,7 +717,7 @@ mod tests {
         assert!(args.contains(&"--no-session-persistence".to_string()));
         assert!(args.contains(&"--output-format".to_string()));
 
-        let default_args = cli_args(&[], None, None).unwrap();
+        let default_args = cli_args(dir.path(), &[], None, None).unwrap();
         let model = default_args
             .iter()
             .position(|arg| arg == "--model")
@@ -704,10 +729,239 @@ mod tests {
                 .any(|arg| arg.starts_with("--thinking") || arg.starts_with("--effort"))
         );
 
-        let disabled = cli_args(&[], Some("claude-opus-5"), Some("off")).unwrap();
+        let disabled = cli_args(dir.path(), &[], Some("claude-opus-5"), Some("off")).unwrap();
         assert!(disabled.contains(&"--thinking=disabled".to_string()));
         assert!(!disabled.iter().any(|arg| arg.starts_with("--effort")));
-        assert!(cli_args(&[], Some("claude-opus-5-5"), Some("bogus")).is_err());
+        assert!(cli_args(dir.path(), &[], Some("claude-opus-5-5"), Some("off")).is_err());
+    }
+
+    #[test]
+    fn cli_args_ignore_unknown_generation_thinking_option() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = cli_args(dir.path(), &[], Some("claude-opus-5-5"), Some("bogus")).unwrap();
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg.starts_with("--thinking") || arg.starts_with("--effort"))
+        );
+    }
+
+    #[test]
+    fn cli_args_merge_existing_settings_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = cli_args(
+            dir.path(),
+            &["--settings".to_owned(), r#"{"a":1}"#.to_owned()],
+            Some("claude-opus-5-5"),
+            None,
+        )
+        .unwrap();
+        let settings_positions: Vec<_> = args
+            .iter()
+            .enumerate()
+            .filter(|(_, arg)| arg.as_str() == "--settings" || arg.starts_with("--settings="))
+            .collect();
+        assert_eq!(settings_positions.len(), 1, "{args:?}");
+        let index = settings_positions[0].0;
+        let value = args
+            .get(index + 1)
+            .map(String::as_str)
+            .or_else(|| args[index].strip_prefix("--settings="))
+            .expect("settings value");
+        let value: Value = serde_json::from_str(value).unwrap();
+        assert_eq!(value["a"], 1);
+        assert_eq!(value["fastMode"], false);
+    }
+
+    #[test]
+    fn attempt_timeout_uses_the_remaining_shared_deadline() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(120);
+        assert_eq!(
+            attempt_timeout(deadline, now),
+            Some(Duration::from_secs(120))
+        );
+        assert_eq!(attempt_timeout(now, now), None);
+    }
+
+    #[test]
+    fn pr_prompt_reads_paseo_json_from_repository_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("git")
+            .current_dir(dir.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::write(
+            dir.path().join("paseo.json"),
+            r#"{"metadataGeneration":{"pullRequest":{"instructions":"Use root PR style"}}}"#,
+        )
+        .unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let git = GitCli::new(&sub);
+        let prompt = pr_prompt(&git, None, Some("Use short titles")).unwrap();
+        assert!(prompt.contains("\n\nUse root PR style\n\n"), "{prompt}");
+        assert!(
+            prompt.contains(
+                "Additional host instructions (follow these too, unless the style above says otherwise):\nUse short titles"
+            ),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("Additional instructions:"));
+    }
+
+    #[test]
+    fn pr_generation_falls_back_when_first_result_is_invalid() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let counter = dir.path().join("calls");
+        let models_log = dir.path().join("models.log");
+        let claude_config = dir.path().join("claude-config");
+        std::fs::create_dir(&claude_config).unwrap();
+        let script = dir.path().join("fake-claude.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  printf '%s\n' '2.1.999 (Claude Code)'
+  exit 0
+fi
+model=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--model" ]; then model="$arg"; fi
+  prev="$arg"
+done
+printf '%s\n' "$model" >> "$FAKE_MODELS"
+n=0
+if [ -f "$FAKE_COUNTER" ]; then n=$(cat "$FAKE_COUNTER"); fi
+n=$((n + 1))
+echo "$n" > "$FAKE_COUNTER"
+if [ "$n" -eq 1 ]; then
+  printf '%s' '{"result":"{\"title\":\"Bad\",\"body\":\" \"}"}'
+else
+  printf '%s' '{"result":"{\"title\":\"Second title\",\"body\":\"Second body\"}"}'
+fi
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = serde_json::json!({
+            "agents": {
+                "providers": {
+                    "claude": {
+                        "command": [script.to_string_lossy()],
+                        "env": {
+                            "FAKE_COUNTER": counter.to_string_lossy(),
+                            "FAKE_MODELS": models_log.to_string_lossy(),
+                            "CLAUDE_CONFIG_DIR": claude_config.to_string_lossy()
+                        }
+                    }
+                },
+                "metadataGeneration": {
+                    "providers": [
+                        {"provider": "claude", "model": "claude-opus-5-5"},
+                        {"provider": "claude", "model": "claude-sonnet-5-5"}
+                    ]
+                }
+            }
+        });
+        std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+        let result = ClaudeCliCommitMessageGenerator
+            .generate_in_daemon(
+                CommitMessageRequest {
+                    cwd: dir.path().to_owned(),
+                    prompt: format!("{PR_CONTRACT}\n\nReturn JSON only"),
+                    selection: None,
+                },
+                dir.path(),
+            )
+            .unwrap();
+        assert_eq!(
+            parse_pr_text(&result),
+            Some(("Second title".into(), "Second body".into()))
+        );
+        assert_eq!(std::fs::read_to_string(&counter).unwrap().trim(), "2");
+        assert_eq!(
+            std::fs::read_to_string(&models_log)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            ["claude-opus-5-5", "claude-sonnet-5-5"]
+        );
+    }
+
+    #[test]
+    fn automatic_generation_falls_back_to_the_focused_selection() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("models.log");
+        let script = dir.path().join("fake-claude.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  printf '%s\n' '2.1.999 (Claude Code)'
+  exit 0
+fi
+model=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--model" ]; then model="$arg"; fi
+  prev="$arg"
+done
+printf '%s\n' "$model" >> "$FAKE_MODELS"
+if [ "$model" = "claude-haiku-5-5" ]; then
+  exit 1
+fi
+printf '%s' '{"result":"{\"message\":\"Use focused model\"}"}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let claude_config = dir.path().join("claude-config");
+        std::fs::create_dir(&claude_config).unwrap();
+        let config = serde_json::json!({
+            "agents": {
+                "providers": {
+                    "claude": {
+                        "command": [script.to_string_lossy()],
+                        "env": {
+                            "FAKE_MODELS": log.to_string_lossy(),
+                            "CLAUDE_CONFIG_DIR": claude_config.to_string_lossy()
+                        }
+                    }
+                }
+            }
+        });
+        std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+
+        let result = ClaudeCliCommitMessageGenerator
+            .generate_in_daemon(
+                CommitMessageRequest {
+                    cwd: dir.path().to_owned(),
+                    prompt: "Write a concise git commit message".into(),
+                    selection: Some(GenerationSelection {
+                        provider: "claude".into(),
+                        model: Some("claude-opus-5-5".into()),
+                        thinking_option_id: Some("high".into()),
+                    }),
+                },
+                dir.path(),
+            )
+            .unwrap();
+        assert_eq!(result, "Use focused model");
+        let models = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            models.lines().collect::<Vec<_>>(),
+            ["claude-haiku-5-5", "claude-opus-5-5"]
+        );
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Short-lived, tool-free Claude sessions for structured metadata.
 use crate::{
     CLAUDE_MODEL_MANIFEST, ClaudeAgentSession, ClaudeCliLauncher, ClaudeError, ClaudeModelSettings,
-    ClaudeSessionOptions,
+    ClaudeSessionOptions, normalize_generation_thinking_option_id,
 };
 use paseo_protocol::structured_response::{base_prompt, extract, retry_prompt, validate};
 use paseo_protocol::{AgentStreamEvent, AgentTimelineItem};
@@ -103,7 +103,8 @@ async fn run(request: StructuredGenerationRequest) -> Result<Value, StructuredGe
     };
     ClaudeModelSettings {
         model: model.or_else(|| preferred_metadata_model().map(str::to_owned)),
-        thinking_option_id,
+        thinking_option_id: normalize_generation_thinking_option_id(thinking_option_id.as_deref())
+            .map(str::to_owned),
         ..Default::default()
     }
     .apply_to_launch(&mut options)?;

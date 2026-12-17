@@ -816,6 +816,18 @@ fn search_unanchored(
     })
 }
 
+/// Upstream `resolveThinkingConfig` ignores thinking option ids it does not
+/// recognize and launches without thinking or effort. Generation paths use
+/// this to drop unknown ids before [`ClaudeModelSettings::apply_to_launch`].
+/// `off` is kept so an unsupported model still fails validation as upstream.
+pub fn normalize_generation_thinking_option_id(value: Option<&str>) -> Option<&str> {
+    let value = value.filter(|id| !id.is_empty() && *id != "default")?;
+    (value == CLAUDE_DISABLED_THINKING_OPTION_ID
+        || value == CLAUDE_ULTRACODE_THINKING_OPTION_ID
+        || ClaudeEffortLevel::parse(value).is_some())
+    .then_some(value)
+}
+
 /// A Claude agent's model/thinking/option state, resolved to SDK launch
 /// options and live flag settings the way upstream's Claude provider does.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

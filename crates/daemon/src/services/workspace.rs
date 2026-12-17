@@ -690,8 +690,16 @@ async fn run_create_request(
                     inner: inner.clone(),
                 };
                 let worktree = matches!(payload.source, WorkspaceCreateSource::Worktree { .. });
+                let selection = agents
+                    .focused_generation_selection(&ctx, &descriptor.workspace_directory)
+                    .await;
                 publisher
-                    .schedule_naming(&descriptor.id, naming::Seed::workspace(&payload), worktree)
+                    .schedule_naming(
+                        &descriptor.id,
+                        naming::Seed::workspace(&payload),
+                        worktree,
+                        selection,
+                    )
                     .await;
                 if worktree {
                     publisher.schedule_worktree_setup(&descriptor.id).await;

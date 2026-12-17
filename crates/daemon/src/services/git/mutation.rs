@@ -91,6 +91,7 @@ pub(crate) fn commit_changes(
     paths: Option<&[String]>,
     generator: &dyn crate::integrations::CommitMessageGenerator,
     home: &Path,
+    selection: Option<crate::integrations::GenerationSelection>,
 ) -> Result<(), CheckoutError> {
     if let Some(paths) = paths {
         if paths.is_empty() {
@@ -114,8 +115,9 @@ pub(crate) fn commit_changes(
         .stdout(&["rev-parse", "--show-toplevel"])
         .ok_or_else(|| not_git_repo(cwd))?;
     let git = GitCli::new(Path::new(&root));
-    let message =
-        super::commit_message::resolve_commit_message(&git, message, paths, generator, home);
+    let message = super::commit_message::resolve_commit_message(
+        &git, message, paths, generator, home, selection,
+    );
     let message = message.as_str();
     if let Some(paths) = paths {
         // A filename can itself contain Git pathspec magic or wildcards.

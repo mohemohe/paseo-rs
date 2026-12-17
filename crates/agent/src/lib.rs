@@ -50,7 +50,7 @@ pub use error::{ClaudeControlError, ClaudeError, ClaudeProtocolError};
 pub use launch::{
     ClaudeCliLauncher, ClaudeCommandSpec, ClaudeEffortLevel, ClaudeFlagSettings,
     ClaudePermissionMode, ClaudeSessionOptions, ClaudeSessionSelection, ClaudeThinkingConfig,
-    ClaudeThinkingDisplay,
+    ClaudeThinkingDisplay, merge_command_settings,
 };
 pub use locator::{ClaudeCliLocator, ClaudeCliProbe, probe_executable_version};
 pub use models::{
@@ -60,8 +60,8 @@ pub use models::{
     ClaudeModelSettings, claude_context_window_max_tokens, claude_manifest_models,
     claude_model_supports_fast_mode, claude_model_supports_ultracode, claude_option_controls,
     normalize_claude_manifest_model_id, normalize_claude_runtime_model_id,
-    parse_claude_code_version, resolve_claude_disabled_thinking_for_model,
-    supports_independent_claude_ultracode,
+    normalize_generation_thinking_option_id, parse_claude_code_version,
+    resolve_claude_disabled_thinking_for_model, supports_independent_claude_ultracode,
 };
 pub use paseo_protocol::AgentRewindMode;
 pub use persisted_sessions::{

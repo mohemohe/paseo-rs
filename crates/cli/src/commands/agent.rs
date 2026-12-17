@@ -18,7 +18,7 @@ use paseo_protocol::{
 
 use super::agent_support::{
     KeyValueKind, append_activity, format_recent_activity, parse_key_values, parse_timeout_option,
-    permission_message, read_run_images, read_send_images, render_status_json,
+    permission_message, read_run_images, read_send_images, render_status_json, render_status_yaml,
     resolve_provider_model, validate_thinking, wait_timeout_message,
 };
 use crate::client::{DEFAULT_REQUEST_TIMEOUT, DaemonClient, Liveness, new_request_id};
@@ -1850,6 +1850,13 @@ fn print_status_result(
         println!(
             "{}",
             render_status_json(agent_id, status, message, behavior)
+        );
+        return Ok(());
+    }
+    if options.format == OutputFormat::Yaml && !options.quiet {
+        print!(
+            "{}",
+            render_status_yaml(agent_id, status, message, behavior)?
         );
         return Ok(());
     }
