@@ -663,6 +663,7 @@ pub struct EditorTarget {
 #[derive(Clone, Debug)]
 pub(crate) enum PeerLookup {
     Pending,
+    Failed,
     Resolved(Option<Box<HistoryEntry>>),
 }
 
@@ -1554,7 +1555,9 @@ pub struct State {
     pub(crate) daemon_action: DaemonAction,
     /// Set by the restart acknowledgement while waiting for a fresh handshake.
     pub(crate) restart_deadline: Option<std::time::Instant>,
-    pub(crate) provider_generation: u64,
+    pub(crate) provider_generation: Cell<u64>,
+    /// Pending writes by host. The flag records reads sent before acknowledgement.
+    pub(crate) provider_writes: std::cell::RefCell<BTreeMap<String, bool>>,
     pub(crate) provider_settings: ProviderSettings,
     pub host_providers: Option<Result<Vec<HostProviderView>, String>>,
     pub(crate) editor_icons: BTreeMap<String, rune::Image>,
@@ -1973,7 +1976,8 @@ impl Default for State {
             confirm_restart: false,
             daemon_action: DaemonAction::Idle,
             restart_deadline: None,
-            provider_generation: 0,
+            provider_generation: Cell::new(0),
+            provider_writes: Default::default(),
             provider_settings: ProviderSettings::default(),
             host_providers: None,
             editor_icons: BTreeMap::new(),
@@ -5091,11 +5095,23 @@ pub(crate) fn supports_daemon_update(state: &State) -> bool {
 }
 
 pub(crate) fn send_host_command(state: &State, command: BridgeCommand) -> bool {
-    state.is_connected()
+    let write = match &command {
+        BridgeCommand::PatchHostProviders { server_id, .. }
+        | BridgeCommand::RefreshHostProvider { server_id, .. } => Some(server_id.clone()),
+        _ => None,
+    };
+    let sent = state.is_connected()
         && state
             .bridge_commands
             .as_ref()
-            .is_some_and(|commands| commands.send(command).is_ok())
+            .is_some_and(|commands| commands.send(command).is_ok());
+    if sent && let Some(server_id) = write {
+        state
+            .provider_generation
+            .set(state.provider_generation.get() + 1);
+        state.provider_writes.borrow_mut().insert(server_id, false);
+    }
+    sent
 }
 
 pub(crate) fn request_daemon_restart(state: &mut State, kill_terminals: bool) {
@@ -5163,12 +5179,18 @@ impl ProviderSettings {
 
 pub(crate) fn request_host_providers(state: &mut State) {
     state.provider_settings = ProviderSettings::default();
+    state.provider_settings.busy = state
+        .settings_target_server_id()
+        .is_some_and(|id| state.provider_writes.borrow().contains_key(id));
     state.host_providers = None;
     load_host_providers(state);
 }
 
 /// Reconnects keep the editor for the current host. Host switches reset it separately.
 pub(crate) fn refresh_host_providers(state: &mut State) {
+    if state.provider_settings.awaiting_refresh {
+        *state.provider_generation.get_mut() += 1;
+    }
     if state.managed_host.is_some() {
         state.request_remote_settings(None);
     }
@@ -5176,11 +5198,14 @@ pub(crate) fn refresh_host_providers(state: &mut State) {
 }
 
 pub(crate) fn fetch_host_providers(state: &State, server_id: String) -> bool {
+    if let Some(read_pending) = state.provider_writes.borrow_mut().get_mut(&server_id) {
+        *read_pending = true;
+    }
     send_host_command(
         state,
         BridgeCommand::FetchHostProviders {
             server_id,
-            generation: state.provider_generation,
+            generation: state.provider_generation.get(),
         },
     )
 }

@@ -761,7 +761,7 @@ fn lookup_peer(state: &State, server: &str, id: &str) -> Option<crate::state::Hi
     let key = (server.to_owned(), id.to_owned());
     if let Some(lookup) = cache.get(&key) {
         return match lookup {
-            PeerLookup::Pending => None,
+            PeerLookup::Pending | PeerLookup::Failed => None,
             PeerLookup::Resolved(row) => row.as_deref().cloned(),
         };
     }

@@ -3063,6 +3063,80 @@ fn hosts_button_add_opens_form() {
 }
 
 #[test]
+fn t3_provider_save_stays_locked_across_reconnect() {
+    use crate::bridge::BridgeEvent;
+    use crate::state::ConnectionStatus;
+    let mut state = State::default();
+    crate::scenes::provider_detail_scene(&mut state);
+    let (tx, commands) = std::sync::mpsc::channel();
+    let (events, incoming) = std::sync::mpsc::channel();
+    state.live_mode = true;
+    state.bridge_commands = Some(tx);
+    state.bridge_events = Some(incoming);
+    state.provider_settings.model_id = rune::TextEdit::new("saved");
+    let connected = state.connection.clone();
+    let original = state.provider_settings.config.clone().unwrap();
+    let entries = state.host_providers.clone().unwrap();
+    let snapshot = |generation, config| BridgeEvent::HostProviders {
+        server_id: "demo".into(),
+        generation,
+        entries: entries.clone(),
+        config: Ok(config),
+    };
+    let fetch = || {
+        commands
+            .try_iter()
+            .find_map(|command| match command {
+                BridgeCommand::FetchHostProviders { generation, .. } => Some(generation),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert!(crate::state::fetch_host_providers(&state, "demo".into()));
+    let old = fetch();
+    let mut rt = Runtime::new(state, crate::view, (1280., 1100.), Env::new(true, 1.));
+    let deliver = |rt: &mut Runtime<State>, event| {
+        events.send(event).unwrap();
+        rt.update(|state, tx| {
+            crate::live::poll(state, 0.0, tx);
+        });
+    };
+    rt.frame(0.0);
+    rt.click("add-model");
+    assert!(rt.state.provider_settings.busy);
+    assert!(crate::state::fetch_host_providers(&rt.state, "demo".into()));
+    let dispatched = fetch();
+    deliver(
+        &mut rt,
+        BridgeEvent::ConnectionChanged(ConnectionStatus::Disconnected {
+            reason: "lost".into(),
+        }),
+    );
+    assert!(rt.state.provider_settings.busy);
+    assert!(dispatched > old);
+    deliver(&mut rt, BridgeEvent::ConnectionChanged(connected));
+    let reconnected = fetch();
+    assert!(reconnected > dispatched);
+    deliver(&mut rt, snapshot(old, original.clone()));
+    assert!(rt.state.provider_settings.busy);
+    let saved = serde_json::json!({"studio":{"additionalModels":[{"id":"saved","label":"Saved"}]}});
+    deliver(
+        &mut rt,
+        BridgeEvent::HostProviderChange {
+            server_id: "demo".into(),
+            result: Ok(Some(saved.clone())),
+            removed: false,
+        },
+    );
+    deliver(&mut rt, snapshot(reconnected, original));
+    assert!(rt.state.provider_settings.busy);
+    assert_eq!(rt.state.provider_settings.config.as_ref(), Some(&saved));
+    deliver(&mut rt, snapshot(fetch(), saved.clone()));
+    assert!(!rt.state.provider_settings.busy);
+    assert_eq!(rt.state.provider_settings.config, Some(saved));
+}
+
+#[test]
 fn t3_provider_push_cannot_finish_save() {
     use crate::bridge::BridgeEvent;
     let mut state = State::default();
@@ -3327,6 +3401,15 @@ fn f4_archived_peer_without_history() {
 
 #[test]
 fn remote_peer_fetches_metadata_without_schedules() {
+    check_remote_peer(false);
+}
+
+#[test]
+fn remote_peer_retries_once_when_worker_returns() {
+    check_remote_peer(true);
+}
+
+fn check_remote_peer(interrupted: bool) {
     use crate::bridge::BridgeEvent;
     use crate::state::{TimelineEntry, TimelineKind};
 
@@ -3376,6 +3459,57 @@ fn remote_peer_fetches_metadata_without_schedules() {
         reads(),
         [("remote".to_string(), "agent-review".to_string())]
     );
+    if interrupted {
+        rt.update(|state, _| {
+            state
+                .server_info
+                .as_mut()
+                .unwrap()
+                .features
+                .insert("connectedHosts".into());
+        });
+        sender
+            .send(BridgeEvent::PeerFetchFailed {
+                server_id: "remote".into(),
+                agent_id: "agent-review".into(),
+            })
+            .unwrap();
+        let mut worker = rt.state.connected_hosts[0].clone();
+        use paseo_protocol::HostStatus::{Offline, Online};
+        for (status, retry) in [
+            (Online, false),
+            (Online, false),
+            (Offline, false),
+            (Online, true),
+            (Online, false),
+        ] {
+            worker.status = status;
+            sender
+                .send(BridgeEvent::ConnectedHosts {
+                    server_id: "here".into(),
+                    result: Ok(paseo_protocol::HostDirectory {
+                        self_host: paseo_protocol::HostDirectorySelf {
+                            server_id: "here".into(),
+                            label: "Manager".into(),
+                        },
+                        hosts: vec![worker.clone()],
+                    }),
+                })
+                .unwrap();
+            rt.update(|state, tx| {
+                crate::live::poll(state, 0.0, tx);
+            });
+            rt.frame(0.01);
+            if retry {
+                assert_eq!(
+                    reads(),
+                    [("remote".to_string(), "agent-review".to_string())]
+                );
+            } else {
+                assert!(reads().is_empty());
+            }
+        }
+    }
     let mut row = history_fixture("agent-review");
     row.archived = false;
     row.title = "Remote sender".into();

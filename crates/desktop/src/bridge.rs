@@ -2512,6 +2512,10 @@ pub enum BridgeEvent {
     WorkspaceCreateFailed {
         message: String,
     },
+    PeerFetchFailed {
+        server_id: String,
+        agent_id: String,
+    },
     PeerFetched {
         server_id: String,
         agent_id: String,
@@ -7395,10 +7399,11 @@ async fn run_connected(
                                 let events = events.clone();
                                 let waker = waker.clone();
                                 cache.host_tasks.spawn(async move {
-                                    let row = remote_peer(&connector, &server_id, &agent_id).await;
-                                    emit(&events, &waker, BridgeEvent::PeerFetched {
-                                        server_id, agent_id, row,
-                                    });
+                                    let event = match remote_peer(&connector, &server_id, &agent_id).await {
+                                        Ok(row) => BridgeEvent::PeerFetched { server_id, agent_id, row },
+                                        Err(()) => BridgeEvent::PeerFetchFailed { server_id, agent_id },
+                                    };
+                                    emit(&events, &waker, event);
                                 });
                                 continue;
                             }
@@ -11716,23 +11721,23 @@ async fn remote_peer(
     connector: &ComposerConnector,
     server_id: &str,
     agent_id: &str,
-) -> Option<Box<HistoryEntry>> {
-    let mut client = host_client(connector, server_id).await.ok()?;
+) -> Result<Option<Box<HistoryEntry>>, ()> {
+    let mut client = host_client(connector, server_id).await.map_err(|_| ())?;
     if client.server_info().server_id.as_str() != server_id {
-        return None;
+        return Err(());
     }
     let request_id = new_request_id();
     let message = SessionInboundMessage::FetchAgent {
         request_id: request_id.clone(),
         agent_id: agent_id.to_owned(),
     };
-    match client.request(message, &request_id).await.ok()? {
+    match client.request(message, &request_id).await.map_err(|_| ())? {
         SessionOutboundMessage::FetchAgentResponse { payload }
             if payload.request_id == request_id =>
         {
-            peer_row(&payload, agent_id, false)
+            Ok(peer_row(&payload, agent_id, false))
         }
-        _ => None,
+        _ => Err(()),
     }
 }
 
