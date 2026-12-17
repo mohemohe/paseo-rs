@@ -315,7 +315,7 @@ impl ChangeRequestFetcher for ForgeChangeRequests {
         let url = cr.url.clone();
         match cr.forge.as_str() {
             "github" => self.github.fetch_known(url, seen),
-            "gitlab" => Box::pin(async move { gitlab::fetch(&self.glab, &url).await }),
+            "gitlab" => Box::pin(async move { gitlab::fetch(&self.glab, &url, seen).await }),
             "gitea" | "forgejo" | "codeberg" => {
                 Box::pin(async move { gitea::fetch(&self.tea, &url).await })
             }
@@ -990,4 +990,13 @@ esac
             "github.com graphql\ngit.corp --hostname\ngit.corp graphql\ngit.corp rate_limit\n"
         );
     }
+}
+
+#[cfg(all(test, unix))]
+fn fake_cli(dir: &Path, script: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("forge");
+    std::fs::write(&path, format!("#!/bin/sh\n{script}")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
 }
