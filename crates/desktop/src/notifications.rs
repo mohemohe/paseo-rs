@@ -2,16 +2,117 @@
 use crate::bridge::{AttentionClear, BridgeCommand};
 use crate::i18n::tr;
 use crate::locale_time::iso8601_now;
-use crate::state::{ActiveTab, Page, State};
+use crate::state::{ActiveTab, Page, State, host_id};
 use paseo_protocol::{
     AgentAttentionRequiredPayload, AttentionReason, ClientDeviceType, ClientHeartbeatPayload,
     OptionalNullable, PluginNotificationPayload, TerminalAttentionReason,
     TerminalAttentionRequiredPayload,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const INTERVAL: Duration = Duration::from_secs(15);
+
+/// The agent a notification click should open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NotificationTarget {
+    pub server_id: String,
+    pub agent_id: String,
+}
+
+const SERVER_ID_KEY: &str = "serverId";
+const AGENT_ID_KEY: &str = "agentId";
+
+fn user_info_field<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    pairs
+        .iter()
+        .find(|(candidate, _)| candidate == key)
+        .map(|(_, value)| value.trim())
+        .filter(|value| !value.is_empty())
+}
+
+/// Parses the `userInfo` dictionary of a clicked notification into its navigation target.
+pub(crate) fn parse_target_user_info(pairs: &[(String, String)]) -> Option<NotificationTarget> {
+    Some(NotificationTarget {
+        server_id: user_info_field(pairs, SERVER_ID_KEY)?.to_owned(),
+        agent_id: user_info_field(pairs, AGENT_ID_KEY)?.to_owned(),
+    })
+}
+
+/// Clicks received from the native notification delegate, waiting for the UI thread.
+static PENDING_CLICKS: Mutex<VecDeque<NotificationTarget>> = Mutex::new(VecDeque::new());
+static CLICK_WAKER: Mutex<Option<rune::Waker>> = Mutex::new(None);
+
+pub(crate) fn set_click_waker(waker: rune::Waker) {
+    *CLICK_WAKER.lock().unwrap_or_else(|e| e.into_inner()) = Some(waker);
+}
+
+/// Records a click on the notification delegate's queue and wakes the UI thread.
+pub(crate) fn clicked_pairs(pairs: &[(String, String)]) {
+    let Some(target) = parse_target_user_info(pairs) else {
+        return;
+    };
+    PENDING_CLICKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back(target);
+    let waker = {
+        CLICK_WAKER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    };
+    if let Some(waker) = waker {
+        waker();
+    }
+}
+
+/// Applies queued notification clicks on the UI thread, activating the window and requesting
+/// navigation through the deep-link resolver.
+pub(crate) fn drain_click(state: &mut State, tx: &mut rune::Tx) -> bool {
+    if !matches!(state.attention.sink, Sink::Targeted(_)) {
+        return false;
+    }
+    let latest = {
+        let mut clicks = PENDING_CLICKS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut latest = None;
+        while let Some(target) = clicks.pop_front() {
+            latest = Some(target);
+        }
+        latest
+    };
+    let Some(target) = latest else {
+        return false;
+    };
+    state.pending_agent_link = Some(crate::internal_link::AgentLink {
+        server_id: target.server_id,
+        agent_id: target.agent_id,
+    });
+    if let Some(key) = tx.window_key() {
+        tx.focus_window(key.to_owned());
+    }
+    true
+}
+
+#[derive(Clone, Copy)]
+enum Sink {
+    Silent,
+    #[cfg(debug_assertions)]
+    Legacy(fn(&str, &str)),
+    Targeted(fn(&str, &str, Option<&NotificationTarget>)),
+}
+
+impl Sink {
+    fn send(self, title: &str, body: &str, target: Option<&NotificationTarget>) {
+        match self {
+            Self::Silent => {}
+            #[cfg(debug_assertions)]
+            Self::Legacy(sink) => sink(title, body),
+            Self::Targeted(sink) => sink(title, body, target),
+        }
+    }
+}
 
 pub(crate) struct Attention {
     visible: bool,
@@ -24,7 +125,7 @@ pub(crate) struct Attention {
     next: Option<Instant>,
     clearing: HashSet<String>,
     notified: HashMap<String, i64>,
-    sink: fn(&str, &str),
+    sink: Sink,
 }
 
 impl Default for Attention {
@@ -41,14 +142,16 @@ impl Default for Attention {
             next: None,
             clearing: HashSet::new(),
             notified: HashMap::new(),
-            sink: |_, _| {},
+            sink: Sink::Silent,
         }
     }
 }
 
 impl Attention {
     pub(crate) fn enable_os_notifications(&mut self) {
-        self.sink = post;
+        self.sink = Sink::Targeted(post);
+        #[cfg(all(target_os = "macos", not(test)))]
+        macos::prepare();
     }
     pub(crate) fn activity(&mut self) {
         self.last_activity = iso8601_now();
@@ -183,7 +286,7 @@ pub(crate) fn cleared(state: &mut State, id: &str, result: Result<AttentionClear
 impl State {
     #[doc(hidden)]
     pub fn set_test_notification_sink(&mut self, sink: fn(&str, &str)) {
-        self.attention.sink = sink;
+        self.attention.sink = Sink::Legacy(sink);
     }
 }
 
@@ -194,7 +297,10 @@ pub(crate) fn deliver_terminal(state: &State, payload: &TerminalAttentionRequire
         TerminalAttentionReason::Finished => prefs.events.terminal_finished,
     };
     if payload.should_notify && prefs.enabled && enabled {
-        (state.attention.sink)(&payload.title, &payload.body);
+        state
+            .attention
+            .sink
+            .send(&payload.title, &payload.body, None);
     }
 }
 
@@ -205,7 +311,10 @@ pub(crate) fn deliver_plugin(state: &State, payload: &PluginNotificationPayload)
         && prefs.plugins.enabled
         && !prefs.plugins.muted.contains(&payload.plugin_id)
     {
-        (state.attention.sink)(&payload.title, &payload.body);
+        state
+            .attention
+            .sink
+            .send(&payload.title, &payload.body, None);
     }
 }
 
@@ -246,6 +355,10 @@ pub(crate) fn deliver(state: &mut State, payload: &AgentAttentionRequiredPayload
     let Some(time) = crate::sidebar_model::iso_millis(&payload.timestamp) else {
         return;
     };
+    let target = host_id(state).map(|server_id| NotificationTarget {
+        server_id: server_id.to_owned(),
+        agent_id: payload.agent_id.clone(),
+    });
     let a = &mut state.attention;
     if a.notified
         .get(&payload.agent_id)
@@ -258,11 +371,29 @@ pub(crate) fn deliver(state: &mut State, payload: &AgentAttentionRequiredPayload
         .notification
         .as_ref()
         .map_or(fallback, |n| (n.title.as_str(), n.body.as_str()));
-    (a.sink)(title, body);
+    a.sink.send(title, body, target.as_ref());
 }
 
 #[cfg(all(target_os = "macos", not(test)))]
-fn post(title: &str, body: &str) {
+#[allow(unsafe_code)]
+mod macos;
+
+#[cfg(all(target_os = "macos", not(test)))]
+fn post(title: &str, body: &str, target: Option<&NotificationTarget>) {
+    let title = title.to_owned();
+    let body = body.to_owned();
+    let target = target.cloned();
+    let _ = std::thread::Builder::new()
+        .name("desktop-notification".into())
+        .spawn(move || {
+            if !macos::post(&title, &body, target.as_ref()) {
+                post_osascript(&title, &body);
+            }
+        });
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+fn post_osascript(title: &str, body: &str) {
     let title = title.to_owned();
     let body = body.to_owned();
     let _ = std::thread::Builder::new()
@@ -285,7 +416,7 @@ fn post(title: &str, body: &str) {
 }
 
 #[cfg(any(not(target_os = "macos"), test))]
-fn post(_: &str, _: &str) {}
+fn post(_: &str, _: &str, _: Option<&NotificationTarget>) {}
 
 #[cfg(test)]
 mod tests {
@@ -446,9 +577,10 @@ mod tests {
         use std::sync::Mutex;
         static MESSAGES: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let mut state = State::default();
-        state.attention.sink = |title, body| {
+        state.attention.sink = Sink::Targeted(|title, body, target| {
+            assert!(target.is_none());
             MESSAGES.lock().unwrap().push(format!("{title}/{body}"));
-        };
+        });
         let mut payload: TerminalAttentionRequiredPayload =
             serde_json::from_value(serde_json::json!({
                 "terminalId": "term", "cwd": "/work", "reason": "needs_input",
@@ -479,9 +611,10 @@ mod tests {
         use std::sync::Mutex;
         static MESSAGES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
         let mut state = State::default();
-        state.attention.sink = |title, body| {
+        state.attention.sink = Sink::Targeted(|title, body, target| {
+            assert!(target.is_none());
             MESSAGES.lock().unwrap().push((title.into(), body.into()));
-        };
+        });
         let mut payload: PluginNotificationPayload = serde_json::from_value(serde_json::json!({
             "pluginId": "example", "notificationId": "1", "title": " Hello ",
             "body": "本文", "shouldNotify": true
@@ -513,8 +646,9 @@ mod tests {
         let mut state = State::default();
         state.settings.notifications.enabled = true;
         state.settings.notifications.events.agent_finished = true;
-        state.attention.sink =
-            |title, body| MESSAGES.lock().unwrap().push((title.into(), body.into()));
+        state.attention.sink = Sink::Targeted(|title, body, _| {
+            MESSAGES.lock().unwrap().push((title.into(), body.into()));
+        });
         let mut event: AgentAttentionRequiredPayload = serde_json::from_value(serde_json::json!({
             "agentId": state.selected_agent, "reason":"finished","timestamp":"2026-12-14T12:00:00Z","shouldNotify":true,
             "notification":{"title":"title","body":"body","data":{"agentId":state.selected_agent,"serverId":"s","reason":"finished"}}
@@ -543,5 +677,113 @@ mod tests {
                 ("エージェントが完了しました".into(), "完了しました".into())
             ]
         );
+    }
+
+    #[test]
+    fn agent_attention_delivery_targets_clickable_agent() {
+        use std::sync::Mutex;
+        static MESSAGES: Mutex<Vec<(String, String, Option<NotificationTarget>)>> =
+            Mutex::new(Vec::new());
+        let mut state = State::default();
+        state.settings.notifications.enabled = true;
+        state.settings.notifications.events.agent_finished = true;
+        state.server_info = Some(crate::state::ServerInfoView {
+            server_id: "host".into(),
+            ..Default::default()
+        });
+        state.attention.sink = Sink::Targeted(|title, body, target| {
+            MESSAGES
+                .lock()
+                .unwrap()
+                .push((title.into(), body.into(), target.cloned()));
+        });
+        let event: AgentAttentionRequiredPayload = serde_json::from_value(serde_json::json!({
+            "agentId": "agent-x", "reason": "finished",
+            "timestamp": "2026-12-14T12:00:00Z", "shouldNotify": true
+        }))
+        .unwrap();
+        deliver(&mut state, &event);
+        assert_eq!(
+            *MESSAGES.lock().unwrap(),
+            [(
+                "エージェントが完了しました".into(),
+                "完了しました".into(),
+                Some(NotificationTarget {
+                    server_id: "host".into(),
+                    agent_id: "agent-x".into(),
+                })
+            )]
+        );
+    }
+
+    #[test]
+    fn parses_click_user_info_target() {
+        let pair = |key: &str, value: &str| (key.to_owned(), value.to_owned());
+        assert_eq!(
+            parse_target_user_info(&[
+                pair("extra", "ignored"),
+                pair("agentId", " agent-a "),
+                pair("serverId", " host "),
+            ]),
+            Some(NotificationTarget {
+                server_id: "host".into(),
+                agent_id: "agent-a".into(),
+            })
+        );
+        for pairs in [
+            vec![],
+            vec![pair("serverId", "host")],
+            vec![pair("agentId", "agent-a")],
+            vec![pair("serverId", " "), pair("agentId", "agent-a")],
+            vec![pair("serverId", "host"), pair("agentId", "")],
+            vec![pair("other", "value")],
+        ] {
+            assert_eq!(parse_target_user_info(&pairs), None, "{pairs:?}");
+        }
+    }
+
+    #[test]
+    fn queued_notification_click_navigates_to_agent() {
+        PENDING_CLICKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        clicked_pairs(&[
+            ("serverId".into(), "host".into()),
+            ("agentId".into(), "agent-review".into()),
+        ]);
+        let mut state = State::default();
+        state.attention.enable_os_notifications();
+        state.server_info = Some(crate::state::ServerInfoView {
+            server_id: "host".into(),
+            ..Default::default()
+        });
+        state.directory_loaded = true;
+        state.page = Page::History;
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::view,
+            (1280.0, 800.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.update(|state, tx| {
+            assert!(drain_click(state, tx));
+        });
+        assert_eq!(
+            rt.state.pending_agent_link,
+            Some(crate::internal_link::AgentLink {
+                server_id: "host".into(),
+                agent_id: "agent-review".into(),
+            })
+        );
+        clicked_pairs(&[("serverId".into(), "host".into())]);
+        rt.update(|state, tx| {
+            assert!(!drain_click(state, tx));
+        });
+        crate::internal_link::resolve(&mut rt.state);
+        assert_eq!(rt.state.page, Page::Workspace);
+        assert_eq!(rt.state.selected_workspace, "ws-paseo");
+        assert_eq!(rt.state.selected_agent, "agent-review");
+        assert!(rt.state.pending_agent_link.is_none());
     }
 }

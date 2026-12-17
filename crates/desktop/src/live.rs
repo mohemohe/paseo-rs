@@ -59,6 +59,7 @@ pub(crate) fn setup(state: &mut State, waker: Waker) {
     }
     state.enter_live_mode();
     state.attention.enable_os_notifications();
+    crate::notifications::set_click_waker(waker.clone());
     state.compose.set_waker(waker.clone());
     state.editors.clear();
     state.preferred_editor = None;
@@ -146,6 +147,7 @@ fn browser_host_availability_is_per_window() {
 pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
     state.prune_workspace_browsers(true);
     let mut changed = composer::poll_lightbox(&mut state.compose);
+    changed |= crate::notifications::drain_click(state, tx);
     let (expired, next_load) = state.poll_browser_loads();
     changed |= expired;
     if let Some(remaining) = next_load {
