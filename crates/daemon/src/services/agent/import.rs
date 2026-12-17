@@ -163,6 +163,9 @@ async fn import_serialized(
     }
     let target = import_workspace::resolve(
         &inner.workspace_updates,
+        &AgentService {
+            inner: inner.clone(),
+        },
         &input.cwd,
         input.workspace_id.as_deref(),
         input.new_workspace,
@@ -174,8 +177,8 @@ async fn import_serialized(
         inner.clone(),
         input,
         &id,
-        &target.cwd,
-        &target.workspace_id,
+        &target,
+        archived.is_some_and(|r| r.archived_at.as_option().is_some()),
         root,
     )
     .await;
@@ -206,12 +209,21 @@ async fn register(
     inner: Arc<AgentServiceInner>,
     input: Import,
     id: &str,
-    cwd: &str,
-    workspace_id: &str,
+    target: &import_workspace::Target<'_>,
+    was_archived: bool,
     root: PathBuf,
 ) -> Result<(StoredAgentRecord, u64), String> {
     let matches = matches_for(&inner, &input.handle).await?;
-    if matches.iter().any(|r| r.archived_at.as_option().is_none()) {
+    let cwd = target.cwd.as_str();
+    let workspace_id = target.workspace_id.as_str();
+    // Directory recovery may have just activated the session being reimported.
+    if matches.iter().any(|r| {
+        r.archived_at.as_option().is_none()
+            && !(target.recovered
+                && was_archived
+                && r.id == id
+                && r.workspace_id.as_deref() == Some(workspace_id))
+    }) {
         return Err(format!(
             "Provider session is already imported: {}",
             input.handle

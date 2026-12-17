@@ -23,12 +23,13 @@ fn main() -> ExitCode {
         Ok(matches) => matches,
         Err(error) => {
             let _ = error.print();
-            return ExitCode::from(error.exit_code() as u8);
+            return ExitCode::from(u8::from(error.exit_code() != 0));
         }
     };
     let output = match resolve_output(&matches) {
         Ok(output) => output,
         Err(error) => {
+            set_output_options(output_flags(&matches));
             print_error(&error, OutputFormat::Table);
             return ExitCode::FAILURE;
         }
@@ -64,7 +65,8 @@ async fn dispatch(matches: &ArgMatches, global: &GlobalOptions) -> Result<(), Cl
     match matches.subcommand() {
         Some(("agent", submatches)) => commands::agent::run(submatches, global).await,
         Some((
-            name @ ("ls" | "run" | "send" | "wait" | "stop" | "inspect" | "logs" | "attach"),
+            name @ ("ls" | "import" | "run" | "send" | "wait" | "stop" | "inspect" | "logs"
+            | "attach"),
             args,
         )) => commands::agent::run_shortcut(name, args, global).await,
         Some(("daemon", submatches)) => commands::daemon::run(submatches, global).await,
@@ -92,9 +94,17 @@ fn resolve_output(matches: &ArgMatches) -> Result<OutputOptions, CliError> {
     };
     Ok(OutputOptions {
         format,
+        ..output_flags(matches)
+    })
+}
+
+fn output_flags(matches: &ArgMatches) -> OutputOptions {
+    OutputOptions {
+        format: OutputFormat::Table,
+        no_color: flag_at_any_level(matches, "no-color"),
         quiet: flag_at_any_level(matches, "quiet"),
         no_headers: flag_at_any_level(matches, "no-headers"),
-    })
+    }
 }
 
 fn global_options(matches: &ArgMatches, output: OutputOptions) -> Result<GlobalOptions, CliError> {
@@ -159,6 +169,7 @@ mod tests {
             OutputOptions {
                 format: OutputFormat::Yaml,
                 quiet: true,
+                no_color: false,
                 no_headers: true
             }
         );

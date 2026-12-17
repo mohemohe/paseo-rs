@@ -1,4 +1,5 @@
 use std::fmt;
+use std::io::IsTerminal;
 use std::sync::OnceLock;
 
 use serde_json::{Value, json};
@@ -70,9 +71,52 @@ impl From<paseo_client::ClientError> for CliError {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum TableStyle {
+    Plain,
+    AgentList,
+    ProviderList,
+    Permission,
+    AgentInspect,
+}
+
+impl TableStyle {
+    fn color(self, header: &str, row: &[String], cell: &str) -> Option<u8> {
+        match (self, header, cell) {
+            (Self::ProviderList, "STATUS", "available")
+            | (Self::Permission, "RESULT", "allowed") => Some(32),
+            (Self::ProviderList, "STATUS", "unavailable")
+            | (Self::Permission, "RESULT", "denied") => Some(31),
+            (Self::AgentList, "STATUS", _) => agent_color(cell),
+            (Self::AgentInspect, "VALUE", _) if row[0] == "Status" => agent_color(cell),
+            _ => None,
+        }
+    }
+}
+
+fn agent_color(status: &str) -> Option<u8> {
+    match status {
+        "running" => Some(32),
+        "idle" => Some(33),
+        "error" => Some(31),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+fn render_table(headers: &[(&str, usize)], rows: &[Vec<String>], no_headers: bool) -> String {
+    render_styled_table(headers, rows, no_headers, false, TableStyle::Plain)
+}
+
 /// Render an upstream-style fixed-column table: column widths are the maximum
 /// of the header, the width hint, and every cell, joined by two spaces.
-pub fn render_table(headers: &[(&str, usize)], rows: &[Vec<String>], no_headers: bool) -> String {
+fn render_styled_table(
+    headers: &[(&str, usize)],
+    rows: &[Vec<String>],
+    no_headers: bool,
+    color: bool,
+    style: TableStyle,
+) -> String {
     let mut output = String::new();
     if rows.is_empty() {
         return output;
@@ -101,14 +145,27 @@ pub fn render_table(headers: &[(&str, usize)], rows: &[Vec<String>], no_headers:
             .map(|(index, (header, _))| pad_cell(header, widths[index]))
             .collect::<Vec<_>>()
             .join("  ");
-        output.push_str(&header_line);
+        if color {
+            output.push_str(&format!("\x1b[1m{header_line}\x1b[22m"));
+        } else {
+            output.push_str(&header_line);
+        }
         output.push('\n');
     }
     for row in rows {
         let line = row
             .iter()
             .enumerate()
-            .map(|(index, cell)| pad_cell(cell, widths.get(index).copied().unwrap_or(0)))
+            .map(|(index, cell)| {
+                let padded = pad_cell(cell, widths.get(index).copied().unwrap_or(0));
+                if color
+                    && let Some((header, _)) = headers.get(index)
+                    && let Some(code) = style.color(header, row, cell)
+                {
+                    return format!("\x1b[{code}m{cell}\x1b[39m{}", &padded[cell.len()..]);
+                }
+                padded
+            })
             .collect::<Vec<_>>()
             .join("  ");
         output.push_str(&line);
@@ -138,9 +195,18 @@ pub struct OutputOptions {
     pub format: OutputFormat,
     pub quiet: bool,
     pub no_headers: bool,
+    pub no_color: bool,
 }
 
 impl OutputOptions {
+    fn color(self) -> bool {
+        !self.no_color
+            && !self.quiet
+            && !self.structured()
+            && (std::env::var_os("FORCE_COLOR").is_some_and(|v| v != "0")
+                || (std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()))
+    }
+
     pub fn structured(&self) -> bool {
         matches!(self.format, OutputFormat::Json | OutputFormat::Yaml)
     }
@@ -238,9 +304,19 @@ pub fn print_output(
 }
 
 pub fn print_table(headers: &[(&str, usize)], rows: &[Vec<String>]) {
+    let style = if matches!(headers, [("KEY", _), ("VALUE", _)]) {
+        TableStyle::AgentInspect
+    } else {
+        TableStyle::Plain
+    };
+    print_styled_table(headers, rows, style);
+}
+
+pub fn print_styled_table(headers: &[(&str, usize)], rows: &[Vec<String>], style: TableStyle) {
+    let options = output_options();
     print!(
         "{}",
-        render_table(headers, rows, output_options().no_headers)
+        render_styled_table(headers, rows, options.no_headers, options.color(), style)
     );
 }
 
@@ -255,7 +331,11 @@ pub fn print_error(error: &CliError, format: OutputFormat) {
             return;
         }
     }
-    eprintln!("Error [{}]: {}", error.code, error.message);
+    if format == OutputFormat::Table && output_options().color() {
+        eprintln!("\x1b[31mError: \x1b[39m{}", error.message);
+    } else {
+        eprintln!("Error [{}]: {}", error.code, error.message);
+    }
     if let Some(details) = &error.details {
         eprintln!("{details}");
     }
@@ -264,6 +344,29 @@ pub fn print_error(error: &CliError, format: OutputFormat) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_colors_preserve_padding() {
+        for (style, header, value, code) in [
+            (TableStyle::AgentList, "STATUS", "running", 32),
+            (TableStyle::AgentList, "STATUS", "idle", 33),
+            (TableStyle::AgentInspect, "VALUE", "error", 31),
+            (TableStyle::ProviderList, "STATUS", "available", 32),
+            (TableStyle::ProviderList, "STATUS", "unavailable", 31),
+            (TableStyle::Permission, "RESULT", "allowed", 32),
+            (TableStyle::Permission, "RESULT", "denied", 31),
+        ] {
+            let headers = [("KEY", 0), (header, 12)];
+            let rows = [vec!["Status".into(), value.into()]];
+            let colored = render_styled_table(&headers, &rows, true, true, style);
+            let styled = format!("\x1b[{code}m{value}\x1b[39m");
+            assert!(colored.contains(&styled));
+            assert_eq!(
+                colored.replace(&styled, value),
+                render_table(&headers, &rows, true)
+            );
+        }
+    }
 
     #[test]
     fn formats() {

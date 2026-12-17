@@ -18,16 +18,20 @@ struct Fixture {
     client: ClientWebSocket,
 }
 
+async fn start_daemon(home: &TempDir) -> DaemonHandle {
+    DaemonConfig {
+        paseo_home: home.path().join(".paseo"),
+        listen: "0".into(),
+    }
+    .start_with_skills_home(home.path().to_owned())
+    .await
+    .unwrap()
+}
+
 impl Fixture {
     async fn start() -> Self {
         let home = tempfile::tempdir().unwrap();
-        let handle = DaemonConfig {
-            paseo_home: home.path().join(".paseo"),
-            listen: "0".into(),
-        }
-        .start_with_skills_home(home.path().to_owned())
-        .await
-        .unwrap();
+        let handle = start_daemon(&home).await;
         let client = connect(handle.local_addr()).await;
         Self {
             home,
@@ -96,6 +100,40 @@ async fn next_session_message(client: &mut ClientWebSocket) -> Value {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn startup_repairs_drift_without_installing_absent_skills() {
+    let mut f = Fixture::start().await;
+    assert_eq!(
+        f.rpc("get_status", json!({})).await["state"],
+        "not-installed"
+    );
+    let file = f.home.path().join(".agents/skills/paseo/SKILL.md");
+    assert!(!file.exists());
+    f.rpc(
+        "save_selection",
+        json!({"selection":{"mode":"custom","skills":["paseo"]}}),
+    )
+    .await;
+    let original = fs::read(&file).unwrap();
+    drop(f.client);
+    f.handle.shutdown().await.unwrap();
+
+    fs::write(&file, "modified").unwrap();
+    let unselected = f.home.path().join(".agents/skills/paseo-help");
+    fs::create_dir(&unselected).unwrap();
+    fs::write(unselected.join("extra"), "keep").unwrap();
+    let handle = start_daemon(&f.home).await;
+    bounded(async {
+        while fs::read(&file).ok().as_ref() != Some(&original) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    handle.shutdown().await.unwrap();
+    assert_eq!(fs::read(unselected.join("extra")).unwrap(), b"keep");
+    assert!(!unselected.join("SKILL.md").exists());
 }
 
 #[tokio::test]

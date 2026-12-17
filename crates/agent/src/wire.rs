@@ -373,6 +373,8 @@ pub enum ClaudeTaskEvent {
         tool_use_id: Option<String>,
         status: Option<String>,
         summary: Option<String>,
+        #[serde(default)]
+        usage: Value,
     },
     BackgroundTasksChanged {
         #[serde(default)]

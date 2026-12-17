@@ -20,6 +20,8 @@ pub(crate) struct Tracker {
 
 struct Child {
     state: State,
+    model: Option<String>,
+    tokens: Option<String>,
     legacy: bool,
     backgrounded: bool,
     stream: Option<Box<ClaudeEventTranslator>>,
@@ -57,7 +59,50 @@ fn timeline(id: &str, item: Item) -> Event {
     }
 }
 
+fn observed_model(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw == "<synthetic>" {
+        return None;
+    }
+    let id = crate::models::normalize_claude_runtime_model_id(Some(raw));
+    let label = crate::models::CLAUDE_MODEL_MANIFEST
+        .iter()
+        .find(|entry| Some(entry.id) == id.as_deref())
+        .map(|entry| entry.label);
+    Some(label.unwrap_or(raw).to_owned())
+}
+
 impl Child {
+    fn refresh_subtitle(&mut self) -> Option<Event> {
+        // Only the active hook effort belongs here. The launch setting can differ.
+        let subtitle = [
+            self.state.title.as_deref(),
+            self.model.as_deref(),
+            self.tokens.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
+        if subtitle.is_empty() || self.state.subtitle.as_deref() == Some(&subtitle) {
+            return None;
+        }
+        self.state.subtitle = Some(subtitle);
+        Some(upsert(&self.state))
+    }
+
+    fn usage(&mut self, usage: &serde_json::Value) -> Option<Event> {
+        let total = usage.get("total_tokens")?.as_f64()?;
+        self.tokens = if total <= 0.0 {
+            None
+        } else if total < 1000.0 {
+            Some(format!("{} tokens", total.round()))
+        } else {
+            Some(format!("{}k tokens", (total / 100.0).round() / 10.0))
+        };
+        self.refresh_subtitle()
+    }
+
     fn update(&mut self, status: Status) -> Option<Event> {
         if self.state.status == status {
             return None;
@@ -137,16 +182,17 @@ impl Tracker {
                         .or(agent_type)
                         .or_else(|| launch?.agent_type.clone())
                 };
+                let title = title.or_else(|| old?.title.clone());
                 let state = State {
                     id: id.clone(),
                     tool_call_id: Some(id.clone()),
                     parent_subagent_id: launch
                         .and_then(|l| l.owner.clone())
                         .or_else(|| old?.parent_subagent_id.clone()),
-                    title: title.or_else(|| old?.title.clone()),
+                    subtitle: title.clone(),
+                    title,
                     description: description.or_else(|| old?.description.clone()),
                     status: Status::Running,
-                    subtitle: None,
                     cwd: None,
                 };
                 if old != Some(&state) {
@@ -157,6 +203,8 @@ impl Tracker {
                     id.clone(),
                     Child {
                         state,
+                        model: None,
+                        tokens: None,
                         legacy: false,
                         backgrounded: is_backgrounded.unwrap_or(false),
                         stream,
@@ -200,6 +248,9 @@ impl Tracker {
                 else {
                     return events;
                 };
+                if let TaskNotification { usage, .. } = task {
+                    events.extend(child.usage(usage));
+                }
                 if let TaskUpdated { patch, .. } = task
                     && let Some(backgrounded) = patch.is_backgrounded
                 {
@@ -218,7 +269,14 @@ impl Tracker {
                 self.inventory = tasks.clone();
                 events.extend(self.publish());
             }
-            TaskProgress { .. } => {}
+            TaskProgress { task_id, usage } => {
+                if let Some(child) = self
+                    .resolve(task_id)
+                    .and_then(|id| self.children.get_mut(&id))
+                {
+                    events.extend(child.usage(usage));
+                }
+            }
         }
         events
     }
@@ -442,6 +500,8 @@ impl Tracker {
                     parent.into(),
                     Child {
                         state,
+                        model: None,
+                        tokens: None,
                         legacy: true,
                         backgrounded: false,
                         stream: None,
@@ -450,17 +510,19 @@ impl Tracker {
                 parent.into()
             }
         };
-        let mut stream = self
-            .children
-            .get_mut(&id)
-            .unwrap()
-            .stream
-            .take()
-            .unwrap_or_else(|| {
-                Box::new(ClaudeEventTranslator::with_image_store(
-                    image_store.cloned(),
-                ))
-            });
+        let child = self.children.get_mut(&id).unwrap();
+        if !child.legacy
+            && let ClaudeInboundFrame::Assistant(assistant) = frame
+            && let Some(model) = assistant.message["model"].as_str().and_then(observed_model)
+        {
+            child.model = Some(model);
+            events.extend(child.refresh_subtitle());
+        }
+        let mut stream = child.stream.take().unwrap_or_else(|| {
+            Box::new(ClaudeEventTranslator::with_image_store(
+                image_store.cloned(),
+            ))
+        });
         let mut translated = stream.translate_content(frame);
         // The tool translator retains the call id through streaming and acknowledgement.
         // Only the complete assistant block carries the final report.
@@ -700,6 +762,47 @@ mod tests {
     }
 
     #[test]
+    fn subtitle_tracks_observed_model_and_task_usage() {
+        let mut t = ClaudeEventTranslator::new();
+        let start = send(
+            &mut t,
+            json!({"type":"system","subtype":"task_started","task_id":"a","tool_use_id":"tool","task_type":"local_agent","subagent_type":" Explore "}),
+        );
+        assert_eq!(state(&start).subtitle.as_deref(), Some("Explore"));
+        let mut frame = assistant(Some("tool"), json!([]));
+        frame["message"]["model"] = json!("claude-sonnet-4-6");
+        let model = send(&mut t, frame);
+        assert_eq!(
+            state(&model).subtitle.as_deref(),
+            Some("Explore · Sonnet 4.6")
+        );
+        let progress = |total| json!({"type":"system","subtype":"task_progress","task_id":"a","usage":{"total_tokens":total,"duration_ms":500}});
+        for (total, expected) in [
+            (999, "Explore · Sonnet 4.6 · 999 tokens"),
+            (1000, "Explore · Sonnet 4.6 · 1k tokens"),
+            (12350, "Explore · Sonnet 4.6 · 12.4k tokens"),
+        ] {
+            assert_eq!(
+                state(&send(&mut t, progress(total))).subtitle.as_deref(),
+                Some(expected)
+            );
+        }
+        assert!(send(&mut t, progress(12351)).is_empty());
+        let done = send(
+            &mut t,
+            json!({"type":"system","subtype":"task_notification","task_id":"a","status":"completed","usage":{"total_tokens":13000}}),
+        );
+        assert_eq!(done.len(), 2);
+        assert_eq!(state(&done[1..]).status, Status::Completed);
+        for event in &done {
+            assert_eq!(
+                state(std::slice::from_ref(event)).subtitle.as_deref(),
+                Some("Explore · Sonnet 4.6 · 13k tokens")
+            );
+        }
+    }
+
+    #[test]
     fn announcements_gate_legacy_frames_and_status_changes_are_deduplicated() {
         let mut t = ClaudeEventTranslator::new();
         assert!(
@@ -849,6 +952,7 @@ mod tests {
             tool_use_id: None,
             status: Some("completed".into()),
             summary: None,
+            usage: Value::Null,
         });
         assert_eq!(state(&events).status, Status::Completed);
     }

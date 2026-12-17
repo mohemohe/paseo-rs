@@ -1537,6 +1537,16 @@ async fn run_actor(
                         translator.set_current_mode(state.current_mode.clone());
                         state.observe_mode(mode);
                     }
+                    if let ClaudeInboundFrame::Task(
+                        crate::wire::ClaudeTaskEvent::TaskNotification {
+                            task_id,
+                            status: Some(status),
+                            ..
+                        },
+                    ) = &frame
+                    {
+                        lock_control(&shared.control).notify_stop(task_id, status);
+                    }
                     let translated = translator.translate_frame(&frame);
                     let result_cleanup_tool_ids = translator.take_result_cleanup_tool_ids();
                     resolve_permissions_for_tool_use_ids(

@@ -199,13 +199,39 @@ pub(crate) fn slash_commands(rows: &[Value]) -> Vec<AgentSlashCommand> {
             }),
         });
     }
-    commands.into_values().collect()
+    let mut commands: Vec<_> = commands.into_values().collect();
+    // Approximate localeCompare: punctuation precedes letters and case breaks ties.
+    commands.sort_by_cached_key(|cmd| {
+        let primary: Vec<_> = cmd
+            .name
+            .to_lowercase()
+            .chars()
+            .map(|c| (!c.is_ascii_punctuation(), c))
+            .collect();
+        let case: Vec<_> = cmd.name.chars().map(char::is_uppercase).collect();
+        // Stable sorting retains the BTreeMap's byte order for equal keys.
+        (primary, case)
+    });
+    commands
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn slash_commands_follow_locale_order() {
+        let rows = ["beta", "Alpha", "alpha", "_x", "Zeta"].map(|name| json!({"name": name}));
+        let commands = slash_commands(&rows);
+        assert_eq!(
+            commands
+                .iter()
+                .map(|cmd| cmd.name.as_str())
+                .collect::<Vec<_>>(),
+            ["_x", "alpha", "Alpha", "beta", "Zeta"]
+        );
+    }
 
     #[test]
     fn slash_commands_filter_internal_names_keep_first_and_classify() {

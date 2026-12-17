@@ -87,6 +87,17 @@ impl AgentSkills {
     }
 
     pub(crate) async fn handle(&self, request: Request) -> Result<Response, String> {
+        self.enqueue(request, false).await
+    }
+
+    pub(crate) async fn auto_update(&self) -> Result<(), String> {
+        let request = Request::AgentSkillsReconcile {
+            request_id: String::new(),
+        };
+        self.enqueue(request, true).await.map(|_| ())
+    }
+
+    async fn enqueue(&self, request: Request, drift_only: bool) -> Result<Response, String> {
         let service = self.clone();
         // The blocking task owns both guards even if its requester disconnects.
         let queue = self.queue.clone().lock_owned().await;
@@ -101,13 +112,17 @@ impl AgentSkills {
         };
         tokio::task::spawn_blocking(move || {
             let _guards = (queue, config);
-            service.run(request).map_err(|e| e.to_string())
+            service.run(request, drift_only).map_err(|e| e.to_string())
         })
         .await
         .map_err(|e| e.to_string())?
     }
 
-    fn run(&self, request: Request) -> Result<Response, Box<dyn std::error::Error>> {
+    fn run(
+        &self,
+        request: Request,
+        drift_only: bool,
+    ) -> Result<Response, Box<dyn std::error::Error>> {
         let mut config = read_persisted_config(&self.config_home, true)?;
         let saved = config
             .agents
@@ -163,7 +178,11 @@ impl AgentSkills {
             }
             Request::AgentSkillsReconcile { request_id } => {
                 let plan = targets.scan(request_id, previous)?;
-                let status = targets.apply(plan, false)?;
+                let status = if drift_only && plan.state != State::Drift {
+                    plan
+                } else {
+                    targets.apply(plan, false)?
+                };
                 Response::AgentSkillsReconcileResponse {
                     payload: Box::new(status),
                 }

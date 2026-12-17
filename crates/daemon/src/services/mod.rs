@@ -235,6 +235,14 @@ impl DaemonServices {
             info: launch.server_info.clone(),
         };
         agent.set_paseo_mcp(tool_context.clone());
+        let agent_skills =
+            agent_skills::AgentSkills::new(paseo_home.clone(), skills_home, config_gate.clone());
+        let skills = agent_skills.clone();
+        tokio::spawn(async move {
+            if let Err(error) = skills.auto_update().await {
+                tracing::warn!(%error, "Failed to update bundled agent skills");
+            }
+        });
         Self {
             tool_context,
             change_requests,
@@ -255,11 +263,7 @@ impl DaemonServices {
             browser,
             download_tokens: Default::default(),
             file_observers: Default::default(),
-            agent_skills: agent_skills::AgentSkills::new(
-                paseo_home.clone(),
-                skills_home,
-                config_gate.clone(),
-            ),
+            agent_skills,
             daemon_config: daemon_config.clone(),
             config_gate,
             workspace,

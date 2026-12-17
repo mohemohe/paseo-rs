@@ -245,8 +245,8 @@ async fn invalid_list_and_stop_options() {
         })
     );
     assert_eq!(
-        cli(h, &["ls", "--thinking", " "], 1).await["error"]["code"],
-        "INVALID_THINKING_OPTION"
+        cli(h, &["agent", "ls", "--thinking", ""], 1).await["error"],
+        json!({"code":"LIST_AGENTS_FAILED","message":"Failed to list agents: [object Object]"})
     );
     timeout(TIMEOUT, daemon.shutdown()).await.unwrap().unwrap();
 }
