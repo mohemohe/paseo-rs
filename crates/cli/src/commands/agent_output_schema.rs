@@ -103,15 +103,54 @@ async fn message(
     Err(failed("Agent finished without a structured output message"))
 }
 
+// Draft 7 ignores siblings of $ref. Move only the reference so local pointers stay valid.
+fn normalize_ref_siblings(value: &mut Value) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(normalize_ref_siblings),
+        Value::Object(object) => {
+            for (key, child) in object.iter_mut() {
+                if !matches!(key.as_str(), "enum" | "const" | "default" | "examples") {
+                    normalize_ref_siblings(child);
+                }
+            }
+            if object.len() > 1
+                && let Some(reference) = object.remove("$ref")
+                && let Value::Array(rules) = object
+                    .entry("allOf")
+                    .or_insert_with(|| Value::Array(Vec::new()))
+            {
+                rules.push(serde_json::json!({"$ref": reference}));
+            }
+        }
+        _ => {}
+    }
+}
+
 fn compile_schema(schema: &Value) -> Result<jsonschema::Validator, CliError> {
+    let invalid = |details: String| {
+        CliError::new("INVALID_OUTPUT_SCHEMA", "Failed to compile output schema")
+            .with_details(details)
+    };
+    if let Some(dialect) = schema.get("$schema")
+        && !matches!(
+            dialect.as_str(),
+            Some(
+                "http://json-schema.org/draft-07/schema"
+                    | "http://json-schema.org/draft-07/schema#"
+                    | "https://json-schema.org/draft-07/schema"
+                    | "https://json-schema.org/draft-07/schema#"
+            )
+        )
+    {
+        return Err(invalid(format!("Unsupported $schema: {dialect}")));
+    }
+    let mut normalized = schema.clone();
+    normalize_ref_siblings(&mut normalized);
     jsonschema::options()
         .with_draft(jsonschema::Draft::Draft7)
         .should_validate_formats(false)
-        .build(schema)
-        .map_err(|error| {
-            CliError::new("INVALID_OUTPUT_SCHEMA", "Failed to compile output schema")
-                .with_details(error.to_string())
-        })
+        .build(&normalized)
+        .map_err(|error| invalid(error.to_string()))
 }
 
 fn validation_errors(validator: &jsonschema::Validator, value: &Value) -> Vec<String> {
@@ -248,6 +287,60 @@ mod agent_output_schema {
         let errors = validation_errors(&validator, &json!("abc"));
         assert_eq!(errors.len(), 1);
         assert!(errors[0].starts_with("(root): "));
+    }
+
+    #[test]
+    fn ref_and_siblings_both_apply() {
+        let schema = json!({
+            "$ref": "#/definitions/s", "minLength": 3,
+            "definitions": {"s": {"type": "string"}}
+        });
+        let validator = compile_schema(&schema).unwrap();
+        assert!(!validator.is_valid(&json!("ab")));
+        assert!(validator.is_valid(&json!("abc")));
+        assert!(!validator.is_valid(&json!(123)));
+    }
+
+    #[test]
+    fn nested_refs_append_to_all_of_and_preserve_data() {
+        let literal = json!({"$ref": "#", "other": true});
+        let mut schema = json!({"anyOf": [{
+            "$ref": "#/definitions/s", "allOf": [{"minLength": 3}],
+            "enum": [literal], "const": literal, "default": literal, "examples": [literal]
+        }]});
+        normalize_ref_siblings(&mut schema);
+        assert_eq!(
+            schema["anyOf"][0],
+            json!({
+                "allOf": [{"minLength": 3}, {"$ref": "#/definitions/s"}],
+                "enum": [literal], "const": literal, "default": literal, "examples": [literal]
+            })
+        );
+    }
+
+    #[test]
+    fn only_draft_seven_declarations_compile() {
+        for scheme in ["http", "https"] {
+            for suffix in ["", "#"] {
+                let uri = format!("{scheme}://json-schema.org/draft-07/schema{suffix}");
+                compile_schema(&json!({"$schema": uri})).unwrap();
+            }
+        }
+        for dialect in [
+            json!("https://json-schema.org/draft/2020-12/schema"),
+            json!(7),
+        ] {
+            let Err(error) = compile_schema(&json!({"$schema": dialect})) else {
+                panic!("accepted unsupported dialect {dialect}");
+            };
+            assert_eq!(error.code, "INVALID_OUTPUT_SCHEMA");
+            assert!(
+                error
+                    .details
+                    .unwrap()
+                    .contains(&format!("$schema: {dialect}"))
+            );
+        }
     }
 
     #[test]
