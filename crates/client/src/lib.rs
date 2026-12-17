@@ -13,7 +13,7 @@ pub use client::{
     MAX_UPLOAD_BYTES, OMITTED_SUBSCRIPTION_ID, ObservedSubscription, PluginRpcEvent,
     PluginRpcOutput, PluginRpcReceiver, UPLOAD_CHUNK_BYTES, WarningSink,
     browser_host_register_request, events_subscription_request, new_request_id,
-    subscription_release_request, timeline_subscription_request,
+    subscription_release_request, supports_terminal_keep, timeline_subscription_request,
 };
 pub use network_tunnel::{NetworkTunnel, NetworkTunnelOpenError, NetworkTunnelStream};
 pub use paseo_protocol::FileTransferEncoding;

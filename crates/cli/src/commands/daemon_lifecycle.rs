@@ -470,18 +470,45 @@ pub(super) async fn restart(args: &ArgMatches, global: &GlobalOptions) -> Result
     })
 }
 
-async fn request_instance_shutdown(
+fn require_terminal_keep_capability(client: &DaemonClient, target: &str) -> Result<(), CliError> {
+    let server_info = client.server_info();
+    if paseo_client::supports_terminal_keep(server_info) {
+        return Ok(());
+    }
+    let version = server_info
+        .version
+        .as_deref()
+        .filter(|version| !version.is_empty())
+        .map_or_else(String::new, |version| format!(" (v{version})"));
+    Err(CliError::new(
+        "TERMINALS_KEEP_UNSUPPORTED",
+        format!(
+            "The daemon at {target}{version} closes terminals when it stops. Update it first, or run `paseo daemon stop` to stop it and close them."
+        ),
+    ))
+}
+
+async fn request_shutdown(
     listen: &str,
-    home: &Path,
+    client_home: &Path,
+    target: &str,
+    keep_terminals: bool,
     limit: Duration,
 ) -> Result<(), CliError> {
     let id = paseo_client::new_request_id();
     let response = tokio::time::timeout(limit, async {
-        let mut client = DaemonClient::connect(listen, home, limit)
+        let mut client = DaemonClient::connect(listen, client_home, limit)
             .await
             .map_err(ClientError::into_cli_error)?;
+        if keep_terminals && let Err(error) = require_terminal_keep_capability(&client, target) {
+            client.close().await;
+            return Err(error);
+        }
         let result = client
-            .request(paseo_client::shutdown_server_request(&id, true), &id)
+            .request(
+                paseo_client::shutdown_server_request(&id, keep_terminals),
+                &id,
+            )
             .await
             .map_err(ClientError::into_cli_error);
         client.close().await;
@@ -501,8 +528,8 @@ pub(super) async fn stop(args: &ArgMatches, global: &GlobalOptions) -> Result<()
     let limit = timeout(args, "timeout")?;
     let force = args.get_flag("force");
     let keep_terminals = args.get_flag("keep-terminals");
-    let home = match target {
-        DaemonTarget::Instance { home } => home,
+    let home = match &target {
+        DaemonTarget::Instance { home } => home.clone(),
         DaemonTarget::Endpoint { host } => {
             if force {
                 return Err(CliError::new(
@@ -510,23 +537,17 @@ pub(super) async fn stop(args: &ArgMatches, global: &GlobalOptions) -> Result<()
                     "--force requires a local --home; an endpoint gives no remote process authority.",
                 ));
             }
-            let id = paseo_client::new_request_id();
-            let response = tokio::time::timeout(
+            let connection = resolve_connection_target(&target)?;
+            request_shutdown(
+                &connection.listen,
+                &connection.client_home,
+                crate::home::display_host(host),
+                keep_terminals,
                 limit,
-                super::daemon_request(
-                    global,
-                    paseo_client::shutdown_server_request(&id, keep_terminals),
-                    &id,
-                ),
             )
-            .await
-            .map_err(|_| CliError::new("DAEMON_REQUEST_TIMEOUT", "Shutdown request timed out"))??;
-            if !matches!(response,SessionOutboundMessage::OtherStatus{payload} if matches!(payload.shutdown_requested(),Some(Ok(_))))
-            {
-                return Err(CliError::unknown("Unexpected daemon shutdown response"));
-            }
+            .await?;
             return print_output(
-                &json!({"action":"shutdown_requested","host":crate::home::display_host(&host)}),
+                &json!({"action":"shutdown_requested","host":crate::home::display_host(host)}),
                 QuietId::Field("action"),
                 || println!("Shutdown requested; remote process exit was not verified."),
             );
@@ -570,8 +591,14 @@ pub(super) async fn stop(args: &ArgMatches, global: &GlobalOptions) -> Result<()
                         ),
                     )
                 })?;
-            request_instance_shutdown(&crate::home::normalize_host_target(listen)?, &home, limit)
-                .await?;
+            request_shutdown(
+                &crate::home::normalize_host_target(listen)?,
+                &home,
+                &format!("home {}", home.display()),
+                true,
+                limit,
+            )
+            .await?;
             used_lifecycle_rpc = true;
             if !wait_exit(&home, record, pid, limit).await? {
                 return Err(CliError::new(

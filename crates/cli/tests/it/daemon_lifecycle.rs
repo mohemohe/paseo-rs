@@ -129,13 +129,125 @@ fn remote_shutdown_acknowledged_before_exit() {
 }
 
 #[test]
-fn stop_keep_terminals_requests_shutdown_over_rpc() {
+fn stop_keep_terminals_rejects_daemon_without_capability() {
     let home = Home::new();
     let (pid, _) = home.start();
-    let result = home.json(&["stop", "--keep-terminals"]);
-    assert_eq!(result["action"], "stopped");
-    assert_eq!(result["usedLifecycleRpc"], true);
+    let output = home.run(&["stop", "--keep-terminals", "--json"]);
+    assert!(!output.status.success(), "{output:?}");
+    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(
+        error["error"]["code"], "TERMINALS_KEEP_UNSUPPORTED",
+        "{error}"
+    );
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with(&format!(
+            "The daemon at home {} (v",
+            home.0.path().display()
+        )),
+        "{message}"
+    );
+    assert!(
+        message.ends_with(
+            " closes terminals when it stops. Update it first, or run `paseo daemon stop` to stop it and close them."
+        ),
+        "{message}"
+    );
+    assert!(
+        process_exists(pid),
+        "daemon must remain running after rejection"
+    );
+    assert_eq!(home.json(&["stop"])["action"], "stopped");
     assert!(!process_exists(pid));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stop_keep_terminals_requests_shutdown_only_when_capable() {
+    for capability in [Some(true), None] {
+        let (output, supervisor_alive) = mock_local_stop(capability).await;
+        if capability == Some(true) {
+            assert!(output.status.success(), "{output:?}");
+            let data: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(data["action"], "stopped");
+            assert_eq!(data["usedLifecycleRpc"], true);
+        } else {
+            assert!(!output.status.success(), "{output:?}");
+            let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+            assert_eq!(
+                error["error"]["code"], "TERMINALS_KEEP_UNSUPPORTED",
+                "{error}"
+            );
+            assert!(
+                error["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(" (v0.11.0) closes terminals when it stops."),
+                "{error}"
+            );
+            assert!(supervisor_alive, "supervisor must not be signalled");
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn mock_local_stop(features: Option<bool>) -> (Output, bool) {
+    use futures_util::{SinkExt, StreamExt};
+    use paseo_core::pid_lock::acquire_pid_lock;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let home = Home::new();
+    let path = home.0.path().to_owned();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listen = listener.local_addr().unwrap().to_string();
+    let mut supervisor = Command::new("sleep").arg("60").spawn().unwrap();
+    let supervisor_pid = supervisor.id();
+    acquire_pid_lock(&path, Some(&listen), Some(u64::from(supervisor_pid))).unwrap();
+    let expect_shutdown = features == Some(true);
+    let child =
+        tokio::task::spawn_blocking(move || home.run(&["stop", "--keep-terminals", "--json"]));
+    let serve = tokio::spawn(async move {
+        let frame =
+            |message: Value| Message::text(json!({"type":"session","message":message}).to_string());
+        let read = |msg: Message| serde_json::from_str::<Value>(msg.to_text().unwrap()).unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        assert_eq!(read(ws.next().await.unwrap().unwrap())["type"], "hello");
+        let mut server_info = json!({
+            "status":"server_info","serverId":"fake","hostname":"fake","version":"0.11.0"
+        });
+        if let Some(capability) = features {
+            server_info["features"] = json!({"terminalsSurviveRestart": capability});
+        }
+        ws.send(frame(json!({"type":"status","payload":server_info})))
+            .await
+            .unwrap();
+        if expect_shutdown {
+            let request = &read(ws.next().await.unwrap().unwrap())["message"];
+            assert_eq!(request["type"], "shutdown_server_request");
+            assert_eq!(request["keepTerminals"], json!(true), "{request}");
+            ws.send(frame(json!({"type":"status","payload":{"status":"shutdown_requested","requestId":request["requestId"],"clientId":"fake"}}))).await.unwrap();
+        } else {
+            loop {
+                match ws.next().await {
+                    None | Some(Ok(Message::Close(_))) | Some(Err(_)) => break,
+                    Some(Ok(Message::Text(text))) => {
+                        panic!("unexpected frame before shutdown: {text}")
+                    }
+                    Some(Ok(_)) => {}
+                }
+            }
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(8), serve)
+        .await
+        .unwrap()
+        .unwrap();
+    let supervisor_alive = process_exists(supervisor_pid);
+    let _ = supervisor.kill();
+    let _ = supervisor.wait();
+    let output = child.await.unwrap();
+    (output, supervisor_alive)
 }
 
 #[test]
@@ -151,7 +263,7 @@ fn stop_rejects_force_with_keep_terminals() {
     );
 }
 
-async fn mock_stop(keep_terminals: bool) -> Output {
+async fn mock_stop(features: Option<bool>, keep_terminals: bool) -> (Output, String) {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
 
@@ -159,6 +271,7 @@ async fn mock_stop(keep_terminals: bool) -> Output {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let listen = listener.local_addr().unwrap().to_string();
     let endpoint = listen.clone();
+    let expect_shutdown = !keep_terminals || features == Some(true);
     let child = tokio::task::spawn_blocking(move || {
         let mut args = vec!["stop", "--host", &endpoint, "--json"];
         if keep_terminals {
@@ -173,29 +286,68 @@ async fn mock_stop(keep_terminals: bool) -> Output {
         let (stream, _) = listener.accept().await.unwrap();
         let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
         assert_eq!(read(ws.next().await.unwrap().unwrap())["type"], "hello");
-        ws.send(frame(json!({"type":"status","payload":{"status":"server_info","serverId":"fake","hostname":"fake","version":"0.20.3"}}))).await.unwrap();
-        let request = &read(ws.next().await.unwrap().unwrap())["message"];
-        assert_eq!(request["type"], "shutdown_server_request");
-        if keep_terminals {
-            assert_eq!(request["keepTerminals"], json!(true), "{request}");
-        } else {
-            assert!(request.get("keepTerminals").is_none(), "{request}");
+        let mut server_info = json!({
+            "status":"server_info","serverId":"fake","hostname":"fake","version":"0.11.0"
+        });
+        if let Some(capability) = features {
+            server_info["features"] = json!({"terminalsSurviveRestart": capability});
         }
-        ws.send(frame(json!({"type":"status","payload":{"status":"shutdown_requested","requestId":request["requestId"],"clientId":"fake"}}))).await.unwrap();
+        ws.send(frame(json!({"type":"status","payload":server_info})))
+            .await
+            .unwrap();
+        if expect_shutdown {
+            let request = &read(ws.next().await.unwrap().unwrap())["message"];
+            assert_eq!(request["type"], "shutdown_server_request");
+            if keep_terminals {
+                assert_eq!(request["keepTerminals"], json!(true), "{request}");
+            } else {
+                assert!(request.get("keepTerminals").is_none(), "{request}");
+            }
+            ws.send(frame(json!({"type":"status","payload":{"status":"shutdown_requested","requestId":request["requestId"],"clientId":"fake"}}))).await.unwrap();
+        } else {
+            loop {
+                match ws.next().await {
+                    None | Some(Ok(Message::Close(_))) | Some(Err(_)) => break,
+                    Some(Ok(Message::Text(text))) => {
+                        panic!("unexpected frame before shutdown: {text}")
+                    }
+                    Some(Ok(_)) => {}
+                }
+            }
+        }
     };
     tokio::time::timeout(Duration::from_secs(8), serve)
         .await
         .unwrap();
-    child.await.unwrap()
+    (child.await.unwrap(), listen)
 }
 
 #[tokio::test]
 async fn stop_sends_keep_terminals_only_when_requested() {
     for keep in [true, false] {
-        let output = mock_stop(keep).await;
+        let (output, _) = mock_stop(Some(true), keep).await;
         assert!(output.status.success(), "{output:?}");
         let data: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(data["action"], "shutdown_requested");
+    }
+}
+
+#[tokio::test]
+async fn stop_rejects_keep_terminals_before_sending_shutdown() {
+    for features in [None, Some(false)] {
+        let (output, listen) = mock_stop(features, true).await;
+        assert!(!output.status.success(), "{output:?}");
+        let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(
+            error["error"]["code"], "TERMINALS_KEEP_UNSUPPORTED",
+            "{error}"
+        );
+        assert_eq!(
+            error["error"]["message"],
+            format!(
+                "The daemon at {listen} (v0.11.0) closes terminals when it stops. Update it first, or run `paseo daemon stop` to stop it and close them."
+            )
+        );
     }
 }
 
