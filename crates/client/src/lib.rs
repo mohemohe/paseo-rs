@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod client;
+pub mod network_tunnel;
 mod requests;
 mod target;
 mod transport;
@@ -14,6 +15,7 @@ pub use client::{
     browser_host_register_request, events_subscription_request, new_request_id,
     subscription_release_request, timeline_subscription_request,
 };
+pub use network_tunnel::{NetworkTunnel, NetworkTunnelOpenError, NetworkTunnelStream};
 pub use paseo_protocol::FileTransferEncoding;
 pub use requests::{
     ScheduleCreateOptions, SchedulePatch, agent_config_apply_request, agent_fork_context_request,

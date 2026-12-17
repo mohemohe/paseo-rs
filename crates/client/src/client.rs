@@ -3449,7 +3449,7 @@ impl DaemonClient {
     }
 }
 
-fn resolve_auth(
+pub(crate) fn resolve_auth(
     endpoint: &crate::DaemonEndpoint,
     identity: &ClientIdentity,
     home: &Path,
