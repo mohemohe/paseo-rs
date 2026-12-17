@@ -788,6 +788,7 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 }
             }
             BridgeEvent::ConnectionChanged(status) => {
+                state.pending_timeline_link = None;
                 let connected = matches!(status, ConnectionStatus::Connected { .. });
                 if connected && !matches!(state.connection, ConnectionStatus::Connected { .. }) {
                     if let Some(info) = &state.server_info {

@@ -3592,6 +3592,7 @@ impl State {
         {
             // Another workspace's tab with the same identity must not become active, and a
             // menu of the workspace that went away must not reopen with the next one.
+            self.pending_timeline_link = None;
             self.active_tab = ActiveTab::Agent;
             self.compose.pending_selection = None;
             self.open_menu = None;
@@ -6172,6 +6173,7 @@ pub(crate) fn select_workspace(state: &mut State, workspace_id: &str) {
         state.tab_actions = Default::default();
         state.remember_workspace_tab();
         state.compose.pending_selection = None;
+        state.pending_timeline_link = None;
         state.selected_workspace = workspace_id.to_owned();
         state.ensure_explorer_root();
         state.restore_workspace_tab();
@@ -6224,6 +6226,9 @@ pub(crate) fn select_agent(state: &mut State, workspace_id: &str, agent_id: &str
             None => tabs.push(WorkspaceTabSlot::Agent(agent_id.to_owned())),
         }
         state.layout.explicit = true;
+        if state.selected_workspace != workspace_id {
+            state.pending_timeline_link = None;
+        }
         state.selected_workspace = workspace_id.to_owned();
         state.ensure_explorer_root();
         state.visit_workspace();
@@ -7177,6 +7182,7 @@ pub(crate) fn select_host(state: &mut State, server_id: &str) {
         .map(|pending| pending.previous_projects_loaded)
         .unwrap_or(state.projects_loaded);
     let requested = target.clone().unwrap_or_default();
+    state.pending_timeline_link = None;
     state.active_host = target.clone();
     state.close_remote_agent();
     reset_displayed_host(state);
@@ -7284,6 +7290,7 @@ pub(crate) fn finish_host_switch(
 /// Drops the displayed host's directory and selection; the next host's directory replaces them.
 fn reset_displayed_host(state: &mut State) {
     state.fail_remote_agent_request();
+    state.pending_timeline_link = None;
     state.pending_host_workspace = None;
     state.replace_live_workspaces(Vec::new());
     state.directory_loaded = false;

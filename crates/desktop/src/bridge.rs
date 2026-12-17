@@ -1048,6 +1048,14 @@ pub enum BridgeCommand {
         server_id: String,
         request: DirectorySuggestionsRequest,
     },
+    /// Ask the remote agent's host whether a reply-link path is a directory.
+    RemoteExplorerList {
+        server_id: String,
+        workspace: String,
+        cwd: String,
+        path: String,
+        generation: u64,
+    },
     /// Change a control of the remote agent through its host.
     SetRemoteAgentConfig {
         server_id: String,
@@ -1410,6 +1418,10 @@ impl std::fmt::Debug for BridgeCommand {
                 .finish_non_exhaustive(),
             Self::RemoteDirectorySuggestions { server_id, .. } => formatter
                 .debug_struct("RemoteDirectorySuggestions")
+                .field("server_id", server_id)
+                .finish_non_exhaustive(),
+            Self::RemoteExplorerList { server_id, .. } => formatter
+                .debug_struct("RemoteExplorerList")
                 .field("server_id", server_id)
                 .finish_non_exhaustive(),
             Self::SetRemoteAgentConfig {
@@ -5490,6 +5502,17 @@ fn dropped_composer_command_events(lang: Lang, command: BridgeCommand) -> Vec<Br
                 entries: Vec::new(),
             }]
         }
+        BridgeCommand::RemoteExplorerList {
+            workspace,
+            path,
+            generation,
+            ..
+        } => vec![BridgeEvent::Explorer {
+            workspace,
+            path,
+            generation,
+            result: Err(disconnected.into()),
+        }],
         BridgeCommand::SetRemoteAgentConfig {
             server_id,
             agent_id,
@@ -5680,6 +5703,7 @@ fn drain_disconnected_commands(
                 | BridgeCommand::UploadRemoteFile { .. }
                 | BridgeCommand::ListRemoteCommands { .. }
                 | BridgeCommand::RemoteDirectorySuggestions { .. }
+                | BridgeCommand::RemoteExplorerList { .. }
                 | BridgeCommand::SetRemoteAgentConfig { .. }),
             ) => {
                 for event in dropped_composer_command_events(lang, command) {
@@ -9183,6 +9207,42 @@ async fn run_connected(
                                     },
                                 };
                                 emit(&events, &waker, event);
+                            });
+                        }
+                        Ok(BridgeCommand::RemoteExplorerList {
+                            server_id,
+                            workspace,
+                            cwd,
+                            path,
+                            generation,
+                        }) => {
+                            let connector = checkout_connector.clone();
+                            let events = events.clone();
+                            let waker = waker.clone();
+                            cache.host_tasks.spawn(async move {
+                                let result = match host_client(&connector, &server_id).await {
+                                    Ok(mut client) => {
+                                        let command = BridgeCommand::ExplorerList {
+                                            workspace: workspace.clone(),
+                                            cwd,
+                                            path: path.clone(),
+                                            generation,
+                                        };
+                                        execute_explorer(&mut client, &command, &connector.lang)
+                                            .await
+                                    }
+                                    Err(message) => Err(message),
+                                };
+                                emit(
+                                    &events,
+                                    &waker,
+                                    BridgeEvent::Explorer {
+                                        workspace,
+                                        path,
+                                        generation,
+                                        result,
+                                    },
+                                );
                             });
                         }
                         Ok(BridgeCommand::SetRemoteAgentConfig {
