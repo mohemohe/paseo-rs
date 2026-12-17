@@ -449,8 +449,9 @@ async fn reload_reconciles_extra_listeners_without_interrupting_retained_connect
     reload(&mut client, &["daemon.listen"], &[], &[]).await;
     assert_eq!(daemon.extra_local_addrs(), vec![extra, other]);
     save(&format!("0,{other},{extra}"));
-    reload(&mut client, &[], &[], &[]).await;
-    reload(&mut client, &[], &[], &[]).await;
+    reload(&mut client, &["daemon.listen"], &[], &[]).await;
+    // Retained bindings stay in their original order on subsequent reloads.
+    reload(&mut client, &["daemon.listen"], &[], &[]).await;
     socket
         .send(Message::text(
             r#"{"type":"hello","clientId":"retained","clientType":"cli","protocolVersion":1}"#,
@@ -802,5 +803,29 @@ async fn normalized_speech_provider_keeps_credentials_on_model_change() {
     assert_eq!(stt["model"], "whisper-1");
     assert_eq!(stt["apiKey"], "test-key");
     assert_eq!(stt["baseUrl"], "https://example.com");
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn reload_reports_reordered_extras_and_keeps_their_bindings() {
+    let home = tempfile::tempdir().unwrap();
+    let first = crate::ports::reserved_addr();
+    let second = crate::ports::reserved_addr();
+    let save = |a, b| {
+        fs::write(
+            home.path().join("config.json"),
+            json!({"daemon":{"listen":format!("0,{a},{b}")}}).to_string(),
+        )
+        .unwrap();
+    };
+    fs::write(home.path().join("config.json"), r#"{"daemon":{"listen":"0"}}"#).unwrap();
+    let daemon = start(home.path()).await;
+    save(first, second);
+    let mut client = Client::connect(&daemon, None).await;
+    reload(&mut client, &["daemon.listen"], &[], &[]).await;
+    assert_eq!(daemon.extra_local_addrs(), vec![first, second]);
+    save(second, first);
+    reload(&mut client, &["daemon.listen"], &[], &[]).await;
+    assert_eq!(daemon.extra_local_addrs(), vec![first, second]);
     daemon.shutdown().await.unwrap();
 }
