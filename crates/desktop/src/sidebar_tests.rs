@@ -4887,9 +4887,9 @@ fn sidebar_lists_workspaces_from_other_hosts_with_their_server_id() {
 
     let rt = runtime(state);
     assert!(rt.find("workspace-ws-local").is_some());
-    assert!(rt.find("workspace-ws-remote").is_some());
-    assert!(rt.find("workspace-ws-remote-host").is_some());
+    assert!(rt.find("workspace-remote-ws-remote").is_some());
+    assert!(rt.find("workspace-remote-ws-remote-host").is_some());
     // Other hosts' rows expose selection only.
-    assert!(rt.find("workspace-ws-remote-menu-button").is_none());
-    assert!(rt.find("workspace-ws-remote-archive").is_none());
+    assert!(rt.find("workspace-remote-ws-remote-menu-button").is_none());
+    assert!(rt.find("workspace-remote-ws-remote-archive").is_none());
 }

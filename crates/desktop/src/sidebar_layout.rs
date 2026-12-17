@@ -424,6 +424,16 @@ pub(crate) fn first_project_workspace(state: &State, project: &str) -> Option<St
         .map(|w| w.id.clone())
 }
 
+/// The element key prefix of a workspace row. A row from another host carries its server id
+/// so identical workspace ids on two hosts do not share keys (#632).
+pub(crate) fn workspace_row_key(workspace: &Workspace, host: &str, displayed_host: &str) -> String {
+    if host.is_empty() || host == displayed_host {
+        format!("workspace-{}", workspace.id)
+    } else {
+        format!("workspace-{}-{}", host, workspace.id)
+    }
+}
+
 pub(crate) enum Header<'a> {
     Pinned,
     Workspaces,

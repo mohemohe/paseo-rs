@@ -1025,6 +1025,7 @@ fn meta_separator(t: &Theme) -> El {
 fn meta_row(
     state: &State,
     workspace: &Workspace,
+    row_key: &str,
     host_label: Option<&str>,
     t: &Theme,
 ) -> Option<El> {
@@ -1034,7 +1035,7 @@ fn meta_row(
     if let Some(branch) = workspace.branch.as_ref().filter(|_| prefs.branch) {
         items.push(
             row()
-                .key(format!("workspace-{}-branch", workspace.id))
+                .key(format!("{row_key}-branch"))
                 .gap(3.0)
                 .center_y()
                 .shrink()
@@ -1051,7 +1052,7 @@ fn meta_row(
     if prefs.project && !workspace.project_name.is_empty() {
         items.push(
             meta_text(workspace.project_name.clone(), t.foreground_muted)
-                .key(format!("workspace-{}-project", workspace.id))
+                .key(format!("{row_key}-project"))
                 .shrink()
                 .min_w(0.0)
                 .truncate(),
@@ -1060,7 +1061,7 @@ fn meta_row(
     if let Some(host_label) = host_label.filter(|label| !label.is_empty()) {
         items.push(
             meta_text(host_label.to_owned(), t.foreground_muted)
-                .key(format!("workspace-{}-host", workspace.id))
+                .key(format!("{row_key}-host"))
                 .shrink()
                 .min_w(0.0)
                 .truncate(),
@@ -1081,7 +1082,7 @@ fn meta_row(
             let url = pull_request.url.clone();
             items.push(
                 row()
-                    .key(format!("workspace-{}-pr", workspace.id))
+                    .key(format!("{row_key}-pr"))
                     .role("link")
                     .focusable(true)
                     .cursor(rune::Cursor::Pointer)
@@ -1110,7 +1111,7 @@ fn meta_row(
             };
             items.push(
                 row()
-                    .key(format!("workspace-{}-checks", workspace.id))
+                    .key(format!("{row_key}-checks"))
                     .role("text")
                     .label(checks.a11y_label(lang))
                     .gap(3.0)
@@ -1145,7 +1146,7 @@ fn meta_row(
             };
             items.push(
                 row()
-                    .key(format!("workspace-{}-service", workspace.id))
+                    .key(format!("{row_key}-service"))
                     .role("text")
                     .label(trf(lang, label, &[&service.script_name]))
                     .gap(3.0)
@@ -1183,7 +1184,7 @@ fn meta_row(
         return None;
     }
     let mut line = row()
-        .key(format!("workspace-{}-meta", workspace.id))
+        .key(format!("{row_key}-meta"))
         .w_full()
         .min_w(0.0)
         .h(16.0_f32.max(type_scale::sm().line_height))
@@ -1217,7 +1218,9 @@ fn workspace_row(
         RowGroup::Other { server_id, .. } => server_id,
     };
     let host = crate::sidebar_model::workspace_host(workspace, fallback_host);
-    let current = host.is_empty() || host == crate::state::displayed_host_id(state);
+    let displayed_host = crate::state::displayed_host_id(state);
+    let row_key = crate::sidebar_layout::workspace_row_key(workspace, host, &displayed_host);
+    let current = host.is_empty() || host == displayed_host;
     let selecting = current && archive::selecting(state);
     let selected = current
         && if selecting {
@@ -1250,7 +1253,7 @@ fn workspace_row(
         a11y.push_str(&format!(", {}", bucket.label(lang)));
     }
 
-    let status_key = format!("workspace-{}-status", workspace.id);
+    let status_key = format!("{row_key}-status");
     let mut slot = el().size(16.0, 20.0).center();
     if selecting {
         let border = if selected {
@@ -1266,7 +1269,7 @@ fn workspace_row(
             .radius(2.0)
             .border(1.5, border)
             .center()
-            .key(format!("workspace-{}-checkbox", workspace.id))
+            .key(format!("{row_key}-checkbox"))
             .role("checkbox")
             .checked(selected)
             .label(title.clone());
@@ -1307,7 +1310,7 @@ fn workspace_row(
             .is_some_and(|m| m.workspace_id == workspace.id);
     let mut title_row = row().w_full().gap(8.0).child(rename.unwrap_or_else(|| {
         text(title)
-            .key(format!("workspace-{}-title", workspace.id))
+            .key(format!("{row_key}-title"))
             .font(type_scale::base())
             .color(title_ink)
             .group_color(t.foreground)
@@ -1326,7 +1329,7 @@ fn workspace_row(
         .flatten();
     if let Some(index) = shortcut {
         title_row.push_child(
-            el().key(format!("workspace-{}-shortcut", workspace.id))
+            el().key(format!("{row_key}-shortcut"))
                 .size(18., 18.)
                 .center()
                 .radius(4.)
@@ -1346,7 +1349,7 @@ fn workspace_row(
         {
             title_row.push_child(
                 text(age)
-                    .key(format!("workspace-{}-timestamp", workspace.id))
+                    .key(format!("{row_key}-timestamp"))
                     .font(type_scale::sm())
                     .h(20.0)
                     .color(if selected {
@@ -1364,7 +1367,7 @@ fn workspace_row(
     {
         title_row.push_child(
             row()
-                .key(format!("workspace-{}-diff", workspace.id))
+                .key(format!("{row_key}-diff"))
                 .role("text")
                 .label(trf(
                     lang,
@@ -1392,7 +1395,7 @@ fn workspace_row(
     if current && let Some(error) = sidebar_rows::rename_error(state, &workspace.id) {
         content.push_child(
             text(error.to_owned())
-                .key(format!("workspace-{}-rename-error", workspace.id))
+                .key(format!("{row_key}-rename-error"))
                 .role("alert")
                 .font(type_scale::sm())
                 .color(t.status_danger)
@@ -1403,7 +1406,7 @@ fn workspace_row(
     let host_label = cx
         .show_hosts
         .then(|| crate::state::host_label_for(state, host));
-    if let Some(meta) = meta_row(state, workspace, host_label.as_deref(), t) {
+    if let Some(meta) = meta_row(state, workspace, &row_key, host_label.as_deref(), t) {
         content.push_child(meta);
     }
 
@@ -1411,7 +1414,7 @@ fn workspace_row(
     let secondary_id = workspace.id.clone();
     let host_id = host.to_owned();
     let mut entry = row()
-        .key(format!("workspace-{}", workspace.id))
+        .key(row_key.clone())
         .role("option")
         .label(a11y)
         .checked(selected)
@@ -1435,7 +1438,7 @@ fn workspace_row(
         .child(if busy { content.opacity(0.5) } else { content });
     if busy {
         return entry.child(
-            el().key(format!("workspace-{}-archiving", workspace.id))
+            el().key(format!("{row_key}-archiving"))
                 .label(tr(lang, "アーカイブ中..."))
                 .pin(None, Some(8.0), Some(8.0), None)
                 .size(22.0, 20.0)
