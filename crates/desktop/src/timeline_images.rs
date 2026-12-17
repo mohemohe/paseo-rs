@@ -24,6 +24,7 @@ struct Cache {
     versions: HashMap<u64, u64>,
     decoder: Option<Sender<ImageJob>>,
     downloader: Option<Sender<ImageJob>>,
+    reconnect_generation: u64,
     failed_urls: HashMap<String, HashSet<u64>>,
 }
 
@@ -40,6 +41,7 @@ enum Source {
 }
 
 struct Pending {
+    generation: u64,
     replies: HashSet<u64>,
     load: Load,
 }
@@ -196,6 +198,7 @@ impl Images {
 
     pub(crate) fn retry_failed_web_images(&self) {
         let mut cache = self.0.borrow_mut();
+        cache.reconnect_generation += 1;
         for replies in std::mem::take(&mut cache.failed_urls).into_values() {
             for reply in replies {
                 *cache.versions.entry(reply).or_default() += 1;
@@ -272,9 +275,11 @@ impl Images {
                     }))
                     .ok()?,
             }
+            let generation = cache.reconnect_generation;
             cache.pending.insert(
                 key,
                 Pending {
+                    generation,
                     replies: HashSet::from([reply_id]),
                     load: Load::Fetching(rx),
                 },
@@ -290,21 +295,43 @@ impl Images {
             finished,
             versions,
             failed_urls,
+            reconnect_generation,
+            downloader,
             ..
         } = &mut *images;
         let mut changed = false;
-        for (key, request) in pending.extract_if(|_, request| {
+        for (key, request) in pending.extract_if(|key, request| {
             if let Load::Fetching(rx) = &request.load {
                 match rx.try_recv() {
                     Err(TryRecvError::Empty) => return false,
-                    Err(TryRecvError::Disconnected) | Ok(None) => return true,
+                    Err(TryRecvError::Disconnected) | Ok(None) => {}
                     Ok(Some(bytes)) => {
                         // Keep screenshots legible at timeline width on a Retina screen.
                         request.load = Load::Decoding(load_preview(cache, bytes));
                     }
                 }
             }
-            matches!(&request.load, Load::Decoding(image) if image.is_ready())
+            if let Load::Decoding(image) = &request.load {
+                if !image.is_ready() {
+                    return false;
+                }
+                if image.error().is_none() {
+                    return true;
+                }
+            }
+            // A reconnect missed this failure while the URL was still pending.
+            if request.generation != *reconnect_generation
+                && let Source::Web(url) = key
+                && let Some(tx) = downloader.as_ref()
+            {
+                let (reply, rx) = ProjectReply::channel();
+                if tx.send((url.clone(), reply)).is_ok() {
+                    request.generation = *reconnect_generation;
+                    request.load = Load::Fetching(rx);
+                    return false;
+                }
+            }
+            true
         }) {
             for &reply in &request.replies {
                 *versions.entry(reply).or_default() += 1;
@@ -443,6 +470,30 @@ fn failed_web_images_retry_after_reconnect() {
     assert_eq!(images.version(2), 1);
     assert!(resolve(url).is_some());
     assert_eq!(rx.try_recv().unwrap().0, url);
+}
+
+#[test]
+fn pending_web_image_retries_once_after_reconnect() {
+    let state = crate::State::default();
+    let images = &state.compose.markdown_images;
+    let (tx, rx) = mpsc::channel();
+    images.0.borrow_mut().downloader = Some(tx);
+    let resolve = images.resolver(1, None, "", &state);
+    let url = "https://host/image.png";
+    assert!(resolve(url).is_some());
+    let (_, first) = rx.try_recv().unwrap();
+    images.retry_failed_web_images();
+    first.send(None);
+    images.poll(&state.compose.image_cache);
+    assert!(!images.0.borrow().failed_urls.contains_key(url));
+    let (retried_url, retry) = rx.try_recv().unwrap();
+    assert_eq!(retried_url, url);
+
+    retry.send(None);
+    assert!(images.poll(&state.compose.image_cache));
+    assert!(images.0.borrow().failed_urls.contains_key(url));
+    assert!(resolve(url).is_none());
+    assert!(rx.try_recv().is_err());
 }
 
 #[test]

@@ -286,6 +286,7 @@ static EN: &[(&str, &str)] = &[
     ("このPRは別のリポジトリ {0} からのものです。セットアップとスクリプトは未確認のコードを実行する可能性があります。", "This PR comes from another repository, {0}. Setup and scripts may run unverified code."),
     ("このアプリでプラグインを許可しますか？", "Allow this plugin in the app?"),
     ("このエージェントのワークスペースが見つからないため開けません", "Can't open this agent because its workspace couldn't be found"),
+    ("このエージェントはアーカイブされています", "This agent is archived."),
     ("このエージェントのワークスペースはアーカイブされています。ワークスペースを復元してから開いてください", "This agent's workspace is archived. Restore the workspace before opening it."),
     ("このエージェントはサイドバーに表示されていないため開けません", "Can't open this agent because it isn't listed in the sidebar"),
     ("このエージェントはワークスペース内にありません。", "This agent is not in a workspace."),

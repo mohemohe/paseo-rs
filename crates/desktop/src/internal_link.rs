@@ -1,0 +1,154 @@
+use crate::state::{HistoryState, PeerLookup, State, host_id, select_agent};
+
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub struct AgentLink {
+    pub server_id: String,
+    pub agent_id: String,
+}
+
+fn decode_id(raw: &str) -> Option<String> {
+    let mut bytes = raw.bytes();
+    let mut decoded = Vec::with_capacity(raw.len());
+    while let Some(byte) = bytes.next() {
+        decoded.push(if byte == b'%' {
+            let high = char::from(bytes.next()?).to_digit(16)?;
+            let low = char::from(bytes.next()?).to_digit(16)?;
+            (high * 16 + low) as u8
+        } else {
+            byte
+        });
+    }
+    let id = std::str::from_utf8(&decoded).ok()?.trim();
+    (!id.is_empty()).then(|| id.to_owned())
+}
+
+pub fn parse_agent_link(url: &str) -> Option<AgentLink> {
+    let url = url.trim();
+    let url = url.strip_suffix('#').unwrap_or(url);
+    let url = url.strip_suffix('?').unwrap_or(url);
+    let (scheme, rest) = url.split_once("://")?;
+    let (host, path) = rest.split_once('/')?;
+    if !scheme.eq_ignore_ascii_case("paseo")
+        || !host.eq_ignore_ascii_case("h")
+        || path.contains(['?', '#'])
+    {
+        return None;
+    }
+    let mut segments = path.split('/').filter(|s| !s.is_empty());
+    let server_id = decode_id(segments.next()?)?;
+    if segments.next()? != "agent" {
+        return None;
+    }
+    let agent_id = decode_id(segments.next()?)?;
+    segments.next().is_none().then_some(AgentLink {
+        server_id,
+        agent_id,
+    })
+}
+
+pub(crate) fn resolve(state: &mut State) {
+    let Some((link, server)) = state.pending_agent_link.as_ref().zip(host_id(state)) else {
+        return;
+    };
+    let message = if link.server_id != server {
+        "ホストが接続されていません"
+    } else if !state.directory_loaded {
+        return;
+    } else if let Some(workspace) = state
+        .workspaces
+        .iter()
+        .find(|w| w.agents.iter().any(|a| a.id == link.agent_id))
+    {
+        let workspace = workspace.id.clone();
+        let agent = link.agent_id.clone();
+        state.pending_agent_link = None;
+        select_agent(state, &workspace, &agent);
+        return;
+    } else {
+        match history_target(state, link) {
+            PeerLookup::Pending => return,
+            PeerLookup::Resolved(Some(row)) if row.archived => {
+                "このエージェントはアーカイブされています"
+            }
+            _ => "エージェントを開けませんでした",
+        }
+    };
+    state.pending_agent_link = None;
+    crate::sidebar_archive::toast(state, crate::i18n::tr(state.settings.lang(), message));
+}
+
+// Share the sender-link cache so a cold launch can also resolve an archived agent.
+fn history_target(state: &State, link: &AgentLink) -> PeerLookup {
+    for history in [&state.history_controls.archived, &state.history] {
+        if let HistoryState::Loaded(rows) = history
+            && let Some(row) = rows
+                .iter()
+                .find(|r| r.archived && r.agent_id == link.agent_id)
+        {
+            return PeerLookup::Resolved(Some(Box::new(row.clone())));
+        }
+    }
+    let key = (link.server_id.clone(), link.agent_id.clone());
+    let mut peers = state.peer_senders.borrow_mut();
+    if let Some(lookup) = peers.get(&key) {
+        return lookup.clone();
+    }
+    if state.is_connected()
+        && let Some(commands) = &state.bridge_commands
+        && commands
+            .send(crate::bridge::BridgeCommand::FetchPeer {
+                server_id: link.server_id.clone(),
+                agent_id: link.agent_id.clone(),
+            })
+            .is_ok()
+    {
+        peers.insert(key, PeerLookup::Pending);
+        return PeerLookup::Pending;
+    }
+    PeerLookup::Failed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_link_round_trip() {
+        for (url, server, agent) in [
+            ("paseo://h/server/agent/abc", "server", "abc"),
+            (
+                "PASEO://H//%20a%2Fb/agent//%E9%9B%AA+%252F%20/?#",
+                "a/b",
+                "雪+%2F",
+            ),
+        ] {
+            assert_eq!(
+                parse_agent_link(url),
+                Some(AgentLink {
+                    server_id: server.into(),
+                    agent_id: agent.into(),
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_or_unsupported_links() {
+        for url in [
+            "https://h/s/agent/a",
+            "paseo://app/s/agent/a",
+            "paseo://u@h/s/agent/a",
+            "paseo://h:42/s/agent/a",
+            "paseo://h/s/workspace/a",
+            "paseo://h/s/agent/a/b",
+            "paseo://h/s/agent/a?q",
+            "paseo://h/s/agent/a#x",
+            "paseo://h/%xx/agent/a",
+            "paseo://h/s/agent/%0",
+            "paseo://h/s/agent/%ff",
+            "paseo://h/%20/agent/a",
+        ] {
+            assert_eq!(parse_agent_link(url), None, "{url}");
+        }
+    }
+}

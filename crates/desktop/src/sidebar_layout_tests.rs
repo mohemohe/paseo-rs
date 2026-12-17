@@ -7,6 +7,42 @@ use crate::{
 use rune::{Env, Runtime};
 
 #[test]
+fn status_ties_use_workspace_name_for_equivalent_project_accents() {
+    use crate::sidebar_layout::{blocks, compare_status_names};
+    use crate::state::Workspace;
+
+    assert_eq!(
+        compare_status_names("Café", "Cafe\u{0301}"),
+        std::cmp::Ordering::Equal
+    );
+    let mut state = State::default();
+    state.projects.clear();
+    state.set_sidebar_grouping(Grouping::Status);
+    state.set_sidebar_sort(Sort::Status);
+    state.workspaces = [("a", "Café", "Zulu"), ("b", "Cafe\u{0301}", "Alpha")]
+        .into_iter()
+        .map(|(id, project, name)| Workspace {
+            id: id.into(),
+            project_id: id.into(),
+            project_name: project.into(),
+            name: name.into(),
+            server_status: crate::sidebar_model::StatusBucket::Running,
+            status_entered_at: Some("2026-01-01T00:00:00Z".into()),
+            ..Default::default()
+        })
+        .collect();
+    for _ in 0..2 {
+        let ids = blocks(&state)
+            .into_iter()
+            .flat_map(|block| block.rows.visible)
+            .map(|row| row.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["b", "a"]);
+        state.workspaces.reverse();
+    }
+}
+
+#[test]
 fn discovery_and_drop_preserve_filtered_keys_and_project_boundaries() {
     use crate::sidebar_layout::{SidebarDrag::*, reorder};
     use crate::state::{ServerInfoView, Workspace};
