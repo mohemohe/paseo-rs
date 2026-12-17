@@ -6152,6 +6152,11 @@ async fn run_connected(
                             continue 'connected;
                         }
                         if let Some(observed) = sidebar.observe(&message) {
+                            match &message {
+                                SessionOutboundMessage::CheckoutPrCreateResponse { payload } => directory.prs.refresh(&payload.cwd),
+                                SessionOutboundMessage::CheckoutPrMergeResponse { payload } => directory.prs.refresh(&payload.cwd),
+                                _ => {}
+                            }
                             if let Some(follow_up) = observed.follow_up
                                 && let Err(error) = events_client.send(follow_up).await
                             {
@@ -11176,12 +11181,12 @@ fn directory_snapshot(directory: &DirectoryState) -> Vec<Workspace> {
                     .map(crate::composer::ForkProject::from);
             }
             let mut facts = descriptor_facts(workspace);
-            directory.prs.project(workspace, &mut facts);
             facts.git = projected_git(
                 workspace,
                 facts.git,
                 directory.checkouts.get(&workspace.workspace_directory),
             );
+            directory.prs.project(workspace, &mut facts);
             Workspace {
                 id: workspace.id.clone(),
                 name: workspace.name.clone(),

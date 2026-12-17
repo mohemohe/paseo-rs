@@ -2701,6 +2701,47 @@ fn git_menu_without_primary_gates_refresh_and_expires_mock_success() {
 }
 
 #[test]
+fn git_pr_actions_follow_status_and_checkout_readiness() {
+    use crate::state::{GitSummary, PrMethod::*};
+    use sidebar_actions::{git_action_unavailable, secondary_git_actions};
+    let state = git_workspace(&[]);
+    let mut git = GitSummary { ahead_of_base: 1, ..Default::default() };
+    let menu = |git: &GitSummary| secondary_git_actions(&state, git).collect::<Vec<_>>();
+    assert!(menu(&git).contains(&GitAction::CreatePr));
+    assert!(git_action_unavailable(&git, GitAction::CreatePr).is_some());
+    git.pr.enabled = true;
+    assert_eq!(git_action_unavailable(&git, GitAction::CreatePr), None);
+    git.ahead_of_base = 0;
+    assert!(git_action_unavailable(&git, GitAction::CreatePr).is_some());
+    git.ahead_of_base = 1;
+    let mut payload: paseo_protocol::forge::CheckoutPrStatusPayload = serde_json::from_value(serde_json::json!({
+        "cwd":"/repo", "githubFeaturesEnabled":true, "error":null, "requestId":"r",
+        "status":{
+            "url":"https://github.com/org/repo/pull/1","title":"Feature","state":"open",
+            "headRefName":"feature","baseRefName":"main","isDraft":false,"isMerged":false,
+            "mergeable":"MERGEABLE",
+            "github":{"mergeStateStatus":"CLEAN","repository":{
+                "squashMergeAllowed":true,"rebaseMergeAllowed":true,"viewerDefaultMergeMethod":"REBASE"
+            }}
+        }
+    })).unwrap();
+    git.pr = crate::state::GitPr::from_status(&payload);
+    let actions = menu(&git);
+    assert!(actions.windows(3).any(|w| w == [GitAction::ViewPr, GitAction::MergePr(Squash), GitAction::MergePr(Rebase)]));
+    assert!(!actions.contains(&GitAction::MergePr(Merge)));
+    assert!(!actions.contains(&GitAction::CreatePr));
+    assert_eq!(git_primary_for(git.clone()), Some(GitAction::MergePr(Rebase)));
+    git.is_dirty = true;
+    assert!(!menu(&git).contains(&GitAction::MergePr(Squash)));
+    git.is_dirty = false;
+    payload.status.0.as_mut().unwrap().github = None;
+    git.pr = crate::state::GitPr::from_status(&payload);
+    assert!(menu(&git).contains(&GitAction::MergePr(Merge)));
+    git.behind = Some(1);
+    assert!(!menu(&git).contains(&GitAction::MergePr(Rebase)));
+}
+
+#[test]
 fn git_menu_uses_base_counts_and_disallows_dirty_or_same_branch_merges() {
     use crate::sidebar_actions::git_action_unavailable;
     use crate::state::GitSummary;
