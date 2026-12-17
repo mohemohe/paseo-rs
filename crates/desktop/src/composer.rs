@@ -259,9 +259,18 @@ impl std::fmt::Debug for ForkSetup {
 /// A permission mode (`AgentMode`).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ModeChoice {
+    pub color_tier: Option<String>,
+    pub is_unattended: Option<bool>,
     pub id: String,
     pub label: String,
     pub description: Option<String>,
+}
+
+impl ModeChoice {
+    pub(crate) fn unattended(&self) -> bool {
+        self.is_unattended
+            .unwrap_or(self.color_tier.as_deref() == Some("dangerous"))
+    }
 }
 
 /// A provider toggle control (`fast_mode`, `ultracode`) and its value.
@@ -1665,6 +1674,8 @@ pub(crate) fn mock_modes() -> Vec<ModeChoice> {
         id: id.to_owned(),
         label: label.to_owned(),
         description: Some(description.to_owned()),
+        is_unattended: Some(id == "bypassPermissions"),
+        color_tier: None,
     })
     .collect()
 }
@@ -2118,7 +2129,19 @@ fn agent_controls_view(
             .map(|catalog| catalog.modes.clone())
             .unwrap_or_default()
     } else {
-        config.modes.clone()
+        let mut modes = config.modes.clone();
+        for mode in &mut modes {
+            if mode.is_unattended.is_none()
+                && let Some(definition) =
+                    catalog.and_then(|c| c.modes.iter().find(|m| m.id == mode.id))
+            {
+                mode.is_unattended = definition.is_unattended;
+                if definition.color_tier.is_some() {
+                    mode.color_tier.clone_from(&definition.color_tier);
+                }
+            }
+        }
+        modes
     };
     let mode_id = overlay
         .and_then(|overlay| overlay.mode.as_ref())

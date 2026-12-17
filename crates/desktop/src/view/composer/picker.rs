@@ -14,6 +14,11 @@ pub(super) fn toggle(state: &mut State, menu: ShellMenu, tx: &mut Tx) {
     }
 }
 
+enum Leading {
+    Icon(&'static Icon),
+    Warning,
+}
+
 type Action = Rc<dyn Fn(&mut State)>;
 struct List<'a> {
     body: El,
@@ -44,7 +49,7 @@ impl<'a> List<'a> {
         &mut self,
         key: String,
         label: String,
-        glyph: Option<&'static Icon>,
+        glyph: Option<Leading>,
         checked: bool,
         star: Option<El>,
         action: impl Fn(&mut State) + 'static,
@@ -57,7 +62,7 @@ impl<'a> List<'a> {
         }
         self.actions.push((key.clone(), action.clone()));
         let mut button = row()
-            .key(key)
+            .key(key.clone())
             .role("option")
             .label(label.clone())
             .grow(1.)
@@ -73,18 +78,29 @@ impl<'a> List<'a> {
                     tx.focus("composer-picker-search", false);
                 }
             });
-        if let Some(g) = glyph {
-            button.push_child(menu_glyph(g, t.foreground));
-        }
+        let ink = match glyph {
+            Some(Leading::Warning) => {
+                button.push_child(
+                    menu_glyph(&icons::TRIANGLE_ALERT, t.status_warning)
+                        .key(format!("{key}-warning")),
+                );
+                t.status_warning
+            }
+            Some(Leading::Icon(g)) => {
+                button.push_child(menu_glyph(g, t.foreground));
+                t.foreground
+            }
+            None => t.foreground,
+        };
         button.push_child(
             text(label)
                 .grow(1.)
                 .truncate()
                 .font(type_scale::base())
-                .color(t.foreground),
+                .color(ink),
         );
         if checked {
-            button.push_child(menu_glyph(&icons::CHECK, t.foreground));
+            button.push_child(menu_glyph(&icons::CHECK, ink));
         }
         line.push_child(button);
         if let Some(star) = star {
@@ -106,7 +122,11 @@ impl<'a> List<'a> {
             self.item(
                 format!("composer-mode-{id}"),
                 label,
-                Some(mode_icon(&id)),
+                Some(if mode.unattended() {
+                    Leading::Warning
+                } else {
+                    Leading::Icon(mode_icon(&id))
+                }),
                 view.mode_id.as_ref() == Some(&id),
                 None,
                 move |s| composer::apply_change(s, ConfigChange::Mode(id.clone())),
@@ -130,7 +150,7 @@ impl<'a> List<'a> {
                 self.item(
                     format!("composer-thinking-{id}"),
                     composer::localized_thinking_label(view.lang, &id, &choice.label),
-                    Some(&icons::BRAIN),
+                    Some(Leading::Icon(&icons::BRAIN)),
                     view.thinking_id.as_ref() == Some(&id),
                     None,
                     move |s| composer::apply_change(s, ConfigChange::Thinking(Some(id.clone()))),
@@ -152,7 +172,7 @@ impl<'a> List<'a> {
                 self.item(
                     format!("composer-feature-{key}"),
                     toggle.label.clone(),
-                    Some(glyph),
+                    Some(Leading::Icon(glyph)),
                     toggle.value,
                     None,
                     move |s| composer::toggle_option(s, &key),
@@ -349,11 +369,11 @@ pub(super) fn models(
                     } else {
                         trf(lang, "以前のモデル ({0})", &[&count.to_string()])
                     },
-                    Some(if expanded {
+                    Some(Leading::Icon(if expanded {
                         &icons::CHEVRON_DOWN
                     } else {
                         &icons::CHEVRON_RIGHT
-                    }),
+                    })),
                     false,
                     None,
                     move |s| {
@@ -409,7 +429,8 @@ pub(super) fn models(
                 list.item(
                     key,
                     label,
-                    (favorites || !query.is_empty()).then(|| provider_icon(&provider)),
+                    (favorites || !query.is_empty())
+                        .then(|| Leading::Icon(provider_icon(&provider))),
                     selected,
                     Some(star),
                     move |s| {
@@ -492,7 +513,7 @@ pub(super) fn resources(
                         list.item(
                             format!("composer-resource-{index}"),
                             format!("#{} {}", item.number, item.title),
-                            Some(glyph),
+                            Some(Leading::Icon(glyph)),
                             resources.selected(state, index).is_some(),
                             Some(detail(&item.state)),
                             move |s| select(s, index),
@@ -504,7 +525,7 @@ pub(super) fn resources(
                         list.item(
                             format!("composer-resource-{index}"),
                             format!("{} {}", item.identifier, item.title),
-                            Some(&icons::PLUG),
+                            Some(Leading::Icon(&icons::PLUG)),
                             resources.selected(state, index).is_some(),
                             item.subtitle.as_deref().map(detail),
                             move |s| select(s, index),

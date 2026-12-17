@@ -1052,11 +1052,13 @@ pub(crate) fn provider_catalog(
     }
 }
 
-fn mode_choice(mode: paseo_protocol::AgentMode) -> ModeChoice {
+pub(crate) fn mode_choice(mode: paseo_protocol::AgentMode) -> ModeChoice {
     ModeChoice {
         id: mode.id,
         label: mode.label,
         description: mode.description,
+        color_tier: mode.color_tier,
+        is_unattended: mode.is_unattended,
     }
 }
 
