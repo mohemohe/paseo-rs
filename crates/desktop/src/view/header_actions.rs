@@ -149,6 +149,7 @@ pub(super) fn open_in_editor_button(
 /// Upstream `GIT_ACTION_ICONS`.
 fn git_icon(action: GitAction) -> &'static Icon {
     match action {
+        GitAction::Branch(_) => &icons::GIT_BRANCH,
         GitAction::Commit => &icons::GIT_COMMIT_HORIZONTAL,
         GitAction::Pull => &icons::DOWNLOAD,
         GitAction::Push => &icons::UPLOAD,
@@ -170,6 +171,151 @@ fn base_label(base: &str) -> &str {
 
 /// A checkout always has a menu, even when there is no primary action.
 pub(super) fn git_actions_button(
+    state: &State,
+    workspace: &Workspace,
+    t: &Theme,
+    kit: &Kit,
+    layer: &mut Vec<El>,
+) -> Option<El> {
+    let lang = state.settings.lang();
+    let actions = git_split(state, workspace, t, kit, layer)?;
+    let Some(branch) = workspace.branch.as_deref().filter(|name| !name.is_empty()) else {
+        return Some(actions);
+    };
+    use crate::state::BranchStep;
+    if let Some(switch) = &state.branch_switch
+        && switch.workspace_id == workspace.id
+        && let Some(prompt) = switch.prompt
+    {
+        let (title, body, accept, cancel) = match prompt {
+            BranchStep::Save => (
+                "未コミットの変更",
+                "未コミットの変更があります。ブランチを切り替える前にスタッシュしますか？",
+                "スタッシュして切り替え",
+                "キャンセル",
+            ),
+            _ => (
+                "スタッシュした変更を復元しますか？",
+                "このブランチには前のセッションからスタッシュした変更があります。復元しますか？",
+                "復元",
+                "後で",
+            ),
+        };
+        rune_kit::Dialog::new("branch-confirm", tr(lang, title))
+            .open(true)
+            .width(480.)
+            .fit()
+            .child(text(tr(lang, body)).wrap().w_full().color(t.foreground))
+            .footer(
+                row()
+                    .gap(8.)
+                    .child(super::action_button(
+                        "branch-cancel",
+                        tr(lang, cancel),
+                        tr(lang, cancel),
+                        true,
+                        t.surface3,
+                        t.foreground,
+                        |s, _| s.branch_switch = None,
+                    ))
+                    .child(super::action_button(
+                        "branch-accept",
+                        tr(lang, accept),
+                        tr(lang, accept),
+                        true,
+                        t.accent,
+                        t.accent_foreground,
+                        |s, _| crate::sidebar_actions::confirm_branch(s),
+                    )),
+            )
+            .on_close(|s: &mut State| s.branch_switch = None)
+            .build(kit, layer);
+    }
+    let open = state.open_menu == Some(ShellMenu::GitBranch);
+    let disabled = !state.is_connected()
+        || state.branch_switch.is_some()
+        || crate::sidebar_actions::git_pending(state, &workspace.id);
+    let trigger = split_primary(
+        "changes-branch-switcher",
+        trf(
+            lang,
+            "現在のブランチ: {0}。押してブランチを切り替えてください。",
+            &[branch],
+        ),
+        icon(&icons::GIT_BRANCH, metrics::ICON_MD).color(t.foreground_muted),
+        text(branch.to_owned())
+            .font(type_scale::base())
+            .color(t.foreground)
+            .truncate(),
+        t,
+    )
+    .child(icon(&icons::CHEVRON_DOWN, metrics::ICON_MD).color(t.foreground_muted))
+    .max_w(180.)
+    .expanded(open)
+    .disabled(disabled)
+    .help(tr(lang, "ワークスペースのブランチを切り替え"))
+    .on_press(crate::sidebar_actions::open_branches);
+    let mut menu = Menu::new("branch-options")
+        .trigger(trigger)
+        .open(open)
+        .label(tr(lang, "ブランチを切り替え"))
+        .min_width(280.);
+    if open {
+        let placeholder = tr(lang, "ブランチをフィルタ...");
+        let search = rune_kit::TextInput::new(&state.base_search)
+            .label(placeholder)
+            .placeholder(placeholder)
+            .leading_icon(&icons::SEARCH)
+            .width(None)
+            .on_edit(|s: &mut State| &mut s.base_search)
+            .build(kit)
+            .key("branch-filter");
+        menu = menu.custom(rune::col().w_full().px(8.).pt(8.).child(search));
+        let query = state.base_search.text.trim().to_lowercase();
+        let mut empty = true;
+        if let Some(Ok(names)) = state.base_refs.get() {
+            for name in names
+                .iter()
+                .filter(|name| name.to_lowercase().contains(&query))
+            {
+                empty = false;
+                let target = name.clone();
+                menu = menu.item(
+                    MenuItem::new(name.clone())
+                        .key(format!("switch-{name}"))
+                        .icon(&icons::GIT_BRANCH)
+                        .checked(name == branch)
+                        .on_select(move |s: &mut State| {
+                            crate::sidebar_actions::switch_branch(s, &target)
+                        }),
+                );
+            }
+        }
+        if empty {
+            let label = match state.base_refs.get() {
+                None => "読み込み中...",
+                Some(Err(_)) => {
+                    "ブランチを読み込めませんでした。選択画面を開き直してお試しください。"
+                }
+                _ => "ブランチが見つかりません。",
+            };
+            menu = menu.item(MenuItem::new(tr(lang, label)).disabled(true));
+        }
+    }
+    let picker = menu
+        .on_close(|s: &mut State| set_open_menu(s, None))
+        .build(kit, layer);
+    Some(
+        row()
+            .h(metrics::HEADER_BUTTON)
+            .center_y()
+            .gap(6.)
+            .child(picker)
+            .child(actions),
+    )
+}
+
+fn git_split(
     state: &State,
     workspace: &Workspace,
     t: &Theme,

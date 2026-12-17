@@ -187,7 +187,30 @@ pub(super) fn session_content(
             .on_escape(|state: &mut State, _| state.close_child());
     }
     if focused && matches!(status, TimelineLoad::Failed | TimelineLoad::Retrying) {
-        pane.push_child(history_error(lang, status == TimelineLoad::Retrying, t));
+        pane.push_child(history_error(
+            lang,
+            status == TimelineLoad::Retrying,
+            t,
+            None,
+        ));
+    }
+    if !focused
+        && status == TimelineLoad::Failed
+        && page.is_some_and(|p| p.load == TimelineLoad::Idle)
+    {
+        let id = agent.id.clone();
+        let label = tr(lang, "再試行");
+        pane.push_child(super::action_button(
+            session.key("timeline-retry-older"),
+            label,
+            label,
+            true,
+            t.surface2,
+            t.foreground,
+            move |state, _| {
+                state.load_older_timeline_for(&id);
+            },
+        ));
     }
     let mut viewport = col()
         .key(format!("timeline-viewport-{}", agent.id))
@@ -261,7 +284,12 @@ fn history_spinner(key: String, label: &'static str, t: &Theme) -> El {
         )
 }
 
-fn history_error(lang: Lang, retrying: bool, t: &Theme) -> El {
+fn history_error(lang: Lang, retrying: bool, t: &Theme, archived: Option<String>) -> El {
+    let prefix = if archived.is_some() {
+        "archived"
+    } else {
+        "agent"
+    };
     let label = if retrying {
         tr(lang, "再試行しています…")
     } else {
@@ -270,7 +298,7 @@ fn history_error(lang: Lang, retrying: bool, t: &Theme) -> El {
     let message = tr(lang, "エージェントの履歴を更新できませんでした。");
     super::content_width(
         row()
-            .key("agent-timeline-sync-error")
+            .key(format!("{prefix}-timeline-sync-error"))
             .role("alert")
             .label(message),
     )
@@ -290,13 +318,16 @@ fn history_error(lang: Lang, retrying: bool, t: &Theme) -> El {
             .min_w(0.0),
     )
     .child(super::action_button(
-        "agent-timeline-sync-retry",
+        format!("{prefix}-timeline-sync-retry"),
         label,
         label,
         !retrying,
         t.surface2,
         t.foreground,
-        |state, _| state.retry_timeline(),
+        move |state, _| match &archived {
+            Some(id) => state.retry_archived_timeline(id),
+            None => state.retry_timeline(),
+        },
     ))
 }
 
@@ -362,6 +393,49 @@ fn timeline_entries(
                 .color(t.foreground_muted),
             );
         }
+    } else if let Some(tab) = state.history_controls.archived_tabs.get(&agent.id)
+        && std::ptr::eq(&tab.session, agent)
+    {
+        let loading = state
+            .history_controls
+            .archived_reads
+            .contains_key(&agent.id);
+        let id = agent.id.clone();
+        if tab.error.is_some() {
+            entries.push_child(history_error(lang, loading, t, Some(id)));
+        } else if tab.has_older
+            && let Some(cursor) = tab.start_cursor.clone()
+        {
+            let label = if loading {
+                tr(lang, "読み込み中…")
+            } else {
+                tr(lang, "以前の項目を読み込む")
+            };
+            entries.push_child(row().w_full().center().mb(16.0).child(super::action_button(
+                session.key("archived-load-older"),
+                label,
+                label,
+                !loading,
+                t.surface3,
+                t.foreground,
+                move |state, _| state.request_archived_timeline(&id, Some(cursor.clone())),
+            )));
+        } else if items.is_empty() {
+            entries.push_child(
+                text(if loading {
+                    tr(lang, "読み込み中…")
+                } else {
+                    tr(lang, "タイムラインに項目がありません")
+                })
+                .key(session.key(if loading {
+                    "archived-loading"
+                } else {
+                    "archived-empty"
+                }))
+                .font(type_scale::BASE)
+                .color(t.foreground_muted),
+            );
+        }
     }
     if child.is_none()
         && state
@@ -408,9 +482,7 @@ fn timeline_entries(
             Some(above) => timeline::gap_between(above, item),
             None => 0.0,
         };
-        if session.focused
-            && let Some(&cursor) = gaps.peek()
-        {
+        if let Some(&cursor) = gaps.peek() {
             let first = match item {
                 StreamItem::User(row)
                 | StreamItem::Assistant { entry: row, .. }
@@ -426,6 +498,7 @@ fn timeline_entries(
                 .is_some_and(|at| at.seq >= cursor)
             {
                 gaps.next();
+                let agent_id = agent.id.clone();
                 let page = &state.timeline_pages[&agent.id];
                 let label = if page.older_request.is_some() {
                     tr(lang, "読み込み中…")
@@ -433,14 +506,14 @@ fn timeline_entries(
                     tr(lang, "履歴をさらに読み込む")
                 };
                 entries.push_child(row().w_full().center().mt(12.0).child(super::action_button(
-                    format!("timeline-load-gap-{cursor}"),
+                    session.key(&format!("timeline-load-gap-{cursor}")),
                     label,
                     label,
                     page.older_request.is_none(),
                     t.surface2,
                     t.foreground,
                     move |state, _| {
-                        state.load_timeline_before(cursor);
+                        state.load_timeline_before_for(&agent_id, cursor);
                     },
                 )));
             }
@@ -687,9 +760,7 @@ fn stream_item(
                 },
                 t,
             )),
-        StreamItem::Work { run, thinking } => {
-            work_run(state, run, *thinking, t, session.child.map(|c| c.status))
-        }
+        StreamItem::Work { run, thinking } => work_run(state, run, *thinking, t, session),
         StreamItem::Todo(entry) => todo_row(state, entry, t),
         StreamItem::Plugin(entry) => plugin_row(state, session, entry, t),
         StreamItem::Notice(entry) => notice_row(entry, t),
@@ -1275,8 +1346,9 @@ fn work_run(
     run: &[&TimelineEntry],
     thinking: bool,
     t: &Theme,
-    child_status: Option<&str>,
+    session: SessionPane<'_>,
 ) -> El {
+    let child_status = session.child.map(|c| c.status);
     let [entry] = run else {
         let key = format!("work-{}", run.first().map_or("", |entry| &entry.id));
         let expanded = state.timeline_expanded.contains(&key);
@@ -1329,7 +1401,7 @@ fn work_run(
                         standalone: false,
                     },
                     t,
-                    child_status,
+                    session,
                 ));
             }
             group.push_child(
@@ -1353,7 +1425,7 @@ fn work_run(
             standalone: true,
         },
         t,
-        child_status,
+        session,
     )
 }
 
@@ -1568,8 +1640,9 @@ fn tool_row(
     entry: &TimelineEntry,
     place: WorkRow,
     t: &Theme,
-    child_status: Option<&str>,
+    session: SessionPane<'_>,
 ) -> El {
+    let child_status = session.child.map(|c| c.status);
     let WorkRow {
         thinking,
         standalone,
@@ -1609,7 +1682,16 @@ fn tool_row(
         },
         t,
     );
-    if let Some(path) = entry.tool.as_ref().and_then(|tool| tool.file_path.clone()) {
+    let cwd = (!session.cwd.trim().is_empty()).then(|| std::path::Path::new(session.cwd));
+    if let Some(path) = entry.tool.as_ref().and_then(|tool| tool.file_path.clone())
+        && (std::path::Path::new(&path).is_absolute()
+            || !state
+                .history_controls
+                .archived_tabs
+                .contains_key(session.agent_id)
+            || cwd.is_some_and(std::path::Path::is_dir))
+    {
+        let cwd = cwd.map(std::path::Path::to_owned);
         header.push_child(el().grow(1.0));
         header.push_child(
             el().key(format!("{key}-open-file"))
@@ -1623,7 +1705,11 @@ fn tool_row(
                 .hover_fill(t.interaction_highlight)
                 .group_opacity(0.0, 1.0)
                 .on_press_tx(move |state: &mut State, _: &mut Tx| {
-                    crate::sidebar_actions::open_timeline_file(state, path.clone());
+                    crate::sidebar_actions::open_timeline_file_at(
+                        state,
+                        path.clone(),
+                        cwd.as_deref(),
+                    );
                 })
                 .child(icon(&icons::FILE, metrics::ICON_XS).color(t.foreground_muted)),
         );
@@ -2501,13 +2587,62 @@ mod tests {
 
     #[test]
     fn tool_file_link_opens_without_toggling() {
-        use crate::state::MockOutgoingAction;
+        let state = tool_file_state(false, "/live-agent");
+        assert_tool_file_click(state, "/live-agent/src/query/bookmarks.rs");
+    }
+
+    #[test]
+    fn archived_tool_file_uses_original_cwd() {
+        let cwd = std::env::temp_dir();
+        let state = tool_file_state(true, cwd.to_str().unwrap());
+        assert_tool_file_click(state, cwd.join("src/query/bookmarks.rs").to_str().unwrap());
+    }
+
+    #[test]
+    fn missing_archived_cwd_hides_only_relative_file_links() {
+        let state = tool_file_state(true, "/missing-archived-agent-404");
+        let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("entry-1-edit-a-toggle").is_some());
+        assert!(rt.find("entry-1-edit-a-open-file").is_none());
+
+        let mut state = tool_file_state(true, "/missing-archived-agent-404");
+        let tab = state.history_controls.archived_tabs.get_mut("old").unwrap();
+        tab.session.timeline[0].tool.as_mut().unwrap().file_path = Some("/absolute.rs".into());
+        assert_tool_file_click(state, "/absolute.rs");
+    }
+
+    fn tool_file_state(archived: bool, cwd: &str) -> State {
         let mut state = State::default();
+        assert_ne!(state.selected_workspace().unwrap().path, cwd);
+        let agent = state.agent_mut("ws-paseo", "agent-claude").unwrap();
+        agent.timeline.retain(|row| row.id == "entry-1-edit-a");
+        if archived {
+            let timeline = agent.timeline.clone();
+            let row = crate::state::HistoryEntry {
+                agent_id: "old".into(),
+                workspace_id: Some("gone".into()),
+                cwd: cwd.into(),
+                archived: true,
+                title: "Old".into(),
+                provider: agent.provider.clone(),
+                archive: None,
+                has_workspace_placement: false,
+                status_label: String::new(),
+                updated: String::new(),
+            };
+            crate::internal_link::open_archived(&mut state, &row);
+            let tab = state.history_controls.archived_tabs.get_mut("old").unwrap();
+            tab.session.timeline = timeline;
+            tab.error = None;
+        } else {
+            agent.config.cwd = cwd.into();
+        }
         state
-            .agent_mut("ws-paseo", "agent-claude")
-            .expect("agent")
-            .timeline
-            .retain(|row| row.id == "entry-1-edit-a");
+    }
+
+    fn assert_tool_file_click(state: State, expected: &str) {
+        use crate::state::MockOutgoingAction;
         let expanded = state.timeline_expanded.clone();
         let mut rt = Runtime::new(state, crate::view, (1280.0, 800.0), Env::new(true, 1.0));
         rt.frame(0.0);
@@ -2520,7 +2655,7 @@ mod tests {
             rt.state.outgoing_actions,
             [MockOutgoingAction::OpenFileRequested {
                 editor_id: Some("vscode".to_owned()),
-                path: "src/query/bookmarks.rs".to_owned(),
+                path: expected.to_owned(),
             }]
         );
     }

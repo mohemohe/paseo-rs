@@ -1,14 +1,48 @@
-//! Unified working-tree diff shared with the Changes list.
+//! Unified and split working-tree diff shared with the Changes list.
 use crate::{
     State,
     i18n::{Lang, tr},
     icons,
+    preferences::DiffLayout,
     theme::{Theme, type_scale},
 };
-use paseo_protocol::checkout::{DiffFileStatus, DiffHunk, DiffLineType, ParsedDiffFile};
+use paseo_protocol::checkout::{DiffFileStatus, DiffHunk, DiffLine, DiffLineType, ParsedDiffFile};
 use rune::{El, ScrollSpec, col, icon, row, text};
 
 pub(super) fn panel(state: &State, t: &Theme) -> El {
+    let lang = state.settings.lang();
+    let layout = state.prefs.diff_layout();
+    let label = match layout {
+        DiffLayout::Unified => tr(lang, "左右比較差分に切り替え"),
+        DiffLayout::Split => tr(lang, "ユニファイド差分に切り替え"),
+    };
+    let toolbar = row()
+        .w_full()
+        .justify_end()
+        .px(8.)
+        .py(4.)
+        .border_sides([0., 0., 1., 0.], t.border)
+        .child(
+            row()
+                .key("changes-toggle-layout")
+                .role("button")
+                .label(label)
+                .px(8.)
+                .py(4.)
+                .hover_fill(t.surface_hover)
+                .child(text(label).font(type_scale::sm()).color(t.foreground))
+                .on_press(|state: &mut State| state.prefs.toggle_diff_layout()),
+        );
+    col()
+        .grow(1.)
+        .shrink()
+        .min_h(0.)
+        .w_full()
+        .child(toolbar)
+        .child(document(state, layout, t))
+}
+
+fn document(state: &State, layout: DiffLayout, t: &Theme) -> El {
     let lang = state.settings.lang();
     let mut document = col()
         .key(format!("working-diff-{}", state.selected_workspace))
@@ -49,7 +83,7 @@ pub(super) fn panel(state: &State, t: &Theme) -> El {
             }
             Some(DiffFileStatus::Ok) | None => {
                 for hunk in &file.hunks {
-                    append_hunk(&mut document, hunk, t);
+                    append_hunk(&mut document, hunk, layout, t);
                 }
             }
         }
@@ -121,7 +155,7 @@ fn header(lang: Lang, file: &ParsedDiffFile, collapsed: bool, t: &Theme) -> El {
         .on_press(move |state: &mut State| state.toggle_diff_file(&path))
 }
 
-fn append_hunk(document: &mut El, hunk: &DiffHunk, t: &Theme) {
+fn append_hunk(document: &mut El, hunk: &DiffHunk, layout: DiffLayout, t: &Theme) {
     let code = type_scale::code();
     let mut old = hunk.old_start as usize;
     let mut new = hunk.new_start as usize;
@@ -141,35 +175,145 @@ fn append_hunk(document: &mut El, hunk: &DiffHunk, t: &Theme) {
             .color(t.foreground_muted)
             .truncate(),
     );
+    if layout == DiffLayout::Split {
+        for (left, right) in split_rows(&hunk.lines) {
+            document.push_child(
+                row()
+                    .w_full()
+                    .child(split_cell(left, &mut old, t))
+                    .child(split_cell(right, &mut new, t).border_sides([0., 0., 0., 1.], t.border)),
+            );
+        }
+        return;
+    }
     for line in &hunk.lines {
-        let (numbers, marker, color) = match line.r#type {
+        let numbers = match line.r#type {
             DiffLineType::Header => continue,
-            DiffLineType::Add => (format!("      {new:>5}"), "+", t.diff_addition),
-            DiffLineType::Remove => (format!("{old:>5}      "), "-", t.diff_deletion),
-            DiffLineType::Context => (format!("{old:>5} {new:>5}"), " ", t.foreground_muted),
+            DiffLineType::Add => format!("      {new:>5}"),
+            DiffLineType::Remove => format!("{old:>5}      "),
+            DiffLineType::Context => format!("{old:>5} {new:>5}"),
         };
         old += usize::from(line.r#type != DiffLineType::Add);
         new += usize::from(line.r#type != DiffLineType::Remove);
-        let mut item = row().w_full().px(8.).gap(8.);
-        if line.r#type != DiffLineType::Context {
-            item = item.fill(color.alpha(0.12));
+        document.push_child(line_cell(line, numbers, code.size * 7., t).w_full());
+    }
+}
+
+fn split_cell(line: Option<&DiffLine>, number: &mut usize, t: &Theme) -> El {
+    let cell = match line {
+        Some(line) => {
+            let numbers = format!("{number:>5}");
+            *number += 1;
+            line_cell(line, numbers, type_scale::code().size * 3.5, t)
         }
-        document.push_child(
-            item.child(
-                text(numbers)
-                    .w(code.size * 7.)
-                    .font(code)
-                    .color(t.foreground_muted),
-            )
-            .child(text(marker).w(code.size).font(code).color(color))
-            .child(
-                text(line.content.clone())
-                    .font(code)
-                    .grow(1.)
-                    .min_w(0.)
-                    .color(t.foreground)
-                    .wrap(),
-            ),
+        None => row().px(8.),
+    };
+    cell.w(0.).grow(1.).min_w(0.)
+}
+
+fn line_cell(line: &DiffLine, numbers: String, width: f32, t: &Theme) -> El {
+    let code = type_scale::code();
+    let (marker, color) = match line.r#type {
+        DiffLineType::Add => ("+", t.diff_addition),
+        DiffLineType::Remove => ("-", t.diff_deletion),
+        _ => (" ", t.foreground_muted),
+    };
+    let mut item = row().px(8.).gap(8.);
+    if line.r#type != DiffLineType::Context {
+        item = item.fill(color.alpha(0.12));
+    }
+    item.child(text(numbers).w(width).font(code).color(t.foreground_muted))
+        .child(text(marker).w(code.size).font(code).color(color))
+        .child(
+            text(line.content.clone())
+                .font(code)
+                .grow(1.)
+                .min_w(0.)
+                .color(t.foreground)
+                .wrap(),
+        )
+}
+
+type SplitRow<'a> = (Option<&'a DiffLine>, Option<&'a DiffLine>);
+
+fn split_rows(lines: &[DiffLine]) -> Vec<SplitRow<'_>> {
+    let mut rows = Vec::new();
+    let (mut left, mut right) = (0, 0);
+    for line in lines {
+        match line.r#type {
+            DiffLineType::Header => continue,
+            DiffLineType::Context => {
+                rows.push((Some(line), Some(line)));
+                left = rows.len();
+                right = rows.len();
+            }
+            DiffLineType::Remove | DiffLineType::Add => {
+                // Each side fills its next available row until context realigns them.
+                let removed = line.r#type == DiffLineType::Remove;
+                let index = if removed { &mut left } else { &mut right };
+                if *index == rows.len() {
+                    rows.push((None, None));
+                }
+                if removed {
+                    rows[*index].0 = Some(line);
+                } else {
+                    rows[*index].1 = Some(line);
+                }
+                *index += 1;
+            }
+        }
+    }
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use DiffLineType::*;
+
+    fn pairs(types: &[DiffLineType]) -> Vec<(Option<usize>, Option<usize>)> {
+        let lines: Vec<_> = types
+            .iter()
+            .enumerate()
+            .map(|(i, &kind)| DiffLine {
+                r#type: kind,
+                content: i.to_string(),
+                tokens: None,
+            })
+            .collect();
+        let index = |line: &DiffLine| line.content.parse::<usize>().unwrap();
+        split_rows(&lines)
+            .into_iter()
+            .map(|(l, r)| (l.map(index), r.map(index)))
+            .collect()
+    }
+
+    #[test]
+    fn only_removed() {
+        assert_eq!(pairs(&[Remove, Remove]), [(Some(0), None), (Some(1), None)]);
+    }
+
+    #[test]
+    fn only_added() {
+        assert_eq!(pairs(&[Add, Add]), [(None, Some(0)), (None, Some(1))]);
+    }
+
+    #[test]
+    fn context_appears_on_both_sides_without_header() {
+        assert_eq!(pairs(&[Header, Context]), [(Some(1), Some(1))]);
+    }
+
+    #[test]
+    fn unequal_runs_realign_at_context() {
+        assert_eq!(
+            pairs(&[Remove, Remove, Add, Context, Remove, Add, Add]),
+            [
+                (Some(0), Some(2)),
+                (Some(1), None),
+                (Some(3), Some(3)),
+                (Some(4), Some(5)),
+                (None, Some(6)),
+            ]
         );
     }
 }

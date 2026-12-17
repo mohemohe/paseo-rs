@@ -482,6 +482,7 @@ pub enum ShellMenu {
     /// The header's git actions chevron menu.
     Git,
     GitBase,
+    GitBranch,
     /// The footer's usage details popover.
     Usage,
     Hosts,
@@ -504,9 +505,29 @@ pub enum ShellMenu {
     BackgroundWork,
 }
 
-/// A git action the header's split button runs on the selected workspace's checkout.
+/// Stages of the header branch switcher.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BranchStep {
+    Suggestions,
+    Switch,
+    Save,
+    Retry,
+    Restore(u32),
+    Pop,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct BranchSwitch {
+    pub workspace_id: String,
+    pub cwd: String,
+    pub source: String,
+    pub target: String,
+    pub prompt: Option<BranchStep>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GitAction {
+    Branch(BranchStep),
     CreatePr,
     ViewPr,
     MergePr(PrMethod),
@@ -524,6 +545,10 @@ pub enum GitAction {
 /// Fully specified operation, captured before handing control to the bridge.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GitRequest {
+    Branches(crate::bridge::BranchReply<Vec<String>>),
+    SwitchBranch { branch: String, retry: bool },
+    StashSave(String),
+    StashPop(u32),
     CreatePr,
     MergePr(PrMethod),
     Commit,
@@ -539,6 +564,14 @@ pub enum GitRequest {
 impl GitRequest {
     pub fn action(&self) -> GitAction {
         match self {
+            Self::Branches(_) => GitAction::Branch(BranchStep::Suggestions),
+            Self::SwitchBranch { retry, .. } => GitAction::Branch(if *retry {
+                BranchStep::Retry
+            } else {
+                BranchStep::Switch
+            }),
+            Self::StashSave(_) => GitAction::Branch(BranchStep::Save),
+            Self::StashPop(_) => GitAction::Branch(BranchStep::Pop),
             Self::CreatePr => GitAction::CreatePr,
             Self::MergePr(method) => GitAction::MergePr(*method),
             Self::Commit => GitAction::Commit,
@@ -556,6 +589,7 @@ impl GitRequest {
 impl GitAction {
     pub fn key(self) -> &'static str {
         match self {
+            Self::Branch(_) => "switch-branch",
             Self::CreatePr => "create-pr",
             Self::ViewPr => "view-pr",
             Self::MergePr(PrMethod::Squash) => "merge-pr-squash",
@@ -575,6 +609,7 @@ impl GitAction {
     /// Upstream ja `workspace.git.actions.*.label`.
     pub fn label(self) -> &'static str {
         match self {
+            Self::Branch(_) => "ブランチを切り替え",
             Self::CreatePr => "PRを作成",
             Self::ViewPr => "PRを表示",
             Self::MergePr(PrMethod::Squash) => "PRをマージ（スカッシュ）",
@@ -592,6 +627,7 @@ impl GitAction {
 
     pub fn pending_label(self) -> &'static str {
         match self {
+            Self::Branch(_) => "更新中...",
             Self::CreatePr => "PRを作成中...",
             Self::ViewPr => "PRを表示",
             Self::MergePr(_) => "PRをマージ中...",
@@ -607,6 +643,7 @@ impl GitAction {
 
     pub fn success_label(self) -> &'static str {
         match self {
+            Self::Branch(_) => "更新しました",
             Self::CreatePr => "PRが作成されました",
             Self::ViewPr => "PRを表示",
             Self::MergePr(_) => "PRがマージされました",
@@ -622,6 +659,8 @@ impl GitAction {
 
     pub fn failure_title(self) -> &'static str {
         match self {
+            Self::Branch(BranchStep::Save) => "変更のスタッシュに失敗しました",
+            Self::Branch(_) => "ブランチの切り替えに失敗しました",
             Self::CreatePr => "PRの作成に失敗しました",
             Self::ViewPr => "PRを表示",
             Self::MergePr(_) => "PRのマージに失敗しました",
@@ -751,9 +790,18 @@ pub(crate) struct WorkspaceRecovery {
 }
 
 #[derive(Default)]
+pub(crate) struct ArchivedTab {
+    pub session: AgentSession,
+    // Only success advances this cursor, so a retry repeats the failed read.
+    pub start_cursor: Option<AgentTimelineCursor>,
+    pub has_older: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Default)]
 pub(crate) struct HistoryControls {
-    pub archived_tabs: BTreeMap<String, AgentSession>,
-    pub archived_reads: BTreeMap<String, HistoryReply<Vec<TimelineEntry>>>,
+    pub archived_tabs: BTreeMap<String, ArchivedTab>,
+    pub archived_reads: BTreeMap<String, HistoryReply<crate::bridge::ArchivedTimelinePage>>,
     pub recovery: WorkspaceRecovery,
     pub search_supported: bool,
     pub scene_now_ms: Option<i64>,
@@ -1369,6 +1417,20 @@ pub(crate) struct TimelinePage {
 }
 
 impl TimelinePage {
+    fn poll_viewport(&mut self) -> (bool, bool) {
+        let Some(view) = self.viewport.get() else {
+            return (false, false);
+        };
+        let moved = self.away != view.away;
+        self.away = view.away;
+        let load = view.near_top
+            && self.jump.is_none()
+            && self.status() == TimelineLoad::Idle
+            && self.oldest().is_some()
+            && self.older_request.is_none();
+        (moved, load)
+    }
+
     fn retired(&self, entry: &TimelineEntry) -> bool {
         entry.position.as_ref().is_some_and(|at| {
             self.retirements
@@ -1578,6 +1640,7 @@ pub struct State {
     pub usage_reports: Vec<UsageReportView>,
     /// Why the latest usage read failed, when it did.
     pub usage_error: Option<String>,
+    pub(crate) branch_switch: Option<BranchSwitch>,
     pub(crate) base_search: TextEdit,
     pub(crate) base_due: Option<std::time::Instant>,
     pub(crate) base_refs: crate::bridge::BranchReply<Vec<String>>,
@@ -2005,6 +2068,7 @@ impl Default for State {
             open_created_workspace: None,
             usage_reports: mock_usage_reports(),
             usage_error: None,
+            branch_switch: None,
             base_search: Default::default(),
             base_due: None,
             base_refs: Default::default(),
@@ -3142,20 +3206,75 @@ impl State {
             .map(|agent| &mut agent.timeline)
     }
 
+    pub(crate) fn request_archived_timeline(
+        &mut self,
+        id: &str,
+        before: Option<AgentTimelineCursor>,
+    ) {
+        let controls = &mut self.history_controls;
+        let Some(tab) = controls.archived_tabs.get_mut(id) else {
+            return;
+        };
+        if controls.archived_reads.contains_key(id)
+            || before != tab.start_cursor
+            || (before.is_some() && !tab.has_older)
+        {
+            return;
+        }
+        let (reply, rx) = crate::bridge::ProjectReply::channel();
+        if let Some(commands) = &self.bridge_commands
+            && commands
+                .send(crate::bridge::BridgeCommand::FetchArchivedTimeline {
+                    agent_id: id.to_owned(),
+                    before,
+                    reply,
+                })
+                .is_ok()
+        {
+            controls.archived_reads.insert(id.to_owned(), rx);
+        } else {
+            tab.error = Some(tr(self.settings.lang(), "ホストが接続されていません").into());
+        }
+    }
+
+    pub(crate) fn retry_archived_timeline(&mut self, id: &str) {
+        if let Some(tab) = self.history_controls.archived_tabs.get(id)
+            && tab.error.is_some()
+        {
+            self.request_archived_timeline(id, tab.start_cursor.clone());
+        }
+    }
+
     /// Every visible agent owns a distinct page. Track each one's scroll position,
     /// but keep older-history requests exclusive to the focused agent.
     pub(crate) fn poll_timeline_viewport(&mut self) -> bool {
         // This workspace poll runs after directory changes, even for background tabs.
         let mut changed = false;
         self.history_controls.archived_reads.retain(|id, rx| {
+            let Some(tab) = self.history_controls.archived_tabs.get_mut(id) else {
+                return false;
+            };
             match rx.try_recv() {
                 Err(std::sync::mpsc::TryRecvError::Empty) => return true,
-                Ok(Ok(entries)) => {
-                    if let Some(agent) = self.history_controls.archived_tabs.get_mut(id) {
-                        agent.timeline = entries;
+                Ok(Ok(page)) => {
+                    if tab.start_cursor.is_some() {
+                        // Pin manually requested history beyond the rolling live row cap.
+                        timeline::Retention::default().merge_history(
+                            &mut tab.session.timeline,
+                            page.entries,
+                            true,
+                        );
+                    } else {
+                        tab.session.timeline = page.entries;
                     }
+                    tab.start_cursor = page.start_cursor;
+                    tab.has_older = page.has_older && tab.start_cursor.is_some();
+                    tab.error = None;
                 }
-                _ => {}
+                Ok(Err(message)) => tab.error = Some(message),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    tab.error = Some(tr(self.settings.lang(), "ホストが接続されていません").into());
+                }
             }
             changed = true;
             false
@@ -3171,6 +3290,8 @@ impl State {
             return false;
         }
         let mut changed = false;
+        let connected = matches!(self.connection, ConnectionStatus::Connected { .. });
+        let mut older = Vec::new();
         if let Some(layout) = self.workspace_tabs.get(&self.selected_workspace)
             && matches!(layout.root, SplitNode::Group { .. })
         {
@@ -3178,12 +3299,17 @@ impl State {
                 if !focused
                     && let Some(WorkspaceTabSlot::Agent(id)) = &pane.selected
                     && let Some(page) = self.timeline_pages.get_mut(id)
-                    && let Some(view) = page.viewport.get()
                 {
-                    changed |= page.away != view.away;
-                    page.away = view.away;
+                    let (moved, near_top) = page.poll_viewport();
+                    changed |= moved;
+                    if connected && near_top {
+                        older.push(id.clone());
+                    }
                 }
             }
+        }
+        for id in older {
+            changed |= self.load_older_timeline_for(&id);
         }
         if self.active_tab != ActiveTab::Agent
             || self.child_timeline().is_some()
@@ -3194,25 +3320,20 @@ impl State {
         let Some(page) = self.timeline_pages.get_mut(&self.selected_agent) else {
             return changed;
         };
-        let Some(view) = page.viewport.get() else {
-            return changed;
-        };
-        changed |= page.away != view.away;
-        page.away = view.away;
-        if view.near_top
-            && page.jump.is_none()
-            && page.status() == TimelineLoad::Idle
-            && page.oldest().is_some()
-            && page.older_request.is_none()
-            && matches!(self.connection, ConnectionStatus::Connected { .. })
-        {
-            return self.load_older_timeline() || changed;
+        let (moved, near_top) = page.poll_viewport();
+        changed |= moved;
+        if connected && near_top {
+            changed |= self.load_older_timeline();
         }
         changed
     }
 
     pub(crate) fn load_older_timeline(&mut self) -> bool {
-        let Some(page) = self.timeline_pages.get(&self.selected_agent) else {
+        self.load_older_timeline_for(&self.selected_agent.clone())
+    }
+
+    pub(crate) fn load_older_timeline_for(&mut self, agent_id: &str) -> bool {
+        let Some(page) = self.timeline_pages.get(agent_id) else {
             return false;
         };
         let retry = page
@@ -3223,12 +3344,16 @@ impl State {
         let Some(seq) = retry.or_else(|| page.oldest()) else {
             return false;
         };
-        self.load_timeline_before(seq)
+        self.load_timeline_before_for(agent_id, seq)
     }
 
+    #[cfg(test)]
     pub(crate) fn load_timeline_before(&mut self, seq: u64) -> bool {
-        let agent_id = self.selected_agent.clone();
-        let Some(page) = self.timeline_pages.get_mut(&agent_id) else {
+        self.load_timeline_before_for(&self.selected_agent.clone(), seq)
+    }
+
+    pub(crate) fn load_timeline_before_for(&mut self, agent_id: &str, seq: u64) -> bool {
+        let Some(page) = self.timeline_pages.get_mut(agent_id) else {
             return false;
         };
         if page.older_request.is_some() || page.jump.is_some() || !page.is_boundary(seq) {
@@ -3244,7 +3369,7 @@ impl State {
         if self.bridge_commands.as_ref().is_some_and(|commands| {
             commands
                 .send(BridgeCommand::FetchOlderTimeline {
-                    agent_id,
+                    agent_id: agent_id.to_owned(),
                     cursor,
                     request_id,
                 })
