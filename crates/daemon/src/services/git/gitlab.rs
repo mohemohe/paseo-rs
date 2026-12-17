@@ -41,6 +41,8 @@ pub(super) fn checkout_target(
     program: &Path,
     cwd: &Path,
     host: &str,
+    remote: &str,
+    project: &str,
     number: u64,
     supplied: Option<&str>,
 ) -> Result<ChangeRequestCheckoutTarget, String> {
@@ -55,7 +57,15 @@ pub(super) fn checkout_target(
 
     let output = run_bounded(
         program,
-        &["mr", "view", &number.to_string(), "-F", "json"],
+        &[
+            "mr",
+            "view",
+            &number.to_string(),
+            "-F",
+            "json",
+            "--repo",
+            &format!("{host}/{project}"),
+        ],
         cwd,
         &[("GLAB_CHECK_UPDATE", "false")],
         None,
@@ -98,7 +108,7 @@ pub(super) fn checkout_target(
         ]
         .into_iter()
         .map(|remote_ref| CheckoutRef {
-            remote_name: Some("origin".into()),
+            remote_name: Some(remote.into()),
             remote_ref,
         })
         .collect(),

@@ -110,6 +110,25 @@ esac
         fs::write(&integrations.gh_program, script).unwrap();
         fs::set_permissions(&integrations.gh_program, fs::Permissions::from_mode(0o755)).unwrap();
         if gitlab {
+            // Serve the GitLab SSH URL from the local bare repository.
+            git(
+                &repo,
+                &[
+                    "remote",
+                    "set-url",
+                    "origin",
+                    "git@gitlab.com:Acme/widgets.git",
+                ],
+            );
+            git(&repo, &["config", "ssh.variant", "ssh"]);
+            git(
+                &repo,
+                &[
+                    "config",
+                    "core.sshCommand",
+                    "sh -c 'exec git-upload-pack ../widgets.git'",
+                ],
+            );
             integrations.glab_program = dir.join("glab");
             let mr = json!({"iid":7,"title":"New feature","source_branch":"feature",
                 "target_branch":"main","source_project_id":if fork {2} else {1},"target_project_id":1});
@@ -117,7 +136,8 @@ esac
                 &integrations.glab_program,
                 format!(
                     r#"#!/bin/sh
-[ "$*" = "mr view 7 -F json" ] || exit 1
+echo "$*" >> "$(dirname "$0")/glab-argv"
+[ "$*" = "mr view 7 -F json --repo gitlab.com/Acme/widgets" ] || exit 1
 echo '{mr}'
 "#
                 ),
@@ -579,6 +599,32 @@ async fn gitlab_merge_request_checkout_and_fork_gate() {
         }
         f.daemon.shutdown().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn gitlab_checkout_pins_origin_with_upstream_present() {
+    let mut f = Fixture::with_forge(true, None, true).await;
+    git(&f.repo, &["remote", "add", "upstream", "../seed"]);
+    git(
+        &f.repo,
+        &["update-ref", "refs/merge-requests/7/head", "HEAD"],
+    );
+    git(&f.repo, &["push", "upstream", "refs/merge-requests/7/head"]);
+    let reply = f
+        .create(json!({"action":"checkout","checkoutSource":{
+            "kind":"change_request","forge":"gitlab","number":7
+        }}))
+        .await;
+    assert_eq!(reply["error"], Value::Null, "{reply}");
+    let path = PathBuf::from(reply["workspace"]["workspaceDirectory"].as_str().unwrap());
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]), f.tip);
+    let args = fs::read_to_string(f.root.path().join("glab-argv")).unwrap();
+    assert!(
+        args.lines()
+            .any(|line| line == "mr view 7 -F json --repo gitlab.com/Acme/widgets"),
+        "{args}"
+    );
+    f.daemon.shutdown().await.unwrap();
 }
 
 #[tokio::test]
