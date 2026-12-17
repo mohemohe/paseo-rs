@@ -331,7 +331,7 @@ impl WorkspaceLayout {
 
     /// Prune only panes that lost their last tab. A workspace's implicit
     /// empty composer can already occupy a pane without any explicit slots.
-    pub(crate) fn update_panes(&mut self, mut update: impl FnMut(&mut Pane)) {
+    pub(crate) fn update_panes(&mut self, mut update: impl FnMut(&mut Pane)) -> Vec<u64> {
         let mut emptied = Vec::new();
         self.root.for_each_pane_mut(&mut |pane| {
             let occupied = !pane.slots.is_empty();
@@ -341,9 +341,10 @@ impl WorkspaceLayout {
                 emptied.push(pane.id);
             }
         });
-        for id in emptied {
+        for &id in &emptied {
             self.remove_pane(id);
         }
+        emptied
     }
 
     pub(super) fn prune_empty(&mut self) {
@@ -505,7 +506,8 @@ impl State {
             PaneDirection::Down => SplitDirection::Vertical,
             _ => return false,
         };
-        let Some(layout) = self.workspace_tabs.get_mut(&self.selected_workspace) else {
+        let workspace = self.selected_workspace.clone();
+        let Some(layout) = self.workspace_tabs.get_mut(&workspace) else {
             return false;
         };
         let max = layout.root.max_id();
@@ -524,9 +526,14 @@ impl State {
                 let attachments = self.compose.attachments.remove(&key);
                 open_draft_tab(self, draft);
                 let owner = self.selected_composer_key().unwrap();
-                self.parked_composers.remove(&key);
-                self.compose.fullscreen_owners.remove(&key);
-                if let Some(text) = self.composer_drafts.remove(&key) {
+                if self.compose.fullscreen_owners.remove(&key) {
+                    self.compose.fullscreen_owners.insert(owner.clone());
+                }
+                if let Some(mut editor) = self.parked_composers.remove(&key) {
+                    editor.focused = self.composer.focused;
+                    self.composer = editor;
+                    self.composer_drafts.remove(&key);
+                } else if let Some(text) = self.composer_drafts.remove(&key) {
                     self.composer.replace_text(text);
                 }
                 if let Some(attachments) = attachments {
@@ -534,6 +541,8 @@ impl State {
                 }
             }
         }
+        // The new id may have belonged to a closed pane; do not inherit its density (#549).
+        self.forget_pane_toolbar_density(&workspace, max + 1);
         self.workspace_tabs
             .get_mut(&self.selected_workspace)
             .unwrap()
@@ -612,7 +621,8 @@ impl State {
             .unwrap();
         let source = layout.focused_pane_id;
         let slot = layout.focused_mut().detach(index);
-        if layout.focused().slots.is_empty() {
+        let emptied = layout.focused().slots.is_empty();
+        if emptied {
             layout.remove_pane(source);
         }
         layout.focused_pane_id = target;
@@ -620,9 +630,15 @@ impl State {
         if let Some(key) = placeholder {
             pane.slots.clear();
             self.compose.forget_draft(&key);
+            self.parked_composers.remove(&key);
+            self.compose.fullscreen_owners.remove(&key);
         }
         pane.slots.push(slot.clone());
         pane.select(Some(slot));
+        if emptied {
+            let ws = self.selected_workspace.clone();
+            self.forget_pane_toolbar_density(&ws, source);
+        }
         self.pane_changed();
         true
     }
@@ -638,15 +654,23 @@ impl State {
         if placeholder.is_none() && !layout.focused().slots.is_empty() {
             return crate::tab_menu::request_pane_close(self);
         }
-        let layout = self
-            .workspace_tabs
-            .get_mut(&self.selected_workspace)
-            .unwrap();
-        layout.remove_pane(layout.focused_pane_id);
-        if let Some(key) = placeholder {
-            self.compose.forget_draft(&key);
+        let workspace = self.selected_workspace.clone();
+        let removed = {
+            let layout = self.workspace_tabs.get_mut(&workspace).unwrap();
+            layout.remove_pane(layout.focused_pane_id)
+        };
+        if let Some(pane) = removed {
+            self.forget_pane_toolbar_density(&workspace, pane.id);
+        }
+        if let Some(key) = &placeholder {
+            self.compose.forget_draft(key);
         }
         self.pane_changed();
+        // Switching away from the closed pane parks its editor; release it after the sync.
+        if let Some(key) = placeholder {
+            self.parked_composers.remove(&key);
+            self.compose.fullscreen_owners.remove(&key);
+        }
         true
     }
 
@@ -879,6 +903,71 @@ mod tests {
         assert!(s.focus_pane(left));
         assert_eq!(s.composer.text, "x");
         assert_eq!((s.composer.anchor, s.composer.focus), (1, 1));
+    }
+
+    #[test]
+    fn split_moves_implicit_draft_editing_state_to_its_tab() {
+        let mut s = State::default();
+        let mut rows = s.workspaces.clone();
+        rows[0].agents.clear();
+        s.replace_live_workspaces(rows);
+        let left = focused(&s);
+        let old_key = s.selected_composer_key().unwrap();
+        assert_eq!(old_key, ComposerDraftKey::empty_workspace(WS));
+        s.selected_composer_mut().insert("draft");
+        s.selected_composer_mut().set_caret(2);
+        s.compose.fullscreen = true;
+        assert!(s.split_pane(Right));
+        let new_key = match s.workspace_tabs[WS]
+            .root
+            .pane(left)
+            .unwrap()
+            .selected
+            .clone()
+        {
+            Some(Slot::Other(WorkspaceTab::NewAgent { id })) => ComposerDraftKey::draft_tab(WS, id),
+            other => panic!("unexpected left pane selection: {other:?}"),
+        };
+        assert_eq!(s.parked_composers[&new_key].text, "draft");
+        assert!(s.compose.fullscreen_owners.contains(&new_key));
+        assert!(!s.parked_composers.contains_key(&old_key));
+        assert!(!s.compose.fullscreen_owners.contains(&old_key));
+        assert_eq!(s.composer.text, "");
+        assert!(s.focus_pane(left));
+        assert_eq!(s.composer.text, "draft");
+        assert_eq!((s.composer.anchor, s.composer.focus), (2, 2));
+        assert!(s.compose.fullscreen);
+        s.composer.undo();
+        assert_eq!(s.composer.text, "");
+    }
+
+    #[test]
+    fn discarded_placeholder_releases_parked_editor_and_fullscreen() {
+        let mut s = State::default();
+        assert!(s.split_pane(Right));
+        let right = focused(&s);
+        let key = s.selected_composer_key().unwrap();
+        assert!(key.is_draft());
+        s.compose.fullscreen = true;
+        assert!(s.focus_adjacent_pane(Left));
+        assert!(s.parked_composers.contains_key(&key));
+        assert!(s.compose.fullscreen_owners.contains(&key));
+        assert!(s.focus_pane(right));
+        assert!(s.close_pane());
+        assert!(!s.parked_composers.contains_key(&key));
+        assert!(!s.compose.fullscreen_owners.contains(&key));
+
+        let mut s = State::default();
+        assert!(s.split_pane(Right));
+        let key = s.selected_composer_key().unwrap();
+        assert!(key.is_draft());
+        s.compose.fullscreen = true;
+        assert!(s.focus_adjacent_pane(Left));
+        assert!(s.parked_composers.contains_key(&key));
+        assert!(s.compose.fullscreen_owners.contains(&key));
+        assert!(s.move_active_tab_to_adjacent_pane(Right));
+        assert!(!s.parked_composers.contains_key(&key));
+        assert!(!s.compose.fullscreen_owners.contains(&key));
     }
 
     #[test]

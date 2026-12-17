@@ -649,6 +649,16 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 if let Ok(config) = &config {
                     composer::update_profiles(state, &server_id, config);
                 }
+                if let Some(info) = &info
+                    && info.server_id == server_id
+                {
+                    state
+                        .remote_host_features
+                        .insert(server_id.clone(), info.features.clone());
+                    state
+                        .pending_browser_proxy_feature_requests
+                        .remove(&server_id);
+                }
                 if state.settings_target_server_id() == Some(&server_id) {
                     let settings = &mut state.remote_settings;
                     settings.busy = false;
@@ -667,6 +677,8 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                         }
                     }
                 }
+                // Remote settings can supply the host features a pending browser tab waits for (#652).
+                state.retry_pending_browser_proxies();
             }
             BridgeEvent::HostProviders {
                 generation,
@@ -1298,8 +1310,12 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::Error { title, message } => {
                 state.visible_error = Some(VisibleError { title, message });
             }
-            BridgeEvent::SelectHostFinished { request_id, result } => {
-                crate::state::finish_host_switch(state, request_id, result.is_ok());
+            BridgeEvent::SelectHostFinished {
+                request_id,
+                result,
+                active_host,
+            } => {
+                crate::state::finish_host_switch(state, request_id, result.is_ok(), active_host);
             }
             BridgeEvent::ProvidersUpdated { server_id, payload } => {
                 // A hash-only notification leaves the previous snapshot in place.

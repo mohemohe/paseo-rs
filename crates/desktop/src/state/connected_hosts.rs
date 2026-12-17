@@ -367,6 +367,8 @@ pub(crate) fn apply_connected_hosts(
                 }
             }
             state.fetch_host_workspace_directories();
+            // A host that just came online can now proxy its restored browser tabs (#652).
+            state.retry_pending_browser_proxies();
         }
         Err(error) => state.host_management.error = Some(error),
     }

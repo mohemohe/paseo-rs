@@ -371,13 +371,18 @@ pub(crate) fn poll(state: &mut State, tx: &mut rune::Tx) {
     // A remote agent's live subscription delivers changes while it is established (#533).
     // Only fall back to reading its page on the heartbeat's interval when the stream is not
     // active (a host without live subscriptions or while it reconnects), the window is in
-    // front and older pages were not loaded (a tail read would discard them).
+    // front and older pages were not loaded (a tail read would discard them). A deleted
+    // agent's terminal error stops the polling instead of opening a connection every tick (#653).
     if due
         && state.attention.visible
-        && state
-            .remote_agent
-            .as_ref()
-            .is_some_and(|view| !view.loaded_older && !view.live)
+        && state.remote_agent.as_ref().is_some_and(|view| {
+            !view.loaded_older
+                && !view.live
+                && !view
+                    .error
+                    .as_deref()
+                    .is_some_and(crate::bridge::agent_not_found)
+        })
         && shown(state).is_some_and(|shown| shown.remote)
     {
         state.refresh_remote_agent();
@@ -1150,6 +1155,86 @@ mod tests {
             })
             .collect();
         assert_eq!(fetches, [("remote".into(), "agent-remote".into(), None)]);
+    }
+
+    #[test]
+    fn remote_agent_poll_stops_after_terminal_error_but_keeps_unsupported_fallback() {
+        let (mut rt, rx) = live();
+        let mut view = remote_view("agent-remote", false);
+        view.request_id = 1;
+        rt.state.remote_agent = Some(view);
+        rt.update(poll);
+        while rx.try_recv().is_ok() {}
+        // A terminal page error (the agent was deleted) stops the periodic re-read.
+        rt.state.apply_remote_agent(
+            "remote".into(),
+            "agent-remote".into(),
+            1,
+            Err("Agent not found: gone".into()),
+        );
+        rt.state.attention.next = Some(Instant::now());
+        rt.update(poll);
+        let commands: Vec<_> = rx.try_iter().collect();
+        assert!(
+            !commands
+                .iter()
+                .any(|command| matches!(command, BridgeCommand::FetchRemoteAgent { .. })),
+            "a deleted agent is not polled: {commands:?}"
+        );
+        // Returning to the window does not restart the read either.
+        rt.update(|s, tx| window_focus(s, false, tx));
+        while rx.try_recv().is_ok() {}
+        rt.update(|s, tx| window_focus(s, true, tx));
+        let commands: Vec<_> = rx.try_iter().collect();
+        assert!(
+            !commands
+                .iter()
+                .any(|command| matches!(command, BridgeCommand::FetchRemoteAgent { .. })),
+            "refocus does not re-read a deleted agent: {commands:?}"
+        );
+
+        // A terminal live-subscription end stops polling the same way.
+        let mut view = remote_view("agent-remote", false);
+        view.request_id = 2;
+        rt.state.remote_agent = Some(view);
+        rt.update(poll);
+        while rx.try_recv().is_ok() {}
+        rt.state.apply_remote_agent_live_ended(
+            "remote",
+            "agent-remote",
+            "Agent not found: gone".into(),
+        );
+        rt.state.attention.next = Some(Instant::now());
+        rt.update(poll);
+        let commands: Vec<_> = rx.try_iter().collect();
+        assert!(
+            !commands
+                .iter()
+                .any(|command| matches!(command, BridgeCommand::FetchRemoteAgent { .. })),
+            "a terminal live end stops the fallback polling: {commands:?}"
+        );
+
+        // Ending the live stream because the host lacks subscriptions keeps the fallback.
+        let mut view = remote_view("agent-remote", false);
+        view.request_id = 3;
+        rt.state.remote_agent = Some(view);
+        rt.update(poll);
+        while rx.try_recv().is_ok() {}
+        rt.state.apply_remote_agent_live_ended(
+            "remote",
+            "agent-remote",
+            "このホストはリモートエージェントのライブ購読に対応していません".into(),
+        );
+        rt.state.attention.next = Some(Instant::now());
+        rt.update(poll);
+        let fetches = rx
+            .try_iter()
+            .filter(|command| matches!(command, BridgeCommand::FetchRemoteAgent { .. }))
+            .count();
+        assert_eq!(
+            fetches, 1,
+            "an unsupported host still falls back to page reads"
+        );
     }
 
     #[test]

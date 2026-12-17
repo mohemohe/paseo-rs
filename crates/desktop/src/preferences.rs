@@ -422,6 +422,7 @@ impl PreferenceStore {
             grouping: serde_json::from_value(view["groupMode"].clone()).unwrap_or_default(),
             sort: serde_json::from_value(view["workspaceSort"].clone()).unwrap_or_default(),
             show_background: view["showBackground"].as_bool().unwrap_or_default(),
+            host_filters: sidebar_host_filters(view),
             collapsed: Collapsed {
                 projects: serde_json::from_value(collapsed["collapsedProjectKeys"].clone())
                     .unwrap_or_default(),
@@ -488,6 +489,10 @@ impl PreferenceStore {
         self.update_persisted_state(SIDEBAR_VIEW_KEY, 8, json!({ "showBackground": show }));
     }
 
+    pub(crate) fn set_sidebar_host_filters(&mut self, filters: &[String]) {
+        self.update_persisted_state(SIDEBAR_VIEW_KEY, 8, json!({ "hostFilters": filters }));
+    }
+
     pub(crate) fn set_sidebar_collapsed(&mut self, layout: &SidebarLayout) {
         let collapsed = &layout.collapsed;
         self.update_persisted_state(
@@ -500,6 +505,31 @@ impl PreferenceStore {
                 "collapsedWorkspaces": collapsed.workspaces,
             }),
         );
+    }
+}
+
+/// Host filter ids from the current `hostFilters` array or the legacy single `hostFilter`
+/// string (null or absent meant every host).
+fn sidebar_host_filters(view: &Value) -> Vec<String> {
+    fn clean(values: impl IntoIterator<Item = String>) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        values
+            .into_iter()
+            .filter_map(|id| {
+                let id = id.trim().to_owned();
+                (!id.is_empty() && seen.insert(id.clone())).then_some(id)
+            })
+            .collect()
+    }
+    match view.get("hostFilters") {
+        Some(Value::Array(values)) => {
+            clean(values.iter().filter_map(Value::as_str).map(str::to_owned))
+        }
+        _ => clean(
+            view.get("hostFilter")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        ),
     }
 }
 
@@ -1172,6 +1202,7 @@ mod tests {
             // Temporarily incompatible with Project, but must survive the switch.
             sort: Sort::StatusChange,
             show_background: true,
+            host_filters: vec!["h".to_owned()],
             collapsed: Collapsed {
                 projects: ["p".to_owned()].into(),
                 groups: ["running".to_owned()].into(),
@@ -1307,6 +1338,38 @@ mod tests {
             state.prefs.persisted_state(SIDEBAR_VIEW_KEY),
             &json!({"groupMode": "none", "workspaceSort": "created", "showBackground": true})
         );
+    }
+
+    #[test]
+    fn sidebar_host_filters_default_load_current_and_legacy_shapes() {
+        let mut store = PreferenceStore::in_memory();
+        assert!(store.sidebar_layout().host_filters.is_empty());
+
+        store.set(SIDEBAR_VIEW_KEY, json!({"state": {"hostFilter": "legacy"}}));
+        assert_eq!(store.sidebar_layout().host_filters, ["legacy"]);
+
+        store.set(
+            SIDEBAR_VIEW_KEY,
+            json!({"state": {"hostFilter": "legacy", "hostFilters": ["a", " a ", "", "b"]}}),
+        );
+        assert_eq!(store.sidebar_layout().host_filters, ["a", "b"]);
+
+        store.set(
+            SIDEBAR_VIEW_KEY,
+            json!({"state": {"hostFilter": "legacy", "hostFilters": []}}),
+        );
+        assert!(store.sidebar_layout().host_filters.is_empty());
+
+        store.set_sidebar_host_filters(&["x".into(), "y".into()]);
+        assert_eq!(store.sidebar_layout().host_filters, ["x", "y"]);
+        assert_eq!(
+            store.persisted_state(SIDEBAR_VIEW_KEY)["hostFilters"],
+            json!(["x", "y"])
+        );
+        let mut fresh = PreferenceStore::in_memory();
+        fresh.set_sidebar_host_filters(&["x".into()]);
+        assert_eq!(fresh.get(SIDEBAR_VIEW_KEY).unwrap()["version"], 8);
+        assert_eq!(fresh.sidebar_layout().host_filters, ["x"]);
     }
 
     #[test]

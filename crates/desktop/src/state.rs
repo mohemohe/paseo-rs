@@ -1906,6 +1906,8 @@ pub struct State {
     pub prefs: PreferenceStore,
     pub(crate) provider_cache: PreferenceStore,
     pub(crate) sidebar_layout: crate::sidebar_layout::SidebarLayout,
+    /// Whether the display menu's host filter page is open.
+    pub(crate) host_filter_page_open: bool,
     pub(crate) sidebar_order: crate::preferences::SidebarOrder,
     pub(crate) sidebar_drop: Option<(crate::sidebar_layout::SidebarDrag, bool)>,
     pub(crate) badge_hold: crate::shortcuts::BadgeHold,
@@ -1934,6 +1936,10 @@ pub struct State {
         BTreeMap<String, std::sync::Arc<crate::browser_proxy::host::HostBrowserProxy>>,
     /// Daemon features of remote hosts learned while reading their agents (browser routing).
     pub(crate) remote_host_features: BTreeMap<String, BTreeSet<String>>,
+    /// Hosts whose restored browser tabs still need a proxy once features or connection state arrive (#652).
+    pub(crate) pending_browser_proxy_hosts: BTreeSet<String>,
+    /// Pending hosts whose handshake features were requested from the bridge (#652).
+    pub(crate) pending_browser_proxy_feature_requests: BTreeSet<String>,
     pub(crate) browser_proxy_connect_listen: Option<crate::bridge::ConnectListen>,
     pub(crate) browser_proxy_server_id: Option<String>,
     pub(crate) browser_proxy_home: Option<std::path::PathBuf>,
@@ -2367,6 +2373,7 @@ impl Default for State {
             prefs: PreferenceStore::in_memory(),
             provider_cache: PreferenceStore::in_memory(),
             sidebar_layout: Default::default(),
+            host_filter_page_open: false,
             sidebar_order: Default::default(),
             sidebar_drop: None,
             badge_hold: Default::default(),
@@ -2448,6 +2455,8 @@ impl Default for State {
             active_host: None,
             host_directories: BTreeMap::new(),
             remote_host_features: BTreeMap::new(),
+            pending_browser_proxy_hosts: BTreeSet::new(),
+            pending_browser_proxy_feature_requests: BTreeSet::new(),
             pending_host_workspace: None,
             pending_host_switch: None,
             next_host_switch: 1,
@@ -3027,8 +3036,9 @@ impl State {
             self.ensure_explorer_root();
         }
         let mut changed = false;
-        for layout in self.workspace_tabs.values_mut() {
-            layout.update_panes(|pane| {
+        let mut removed_panes = Vec::new();
+        for (workspace, layout) in self.workspace_tabs.iter_mut() {
+            for pane in layout.update_panes(|pane| {
                 let previous = pane.slots.len();
                 pane.slots.retain(|tab| {
                     !matches!(tab,
@@ -3037,7 +3047,12 @@ impl State {
                     )
                 });
                 changed |= previous != pane.slots.len();
-            });
+            }) {
+                removed_panes.push((workspace.clone(), pane));
+            }
+        }
+        for (workspace, pane) in removed_panes {
+            self.forget_pane_toolbar_density(&workspace, pane);
         }
         if changed {
             self.layout.dirty = true;
@@ -3990,27 +4005,15 @@ impl State {
     }
 
     fn fail_remote_message_send(&mut self, message: String) {
-        let (server_id, agent_id, request_id) = {
-            let Some(view) = self.remote_agent.as_mut() else {
-                return;
-            };
-            if !view.sending {
-                return;
-            }
+        if let Some(view) = self.remote_agent.as_mut()
+            && view.sending
+        {
             view.sending = false;
             view.send_error = Some(message);
-            (
-                view.server_id.clone(),
-                view.agent_id.clone(),
-                view.send_request_id,
-            )
-        };
-        let key = (server_id.clone(), agent_id.clone());
-        let matches = self
-            .remote_sends
-            .get(&key)
-            .is_some_and(|pending| pending.request_id == request_id);
-        if matches && let Some(pending) = self.remote_sends.remove(&key) {
+        }
+        // Pending sends are tracked apart from the view, so a queued message still comes back
+        // as its agent's draft after the view was closed (#654).
+        for ((server_id, agent_id), pending) in std::mem::take(&mut self.remote_sends) {
             self.rollback_remote_queued_send(&server_id, &agent_id, &pending);
         }
     }
@@ -4060,6 +4063,15 @@ impl State {
         if view.live {
             // The live subscription already delivers changes; a page read is the fallback
             // for a host without live subscriptions or while the stream is reconnecting (#533).
+            return;
+        }
+        if view
+            .error
+            .as_deref()
+            .is_some_and(crate::bridge::agent_not_found)
+        {
+            // The host said the agent no longer exists; automatic reads would only repeat
+            // that failure. A manual retry clears the error and reads again (#653).
             return;
         }
         if view.loading {
@@ -4162,6 +4174,7 @@ impl State {
         {
             self.remote_host_features
                 .insert(server_id.clone(), features.clone());
+            self.retry_pending_browser_proxies();
         }
         let Some(view) = self.remote_agent.as_mut() else {
             return;
@@ -4328,6 +4341,7 @@ impl State {
         {
             self.remote_host_features
                 .insert(server_id.to_owned(), features.clone());
+            self.retry_pending_browser_proxies();
         }
         let mut replaced = false;
         {
@@ -4347,7 +4361,11 @@ impl State {
                     let trimmed = view
                         .retention
                         .apply_live_row(&mut view.session.timeline, entry);
-                    if let Some(cursor) = trimmed {
+                    // Trimming after pinned older pages drops rows in the middle, so the
+                    // oldest shown row's cursor still points "load older" before the head (#657).
+                    if let Some(cursor) = trimmed
+                        && view.retention.protected_through.is_none()
+                    {
                         view.start_cursor = Some(cursor);
                         view.has_older = true;
                     }
@@ -4911,6 +4929,7 @@ impl State {
         self.prune_workspace_browsers(false);
         let mut focus_changed = false;
         let mut promoted = false;
+        let mut removed_panes = Vec::new();
         let displayed_host = displayed_host_id(self);
         for workspace in &self.workspaces {
             let layout = self.workspace_tabs.entry(workspace.id.clone()).or_default();
@@ -4925,7 +4944,7 @@ impl State {
                 .collect::<BTreeSet<_>>();
             let old_focus = layout.focused_pane_id;
             let old_selection = layout.focused().selected.clone();
-            layout.update_panes(|pane| {
+            for pane in layout.update_panes(|pane| {
                 pane.slots.retain_mut(|slot| match slot {
                     WorkspaceTabSlot::Agent(id) => missing.remove(id.as_str()),
                     WorkspaceTabSlot::PendingAgent(id) => {
@@ -4959,7 +4978,9 @@ impl State {
                     }
                     WorkspaceTabSlot::Other(_) => true,
                 });
-            });
+            }) {
+                removed_panes.push((workspace.id.clone(), pane));
+            }
             // Wait for the create response to identify which upsert belongs
             // in a draft slot, even when its pane has lost focus.
             if !self
@@ -4984,6 +5005,9 @@ impl State {
             focus_changed |= workspace.id == self.selected_workspace
                 && (old_focus != layout.focused_pane_id
                     || old_selection != layout.focused().selected);
+        }
+        for (workspace, pane) in removed_panes {
+            self.forget_pane_toolbar_density(&workspace, pane);
         }
         if let Some((ws, id)) = &self.layout.maximized_pane
             && self
@@ -6933,16 +6957,23 @@ pub(crate) fn host_label_for(state: &State, server_id: &str) -> String {
 /// Whether the sidebar shows workspaces from more than one host.
 pub(crate) fn multiple_hosts_visible(state: &State) -> bool {
     let displayed = displayed_host_id(state);
+    let visible = crate::sidebar_layout::visible_host_filter(state);
+    let shown = |server_id: &str| {
+        visible
+            .as_ref()
+            .is_none_or(|hosts| hosts.contains(server_id))
+    };
     let mut hosts = BTreeSet::new();
     let has_rows = |workspaces: &[Workspace], projects: &[ProjectInfo]| {
         workspaces.iter().any(|workspace| !workspace.background) || !projects.is_empty()
     };
-    if has_rows(&state.workspaces, &state.projects) {
+    if shown(&displayed) && has_rows(&state.workspaces, &state.projects) {
         hosts.insert(displayed.clone());
     }
     for (server_id, directory) in &state.host_directories {
         if *server_id != displayed
             && directory.loaded
+            && shown(server_id)
             && has_rows(&directory.workspaces, &directory.projects)
         {
             hosts.insert(server_id.clone());
@@ -6977,8 +7008,8 @@ pub(crate) fn select_host(state: &mut State, server_id: &str) {
         state.manager_server_info = state.server_info.clone();
     }
     // Keep the host being left in the sidebar until its directory is fetched again.
-    let saved_directory = state.directory_loaded && displayed_host(state).is_some();
-    if saved_directory && let Some(previous) = displayed_host(state).map(str::to_owned) {
+    let saving_directory = state.directory_loaded && displayed_host(state).is_some();
+    if saving_directory && let Some(previous) = displayed_host(state).map(str::to_owned) {
         state.host_directories.insert(
             previous,
             HostWorkspaceDirectory {
@@ -6988,6 +7019,13 @@ pub(crate) fn select_host(state: &mut State, server_id: &str) {
             },
         );
     }
+    // A switch made while another is still awaiting its directory inherits the snapshot
+    // saved for the last confirmed host (#651).
+    let previous_saved_directory = state
+        .pending_host_switch
+        .as_ref()
+        .is_some_and(|pending| pending.saved_directory);
+    let saved_directory = saving_directory || previous_saved_directory;
     let previous_active_host = state
         .pending_host_switch
         .as_ref()
@@ -7030,7 +7068,12 @@ pub(crate) fn select_host(state: &mut State, server_id: &str) {
 }
 
 /// Reverts an optimistic host switch when the bridge reports that the switch failed.
-pub(crate) fn finish_host_switch(state: &mut State, request_id: u64, success: bool) {
+pub(crate) fn finish_host_switch(
+    state: &mut State,
+    request_id: u64,
+    success: bool,
+    active_host: Option<String>,
+) {
     let Some(pending) = state.pending_host_switch.as_ref() else {
         return;
     };
@@ -7059,6 +7102,25 @@ pub(crate) fn finish_host_switch(state: &mut State, request_id: u64, success: bo
         })
     {
         state.pending_host_workspace = None;
+    }
+    // The bridge reports the host it is actually connected to. It stays on (or returns to) the
+    // last host whose switch it confirmed, which can be newer than the host the UI would
+    // restore when an intermediate switch was still pending (#651).
+    if active_host != pending.previous_active_host {
+        let saved_host = pending
+            .previous_active_host
+            .clone()
+            .or_else(|| host_id(state).map(str::to_owned));
+        state.active_host = active_host;
+        state.close_remote_agent();
+        // The confirmed host's own ServerInfo and directory arrive next; drop the snapshot
+        // saved for the host the bridge did not stay on.
+        if pending.saved_directory
+            && let Some(saved_host) = saved_host
+        {
+            state.host_directories.remove(&saved_host);
+        }
+        return;
     }
     state.active_host = pending.previous_active_host;
     state.close_remote_agent();
@@ -7213,6 +7275,8 @@ pub(crate) fn apply_server_info(state: &mut State, info: ServerInfoView, role: S
         state.host_providers = None;
         state.provider_settings = ProviderSettings::default();
     }
+    // A handshake can bring the features a pending restored browser tab needs (#652).
+    state.retry_pending_browser_proxies();
 }
 
 fn apply_daemon_handshake(state: &mut State, info: &ServerInfoView, changed_host: bool) {
@@ -7713,6 +7777,7 @@ pub(crate) fn finish_workspace_tab_close(state: &mut State, tab: &WorkspaceTab) 
     let Some(layout) = state.workspace_tabs.get_mut(&state.selected_workspace) else {
         return;
     };
+    let pane_id = layout.focused_pane_id;
     let tabs = &mut layout.focused_mut().slots;
     let Some(index) = tabs
         .iter()
@@ -7740,7 +7805,9 @@ pub(crate) fn finish_workspace_tab_close(state: &mut State, tab: &WorkspaceTab) 
             _ => ActiveTab::Agent,
         };
     }
-    if tabs.is_empty() && layout.remove_pane(layout.focused_pane_id).is_some() {
+    if tabs.is_empty() && layout.remove_pane(pane_id).is_some() {
+        let workspace = state.selected_workspace.clone();
+        state.forget_pane_toolbar_density(&workspace, pane_id);
         state.pane_changed();
     }
     state.sync_composer_owner();

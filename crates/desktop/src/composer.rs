@@ -1111,18 +1111,29 @@ impl Thumbnail {
             .is_some_and(|image| image.error().is_some() || image.is_not_found())
     }
 
-    /// Whether a successful read should replace this thumbnail: it already failed, or it is a
-    /// fallback whose decode has not finished (and may still fail).
-    fn replaceable_by_read(&self) -> bool {
-        self.failed() || (self.fallback && !self.image.as_ref().is_some_and(Image::is_ready))
+    /// Whether the image finished decoding successfully. Measured in one observation: reading
+    /// `failed()` and `is_ready()` separately lets a decode fail between them, which Rune still
+    /// counts as ready, hiding a finished failure from a fallback that should be replaced (#550).
+    fn decoded_ok(&self) -> bool {
+        self.image
+            .as_ref()
+            .is_some_and(|image| image.size().is_some())
     }
 
-    /// Whether a failed thumbnail has waited long enough to be requested again.
+    /// Whether a successful read should replace this thumbnail: it already failed, or it is a
+    /// fallback whose decode has not finished successfully (and may still fail).
+    fn replaceable_by_read(&self) -> bool {
+        self.failed() || (self.fallback && !self.decoded_ok())
+    }
+
+    /// Whether a failed thumbnail has waited long enough to be requested again. A failure whose
+    /// time has not been recorded yet (a corrupt decode before `poll_thumbnail_errors` sees it)
+    /// waits for that timestamp rather than being requested again at once (#551).
     fn retry_due(&self, now: Instant) -> bool {
         self.failed()
             && self
                 .failed_at
-                .is_none_or(|at| now.saturating_duration_since(at) >= FAILED_THUMBNAIL_RETRY)
+                .is_some_and(|at| now.saturating_duration_since(at) >= FAILED_THUMBNAIL_RETRY)
     }
 }
 
@@ -3171,6 +3182,21 @@ pub(crate) fn remote_controls_failed(
     }
 }
 
+/// Whether a draft's controls response answers the query it last asked for.
+fn draft_controls_current(
+    drafts: &BTreeMap<ComposerDraftKey, DraftConfig>,
+    key: &ComposerDraftKey,
+    provider: &str,
+    model: &Option<String>,
+    options: &ProviderOptions,
+) -> bool {
+    drafts.get(key).is_some_and(|draft| {
+        draft.controls_provider.as_deref() == Some(provider)
+            && draft.controls_model.as_ref() == Some(model)
+            && draft.controls_options.as_ref() == Some(options)
+    })
+}
+
 /// The daemon listed a draft's toggle controls.
 pub(crate) fn draft_controls_loaded(
     state: &mut State,
@@ -3181,15 +3207,26 @@ pub(crate) fn draft_controls_loaded(
     options: ProviderOptions,
     toggles: Vec<ToggleControl>,
 ) {
-    state.compose.draft_controls_retry.reset();
     let key = ComposerDraftKey::new(workspace_id, draft_id);
-    if let Some(draft) = state.compose.drafts.get_mut(&key)
-        && draft.controls_provider.as_deref() == Some(provider)
-        && draft.controls_model.as_ref() == Some(&model)
-        && draft.controls_options.as_ref() == Some(&options)
-    {
+    // Only the answer to the current query changes the shared retry state (#665).
+    if !draft_controls_current(&state.compose.drafts, &key, provider, &model, &options) {
+        return;
+    }
+    state.compose.draft_controls_retry.reset();
+    let mut refetch = false;
+    if let Some(draft) = state.compose.drafts.get_mut(&key) {
         draft.controls = toggles;
         draft.controls_loaded = Some(model);
+        // Listing the controls can bring previously set options back into the creation
+        // options, so the options queried with may no longer be what creation sends. Forget
+        // the query key and ask again with the effective options (#664).
+        if draft.draft_creation_options(&draft.controls) != options {
+            draft.controls_options = None;
+            refetch = true;
+        }
+    }
+    if refetch && state.selected_composer_key().as_ref() == Some(&key) {
+        ensure_draft_controls(state);
     }
 }
 
@@ -3204,11 +3241,11 @@ pub(crate) fn draft_controls_failed(
     options: ProviderOptions,
 ) {
     let key = ComposerDraftKey::new(workspace_id, draft_id);
-    if let Some(draft) = state.compose.drafts.get_mut(&key)
-        && draft.controls_provider.as_deref() == Some(provider)
-        && draft.controls_model.as_ref() == Some(&model)
-        && draft.controls_options.as_ref() == Some(&options)
-    {
+    // A failure for a superseded query leaves the draft and the shared retry state alone (#665).
+    if !draft_controls_current(&state.compose.drafts, &key, provider, &model, &options) {
+        return;
+    }
+    if let Some(draft) = state.compose.drafts.get_mut(&key) {
         draft.controls_model = None;
     }
     state.compose.draft_controls_failed = true;

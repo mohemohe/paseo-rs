@@ -335,10 +335,16 @@ impl WorkspaceView<'_> {
                 chrome,
                 layer,
             ),
-            WorkspaceTab::NewWorkspace { .. } => {
-                empty_state(id, "draft", tr(lang, NEW_WORKSPACE), t)
+            WorkspaceTab::NewWorkspace { id: tab_id } => {
+                let owner = ComposerDraftKey::draft_tab(&workspace.id, *tab_id);
+                super::composer::inactive_fullscreen_editor(state, &owner, id, t, chrome)
+                    .unwrap_or_else(|| empty_state(id, "draft", tr(lang, NEW_WORKSPACE), t))
             }
-            WorkspaceTab::NewAgent { .. } => empty_state(id, "draft", tr(lang, NEW_AGENT), t),
+            WorkspaceTab::NewAgent { id: tab_id } => {
+                let owner = ComposerDraftKey::draft_tab(&workspace.id, *tab_id);
+                super::composer::inactive_fullscreen_editor(state, &owner, id, t, chrome)
+                    .unwrap_or_else(|| empty_state(id, "draft", tr(lang, NEW_AGENT), t))
+            }
             WorkspaceTab::Setup => {
                 super::setup::panel(state, t).key(pane_key(id, "workspace-setup-panel"))
             }

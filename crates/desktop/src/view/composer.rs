@@ -308,6 +308,19 @@ pub(crate) fn inactive_composer(
     column
 }
 
+/// The fullscreen panel of an unfocused pane whose tab has no active composer (a new-tab
+/// draft), when its owner was fullscreen; `None` otherwise.
+pub(crate) fn inactive_fullscreen_editor(
+    state: &State,
+    owner: &ComposerDraftKey,
+    id: Option<u64>,
+    t: &Theme,
+    chrome: super::Chrome,
+) -> Option<El> {
+    (!owner.is_remote() && state.compose.fullscreen_owners.contains(owner))
+        .then(|| fullscreen::inactive_editor(state, owner, id, t, chrome))
+}
+
 /// The inactive composer's trailing send disc: same size and place as the active toolbar's,
 /// without acting on the selected composer.
 fn send_silhouette(t: &Theme) -> El {
@@ -1515,11 +1528,23 @@ fn toolbar(
     if let Some(view) = view {
         // The focused composer keeps its own previous density; each unfocused pane remembers
         // its own, so the focused toolbar's hysteresis cannot move an unfocused one.
+        // The focused composer's keys are shared with its inputs, so they omit the pane id;
+        // recover the focused pane for its own density when it is a local composer (#548).
+        let pane = keys.pane_id().or_else(|| {
+            (live && !owner.is_remote())
+                .then(|| {
+                    state
+                        .workspace_tabs
+                        .get(&owner.workspace_id)
+                        .map(|layout| layout.focused_pane_id)
+                })
+                .flatten()
+        });
+        let stored = pane.and_then(|pane| state.pane_toolbar_density(&owner.workspace_id, pane));
         let previous = if live {
             state.compose.toolbar_density
         } else {
-            keys.pane_id()
-                .and_then(|pane| state.pane_toolbar_density(&owner.workspace_id, pane))
+            stored
         };
         // Before the first layout the full toolbar is assumed; the next frame corrects it.
         let (density, model_width) = toolbar_width.map_or((Density::Full, 0.0), |width| {
@@ -1532,16 +1557,18 @@ fn toolbar(
             || menu_is_open(state, ShellMenu::ComposerFeatures, owner)
                 && (density.folded() || !density.aggregate_toggles());
         let changed = measured != previous;
+        // The focused pane also records its measured density under its pane id, so losing
+        // focus does not fall back to a stale or unset value on the next frame.
+        let save_pane = pane.is_some() && measured.is_some() && stored != measured;
         // Key the layout effect by step so consecutive resizes each commit their
         // density without remounting the actual controls or disturbing focus.
         let commit = if live {
-            changed || hidden_menu
+            changed || hidden_menu || save_pane
         } else {
             measured.is_some() && (changed || hidden_menu)
         };
         if commit {
             let key = keys.get(&format!("composer-density-{density:?}-{hidden_menu}"));
-            let pane = keys.pane_id();
             let workspace = owner.workspace_id.clone();
             left.push_child(
                 el().key(key)
@@ -1550,7 +1577,8 @@ fn toolbar(
                     .on_mount(move |state: &mut State, tx| {
                         if live {
                             state.compose.toolbar_density = measured;
-                        } else if let (Some(pane), Some(density)) = (pane, measured) {
+                        }
+                        if let (Some(pane), Some(density)) = (pane, measured) {
                             state.set_pane_toolbar_density(&workspace, pane, density);
                         }
                         if hidden_menu {
@@ -2731,6 +2759,51 @@ mod tests {
         assert_eq!(
             rt.state.pane_toolbar_density("ws-paseo", 0),
             Some(Density::Tight)
+        );
+    }
+
+    #[test]
+    fn focused_pane_toolbar_density_is_recorded_for_its_pane() {
+        use crate::composer::{Density, mock_agent_config};
+        use crate::state::PaneDirection::{Left, Right};
+
+        let mut state = State::default();
+        state.sidebar_open = false;
+        assert!(state.split_pane(Right));
+        assert!(state.focus_adjacent_pane(Left));
+        assert!(state.move_active_tab_to_adjacent_pane(Right));
+        state.agent_by_id_mut("agent-review").unwrap().config =
+            mock_agent_config("high", false, false);
+        let group = match &state.selected_workspace_layout().unwrap().root {
+            crate::state::SplitNode::Group { id, .. } => *id,
+            _ => panic!("expected a split group"),
+        };
+        assert!(state.resize_split(group, &[312.0, 397.0]));
+        let mut rt = Runtime::new(state, crate::view, (714.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+
+        let shared = rt.state.compose.toolbar_density.expect("focused density");
+        assert_eq!(
+            rt.state.pane_toolbar_density("ws-paseo", 1),
+            Some(shared),
+            "the focused pane's density is also stored under its pane id"
+        );
+
+        // Shrink only the focused pane until it folds; the focused pane records the new
+        // density too, so losing focus starts from what it showed while focused.
+        rt.update(move |state, _| {
+            assert!(state.resize_split(group, &[312.0, 327.0]));
+        });
+        rt.set_viewport((644.0, 800.0), 1.0);
+        rt.frame(1.0 / 60.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.compose.toolbar_density, Some(Density::Compact));
+        assert_eq!(
+            rt.state.pane_toolbar_density("ws-paseo", 1),
+            Some(Density::Compact)
         );
     }
 
