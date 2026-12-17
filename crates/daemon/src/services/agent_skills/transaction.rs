@@ -388,7 +388,61 @@ impl Targets {
                 )));
             }
             Ok(())
-        })
+        })?;
+        // Another home's daemon keeps its journal in its own home, so only the
+        // staged delete directory is visible through a shared root. Names of
+        // our own transactions are known from our roots' parents.
+        let mut known = HashSet::new();
+        for root in self.roots() {
+            let parent = root.parent().unwrap();
+            if !parent.is_dir() {
+                continue;
+            }
+            for item in fs::read_dir(parent)? {
+                let item = item?;
+                let name = item.file_name();
+                if name.to_string_lossy().starts_with(PREFIX) && item.file_type()?.is_dir() {
+                    known.insert(name);
+                }
+            }
+        }
+        for root in self.roots() {
+            if !root.is_dir() {
+                continue;
+            }
+            let items = match fs::read_dir(root) {
+                Ok(items) => items,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            for item in items {
+                let item = item?;
+                let name = item.file_name();
+                if !name.to_string_lossy().starts_with(PREFIX)
+                    || !item.file_type()?.is_dir()
+                    || known.contains(&name)
+                {
+                    continue;
+                }
+                let stage = root.join(&name);
+                for skill in names {
+                    if metadata(&stage.join(skill))?.is_some() {
+                        return Err(io::Error::other(format!(
+                            "another Paseo daemon has an unfinished skills change in {}",
+                            stage.display()
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     // None means the frozen plan no longer converges. Roll back before replanning.
@@ -1185,6 +1239,54 @@ mod tests {
             .save(Selection::All, idle, &[], |_| panic!("unexpected persist"))
             .unwrap_err();
         assert!(err.to_string().contains("unfinished skills change"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreign_staged_delete_in_shared_root_blocks_selection_only_save() {
+        use std::os::unix::fs::symlink;
+        let (_home, targets, _) = fixture();
+        let other_home = tempfile::tempdir().unwrap();
+        let other = Targets::new(other_home.path(), &other_home.path().join("config")).unwrap();
+        // Share every skill root through a symlink into the first home.
+        for (root, shared) in other.roots().into_iter().zip(targets.roots()) {
+            fs::create_dir_all(root.parent().unwrap()).unwrap();
+            symlink(shared, root).unwrap();
+        }
+        let live = targets.active[0].join("paseo");
+        seed(&live, "old");
+        let empty = Selection::Custom { skills: vec![] };
+        let plan = targets.scan(String::new(), empty.clone()).unwrap();
+        let mut tx = Transaction::capture(&targets, &Selection::All, &plan).unwrap();
+        tx.write(Phase::Converging).unwrap();
+        tx.stage_deletes().unwrap();
+        assert!(!live.exists());
+
+        let idle = other.plan(String::new(), empty.clone()).unwrap();
+        assert!(idle.status.ops.is_empty());
+        let err = other
+            .save(Selection::All, idle, &[], |_| panic!("unexpected persist"))
+            .unwrap_err();
+        assert!(err.to_string().contains("unfinished skills change"));
+
+        // Touching only unrelated skill names is still allowed.
+        let idle = other.plan(String::new(), empty.clone()).unwrap();
+        let (_, confirmation) = other
+            .save(
+                Selection::Custom {
+                    skills: vec!["paseo-help".into()],
+                },
+                idle,
+                &[],
+                |_| Ok(()),
+            )
+            .unwrap();
+        assert!(confirmation.is_none());
+
+        // The owner treats its own transaction as known and can recover it.
+        targets.recover(&Selection::All).unwrap();
+        assert!(!tx.dir.exists());
+        assert_eq!(fs::read(live.join(SKILL)).unwrap(), b"old");
     }
 
     fn probe_lock(home: &Path, root: &Path) -> fs::File {
