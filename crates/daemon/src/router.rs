@@ -2007,7 +2007,6 @@ fn request_handler(
                 .await;
         }
         SessionInboundMessage::PluginDirectoryInstall(payload) => {
-            let _config = services.config_gate.read().await;
             services
                 .plugin
                 .handle(&ctx, PluginRequest::DirectoryInstall(payload))
@@ -2020,7 +2019,6 @@ fn request_handler(
                 .await;
         }
         SessionInboundMessage::PluginSourceInstall(payload) => {
-            let _config = services.config_gate.read().await;
             services
                 .plugin
                 .handle(&ctx, PluginRequest::SourceInstall(payload))
@@ -2046,21 +2044,18 @@ fn request_handler(
                 .await;
         }
         SessionInboundMessage::PluginEnable(payload) => {
-            let _config = services.config_gate.read().await;
             services
                 .plugin
                 .handle(&ctx, PluginRequest::Enable(payload))
                 .await;
         }
         SessionInboundMessage::PluginDisable(payload) => {
-            let _config = services.config_gate.read().await;
             services
                 .plugin
                 .handle(&ctx, PluginRequest::Disable(payload))
                 .await;
         }
         SessionInboundMessage::PluginRemove(payload) => {
-            let _config = services.config_gate.read().await;
             services
                 .plugin
                 .handle(&ctx, PluginRequest::Remove(payload))

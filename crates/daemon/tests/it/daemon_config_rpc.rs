@@ -829,3 +829,16 @@ async fn reload_reports_reordered_extras_and_keeps_their_bindings() {
     assert_eq!(daemon.extra_local_addrs(), vec![first, second]);
     daemon.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn reload_reports_empty_provider_override_addition_and_removal() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = start(home.path()).await;
+    let mut client = Client::connect(&daemon, None).await;
+    for providers in [json!({"claude": {}}), json!({})] {
+        set_persisted_config_value(home.path(), "agents.providers", providers).unwrap();
+        reload(&mut client, &["agents.providers"], &[], &[]).await;
+        reload(&mut client, &[], &[], &[]).await;
+    }
+    daemon.shutdown().await.unwrap();
+}

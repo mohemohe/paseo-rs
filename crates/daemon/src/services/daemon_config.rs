@@ -103,6 +103,10 @@ enum Operation {
 }
 
 impl DaemonConfigStore {
+    pub(super) async fn plugin_read_guard(&self) -> Arc<tokio::sync::OwnedRwLockReadGuard<()>> {
+        Arc::new(self.config_gate.clone().read_owned().await)
+    }
+
     /// The caller holds the exclusive config gate on a blocking worker.
     pub(super) fn persist_password(&self, hash: Option<&str>) -> Result<(), String> {
         let mut state = self.state.blocking_lock();
@@ -566,6 +570,10 @@ impl Snapshots {
         }
         if password_changed {
             applied.insert("daemon.auth.password".to_owned());
+        }
+        // Empty provider overrides have no leaves for diff to visit.
+        if self.view["providers"] != doc.view["providers"] {
+            applied.insert("agents.providers".to_owned());
         }
         diff(&self.last, &persisted, "", &mut paths);
         for path in paths {

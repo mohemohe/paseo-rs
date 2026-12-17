@@ -596,6 +596,7 @@ impl PluginService {
         path: &str,
         id: Option<&str>,
     ) -> Result<PluginListItem, OperationError> {
+        let gate = self.daemon_config.plugin_read_guard().await;
         let directory = resolve_path_string(path);
         let compiled = compile_plugin(&directory).await?;
         validate_manifest_compatibility(&compiled.manifest)?;
@@ -626,7 +627,7 @@ impl PluginService {
                 .plugins
                 .get_or_insert_with(BTreeMap::new)
                 .insert(plugin_id.clone(), source.clone());
-            self.save_config(&config).await?;
+            self.save_config(&config, gate.clone()).await?;
             (config, source)
         };
 
@@ -691,6 +692,7 @@ impl PluginService {
     }
 
     async fn enable_plugin(&self, plugin_id: &str) -> Result<PluginListItem, OperationError> {
+        let gate = self.daemon_config.plugin_read_guard().await;
         let lifecycle = self.plugin_lifecycle(plugin_id);
         let _operation = lifecycle.lock().await;
         let (config, source) = {
@@ -703,7 +705,7 @@ impl PluginService {
                 .as_mut()
                 .expect("required plugin sources contain the plugin")
                 .insert(plugin_id.to_owned(), source.clone());
-            self.save_config(&config).await?;
+            self.save_config(&config, gate.clone()).await?;
             (config, source)
         };
 
@@ -728,6 +730,7 @@ impl PluginService {
     }
 
     async fn disable_plugin(&self, plugin_id: &str) -> Result<PluginListItem, OperationError> {
+        let gate = self.daemon_config.plugin_read_guard().await;
         let lifecycle = self.plugin_lifecycle(plugin_id);
         let _operation = lifecycle.lock().await;
         let (config, source) = {
@@ -740,7 +743,7 @@ impl PluginService {
                 .as_mut()
                 .expect("required plugin sources contain the plugin")
                 .insert(plugin_id.to_owned(), source.clone());
-            self.save_config(&config).await?;
+            self.save_config(&config, gate.clone()).await?;
             (config, source)
         };
         self.runtime
@@ -762,6 +765,7 @@ impl PluginService {
     }
 
     async fn remove_plugin(&self, plugin_id: &str) -> Result<(), OperationError> {
+        let gate = self.daemon_config.plugin_read_guard().await;
         let lifecycle = self.plugin_lifecycle(plugin_id);
         let _operation = lifecycle.lock().await;
         {
@@ -773,7 +777,7 @@ impl PluginService {
                 .as_mut()
                 .expect("required plugin sources contain the plugin")
                 .remove(plugin_id);
-            self.save_config(&config).await?;
+            self.save_config(&config, gate.clone()).await?;
         }
         self.runtime
             .stop(plugin_id)
@@ -999,16 +1003,35 @@ impl PluginService {
             .map_err(|error| OperationError::upstream(error.to_string()))
     }
 
-    async fn save_config(&self, config: &PersistedConfig) -> Result<(), OperationError> {
+    async fn save_config(
+        &self,
+        config: &PersistedConfig,
+        gate: ConfigReadGuard,
+    ) -> Result<(), OperationError> {
         let home = self.paseo_home.clone();
         let config = config.clone();
-        tokio::task::spawn_blocking(move || save_persisted_config(home, &config))
+        blocking_config_write(gate, move || save_persisted_config(home, &config))
             .await
             .map_err(|error| {
                 OperationError::upstream(format!("plugin configuration task failed: {error}"))
             })?
             .map_err(|error| OperationError::upstream(error.to_string()))
     }
+}
+
+// Keep the same read lock through RPC completion and any detached write.
+// Acquiring a second read lock could deadlock behind a queued writer.
+type ConfigReadGuard = Arc<tokio::sync::OwnedRwLockReadGuard<()>>;
+
+async fn blocking_config_write<T: Send + 'static>(
+    gate: ConfigReadGuard,
+    write: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    tokio::task::spawn_blocking(move || {
+        let _gate = gate;
+        write()
+    })
+    .await
 }
 
 fn protocol_plugin_requirements(
@@ -1480,4 +1503,29 @@ fn resolve_local_plugin_path(
         ));
     }
     Ok(resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelled_save_holds_gate_until_blocking_write_finishes() {
+        let gate = Arc::new(tokio::sync::RwLock::new(()));
+        let guard = Arc::new(gate.clone().read_owned().await);
+        let (started, writing) = tokio::sync::oneshot::channel();
+        let (finish, resume) = std::sync::mpsc::channel();
+        let save = tokio::spawn(blocking_config_write(guard, move || {
+            started.send(()).unwrap();
+            resume.recv().unwrap();
+        }));
+        writing.await.unwrap();
+        save.abort();
+        assert!(save.await.unwrap_err().is_cancelled());
+        assert!(gate.try_write().is_err());
+        finish.send(()).unwrap();
+        let _writer = tokio::time::timeout(std::time::Duration::from_secs(5), gate.write())
+            .await
+            .unwrap();
+    }
 }
