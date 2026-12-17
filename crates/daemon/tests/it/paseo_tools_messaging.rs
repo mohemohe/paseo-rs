@@ -818,6 +818,15 @@ async fn default_steer_reports_running_turn_once() {
         json!({"agentId":id,"prompt":"first","notifyOnFinish":false}),
     )
     .await;
+    // Acceptance can precede the running transition. The FIFO holds the first
+    // reply until we have also observed the steer in the timeline.
+    timeout(Duration::from_secs(5), async {
+        while fetch(&mut f, id).await["status"] != "running" {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("first turn running before steering");
     let sent = call(
         &mut f,
         "send_agent_prompt",
