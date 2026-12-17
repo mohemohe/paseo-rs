@@ -1924,10 +1924,10 @@ pub(crate) fn open_plugin_link(state: &mut State, tx: &mut Tx, url: &str) {
 }
 
 /// Open web links in the browser and local paths in the workspace's file tab (upstream
-/// `openInlineFile`) or the explorer for directories. A path the file tab cannot show (no
-/// selected workspace, outside it, or another host) keeps opening in the preferred editor. A
-/// loopback URL on a remote host opens in that host's proxied workspace browser tab (upstream
-/// `shouldOpenUrlInProxiedWorkspaceBrowser`).
+/// `openInlineFile`) or the explorer for directories. Outside absolute and `~` paths read from
+/// the filesystem root or home in the file tab; another host or no selected workspace keeps
+/// opening in the preferred editor. A loopback URL on a remote host opens in that host's proxied
+/// workspace browser tab (upstream `shouldOpenUrlInProxiedWorkspaceBrowser`).
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn open_timeline_link(state: &mut State, server_id: Option<&str>, target: &str) {
     let cwd = state
@@ -1977,7 +1977,7 @@ pub(crate) fn open_timeline_link_at(
     let Some((path, lines)) = file_links::file_link_location(target) else {
         return;
     };
-    open_timeline_path(state, server_id, path, lines, cwd, inferred);
+    open_timeline_path(state, server_id, path, lines, cwd, inferred, true);
 }
 
 /// Tool paths are literal filenames, already free of Markdown encoding.
@@ -1990,13 +1990,22 @@ pub(crate) fn open_timeline_file_at(
     path: String,
     cwd: Option<&std::path::Path>,
 ) {
-    open_timeline_path(state, None, path, None, cwd, false);
+    open_timeline_path(state, None, path, None, cwd, false, false);
 }
 
 /// Whether the path names a directory by its spelling (upstream `normalizeInlinePathTarget`).
 fn is_explicit_directory(path: &str) -> bool {
     let path = path.trim();
     path == "." || path.ends_with('/') || path.ends_with('\\')
+}
+
+/// Upstream `isOutsideWorkspacePath`: absolute and `~` paths live outside the workspace root.
+fn is_outside_workspace_path(path: &str) -> bool {
+    let path = path.trim();
+    path == "~"
+        || path.starts_with("~/")
+        || path.starts_with("~\\")
+        || file_links::is_absolute_link_path(path)
 }
 
 /// Probe the filesystem only when it describes the workspace's host: local live daemons and the
@@ -2039,6 +2048,8 @@ struct TimelineLink {
     relative: Option<String>,
     same_host: bool,
     inferred: bool,
+    /// A reply link opens paths outside the workspace in the file tab (upstream `openInlineFile`).
+    outside_file_tab: bool,
 }
 
 enum PendingTimelineLinkStage {
@@ -2064,6 +2075,7 @@ fn open_timeline_path(
     lines: Option<(u64, u64)>,
     cwd: Option<&std::path::Path>,
     inferred: bool,
+    outside_file_tab: bool,
 ) {
     state.pending_timeline_link = None;
     let host = server_id
@@ -2105,6 +2117,7 @@ fn open_timeline_path(
         relative,
         same_host,
         inferred,
+        outside_file_tab,
     };
     begin_timeline_link(state, link);
 }
@@ -2236,7 +2249,7 @@ impl TimelineLink {
 
 /// Upstream `deriveFilesystemRootFromAbsolutePath`: the root a daemon lists an outside absolute
 /// path from.
-fn filesystem_root(path: &str) -> Option<String> {
+pub(crate) fn filesystem_root(path: &str) -> Option<String> {
     if path.starts_with('/') {
         return Some("/".to_owned());
     }
@@ -2438,6 +2451,14 @@ fn open_timeline_link_file(state: &mut State, link: &TimelineLink, resolved_path
         .filter(|relative| *relative != ".")
     {
         state.open_file_tab_from_link(relative, link.lines);
+        return;
+    }
+    if link.outside_file_tab
+        && link.same_host
+        && state.selected_workspace().is_some()
+        && is_outside_workspace_path(&link.path)
+    {
+        state.open_file_tab_from_link(link.path.trim(), link.lines);
         return;
     }
     open_file_external(state, link.path.clone(), link.cwd.as_deref());
@@ -3138,6 +3159,86 @@ mod timeline_link_tests {
         assert!(state.file_tab("docs/api.v2").is_none());
         assert!(!state.explorer_open);
         assert_eq!(state.active_tab, ActiveTab::Agent);
+    }
+
+    #[test]
+    fn outside_workspace_reply_links_open_in_the_file_tab_from_the_root_or_home() {
+        // Mock mode records no external editor request for an outside reply link.
+        let mut state = State::default();
+        state.workspaces[0].path = "/repo".into();
+        open_timeline_link(&mut state, None, "/opt/notes/todo.md:3");
+        assert!(state.outgoing_actions.is_empty());
+        assert_eq!(
+            state.active_tab,
+            ActiveTab::Other(WorkspaceTab::File {
+                path: "/opt/notes/todo.md".into(),
+            })
+        );
+        assert!(state.file_tab("/opt/notes/todo.md").is_some());
+
+        // The read target uses the filesystem root, and the linked line is revealed.
+        let (mut state, commands, _events) = live_link_state();
+        state.workspaces[0].path = "/repo".into();
+        open_timeline_link(&mut state, None, "/opt/notes/todo.md:3");
+        let read = file_request(&commands);
+        assert!(matches!(
+            &read.operation,
+            crate::bridge::FileOperation::Read {
+                cwd,
+                path,
+                subscribe: true,
+            } if cwd == "/" && path == "/opt/notes/todo.md"
+        ));
+        assert!(state.outgoing_actions.is_empty());
+        assert_eq!(
+            state.active_tab,
+            ActiveTab::Other(WorkspaceTab::File {
+                path: "/opt/notes/todo.md".into(),
+            })
+        );
+        let text = "one\ntwo\nthree\nfour\n";
+        let file = paseo_protocol::FileExplorerFile {
+            path: "/opt/notes/todo.md".into(),
+            kind: "text".into(),
+            encoding: "utf-8".into(),
+            content: Some(text.into()),
+            size: text.len() as u64,
+            modified_at: "1".into(),
+            revision: Some("r1".into()),
+            mime_type: None,
+        };
+        state.apply_file(
+            &read.subscription_id,
+            read.generation,
+            Ok(crate::bridge::FileReply::Content(file)),
+        );
+        let file = state.file_tab("/opt/notes/todo.md").unwrap();
+        let line_start = text.find("three").unwrap();
+        assert_eq!(
+            (file.edit.anchor, file.edit.focus),
+            (line_start, line_start)
+        );
+
+        // Home-relative paths read from the home root and keep the path as written.
+        let (mut state, commands, _events) = live_link_state();
+        state.workspaces[0].path = "/repo".into();
+        open_timeline_link(&mut state, None, "~/x.md:3");
+        let read = file_request(&commands);
+        assert!(matches!(
+            &read.operation,
+            crate::bridge::FileOperation::Read {
+                cwd,
+                path,
+                subscribe: true,
+            } if cwd == "~" && path == "~/x.md"
+        ));
+        assert!(state.outgoing_actions.is_empty());
+        assert_eq!(
+            state.active_tab,
+            ActiveTab::Other(WorkspaceTab::File {
+                path: "~/x.md".into(),
+            })
+        );
     }
 
     #[test]

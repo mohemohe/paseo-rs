@@ -11,6 +11,87 @@ type Commands<'a> = Option<&'a Sender<BridgeCommand>>;
 
 /// Padding between the source viewport and the editor text, shared with the view.
 pub(crate) const EDITOR_PADDING: f32 = 12.0;
+
+fn is_home_relative_path(value: &str) -> bool {
+    value == "~" || value.starts_with("~/") || value.starts_with("~\\")
+}
+
+fn trim_trailing_separators(value: &str) -> String {
+    let normalized = value.replace('\\', "/");
+    let bytes = normalized.as_bytes();
+    let root = normalized == "/"
+        || (bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        || (bytes.len() == 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'/');
+    if root {
+        normalized
+    } else {
+        normalized.trim_end_matches('/').to_owned()
+    }
+}
+
+fn normalize_for_path_comparison(value: &str) -> String {
+    let normalized = trim_trailing_separators(value);
+    let bytes = normalized.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/' {
+        return format!(
+            "{}{}",
+            (bytes[0] as char).to_ascii_uppercase(),
+            &normalized[1..]
+        );
+    }
+    normalized
+}
+
+fn is_path_within_root(candidate: &str, root: &str) -> bool {
+    let candidate = normalize_for_path_comparison(candidate);
+    let root = normalize_for_path_comparison(root);
+    if candidate.is_empty() || root.is_empty() {
+        return false;
+    }
+    if root == "/" {
+        return candidate.starts_with('/');
+    }
+    if candidate == root {
+        return true;
+    }
+    candidate.starts_with(&format!("{root}/"))
+}
+
+/// Upstream `resolveFilePreviewReadTarget`: the `(cwd, path)` a file tab reads its path from.
+/// Workspace-relative paths read from the workspace root; `~` paths from the home root; absolute
+/// paths inside the workspace from the workspace root and other absolute paths from their
+/// filesystem root.
+pub(crate) fn resolve_file_preview_read_target(
+    path: &str,
+    workspace_root: &str,
+) -> Option<(String, String)> {
+    let preview_path = path.trim();
+    if preview_path.is_empty() {
+        return None;
+    }
+    if is_home_relative_path(preview_path) {
+        return Some(("~".to_owned(), preview_path.to_owned()));
+    }
+    let workspace_root = workspace_root.trim();
+    if !crate::file_links::is_absolute_link_path(preview_path) {
+        if workspace_root.is_empty() || !crate::file_links::is_absolute_link_path(workspace_root) {
+            return None;
+        }
+        return Some((workspace_root.to_owned(), preview_path.to_owned()));
+    }
+    if !workspace_root.is_empty()
+        && crate::file_links::is_absolute_link_path(workspace_root)
+        && is_path_within_root(preview_path, workspace_root)
+    {
+        return Some((workspace_root.to_owned(), preview_path.to_owned()));
+    }
+    crate::sidebar_actions::filesystem_root(preview_path)
+        .map(|root| (root, preview_path.to_owned()))
+}
+
 /// Lines of context kept above a line link's target line.
 const SCROLL_MARGIN_LINES: f32 = 3.0;
 /// Frames to wait for the source panel's layout before dropping a pending line scroll.
@@ -454,10 +535,13 @@ impl State {
                 self.files
                     .entry((workspace.id.clone(), path.clone()))
                     .or_insert_with(|| {
+                        let (cwd, read_path) =
+                            resolve_file_preview_read_target(path, &workspace.path)
+                                .unwrap_or_else(|| (workspace.path.clone(), path.clone()));
                         let mut model = Model {
                             lang: self.bridge_lang.clone(),
-                            cwd: workspace.path.clone(),
-                            path: path.clone(),
+                            cwd,
+                            path: read_path,
                             ..Default::default()
                         };
                         if live {

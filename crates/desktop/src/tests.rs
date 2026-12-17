@@ -4566,21 +4566,22 @@ fn reply_links_open_urls_and_files_in_mock_mode() {
     assert!(state.file_tab("src/query/filter.rs").is_some());
 }
 
-/// A file link outside the workspace, on another host, or with no workspace keeps the editor
-/// fallback; a directory link reveals the folder in the explorer instead (upstream
-/// `openOutsideDirectory` and `openInlineDirectory`).
+/// A file link outside the workspace opens the file tab (upstream `resolveFilePreviewReadTarget`);
+/// a link on another host or with no workspace keeps the editor fallback; a directory link
+/// reveals the folder in the explorer instead (upstream `openOutsideDirectory` and
+/// `openInlineDirectory`).
 #[test]
-fn file_links_fall_back_outside_the_workspace_and_reveal_directories() {
+fn file_links_open_outside_workspace_files_in_the_tab_and_reveal_directories() {
     let mut state = State::default();
     crate::sidebar_actions::open_timeline_link(&mut state, None, "/outside/notes.md");
+    assert!(state.outgoing_actions.is_empty());
     assert_eq!(
-        state.outgoing_actions,
-        [MockOutgoingAction::OpenFileRequested {
-            editor_id: Some("vscode".to_owned()),
-            path: "/outside/notes.md".to_owned(),
-        }]
+        state.active_tab,
+        ActiveTab::Other(crate::state::WorkspaceTab::File {
+            path: "/outside/notes.md".into(),
+        })
     );
-    assert!(state.file_tab("/outside/notes.md").is_none());
+    assert!(state.file_tab("/outside/notes.md").is_some());
 
     crate::sidebar_actions::open_timeline_link(&mut state, None, "docs/");
     assert!(state.explorer_open);
