@@ -13,10 +13,15 @@ type Commands<'a> = Option<&'a Sender<BridgeCommand>>;
 pub(crate) const EDITOR_PADDING: f32 = 12.0;
 /// Lines of context kept above a line link's target line.
 const SCROLL_MARGIN_LINES: f32 = 3.0;
+/// Frames to wait for the source panel's layout before dropping a pending line scroll.
+const SCROLL_LAYOUT_RETRIES: u8 = 4;
 
 /// The source editor viewport's vertical extent, reported by the view.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct FileViewport {
+    /// Top of the scroll viewport in window points.
+    pub(crate) top: f32,
+    /// Vertical scroll offset of the source content.
     pub(crate) offset: f32,
     pub(crate) height: f32,
 }
@@ -26,8 +31,10 @@ pub(crate) struct FileViewport {
 struct ScrollTarget {
     /// 1-based line to reveal, clamped to the document.
     line: u64,
-    /// Vertical offset of the source viewport.
-    offset: f32,
+    /// First byte of the linked logical line.
+    byte: usize,
+    /// Layout attempts made while waiting for the source panel to mount.
+    retries: u8,
 }
 
 /// The scroll container key of the open file's source panel.
@@ -210,24 +217,10 @@ impl Model {
         let to = self.edit.line_range(last).end;
         let head = if last > first { to } else { from };
         self.edit.set_selection(from, head);
-        self.request_scroll(first + 1);
-    }
-
-    /// Reveals the linked line unless it already sits fully inside the measured viewport.
-    fn request_scroll(&mut self, line: usize) {
-        let line_height = crate::theme::type_scale::code().line_px();
-        let top = EDITOR_PADDING + (line - 1) as f32 * line_height;
-        if let Some(viewport) = self.viewport.get()
-            && viewport.height > 0.0
-            && top >= viewport.offset
-            && top + line_height <= viewport.offset + viewport.height
-        {
-            self.scroll_target = None;
-            return;
-        }
         self.scroll_target = Some(ScrollTarget {
-            line: line as u64,
-            offset: (top - SCROLL_MARGIN_LINES * line_height).max(0.0),
+            line: first as u64 + 1,
+            byte: from,
+            retries: 0,
         });
     }
 
@@ -350,10 +343,20 @@ impl State {
     }
 
     pub(crate) fn open_file_tab(&mut self, path: &str) {
-        self.open_file_tab_at(path, None);
+        self.open_file_tab_inner(path, None, false);
     }
 
-    pub(crate) fn open_file_tab_at(&mut self, path: &str, line: Option<(u64, u64)>) {
+    /// Opens a file referenced by a timeline reply link, handing what the tab cannot show to
+    /// the preferred external editor.
+    pub(crate) fn open_file_tab_from_link(&mut self, path: &str, line: Option<(u64, u64)>) {
+        self.open_file_tab_inner(path, line, true);
+    }
+
+    fn open_file_tab_inner(&mut self, path: &str, line: Option<(u64, u64)>, timeline_link: bool) {
+        let was_active = matches!(
+            &self.active_tab,
+            ActiveTab::Other(WorkspaceTab::File { path: active }) if active == path
+        );
         open_workspace_tab(self, WorkspaceTab::File { path: path.into() });
         self.ensure_file_tabs();
         let mut external = false;
@@ -361,11 +364,17 @@ impl State {
             .files
             .get_mut(&(self.selected_workspace.clone(), path.into()))
         {
-            file.from_timeline_link = true;
+            file.from_timeline_link = timeline_link;
+            if !was_active {
+                // Rune discards a hidden tab's scroll state, so the last measurement is stale.
+                file.viewport.set(None);
+            }
             if let Some((start, end)) = line {
                 file.select_line(start, end);
+            } else {
+                file.scroll_target = None;
             }
-            if !file.loaded() && file.unreadable && file.notice.is_some() {
+            if timeline_link && !file.loaded() && file.unreadable && file.notice.is_some() {
                 file.from_timeline_link = false;
                 external = true;
             }
@@ -470,7 +479,8 @@ impl State {
             .get(&(self.selected_workspace.clone(), path.into()))
     }
 
-    /// Sends a line link's pending scroll to the visible source viewport.
+    /// Sends a line link's pending scroll to the visible source viewport, using the editor's
+    /// laid-out line rect so soft-wrapped lines land where they are drawn.
     pub(crate) fn poll_file_scroll(&mut self, tx: &mut Tx) -> bool {
         if self.page != Page::Workspace || self.remote_agent.is_some() {
             return false;
@@ -480,14 +490,53 @@ impl State {
         };
         let workspace = self.selected_workspace.clone();
         let path = path.clone();
-        let Some(file) = self.files.get_mut(&(workspace.clone(), path.clone())) else {
+        let key = (workspace.clone(), path.clone());
+        let Some(file) = self.files.get(&key) else {
             return false;
         };
-        let Some(target) = file.scroll_target.take() else {
+        let Some(target) = file.scroll_target else {
             return false;
         };
-        tx.scroll_to_y(source_viewport_key(&workspace, &path), target.offset);
+        let byte = target.byte.min(file.edit.text.len());
+        let viewport = file.viewport.clone();
+        let viewport_key = source_viewport_key(&workspace, &path);
+        let editor_key = self.file_editor_key();
+        tx.text_line(editor_key, byte, move |state: &mut State, line, tx| {
+            let Some(file) = state.files.get_mut(&key) else {
+                return;
+            };
+            if file.scroll_target != Some(target) {
+                return;
+            }
+            let measured = viewport.get().filter(|viewport| viewport.height > 0.0);
+            let (Some(line), Some(viewport)) = (line, measured) else {
+                let pending = file.scroll_target.as_mut().unwrap();
+                pending.retries += 1;
+                if pending.retries >= SCROLL_LAYOUT_RETRIES {
+                    file.scroll_target = None;
+                } else {
+                    tx.request_poll();
+                    tx.live_only();
+                }
+                return;
+            };
+            file.scroll_target = None;
+            if let Some(offset) = scroll_offset_for_line(viewport, line.rect) {
+                tx.scroll_to_y(viewport_key, offset);
+            }
+        });
         true
+    }
+
+    /// The editor key of the workspace's focused pane, matching the view's keying.
+    fn file_editor_key(&self) -> String {
+        let pane_id = self.selected_workspace_layout().and_then(|layout| {
+            (matches!(layout.root, super::SplitNode::Group { .. })
+                && !(self.explorer_open && self.explorer_sheet().is_some()))
+            .then_some(layout.focused_pane_id)
+        });
+        // The input field is keyed `input` inside the `file-editor` wrapper.
+        crate::view::pane_key(pane_id, "file-editor/input")
     }
 
     pub(super) fn poll_files(&mut self) -> bool {
@@ -629,6 +678,23 @@ impl State {
             file.read(tx, false);
         }
     }
+}
+
+/// Scroll offset revealing a laid-out line rect, or `None` when it is already fully visible.
+/// `line_rect` is in window points after the current scroll, as `Tx::text_line` reports it.
+fn scroll_offset_for_line(viewport: FileViewport, line_rect: [f32; 4]) -> Option<f32> {
+    if line_rect[1] >= viewport.top - 0.5
+        && line_rect[1] + line_rect[3] <= viewport.top + viewport.height + 0.5
+    {
+        return None;
+    }
+    let line_height = if line_rect[3] > 0.0 {
+        line_rect[3]
+    } else {
+        crate::theme::type_scale::code().line_px()
+    };
+    let content_y = line_rect[1] - viewport.top + viewport.offset;
+    Some((content_y - SCROLL_MARGIN_LINES * line_height).max(0.0))
 }
 
 pub(crate) fn open_dirty_file(s: &mut State, path: &str) {
@@ -1085,25 +1151,94 @@ mod tests {
         assert_eq!(file.pending_line, Some((120, 130)));
         file.load(stamp(), text);
         let target = file.scroll_target.expect("pending line scroll target");
-        let line_height = crate::theme::type_scale::code().line_px();
         assert_eq!(target.line, 120);
-        assert_eq!(
-            target.offset,
-            (EDITOR_PADDING + 119.0 * line_height - SCROLL_MARGIN_LINES * line_height).max(0.0)
-        );
+        assert_eq!(target.byte, file.edit.line_range(119).start);
 
         // Selecting another line on the loaded tab retargets the scroll.
         file.select_line(150, 150);
-        assert_eq!(file.scroll_target.expect("select scroll target").line, 150);
+        let target = file.scroll_target.expect("select scroll target");
+        assert_eq!(target.line, 150);
+        assert_eq!(target.byte, file.edit.line_range(149).start);
+    }
 
-        // A line already inside the measured viewport does not scroll.
-        let offset = file.scroll_target.unwrap().offset;
-        file.viewport.set(Some(FileViewport {
+    #[test]
+    fn wrapped_line_scroll_uses_the_laid_out_line_rect() {
+        let line_height = crate::theme::type_scale::code().line_px();
+        let viewport = FileViewport {
+            top: 40.0,
+            offset: 0.0,
+            height: 300.0,
+        };
+        // Soft wrapping pushed line 120 far below its fixed-height estimate.
+        let rect = [12.0, 900.0, 280.0, line_height];
+        let offset = scroll_offset_for_line(viewport, rect).expect("out of view");
+        assert_eq!(
             offset,
-            height: 400.0,
-        }));
-        file.select_line(151, 151);
-        assert!(file.scroll_target.is_none());
+            900.0 - viewport.top - SCROLL_MARGIN_LINES * line_height
+        );
+
+        // A line already fully inside the measured viewport does not move it.
+        let visible = [12.0, 100.0, 280.0, line_height];
+        assert_eq!(scroll_offset_for_line(viewport, visible), None);
+    }
+
+    #[test]
+    fn reselecting_a_hidden_file_tab_requests_the_line_scroll_again() {
+        let (tx, rx) = channel();
+        let mut state = State {
+            live_mode: true,
+            bridge_commands: Some(tx),
+            ..Default::default()
+        };
+        state.open_file_tab(PATH);
+        let open = request(&rx);
+        let text = (1..=200)
+            .map(|line| format!("line {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        content(&mut state, &open, &text);
+        let key = (state.selected_workspace.clone(), PATH.to_owned());
+        // The hidden tab keeps the last measured viewport, which can look like the line is shown.
+        state
+            .files
+            .get_mut(&key)
+            .unwrap()
+            .viewport
+            .set(Some(FileViewport {
+                top: 40.0,
+                offset: 2000.0,
+                height: 400.0,
+            }));
+        state.active_tab = ActiveTab::Agent;
+        state.open_file_tab_from_link(PATH, Some((120, 120)));
+        let file = state.file_tab(PATH).unwrap();
+        assert!(file.viewport.get().is_none());
+        let target = file.scroll_target.expect("reselect scroll target");
+        assert_eq!(target.line, 120);
+        assert_eq!(target.byte, file.edit.line_range(119).start);
+    }
+
+    #[test]
+    fn explorer_read_only_reply_keeps_the_tab_without_opening_the_editor() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("large.txt"), "hello").unwrap();
+        let mut state = State::default();
+        state.workspaces[0].path = dir.path().to_string_lossy().into_owned();
+        state.open_file_tab("large.txt");
+        let key = (state.selected_workspace.clone(), "large.txt".to_owned());
+        {
+            let file = state.files.get_mut(&key).unwrap();
+            file.subscription_id = "sub".into();
+            file.generation = 0;
+        }
+        state.apply_file(
+            "sub",
+            0,
+            Ok(FileReply::ReadOnly("バイナリプレビューが利用できません")),
+        );
+        assert!(state.outgoing_actions.is_empty());
+        assert!(state.file_tab("large.txt").unwrap().notice.is_some());
+        assert!(!state.file_tab("large.txt").unwrap().loaded());
     }
 
     #[test]

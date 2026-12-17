@@ -2345,7 +2345,7 @@ fn open_timeline_link_file(state: &mut State, link: &TimelineLink, resolved_path
                 .and_then(|(root, resolved)| file_links::relative_to(root, resolved))
         });
         if let Some(relative) = relative.flatten().filter(|relative| relative != ".") {
-            state.open_file_tab_at(&relative, link.lines);
+            state.open_file_tab_from_link(&relative, link.lines);
         } else {
             open_file_external(state, path.to_owned(), link.cwd.as_deref());
         }
@@ -2357,7 +2357,7 @@ fn open_timeline_link_file(state: &mut State, link: &TimelineLink, resolved_path
         .flatten()
         .filter(|relative| *relative != ".")
     {
-        state.open_file_tab_at(relative, link.lines);
+        state.open_file_tab_from_link(relative, link.lines);
         return;
     }
     open_file_external(state, link.path.clone(), link.cwd.as_deref());
