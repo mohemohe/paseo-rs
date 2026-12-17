@@ -2565,8 +2565,12 @@ async fn admit_queued_message(
     .await?;
     match admission {
         QueuedMessageAdmission::Inserted { outcome, claim } => {
+            let mut receipt =
+                queued_send_receipt(inner.clone(), agent_id, message_id.clone(), behavior).await;
+            let result = hand_queue_to_session(inner.clone(), agent_id, &message_id).await;
             // Avoid rewriting the record on every send. Recheck under the storage lock.
-            if request.source_agent_id.is_none()
+            if result.is_ok()
+                && request.source_agent_id.is_none()
                 && let Some(title) = derive_initial_agent_title(&request.text)
                 && load_agent_record(&inner, agent_id)
                     .await
@@ -2579,9 +2583,6 @@ async fn admit_queued_message(
             {
                 broadcast_agent_status(inner.clone(), agent_id, record).await;
             }
-            let mut receipt =
-                queued_send_receipt(inner.clone(), agent_id, message_id.clone(), behavior).await;
-            let result = hand_queue_to_session(inner.clone(), agent_id, &message_id).await;
             receipt.disposition =
                 settle_queued_handoff(&inner, agent_id, &message_id, &outcome, result.clone())
                     .await;
@@ -9116,6 +9117,27 @@ mod tests {
                 failed_launch()
             })
         })
+    }
+
+    #[tokio::test]
+    async fn rejected_first_queued_send_leaves_title_available() {
+        let home = tempfile::tempdir().unwrap();
+        let inner = test_inner(home.path(), counting_failed_resumer(Arc::default()));
+        store_idle_agent_with_a_previous_reply(&inner).await;
+        let error = bounded(send_queued_test_message(&inner, "rejected"))
+            .await
+            .expect_err("no session took the queue");
+        assert!(matches!(error, SendAgentError::Resume(_)));
+        assert!(queued_message_ids(&inner).await.is_empty());
+        let record = load_agent_record(&inner, LIFECYCLE_AGENT).await.unwrap();
+        assert!(needs_provisional_title(&record));
+
+        record_user_message(inner.clone(), LIFECYCLE_AGENT, Some("accepted prompt")).await;
+        let record = load_agent_record(&inner, LIFECYCLE_AGENT).await.unwrap();
+        assert_eq!(
+            record.title.as_option().map(String::as_str),
+            Some("accepted prompt")
+        );
     }
 
     async fn send_queued_test_message(
