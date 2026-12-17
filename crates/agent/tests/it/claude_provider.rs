@@ -2789,6 +2789,43 @@ async fn rewind_files_keeps_history_and_both_requires_checkpoint_acknowledgement
     }
 }
 
+mod rewind_plan {
+    use super::*;
+    use paseo_agent::{AgentRewindMode, ClaudeRewindOutcome};
+
+    #[tokio::test]
+    async fn retains_auto_action_after_relaunch() {
+        let (temp, mut spec) = fake_spec("rewind");
+        spec.env.insert(
+            "CLAUDE_CONFIG_DIR".into(),
+            temp.path().join("config").display().to_string(),
+        );
+        let mut original = ClaudeAgentSession::start(spec.clone()).await.unwrap();
+        rewind_turn(&mut original, "one", 0).await;
+        let target = rewind_turn(&mut original, "two", 1).await;
+        let id = original.session_id().unwrap();
+        original.close().await.unwrap();
+
+        // Use the recorded transcript with a fake that requests plan approval.
+        spec.args.extend(["--resume".to_string(), id]);
+        spec.env
+            .insert("PASEO_FAKE_CLAUDE_SCRIPT".into(), "permission-plan".into());
+        let mut session = ClaudeAgentSession::start(spec).await.unwrap();
+        for mode in [ClaudePermissionMode::Auto, ClaudePermissionMode::Plan] {
+            session.set_permission_mode(mode).await.unwrap();
+        }
+        assert!(matches!(
+            session.rewind(&target, AgentRewindMode::Conversation).await,
+            ClaudeRewindOutcome::Applied { .. }
+        ));
+        let actions = request_permission(&mut session).await.actions.unwrap();
+        assert!(actions.iter().any(|action| {
+            action.id == "implement_resume" && action.label == "Implement with Auto mode"
+        }));
+        session.close().await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn rewind_before_first_prompt_on_an_imported_session() {
     use paseo_agent::{AgentRewindMode, ClaudeRewindCut, ClaudeRewindOutcome};

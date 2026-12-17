@@ -765,6 +765,7 @@ impl ClaudeAgentSession {
                 self.shared.sdk_mcp.clone(),
             ))
             .await?;
+            next.control.inherit_plan_resume_mode(&self.control);
             next.control_request_timeout = self.control_request_timeout;
             if let Some(store) = self.launch.image_store.clone() {
                 next.set_image_store(store);
