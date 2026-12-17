@@ -1686,6 +1686,8 @@ pub struct State {
     pub(crate) support: crate::diagnostics::Support,
     pub(crate) host_name: TextEdit,
     pub connected_hosts: Vec<paseo_protocol::ConnectedHost>,
+    /// Whether the first connected-host directory request has finished.
+    pub(crate) connected_hosts_loaded: bool,
     pub managed_host: Option<String>,
     pub(crate) remote_settings: RemoteSettings,
     pub(crate) host_management: HostManagement,
@@ -2120,6 +2122,7 @@ impl Default for State {
             connected_hosts: Vec::new(),
             managed_host: None,
             remote_settings: RemoteSettings::default(),
+            connected_hosts_loaded: false,
             host_management: HostManagement::default(),
             confirm_restart: false,
             daemon_action: DaemonAction::Idle,
@@ -5704,6 +5707,7 @@ pub(crate) fn apply_server_info(state: &mut State, info: ServerInfoView) {
         crate::sidebar_labels::host_changed(state);
         state.reset_settings_name();
         state.host_providers = None;
+    state.connected_hosts_loaded = false;
         state.provider_settings = ProviderSettings::default();
     }
 }
