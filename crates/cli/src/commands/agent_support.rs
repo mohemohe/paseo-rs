@@ -502,6 +502,20 @@ fn yaml_double_quoted(units: &[u16], indent_at_start: usize) -> String {
     String::from_utf16_lossy(&folded)
 }
 
+// Keep a surrogate pair on one side of the fold so lossy conversion cannot turn it into U+FFFD.
+fn fold_outside_surrogate_pair(text: &[u16], fold: isize) -> isize {
+    if fold > 1 {
+        let position = fold as usize;
+        if position + 1 < text.len()
+            && (0xd800..=0xdbff).contains(&text[position])
+            && (0xdc00..=0xdfff).contains(&text[position + 1])
+        {
+            return fold - 1;
+        }
+    }
+    fold
+}
+
 fn fold_flow_quoted(
     text: &[u16],
     line_width: usize,
@@ -577,6 +591,7 @@ fn fold_flow_quoted(
                     } else {
                         esc_start - 1
                     };
+                    let fold = fold_outside_surrogate_pair(text, fold);
                     if escaped_folds.contains(&fold) {
                         return text.to_vec();
                     }
@@ -921,6 +936,21 @@ mod tests {
             render_status_yaml("abc", "idle", &long, None).unwrap(),
             "agentId: abc\nstatus: idle\nmessage: \"Agent is idle.\n\n  Last 5 activity items:\n\n  [docs.search]\n  xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\\n  xxxxxxxxxxxxxxxxxxxxxxx\\ud83d...\"\n"
         );
+    }
+
+    #[test]
+    fn fold_does_not_split_surrogate_pair() {
+        // 1 quote + 68 chars puts the emoji's high surrogate at index 69, where the fold lands.
+        let mut text: Vec<u16> = "\"".encode_utf16().collect();
+        text.extend("x".repeat(68).encode_utf16());
+        text.extend("😀".encode_utf16());
+        text.extend("y".repeat(40).encode_utf16());
+        text.push(0xd800);
+        text.push(b'"' as u16);
+        let folded = fold_flow_quoted(&text, 80, 20, 9);
+        let rendered = String::from_utf16_lossy(&folded);
+        assert!(rendered.contains('😀'), "{rendered:?}");
+        assert_eq!(rendered.matches('\u{fffd}').count(), 1, "{rendered:?}");
     }
 
     #[test]
