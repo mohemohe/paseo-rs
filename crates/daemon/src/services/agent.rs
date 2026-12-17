@@ -23,6 +23,7 @@ mod recent;
 mod restart_recovery;
 mod resume;
 mod rewind;
+mod run_start;
 mod timeline_search;
 mod tool_actions;
 mod turn_metrics;
@@ -381,7 +382,7 @@ enum SessionCommand {
         session_mode: Option<String>,
         queue_stop_generation: u64,
         before_dispatch: Option<DispatchBoundary>,
-        respond: oneshot::Sender<Result<(), String>>,
+        respond: oneshot::Sender<Result<Option<run_start::RunStart>, String>>,
     },
     /// Dispatch what the queue holds; the actor answers once it has taken the queue.
     FlushPersistedQueue,
@@ -530,7 +531,7 @@ struct AgentEventConnection {
     permission_access: AgentPermissionEventAccess,
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct LiveAgentState {
     effective_options: paseo_protocol::ProviderOptions,
     // A provider can observe a queued prompt before its timeline row is committed.
@@ -543,6 +544,8 @@ struct LiveAgentState {
     // The Claude init frame can omit the prompt id even when the result includes it.
     // Keep submission order when a successor is dispatched before the previous result.
     pending_turn_ids: VecDeque<String>,
+    // Waiters for the run a direct prompt opens (upstream `waitForAgentRunStart`).
+    run_start_waiters: run_start::RunStartWaiters,
     // Claude can name a steer as the primary ID of a merged result.
     steer_origins: HashMap<String, String>,
     // Distinct assistant turn IDs in order of their latest timeline event.
@@ -560,6 +563,33 @@ struct LiveAgentState {
     background: background::Inventory,
     mode: Option<RequiredNullable<String>>,
     modes: Vec<paseo_protocol::AgentMode>,
+}
+
+impl Clone for LiveAgentState {
+    fn clone(&self) -> Self {
+        Self {
+            effective_options: self.effective_options.clone(),
+            queue_publication: self.queue_publication.clone(),
+            slash_commands: self.slash_commands.clone(),
+            active_turn: self.active_turn.clone(),
+            first_turn_canceled: self.first_turn_canceled,
+            pending_turn_ids: self.pending_turn_ids.clone(),
+            // Snapshots never carry live waiters.
+            run_start_waiters: run_start::RunStartWaiters::default(),
+            steer_origins: self.steer_origins.clone(),
+            reply_turns: self.reply_turns.clone(),
+            pending_permissions: self.pending_permissions.clone(),
+            internal: self.internal,
+            reopen_queue_on_turn_started: self.reopen_queue_on_turn_started,
+            queued_successor_turns: self.queued_successor_turns.clone(),
+            session_generation: self.session_generation,
+            runtime_opened_at: self.runtime_opened_at,
+            restart_needed: self.restart_needed,
+            background: self.background.clone(),
+            mode: self.mode.clone(),
+            modes: self.modes.clone(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1267,6 +1297,7 @@ impl AgentService {
         prompt.text = text;
         send_direct_prompt(
             &commands,
+            id,
             prompt,
             delivery,
             None,
@@ -2748,6 +2779,7 @@ async fn send_direct_message(
     let queue_stop_generation = current_queue_stop_generation(inner, agent_id).await;
     send_direct_prompt(
         &commands,
+        agent_id,
         prompt,
         DirectDelivery::Client(behavior),
         request.session_mode.clone(),
@@ -3380,6 +3412,7 @@ async fn register_delivery_connection(inner: Arc<AgentServiceInner>, ctx: &Sessi
 
 async fn send_direct_prompt(
     commands: &mpsc::Sender<SessionCommand>,
+    agent_id: &str,
     prompt: prompt::AgentPrompt,
     delivery: DirectDelivery,
     session_mode: Option<String>,
@@ -3409,7 +3442,23 @@ async fn send_direct_prompt(
             .ok_or("Requester disconnected")?,
         None => response.await,
     };
-    result.unwrap_or_else(|_| Err(agent_session_stopped_message()))
+    let dispatched = result.unwrap_or_else(|_| Err(agent_session_stopped_message()))?;
+    let Some(started) = dispatched else {
+        return Ok(());
+    };
+    let wait = run_start::wait_for_run_start(
+        started,
+        "claude",
+        agent_id,
+        run_start::AGENT_RUN_START_TIMEOUT,
+    );
+    match requester {
+        Some(ctx) => ctx
+            .until_disconnect(wait)
+            .await
+            .ok_or("Requester disconnected")?,
+        None => wait.await,
+    }
 }
 
 fn agent_session_stopped_message() -> String {
@@ -3434,7 +3483,7 @@ struct DirectMessageReceipt {
 enum DirectPromptWait {
     BoundaryReady,
     BoundaryClosed,
-    Finished(Result<(), String>),
+    Finished(Result<Option<run_start::RunStart>, String>),
     ResponseClosed,
 }
 
@@ -3715,12 +3764,12 @@ async fn dispatch_direct_with_receipt(
             }
         },
     };
-    match wait {
+    let dispatched = match wait {
         DirectPromptWait::Finished(result) => result,
-        DirectPromptWait::ResponseClosed => Err(agent_session_stopped_message()),
+        DirectPromptWait::ResponseClosed => return Err(agent_session_stopped_message()),
         DirectPromptWait::BoundaryClosed => match response.as_mut().await {
             Ok(result) => result,
-            Err(_) => Err(agent_session_stopped_message()),
+            Err(_) => return Err(agent_session_stopped_message()),
         },
         DirectPromptWait::BoundaryReady => {
             let pending = DirectMessageReceipt {
@@ -3735,9 +3784,22 @@ async fn dispatch_direct_with_receipt(
             }
             match response.as_mut().await {
                 Ok(result) => result,
-                Err(_) => Err(agent_session_stopped_message()),
+                Err(_) => return Err(agent_session_stopped_message()),
             }
         }
+    };
+    match dispatched {
+        Ok(Some(started)) => {
+            run_start::wait_for_run_start(
+                started,
+                "claude",
+                agent_id,
+                run_start::AGENT_RUN_START_TIMEOUT,
+            )
+            .await
+        }
+        Ok(None) => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
@@ -4538,6 +4600,7 @@ async fn invalidate_missing_resumed_conversation(
         if let Some(live) = inner.state.lock().await.live.get_mut(agent_id) {
             live.queued_successor_turns.clear();
             live.pending_turn_ids.clear();
+            live.run_start_waiters.clear();
             live.steer_origins.clear();
             live.reply_turns.clear();
         }
@@ -6324,6 +6387,8 @@ async fn handle_session_command(
             };
             let reopens_held_queue = !matches!(delivery, DirectDelivery::RestartRecovery)
                 && !is_command_prompt(&prompt.text);
+            let awaits_run_start =
+                opens_turn && !matches!(delivery, DirectDelivery::RestartRecovery);
             let result = dispatch_direct_prompt(
                 inner.clone(),
                 agent_id,
@@ -6334,30 +6399,43 @@ async fn handle_session_command(
                 before_dispatch,
             )
             .await;
-            if let Ok((message_id, steered_turn)) = &result {
-                record_submitted_prompt(
-                    inner.clone(),
-                    agent_id,
-                    &prompt,
-                    message_id,
-                    steered_turn.as_deref(),
-                )
-                .await;
-                let current_stop_generation =
-                    current_queue_stop_generation(inner.clone(), agent_id).await;
-                let stop_intervened = current_stop_generation != queue_stop_generation;
-                if reopens_held_queue && !stop_intervened {
-                    if opens_turn {
-                        mark_queue_reopen_on_turn_started(inner.clone(), agent_id).await;
-                    } else {
-                        let _ = clear_agent_queue_held(inner.clone(), agent_id).await;
+            let response = match result {
+                Ok((message_id, steered_turn)) => {
+                    record_submitted_prompt(
+                        inner.clone(),
+                        agent_id,
+                        &prompt,
+                        &message_id,
+                        steered_turn.as_deref(),
+                    )
+                    .await;
+                    let current_stop_generation =
+                        current_queue_stop_generation(inner.clone(), agent_id).await;
+                    let stop_intervened = current_stop_generation != queue_stop_generation;
+                    if reopens_held_queue && !stop_intervened {
+                        if opens_turn {
+                            mark_queue_reopen_on_turn_started(inner.clone(), agent_id).await;
+                        } else {
+                            let _ = clear_agent_queue_held(inner.clone(), agent_id).await;
+                        }
                     }
+                    // Register before the actor takes any event or answers, so the TurnStarted
+                    // this dispatch triggers cannot be missed.
+                    let started = if awaits_run_start && steered_turn.is_none() {
+                        let mut state = inner.state.lock().await;
+                        let live = state.live.entry(agent_id.to_owned()).or_default();
+                        Some(live.run_start_waiters.register(message_id))
+                    } else {
+                        None
+                    };
+                    let user_text = matches!(delivery, DirectDelivery::Client(_))
+                        .then_some(prompt.text.as_str());
+                    record_user_message(inner, agent_id, user_text).await;
+                    Ok(started)
                 }
-                let user_text =
-                    matches!(delivery, DirectDelivery::Client(_)).then_some(prompt.text.as_str());
-                record_user_message(inner, agent_id, user_text).await;
-            }
-            let _ = respond.send(result.map(drop));
+                Err(error) => Err(error),
+            };
+            let _ = respond.send(response);
             None
         }
         SessionCommand::FlushPersistedQueue => {
@@ -6986,6 +7064,7 @@ async fn update_live_agent_state(
                 turn_id: id.clone(),
                 started_at: RequiredNullable::value(timestamp.to_owned()),
             });
+            live.run_start_waiters.started(id);
         }
         AgentStreamEvent::Timeline {
             turn_id: Some(id),
@@ -6995,11 +7074,23 @@ async fn update_live_agent_state(
             live.reply_turns.retain(|turn| turn != id);
             live.reply_turns.push(id.clone());
         }
-        AgentStreamEvent::TurnCompleted { .. }
-        | AgentStreamEvent::TurnFailed { .. }
-        | AgentStreamEvent::TurnCanceled { .. } => {
-            live.first_turn_canceled
-                .get_or_insert(matches!(event, AgentStreamEvent::TurnCanceled { .. }));
+        AgentStreamEvent::TurnFailed { turn_id, error, .. } => {
+            live.first_turn_canceled.get_or_insert(false);
+            if let Some(id) = turn_id.as_deref() {
+                live.run_start_waiters.rejected(id, error.clone());
+            }
+            live.active_turn = None;
+        }
+        AgentStreamEvent::TurnCanceled { turn_id, .. } => {
+            live.first_turn_canceled.get_or_insert(true);
+            if let Some(id) = turn_id.as_deref() {
+                live.run_start_waiters
+                    .rejected(id, format!("Agent {agent_id} run finished before starting"));
+            }
+            live.active_turn = None;
+        }
+        AgentStreamEvent::TurnCompleted { .. } => {
+            live.first_turn_canceled.get_or_insert(false);
             live.active_turn = None;
         }
         AgentStreamEvent::PermissionRequested { request, .. } => {

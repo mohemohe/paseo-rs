@@ -531,7 +531,7 @@ mod tests {
                     panic!("expected resumed prompt");
                 };
                 assert_eq!(prompt.text, "after cleanup");
-                respond.send(Ok(())).unwrap();
+                respond.send(Ok(None)).unwrap();
                 replacement
             };
             let (result, _replacement) = tokio::join!(prompt, accept);
