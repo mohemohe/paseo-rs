@@ -308,8 +308,8 @@ async fn status(global: &GlobalOptions) -> Result<(), CliError> {
                 "pid",
                 "startedAt",
                 "listen",
-                "hostname",
                 "serverId",
+                "hostname",
                 "configuredListen",
                 "localDaemon",
                 "desktopManaged",
@@ -321,6 +321,8 @@ async fn status(global: &GlobalOptions) -> Result<(), CliError> {
             "workerPid",
             "daemonNode",
             "providers",
+            "tailscale",
+            "extraListeners",
             "connectedDaemon",
             "note",
         ]) {
@@ -367,6 +369,12 @@ async fn probe(listen: &str, home: &Path, data: &mut Value) -> Result<(), CliErr
             data["workerPid"] = json!(payload.pid);
             data["daemonNode"] = json!(payload.node_path);
             data["providers"] = json!(payload.providers);
+            if let Some(tailscale) = payload.tailscale {
+                data["tailscale"] = tailscale;
+            }
+            if let Some(listeners) = payload.extra_listeners {
+                data["extraListeners"] = listeners;
+            }
         }
         result => {
             let failure = match result {
