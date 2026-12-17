@@ -660,6 +660,12 @@ pub struct EditorTarget {
     pub label: String,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) enum PeerLookup {
+    Pending,
+    Resolved(Option<Box<HistoryEntry>>),
+}
+
 /// One row of the 履歴 list: an agent, archived or not.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HistoryEntry {
@@ -1561,7 +1567,7 @@ pub struct State {
     pub preferred_editor: Option<String>,
     /// The 履歴 page's list.
     pub history: HistoryState,
-    pub(crate) peer_senders: std::cell::RefCell<BTreeMap<(String, String), Option<HistoryEntry>>>,
+    pub(crate) peer_senders: std::cell::RefCell<BTreeMap<(String, String), PeerLookup>>,
     pub schedules: crate::schedules::Schedules,
     pub(crate) timeline_pages: BTreeMap<String, TimelinePage>,
     next_timeline_request: u64,

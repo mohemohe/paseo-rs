@@ -646,6 +646,12 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
             BridgeEvent::ConnectionChanged(status) => {
                 let connected = matches!(status, ConnectionStatus::Connected { .. });
                 if connected && !matches!(state.connection, ConnectionStatus::Connected { .. }) {
+                    if let Some(info) = &state.server_info {
+                        state.peer_senders.get_mut().retain(|(server, _), lookup| {
+                            server != &info.server_id
+                                || !matches!(lookup, crate::state::PeerLookup::Pending)
+                        });
+                    }
                     state.compose.markdown_images.retry_failed_web_images();
                 }
                 let disconnected_reason = match &status {
@@ -776,10 +782,10 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 agent_id,
                 row,
             } => {
-                state
-                    .peer_senders
-                    .get_mut()
-                    .insert((server_id, agent_id), row.map(|row| *row));
+                state.peer_senders.get_mut().insert(
+                    (server_id, agent_id),
+                    crate::state::PeerLookup::Resolved(row),
+                );
             }
             BridgeEvent::History {
                 request_id,

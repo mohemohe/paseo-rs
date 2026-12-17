@@ -755,26 +755,33 @@ fn archived_peer<'a>(state: &'a State, id: &str) -> Option<&'a crate::state::His
         })
 }
 
-fn lookup_peer(state: &State, id: &str) -> Option<crate::state::HistoryEntry> {
-    let server = &state.server_info.as_ref()?.server_id;
+fn lookup_peer(state: &State, server: &str, id: &str) -> Option<crate::state::HistoryEntry> {
+    use crate::state::PeerLookup;
     let mut cache = state.peer_senders.borrow_mut();
-    let key = (server.clone(), id.to_owned());
-    if let Some(row) = cache.get(&key) {
-        return row.clone();
+    let key = (server.to_owned(), id.to_owned());
+    if let Some(lookup) = cache.get(&key) {
+        return match lookup {
+            PeerLookup::Pending => None,
+            PeerLookup::Resolved(row) => row.as_deref().cloned(),
+        };
     }
     if state.is_connected() {
         state
             .bridge_commands
             .as_ref()?
             .send(crate::bridge::BridgeCommand::FetchPeer {
-                server_id: server.clone(),
+                server_id: server.to_owned(),
                 agent_id: id.to_owned(),
             })
             .ok()?;
-        // Both in-flight requests and negative replies suppress further reads.
-        cache.insert(key, None);
+        cache.insert(key, PeerLookup::Pending);
     }
     None
+}
+
+#[cfg(test)]
+pub(crate) fn peer_provider_for_test(state: &State, entry: &TimelineEntry) -> Option<String> {
+    Some(peer_sender(state, entry)?.target?.1)
 }
 
 fn peer_sender(state: &State, entry: &TimelineEntry) -> Option<PeerSender> {
@@ -805,7 +812,7 @@ fn peer_sender(state: &State, entry: &TimelineEntry) -> Option<PeerSender> {
         } else {
             fetched = archived_peer(state, id)
                 .cloned()
-                .or_else(|| lookup_peer(state, id));
+                .or_else(|| lookup_peer(state, local?, id));
             fetched.as_ref().map(|row| {
                 name = Some(row.title.as_str());
                 (
@@ -816,25 +823,31 @@ fn peer_sender(state: &State, entry: &TimelineEntry) -> Option<PeerSender> {
         }
     } else {
         // Remote directories are keyed by server. Never borrow a local namesake.
-        host.filter(|server| {
+        let server = host.filter(|server| {
             state.connected_hosts.iter().any(|host| {
                 host.server_id.as_option().is_some_and(|id| id == server)
                     && host.enabled
                     && host.status == paseo_protocol::HostStatus::Online
             })
-        })
-        .map(|server| {
+        });
+        if let Some(server) = server {
             let agent = state
                 .schedules
                 .hosts
                 .get(server)
                 .and_then(|host| host.agents.as_ref()?.get(id));
-            name = agent.map(|(title, _)| title.as_str());
-            (
-                PeerTarget::Remote(server.into()),
-                agent.map_or("", |(_, provider)| provider.as_str()),
-            )
-        })
+            let provider = if let Some((title, provider)) = agent {
+                name = Some(title.as_str());
+                provider.as_str()
+            } else {
+                fetched = lookup_peer(state, server, id);
+                name = fetched.as_ref().map(|row| row.title.as_str());
+                fetched.as_ref().map_or("", |row| row.provider.as_str())
+            };
+            Some((PeerTarget::Remote(server.into()), provider))
+        } else {
+            None
+        }
     };
     let name = name
         .filter(|name| !name.trim().is_empty())

@@ -5998,21 +5998,7 @@ async fn run_connected(
                         if let SessionOutboundMessage::FetchAgentResponse { payload } = &message
                             && let Some(agent_id) = peer_reads.remove(&payload.request_id)
                         {
-                            let row = payload.agent.as_option()
-                                .filter(|agent| agent.id == agent_id && agent.archived_at.as_value().is_some())
-                                .map(|agent| Box::new(HistoryEntry {
-                                    agent_id: agent.id.clone(),
-                                    title: agent.title.as_option().cloned().unwrap_or_default(),
-                                    provider: provider_label(&agent.provider),
-                                    archived: true,
-                                    workspace_id: agent.workspace_id.clone(),
-                                    has_workspace_placement: payload.project.as_value()
-                                        .is_some_and(|project| project.workspace_name.as_value().is_some()),
-                                    cwd: agent.cwd.clone(),
-                                    updated: agent.updated_at.clone(),
-                                    status_label: String::new(),
-                                    archive: None,
-                                }));
+                            let row = peer_row(payload, &agent_id, true);
                             emit(events, waker, BridgeEvent::PeerFetched {
                                 server_id: directory.server_id.clone(), agent_id, row,
                             });
@@ -7405,6 +7391,15 @@ async fn run_connected(
                         }
                         Ok(BridgeCommand::FetchPeer { server_id, agent_id }) => {
                             if server_id != directory.server_id {
+                                let connector = checkout_connector.clone();
+                                let events = events.clone();
+                                let waker = waker.clone();
+                                cache.host_tasks.spawn(async move {
+                                    let row = remote_peer(&connector, &server_id, &agent_id).await;
+                                    emit(&events, &waker, BridgeEvent::PeerFetched {
+                                        server_id, agent_id, row,
+                                    });
+                                });
                                 continue;
                             }
                             let request_id = new_request_id();
@@ -11684,6 +11679,60 @@ pub(crate) fn provider_label(provider: &str) -> String {
     match provider {
         "claude" => "Claude Code".to_owned(),
         other => other.to_owned(),
+    }
+}
+
+fn peer_row(
+    payload: &paseo_protocol::FetchAgentResponsePayload,
+    agent_id: &str,
+    archived_only: bool,
+) -> Option<Box<HistoryEntry>> {
+    payload
+        .agent
+        .as_option()
+        .filter(|agent| {
+            agent.id == agent_id && (!archived_only || agent.archived_at.as_value().is_some())
+        })
+        .map(|agent| {
+            Box::new(HistoryEntry {
+                agent_id: agent.id.clone(),
+                title: agent.title.as_option().cloned().unwrap_or_default(),
+                provider: provider_label(&agent.provider),
+                archived: agent.archived_at.as_value().is_some(),
+                workspace_id: agent.workspace_id.clone(),
+                has_workspace_placement: payload
+                    .project
+                    .as_value()
+                    .is_some_and(|project| project.workspace_name.as_value().is_some()),
+                cwd: agent.cwd.clone(),
+                updated: agent.updated_at.clone(),
+                status_label: String::new(),
+                archive: None,
+            })
+        })
+}
+
+async fn remote_peer(
+    connector: &ComposerConnector,
+    server_id: &str,
+    agent_id: &str,
+) -> Option<Box<HistoryEntry>> {
+    let mut client = host_client(connector, server_id).await.ok()?;
+    if client.server_info().server_id.as_str() != server_id {
+        return None;
+    }
+    let request_id = new_request_id();
+    let message = SessionInboundMessage::FetchAgent {
+        request_id: request_id.clone(),
+        agent_id: agent_id.to_owned(),
+    };
+    match client.request(message, &request_id).await.ok()? {
+        SessionOutboundMessage::FetchAgentResponse { payload }
+            if payload.request_id == request_id =>
+        {
+            peer_row(&payload, agent_id, false)
+        }
+        _ => None,
     }
 }
 

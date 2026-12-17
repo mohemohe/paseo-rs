@@ -3324,3 +3324,153 @@ fn f4_archived_peer_without_history() {
     }));
     assert!(reads().is_empty());
 }
+
+#[test]
+fn remote_peer_fetches_metadata_without_schedules() {
+    use crate::bridge::BridgeEvent;
+    use crate::state::{TimelineEntry, TimelineKind};
+
+    let (mut state, commands) = live_state();
+    let (sender, events) = std::sync::mpsc::channel();
+    state.bridge_events = Some(events);
+    state.server_info.get_or_insert_default().server_id = "here".into();
+    assert!(state.schedules.hosts.is_empty());
+    assert!(state.agent_by_id_mut("agent-review").is_some());
+    state.connected_hosts.push(
+        serde_json::from_value(serde_json::json!({
+            "registrationId":"r", "serverId":"remote", "label":"Build",
+            "source":{"id":"test","key":"test"}, "metadata":{}, "enabled":true,
+            "status":"online", "targetDescription":"remote", "lastOnlineAt":null,
+            "nextRetryAt":null, "error":null
+        }))
+        .unwrap(),
+    );
+    let entry = TimelineEntry {
+        id: "remote-message".into(),
+        kind: TimelineKind::User,
+        body: "Hello".into(),
+        sender: Some(
+            serde_json::from_value(serde_json::json!({
+                "id":"agent-review", "serverId":"remote"
+            }))
+            .unwrap(),
+        ),
+        ..Default::default()
+    };
+    state.agent_by_id_mut("agent-claude").unwrap().timeline = vec![entry.clone()];
+    let mut rt = runtime(state);
+    let reads = || {
+        commands
+            .try_iter()
+            .filter_map(|cmd| match cmd {
+                BridgeCommand::FetchPeer {
+                    server_id,
+                    agent_id,
+                } => Some((server_id, agent_id)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    rt.frame(0.0);
+    assert_eq!(
+        reads(),
+        [("remote".to_string(), "agent-review".to_string())]
+    );
+    let mut row = history_fixture("agent-review");
+    row.archived = false;
+    row.title = "Remote sender".into();
+    sender
+        .send(BridgeEvent::PeerFetched {
+            server_id: "remote".into(),
+            agent_id: row.agent_id.clone(),
+            row: Some(Box::new(row)),
+        })
+        .unwrap();
+    rt.update(|state, tx| {
+        crate::live::poll(state, 0.0, tx);
+    });
+    rt.frame(0.1);
+    assert!(rt.accessibility_tree().nodes.iter().any(|(_, node)| {
+        node.label() == Some("Remote sender から送信") && node.author_id().is_some()
+    }));
+    assert_eq!(
+        crate::view::session::peer_provider_for_test(&rt.state, &entry).as_deref(),
+        Some("Claude Code")
+    );
+    assert!(reads().is_empty());
+}
+
+#[test]
+fn peer_reconnect_retries_only_pending_once() {
+    use crate::bridge::BridgeEvent;
+    use crate::state::{TimelineEntry, TimelineKind};
+
+    let (mut state, commands) = live_state();
+    let (sender, events) = std::sync::mpsc::channel();
+    state.bridge_events = Some(events);
+    state.server_info.get_or_insert_default().server_id = "here".into();
+    state.agent_by_id_mut("agent-claude").unwrap().timeline = ["old", "missing", "old"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, id)| TimelineEntry {
+            id: format!("message-{i}"),
+            kind: TimelineKind::User,
+            body: "Hello".into(),
+            sender: Some(serde_json::from_value(serde_json::json!({"id":id})).unwrap()),
+            ..Default::default()
+        })
+        .collect();
+    let mut rt = runtime(state);
+    let reads = || {
+        let mut ids = commands
+            .try_iter()
+            .filter_map(|cmd| match cmd {
+                BridgeCommand::FetchPeer {
+                    server_id,
+                    agent_id,
+                } => {
+                    assert_eq!(server_id, "here");
+                    Some(agent_id)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        ids.sort();
+        ids
+    };
+    assert_eq!(reads(), ["missing", "old"]);
+    sender
+        .send(BridgeEvent::PeerFetched {
+            server_id: "here".into(),
+            agent_id: "missing".into(),
+            row: None,
+        })
+        .unwrap();
+    for status in [
+        ConnectionStatus::Disconnected {
+            reason: "lost".into(),
+        },
+        ConnectionStatus::Connected {
+            endpoint: "test".into(),
+        },
+    ] {
+        sender.send(BridgeEvent::ConnectionChanged(status)).unwrap();
+        rt.update(|state, tx| {
+            crate::live::poll(state, 0.0, tx);
+        });
+        rt.frame(0.0);
+    }
+    assert_eq!(reads(), ["old"]);
+    sender
+        .send(BridgeEvent::PeerFetched {
+            server_id: "here".into(),
+            agent_id: "old".into(),
+            row: Some(Box::new(history_fixture("old"))),
+        })
+        .unwrap();
+    rt.update(|state, tx| {
+        crate::live::poll(state, 0.0, tx);
+    });
+    rt.frame(0.1);
+    assert!(reads().is_empty());
+}
