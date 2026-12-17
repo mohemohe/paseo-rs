@@ -252,6 +252,50 @@ fn suspend_withdrawn_turns_only_suspends_handed_back_finish_subscriptions() {
     );
 }
 
+#[test]
+fn take_withdrawn_turns_only_returns_watches_bound_to_withdrawn_turns() {
+    let mut watches = FinishSubscriptions::default();
+    for (caller, message_id, turn) in [
+        ("steer", "steer-msg", "turn-1"),
+        ("queued", "queued-msg", "turn-1"),
+        ("other", "other-msg", "turn-2"),
+    ] {
+        watches.register(Subscription::new("worker", caller, Some(message_id)));
+        let (accepted, removed) =
+            watches.accept(&direct_message_receipt_key("worker", message_id), turn);
+        assert!(accepted && removed.is_empty());
+    }
+    let _ = watches.activate(Subscription::new("worker", "creation", None), None);
+    let handed_back = HashSet::from(["queued-msg".to_owned()]);
+    watches.suspend_withdrawn_turns("worker", &["turn-1".to_owned()], &handed_back);
+    let taken = watches.take_withdrawn_turns("worker", &["turn-1".to_owned()]);
+    let callers: Vec<_> = taken
+        .iter()
+        .flat_map(|(_, group)| {
+            group
+                .iter()
+                .map(|watch| watch.record.caller_agent_id.as_str())
+        })
+        .collect();
+    assert_eq!(callers, ["steer"]);
+    assert_eq!(taken.len(), 1);
+    assert_eq!(taken[0].0, "turn-1");
+    assert!(!watches.has_active_watch("worker", "steer"));
+    assert!(!watches.has_active_watch("worker", "queued"));
+    assert!(watches.has_active_watch("worker", "other"));
+    assert!(watches.has_active_watch("worker", "creation"));
+    assert!(
+        watches
+            .pending
+            .contains_key(&direct_message_receipt_key("worker", "queued-msg"))
+    );
+    assert!(
+        watches
+            .take_withdrawn_turns("worker", &["turn-1".to_owned()])
+            .is_empty()
+    );
+}
+
 impl FinishSubscriptions {
     pub(super) fn has_pending_for_caller(&self, caller_agent_id: &str) -> bool {
         self.pending
@@ -362,6 +406,40 @@ impl FinishSubscriptions {
         for record in queued {
             self.register(record);
         }
+    }
+
+    /// Removes active watches bound to a withdrawn turn and groups them by that turn so each
+    /// can be reported canceled. Watches without a turn id or bound to another turn stay active.
+    fn take_withdrawn_turns(
+        &mut self,
+        child_agent_id: &str,
+        withdrawn: &[String],
+    ) -> Vec<(String, Vec<Watch>)> {
+        let Some(callers) = self.active.get_mut(child_agent_id) else {
+            return Vec::new();
+        };
+        let taken: Vec<Watch> = callers
+            .extract_if(|_, watch| {
+                watch
+                    .turn
+                    .as_deref()
+                    .is_some_and(|turn| withdrawn.iter().any(|id| id == turn))
+            })
+            .map(|(_, watch)| watch)
+            .collect();
+        if callers.is_empty() {
+            self.active.remove(child_agent_id);
+        }
+        let mut grouped: Vec<(String, Vec<Watch>)> = Vec::new();
+        for watch in taken {
+            let turn = watch.turn.clone().expect("withdrawn watch has a turn");
+            if let Some((_, group)) = grouped.iter_mut().find(|(id, _)| *id == turn) {
+                group.push(watch);
+            } else {
+                grouped.push((turn, vec![watch]));
+            }
+        }
+        grouped
     }
 
     /// Rejects a queued message whose watch was already activated before the run start
@@ -798,10 +876,55 @@ pub(super) async fn notify(inner: &Arc<AgentServiceInner>, id: &str, notice: Not
     }
 }
 
+/// Returns finish subscriptions bound to prompts the provider withdrew before starting.
+/// The withdrawn turns emit no terminal event of their own, so their watches are finished
+/// here with the same cancellation report and persistence path as a canceled settlement.
+pub(super) async fn cancel_withdrawn_turns(
+    inner: &Arc<AgentServiceInner>,
+    id: &str,
+    withdrawn: &[String],
+) {
+    let Ok(record) = load_agent_record(inner, id).await else {
+        return;
+    };
+    let taken = inner
+        .state
+        .lock()
+        .await
+        .finish_subscriptions
+        .take_withdrawn_turns(id, withdrawn);
+    if taken.is_empty() {
+        return;
+    }
+    for (turn, watches) in taken {
+        let settlement = Settlement {
+            ids: HashSet::from([turn.clone()]),
+            reply: turn,
+        };
+        let notice = Notice::Canceled(Some(settlement));
+        for report in reports_with(inner, &record, notice, Some(watches)).await {
+            match report.enqueue(inner).await {
+                Ok(Some(claim)) => resume_owned_queue(claim, None),
+                Ok(None) => {}
+                Err(error) => report.retry(inner, error),
+            }
+        }
+    }
+}
+
 async fn reports(
     inner: &Arc<AgentServiceInner>,
     record: &StoredAgentRecord,
     notice: Notice,
+) -> Vec<Report> {
+    reports_with(inner, record, notice, None).await
+}
+
+async fn reports_with(
+    inner: &Arc<AgentServiceInner>,
+    record: &StoredAgentRecord,
+    notice: Notice,
+    taken: Option<Vec<Watch>>,
 ) -> Vec<Report> {
     let id = record.id.as_str();
     let Some(ctx) = inner.paseo_mcp.get() else {
@@ -878,7 +1001,11 @@ async fn reports(
                 }
             }
         } else {
-            for watch in subscriptions.take_finished(id, settled.as_ref()) {
+            let finished = match taken {
+                Some(watches) => watches,
+                None => subscriptions.take_finished(id, settled.as_ref()),
+            };
+            for watch in finished {
                 if detached(&watch) || (event == AgentMessageEvent::Finished && watch.reported) {
                     removed.push(watch.record.id);
                 } else {
