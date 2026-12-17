@@ -1,0 +1,574 @@
+use super::*;
+use std::collections::HashSet;
+use uuid::Uuid;
+
+const PREFIX: &str = ".paseo-skills-transaction-";
+const OWNER: &str = "paseo-skills-transaction";
+const JOURNAL: &str = "transaction.json";
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Phase {
+    Capturing,
+    Converging,
+    Committed,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Journal {
+    owner: String,
+    version: u8,
+    phase: Phase,
+    previous_selection: Selection,
+    next_selection: Selection,
+    entries: Vec<Entry>,
+    // Older upstream journals use the persisted selection alone as commit marker.
+    // Reconcile and uninstall leave it unchanged and need an explicit marker.
+    #[serde(default)]
+    explicit_commit: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Entry {
+    live_path: PathBuf,
+    kind: Kind,
+    backup_path: Option<PathBuf>,
+}
+
+struct Transaction {
+    dir: PathBuf,
+    journal: Journal,
+}
+
+fn metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    match path.symlink_metadata() {
+        Ok(info) => Ok(Some(info)),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn backup_name(index: usize, name: &str) -> PathBuf {
+    Path::new("backup").join(index.to_string()).join(name)
+}
+
+impl Targets {
+    // Keep the pre-Gemini journal index for Codex.
+    pub(super) fn roots(&self) -> [&Path; 4] {
+        [
+            &self.active[0],
+            &self.active[1],
+            &self.legacy,
+            &self.active[2],
+        ]
+    }
+
+    pub(super) fn recover(&self, committed: &Selection) -> io::Result<()> {
+        for root in self.roots() {
+            let parent = root.parent().unwrap();
+            if !parent.is_dir() {
+                continue;
+            }
+            for item in fs::read_dir(parent)? {
+                let item = item?;
+                if !item.file_name().to_string_lossy().starts_with(PREFIX)
+                    || !item.file_type()?.is_dir()
+                {
+                    continue;
+                }
+                let dir = item.path();
+                let path = dir.join(JOURNAL);
+                if !metadata(&path)?.is_some_and(|m| m.is_file()) {
+                    continue;
+                }
+                let Ok(journal) = serde_json::from_slice::<Journal>(&fs::read(path)?) else {
+                    continue;
+                };
+                let tx = Transaction { dir, journal };
+                if !tx.valid(self)? {
+                    continue;
+                }
+                let j = &tx.journal;
+                if matches!(j.phase, Phase::Converging)
+                    && (j.explicit_commit || committed != &j.next_selection)
+                {
+                    if committed != &j.previous_selection {
+                        return Err(io::Error::other(format!(
+                            "cannot safely recover {}",
+                            tx.dir.display()
+                        )));
+                    }
+                    tx.restore(self)?;
+                }
+                tx.discard()?;
+            }
+        }
+        Ok(())
+    }
+
+    // None means the frozen plan no longer converges. Roll back before replanning.
+    pub(super) fn transact(
+        &self,
+        previous: &Selection,
+        frozen: &Plan,
+        finish: impl FnOnce() -> io::Result<Option<Status>>,
+    ) -> io::Result<Option<Status>> {
+        let plan = &frozen.status;
+        if plan.ops.is_empty() && frozen.revision == self.revision()? {
+            return finish();
+        }
+        let mut tx = Transaction::capture(self, previous, plan)?;
+        let result = (|| {
+            if frozen.revision != self.revision()? {
+                return Ok(None);
+            }
+            tx.write(Phase::Converging)?;
+            tx.stage_deletes()?;
+            let names = catalog();
+            for op in plan.ops.iter().filter(|op| op.kind != Kind::Delete) {
+                for root in &self.active {
+                    sync(&root.join(&op.name), names[op.name.as_str()])?;
+                }
+                if self.distinct_legacy(&op.name) {
+                    sync(&self.legacy.join(&op.name), None)?;
+                }
+            }
+            let result = finish()?;
+            if result.is_some() && tx.journal.explicit_commit {
+                tx.write(Phase::Committed)?;
+            }
+            Ok(result)
+        })();
+        if matches!(result, Ok(Some(_))) {
+            // Once committed, cleanup failure is retried on the next operation.
+            if let Err(error) = tx.discard() {
+                tracing::warn!(%error, "skills transaction cleanup deferred");
+            }
+        } else {
+            if !matches!(tx.journal.phase, Phase::Capturing) {
+                tx.restore(self)?;
+            }
+            tx.discard()?;
+        }
+        result
+    }
+}
+
+impl Transaction {
+    fn write(&mut self, phase: Phase) -> io::Result<()> {
+        self.journal.phase = phase;
+        let tmp = self.dir.join("transaction.tmp");
+        fs::write(&tmp, serde_json::to_vec_pretty(&self.journal)?)?;
+        fs::rename(tmp, self.dir.join(JOURNAL))
+    }
+
+    fn valid(&self, targets: &Targets) -> io::Result<bool> {
+        if self.journal.owner != OWNER || self.journal.version != 1 {
+            return Ok(false);
+        }
+        let names = catalog();
+        for entry in &self.journal.entries {
+            let live = &entry.live_path;
+            let Some(index) = targets
+                .roots()
+                .iter()
+                .position(|root| live.parent() == Some(*root))
+            else {
+                return Ok(false);
+            };
+            let Some(name) = live.file_name().and_then(|s| s.to_str()) else {
+                return Ok(false);
+            };
+            if !names.contains_key(name) {
+                return Ok(false);
+            }
+            if let Some(backup) = &entry.backup_path {
+                let root = targets.roots()[index];
+                let stage = root.join(self.dir.file_name().unwrap());
+                if entry.kind == Kind::Delete && *backup == stage.join(name) {
+                    if stage.is_symlink() {
+                        return Ok(false);
+                    }
+                } else if *backup != backup_name(index, name)
+                    || self.dir.join("backup").is_symlink()
+                    || self.dir.join(backup).parent().unwrap().is_symlink()
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn capture(targets: &Targets, previous: &Selection, plan: &Status) -> io::Result<Self> {
+        let parent = targets.active[0].parent().unwrap();
+        let dir = parent.join(format!("{PREFIX}{}", Uuid::new_v4()));
+        fs::create_dir_all(parent)?;
+        fs::create_dir(&dir)?;
+        let mut tx = Self {
+            dir,
+            journal: Journal {
+                owner: OWNER.into(),
+                version: 1,
+                phase: Phase::Capturing,
+                previous_selection: previous.clone(),
+                next_selection: plan.selection.clone(),
+                entries: vec![],
+                explicit_commit: previous == &plan.selection,
+            },
+        };
+        let result = (|| {
+            tx.write(Phase::Capturing)?;
+            let mut seen = HashSet::new();
+            for (index, root) in targets.roots().into_iter().enumerate() {
+                if !seen.insert(root.canonicalize().unwrap_or_else(|_| root.to_owned())) {
+                    continue;
+                }
+                for op in &plan.ops {
+                    let live = root.join(&op.name);
+                    let backup_path = match metadata(&live)? {
+                        None => None,
+                        Some(_) if op.kind == Kind::Delete => {
+                            Some(root.join(tx.dir.file_name().unwrap()).join(&op.name))
+                        }
+                        Some(info) => {
+                            let backup = backup_name(index, &op.name);
+                            let source = if info.is_symlink() && live.is_dir() {
+                                live.canonicalize()?
+                            } else {
+                                live.clone()
+                            };
+                            let dest = tx.dir.join(&backup);
+                            fs::create_dir_all(dest.parent().unwrap())?;
+                            copy_entry(&source, &dest)?;
+                            Some(backup)
+                        }
+                    };
+                    tx.journal.entries.push(Entry {
+                        live_path: live,
+                        kind: op.kind,
+                        backup_path,
+                    });
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            fs::remove_dir_all(&tx.dir)?;
+            return Err(error);
+        }
+        Ok(tx)
+    }
+
+    fn stage_deletes(&self) -> io::Result<()> {
+        for entry in &self.journal.entries {
+            if entry.kind == Kind::Delete
+                && let Some(path) = &entry.backup_path
+            {
+                fs::create_dir_all(path.parent().unwrap())?;
+                fs::rename(&entry.live_path, path)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn discard(&self) -> io::Result<()> {
+        for entry in &self.journal.entries {
+            if let Some(path) = &entry.backup_path
+                && path.is_absolute()
+            {
+                let stage = path.parent().unwrap();
+                if metadata(stage)?.is_some() {
+                    fs::remove_dir_all(stage)?;
+                }
+            }
+        }
+        fs::remove_dir_all(&self.dir)
+    }
+
+    fn restore(&self, targets: &Targets) -> io::Result<()> {
+        let names = catalog();
+        for entry in &self.journal.entries {
+            let live = &entry.live_path;
+            let name = live.file_name().unwrap().to_str().unwrap();
+            let backup = entry.backup_path.as_ref().map(|p| self.dir.join(p));
+            let info = metadata(live)?;
+            let mut original_dir = false;
+            if let Some(path) = &backup {
+                let Some(original) = metadata(path)? else {
+                    if entry.kind == Kind::Delete || self.quarantine_path(entry).exists() {
+                        continue;
+                    }
+                    return Err(io::Error::other(format!(
+                        "missing skills backup {}",
+                        path.display()
+                    )));
+                };
+                if info.is_none() {
+                    fs::create_dir_all(live.parent().unwrap())?;
+                    if entry.kind == Kind::Delete
+                        && entry.backup_path.as_ref().unwrap().is_absolute()
+                    {
+                        fs::rename(path, live)?;
+                    } else {
+                        copy_entry(path, live)?;
+                    }
+                    continue;
+                }
+                original_dir = original.is_dir();
+            } else if entry.kind == Kind::Delete || info.is_none() {
+                continue;
+            }
+
+            // Only undo our own output. A recreated path or edited file belongs
+            // to the concurrent writer, even if a staged original also exists.
+            let directory = live.is_dir() && (entry.kind != Kind::Delete || !live.is_symlink());
+            if directory
+                && entry.kind != Kind::Delete
+                && live.parent() != Some(&targets.legacy)
+                && let Some(bytes) = names[name]
+            {
+                for (rel, expected) in [
+                    (SKILL, bytes),
+                    (MANIFEST, manifest_bytes(bytes)?.as_slice()),
+                ] {
+                    let file = live.join(rel);
+                    if metadata(&file)?.is_some_and(|m| m.is_file()) && fs::read(&file)? == expected
+                    {
+                        fs::remove_file(file)?;
+                    }
+                }
+            }
+            if let Some(path) = backup {
+                let conflict = if original_dir && directory {
+                    merge_missing(&path, live)?
+                } else {
+                    !same_entry(&path, live)?
+                };
+                if conflict {
+                    let mut dest = self.quarantine_path(entry);
+                    while metadata(&dest)?.is_some() {
+                        dest = dest.with_extension(Uuid::new_v4().to_string());
+                    }
+                    fs::rename(path, dest)?;
+                }
+            } else if directory && !live.is_symlink() && fs::read_dir(live)?.next().is_none() {
+                fs::remove_dir(live)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn quarantine_path(&self, entry: &Entry) -> PathBuf {
+        let backup = entry.backup_path.as_ref().unwrap();
+        let parent = if backup.is_absolute() {
+            entry.live_path.parent().unwrap()
+        } else {
+            self.dir.parent().unwrap()
+        };
+        let id = self.dir.file_name().unwrap().to_string_lossy();
+        let name = entry.live_path.file_name().unwrap().to_string_lossy();
+        parent.join(format!(
+            ".paseo-skills-recovered-{name}-{}",
+            id.trim_start_matches(PREFIX)
+        ))
+    }
+}
+
+fn copy_entry(src: &Path, dst: &Path) -> io::Result<()> {
+    let info = src.symlink_metadata()?;
+    if info.is_symlink() {
+        let target = fs::read_link(src)?;
+        #[cfg(unix)]
+        return std::os::unix::fs::symlink(target, dst);
+        #[cfg(windows)]
+        return if src.is_dir() {
+            std::os::windows::fs::symlink_dir(target, dst)
+        } else {
+            std::os::windows::fs::symlink_file(target, dst)
+        };
+    }
+    if info.is_dir() {
+        fs::create_dir(dst)?;
+        for child in fs::read_dir(src)? {
+            let child = child?;
+            copy_entry(&child.path(), &dst.join(child.file_name()))?;
+        }
+        fs::set_permissions(dst, info.permissions())?;
+    } else if info.is_file() {
+        fs::copy(src, dst)?;
+        fs::File::open(dst)?.set_modified(info.modified()?)?;
+    } else {
+        return Err(io::Error::other("unsupported skill file type"));
+    }
+    Ok(())
+}
+
+fn same_entry(src: &Path, dst: &Path) -> io::Result<bool> {
+    let a = src.symlink_metadata()?;
+    let b = dst.symlink_metadata()?;
+    if a.is_symlink() && b.is_symlink() {
+        return Ok(fs::read_link(src)? == fs::read_link(dst)?);
+    }
+    Ok(a.is_file()
+        && b.is_file()
+        && a.permissions() == b.permissions()
+        && fs::read(src)? == fs::read(dst)?)
+}
+
+fn merge_missing(src: &Path, dst: &Path) -> io::Result<bool> {
+    let mut conflict = false;
+    for child in fs::read_dir(src)? {
+        let child = child?;
+        let source = child.path();
+        let target = dst.join(child.file_name());
+        match metadata(&target)? {
+            None => copy_entry(&source, &target)?,
+            Some(info) if info.is_dir() && child.file_type()?.is_dir() => {
+                conflict |= info.permissions() != child.metadata()?.permissions();
+                conflict |= merge_missing(&source, &target)?;
+            }
+            Some(_) => conflict |= !same_entry(&source, &target)?,
+        }
+    }
+    Ok(conflict)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> (tempfile::TempDir, Targets, Selection) {
+        let home = tempfile::tempdir().unwrap();
+        let targets = Targets::new(home.path());
+        let selection = Selection::Custom {
+            skills: vec!["paseo".into()],
+        };
+        (home, targets, selection)
+    }
+
+    fn seed(dir: &Path, contents: &str) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join(SKILL), contents).unwrap();
+    }
+
+    #[test]
+    fn persistence_failure_restores_updates_deletes_and_preserves_external_edits() {
+        let (_home, targets, next) = fixture();
+        let live = targets.active[0].join("paseo");
+        let removed = targets.active[1].join("paseo-help");
+        seed(&live, "old");
+        seed(&removed, "old help");
+        fs::write(removed.join("notes"), "personal").unwrap();
+        let plan = targets.plan(String::new(), next).unwrap();
+        let result = targets.save(Selection::All, plan, &["paseo-help".into()], |_| {
+            assert!(!removed.exists());
+            assert_eq!(fs::read(live.join(SKILL))?, BUNDLE[0].1);
+            seed(&removed, "concurrent");
+            fs::write(live.join("extra"), "keep")?;
+            Err(io::Error::other("read-only config"))
+        });
+        assert_eq!(result.unwrap_err().to_string(), "read-only config");
+        assert_eq!(fs::read(live.join(SKILL)).unwrap(), b"old");
+        assert_eq!(fs::read(live.join("extra")).unwrap(), b"keep");
+        assert!(!live.join(MANIFEST).exists());
+        assert!(!targets.active[2].join("paseo").exists());
+        assert_eq!(fs::read(removed.join(SKILL)).unwrap(), b"concurrent");
+        assert_eq!(fs::read(removed.join("notes")).unwrap(), b"personal");
+        let saved = fs::read_dir(&targets.active[1])
+            .unwrap()
+            .flatten()
+            .find(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".paseo-skills-recovered-")
+            })
+            .unwrap();
+        assert_eq!(fs::read(saved.path().join(SKILL)).unwrap(), b"old help");
+    }
+
+    #[test]
+    fn interrupted_save_uses_persisted_selection_and_ignores_unowned_directories() {
+        for committed in [false, true] {
+            let (_home, targets, next) = fixture();
+            let removed = targets.legacy.join("paseo-help");
+            seed(&removed, "original");
+            let live = targets.active[0].join("paseo");
+            seed(&live, "old");
+            let plan = targets.scan(String::new(), next.clone()).unwrap();
+            let mut tx = Transaction::capture(&targets, &Selection::All, &plan).unwrap();
+            tx.write(Phase::Converging).unwrap();
+            tx.stage_deletes().unwrap();
+            sync(&live, Some(BUNDLE[0].1)).unwrap();
+            let unrelated = tx.dir.with_file_name(format!("{PREFIX}unrelated"));
+            fs::create_dir(&unrelated).unwrap();
+            fs::write(unrelated.join(JOURNAL), "{}").unwrap();
+            let selection = if committed { next } else { Selection::All };
+            targets.recover(&selection).unwrap();
+            targets.recover(&selection).unwrap();
+            assert!(!tx.dir.exists());
+            assert!(unrelated.is_dir());
+            assert_eq!(removed.exists(), !committed);
+            let expected = if committed { BUNDLE[0].1 } else { b"old" };
+            assert_eq!(fs::read(live.join(SKILL)).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn stale_plan_rechecks_confirmation_before_writing() {
+        let (_home, targets, next) = fixture();
+        let plan = targets.plan(String::new(), next).unwrap();
+        let new = targets.active[1].join("paseo-help");
+        seed(&new, "other writer");
+        let (_, confirmation) = targets
+            .save(Selection::All, plan, &[], |_| panic!("unexpected save"))
+            .unwrap();
+        assert_eq!(confirmation.unwrap().removals, ["paseo-help"]);
+        assert_eq!(fs::read(new.join(SKILL)).unwrap(), b"other writer");
+        assert!(!targets.active[0].join("paseo").exists());
+    }
+
+    #[test]
+    fn blocked_last_root_rolls_back_earlier_writes() {
+        let (home, targets, next) = fixture();
+        fs::create_dir(home.path().join(".gemini")).unwrap();
+        fs::write(home.path().join(".gemini/config"), "blocked").unwrap();
+        let plan = targets.plan(String::new(), next).unwrap();
+        assert!(targets.converge(plan, false).is_err());
+        targets.recover(&Selection::All).unwrap();
+        assert!(!targets.active[0].join("paseo").exists());
+        assert!(!targets.active[1].join("paseo").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_follows_relative_directory_link_but_refuses_managed_file_link() {
+        use std::os::unix::fs::symlink;
+        let (home, targets, next) = fixture();
+        let shared = home.path().join("shared");
+        seed(&shared, "old");
+        fs::create_dir_all(&targets.active[0]).unwrap();
+        let link = targets.active[0].join("paseo");
+        symlink("../../shared", &link).unwrap();
+        let blocked = targets.active[2].join("paseo");
+        fs::create_dir_all(&blocked).unwrap();
+        let outside = home.path().join("private");
+        fs::write(&outside, "private").unwrap();
+        symlink(&outside, blocked.join(SKILL)).unwrap();
+        let plan = targets.plan(String::new(), next).unwrap();
+        assert!(targets.converge(plan, false).is_err());
+        assert_eq!(fs::read_link(link).unwrap(), Path::new("../../shared"));
+        assert_eq!(fs::read(shared.join(SKILL)).unwrap(), b"old");
+        assert_eq!(fs::read(outside).unwrap(), b"private");
+        assert!(blocked.join(SKILL).is_symlink());
+    }
+}
