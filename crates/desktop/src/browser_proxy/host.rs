@@ -1,11 +1,12 @@
 //! Production loopback connector backed by the daemon network tunnel, and the
 //! desktop-owned proxy server that uses it.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex as StdMutex, Weak};
 use std::time::Duration;
 
 use paseo_client::{ClientIdentity, DaemonClient, NetworkTunnel};
@@ -140,7 +141,34 @@ pub struct HostBrowserProxy {
     runtime: Option<tokio::runtime::Runtime>,
 }
 
+/// Proxies shared process-wide by their actual listen string and client home. Webviews that
+/// share a WebKit data store must also share its SOCKS5 port, so every window acquires the
+/// same instance; it stays alive until the last holder drops.
+type ProxyRegistry = StdMutex<HashMap<(String, PathBuf), Weak<HostBrowserProxy>>>;
+
+static REGISTRY: LazyLock<ProxyRegistry> = LazyLock::new(|| StdMutex::new(HashMap::new()));
+
 impl HostBrowserProxy {
+    /// Returns the live proxy for `(connect_listen, client_home)`, starting one if none is
+    /// alive. Dropping every returned `Arc` stops the proxy; a later acquire starts a new one.
+    pub fn acquire(
+        connect_listen: &str,
+        client_home: &Path,
+        identity: ClientIdentity,
+    ) -> io::Result<Arc<Self>> {
+        let mut registry = REGISTRY
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        registry.retain(|_, weak| weak.strong_count() > 0);
+        let key = (connect_listen.to_owned(), client_home.to_path_buf());
+        if let Some(existing) = registry.get(&key).and_then(Weak::upgrade) {
+            return Ok(existing);
+        }
+        let proxy = Arc::new(Self::start(connect_listen, client_home, identity)?);
+        registry.insert(key, Arc::downgrade(&proxy));
+        Ok(proxy)
+    }
+
     pub fn start(endpoint: &str, client_home: &Path, identity: ClientIdentity) -> io::Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -172,5 +200,17 @@ impl Drop for HostBrowserProxy {
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_background();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn connect_listen_debug_is_redacted() {
+        let listen =
+            crate::bridge::ConnectListen::new("http://127.0.0.1:6767?password=super-secret&ssl=1");
+        let debug = format!("{listen:?}");
+        assert_eq!(debug, "ConnectListen(<redacted>)");
+        assert!(!debug.contains("super-secret"));
     }
 }

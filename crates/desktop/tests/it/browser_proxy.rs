@@ -3,6 +3,7 @@
 use crate::offline_daemon;
 use paseo_daemon::{DaemonConfig, start_daemon_with_integrations};
 use paseo_desktop::{browser_proxy::host::HostBrowserProxy, test_support::desktop_identity};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -77,13 +78,59 @@ async fn browser_proxy_tunnels_loopback_through_daemon_and_reuses_tunnel() {
     .unwrap();
     let endpoint = daemon.local_addr().to_string();
     let (echo_port, echo_task) = start_echo().await;
-    let proxy = HostBrowserProxy::start(&endpoint, home.path(), desktop_identity()).unwrap();
+    let proxy = HostBrowserProxy::acquire(&endpoint, home.path(), desktop_identity()).unwrap();
     assert_eq!(proxy.endpoint(), endpoint);
 
     socks5_echo(proxy.port(), echo_port, b"ping-one").await;
     socks5_echo(proxy.port(), echo_port, b"ping-two").await;
 
     drop(proxy);
+    echo_task.abort();
+    timeout(TIMEOUT, daemon.shutdown()).await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn browser_proxy_acquire_shares_instance_and_restarts_after_drop() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = timeout(
+        TIMEOUT,
+        start_daemon_with_integrations(
+            DaemonConfig {
+                paseo_home: home.path().into(),
+                listen: "0".into(),
+            },
+            offline_daemon::integrations_for(home.path()),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let endpoint = daemon.local_addr().to_string();
+    let (echo_port, echo_task) = start_echo().await;
+
+    let first = HostBrowserProxy::acquire(&endpoint, home.path(), desktop_identity()).unwrap();
+    let second = HostBrowserProxy::acquire(&endpoint, home.path(), desktop_identity()).unwrap();
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(first.port(), second.port());
+    socks5_echo(first.port(), echo_port, b"shared").await;
+
+    let weak = Arc::downgrade(&first);
+    drop(first);
+    assert!(weak.upgrade().is_some());
+    drop(second);
+    assert!(
+        weak.upgrade().is_none(),
+        "proxy must stop after last owner drops"
+    );
+
+    let restarted = HostBrowserProxy::acquire(&endpoint, home.path(), desktop_identity()).unwrap();
+    assert!(
+        weak.upgrade().is_none(),
+        "acquire must start a fresh instance"
+    );
+    socks5_echo(restarted.port(), echo_port, b"restarted").await;
+
+    drop(restarted);
     echo_task.abort();
     timeout(TIMEOUT, daemon.shutdown()).await.unwrap().unwrap();
 }

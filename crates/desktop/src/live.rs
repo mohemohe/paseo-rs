@@ -126,34 +126,24 @@ pub(crate) fn sync_browser_host(state: &mut State) {
 fn refresh_browser_proxy(state: &mut State) {
     use crate::browser_tabs::BrowserProxyRoute;
 
-    let endpoint = state.browser_proxy_endpoint.clone();
+    let connect_listen = state.browser_proxy_connect_listen.clone();
     let server_id = state.browser_proxy_server_id.clone();
     let home = state.browser_proxy_home.clone();
-    let remote = endpoint
-        .as_deref()
-        .is_some_and(|endpoint| !bridge::local_workspace_endpoint(endpoint));
+    // The browser proxy exists for remote daemons only. A daemon on this Mac, even one bound
+    // to a LAN address, must keep its existing local data store (macOS 14+ isolates it when
+    // the proxy route changes the data store identifier).
+    let remote = state.browser_proxy_local_daemon == Some(false);
     let tunnel_supported = state
         .server_info
         .as_ref()
         .is_some_and(|info| info.features.contains("networkTunnel"));
 
-    if let (Some(endpoint), Some(server_id), Some(home)) = (endpoint, server_id, home)
+    if let (Some(connect_listen), Some(server_id), Some(home)) = (connect_listen, server_id, home)
         && remote
         && tunnel_supported
     {
-        if let Some(proxy) = &state.browser_proxy
-            && proxy.endpoint() == endpoint
-        {
-            let port = proxy.port();
-            state
-                .browser_tabs
-                .borrow_mut()
-                .set_proxy(Some(BrowserProxyRoute { port, server_id }));
-            return;
-        }
-        state.browser_proxy = None;
-        match crate::browser_proxy::host::HostBrowserProxy::start(
-            &endpoint,
+        match crate::browser_proxy::host::HostBrowserProxy::acquire(
+            connect_listen.as_str(),
             &home,
             bridge::desktop_identity(),
         ) {
@@ -166,6 +156,7 @@ fn refresh_browser_proxy(state: &mut State) {
                     .set_proxy(Some(BrowserProxyRoute { port, server_id }));
             }
             Err(_) => {
+                state.browser_proxy = None;
                 state.browser_tabs.borrow_mut().set_proxy(None);
             }
         }
@@ -359,6 +350,8 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 archived_agents_filter,
                 server_id,
                 endpoint,
+                connect_listen,
+                local_daemon,
                 home,
             } => {
                 state.connect_drafts(&server_id, &endpoint);
@@ -366,7 +359,8 @@ pub(crate) fn poll(state: &mut State, seconds: f64, tx: &mut Tx) -> bool {
                 state.supports_rewind = supports_rewind;
                 state.history_controls.search_supported = agent_history_search;
                 state.row_actions.archived_agents_filter = archived_agents_filter;
-                state.browser_proxy_endpoint = Some(endpoint);
+                state.browser_proxy_connect_listen = Some(connect_listen);
+                state.browser_proxy_local_daemon = Some(local_daemon);
                 state.browser_proxy_server_id = Some(server_id);
                 state.browser_proxy_home = Some(home);
                 refresh_browser_proxy(state);
