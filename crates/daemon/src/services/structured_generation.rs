@@ -1,6 +1,6 @@
 //! Structured metadata generation candidate resolution, ported from upstream
 //! `structured-generation-providers.ts` for the Claude-only daemon.
-use paseo_agent::{ClaudeModelDefinition, claude_manifest_models};
+use paseo_agent::ClaudeModelDefinition;
 use paseo_core::config::AgentsConfig;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,6 +25,7 @@ const DEFAULT_STRUCTURED_GENERATION_PROVIDERS: &[(&str, Option<&str>)] = &[
 /// defaults, then the current selection.
 pub(crate) fn resolve_generation_candidates(
     agents: &AgentsConfig,
+    models: &[ClaudeModelDefinition],
     selection: Option<&GenerationCandidate>,
 ) -> Vec<GenerationCandidate> {
     let claude_disabled = agents
@@ -36,7 +37,6 @@ pub(crate) fn resolve_generation_candidates(
     if claude_disabled {
         return Vec::new();
     }
-    let models = claude_manifest_models(None, None);
     let mut candidates = Vec::new();
 
     let configured = agents
@@ -68,7 +68,7 @@ pub(crate) fn resolve_generation_candidates(
                     });
                 }
                 None => {
-                    let definition = select_default_model(&models);
+                    let definition = select_default_model(models);
                     candidates.push(GenerationCandidate {
                         model: definition.map(|model| model.id.clone()),
                         thinking_option_id: match definition {
@@ -85,7 +85,7 @@ pub(crate) fn resolve_generation_candidates(
     }
 
     for (model_substring, thinking_option_id) in DEFAULT_STRUCTURED_GENERATION_PROVIDERS {
-        if let Some(definition) = resolve_by_model_substring(&models, model_substring) {
+        if let Some(definition) = resolve_by_model_substring(models, model_substring) {
             candidates.push(GenerationCandidate {
                 model: Some(definition.id.clone()),
                 thinking_option_id: resolve_thinking_option(Some(definition), *thinking_option_id),
@@ -93,7 +93,7 @@ pub(crate) fn resolve_generation_candidates(
         }
     }
     if let Some(selection) = selection {
-        candidates.push(resolve_selection(&models, selection));
+        candidates.push(resolve_selection(models, selection));
     }
     dedupe(candidates)
 }
@@ -175,10 +175,22 @@ fn dedupe(candidates: Vec<GenerationCandidate>) -> Vec<GenerationCandidate> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use paseo_agent::claude_manifest_models;
     use paseo_core::config::{
         AgentMetadataGenerationConfig, ProviderOverride, StructuredGenerationProviderConfig,
     };
     use std::collections::BTreeMap;
+
+    fn models(version: Option<&str>) -> Vec<ClaudeModelDefinition> {
+        claude_manifest_models(version, None)
+    }
+
+    fn resolve(
+        agents: &AgentsConfig,
+        selection: Option<&GenerationCandidate>,
+    ) -> Vec<GenerationCandidate> {
+        resolve_generation_candidates(agents, &models(None), selection)
+    }
 
     fn candidate(model: Option<&str>, thinking: Option<&str>) -> GenerationCandidate {
         GenerationCandidate {
@@ -209,7 +221,7 @@ mod tests {
 
     #[test]
     fn automatic_resolves_haiku_with_its_default_thinking() {
-        let candidates = resolve_generation_candidates(&AgentsConfig::default(), None);
+        let candidates = resolve(&AgentsConfig::default(), None);
         assert_eq!(
             candidates,
             vec![candidate(Some("claude-haiku-5-5"), Some("medium"))]
@@ -217,9 +229,20 @@ mod tests {
     }
 
     #[test]
+    fn automatic_uses_the_available_models_for_an_older_cli() {
+        let old = models(Some("2.1.290"));
+        assert!(old.iter().any(|model| model.id == "claude-haiku-4-5"));
+        assert!(!old.iter().any(|model| model.id == "claude-haiku-5-5"));
+        assert_eq!(
+            resolve_generation_candidates(&AgentsConfig::default(), &old, None),
+            vec![candidate(Some("claude-haiku-4-5"), None)]
+        );
+    }
+
+    #[test]
     fn automatic_appends_selection() {
         let selection = candidate(Some("claude-opus-5-5"), Some("high"));
-        let candidates = resolve_generation_candidates(&AgentsConfig::default(), Some(&selection));
+        let candidates = resolve(&AgentsConfig::default(), Some(&selection));
         assert_eq!(
             candidates,
             vec![
@@ -233,7 +256,7 @@ mod tests {
     fn manual_keeps_configured_model_and_thinking() {
         let agents = manual(vec![("claude", Some("claude-opus-5-5"), Some("low"))]);
         assert_eq!(
-            resolve_generation_candidates(&agents, None),
+            resolve(&agents, None),
             vec![candidate(Some("claude-opus-5-5"), Some("low"))]
         );
     }
@@ -246,7 +269,7 @@ mod tests {
             ("claude", Some("claude-opus-5-5"), Some("")),
         ]);
         assert_eq!(
-            resolve_generation_candidates(&agents, None),
+            resolve(&agents, None),
             vec![
                 candidate(Some("claude-opus-5-5"), None),
                 candidate(Some("claude-opus-5-5"), Some("bogus")),
@@ -258,7 +281,7 @@ mod tests {
     fn manual_without_model_uses_the_default_model() {
         let agents = manual(vec![("claude", None, Some("high"))]);
         assert_eq!(
-            resolve_generation_candidates(&agents, None),
+            resolve(&agents, None),
             vec![candidate(Some("claude-opus-5-5"), Some("high"))]
         );
     }
@@ -267,7 +290,7 @@ mod tests {
     fn manual_without_model_or_thinking_uses_the_default_model_thinking() {
         let agents = manual(vec![("claude", None, None)]);
         assert_eq!(
-            resolve_generation_candidates(&agents, None),
+            resolve(&agents, None),
             vec![candidate(Some("claude-opus-5-5"), Some("medium"))]
         );
     }
@@ -279,7 +302,7 @@ mod tests {
             ("claude", Some("  my-custom-model  "), None),
         ]);
         assert_eq!(
-            resolve_generation_candidates(&agents, None),
+            resolve(&agents, None),
             vec![
                 candidate(Some("my-custom-model"), Some("max")),
                 candidate(Some("my-custom-model"), None),
@@ -295,7 +318,7 @@ mod tests {
             ("  ", None, None),
         ]);
         assert_eq!(
-            resolve_generation_candidates(&agents, None),
+            resolve(&agents, None),
             vec![candidate(Some("claude-opus-5-5"), Some("high"))]
         );
     }
@@ -307,7 +330,7 @@ mod tests {
             ("claude", Some("claude-opus-5-5"), Some("low")),
         ]);
         assert_eq!(
-            resolve_generation_candidates(&agents, None),
+            resolve(&agents, None),
             vec![candidate(Some("claude-opus-5-5"), Some("low"))]
         );
     }
@@ -325,10 +348,10 @@ mod tests {
             providers: Some(providers.clone()),
             ..Default::default()
         };
-        assert!(resolve_generation_candidates(&automatic, None).is_empty());
+        assert!(resolve(&automatic, None).is_empty());
 
         let mut configured = manual(vec![("claude", Some("claude-opus-5-5"), Some("low"))]);
         configured.providers = Some(providers);
-        assert!(resolve_generation_candidates(&configured, None).is_empty());
+        assert!(resolve(&configured, None).is_empty());
     }
 }

@@ -42,16 +42,19 @@ impl CommitMessageGenerator for ClaudeCliCommitMessageGenerator {
             .map_err(|_| Error("Cannot read Claude configuration".into()))?
             .agents
             .unwrap_or_default();
-        let candidates = resolve_generation_candidates(&agents, None);
+        let provider = agents
+            .providers
+            .as_ref()
+            .and_then(|providers| providers.get("claude"))
+            .cloned()
+            .unwrap_or_default();
+        let models = crate::services::agent::catalog::standalone_generation_models(&provider);
+        let candidates = resolve_generation_candidates(&agents, &models, None);
         if candidates.is_empty() {
             return Err(Error(
                 "No structured generation candidates available".into(),
             ));
         }
-        let provider = agents
-            .providers
-            .and_then(|mut providers| providers.remove("claude"))
-            .unwrap_or_default();
         // One shared deadline across the whole fallback waterfall.
         let deadline = Instant::now() + GENERATION_TIMEOUT;
         let mut last_error = None;

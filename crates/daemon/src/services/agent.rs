@@ -1,6 +1,6 @@
 mod attention;
 mod background;
-mod catalog;
+pub(crate) mod catalog;
 pub(crate) mod change_request_delivery;
 mod children;
 mod clear_attention;
@@ -695,28 +695,47 @@ impl AgentService {
             .inner
             .workspace_updates
             .set_naming_launch(Box::new(move |cwd, env| {
-                let inner = weak.upgrade().ok_or("Agent service closed")?;
-                let config = read_persisted_config(&inner.paseo_home, true)
-                    .map_err(|e| e.to_string())?
-                    .agents
-                    .unwrap_or_default();
-                let candidates =
-                    super::structured_generation::resolve_generation_candidates(&config, None);
-                let provider = config
-                    .providers
-                    .and_then(|mut providers| providers.remove("claude"))
-                    .unwrap_or_default();
-                let launch = resolve_claude_launch(&inner, &provider, env)?;
-                Ok((
-                    paseo_agent::StructuredGenerationSpec {
-                        executable: launch.executable,
-                        command_args: launch.args,
-                        env: launch.env,
-                        cwd,
-                    },
-                    config.metadata_generation.and_then(|m| m.instructions),
-                    candidates,
-                ))
+                let weak = weak.clone();
+                Box::pin(async move {
+                    let inner = weak.upgrade().ok_or("Agent service closed")?;
+                    let blocking_inner = inner.clone();
+                    let (spec, host, config, provider) = tokio::task::spawn_blocking(move || {
+                        let config = read_persisted_config(&blocking_inner.paseo_home, true)
+                            .map_err(|e| e.to_string())?
+                            .agents
+                            .unwrap_or_default();
+                        let provider = config
+                            .providers
+                            .as_ref()
+                            .and_then(|providers| providers.get("claude"))
+                            .cloned()
+                            .unwrap_or_default();
+                        let launch =
+                            resolve_claude_launch(&blocking_inner, &provider, env.as_ref())?;
+                        let host = config
+                            .metadata_generation
+                            .as_ref()
+                            .and_then(|metadata| metadata.instructions.clone());
+                        Ok::<_, String>((
+                            paseo_agent::StructuredGenerationSpec {
+                                executable: launch.executable,
+                                command_args: launch.args,
+                                env: launch.env,
+                                cwd,
+                            },
+                            host,
+                            config,
+                            provider,
+                        ))
+                    })
+                    .await
+                    .map_err(|error| error.to_string())??;
+                    let models = catalog::generation_models(&inner, &provider).await;
+                    let candidates = super::structured_generation::resolve_generation_candidates(
+                        &config, &models, None,
+                    );
+                    Ok((spec, host, candidates))
+                })
             }));
         service
     }

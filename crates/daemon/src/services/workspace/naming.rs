@@ -18,22 +18,31 @@ use paseo_protocol::{
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    fs, io,
+    fs,
+    future::Future,
+    io,
     path::{Path, PathBuf},
+    pin::Pin,
     time::Duration,
 };
 
 type Env = BTreeMap<String, String>;
 pub(in crate::services) type ResolveLaunch = dyn Fn(
         PathBuf,
-        Option<&Env>,
-    ) -> Result<
-        (
-            StructuredGenerationSpec,
-            Option<String>,
-            Vec<GenerationCandidate>,
-        ),
-        String,
+        Option<Env>,
+    ) -> Pin<
+        Box<
+            dyn Future<
+                    Output = Result<
+                        (
+                            StructuredGenerationSpec,
+                            Option<String>,
+                            Vec<GenerationCandidate>,
+                        ),
+                        String,
+                    >,
+                > + Send,
+        >,
     > + Send
     + Sync;
 
@@ -245,18 +254,20 @@ impl WorkspaceUpdatePublisher {
         seed: Seed,
         target: Option<(PathBuf, String)>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let inner = self.inner.clone();
         let path = PathBuf::from(&cwd);
-        let (spec, prompt, candidates) = tokio::task::spawn_blocking(move || {
+        let (spec, host, candidates) = {
+            let inner = self.inner.clone();
             let resolve = inner
                 .naming_launch
                 .get()
                 .ok_or("No agent launch resolver")?;
-            let (spec, host, candidates) = resolve(path, seed.env.as_ref())?;
-            let prompt = prompt(&spec.cwd, &seed.text, host.as_deref());
-            Ok::<_, String>((spec, prompt, candidates))
-        })
-        .await??;
+            resolve(path, seed.env.clone()).await?
+        };
+        let prompt = {
+            let spec_cwd = spec.cwd.clone();
+            let text = seed.text.clone();
+            tokio::task::spawn_blocking(move || prompt(&spec_cwd, &text, host.as_deref())).await?
+        };
         if candidates.is_empty() {
             return Err("No structured generation candidates available".into());
         }
