@@ -581,6 +581,7 @@ async fn plugin_agent_messages(
         timeline_notifications: true,
         plugin_timeline_items: true,
         timeline_provider_switches: true,
+        reasoning_merge_enum: true,
         ..Default::default()
     });
     agent.handle(&ctx, request).await;
@@ -599,6 +600,31 @@ async fn plugin_agent_messages(
     Ok(messages)
 }
 
+const DEFAULT_TIMELINE_REFETCH_TIMEOUT_MS: f64 = 60_000.0;
+
+/// Upstream `DaemonClient.fetchAgentTimeline` passes `options.timeout` (milliseconds,
+/// default 60s, `<= 0` disables the deadline) to `sendRequest`, which rejects with
+/// `No response to fetch_agent_timeline_request after <ms>ms`.
+fn refetch_timeout(
+    options: &mut serde_json::Map<String, Value>,
+) -> Result<Option<(Duration, String)>, String> {
+    let milliseconds = match options.remove("timeout") {
+        None | Some(Value::Null) => DEFAULT_TIMELINE_REFETCH_TIMEOUT_MS,
+        Some(Value::Number(number)) => number
+            .as_f64()
+            .filter(|value| value.is_finite())
+            .ok_or_else(|| "Timeline refetch timeout must be a number".to_owned())?,
+        Some(_) => return Err("Timeline refetch timeout must be a number".into()),
+    };
+    if milliseconds <= 0.0 {
+        return Ok(None);
+    }
+    let Some(duration) = Duration::try_from_secs_f64(milliseconds / 1000.0).ok() else {
+        return Ok(None);
+    };
+    Ok(Some((duration, format!("{milliseconds}"))))
+}
+
 pub(super) async fn refetch_timeline(
     agent: Option<AgentService>,
     agent_id: String,
@@ -613,13 +639,26 @@ pub(super) async fn refetch_timeline(
         None | Some(Value::Null) => uuid::Uuid::new_v4().to_string(),
         Some(_) => return Err("Timeline refetch requestId must be a string".into()),
     };
+    let timeout = refetch_timeout(&mut object)?;
     object.insert("requestId".into(), Value::String(request_id));
     object.insert("agentId".into(), Value::String(agent_id));
     let request: paseo_protocol::FetchAgentTimelineRequestPayload =
         serde_json::from_value(Value::Object(object))
             .map_err(|error| format!("Invalid timeline refetch options: {error}"))?;
-    let messages =
-        plugin_agent_messages(&agent, AgentRequest::FetchTimeline(Box::new(request))).await?;
+    let request = AgentRequest::FetchTimeline(Box::new(request));
+    let messages = match timeout {
+        Some((duration, milliseconds)) => {
+            match tokio::time::timeout(duration, plugin_agent_messages(&agent, request)).await {
+                Ok(result) => result?,
+                Err(_) => {
+                    return Err(format!(
+                        "No response to fetch_agent_timeline_request after {milliseconds}ms"
+                    ));
+                }
+            }
+        }
+        None => plugin_agent_messages(&agent, request).await?,
+    };
     for message in messages {
         if message.get("type").and_then(Value::as_str) == Some("fetch_agent_timeline_response") {
             let payload = message.get("payload").cloned().unwrap_or(Value::Null);
@@ -654,7 +693,14 @@ pub(super) async fn send_agent_message(
     );
     object.insert("agentId".into(), Value::String(agent_id));
     object.insert("text".into(), Value::String(text));
-    if object.get("messageId").is_none_or(Value::is_null) {
+    // Upstream omits an empty messageId from the wire (`...(messageId ? { messageId } : {})`),
+    // so the daemon treats it as a fresh send instead of reusing one dedupe key.
+    let missing_message_id = match object.get("messageId") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(message_id)) => message_id.is_empty(),
+        Some(_) => false,
+    };
+    if missing_message_id {
         object.insert(
             "messageId".into(),
             Value::String(uuid::Uuid::new_v4().to_string()),
@@ -690,6 +736,12 @@ pub(super) async fn respond_to_permission(
     response: paseo_protocol::AgentPermissionResponse,
 ) -> Result<(), String> {
     let agent = agent.ok_or("Plugin has no daemon connection")?;
+    // Upstream `respondToPermission` is fire-and-forget, but `AgentManager.requireAgent`
+    // rejects an unknown live agent (`Unknown agent '<id>'`). Match that cheap check here
+    // so the plugin can see the error without waiting for the provider round-trip.
+    if !agent.has_live_agent(&agent_id).await {
+        return Err(format!("Unknown agent '{agent_id}'"));
+    }
     let request = AgentRequest::PermissionResponse {
         agent_id,
         request_id: permission_request_id,
