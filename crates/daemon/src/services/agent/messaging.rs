@@ -297,6 +297,35 @@ impl FinishSubscriptions {
             .collect()
     }
 
+    /// Returns queued watches for prompts the provider withdrew before starting to pending.
+    /// Stop hands those rows back to the queue for a later dispatch (upstream keeps a queued
+    /// message's registration pending until the provider admits the prompt), so the terminal
+    /// cancellation of the withdrawn run must not finish them.
+    pub(super) fn suspend_withdrawn_turns(&mut self, child_agent_id: &str, withdrawn: &[String]) {
+        let Some(callers) = self.active.get_mut(child_agent_id) else {
+            return;
+        };
+        let mut queued = Vec::new();
+        callers.retain(|_, watch| {
+            let withdrawn_turn = watch
+                .turn
+                .as_deref()
+                .is_some_and(|turn| withdrawn.iter().any(|id| id == turn));
+            if withdrawn_turn && watch.record.message_id.is_some() {
+                queued.push(watch.record.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if callers.is_empty() {
+            self.active.remove(child_agent_id);
+        }
+        for record in queued {
+            self.register(record);
+        }
+    }
+
     /// Rejects a queued message whose watch was already activated before the run start
     /// was refused. Only the watch for this message is removed, so a later prompt from
     /// the same caller keeps its own watch.
