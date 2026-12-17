@@ -341,42 +341,9 @@ impl Targets {
         })
     }
 
+    // Enumeration errors in the legacy root's parent are ignored: it is not a
+    // write target, and our own transactions live under active[0]'s parent.
     fn visit_transactions(
-        &self,
-        mut visit: impl FnMut(Transaction) -> io::Result<()>,
-    ) -> io::Result<()> {
-        for root in self.roots() {
-            let parent = root.parent().unwrap();
-            if !parent.is_dir() {
-                continue;
-            }
-            for item in fs::read_dir(parent)? {
-                let item = item?;
-                if !item.file_name().to_string_lossy().starts_with(PREFIX)
-                    || !item.file_type()?.is_dir()
-                {
-                    continue;
-                }
-                let dir = item.path();
-                let path = dir.join(JOURNAL);
-                if !metadata(&path)?.is_some_and(|m| m.is_file()) {
-                    continue;
-                }
-                let Ok(journal) = serde_json::from_slice::<Journal>(&fs::read(path)?) else {
-                    continue;
-                };
-                let tx = Transaction { dir, journal };
-                if tx.valid(self) {
-                    visit(tx)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    // Like visit_transactions, but enumeration errors in roots we do not write
-    // to (the legacy root and its parent) are ignored.
-    fn visit_check_transactions(
         &self,
         mut visit: impl FnMut(Transaction) -> io::Result<()>,
     ) -> io::Result<()> {
@@ -434,7 +401,7 @@ impl Targets {
     }
 
     fn check_foreign_transactions(&self, names: &HashSet<&str>) -> io::Result<()> {
-        self.visit_check_transactions(|tx| {
+        self.visit_transactions(|tx| {
             let journal = &tx.journal;
             if journal.version == 2
                 && matches!(journal.phase, Phase::Converging)
@@ -459,7 +426,7 @@ impl Targets {
         // transactions whose journal is valid and owned by this home count as
         // our own; a shared root's parent can show another home's transaction.
         let mut known = HashSet::new();
-        self.visit_check_transactions(|tx| {
+        self.visit_transactions(|tx| {
             if tx.journal.version != 2 || tx.belongs_to(self)? {
                 known.insert(tx.dir.file_name().unwrap().to_os_string());
             }
@@ -1653,6 +1620,28 @@ mod tests {
         let plan = targets.plan(String::new(), next).unwrap();
         let result = targets.save(Selection::All, plan, &[], |_| Ok(()));
         fs::set_permissions(&targets.legacy, fs::Permissions::from_mode(0o700)).unwrap();
+        result.unwrap();
+        assert!(targets.active[0].join("paseo").join(SKILL).is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_legacy_parent_does_not_block_recover_or_save() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_home, targets, next) = fixture();
+        let parent = targets.legacy.parent().unwrap().to_path_buf();
+        fs::create_dir_all(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o300)).unwrap();
+        // Running as root bypasses directory permissions; skip the assertion.
+        if fs::read_dir(&parent).is_ok() {
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+        let result = targets.recover(&Selection::All).and_then(|_| {
+            let plan = targets.plan(String::new(), next)?;
+            targets.save(Selection::All, plan, &[], |_| Ok(()))
+        });
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
         result.unwrap();
         assert!(targets.active[0].join("paseo").join(SKILL).is_file());
     }
