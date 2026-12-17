@@ -274,3 +274,23 @@ async fn edits_reload_running_daemon_and_report_invalid_disk_config() {
     );
     shutdown_test_daemon(daemon).await;
 }
+
+#[test]
+fn legacy_hosts_are_read_set_and_unset_by_canonical_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let file = home.join("config.json");
+    let original = r#"{"daemon":{"allowedHosts":["a"]}}"#;
+    let saved = || serde_json::from_slice::<Value>(&std::fs::read(&file).unwrap()).unwrap();
+    let key = "daemon.hostnames";
+
+    std::fs::write(&file, original).unwrap();
+    assert_eq!(structured(home, &["get", key])["value"], json!(["a"]));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+    run_cli(home, &["unset", key]);
+    assert_eq!(saved(), json!({"daemon":{}}));
+
+    std::fs::write(&file, original).unwrap();
+    run_cli(home, &["set", key, r#"["b"]"#]);
+    assert_eq!(saved(), json!({"daemon":{"hostnames":["b"]}}));
+}
