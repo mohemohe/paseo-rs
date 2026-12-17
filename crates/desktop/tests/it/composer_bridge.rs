@@ -1106,7 +1106,9 @@ async fn composer_queues_and_withdraws_during_a_running_turn() {
             rt.update(poll);
             let item = rt.state.queued_items(&agent_id).first()?;
             assert_eq!(item.text, text);
-            Some(item.id.clone())
+            // Local sends show optimistically; only an admitted row carries a timestamp
+            // and can be withdrawn.
+            (!item.enqueued_at.is_empty()).then(|| item.id.clone())
         });
         assert!(
             !rt.state
