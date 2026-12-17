@@ -1,4 +1,4 @@
-use crate::state::{HistoryState, PeerLookup, State, host_id, select_agent};
+use crate::state::{HistoryState, Page, PeerLookup, State, host_id, select_agent};
 
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct AgentLink {
@@ -78,6 +78,7 @@ pub(crate) fn resolve(state: &mut State) {
         let workspace = workspace.id.clone();
         let agent = link.agent_id.clone();
         state.pending_agent_link = None;
+        state.page = Page::Workspace;
         select_agent(state, &workspace, &agent);
         return;
     } else {

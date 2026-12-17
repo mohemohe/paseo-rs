@@ -3714,6 +3714,25 @@ fn peer_reconnect_retries_only_pending_once() {
 }
 
 #[test]
+fn pending_agent_link_returns_to_workspace() {
+    for page in [Page::Settings, Page::History, Page::Schedules] {
+        let (mut state, _commands) = live_state();
+        state.server_info = Some(archive_server());
+        state.directory_loaded = true;
+        state.page = page;
+        state.pending_agent_link =
+            crate::internal_link::parse_agent_link("paseo://h/host/agent/agent-review");
+
+        crate::internal_link::resolve(&mut state);
+
+        assert_eq!(state.page, Page::Workspace);
+        assert_eq!(state.selected_workspace, "ws-paseo");
+        assert_eq!(state.selected_agent, "agent-review");
+        assert!(state.pending_agent_link.is_none());
+    }
+}
+
+#[test]
 fn pending_agent_link_waits_for_directory() {
     let (mut state, _commands) = live_state();
     let workspaces = std::mem::take(&mut state.workspaces);
