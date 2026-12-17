@@ -11,6 +11,17 @@ use crate::output::CliError;
 
 pub use paseo_client::{DEFAULT_REQUEST_TIMEOUT, new_request_id};
 
+/// Client-side deadline for `agent.create` and `workspace.create` requests.
+///
+/// Upstream sends both through `CreationClient` with `timeout: 0`
+/// (`packages/client/src/daemon-client-core.ts`): there is no client-side deadline, so the
+/// request fails only when the connection breaks or the daemon returns an error. The daemon
+/// itself waits up to 120 seconds for a run to start before it answers. `None` means wait
+/// without a deadline.
+pub(crate) const fn create_response_deadline() -> Option<Duration> {
+    None
+}
+
 #[derive(Debug)]
 pub enum ClientError {
     Shared(paseo_client::ClientError),
@@ -240,8 +251,33 @@ impl DaemonClient {
         message: SessionInboundMessage,
         request_id: &str,
     ) -> Result<SessionOutboundMessage, ClientError> {
+        if matches!(
+            &message,
+            SessionInboundMessage::AgentCreate(_) | SessionInboundMessage::WorkspaceCreate(_)
+        ) {
+            return self
+                .request_with_deadline(message, request_id, create_response_deadline())
+                .await;
+        }
         self.inner
             .request(message, request_id)
+            .await
+            .map_err(ClientError::from)
+    }
+
+    async fn request_with_deadline(
+        &mut self,
+        message: SessionInboundMessage,
+        request_id: &str,
+        deadline: Option<Duration>,
+    ) -> Result<SessionOutboundMessage, ClientError> {
+        // `tokio::time::timeout` leaves its timer unset when `Instant::checked_add`
+        // overflows, so `Duration::MAX` waits without a client-side deadline instead of
+        // panicking. `read_response_within` adds to an `Instant` directly only for file
+        // transfers, and create replies are read without that mode.
+        let timeout = deadline.unwrap_or(Duration::MAX);
+        self.inner
+            .request_with_timeout(message, request_id, timeout)
             .await
             .map_err(ClientError::from)
     }
@@ -441,6 +477,11 @@ mod tests {
         assert_eq!(error.code, "DAEMON_REQUEST_TIMEOUT");
         client.close().await;
         assert_eq!(server.await.unwrap(), 0);
+    }
+
+    #[test]
+    fn create_requests_wait_without_a_client_side_deadline() {
+        assert_eq!(create_response_deadline(), None);
     }
 
     #[test]

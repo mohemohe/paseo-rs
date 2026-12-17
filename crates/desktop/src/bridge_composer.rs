@@ -39,6 +39,16 @@ use crate::timeline::NoticeLevel;
 /// daemon still applies.
 pub(crate) const COMPOSER_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How long an agent creation (`agent.create` or `workspace.create`) may wait to be answered:
+/// no client-side deadline. Upstream sends both through `CreationClient` with `timeout: 0`
+/// (`packages/client/src/daemon-client-core.ts`), so only a broken connection or an error
+/// reply fails them. The daemon waits up to 120 seconds for the run to start before answering
+/// (`AGENT_RUN_START_TIMEOUT_MS`), plus the time to prepare the workspace and provider.
+/// `Duration::MAX` is safe here: `read_response_within` hands these replies (read in
+/// `BinaryMode::None`) to `tokio::time::timeout`, which leaves its timer unset when
+/// `Instant::checked_add` overflows instead of panicking.
+pub(crate) const CREATION_REQUEST_TIMEOUT: Duration = Duration::MAX;
+
 /// How long a composer request may take to be answered: a message send allows the daemon's
 /// 120-second wait for the run to start (upstream `SEND_AGENT_MESSAGE_TIMEOUT_MS`), so a send
 /// that is merely slow to start is not reported as failed; every other request keeps
@@ -377,7 +387,7 @@ pub(crate) async fn create_agent(
         return failed(error);
     }
     let outcome = match client
-        .request_with_timeout(message, &request_id, COMPOSER_REQUEST_TIMEOUT)
+        .request_with_timeout(message, &request_id, CREATION_REQUEST_TIMEOUT)
         .await
     {
         Ok(SessionOutboundMessage::WorkspaceCreateResponse { payload }) if workspace_fork => {
@@ -1580,6 +1590,12 @@ mod tests {
         };
         assert_eq!(request_timeout(&other), COMPOSER_REQUEST_TIMEOUT);
         assert_eq!(request_timeout(&other), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn creation_requests_outwait_the_daemon_run_start_wait() {
+        // The daemon waits up to 120 seconds for the run to start, plus preparation time.
+        assert!(CREATION_REQUEST_TIMEOUT > Duration::from_secs(120) + Duration::from_secs(60));
     }
 
     #[test]

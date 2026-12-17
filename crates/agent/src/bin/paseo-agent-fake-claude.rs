@@ -611,6 +611,12 @@ fn run() -> Result<(), String> {
                         emit_stream_reply(user_uuid, true, turn_sequence)?;
                         emit_result(user_uuid, true, false)?;
                     }
+                    "interrupt-delayed-receipt-queued"
+                        if interrupted_once && first_user_uuid.as_deref() != Some(user_uuid) =>
+                    {
+                        emit_stream_reply(user_uuid, true, turn_sequence)?;
+                        emit_result(user_uuid, true, false)?;
+                    }
                     "interrupt-stale-abort" if interrupted_once => {
                         emit_system_init(user_uuid, true)?;
                         // Claude may omit the user UUID from the interrupted request's result.
@@ -636,6 +642,7 @@ fn run() -> Result<(), String> {
                     | "interrupt-late-queue-started"
                     | "interrupt-cancel-queued-dynamic"
                     | "interrupt-delayed-receipt"
+                    | "interrupt-delayed-receipt-queued"
                     | "interrupt-rate-limit-queue-started"
                     | "cancel-queued-message" => {
                         if first_user_uuid.as_deref() == Some(user_uuid) {
@@ -921,7 +928,9 @@ fn run() -> Result<(), String> {
                         }
                         .unwrap_or("user-unknown")
                         .to_string();
-                        if script == "interrupt-delayed-receipt" {
+                        if script == "interrupt-delayed-receipt"
+                            || script == "interrupt-delayed-receipt-queued"
+                        {
                             emit_result(&active_user_uuid, true, false)?;
                             if let Some(directory) = record_dir.as_deref() {
                                 wait_for_file_marker(&directory.join("release-interrupt-receipt"));

@@ -427,6 +427,33 @@ async fn create_child_and_report_first_turn() {
 }
 
 #[tokio::test]
+async fn result_only_turn_reports_finish_after_queued_dispatch() {
+    let mut f = Fixture::new(None).await;
+    let caller = f.id.clone();
+    let id = scripted_target(&mut f, "result-only").await;
+    let sent = call(
+        &mut f,
+        "send_agent_prompt",
+        json!({"agentId":id,"prompt":"finish without starting"}),
+    )
+    .await;
+    assert_eq!(sent["deliveryStatus"], "queued");
+    let notices = reports(&mut f, "agent_finished", 1).await;
+    assert!(
+        notices[0]["detail"]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("Agent {id} (Worker) finished.")),
+        "{:?}",
+        notices[0]
+    );
+    wait_idle(&mut f, &id).await;
+    wait_idle(&mut f, &caller).await;
+    assert!(subscriptions(&f).is_empty());
+    f.shutdown().await;
+}
+
+#[tokio::test]
 async fn send_to_idle_agent_and_opt_out() {
     let mut f = Fixture::new(None).await;
     let caller = f.id.clone();

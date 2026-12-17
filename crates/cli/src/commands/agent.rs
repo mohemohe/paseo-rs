@@ -21,7 +21,9 @@ use super::agent_support::{
     permission_message, read_run_images, read_send_images, render_status_json, render_status_yaml,
     resolve_provider_model, validate_thinking, wait_timeout_message,
 };
-use crate::client::{DEFAULT_REQUEST_TIMEOUT, DaemonClient, Liveness, new_request_id};
+use crate::client::{
+    DEFAULT_REQUEST_TIMEOUT, DaemonClient, Liveness, create_response_deadline, new_request_id,
+};
 use crate::commands::workspace::{WorktreeFlags, resolve_caller_path};
 use crate::home::{
     DaemonConnectionTarget, DaemonTarget, GlobalOptions, expand_user_path,
@@ -1177,14 +1179,19 @@ async fn admit_create(
             stash.push_back(incoming);
         }
     };
-    let response = match tokio::time::timeout(DEFAULT_REQUEST_TIMEOUT, receive).await {
-        Ok(result) => result.map_err(crate::client::ClientError::into_cli_error)?,
-        Err(_) => {
-            return Err(CliError::new(
-                "DAEMON_REQUEST_TIMEOUT",
-                format!("daemon request {request_id} timed out"),
-            ));
-        }
+    let response = match create_response_deadline() {
+        Some(deadline) => match tokio::time::timeout(deadline, receive).await {
+            Ok(result) => result.map_err(crate::client::ClientError::into_cli_error)?,
+            Err(_) => {
+                return Err(CliError::new(
+                    "DAEMON_REQUEST_TIMEOUT",
+                    format!("daemon request {request_id} timed out"),
+                ));
+            }
+        },
+        None => receive
+            .await
+            .map_err(crate::client::ClientError::into_cli_error)?,
     };
     let SessionOutboundMessage::AgentCreateResponse { payload } = response else {
         return Err(unexpected_response("agent.create.response"));
