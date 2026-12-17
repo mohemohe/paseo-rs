@@ -144,7 +144,7 @@ async fn invalid_options() {
     )
     .await;
     failure(h, &["agent", "send", "id"], "MISSING_PROMPT").await;
-    let out = cli(h, &["agent", "send", "id", "hi", "--behavior", "bogus"], 2).await;
+    let out = cli(h, &["agent", "send", "id", "hi", "--behavior", "bogus"], 1).await;
     assert!(String::from_utf8_lossy(&out.stderr).contains("--behavior"));
 }
 

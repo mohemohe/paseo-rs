@@ -26,7 +26,7 @@ use crate::home::{
     DaemonConnectionTarget, GlobalOptions, expand_user_path, resolve_connection_target,
     select_daemon_target,
 };
-use crate::output::{CliError, QuietId, print_output, print_table};
+use crate::output::{CliError, QuietId, TableStyle, print_output, print_styled_table, print_table};
 
 #[path = "agent_manage.rs"]
 pub mod agent_manage;
@@ -54,6 +54,7 @@ pub fn shortcut_commands() -> Vec<Command> {
         agent_stream::attach_command(),
         ls_command(),
         run_command(),
+        import_command(),
         send_command(),
         stop_command(),
         wait_command(),
@@ -384,11 +385,35 @@ fn run_workspace_source(
             .build_source(Some(cwd.to_owned()), None)
             .map(Some)
             .map_err(|message| CliError::new("INVALID_OPTIONS", message)),
-        Some(_) => Ok(Some(WorkspaceCreateSource::Directory {
-            path: cwd.to_owned(),
-            project_id: None,
-        })),
+        Some(_) => Ok(Some(local_run_source(cwd))),
         None => Ok(None),
+    }
+}
+
+fn local_run_source(cwd: &str) -> WorkspaceCreateSource {
+    WorkspaceCreateSource::Directory {
+        path: cwd.to_owned(),
+        project_id: None,
+    }
+}
+
+async fn run_caller(client: &mut DaemonClient) -> Result<Option<String>, CliError> {
+    let value = std::env::var("PASEO_AGENT_ID").unwrap_or_default();
+    let id = value.trim();
+    if id.is_empty() {
+        return Ok(None);
+    }
+    match resolve_agent(client, id).await {
+        Ok(agent) => Ok((agent.id == id).then(|| id.to_owned())),
+        Err(error)
+            if matches!(
+                error.code.as_str(),
+                "AGENT_NOT_FOUND" | "AGENT_RESOLUTION_FAILED"
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -434,6 +459,7 @@ async fn existing_run_workspace(
 async fn create_run_workspace(
     client: &mut DaemonClient,
     source: WorkspaceCreateSource,
+    caller_agent_id: Option<String>,
 ) -> Result<WorkspaceDescriptor, CliError> {
     let request_id = new_request_id();
     let message = SessionInboundMessage::WorkspaceCreate(Box::new(WorkspaceCreateRequestPayload {
@@ -447,7 +473,7 @@ async fn create_run_workspace(
         first_agent_context: None,
         internal: None,
         background: None,
-        caller_agent_id: None,
+        caller_agent_id,
         source,
     }));
     let response = client
@@ -465,7 +491,23 @@ async fn create_run_workspace(
             .unwrap_or_else(|| "Failed to create workspace for this run".to_owned());
         return Err(CliError::new("WORKSPACE_CREATE_FAILED", message));
     };
-    eprintln!("Created workspace {} - {}", workspace.id, workspace.name);
+    let branch = workspace
+        .git_runtime
+        .as_value()
+        .and_then(|git| git.current_branch.as_value())
+        .filter(|branch| !branch.is_empty())
+        .map(|branch| format!(" ({branch})"))
+        .unwrap_or_default();
+    eprintln!(
+        "Created workspace {} - {}{branch}",
+        workspace.id, workspace.name
+    );
+    if let Some(reason) = payload.setup_skipped_reason.filter(|s| !s.is_empty()) {
+        eprintln!("{reason}");
+    }
+    eprintln!(
+        "Tip: pass --workspace <id> (or set PASEO_WORKSPACE_ID) to run in an existing workspace."
+    );
     Ok((**workspace).clone())
 }
 
@@ -483,6 +525,7 @@ pub async fn run_shortcut(
 ) -> Result<(), CliError> {
     match name {
         "ls" => list(submatches, global).await,
+        "import" => import_agent(submatches, global).await,
         "run" => run_agent(submatches, global).await,
         "send" => send_message(submatches, global).await,
         "reload" => reload_agent(submatches, global).await,
@@ -690,11 +733,13 @@ async fn list(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), 
             .flatten()
             .map(String::as_str),
     )?;
+    let mut client = connect(global).await?;
     let thinking = matches.get_one::<String>("thinking").map(|id| id.trim());
     if thinking == Some("") {
+        client.close().await;
         return Err(CliError::new(
-            "INVALID_THINKING_OPTION",
-            "--thinking cannot be empty",
+            "LIST_AGENTS_FAILED",
+            "Failed to list agents: [object Object]",
         ));
     }
     let filter =
@@ -707,7 +752,6 @@ async fn list(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), 
             ..directory_filter(all)
         });
     let scope = (!all && !matches.get_flag("global")).then_some(ActiveScope::Active);
-    let mut client = connect(global).await?;
     if inclusive && !supports_background(&client) {
         client.close().await;
         return Err(CliError::new(
@@ -890,7 +934,7 @@ fn print_agent_table(items: &[AgentListItem], inclusive: bool) {
     if inclusive {
         columns.push(("BACKGROUND", 10));
     }
-    print_table(&columns, &rows);
+    print_styled_table(&columns, &rows, TableStyle::AgentList);
 }
 
 fn agent_status_name(status: AgentStatus) -> &'static str {
@@ -1237,6 +1281,110 @@ fn build_create_fields(
     })
 }
 
+fn import_command() -> Command {
+    Command::new("import")
+        .about("Import an existing provider session as a Paseo agent")
+        .arg(
+            Arg::new("id")
+                .required(true)
+                .help("Provider session/thread ID to import"),
+        )
+        .arg(
+            Arg::new("provider")
+                .long("provider")
+                .required(true)
+                .help("Agent provider id"),
+        )
+        .arg(
+            Arg::new("cwd")
+                .long("cwd")
+                .value_name("path")
+                .help("Working directory for providers that require it"),
+        )
+        .arg(
+            Arg::new("label")
+                .long("label")
+                .value_name("key=value")
+                .action(ArgAction::Append)
+                .help("Add label(s) to the agent (can be used multiple times)"),
+        )
+}
+
+async fn import_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
+    const USAGE: &str = "Usage: paseo import --provider <provider> <id>";
+    let session_id = option(matches, "id").unwrap_or_default().trim();
+    if session_id.is_empty() {
+        return Err(
+            CliError::new("MISSING_SESSION_ID", "Session ID is required").with_details(USAGE),
+        );
+    }
+    let provider = option(matches, "provider").unwrap_or_default().trim();
+    if provider.is_empty() {
+        return Err(CliError::new("MISSING_PROVIDER", "Provider is required").with_details(USAGE));
+    }
+    let cwd = match option(matches, "cwd").map(str::trim) {
+        Some("") => {
+            return Err(CliError::new("INVALID_CWD", "--cwd cannot be empty")
+                .with_details("Provide a working directory path or omit --cwd"));
+        }
+        Some(path) => path.to_owned(),
+        None => std::env::current_dir()
+            .map_err(|e| CliError::unknown(e.to_string()))?
+            .to_string_lossy()
+            .into_owned(),
+    };
+    let mut labels = BTreeMap::new();
+    for label in repeated(matches, "label") {
+        let invalid = || CliError::new("INVALID_LABEL", format!("Invalid label format: {label}"));
+        let (key, value) = label
+            .split_once('=')
+            .ok_or_else(|| invalid().with_details("Labels must be in key=value format"))?;
+        if key.trim().is_empty() {
+            return Err(
+                invalid().with_details("Labels must include a non-empty key in key=value format")
+            );
+        }
+        labels.insert(key.trim().to_owned(), value.to_owned());
+    }
+    let target = connection_target(global)?;
+    let mut client = paseo_client::DaemonClient::connect(
+        &target.listen,
+        &target.client_home,
+        DEFAULT_REQUEST_TIMEOUT,
+        &crate::client::cli_identity(),
+    )
+    .await?;
+    let result = client
+        .import_agent(paseo_protocol::ImportAgentOptions {
+            provider: Some(provider.to_owned()),
+            session_id: Some(session_id.to_owned()),
+            cwd: Some(cwd),
+            labels: (!labels.is_empty()).then_some(labels),
+            ..Default::default()
+        })
+        .await;
+    client.close().await;
+    let agent = result.map_err(|error| match error {
+        paseo_client::ClientError::Rpc { code: Some(_), .. } => CliError::from(error),
+        _ => CliError::new(
+            "AGENT_IMPORT_FAILED",
+            format!("Failed to import agent: {error}"),
+        ),
+    })?;
+    let status = if agent.status == AgentStatus::Running {
+        "running"
+    } else {
+        "created"
+    };
+    print_run_result(
+        &agent.id,
+        status,
+        &agent.provider,
+        &agent.cwd,
+        agent.title.as_option().map(String::as_str),
+    )
+}
+
 async fn run_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result<(), CliError> {
     if matches.get_flag("background") {
         eprintln!("Warning: --background (-d) is deprecated. Use --no-wait instead.");
@@ -1255,6 +1403,8 @@ async fn run_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result
     let cwd = resolve_path_string(&expanded);
     let workspace_source = run_workspace_source(matches, &cwd)?;
     let mut fields = build_create_fields(matches, cwd)?;
+    let mut client = connect(global).await?;
+    fields.caller_agent_id = run_caller(&mut client).await?;
     let ambient = std::env::var("PASEO_WORKSPACE_ID").ok();
     let existing = option(matches, "workspace")
         .map(str::trim)
@@ -1262,12 +1412,14 @@ async fn run_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result
         .or_else(|| {
             ambient
                 .as_deref()
+                .filter(|_| fields.caller_agent_id.is_none())
                 .map(str::trim)
                 .filter(|id| !id.is_empty())
         });
-    let mut client = connect(global).await?;
     let workspace = if let Some(source) = workspace_source {
-        create_run_workspace(&mut client, source).await.map(Some)
+        create_run_workspace(&mut client, source, fields.caller_agent_id.clone())
+            .await
+            .map(Some)
     } else if let Some(id) = existing {
         existing_run_workspace(&mut client, id)
             .await
@@ -1275,8 +1427,12 @@ async fn run_agent(matches: &clap::ArgMatches, global: &GlobalOptions) -> Result
                 eprintln!("Using workspace {id}");
                 Some(workspace)
             })
-    } else {
+    } else if fields.caller_agent_id.is_some() {
         Ok(None)
+    } else {
+        create_run_workspace(&mut client, local_run_source(&fields.config.cwd), None)
+            .await
+            .map(Some)
     };
     let workspace_id = match workspace {
         Ok(Some(workspace)) => {

@@ -11,7 +11,7 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::client::{ClientError, DEFAULT_REQUEST_TIMEOUT, DaemonClient, new_request_id};
 use crate::home::{GlobalOptions, resolve_connection_target, select_daemon_target};
-use crate::output::{CliError, QuietId, print_output, print_table};
+use crate::output::{CliError, QuietId, TableStyle, print_output, print_styled_table, print_table};
 
 pub fn command() -> Command {
     let action = |name: &'static str, verb: &str| {
@@ -322,7 +322,7 @@ async fn respond(
                 ]
             })
             .collect::<Vec<_>>();
-        print_table(
+        print_styled_table(
             &[
                 ("REQUEST ID", 12),
                 ("AGENT", 10),
@@ -330,6 +330,7 @@ async fn respond(
                 ("RESULT", 10),
             ],
             &rows,
+            TableStyle::Permission,
         );
     })
 }

@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::client::{DEFAULT_REQUEST_TIMEOUT, DaemonClient, new_request_id};
 use crate::home::{GlobalOptions, resolve_connection_target, select_daemon_target};
-use crate::output::{CliError, QuietId, print_output, print_table};
+use crate::output::{CliError, QuietId, TableStyle, print_output, print_styled_table};
 
 pub fn command() -> Command {
     Command::new("provider")
@@ -216,6 +216,6 @@ fn render(rows: Vec<Value>, id: &str, columns: &[(&str, usize, &str)]) -> Result
                     .collect()
             })
             .collect::<Vec<_>>();
-        print_table(&headers, &cells);
+        print_styled_table(&headers, &cells, TableStyle::ProviderList);
     })
 }

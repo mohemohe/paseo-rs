@@ -384,7 +384,6 @@ fn print_plugin_table(plugins: &[PluginListItem]) {
                 plugin.id.as_str().to_owned(),
                 plugin_status(plugin.status).to_owned(),
                 if plugin.enabled { "yes" } else { "no" }.to_owned(),
-                "no".to_owned(), // The 0.20.3 protocol omits required.
                 installation
                     .map(|i| format_identity(&i.identity))
                     .unwrap_or_else(|| "-".to_owned()),
@@ -402,7 +401,6 @@ fn print_plugin_table(plugins: &[PluginListItem]) {
             ("PLUGIN", 20),
             ("STATUS", 10),
             ("ENABLED", 8),
-            ("REQUIRED", 9),
             ("SOURCE", 40),
             ("REVISION", 16),
             ("DIRECTORY", 40),

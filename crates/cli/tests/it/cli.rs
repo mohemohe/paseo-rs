@@ -345,6 +345,25 @@ async fn status_and_plugin_commands_use_the_running_daemon() {
     let list_json: Value = serde_json::from_str(&stdout_text(&list_output))
         .expect("plugin ls --json should be valid JSON");
     assert_eq!(list_json, json!([enabled]));
+    assert!(list_json[0].get("required").is_none());
+
+    let args = ["plugin", "ls"];
+    let table = run_cli_async(home.path(), &args).await;
+    assert_success(&table, &args);
+    let stdout = stdout_text(&table);
+    let header = stdout.lines().next().unwrap();
+    assert_eq!(
+        header.split_whitespace().collect::<Vec<_>>(),
+        [
+            "PLUGIN",
+            "STATUS",
+            "ENABLED",
+            "SOURCE",
+            "REVISION",
+            "DIRECTORY",
+            "ERROR"
+        ]
+    );
 
     let args = ["--json", "plugin", "logs", "local-example"];
     let logs_output = run_cli_async(home.path(), &args).await;

@@ -1109,6 +1109,98 @@ mod upstream_wait_for_finish {
         host.abort();
     }
 
+    fn workspace_created(request: &Value) -> Message {
+        session(json!({
+            "type": "workspace.create.response",
+            "payload": {
+                "requestId": request_id(request), "error": null, "setupTerminalId": null,
+                "workspace": {
+                    "id": "ws-local", "name": "demo", "projectId": "project",
+                    "projectDisplayName": "demo", "projectRootPath": "/repo",
+                    "workspaceDirectory": "/repo/sub", "projectKind": "git",
+                    "workspaceKind": "local_checkout", "status": "done", "activityAt": null,
+                    "gitRuntime": {"currentBranch": "main"}
+                }
+            }
+        }))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_creates_local_workspace_or_inherits_verified_caller() {
+        for caller in [None, Some("wrong"), Some(AGENT_ID)] {
+            let home = tempfile::tempdir().unwrap();
+            let (received, host) = start_host(&home, |request| match request["type"].as_str() {
+                Some("fetch_agent_request") => vec![session(json!({
+                    "type": "fetch_agent_response",
+                    "payload": {"requestId": request_id(request),
+                        "agent": snapshot(AGENT_ID, "running", json!([])), "error": null}
+                }))],
+                Some("workspace.create.request") => vec![workspace_created(request)],
+                Some("agent.create.request") => vec![session(json!({
+                    "type": "agent.create.response",
+                    "payload": {"requestId": request_id(request),
+                        "agent": snapshot(request["agentId"].as_str().unwrap(), "running", json!([])),
+                        "error": null}
+                }))],
+                _ => Vec::new(),
+            }).await;
+            let padded = format!(" {} ", caller.unwrap_or_default());
+            let mut env = Vec::new();
+            if caller.is_some() {
+                env.push(("PASEO_AGENT_ID", padded.as_str()));
+            }
+            if caller == Some(AGENT_ID) {
+                env.push(("PASEO_WORKSPACE_ID", "ignored"));
+            }
+            let output = run_cli(
+                &home,
+                &["agent", "run", "--no-wait", "--cwd", "/repo", "hello"],
+                &env,
+            )
+            .await;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{stderr}");
+            let requests = received.lock().unwrap();
+            let mut requests = requests.iter().filter(|r| {
+                matches!(
+                    r["type"].as_str(),
+                    Some(
+                        "fetch_agent_request"
+                            | "workspace.create.request"
+                            | "fetch_workspaces_request"
+                            | "agent.create.request"
+                    )
+                )
+            });
+            if let Some(id) = caller {
+                let fetch = requests.next().unwrap();
+                assert_eq!(fetch["type"], "fetch_agent_request");
+                assert_eq!(fetch["agentId"], id);
+            }
+            if caller != Some(AGENT_ID) {
+                let workspace = requests.next().unwrap();
+                assert_eq!(workspace["type"], "workspace.create.request");
+                assert_eq!(
+                    workspace["source"],
+                    json!({"kind":"directory", "path":"/repo"})
+                );
+                assert!(stderr.contains("Created workspace ws-local - demo (main)\nTip: pass --workspace <id> (or set PASEO_WORKSPACE_ID) to run in an existing workspace."));
+            }
+            let create = requests.next().unwrap();
+            assert_eq!(create["type"], "agent.create.request");
+            if caller == Some(AGENT_ID) {
+                assert_eq!(create["callerAgentId"], AGENT_ID);
+                assert!(create.get("workspaceId").is_none());
+                assert_eq!(create["config"]["cwd"], "/repo");
+            } else {
+                assert!(create.get("callerAgentId").is_none());
+                assert_eq!(create["workspaceId"], "ws-local");
+                assert_eq!(create["config"]["cwd"], "/repo/sub");
+            }
+            host.abort();
+        }
+    }
+
     /// Upstream reports a created agent `initializing`, then `idle`, and dispatches the initial
     /// prompt only afterwards; `agent run` must not take that idle row for the end of the turn.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1125,6 +1217,7 @@ mod upstream_wait_for_finish {
                     "pageInfo": { "nextCursor": null, "prevCursor": null, "hasMore": false }
                 }
             }))],
+            Some("workspace.create.request") => vec![workspace_created(request)],
             Some("agent.create.request") => {
                 let agent_id = request["agentId"]
                     .as_str()
@@ -1214,6 +1307,7 @@ mod upstream_wait_for_finish {
                                 }
                             }
                         }))],
+                        Some("workspace.create.request") => vec![workspace_created(request)],
                         Some("agent.create.request") => {
                             let agent_id = request["agentId"].as_str().unwrap_or_default();
                             vec![session(json!({
@@ -1301,6 +1395,7 @@ mod upstream_wait_for_finish {
                                 }
                             }
                         }))],
+                        Some("workspace.create.request") => vec![workspace_created(request)],
                         Some("agent.create.request") => {
                             let agent_id = request["agentId"].as_str().unwrap_or_default();
                             vec![session(json!({
