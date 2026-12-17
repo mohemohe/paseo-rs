@@ -457,6 +457,87 @@ fn check(item: &Value, task: bool) -> Option<PullRequestCheck> {
     })
 }
 
+fn approval_checks(
+    sources: Vec<(&Value, bool)>,
+    sha: &str,
+    load_runs: impl FnOnce() -> Option<Vec<Value>>,
+) -> Vec<PullRequestCheck> {
+    let task_ids: HashSet<_> = sources
+        .iter()
+        .filter(|(_, task)| *task)
+        .filter_map(|(item, _)| action_link(&item["url"]).map(|link| link.run))
+        .collect();
+    let blocked = |item: &Value| {
+        item["status"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("blocked"))
+    };
+    let needs_runs = sources.iter().any(|(item, task)| {
+        if *task {
+            blocked(item)
+        } else {
+            action_link(&item["target_url"]).is_some_and(|link| !task_ids.contains(&link.run))
+                && check(item, false).is_some_and(|c| c.status == Check::Pending)
+        }
+    });
+
+    // Shadow statuses link to global run IDs. Blocked tasks use repo-local numbers
+    // and require explicit approval, even on forks.
+    let mut ids = HashSet::new();
+    let mut numbers = HashSet::new();
+    if needs_runs && let Some(runs) = load_runs() {
+        for run in runs {
+            if run
+                .get("head_sha")
+                .or_else(|| run.get("commit_sha"))
+                .and_then(Value::as_str)
+                != Some(sha)
+            {
+                continue;
+            }
+            let explicit = run["need_approval"] == true;
+            if explicit
+                && let Some(number) = run
+                    .get("run_number")
+                    .or_else(|| run.get("index_in_repo"))
+                    .and_then(Value::as_u64)
+            {
+                numbers.insert(number);
+            }
+            let pr = &run["pull_requests"][0];
+            let fork = matches!((pr["head"]["repo"]["id"].as_u64(), pr["base"]["repo"]["id"].as_u64()),
+                (Some(head), Some(base)) if head != base);
+            let held = run["status"].as_str().is_some_and(|s| {
+                s.eq_ignore_ascii_case("waiting") || s.eq_ignore_ascii_case("blocked")
+            });
+            if (explicit || (held && fork))
+                && let Some(id) = run["id"].as_u64()
+            {
+                ids.insert(id);
+            }
+        }
+    }
+    sources
+        .into_iter()
+        .filter_map(|(item, task)| {
+            let mut result = check(item, task)?;
+            let required = if task {
+                blocked(item)
+                    && item["run_number"]
+                        .as_u64()
+                        .is_some_and(|n| numbers.contains(&n))
+            } else {
+                action_link(&item["target_url"]).is_some_and(|link| ids.contains(&link.run))
+            };
+            if required {
+                result.status = Check::Pending;
+                result.traits = Some(vec!["action_required".into()]);
+            }
+            Some(result)
+        })
+        .collect()
+}
+
 impl Tea<'_> {
     fn combined(&self, login: &str, path: &str, sha: &str) -> Value {
         self.api(login, &format!("{path}/commits/{}/status", encode(sha)))
@@ -570,10 +651,26 @@ impl Tea<'_> {
             .map(Vec::as_slice)
             .unwrap_or_default();
         let matching = self.tasks(login, path, sha);
-        check_sources(statuses, &matching, sha)
-            .into_iter()
-            .filter_map(|(item, task)| check(item, task))
-            .collect()
+        approval_checks(check_sources(statuses, &matching, sha), sha, || {
+            let mut runs = Vec::new();
+            for page in 1..=5 {
+                let url = format!(
+                    "{path}/actions/runs?head_sha={}&limit=50&page={page}",
+                    encode(sha)
+                );
+                let response = self.api::<Value>(login, &url).ok()?;
+                let batch = response["workflow_runs"].as_array()?;
+                runs.extend_from_slice(batch);
+                if batch.is_empty()
+                    || response["total_count"]
+                        .as_u64()
+                        .is_some_and(|n| n <= runs.len() as u64)
+                {
+                    break;
+                }
+            }
+            Some(runs)
+        })
     }
 
     fn status(&self, login: &str, pr: Pull, project: (&str, &str)) -> WorkspacePullRequest {
@@ -742,6 +839,20 @@ pub(super) fn checkout_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waiting_fork_run_requires_approval_before_tasks_exist() {
+        let statuses =
+            [json!({"id": 1, "status": "pending", "target_url": "/a/b/actions/runs/42/jobs/0"})];
+        let checks = approval_checks(check_sources(&statuses, &[], "abc"), "abc", || {
+            Some(vec![json!({
+                "id": 42, "commit_sha": "abc", "status": "waiting",
+                "pull_requests": [{"head": {"repo": {"id": 2}}, "base": {"repo": {"id": 1}}}]
+            })])
+        });
+        assert_eq!(checks[0].status, Check::Pending);
+        assert_eq!(checks[0].traits, Some(vec!["action_required".into()]));
+    }
 
     #[test]
     fn latest_execution_keeps_siblings_and_independent_workflows() {
